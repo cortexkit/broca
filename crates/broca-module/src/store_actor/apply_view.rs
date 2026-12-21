@@ -442,6 +442,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         )
         .await
         .map_err(read_error)?;
+        let named = broca_session_loop::entries::join_split_turns(&self.session, named)
+            .await
+            .map_err(read_error)?;
         let Some(cut) = named.iter().find(|entry| {
             entry
                 .state
@@ -473,7 +476,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     async fn entry_at(&self, ordinal: u64) -> Result<Option<v2::protocol::read::Entry>, String> {
-        crate::store_read::served_compaction_entries(&self.session, ordinal, 1)
+        let read = crate::store_read::served_compaction_entries(&self.session, ordinal, 1)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        broca_session_loop::entries::join_split_turns(&self.session, read)
             .await
             .map_err(|error| format!("{error:?}"))?
             .first()
@@ -510,15 +516,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let sealed = crate::store_read::served_compaction_entries_by_mid(&self.session, &named)
             .await
             .map_err(read_error)?;
+        let sealed = broca_session_loop::entries::join_split_turns(&self.session, sealed)
+            .await
+            .map_err(read_error)?;
         let mut entries = sealed
             .iter()
             .filter(|entry| entry.ordinal < window_start)
             .map(broca_session_loop::entries::project)
             .collect::<Result<Vec<_>, _>>()?;
-        for entry in
+        let window =
             crate::store_read::served_compaction_entries(&self.session, window_start, usize::MAX)
                 .await
-                .map_err(read_error)?
+                .map_err(read_error)?;
+        for entry in broca_session_loop::entries::join_split_turns(&self.session, window)
+            .await
+            .map_err(read_error)?
         {
             entries.push(broca_session_loop::entries::project(&entry)?);
         }

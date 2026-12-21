@@ -710,6 +710,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .map(broca_session_loop::entries::project)
                 .collect::<Result<Vec<_>, _>>()
         };
+        // An imported tool turn's results can span several rows: each read gives the projection
+        // all of them, as `session.entries` does.
+        let joined = |stored| broca_session_loop::entries::join_split_turns(&self.session, stored);
         let named: Vec<String> = view
             .edits
             .iter()
@@ -724,11 +727,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             })
             .collect();
         let mut entries = project(
-            &self
-                .session
-                .entries_by_mid(&named)
-                .await
-                .map_err(read_error)?,
+            &joined(
+                self.session
+                    .entries_by_mid(&named)
+                    .await
+                    .map_err(read_error)?,
+            )
+            .await
+            .map_err(read_error)?,
         )?;
         let cut = view.edits.iter().find_map(|edit| match &edit.op {
             EditOp::Cut { through } => entries
@@ -754,6 +760,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     .entries(from, (before - from) as usize)
                     .await
                     .map_err(read_error)?;
+                let read = joined(read).await.map_err(read_error)?;
                 entries.extend(project(&read)?);
                 before = from;
             }
@@ -765,6 +772,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .entries(kept_from, (placed + 1 - kept_from) as usize)
                 .await
                 .map_err(read_error)?;
+            let kept = joined(kept).await.map_err(read_error)?;
             entries.extend(project(&kept)?);
         }
         entries.sort_by_key(|entry| entry.ordinal);

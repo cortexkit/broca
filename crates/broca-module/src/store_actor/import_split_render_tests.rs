@@ -1,33 +1,53 @@
+use std::collections::BTreeMap;
+
 use super::*;
+use broca_core::compaction_v2::protocol::part::{Delivered, PartBody};
 use broca_core::compaction_v2::protocol::read::{Detail, Entry, ReadRequest, Select};
 use broca_core::compaction_v2::protocol::setup::ModelRef;
+use broca_core::compaction_v2::protocol::view::Edit;
 use broca_core::compaction_v2::{conditions, host, render, views};
-use broca_protocol::{CallOptions, Message, Role};
+use broca_protocol::{CallOptions, Message, Role, ToolOutput, ToolOutputPart};
 use broca_provider::{families, media_profile, spec};
 use broca_session_store::session::StoredEntry;
 
 const TURN: &str = "f1000002";
+const NEXT_TURN: &str = "f1000005";
 const OLD_A: &str = "920dcfdcfe7d1c2f1baf37654c2768fdc8915fa6b4a009b4173ddcd7e7eb867d";
 const CORRECTED_A: &str = "f31f0a1ef255005a2fc7790f56c76556b0ed88b0a4a530b45ff0797b1420c3ae";
 const EDITED: &str = "Shortened result for a.";
+/// The physical rows of the import: the measured turn's results are rows 2 and 3, the adjacent
+/// turn's rows 5 and 6, each result in a row of its own and in another order than the calls.
+const ROWS: usize = 9;
 
 fn split_omp_source() -> (Source, FileImportParams) {
     let id = "00000000-0000-4000-8000-000000000001";
     let mut journal = vec![json!({"type":"session", "version":3, "id":id,
         "cwd":"/synthetic", "timestamp":"2025-01-01T00:00:00.000Z"})];
+    let calls = |text: &str, ids: [&str; 2]| {
+        json!({"role":"assistant", "stopReason":"toolUse", "content":[
+            {"type":"text", "text":text},
+            {"type":"toolCall", "id":ids[0], "name":"probe", "arguments":{"probe":ids[0]}},
+            {"type":"toolCall", "id":ids[1], "name":"probe", "arguments":{"probe":ids[1]}}
+        ]})
+    };
+    let result = |id: &str| {
+        json!({"role":"toolResult", "toolName":"probe", "toolCallId":id, "content":[
+            {"type":"text", "text":format!("Result for {id}.")}
+        ]})
+    };
     let messages = [
         json!({"role":"user", "content":"Synthetic question."}),
-        json!({"role":"assistant", "stopReason":"toolUse", "content":[
-            {"type":"text", "text":"Ask both probes."},
-            {"type":"toolCall", "id":"a", "name":"probe", "arguments":{"probe":"a"}},
-            {"type":"toolCall", "id":"b", "name":"probe", "arguments":{"probe":"b"}}
-        ]}),
+        calls("Ask both probes.", ["a", "b"]),
         json!({"role":"toolResult", "toolName":"probe", "toolCallId":"b", "content":[
             {"type":"text", "text":"Result for b."},
             {"type":"image", "mimeType":"image/png", "data":PNG}
         ]}),
-        json!({"role":"toolResult", "toolName":"probe", "toolCallId":"a", "content":[
-            {"type":"text", "text":"Result for a."}
+        result("a"),
+        calls("Ask two more probes.", ["c", "d"]),
+        result("d"),
+        json!({"role":"toolResult", "toolName":"probe", "toolCallId":"c", "content":[
+            {"type":"text", "text":"Result for c."},
+            {"type":"image", "mimeType":"image/png", "data":PNG}
         ]}),
         json!({"role":"assistant", "stopReason":"stop", "content":[
             {"type":"text", "text":"Archived answer."}
@@ -66,7 +86,8 @@ fn split_omp_source() -> (Source, FileImportParams) {
     (source, params)
 }
 
-async fn mapped_turn(actor: &Actor, list: &broca_wire::head_import::SealedMoveList) -> Value {
+/// The sealed move list as the reader pages it, checked against its seal.
+async fn sealed_list(actor: &Actor, list: &broca_wire::head_import::SealedMoveList) -> Value {
     let page: MoveListPageReply = serde_json::from_value(
         request(
             actor,
@@ -81,23 +102,30 @@ async fn mapped_turn(actor: &Actor, list: &broca_wire::head_import::SealedMoveLi
     let bytes = STANDARD.decode(page.data_base64).unwrap();
     assert_eq!(bytes.len() as u64, list.bytes);
     assert_eq!(format!("{:x}", sha2::Sha256::digest(&bytes)), list.sha256);
-    let mapping: Value = serde_json::from_slice(&bytes).unwrap();
-    mapping["messages"]
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn mapped<'a>(list: &'a Value, mid: &str) -> &'a Value {
+    list["messages"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["mid"] == TURN)
+        .find(|row| row["mid"] == mid)
         .unwrap()
-        .clone()
 }
 
 fn replacement(digest: &Value) -> View {
+    replacement_of(TURN, digest)
+}
+
+/// A view replacing the output of the first call of the turn `mid`.
+fn replacement_of(mid: &str, digest: &Value) -> View {
     view_of(
         1,
         vec![(
             1,
             EditOp::Replace {
-                mid: TURN.into(),
+                mid: mid.into(),
                 part: "1".into(),
                 field: "output".into(),
                 value: json!(EDITED),
@@ -107,9 +135,35 @@ fn replacement(digest: &Value) -> View {
     )
 }
 
+/// `raw`'s messages as a request's stored prompt holds them, each at its own zero-based ordinal.
+fn physical(raw: &[StoredEntry]) -> Vec<Message> {
+    raw.iter()
+        .map(|row| {
+            let mut message = (*row.message).clone();
+            message.ordinal = Some(row.ordinal - 1);
+            message
+        })
+        .collect()
+}
+
+/// The projection of the assistant message `raw[at]` with its turn's rows taken from `rows`,
+/// joined by the projection's own reader of split imported turns.
+async fn joined(raw: &[StoredEntry], at: usize, rows: &[Message]) -> Entry {
+    let mut stored = raw[at].clone();
+    stored.next = Some(Arc::new(rows[at + 1].clone()));
+    let placed = raw.last().unwrap().ordinal;
+    let by_ordinal = |ordinal: u64| Some(Arc::new(rows[ordinal as usize - 1].clone()));
+    let joined = broca_session_loop::entries::join_read_turns(placed, vec![stored], |ordinal| {
+        std::future::ready(Ok(by_ordinal(ordinal)))
+    })
+    .await
+    .unwrap();
+    crate::store_entries::project(&joined[0]).unwrap()
+}
+
 fn grouped_control(raw: &[StoredEntry], corrected: &[Entry]) -> (Vec<Message>, Vec<Entry>) {
     // Put the second result in the first tool message without changing either result block.
-    let mut messages: Vec<_> = raw.iter().map(|row| (*row.message).clone()).collect();
+    let mut messages = physical(raw);
     let result_a = messages.remove(3);
     messages[2].content.extend(result_a.content);
     let mut assistant = raw[1].clone();
@@ -121,7 +175,10 @@ fn grouped_control(raw: &[StoredEntry], corrected: &[Entry]) -> (Vec<Message>, V
     (messages, entries)
 }
 
-fn render_prompt(messages: &[Message], entries: &[Entry], view: Option<&View>) -> Vec<Message> {
+fn plan(
+    entries: &[Entry],
+    view: Option<&View>,
+) -> (Vec<Edit>, cortexkit_compaction_view::render::RenderPlan) {
     let conditions = conditions::conditions(
         ModelRef::new("anthropic", "claude-sonnet-4-6"),
         200_000,
@@ -140,14 +197,23 @@ fn render_prompt(messages: &[Message], entries: &[Entry], view: Option<&View>) -
         )
         .unwrap();
     }
-    let (edits, plan) = render::plan_for_render(
+    render::plan_for_render(
         entries,
         view,
         &conditions.rules,
         host::view_floor(&conditions),
         version,
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn render_prompt(
+    messages: &[Message],
+    entries: &[Entry],
+    view: Option<&View>,
+    cache: Option<&render::RenderCache>,
+) -> Vec<Message> {
+    let (edits, plan) = plan(entries, view);
     render::prompt_planned(
         messages,
         entries,
@@ -155,7 +221,7 @@ fn render_prompt(messages: &[Message], entries: &[Entry], view: Option<&View>) -
         &edits,
         plan,
         |_| panic!("the view does not insert media"),
-        None,
+        cache,
     )
     .unwrap()
 }
@@ -179,7 +245,9 @@ fn request_body(media: &crate::store_media::RunMedia, prompt: &[Message]) -> Val
     serde_json::from_slice(&bytes).unwrap()
 }
 
-fn wire_results<'a>(body: &'a Value, expected: &[&str]) -> Vec<&'a Value> {
+/// The request's tool results by call id, after checking that it calls every probe once, as
+/// stored, and answers each call exactly once, in `expected` order.
+fn wire_results<'a>(body: &'a Value, expected: &[&str]) -> BTreeMap<String, &'a Value> {
     let blocks: Vec<_> = body["messages"]
         .as_array()
         .unwrap()
@@ -192,7 +260,7 @@ fn wire_results<'a>(body: &'a Value, expected: &[&str]) -> Vec<&'a Value> {
         .filter(|b| b["type"] == "tool_use")
         .map(|b| b["id"].as_str().unwrap())
         .collect();
-    assert_eq!(calls, ["a", "b"], "{body}");
+    assert_eq!(calls, ["a", "b", "c", "d"], "{body}");
     for call in blocks.iter().filter(|b| b["type"] == "tool_use") {
         assert_eq!(call["name"], "probe");
         assert_eq!(call["input"], json!({"probe":call["id"]}));
@@ -201,31 +269,32 @@ fn wire_results<'a>(body: &'a Value, expected: &[&str]) -> Vec<&'a Value> {
         .into_iter()
         .filter(|b| b["type"] == "tool_result")
         .collect();
-    assert_eq!(
-        results
-            .iter()
-            .map(|block| {
-                assert_eq!(block["is_error"], false);
-                block["tool_use_id"].as_str().unwrap()
-            })
-            .collect::<Vec<_>>(),
-        expected,
-        "{body}"
-    );
-    let b = &results[0]["content"];
+    let ids: Vec<_> = results
+        .iter()
+        .map(|block| block["tool_use_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, expected, "{body}");
+    let results: BTreeMap<_, _> = results
+        .into_iter()
+        .map(|block| (block["tool_use_id"].as_str().unwrap().to_owned(), block))
+        .collect();
+    let b = &results["b"]["content"];
+    assert_eq!(results["b"]["is_error"], false);
     assert_result_text(&b[0]["text"], "Result for b.", 505);
     assert_eq!(b.as_array().unwrap().len(), 2);
     assert_eq!(b[0]["type"], "text");
-    assert_eq!(
-        b[1],
-        json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":PNG}})
-    );
+    assert_eq!(b[1], png_block());
     results
 }
 
+fn png_block() -> Value {
+    json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":PNG}})
+}
+
 fn assert_a_result(block: &Value, expected: &str) {
+    assert_eq!(block["is_error"], false);
     let content = block["content"].as_array().unwrap();
-    assert_eq!(content.len(), 1);
+    assert_eq!(content.len(), 1, "{block}");
     assert_eq!(content[0]["type"], "text");
     assert_result_text(&content[0]["text"], expected, 504);
 }
@@ -239,6 +308,44 @@ fn assert_result_text(value: &Value, expected: &str, tag: u64) {
         value == expected || value.as_str() == Some(numbered.as_str()),
         "{value}"
     );
+}
+
+/// The tool messages of a rendered prompt: each one's zero-based ordinal and the calls its
+/// results answer.
+fn tool_rows(prompt: &[Message]) -> Vec<(u64, Vec<String>)> {
+    prompt
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+        .map(|message| {
+            let calls = message
+                .content
+                .iter()
+                .map(|block| match block {
+                    ContentBlock::ToolResult(result) => result.tool_call_id.0.clone(),
+                    other => panic!("a tool message holds {other:?}"),
+                })
+                .collect();
+            (message.ordinal.unwrap(), calls)
+        })
+        .collect()
+}
+
+fn result_text(prompt: &[Message], ordinal: u64) -> String {
+    let message = prompt
+        .iter()
+        .find(|message| message.ordinal == Some(ordinal) && message.role == Role::Tool)
+        .unwrap();
+    let [ContentBlock::ToolResult(result)] = message.content.as_slice() else {
+        panic!("{message:?}");
+    };
+    match &result.output {
+        ToolOutput::Text { text } => text.to_string(),
+        ToolOutput::Parts { parts } => match parts.first() {
+            Some(ToolOutputPart::Text { text }) => text.to_string(),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
 }
 
 async fn refused_install(actor: &mut Actor, view: &View) -> Value {
@@ -256,7 +363,7 @@ async fn refused_install(actor: &mut Actor, view: &View) -> Value {
 }
 
 #[tokio::test]
-async fn omp_split_result_mapping_validation_and_request_bodies() {
+async fn omp_split_results_map_install_and_render_on_their_own_rows() {
     let backend: &'static MemoryBackend = Box::leak(Box::default());
     let (source, params) = split_omp_source();
     let mut actor = StoreActor::new(
@@ -270,16 +377,22 @@ async fn omp_split_result_mapping_validation_and_request_bodies() {
     ))
     .with_readers(Arc::new(move || backend));
     let reply = imported(actor.store_command(source.import(params)).await.0);
-    assert_eq!(reply.imported_messages, 6);
-    let mapped = mapped_turn(&actor, reply.list.as_ref().unwrap()).await;
-    assert_eq!(mapped["source_mid"], TURN);
-    assert_eq!(mapped["source_entry"], 2);
-    assert_eq!(mapped["entry"], 2);
-    assert_eq!(mapped["numbers"][1], json!({"number":504, "part":1}));
-    assert_eq!(mapped["numbers"][2], json!({"number":505, "part":2}));
+    assert_eq!(reply.imported_messages, 9);
+    let sealed = reply.list.as_ref().unwrap();
+    let list = sealed_list(&actor, sealed).await;
+    let turn = mapped(&list, TURN).clone();
+    assert_eq!(turn["source_mid"], TURN);
+    assert_eq!(turn["source_entry"], 2);
+    assert_eq!(turn["entry"], 2);
+    assert_eq!(turn["numbers"][1], json!({"number":504, "part":1}));
+    assert_eq!(turn["numbers"][2], json!({"number":505, "part":2}));
 
-    let raw = actor.session.entries(1, 6).await.unwrap();
-    for (row, id) in raw[2..4].iter().zip(["b", "a"]) {
+    // Every result stays in its own physical row, at its own ordinal.
+    let raw = actor.session.entries(1, ROWS).await.unwrap();
+    assert_eq!(raw.len(), ROWS);
+    for (at, id) in [(2, "b"), (3, "a"), (5, "d"), (6, "c")] {
+        let row = &raw[at];
+        assert_eq!(row.ordinal, at as u64 + 1);
         assert_eq!(row.message.role, Role::Tool);
         assert!(
             matches!(row.message.content.as_slice(), [ContentBlock::ToolResult(r)] if r.tool_call_id.0 == id && !r.is_error)
@@ -296,19 +409,24 @@ async fn omp_split_result_mapping_validation_and_request_bodies() {
         .await
         .unwrap()
         .entries;
+    assert_eq!(entries.len(), ROWS);
     assert_eq!(entries[1].mid, TURN);
     assert_eq!(entries[1].parts.len(), 3);
     let corrected = serde_json::to_value(&entries[1].parts).unwrap();
+    // The projection that reads only the first row after each call, as before.
     let mut legacy_entries = entries.clone();
-    legacy_entries[1] = crate::store_entries::project(&raw[1]).unwrap();
+    for at in [1, 4] {
+        legacy_entries[at] = crate::store_entries::project(&raw[at]).unwrap();
+    }
     let legacy = serde_json::to_value(&legacy_entries[1].parts).unwrap();
     for (i, call, tag, output) in [
         (1, "a", 504, "Result for a."),
         (2, "b", 505, "Result for b."),
     ] {
-        assert_eq!(mapped["parts"][i]["edit_id"], i.to_string());
-        assert_eq!(mapped["parts"][i]["call_id"], call);
-        assert_eq!(mapped["parts"][i]["digest"], legacy[i]["digest"]);
+        assert_eq!(turn["parts"][i]["edit_id"], i.to_string());
+        assert_eq!(turn["parts"][i]["call_id"], call);
+        // The sealed list maps each call with the digest `session.entries` serves for it.
+        assert_eq!(turn["parts"][i]["digest"], corrected[i]["digest"]);
         assert_eq!(corrected[i]["id"], i.to_string());
         assert_eq!(corrected[i]["call_id"], call);
         assert_eq!(corrected[i]["tag"], tag);
@@ -325,86 +443,262 @@ async fn omp_split_result_mapping_validation_and_request_bodies() {
         json!([{"id":"1", "kind":"file", "mime":"image/png", "transport":"reference",
             "size":70, "width":1, "height":1}])
     );
+    // The adjacent turn is split the same way and resolved on its own rows.
+    let next_turn = mapped(&list, NEXT_TURN);
+    let next_parts = serde_json::to_value(&entries[4].parts).unwrap();
+    for (i, call) in [(1, "c"), (2, "d")] {
+        assert_eq!(next_turn["parts"][i]["call_id"], call);
+        assert_eq!(next_turn["parts"][i]["digest"], next_parts[i]["digest"]);
+        assert_eq!(next_parts[i]["status"], "completed");
+        assert_eq!(next_parts[i]["output"], format!("Result for {call}."));
+    }
 
-    let old = replacement(&mapped["parts"][1]["digest"]);
-    let edit = replacement(&corrected[1]["digest"]);
+    // An update with the digest the old list mapped is refused, and writes nothing.
+    let old = replacement(&json!(OLD_A));
+    let edit = replacement(&json!(CORRECTED_A));
     let seq = actor.session.next_seq();
-    let corrected_status = refused_install(&mut actor, &edit).await;
     let old_status = refused_install(&mut actor, &old).await;
     assert_eq!(actor.session.next_seq(), seq);
-    let plan_refusal = |entries: &[Entry], view: &View| {
-        let Err(refusal) = cortexkit_compaction_view::render::plan(entries, &view.edits) else {
-            panic!("the replacement should not check against these entries");
-        };
-        refusal
-    };
-    let old_on_corrected = plan_refusal(&entries, &old);
-    let old_on_legacy = plan_refusal(&legacy_entries, &old);
-    let corrected_on_legacy = plan_refusal(&legacy_entries, &edit);
     assert_eq!(actor.session.conversation.window_start(), 1);
     assert!(actor.session.operations.move_cut.is_none());
-    assert_eq!(actor.session.entries(1, 6).await.unwrap(), raw);
+    assert_eq!(actor.session.entries(1, ROWS).await.unwrap(), raw);
+    let Err(old_on_corrected) = cortexkit_compaction_view::render::plan(&entries, &old.edits)
+    else {
+        panic!("the old digest should not check against the served entries");
+    };
+
+    // The update with the served digest installs, and leaves every physical row as it was.
+    let (outcome, retire) = actor.store_command(install_view(&edit)).await;
+    assert!(!retire);
+    let StoreOutcome::ViewInstalled(installed) = outcome else {
+        panic!("session.install_view: {outcome:?}");
+    };
+    assert_eq!(installed.checksum, edit.checksum.to_string());
+    assert!(actor.session.operations.view_applied.is_some());
+    let after_install = actor.session.entries(1, ROWS).await.unwrap();
+    assert_eq!(
+        after_install
+            .iter()
+            .map(|row| (row.ordinal, row.message.clone()))
+            .collect::<Vec<_>>(),
+        raw.iter()
+            .map(|row| (row.ordinal, row.message.clone()))
+            .collect::<Vec<_>>()
+    );
 
     actor.media_current_now().await;
     let index = actor.media.index().expect("imported tool image capture");
     let captures = index.session().facts().captures;
-    assert_eq!(captures.len(), 1);
-    assert_eq!(captures[0].ordinal, Some(2));
-    assert_eq!(captures[0].tool_call.as_ref().unwrap().0, "b");
+    assert_eq!(captures.len(), 2);
+    for (capture, (ordinal, call)) in captures.iter().zip([(2, "b"), (6, "c")]) {
+        assert_eq!(capture.ordinal, Some(ordinal));
+        assert_eq!(capture.tool_call.as_ref().unwrap().0, call);
+    }
     let media = actor.media.for_run();
-    let physical: Vec<_> = raw
-        .iter()
-        .map(|row| {
-            let mut message = (*row.message).clone();
-            message.ordinal = Some(row.ordinal - 1);
-            message
-        })
-        .collect();
-    let (grouped, grouped_entries) = grouped_control(&raw, &entries);
-    let raw_body = request_body(&media, &physical);
+    let rows = physical(&raw);
     let body = |messages: &[Message], entries: &[Entry], view: Option<&View>| {
-        request_body(&media, &render_prompt(messages, entries, view))
+        request_body(&media, &render_prompt(messages, entries, view, None))
     };
-    let split_no_edit = body(&physical, &entries, None);
-    let split_edited = body(&physical, &entries, Some(&edit));
+    let order = ["b", "a", "d", "c"];
+    let raw_body = request_body(&media, &rows);
+    assert_a_result(wire_results(&raw_body, &order)["a"], "Result for a.");
+
+    // Both split rows render, each at its own ordinal, b then a, each result once; only a's
+    // result takes the edit.
+    let split_prompt = render_prompt(&rows, &entries, Some(&edit), None);
+    let own_rows = vec![
+        (2, vec!["b".to_owned()]),
+        (3, vec!["a".to_owned()]),
+        (5, vec!["d".to_owned()]),
+        (6, vec!["c".to_owned()]),
+    ];
+    assert_eq!(tool_rows(&split_prompt), own_rows);
+    let split_no_edit = body(&rows, &entries, None);
+    let split_edited = request_body(&media, &split_prompt);
+    let before = wire_results(&split_no_edit, &order);
+    let after = wire_results(&split_edited, &order);
+    assert_a_result(before["a"], "Result for a.");
+    assert_a_result(after["a"], EDITED);
+    for id in ["b", "c", "d"] {
+        assert_eq!(before[id], after[id]);
+    }
+    for (i, id) in [(1, "c"), (2, "d")] {
+        let tag = next_parts[i]["tag"].as_u64().unwrap();
+        assert_result_text(
+            &before[id]["content"][0]["text"],
+            &format!("Result for {id}."),
+            tag,
+        );
+    }
+
+    // Grouped control: the same results in one tool message render the same result blocks.
+    let (grouped, grouped_entries) = grouped_control(&raw, &entries);
     let grouped_no_edit = body(&grouped, &grouped_entries, None);
     let grouped_edited = body(&grouped, &grouped_entries, Some(&edit));
+    assert_eq!(wire_results(&grouped_no_edit, &order), before);
+    assert_eq!(wire_results(&grouped_edited, &order), after);
 
-    let raw_results = wire_results(&raw_body, &["b", "a"]);
-    let split_before = wire_results(&split_no_edit, &["b"]);
-    let split_after = wire_results(&split_edited, &["b"]);
-    let grouped_before = wire_results(&grouped_no_edit, &["b", "a"]);
-    let grouped_after = wire_results(&grouped_edited, &["b", "a"]);
-    assert_eq!(split_no_edit, split_edited);
-    assert_eq!(split_before[0], split_after[0]);
-    assert_eq!(grouped_before[0], split_before[0]);
-    assert_eq!(grouped_before[0], grouped_after[0]);
-    assert_a_result(raw_results[1], "Result for a.");
-    assert_a_result(grouped_before[1], "Result for a.");
-    assert_a_result(grouped_after[1], EDITED);
+    // Unjoined control: the projection that reads only the first row after a call leaves the
+    // later rows out of the request, as every render before this did.
+    let unjoined_prompt = render_prompt(&rows, &legacy_entries, None, None);
+    assert_eq!(
+        tool_rows(&unjoined_prompt),
+        vec![(2, vec!["b".to_owned()]), (5, vec!["d".to_owned()])]
+    );
+    let unjoined_body = request_body(&media, &unjoined_prompt);
+
+    // Later-row media control: the adjacent turn's later row (c's result) carries an image the
+    // import captured there; it renders in c's own row, with or without an edit of c's output.
+    let c_tag = next_parts[1]["tag"].as_u64().unwrap();
+    assert_eq!(next_parts[1]["attachments"], corrected[2]["attachments"]);
+    let media_edit = replacement_of(NEXT_TURN, &next_parts[1]["digest"]);
+    let media_no_edit = body(&rows, &entries, None);
+    let media_edited = body(&rows, &entries, Some(&media_edit));
+    for (rendered, text) in [(&media_no_edit, "Result for c."), (&media_edited, EDITED)] {
+        let results = wire_results(rendered, &order);
+        let content = results["c"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "{rendered}");
+        assert_result_text(&content[0]["text"], text, c_tag);
+        assert_eq!(content[1], png_block());
+        assert_a_result(results["a"], "Result for a.");
+    }
+
+    // A failed result in a later row renders as that call's error.
+    let mut failed_rows = rows.clone();
+    let ContentBlock::ToolResult(result_a) = &mut failed_rows[3].content[0] else {
+        unreachable!()
+    };
+    result_a.output = ToolOutput::error("Probe a failed.");
+    result_a.is_error = true;
+    let mut failed_entries = entries.clone();
+    failed_entries[1] = joined(&raw, 1, &failed_rows).await;
+    let failed_parts = serde_json::to_value(&failed_entries[1].parts).unwrap();
+    assert_eq!(failed_parts[1]["status"], "error");
+    let failed_body = body(&failed_rows, &failed_entries, None);
+    let failed = wire_results(&failed_body, &order);
+    assert_eq!(failed["a"]["is_error"], true);
+    assert!(
+        failed["a"].to_string().contains("Probe a failed."),
+        "{failed_body}"
+    );
+
+    // A render cache reuses an entry only while its later result rows are unchanged too.
+    let cache = render::RenderCache::default();
+    let fresh =
+        |messages: &[Message], entries: &[Entry]| render_prompt(messages, entries, None, None);
+    let cached = |messages: &[Message], entries: &[Entry]| {
+        render_prompt(messages, entries, None, Some(&cache))
+    };
+    let first = cached(&rows, &entries);
+    assert_eq!(first, fresh(&rows, &entries));
+    let rendered = cache.rendered();
+    assert_eq!(cached(&rows, &entries), first);
+    assert_eq!(cache.rendered(), rendered);
+    assert_eq!(cached(&rows, &legacy_entries), unjoined_prompt);
+    assert!(cache.rendered() > rendered);
+    let rendered = cache.rendered();
+    assert_eq!(cached(&rows, &entries), first);
+    assert!(cache.rendered() > rendered);
+    let rendered = cache.rendered();
+    let mut changed_rows = rows.clone();
+    let ContentBlock::ToolResult(result_a) = &mut changed_rows[3].content[0] else {
+        unreachable!()
+    };
+    result_a.output = ToolOutput::Text {
+        text: "Changed result for a.".into(),
+    };
+    let changed = cached(&changed_rows, &entries);
+    assert!(cache.rendered() > rendered);
+    assert_eq!(changed, fresh(&changed_rows, &entries));
+    assert!(result_text(&changed, 3).ends_with("Changed result for a."));
+
+    // A delivery-only render appends text delivered with a's call to a's own row.
+    let deliver = |entries: &[Entry]| {
+        let mut entries = entries.to_vec();
+        let PartBody::Tool(tool) = &mut entries[1].parts[1].body else {
+            unreachable!()
+        };
+        tool.set_delivered(vec![Delivered::new("synthetic-sender", "Ride for a.")]);
+        render::deliveries_only_with_rides(&rows, &entries, &Default::default())
+    };
+    let delivered = deliver(&entries).unwrap();
+    assert_eq!(delivered.len(), ROWS);
+    assert_eq!(delivered[2], rows[2]);
+    assert!(result_text(&delivered, 3).contains("Ride for a."));
+    assert_eq!(
+        deliver(&legacy_entries).unwrap_err(),
+        "compaction delivery has no native tool result"
+    );
+
+    // Release keeps a's result while a render reads it, and lets it go once the view replaces
+    // its output.
+    let (_, unedited_plan) = plan(&entries, None);
+    let (edits, edited_plan) = plan(&entries, Some(&edit));
+    let unedited_release = render::releasable(&rows, &entries, &unedited_plan);
+    assert!(
+        !unedited_release
+            .iter()
+            .any(|(position, _)| (2..=3).contains(position)),
+        "{unedited_release:?}"
+    );
+    let edited_release = render::releasable(&rows, &entries, &edited_plan);
+    assert!(edited_release.contains(&(3, vec![0])), "{edited_release:?}");
+    assert!(!edited_release.iter().any(|(position, _)| *position == 2));
+    let mut released = rows.clone();
+    released[3].content[0] = released[3].content[0].released().unwrap();
+    assert_eq!(
+        render::released_but_read(&released, &entries, &unedited_plan),
+        [3]
+    );
+    assert!(render::released_but_read(&released, &entries, &edited_plan).is_empty());
+    let released_edited = render::prompt_planned(
+        &released,
+        &entries,
+        &Default::default(),
+        &edits,
+        edited_plan,
+        |_| panic!("the view does not insert media"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(released_edited, split_prompt);
+
+    // No physical row was merged, renumbered or rewritten.
+    let end = actor.session.entries(1, ROWS).await.unwrap();
+    assert_eq!(
+        end.iter()
+            .map(|row| (row.ordinal, row.message.clone()))
+            .collect::<Vec<_>>(),
+        raw.iter()
+            .map(|row| (row.ordinal, row.message.clone()))
+            .collect::<Vec<_>>()
+    );
 
     if let Some(dir) = std::env::var_os("BROCA_SPLIT_RENDER_DIR") {
         let dir = PathBuf::from(dir);
         fs::create_dir_all(&dir).unwrap();
         let evidence = json!({
             "source": "synthetic OMP file import",
-            "mapped_turn": mapped,
+            "sealed_list": {"id":sealed.id, "bytes":sealed.bytes, "sha256":sealed.sha256, "mapping":list},
             "legacy_a": legacy[1],
-            "corrected_calls": &corrected.as_array().unwrap()[1..],
-            "physical_tool_rows": [{"mid":"f1000003", "ordinal":3, "calls":["b"]},
-                                   {"mid":"f1000004", "ordinal":4, "calls":["a"]}],
-            "install_view_before_any_cut": {"old_expect":old_status, "corrected_expect":corrected_status},
-            "isolated_plan_refusals": {
-                "old_expect_on_corrected_entries": format!("{old_on_corrected:?}"),
-                "old_expect_on_legacy_entries": format!("{old_on_legacy:?}"),
-                "corrected_expect_on_legacy_entries": format!("{corrected_on_legacy:?}")
+            "served_calls": &corrected.as_array().unwrap()[1..],
+            "physical_tool_rows": tool_rows(&rows),
+            "install_view": {
+                "old_expect": old_status,
+                "old_expect_plan_refusal": format!("{old_on_corrected:?}"),
+                "corrected_expect": format!("{installed:?}"),
             },
             "replacement": edit.edits,
-            "renderer_only_after_explicit_check": {
+            "rendered_prompt_edited": split_prompt,
+            "request_bodies": {
                 "split": {"no_edit":split_no_edit, "edited":split_edited},
-                "grouped_synthetic_control": {"no_edit":grouped_no_edit, "edited":grouped_edited}
+                "grouped_control": {"no_edit":grouped_no_edit, "edited":grouped_edited},
+                "unjoined_projection_control": unjoined_body,
+                "later_row_media_control": {"no_edit":media_no_edit, "edited":media_edited},
+                "failed_later_result": failed_body,
+                "raw_no_view": raw_body,
             },
-            "raw_no_view_provider_body": raw_body
+            "release": {"unedited":unedited_release, "edited":edited_release},
         });
         let mut bytes = serde_json::to_vec_pretty(&evidence).unwrap();
         bytes.push(b'\n');
