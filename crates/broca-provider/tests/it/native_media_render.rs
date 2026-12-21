@@ -318,3 +318,89 @@ fn no_bundle_keeps_legacy_carrier_markers_even_with_a_profile() {
         }
     }
 }
+
+/// A Claude 5.6 run at the thinking-binding renderer version binds the signed reasoning it sends
+/// back on a request that carries media too, and the media render agrees with its own shape;
+/// the default version's request differs only by the binding.
+#[test]
+fn anthropic_thinking_binding_holds_with_inline_media() {
+    use broca_provider::families::{
+        ANTHROPIC_RENDERER_VERSION, ANTHROPIC_THINKING_BINDING_RENDERER_VERSION,
+    };
+    use broca_provider::variant::{freeze_variant, FrozenVariant, VariantRequest};
+
+    let mut v6 = frozen(WireFamilyId::AnthropicMessages);
+    v6.wire_model_id = "claude-opus-5-6".into();
+    v6.renderer_version = ANTHROPIC_THINKING_BINDING_RENDERER_VERSION;
+    freeze_variant(
+        &mut v6,
+        FrozenVariant {
+            name: "high".into(),
+            request: VariantRequest::Anthropic {
+                thinking: Some(json!({"type": "adaptive", "display": "summarized"})),
+                effort: Some("high".into()),
+            },
+        },
+    )
+    .unwrap();
+    let mut v5 = v6.clone();
+    v5.renderer_version = ANTHROPIC_RENDERER_VERSION;
+
+    let media = reference(MediaKind::Image, "image/png");
+    let mut opts = request(&media, Role::User, false);
+    let mut reply = Message::new(
+        Role::Assistant,
+        vec![
+            ContentBlock::Reasoning {
+                text: "looked".into(),
+                signature: Some("sig-1".into()),
+            },
+            ContentBlock::Text {
+                text: "an image".into(),
+            },
+        ],
+    );
+    reply.origin = Some(broca_protocol::request::ModelHandle::new(
+        "anthropic",
+        "claude-opus-5-6",
+    ));
+    opts.prompt.push(reply);
+    opts.prompt.push(Message::new(
+        Role::User,
+        vec![ContentBlock::Text {
+            text: "and now?".into(),
+        }],
+    ));
+    opts.target_model = Some(broca_protocol::request::ModelHandle::new(
+        "anthropic",
+        "claude-opus-5-6",
+    ));
+    let inline = payload(&media, false);
+
+    let shaped = AnthropicMessages.shape_with_media(&v6, &opts, &inline);
+    let rendered = AnthropicMessages.render_with_media(&v6, &opts, &inline);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&rendered).unwrap(),
+        shaped
+    );
+    assert_eq!(
+        shaped["thinking"],
+        json!({"type": "adaptive", "display": "summarized",
+               "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+    );
+    assert_eq!(
+        shaped["messages"][0]["content"][1]["source"]["data"],
+        "YWJj"
+    );
+    assert_eq!(shaped["messages"][1]["content"][0]["signature"], "sig-1");
+
+    let mut unbound = shaped.clone();
+    unbound["thinking"]
+        .as_object_mut()
+        .unwrap()
+        .remove("block_binding");
+    assert_eq!(
+        AnthropicMessages.shape_with_media(&v5, &opts, &inline),
+        unbound
+    );
+}

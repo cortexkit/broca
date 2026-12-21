@@ -551,6 +551,7 @@ pub fn earlier_renderer_versions(family: WireFamilyId) -> &'static [(u32, Earlie
 pub fn reproduces_renderer_version(family: WireFamilyId, recorded: u32) -> bool {
     recorded == renderer_version_for(family)
         || responses_audio_renderer_version(family) == Some(recorded)
+        || anthropic_messages::thinking_binding_renderer_version(family) == Some(recorded)
         || crate::persistent_reasoning::renderer_version(family) == Some(recorded)
         || earlier_renderer_versions(family)
             .iter()
@@ -762,8 +763,15 @@ pub fn resolve_frozen(
 /// last-assistant-only echo behind. v2 and v3 stay reproducible unless the particular attempt
 /// used the retired last-assistant echo mode.
 /// v5: omit unsupported root combinators from tool schemas with their own object parameters.
+///
+/// Fresh direct runs on Claude Opus 5.6 and Sonnet 5.6 freeze the capability-specific
+/// [`ANTHROPIC_THINKING_BINDING_RENDERER_VERSION`] instead; every other run keeps this version.
 pub const ANTHROPIC_RENDERER_VERSION: u32 =
     broca_protocol::anthropic_tool_schema::ROOT_COMBINATOR_RENDERER_VERSION;
+
+pub use anthropic_messages::{
+    binds_signed_thinking_model, ANTHROPIC_THINKING_BINDING_RENDERER_VERSION,
+};
 
 /// The original Anthropic ABI choice used by fixtures and historical config builders.
 /// Live catalog admission freezes the current version independently of fallback.

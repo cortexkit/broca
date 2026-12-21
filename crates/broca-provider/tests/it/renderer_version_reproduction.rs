@@ -471,9 +471,10 @@ fn only_declared_versions_are_reproduced() {
             family,
             WireFamilyId::OpenAiResponses | WireFamilyId::OpenAiResponsesChatgpt
         );
+        // Anthropic Messages declares a thinking-binding version right after its default.
         assert_eq!(
             reproduces_renderer_version(family, current + 1),
-            audio_version
+            audio_version || family == WireFamilyId::AnthropicMessages
         );
         // The two Responses families also declare a persistent-reasoning version after audio's.
         assert_eq!(

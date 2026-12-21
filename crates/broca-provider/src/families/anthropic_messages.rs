@@ -79,7 +79,9 @@ fn user_agent_headers(frozen: &FrozenRenderConfig) -> Vec<(String, String)> {
 /// Map Broca's frozen body shape onto shared header inputs. A required Claude Code
 /// system-identity lead selects the OAuth beta and x-app, even in token-free render
 /// tests. Interleaved thinking also requests reports of failed signed-block prefix
-/// checks, but never opts the body into prefix-mismatch enforcement.
+/// checks, but never opts the body into prefix-mismatch enforcement. A run frozen at
+/// [`ANTHROPIC_THINKING_BINDING_RENDERER_VERSION`] sends the thinking-binding beta on every
+/// request, also when it thinks only on later requests, so its headers stay the same.
 fn anthropic_header_policy(frozen: &FrozenRenderConfig) -> HeaderPolicy {
     let auth_kind = if matches!(
         frozen.system_prompt,
@@ -97,10 +99,93 @@ fn anthropic_header_policy(frozen: &FrozenRenderConfig) -> HeaderPolicy {
         auth_kind,
         Features {
             interleaved_thinking: thinking,
-            thinking_binding_controls: thinking,
+            thinking_binding_controls: thinking || binds_signed_thinking(frozen),
             fast_mode: frozen.speed.is_some(),
         },
     )
+}
+
+/// The Anthropic renderer version a fresh run on Claude Opus 5.6 or Sonnet 5.6 is frozen at
+/// when it reaches Anthropic directly, with a Claude sign-in or an Anthropic API key. It renders
+/// everything version 5 does and, on a request that sends earlier signed reasoning back, asks
+/// Anthropic to drop a signed block whose earlier context no longer matches its signature
+/// instead of refusing the request (`thinking.block_binding.prefix_mismatch_behavior:
+/// "drop_block"`). The default version stays 5, so every other run keeps its bytes, and an older
+/// build refuses to resume a run frozen here rather than send it without the binding.
+pub const ANTHROPIC_THINKING_BINDING_RENDERER_VERSION: u32 = 6;
+
+/// The capability-specific version [`super::reproduces_renderer_version`] accepts besides the
+/// family's default: [`ANTHROPIC_THINKING_BINDING_RENDERER_VERSION`] on Anthropic Messages.
+pub(crate) fn thinking_binding_renderer_version(family: crate::spec::WireFamilyId) -> Option<u32> {
+    (family == crate::spec::WireFamilyId::AnthropicMessages)
+        .then_some(ANTHROPIC_THINKING_BINDING_RENDERER_VERSION)
+}
+
+/// The wire models admission freezes at [`ANTHROPIC_THINKING_BINDING_RENDERER_VERSION`]:
+/// exactly Claude Opus 5.6 and Claude Sonnet 5.6.
+pub fn binds_signed_thinking_model(wire_model_id: &str) -> bool {
+    matches!(wire_model_id, "claude-opus-5-6" | "claude-sonnet-5-6")
+}
+
+/// Whether requests rendered from `frozen` bind the signed reasoning they send back. The model
+/// is checked as well as the version, so no other model's request can change.
+fn binds_signed_thinking(frozen: &FrozenRenderConfig) -> bool {
+    frozen.family_id == crate::spec::WireFamilyId::AnthropicMessages
+        && frozen.renderer_version == ANTHROPIC_THINKING_BINDING_RENDERER_VERSION
+        && binds_signed_thinking_model(&frozen.wire_model_id)
+}
+
+/// Whether the assistant messages of an outgoing request hold signed reasoning: a `thinking`
+/// block with a nonempty `signature` or a `redacted_thinking` block with nonempty `data`. Only
+/// the messages as rendered count, after the reasoning the request leaves out was removed.
+fn sends_signed_reasoning(messages: &[Node<'_>]) -> bool {
+    let nonempty = |member: Option<NodeRef<'_, '_>>| {
+        member
+            .and_then(NodeRef::as_str)
+            .is_some_and(|text| !text.is_empty())
+    };
+    messages
+        .iter()
+        .filter(|message| message.get("role").and_then(NodeRef::as_str) == Some("assistant"))
+        .filter_map(content_of)
+        .flatten()
+        .any(|block| match block.get("type").and_then(NodeRef::as_str) {
+            Some("thinking") => nonempty(block.get("signature")),
+            Some("redacted_thinking") => nonempty(block.get("data")),
+            _ => false,
+        })
+}
+
+/// Ask Anthropic to drop, rather than refuse, a signed block whose earlier context changed. Only
+/// adaptive thinking takes the binding, and a binding the request already names is kept. A
+/// request without `thinking` is left alone: it sends no signed reasoning back either.
+fn bind_signed_thinking(rest: &mut Value) {
+    if let Some(Value::Object(thinking)) = rest.get_mut("thinking") {
+        if thinking.get("type").and_then(Value::as_str) == Some("adaptive")
+            && !thinking.contains_key("block_binding")
+        {
+            thinking.insert(
+                "block_binding".into(),
+                json!({ "prefix_mismatch_behavior": "drop_block" }),
+            );
+        }
+    }
+}
+
+/// The persona's `anthropic-beta` value for a request body. A run that binds signed reasoning
+/// names the thinking-binding beta on every request, so the list does not change on the first
+/// request that sends reasoning back; the selectors keep a beta they already list only once.
+fn persona_betas(frozen: &FrozenRenderConfig, persona: &ClaudeCodePersona, body: &Value) -> String {
+    let host: &[&str] = if binds_signed_thinking(frozen) {
+        &[cortexkit_anthropic_policy::THINKING_BINDING_BETA]
+    } else {
+        &[]
+    };
+    if persona.version == "2.1.280" {
+        persona_rules::select_legacy_betas(body, &frozen.wire_model_id, host)
+    } else {
+        persona_rules::select_betas(body, &frozen.wire_model_id, host)
+    }
 }
 
 fn anthropic_beta_header(frozen: &FrozenRenderConfig) -> Option<String> {
@@ -282,11 +367,7 @@ fn persona_endpoint(
         }
     }
     let legacy = persona.version == "2.1.280";
-    let betas = if legacy {
-        persona_rules::select_legacy_betas(&parsed, &frozen.wire_model_id, &[])
-    } else {
-        persona_rules::select_betas(&parsed, &frozen.wire_model_id, &[])
-    };
+    let betas = persona_betas(frozen, persona, &parsed);
     let mut headers = vec![("accept".to_string(), "application/json".to_string())];
     attach_auth(&mut headers, auth);
     headers.extend([
@@ -589,11 +670,7 @@ fn asks_for_input_transformations(frozen: &FrozenRenderConfig) -> bool {
     let betas = match persona(frozen) {
         Some(persona) => {
             let body = build_request_body(frozen, &CallOptions::new(Vec::new()));
-            Some(if persona.version == "2.1.280" {
-                persona_rules::select_legacy_betas(&body, &frozen.wire_model_id, &[])
-            } else {
-                persona_rules::select_betas(&body, &frozen.wire_model_id, &[])
-            })
+            Some(persona_betas(frozen, persona, &body))
         }
         None => anthropic_beta_header(frozen),
     };
@@ -947,6 +1024,9 @@ fn render_placed<R>(
         if let Some(effort) = top_level.or(effort.as_ref()) {
             rest["output_config"] = json!({ "effort": effort });
         }
+    }
+    if binds_signed_thinking(frozen) && sends_signed_reasoning(&messages) {
+        bind_signed_thinking(&mut rest);
     }
 
     let reduce_tool_schemas = frozen.renderer_version
