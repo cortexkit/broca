@@ -22,7 +22,7 @@ use broca_provider::policy::{ReasoningPolicy, SystemPromptPolicy};
 pub use broca_provider::service_tier::ServiceTier;
 use broca_provider::spec::{AuthKind, CapabilityFlag, ReasoningOptions};
 pub use broca_provider::variant::FrozenVariant;
-use broca_provider::variant::{freeze_variant, resolve_variant};
+use broca_provider::variant::{freeze_variant, resolve_variant, VariantRequest};
 use broca_provider::{live_provider_with_options, ProviderHttpClient, ProviderOptions};
 // Re-exported so a consumer (the module executor) can name the resolved family for the
 // (provider, auth-method) consistency guard without depending on broca-provider directly.
@@ -1326,6 +1326,7 @@ fn resolve_provider_inner(
             catalog.persistent_reasoning(provider_id, catalog_model_id),
             opts.variant,
         )?;
+        freeze_adaptive_thinking_default(&mut frozen, opts.variant)?;
         let resolved_base_url = frozen
             .base_url
             .clone()
@@ -1606,6 +1607,8 @@ fn resolve_provider_inner(
             &fallback_cap,
         );
     }
+    // The fallback plan inherits explicit choices, not the primary model's adaptive default.
+    freeze_adaptive_thinking_default(&mut frozen, opts.variant)?;
     if let Some(window) = episode_render.admitted_context_limit {
         frozen.bound_fallback_limits(None, Some(window));
     }
@@ -2090,6 +2093,39 @@ fn apply_default_effort(
             *frozen = with_default;
         }
     }
+}
+
+/// These models reject manual thinking. Replace the manual default only on fresh admission,
+/// after auth and variant resolution, and leave the provider to choose the effort.
+fn freeze_adaptive_thinking_default(
+    frozen: &mut FrozenRenderConfig,
+    requested: Option<&str>,
+) -> Result<(), ResolutionError> {
+    if requested.is_some()
+        || frozen.variant.is_some()
+        || frozen.family_id != WireFamilyId::AnthropicMessages
+        || !matches!(
+            frozen.wire_model_id.as_str(),
+            "claude-opus-5-6" | "claude-sonnet-5-6"
+        )
+        || !matches!(
+            frozen.reasoning,
+            ReasoningPolicy::AnthropicInterleaved { .. }
+        )
+    {
+        return Ok(());
+    }
+    freeze_variant(
+        frozen,
+        FrozenVariant {
+            name: "adaptive".into(),
+            request: VariantRequest::Anthropic {
+                thinking: Some(serde_json::json!({"type": "adaptive", "display": "summarized"})),
+                effort: None,
+            },
+        },
+    )
+    .map_err(ResolutionError::Config)
 }
 
 /// Admit a fresh variant on Google Code Assist, where a thinking level is rendered as a backend

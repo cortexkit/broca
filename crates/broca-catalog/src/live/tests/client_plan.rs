@@ -1,6 +1,213 @@
-//! Admission of a `client`-mode episode's refusal fallback plan.
+//! Anthropic episode resolution: frozen thinking and `client`-mode refusal fallback plans.
 
 use super::*;
+use serde_json::{json, Value};
+
+const ADAPTIVE_ONLY_MODELS: [&str; 2] = ["claude-opus-5-6", "claude-sonnet-5-6"];
+const EXPLICIT_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+fn with_thinking_catalog(default: Option<&str>, test: impl FnOnce()) {
+    let _catalog = crate::test_catalog_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut row = json!({
+        "existence": "present",
+        "capability.reasoning": true,
+        "capability.reasoning_options": [{"type": "effort", "values": EXPLICIT_EFFORTS}],
+        "wire.npm": {"value": "@ai-sdk/anthropic", "from": "fixture"},
+        "wire.api": {"value": "https://provider.invalid/v1", "from": "fixture"}
+    });
+    if let Some(effort) = default {
+        row["capability.reasoning_default"] = json!({"type": "effort", "value": effort});
+    }
+    let models: std::collections::BTreeMap<_, _> = ADAPTIVE_ONLY_MODELS
+        .into_iter()
+        .chain(["claude-opus-5"])
+        .map(|wire_model| (format!("anthropic/{wire_model}"), row.clone()))
+        .collect();
+    let response = serde_json::from_value(json!({
+        "source": "models.dev", "resolved_at_ms": 100, "catalog_version": 100,
+        "models": models, "withheld": [], "uncertain": [],
+    }))
+    .unwrap();
+    let cache = Arc::new(crate::CatalogCache::empty());
+    cache
+        .install_for_test(response, crate::CatalogSource::Fusiform)
+        .unwrap();
+    crate::install_global_catalog_cache(cache);
+    let catalog = crate::catalog().unwrap();
+    for wire_model in ADAPTIVE_ONLY_MODELS {
+        let (_, model) = catalog.model_for_serving("anthropic", wire_model).unwrap();
+        assert_eq!(model.reasoning_default_effort.as_deref(), default);
+    }
+    test();
+}
+
+fn resolve_thinking_episode(
+    wire_model: &str,
+    method: AuthMethod,
+    variant: Option<&str>,
+    recorded: Option<&FrozenRenderConfig>,
+) -> Result<ProviderResolution, ResolutionError> {
+    resolve_catalog_episode_with_client(
+        &format!("anthropic/{wire_model}"),
+        None,
+        &AuthMode::Secret("test-secret".to_owned()),
+        &ResolveOptions {
+            auth_method: Some(method),
+            claude_code_persona: Some(&test_persona()),
+            variant,
+            ..ResolveOptions::default()
+        },
+        broca_provider::build_provider_http_client(),
+        EpisodeRenderConfig {
+            recorded_config: recorded,
+            ..EpisodeRenderConfig::default()
+        },
+    )
+}
+
+fn assert_omitted_effort_uses_adaptive(wire_model: &str) {
+    let admitted = resolve_thinking_episode(wire_model, AuthMethod::Oauth, None, None).unwrap();
+    let bytes = admitted.provider.render_request(&anthropic_options());
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let thinking = json!({"type": "adaptive", "display": "summarized"});
+    assert_eq!(body["thinking"], thinking, "{wire_model}");
+    assert!(body.get("output_config").is_none(), "{wire_model}");
+    let blob = admitted.provider.render_config_blob();
+    assert_eq!(
+        blob["variant"],
+        json!({"name": "adaptive", "request": {"kind": "anthropic", "thinking": thinking}}),
+        "{wire_model}"
+    );
+
+    let recorded = serde_json::from_value(blob.clone()).unwrap();
+    let resumed =
+        resolve_thinking_episode(wire_model, AuthMethod::Oauth, None, Some(&recorded)).unwrap();
+    assert_eq!(resumed.provider.render_config_blob(), blob, "{wire_model}");
+    assert_eq!(
+        resumed.provider.render_request(&anthropic_options()),
+        bytes,
+        "{wire_model}"
+    );
+}
+
+#[test]
+fn claude_opus_56_oauth_omitted_effort_freezes_adaptive() {
+    for default in [None, Some("high")] {
+        with_thinking_catalog(default, || {
+            assert_omitted_effort_uses_adaptive("claude-opus-5-6");
+        });
+    }
+}
+
+#[test]
+fn claude_sonnet_56_oauth_omitted_effort_freezes_adaptive() {
+    for default in [None, Some("high")] {
+        with_thinking_catalog(default, || {
+            assert_omitted_effort_uses_adaptive("claude-sonnet-5-6");
+        });
+    }
+}
+
+#[test]
+fn claude_56_explicit_effort_still_uses_only_catalog_variants() {
+    with_thinking_catalog(Some("high"), || {
+        for wire_model in ADAPTIVE_ONLY_MODELS {
+            for effort in EXPLICIT_EFFORTS {
+                let resolved =
+                    resolve_thinking_episode(wire_model, AuthMethod::Oauth, Some(effort), None)
+                        .unwrap();
+                let bytes = resolved.provider.render_request(&anthropic_options());
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    body["thinking"],
+                    json!({"type": "adaptive", "display": "summarized"}),
+                    "{wire_model}/{effort}"
+                );
+                assert_eq!(
+                    body["output_config"],
+                    json!({"effort": effort}),
+                    "{wire_model}"
+                );
+            }
+            assert!(matches!(
+                resolve_thinking_episode(wire_model, AuthMethod::Oauth, Some("adaptive"), None),
+                Err(ResolutionError::VariantUnsupported(_))
+            ));
+        }
+    });
+}
+
+#[test]
+fn claude_56_api_key_omitted_effort_still_sends_no_thinking() {
+    with_thinking_catalog(Some("high"), || {
+        for wire_model in ADAPTIVE_ONLY_MODELS {
+            let resolved =
+                resolve_thinking_episode(wire_model, AuthMethod::ApiKey, None, None).unwrap();
+            let bytes = resolved.provider.render_request(&anthropic_options());
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(body.get("thinking").is_none(), "{wire_model}");
+            assert!(body.get("output_config").is_none(), "{wire_model}");
+            assert!(
+                resolved
+                    .provider
+                    .render_config_blob()
+                    .get("variant")
+                    .is_none(),
+                "{wire_model}"
+            );
+        }
+    });
+}
+
+#[test]
+fn claude_5_oauth_omitted_effort_still_sends_manual_thinking() {
+    with_thinking_catalog(Some("high"), || {
+        let resolved =
+            resolve_thinking_episode("claude-opus-5", AuthMethod::Oauth, None, None).unwrap();
+        let bytes = resolved.provider.render_request(&anthropic_options());
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 1024})
+        );
+        assert!(body.get("output_config").is_none());
+    });
+}
+
+#[test]
+fn claude_56_recorded_manual_thinking_resumes_with_the_same_bytes() {
+    use broca_provider::families::{anthropic_frozen_config, AnthropicMessages};
+
+    with_thinking_catalog(Some("high"), || {
+        for wire_model in ADAPTIVE_ONLY_MODELS {
+            let mut legacy = anthropic_frozen_config(wire_model);
+            legacy.claude_code_persona = Some(test_persona());
+            let opts = anthropic_options();
+            let legacy_bytes = AnthropicMessages.render(&legacy, &opts);
+            let body: Value = serde_json::from_slice(&legacy_bytes).unwrap();
+            assert_eq!(
+                body["thinking"],
+                json!({"type": "enabled", "budget_tokens": 1024}),
+                "{wire_model}"
+            );
+            assert!(body.get("output_config").is_none(), "{wire_model}");
+            let blob = serde_json::to_value(&legacy).unwrap();
+            assert!(blob.get("variant").is_none(), "{wire_model}");
+            let recorded = serde_json::from_value(blob.clone()).unwrap();
+            let resumed =
+                resolve_thinking_episode(wire_model, AuthMethod::Oauth, None, Some(&recorded))
+                    .unwrap();
+            assert_eq!(resumed.provider.render_config_blob(), blob, "{wire_model}");
+            assert_eq!(
+                resumed.provider.render_request(&opts),
+                legacy_bytes,
+                "{wire_model}"
+            );
+        }
+    });
+}
 
 /// A fresh episode resolved as [`resolve_with_refusal_fallback`] does, asking for a
 /// `client`-mode plan when `client` is set.
