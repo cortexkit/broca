@@ -141,6 +141,52 @@ async fn an_upgrade_discards_older_reasoning_once_even_if_an_old_reply_signed_af
 }
 
 #[tokio::test]
+async fn restart_spend_record_does_not_reset_the_signed_floor() {
+    let opus = route(OPUS, 4);
+    let first = send("r1", route(FABLE, 4), None, vec![signed("old", false)]).await;
+    let second = send(
+        "r2",
+        opus.clone(),
+        Some(start(first)),
+        vec![signed("new", false)],
+    )
+    .await;
+    let mut prior = start(second);
+    let mut cut = prior
+        .records
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            Record::Attempt(a) if a.run_id == "r2" => Some(a.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(cut.signed_floor.take().is_some());
+    cut.tools_digest = None;
+    cut.system_digest = None;
+    cut.outcome = "sealed_in_flight".into();
+    cut.step_id += 1;
+    let end = prior
+        .records
+        .iter()
+        .rposition(|r| matches!(r, Record::RunEnd(_)))
+        .unwrap();
+    prior.records.insert(end, Record::Attempt(cut));
+    let next = send(
+        "r3",
+        opus.clone(),
+        Some(prior),
+        vec![signed("after", false)],
+    )
+    .await;
+    let request = &next.outcome.requests[0];
+    assert_eq!(request.render_episodes.signed_floor, Some(3));
+    let wire = body(&opus.1, request);
+    assert!(!wire.contains("signature-old"));
+    assert!(wire.contains("signature-new"));
+}
+
+#[tokio::test]
 async fn switching_models_and_back_drops_at_the_boundary_and_then_keeps_new_signers() {
     let opus = route(OPUS, 4);
     let fable = route(FABLE, 4);
