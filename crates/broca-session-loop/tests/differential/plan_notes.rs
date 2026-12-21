@@ -598,3 +598,6 @@ mod preserved_reasoning_fact;
 
 #[path = "plan_notes/view_binding.rs"]
 mod view_binding;
+
+#[path = "plan_notes/binding_transition.rs"]
+mod binding_transition;

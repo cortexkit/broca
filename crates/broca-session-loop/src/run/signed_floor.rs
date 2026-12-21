@@ -603,6 +603,22 @@ fn route_changed(
         || old["reasoning"]["last_turn_only"] != config["reasoning"]["last_turn_only"]
         || old["reasoning"]["cross_model"] != config["reasoning"]["cross_model"]
         || old["reasoning"]["echo_scope"] != config["reasoning"]["echo_scope"]
+        || starts_binding(old_model, old, model, config)
+}
+
+/// Whether compaction views treat signed reasoning as bound to the history before it under the
+/// new config but didn't under the old one, as when the catalog starts stating the model's
+/// preserved-reasoning fact. A view applied under the old rules may have edited the history
+/// before a reply whose signature is still sent, and the new rules refuse that view on every
+/// request until the cut passes the reply.
+fn starts_binding(
+    old_model: &ModelHandle,
+    old: &Value,
+    model: &ModelHandle,
+    config: &Value,
+) -> bool {
+    use broca_core::compaction_v2::conditions::binds_reasoning;
+    !binds_reasoning(&old_model.model_id, old) && binds_reasoning(&model.model_id, config)
 }
 
 fn changes_effort_at(history: &RenderHistory, ordinal: u64) -> bool {
