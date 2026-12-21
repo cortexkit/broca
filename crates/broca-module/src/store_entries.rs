@@ -406,6 +406,7 @@ fn applied_answer(state: &State) -> Result<Box<RawValue>, Refusal> {
 
 pub(crate) mod move_list;
 mod page;
+mod tool_results;
 
 /// How many entries a byte-capped `session.entries` read with no count limit reads first; each
 /// further read takes four times as many (see `serve_compaction`). Small in tests, so a short
@@ -611,6 +612,9 @@ pub async fn entries_page<B: SessionBackend>(
         _ => Ok(Vec::new()),
     }
     .map_err(|error| format!("{error:?}"))?;
+    let stored = tool_results::join(session, stored)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
     let entries = stored.iter().map(project).collect::<Result<Vec<_>, _>>()?;
     let head = entries_head(session, len, entries.last()).await?;
     Ok(broca_core::compaction_v2::views::page(
