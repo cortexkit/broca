@@ -213,8 +213,8 @@ pub trait Writer {
         }
         Ok(removals)
     }
-    /// The newest model attempt and the run/config/apply/revert boundaries after it, oldest
-    /// first. A run from an older renderer also bounds the walk when no later attempt exists.
+    /// The newest attempt with render evidence and the run/config/apply/revert boundaries
+    /// after it, oldest first. An older renderer also bounds the walk.
     async fn cut_records(&self) -> Result<Vec<Record>, SessionError> {
         Err(SessionError::NotInMemory)
     }
@@ -539,7 +539,7 @@ impl<B: SessionBackend> Writer for Session<B> {
     async fn cut_records(&self) -> Result<Vec<Record>, SessionError> {
         let records = self
             .ledger_tail_until(|record| {
-                is_cut_attempt(record)
+                is_floor_anchor(record)
                     || matches!(record, Record::RunStart(start) if start.renderer_version < 4 && self.operations.run.as_ref().is_none_or(|run| run.run_id != start.run_id))
             })
             .await?;
@@ -966,13 +966,20 @@ pub fn is_cut_attempt(record: &Record) -> bool {
     matches!(record, Record::Attempt(attempt) if attempt.is_cut())
 }
 
+// A restart's sealed_in_flight attempt records spend, not the request's signed floor
+// (see cut_attempt_record). Its missing floor is not evidence that no floor applied.
+// Keep walking across it so replay also sees any intervening configuration changes.
+fn is_floor_anchor(record: &Record) -> bool {
+    matches!(record, Record::Attempt(a) if a.is_cut() && a.outcome != "sealed_in_flight")
+}
+
 fn is_cut_record(record: &Record) -> bool {
-    matches!(
-        record,
-        Record::Attempt(_)
-            | Record::RunStart(_)
-            | Record::ConfigRefrozen(_)
-            | Record::RefreshApplied(_)
-            | Record::TranscriptReverted(_)
-    )
+    is_floor_anchor(record)
+        || matches!(
+            record,
+            Record::RunStart(_)
+                | Record::ConfigRefrozen(_)
+                | Record::RefreshApplied(_)
+                | Record::TranscriptReverted(_)
+        )
 }
