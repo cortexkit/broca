@@ -3911,16 +3911,24 @@ fn the_shared_chatgpt_policy_agrees_with_the_transport_on_every_status() {
 #[tokio::test]
 async fn kimi_chat_weekly_429_with_rate_limit_type_is_not_retried() {
     let body = br#"{"error":{"message":"You've reached your weekly (7-day) usage limit. Your quota will reset when the current 7-day window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/settings/subscription?tab=quota","type":"rate_limit_error"}}"#;
-    assert_kimi_weekly_usage_limit_429(WireFamilyId::OpenAiChat, body).await;
+    assert_kimi_usage_limit_429(WireFamilyId::OpenAiChat, body, "seven_day").await;
 }
 
 #[tokio::test]
 async fn kimi_anthropic_weekly_429_with_error_code_is_not_retried() {
     let body = br#"{"type":"error","error":{"message":"You've reached your weekly (7-day) usage limit. Your quota will reset when the current 7-day window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/settings/subscription?tab=quota","type":"permission_error","code":"rate_limit_exceeded"}}"#;
-    assert_kimi_weekly_usage_limit_429(WireFamilyId::AnthropicMessages, body).await;
+    assert_kimi_usage_limit_429(WireFamilyId::AnthropicMessages, body, "seven_day").await;
 }
 
-async fn assert_kimi_weekly_usage_limit_429(family: WireFamilyId, body: &'static [u8]) {
+#[tokio::test]
+async fn kimi_monthly_429_does_not_retry_or_invent_a_reset() {
+    let body = br#"{"error":{"message":"You've reached your monthly usage limit for this billing cycle. Your quota will reset in the next cycle. To continue now, purchase extra usage or upgrade your plan","type":"rate_limit_error"}}"#;
+    for family in [WireFamilyId::OpenAiChat, WireFamilyId::AnthropicMessages] {
+        assert_kimi_usage_limit_429(family, body, "monthly").await;
+    }
+}
+
+async fn assert_kimi_usage_limit_429(family: WireFamilyId, body: &'static [u8], window: &str) {
     let server = ScriptedServer::start(vec![ScriptResponse::Http {
         status: 429,
         headers: vec![("Retry-After", "30")],
@@ -3944,7 +3952,7 @@ async fn assert_kimi_weekly_usage_limit_429(family: WireFamilyId, body: &'static
     assert_eq!(error.retry_after_secs, None);
     assert_eq!(error.resets_at_ms, None);
     assert_eq!(error.resets_at_source, None);
-    assert_eq!(error.limit_window.as_deref(), Some("seven_day"));
+    assert_eq!(error.limit_window.as_deref(), Some(window));
     let observation = events
         .iter()
         .find_map(|event| match event {
@@ -3955,9 +3963,11 @@ async fn assert_kimi_weekly_usage_limit_429(family: WireFamilyId, body: &'static
         })
         .expect("the refused attempt still reports an account wall");
     assert_eq!(
-        observation.limit_window, None,
-        "no new routing continuation"
+        observation.limit_window.as_deref(),
+        (window == "monthly").then_some("monthly")
     );
+    assert_eq!(observation.resets_at_ms, None);
+    assert_eq!(observation.resets_at_source, None);
     assert_eq!(server.request_bodies().len(), 1);
     assert!(waits.lock().unwrap().is_empty());
 }

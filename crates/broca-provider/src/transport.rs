@@ -4986,9 +4986,8 @@ fn classify_attempt_account_limit(
     if error.provider_code.as_deref() == Some(GOOGLE_TOS_VIOLATION) {
         return (error, None);
     }
-    if let Some(error) = kimi::usage_wall(context.family, status, body, &error) {
-        // Kimi's named window is display-only, not an offer to continue on another account.
-        return (error, None);
+    if let Some(wall) = kimi::usage_wall(context.family, status, body, &error) {
+        return wall;
     }
     let mut error = classify_other_account_limit(context, status, headers, body, now, error);
     // Keep the attempt's original routing window while serving OpenCode Go's labels in the
