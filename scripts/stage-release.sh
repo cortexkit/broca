@@ -750,6 +750,33 @@ printf '%s  %s  %s\n' "$STAGED_SHA" "$(basename "$STAGED")" "$(date -u +%Y%m%dT%
 chmod 600 "$CURRENT.tmp"
 mv -f "$CURRENT.tmp" "$CURRENT"
 
+# Declare the exact path and the revision stamped at build time only after staging verifies.
+# Rename a uniquely created sibling over the declaration so even a stale symlink is replaced,
+# not followed, and readers never see a partially written declaration.
+python3 - "$STAGED" "$CK_BUILD_REV" <<'PY'
+import os
+import re
+import sys
+import tempfile
+
+stage, revision = sys.argv[1:]
+if not os.path.isabs(stage):
+    stage = os.path.join(os.getcwd(), stage)
+if "\n" in stage or "\r" in stage:
+    sys.exit("stage-release: cannot declare a staged path containing a line break")
+if not re.fullmatch(r"[0-9a-f]{40}", revision):
+    sys.exit("stage-release: cannot declare a revision that is not a full lowercase Git SHA-1")
+
+fd, pending = tempfile.mkstemp(dir=os.path.dirname(stage), prefix=".ck-broca-declaration.")
+try:
+    with os.fdopen(fd, "wb") as output:
+        output.write(os.fsencode(f"stage={stage}\nrevision={revision}\n"))
+    os.replace(pending, stage + ".declared.current")
+except BaseException:
+    os.unlink(pending)
+    raise
+PY
+
 echo "== staged"
 echo "   path    $STAGED"
 echo "   features ${FEATURES:-none}"

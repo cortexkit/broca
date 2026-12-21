@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Deployment clients are built, published, placed and verified with the module."""
+from contextlib import contextmanager
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -27,11 +30,13 @@ deploy = load_suite("client_deploy_fixture", "test-deploy.py")
 
 
 class StageClientsTests(unittest.TestCase):
-    def test_stage_builds_and_publishes_module_and_session_signed_binaries_sidecar_first(self):
+    @contextmanager
+    def stage_fixture(self, *, host="Darwin", stale=None, fail_readback=False):
         with tempfile.TemporaryDirectory(prefix="release clients ") as directory:
             root = Path(directory)
-            scripts = root / "scripts"
-            scripts.mkdir()
+            repo = root / "repo"
+            scripts = repo / "scripts"
+            scripts.mkdir(parents=True)
             for name in ("stage-release.sh", "dsym.sh", "feature-floor.sh", "running-image.sh", "signing-posture.sh", "nonshipping-markers.sh"):
                 shutil.copy2(ROOT / "scripts" / name, scripts / name)
             (scripts / "lib").mkdir()
@@ -47,24 +52,17 @@ class StageClientsTests(unittest.TestCase):
             script.write_text(rewritten)
             (scripts / "prune-staging.sh").write_text("#!/bin/sh\nexit 0\n")
             (scripts / "prune-staging.sh").chmod(0o755)
-            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.0.2"\n')
-            (root / "Cargo.lock").write_text("locked dependencies\n")
+            (repo / "Cargo.toml").write_text('[workspace.package]\nversion = "0.0.2"\n')
+            (repo / "Cargo.lock").write_text("locked dependencies\n")
             tools = root / "tools"
             tools.mkdir()
             log = root / "publish.log"
             stubs = {
-                "git": '''#!/bin/sh
-case "$1" in
- status) exit 0 ;;
- describe) echo v0.0.2 ;;
- rev-parse) echo deadbeef ;;
- *) exit 1 ;;
-esac
-''',
                 "python3": '''#!/bin/sh
 case "$1" in
  *check-path-deps.py) exit 0 ;;
  *cargo-watchdog.py) while [ "$1" != -- ]; do shift; done; shift; exec "$@" ;;
+ -) exec "$REAL_PYTHON" "$@" ;;
  *) exit 1 ;;
 esac
 ''',
@@ -78,8 +76,8 @@ for name in ck-broca broca-session; do
  chmod 755 "$target/$name"
 done
 ''',
-                "uname": "#!/bin/sh\necho Darwin\n",
-                "file": '#!/bin/sh\necho "Mach-O 64-bit executable arm64"\n',
+                "uname": f"#!/bin/sh\necho {host}\n",
+                "file": '#!/bin/sh\necho "ELF 64-bit LSB executable, ARM aarch64"\n',
                 "dsymutil": '#!/bin/sh\nmkdir -p "$3/Contents/Resources/DWARF"\necho symbols > "$3/Contents/Resources/DWARF/ck-broca"\n',
                 "strip": "#!/bin/sh\nexit 0\n",
                 "dwarfdump": '#!/bin/sh\nprintf "UUID: 11111111-2222-3333-4444-555555555555 (arm64) %s\\n" "$2"\n',
@@ -93,27 +91,67 @@ case "$target" in
 esac
 exec "$REAL_MV" "$@"
 ''',
+                "shasum": '''#!/bin/sh
+case "$FAIL_READBACK:$1:$2" in
+  1:-c:ck-broca.*.sha256.postsign) exit 1 ;;
+esac
+exec "$REAL_SHASUM" "$@"
+''',
             }
             for name, body in stubs.items():
                 (tools / name).write_text(body)
                 (tools / name).chmod(0o755)
+            home = root / "home"
+            home.mkdir()
             real_mv = shutil.which("mv")
-            assert real_mv is not None
-            env = dict(os.environ, HOME=str(root / "home"), PATH=f"{tools}:{os.environ['PATH']}",
-                       PUBLISH_LOG=str(log), CARGO_LOG=str(root / "cargo.log"), REAL_MV=real_mv,
+            real_shasum = shutil.which("shasum")
+            assert real_mv is not None and real_shasum is not None
+            env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+            env.update(HOME=str(home), PATH=f"{tools}:{os.environ['PATH']}", TMPDIR=str(root),
+                       GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       PUBLISH_LOG=str(log), CARGO_LOG=str(root / "cargo.log"),
+                       REAL_MV=real_mv, REAL_PYTHON=sys.executable,
+                       REAL_SHASUM=real_shasum, FAIL_READBACK=str(int(fail_readback)),
+                       BROCA_STATE_ROOT=str(root / "state"), BROCA_COMPARE_AGAINST=str(root / "no deployed binary"),
                        CARGO_TARGET_DIR=str(root / "custom target"))
-            result = subprocess.run(["bash", str(script)], cwd=root, env=env, text=True,
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repo, env=env, text=True).strip()
+
+            git("init", "-q", "--object-format=sha1", "--template=")
+            git("add", "--", "scripts", "Cargo.toml", "Cargo.lock")
+            git("-c", "user.name=Release fixture", "-c", "user.email=release@example.invalid",
+                "commit", "-qm", "release fixture")
+            git("tag", "v0.0.2")
+            revision = git("rev-parse", "HEAD")
+            artifact = home / ".local/share/cortexkit/staging" / f"ck-broca.{revision[:8]}"
+            declared = artifact.with_name(artifact.name + ".declared.current")
+            if stale:
+                declared.parent.mkdir(parents=True)
+                if stale == "symlink":
+                    outside = root / "outside"
+                    outside.mkdir()
+                    (outside / "sentinel").write_bytes(b"outside the seam\n")
+                    declared.symlink_to(outside, target_is_directory=True)
+                else:
+                    declared.write_bytes(b"stale declaration\n")
+            stale_inode = declared.lstat().st_ino if stale else None
+            result = subprocess.run(["bash", str(script)], cwd=repo, env=env, text=True,
                                     capture_output=True, timeout=60)
+            yield result, root, artifact, revision, stale_inode
+
+    def test_stage_builds_and_publishes_module_and_session_signed_binaries_sidecar_first(self):
+        with self.stage_fixture() as (result, root, artifact, revision, _):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             args = (root / "cargo.log").read_text()
             self.assertIn("-p broca-module-serve", args)
             self.assertNotIn("broca-run", args)
-            self.assertFalse((root / "target/release").exists())
-            seam = root / "home/.local/share/cortexkit/staging"
-            renames = log.read_text().splitlines()
+            self.assertFalse((root / "repo/target/release").exists())
+            seam = artifact.parent
+            renames = (root / "publish.log").read_text().splitlines()
             for name in ("ck-broca", "broca-session"):
                 self.assertIn(f"--bin {name}", args)
-                artifact = seam / f"{name}.deadbeef"
+                artifact = seam / f"{name}.{revision[:8]}"
                 self.assertTrue(artifact.is_file(), result.stdout)
                 self.assertEqual(gate.read_flags(artifact), "adhoc,runtime")
                 self.assertNotIn(b"entitlements=get-task-allow", artifact.read_bytes())
@@ -121,7 +159,34 @@ exec "$REAL_MV" "$@"
                                        cwd=seam, capture_output=True, text=True)
                 self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
                 self.assertLess(renames.index(str(artifact) + ".sha256.postsign"), renames.index(str(artifact)))
-                self.assertTrue((root / f"scratch/{name}.deadbeef.incoming").is_file())
+                self.assertTrue((root / "scratch" / (artifact.name + ".incoming")).is_file())
+
+    def test_stage_declares_the_exact_path_and_git_revision_replacing_stale_content(self):
+        for host, stale in (("Darwin", "file"), ("Linux", "symlink")):
+            with self.subTest(host=host, stale=stale), self.stage_fixture(host=host, stale=stale) as fixture:
+                result, root, artifact, revision, stale_inode = fixture
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(" ", str(artifact))
+                self.assertRegex(revision, r"\A[0-9a-f]{40}\Z")
+                declared = artifact.with_name(artifact.name + ".declared.current")
+                self.assertFalse(declared.is_symlink())
+                self.assertTrue(declared.is_file())
+                self.assertNotEqual(declared.stat().st_ino, stale_inode)
+                self.assertEqual(declared.read_bytes(), os.fsencode(f"stage={artifact}\nrevision={revision}\n"))
+                if stale == "symlink":
+                    outside = root / "outside"
+                    self.assertEqual(list(outside.iterdir()), [outside / "sentinel"])
+                    self.assertEqual((outside / "sentinel").read_bytes(), b"outside the seam\n")
+                digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+                legacy = (artifact.parent / "ck-broca.current").read_bytes()
+                self.assertRegex(legacy, os.fsencode(rf"\A{digest}  {re.escape(artifact.name)}  [0-9]{{8}}T[0-9]{{6}}Z\n\Z"))
+
+    def test_stage_does_not_declare_an_artifact_that_fails_readback(self):
+        with self.stage_fixture(fail_readback=True) as (result, _, artifact, _, _):
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("the sidecar is not readable by 'shasum -c'", result.stderr)
+            self.assertTrue(artifact.is_file(), "the readback must happen after publication")
+            self.assertFalse(os.path.lexists(str(artifact) + ".declared.current"))
 
 
 class ClientPlacementTests(gate.GateBase):
