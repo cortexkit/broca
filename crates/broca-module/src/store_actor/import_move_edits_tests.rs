@@ -9,6 +9,9 @@ use crate::executor::RunExecutor;
 use crate::store_entries::{serve_compaction, EntryAttribution};
 use crate::store_import::{MoveSetup, OmpAgentFolders};
 
+#[path = "import_split_render_tests.rs"]
+mod split_render;
+
 const READER: &str = "magic-context";
 const TYPE_OPENCODE: &str = "opencode2";
 type Actor = StoreActor<&'static MemoryBackend>;
