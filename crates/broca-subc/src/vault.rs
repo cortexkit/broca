@@ -825,8 +825,19 @@ impl VaultConnection for SubcConnection {
         route: &RouteHandle,
         body: Vec<u8>,
     ) -> Result<Vec<u8>, ConnError> {
-        SubcConnection::route_request_raw_with_deadline(self, route, body, VAULT_REPLY_TIMEOUT)
-            .await
+        self.route_request_frame_noted(route, body, VAULT_REPLY_TIMEOUT, None, || {})
+            .await?
+            .map_err(|frame| {
+                let mut rejection = crate::connection::decode_error_body(&frame.body);
+                // Only the daemon can attest that this exact request never reached the
+                // vault. A detail-bearing upgrade refusal has its own recovery budget.
+                // ErrorBody treats JSON null as absence, so check the wire object too.
+                rejection.daemon_pre_forward_reload = frame.header.flags.is_daemon_origin()
+                    && rejection.code() == subc_protocol::error_codes::MODULE_RELOADING
+                    && serde_json::from_slice::<serde_json::Value>(&frame.body)
+                        .is_ok_and(|body| body.is_object() && body.get("detail").is_none());
+                ConnError::Rejected(rejection)
+            })
     }
 
     async fn route_close(&self, route: &RouteHandle) -> Result<(), ConnError> {
@@ -1104,7 +1115,8 @@ impl VaultClient {
     }
 
     /// Send one request on the resolved route, retrying once only when the route
-    /// is proven not to have delivered the request (`unknown_channel` or a stale local handle).
+    /// is proven not to have delivered the request (stale handle, freed channel or a
+    /// daemon-authored pre-forward reload refusal).
     /// A transport failure after enqueue may have refreshed a credential and must not be replayed.
     ///
     /// `Ok` carries the vault's undecoded reply body: it means the vault answered, whatever the
@@ -1333,15 +1345,17 @@ fn decode_reply_json(body: &[u8]) -> Result<serde_json::Value, VaultError> {
 
 fn conn_error_is_retryable(error: &ConnError) -> bool {
     matches!(error, ConnError::StaleRouteHandle(_))
-        || matches!(error, ConnError::Rejected(message) if crate::rejection_is_unknown_channel(message))
+        || matches!(error, ConnError::Rejected(message) if crate::rejection_is_unknown_channel(message) || message.daemon_pre_forward_reload)
 }
 
-/// A second `unknown_channel` means the replacement route also disappeared during a
-/// module restart. Surface that exhausted recovery as transport/transient, not as a
-/// permanent protocol fault, so admission can retry after the module stabilizes.
+/// If the replacement route also refused before forwarding, stop here and report a
+/// transient failure rather than a permanent protocol fault.
 fn map_exhausted_conn_err(error: ConnError) -> VaultError {
     match error {
-        ConnError::Rejected(message) if crate::rejection_is_unknown_channel(&message) => {
+        ConnError::Rejected(message)
+            if crate::rejection_is_unknown_channel(&message)
+                || message.daemon_pre_forward_reload =>
+        {
             VaultError::Transport(format!("vault route remained unavailable: {message}"))
         }
         other => map_conn_err(other),
@@ -1679,6 +1693,11 @@ mod tests {
     #[derive(Clone, Copy)]
     enum StubReply {
         Answer,
+        Refusal {
+            daemon: bool,
+            body: &'static str,
+            repeat: bool,
+        },
         WithholdAndIgnorePing,
         WithholdAndPong,
     }
@@ -1834,6 +1853,7 @@ mod tests {
         .map_err(|error| format!("authenticate vault stub client: {error}"))?;
 
         let next_route = AtomicU16::new(10);
+        let mut original = None;
         while let Some(frame) = read_frame(&mut stream)
             .await
             .map_err(|error| format!("read vault stub frame: {error}"))?
@@ -1898,8 +1918,70 @@ mod tests {
                     .await?;
                 }
                 (channel, FrameType::Request) if channel != 0 => {
-                    requests.fetch_add(1, Ordering::SeqCst);
-                    if matches!(reply, StubReply::Answer) {
+                    let index = requests.fetch_add(1, Ordering::SeqCst);
+                    if let StubReply::Refusal {
+                        daemon,
+                        body,
+                        repeat,
+                    } = reply
+                    {
+                        assert_eq!(
+                            usize::from(channel),
+                            10 + index,
+                            "retry must use a fresh route"
+                        );
+                        let input: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+                        assert_eq!(
+                            original.get_or_insert_with(|| frame.body.clone()),
+                            &frame.body
+                        );
+                        assert_eq!(input["method"], "credential.get");
+                        assert_eq!(input["params"]["force_refresh"], true);
+                        if index == 0 || repeat {
+                            let flags = Flags::new(false, Priority::Interactive, false);
+                            let rejection = Frame::build(
+                                FrameType::Error,
+                                if daemon {
+                                    flags.with_daemon_origin()
+                                } else {
+                                    flags
+                                },
+                                channel,
+                                frame.header.epoch,
+                                frame.header.corr,
+                                body.as_bytes().to_vec(),
+                            )
+                            .unwrap();
+                            write_frame(&mut stream, &rejection)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            continue;
+                        }
+                    }
+                    if matches!(reply, StubReply::Answer | StubReply::Refusal { .. }) {
+                        // Even a flagged refusal cannot justify retrying another request.
+                        if matches!(reply, StubReply::Refusal { .. }) {
+                            for (ch, epoch, corr) in [
+                                (channel + 1, frame.header.epoch, frame.header.corr),
+                                (channel, frame.header.epoch + 1, frame.header.corr),
+                                (channel, frame.header.epoch, frame.header.corr + 1),
+                            ] {
+                                let wrong = Frame::build(
+                                    FrameType::Error,
+                                    Flags::new(false, Priority::Interactive, false)
+                                        .with_daemon_origin(),
+                                    ch,
+                                    epoch,
+                                    corr,
+                                    br#"{"code":"module_reloading","message":"unavailable"}"#
+                                        .to_vec(),
+                                )
+                                .unwrap();
+                                write_frame(&mut stream, &wrong)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                            }
+                        }
                         write_stub_response(
                             &mut stream,
                             &frame,
@@ -2035,6 +2117,66 @@ mod tests {
         })
         .await
         .expect("best-effort route close should run promptly");
+    }
+
+    #[tokio::test]
+    async fn vault_handoff_requires_a_daemon_pre_forward_refusal() {
+        const RELOAD: &str = r#"{"code":"module_reloading","message":"unavailable"}"#;
+        for (daemon, body, repeat, expected) in [
+            (false, RELOAD, false, 1),
+            (
+                true,
+                r#"{"code":"backend_error","message":"flow-control window closed"}"#,
+                false,
+                1,
+            ),
+            (
+                true,
+                r#"{"code":"module_reloading","message":"unavailable","detail":{"reason":"other"}}"#,
+                false,
+                1,
+            ),
+            (
+                true,
+                r#"{"code":"module_reloading","message":"unavailable","detail":null}"#,
+                false,
+                1,
+            ),
+            (true, "module_reloading", false, 1),
+            (true, RELOAD, false, 2),
+            (true, RELOAD, true, 2),
+        ] {
+            let stub = VaultTcpStub::start(StubReply::Refusal {
+                daemon,
+                body,
+                repeat,
+            })
+            .await;
+            let conn = SubcConnection::connect_with_probe_timeout(
+                &stub.connection_file,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            let client = test_client(Arc::new(conn), RouteState::Empty);
+            let reply = client.get("test-handle", None, true).await;
+            stub.assert_healthy();
+            assert_eq!(
+                stub.request_count(),
+                expected,
+                "daemon={daemon}, body={body}"
+            );
+            assert_eq!(stub.route_open_count(), expected);
+            assert_eq!(stub.accept_count(), 1);
+            if repeat {
+                assert!(matches!(reply.result, Err(VaultError::Transport(_))));
+                assert!(matches!(*client.route.lock().unwrap(), RouteState::Empty));
+            } else if expected == 2 {
+                assert!(reply.vault_replied && reply.result.is_ok());
+            } else {
+                assert!(matches!(reply.result, Err(VaultError::Protocol(_))));
+            }
+        }
     }
 
     #[tokio::test]

@@ -143,6 +143,7 @@ pub struct ModuleHealthSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RejectedMessage {
+    pub(crate) daemon_pre_forward_reload: bool,
     code: Option<String>,
     message: String,
     text: String,
@@ -161,6 +162,7 @@ impl RejectedMessage {
     pub(crate) fn structured(code: String, message: String) -> Self {
         let text = format!("{code} — {message}");
         Self {
+            daemon_pre_forward_reload: false,
             code: Some(code),
             message,
             text,
@@ -203,6 +205,7 @@ impl RejectedMessage {
 impl From<String> for RejectedMessage {
     fn from(text: String) -> Self {
         Self {
+            daemon_pre_forward_reload: false,
             code: None,
             message: text.clone(),
             text,
@@ -2275,6 +2278,20 @@ impl SubcConnection {
         hold: Option<&broca_core::tool_plane::HeldReleaseGuard>,
         dispatched: F,
     ) -> ConnResult<Result<Vec<u8>, Vec<u8>>> {
+        self.route_request_frame_noted(route, body, deadline, hold, dispatched)
+            .await
+            .map(|result| result.map_err(|frame| frame.body))
+    }
+
+    /// Keep the matched ERROR header for consumers that need proof of daemon origin.
+    pub(crate) async fn route_request_frame_noted<F: FnOnce() + Send>(
+        &self,
+        route: &RouteHandle,
+        body: Vec<u8>,
+        deadline: Duration,
+        hold: Option<&broca_core::tool_plane::HeldReleaseGuard>,
+        dispatched: F,
+    ) -> ConnResult<Result<Vec<u8>, Frame>> {
         let corr = self.next_corr();
         let (runtime, _registration, mut rx) =
             self.register_route(route, (route.channel, route.epoch, corr))?;
@@ -2309,7 +2326,7 @@ impl SubcConnection {
                 .await?;
             match terminal.header.ty {
                 FrameType::Response => Ok(Ok(terminal.body)),
-                FrameType::Error => Ok(Err(terminal.body)),
+                FrameType::Error => Ok(Err(terminal)),
                 ty => Err(ConnError::Protocol(format!(
                     "unexpected route response frame {ty:?}"
                 ))),
