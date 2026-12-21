@@ -97,3 +97,44 @@ fn a_turn_spans_no_more_rows_than_it_made_calls() {
     assert_eq!(result_rows(&call, &rows), 2);
     assert_eq!(pairs(&call, &rows[..2]), [(1, 0, 0), (2, 1, 0)]);
 }
+
+#[test]
+fn the_common_path_shortcut_counts_as_feeding_every_row_does() {
+    let fed = |assistant: &Message, rows: &[Message]| {
+        let mut turn = TurnRows::new(assistant);
+        for row in rows {
+            if !turn.accept(row) || !turn.wants_more() {
+                break;
+            }
+        }
+        turn.rows()
+    };
+    let user = Message::new(Role::User, vec![ContentBlock::Text { text: "u".into() }]);
+    let cases: Vec<(Message, Vec<Message>)> = vec![
+        (assistant(&["a", "b"]), vec![]),
+        (assistant(&["a", "b"]), vec![user.clone()]),
+        (assistant(&["a", "b"]), vec![tool(&["b"])]),
+        (assistant(&["a", "b"]), vec![tool(&["b"]), user.clone()]),
+        (
+            assistant(&["a", "b"]),
+            vec![tool(&["b", "a"]), tool(&["a"])],
+        ),
+        (
+            assistant(&["a", "b"]),
+            vec![tool(&["b", "x"]), tool(&["a"])],
+        ),
+        (assistant(&["a", "b"]), vec![tool(&["b"]), tool(&["a"])]),
+        (
+            assistant(&["a", "b", "c"]),
+            vec![tool(&["b"]), tool(&["c", "a"])],
+        ),
+        (
+            assistant(&[]),
+            vec![Message::new(Role::Tool, Vec::new()), tool(&["a"])],
+        ),
+        (assistant(&[]), vec![tool(&["a"]), tool(&["a"])]),
+    ];
+    for (call, rows) in cases {
+        assert_eq!(result_rows(&call, &rows), fed(&call, &rows), "{rows:?}");
+    }
+}

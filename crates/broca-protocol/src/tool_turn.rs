@@ -119,6 +119,20 @@ impl TurnRows {
 /// How many of `following`, the rows after `assistant` in order, hold the results of its tool
 /// calls: none when the first is not a tool row, one for a turn whose results share a row.
 pub fn result_rows(assistant: &Message, following: &[Message]) -> usize {
+    let Some(first) = following.first().filter(|first| first.role == Role::Tool) else {
+        return 0;
+    };
+    // The usual turn: no tool row after the first, or a first row with at least as many blocks
+    // as calls, which either answers every call or isn't wholly the turn's. Neither spans
+    // further, so neither needs the pending calls counted.
+    let calls = assistant
+        .content
+        .iter()
+        .filter(|block| matches!(block, ContentBlock::ToolCall(_)))
+        .count();
+    if following.get(1).is_none_or(|next| next.role != Role::Tool) || first.content.len() >= calls {
+        return 1;
+    }
     let mut turn = TurnRows::new(assistant);
     for row in following {
         if !turn.accept(row) || !turn.wants_more() {

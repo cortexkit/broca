@@ -475,6 +475,32 @@ async fn omp_split_results_map_install_and_render_on_their_own_rows() {
     };
     assert_eq!(installed.checksum, edit.checksum.to_string());
     assert!(actor.session.operations.view_applied.is_some());
+    // A read by part number serves each split turn as the whole read does after the install.
+    let full_after = crate::store_entries::entries_page(&actor.session, &read)
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(full_after, entries);
+    let tags: Vec<u64> = [&full_after[1], &full_after[4]]
+        .iter()
+        .flat_map(|entry| entry.parts.iter().filter_map(|part| part.tag))
+        .collect();
+    assert_eq!(tags.len(), 6, "{tags:?}");
+    for tag in tags {
+        let by_tag = crate::store_entries::entries_page(
+            &actor.session,
+            &ReadRequest::new(Select::Tags { tags: vec![tag] }, Detail::Full),
+        )
+        .await
+        .unwrap()
+        .entries;
+        let whole: Vec<_> = full_after
+            .iter()
+            .filter(|entry| entry.parts.iter().any(|part| part.tag == Some(tag)))
+            .cloned()
+            .collect();
+        assert_eq!(by_tag, whole, "tag {tag}");
+    }
     let after_install = actor.session.entries(1, ROWS).await.unwrap();
     assert_eq!(
         after_install
@@ -703,5 +729,224 @@ async fn omp_split_results_map_install_and_render_on_their_own_rows() {
         let mut bytes = serde_json::to_vec_pretty(&evidence).unwrap();
         bytes.push(b'\n');
         fs::write(dir.join("evidence.json"), bytes).unwrap();
+    }
+}
+
+/// The split import with `view` installed: its backend, the install's outcome, the session the
+/// actor held, and the media its runs render with.
+async fn installed(
+    view: &View,
+) -> (
+    &'static MemoryBackend,
+    StoreOutcome,
+    Session<&'static MemoryBackend>,
+    crate::store_media::RunMedia,
+) {
+    let backend: &'static MemoryBackend = Box::leak(Box::default());
+    let (source, params) = split_omp_source();
+    let mut actor = StoreActor::new(
+        bind(),
+        create(backend).await.unwrap(),
+        Arc::new(MoveExecutor),
+        Box::<MemoryParts>::default(),
+    )
+    .with_import_staging(Arc::new(
+        crate::store_import_stage::MemoryImportStaging::new(backend, deployment()),
+    ))
+    .with_readers(Arc::new(move || backend));
+    imported(actor.store_command(source.import(params)).await.0);
+    let (outcome, retire) = actor.store_command(install_view(view)).await;
+    assert!(!retire);
+    actor.media_current_now().await;
+    let media = actor.media.for_run();
+    (backend, outcome, actor.into_session(), media)
+}
+
+/// A view that cuts through `through` and replaces a's output.
+fn cut_and_edit(through: &str) -> View {
+    let edit = replacement(&json!(CORRECTED_A));
+    let mut edits = vec![(
+        1,
+        EditOp::Cut {
+            through: through.into(),
+        },
+    )];
+    edits.extend(edit.edits.into_iter().map(|edit| (1, edit.op)));
+    view_of(1, edits)
+}
+
+/// Checks a session-loop request's prompt: each split result in its own row at its own ordinal,
+/// every call answered once, a's result `a`, b's and c's images exact. Returns the request body.
+fn check_request(media: &crate::store_media::RunMedia, prompt: &[Message], a: &str) -> Value {
+    assert_eq!(
+        tool_rows(prompt),
+        vec![
+            (2, vec!["b".to_owned()]),
+            (3, vec!["a".to_owned()]),
+            (5, vec!["d".to_owned()]),
+            (6, vec!["c".to_owned()]),
+        ]
+    );
+    let body = request_body(media, prompt);
+    let results = wire_results(&body, &["b", "a", "d", "c"]);
+    assert_a_result(results["a"], a);
+    let c = results["c"]["content"].as_array().unwrap();
+    assert_eq!(c.len(), 2, "{body}");
+    assert!(c[0]["text"].as_str().unwrap().ends_with("Result for c."));
+    assert_eq!(c[1], png_block());
+    let d = &results["d"]["content"];
+    assert!(d.to_string().contains("Result for d."), "{body}");
+    body
+}
+
+/// The first session-loop requests on the imported session after install, warm and after a
+/// cold reopen: with an edit of a only, and with a cut before the split turn's assistant
+/// message. A cut inside the result group is refused at install; the test records why.
+#[tokio::test]
+async fn first_session_loop_requests_after_install_keep_split_rows() {
+    let mut evidence = serde_json::Map::new();
+    for (name, view, window) in [
+        ("edit", replacement(&json!(CORRECTED_A)), 1),
+        ("cut_before_assistant", cut_and_edit("f1000001"), 2),
+    ] {
+        let (backend, outcome, mut session, media) = installed(&view).await;
+        assert!(
+            matches!(outcome, StoreOutcome::ViewInstalled(_)),
+            "{name}: {outcome:?}"
+        );
+        assert_eq!(Writer::conversation(&session).window_start(), window);
+        let mut parts = MemoryParts::default();
+        let compactor = Compactor::default();
+        let warm = run_once(
+            &mut session,
+            &mut parts,
+            &compactor,
+            ("r1", "m"),
+            "Next question.",
+        )
+        .await;
+        let warm_body = check_request(&media, &warm.prompt, EDITED);
+        let asked = warm_body.to_string().contains("Synthetic question.");
+        assert_eq!(asked, window == 1, "{name}: {warm_body}");
+        drop(session);
+        let mut session = load(backend).await.unwrap();
+        assert_eq!(Writer::conversation(&session).window_start(), window);
+        let cold = run_once(
+            &mut session,
+            &mut parts,
+            &compactor,
+            ("r2", "m"),
+            "Another question.",
+        )
+        .await;
+        let cold_body = check_request(&media, &cold.prompt, EDITED);
+        evidence.insert(
+            name.into(),
+            json!({"view":view.edits, "warm":warm_body, "cold_reopen":cold_body}),
+        );
+    }
+
+    // A cut through b's row, inside the split result group, leaves a's row first, with its call
+    // cut away.
+    let read = ReadRequest::new(
+        Select::After {
+            after_ordinal: None,
+            limit: None,
+        },
+        Detail::Full,
+    );
+    let cut_only = view_of(
+        1,
+        vec![(
+            1,
+            EditOp::Cut {
+                through: "f1000003".into(),
+            },
+        )],
+    );
+    // With a's edit, the cut drops the entry the edit names, and the view library refuses the
+    // pair; the install writes nothing.
+    let inside_edit = cut_and_edit("f1000003");
+    let (_, outcome, session, _) = installed(&inside_edit).await;
+    let StoreOutcome::Refused(refusal) = &outcome else {
+        panic!("cut inside with an edit: {outcome:?}");
+    };
+    assert_eq!(refusal.code, "invalid_params");
+    assert_eq!(Writer::conversation(&session).window_start(), 1);
+    assert!(session.operations.view_applied.is_none());
+    assert!(session.operations.move_cut.is_none());
+    let entries = crate::store_entries::entries_page(&session, &read)
+        .await
+        .unwrap()
+        .entries;
+    let reason = cortexkit_compaction_view::render::plan(&entries, &inside_edit.edits)
+        .err()
+        .map(|reason| format!("{reason:?}"));
+    assert_eq!(
+        reason.as_deref(),
+        Some("Conflict { mid: \"f1000002\", part: \"1\" }")
+    );
+    evidence.insert(
+        "cut_inside_result_group_with_edit".into(),
+        json!({"view":inside_edit.edits, "install":format!("{outcome:?}"),
+            "plan_over_every_entry":reason}),
+    );
+
+    // The cut alone installs. Its first step is recorded as it is: the policy for a result row
+    // whose call was cut away is not changed here.
+    let (backend, outcome, mut session, media) = installed(&cut_only).await;
+    let window = Writer::conversation(&session).window_start();
+    let mut parts = MemoryParts::default();
+    let compactor = Compactor::default();
+    let request = run_once(
+        &mut session,
+        &mut parts,
+        &compactor,
+        ("r1", "m"),
+        "Next question.",
+    )
+    .await;
+    let rows = tool_rows(&request.prompt);
+    let body = request_body(&media, &request.prompt);
+    drop(session);
+    let mut session = load(backend).await.unwrap();
+    let cold = run_once(
+        &mut session,
+        &mut parts,
+        &compactor,
+        ("r2", "m"),
+        "Another question.",
+    )
+    .await;
+    let cold_rows = tool_rows(&cold.prompt);
+    // What happens today: the install seals history only up to the split turn's assistant
+    // message, since a sealed block never separates a call from its results, but the request
+    // starts after the cut and
+    // leaves out a's result row with the rest of its turn, warm and cold.
+    assert!(
+        matches!(outcome, StoreOutcome::ViewInstalled(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(window, 2);
+    let later_turn = vec![(5, vec!["d".to_owned()]), (6, vec!["c".to_owned()])];
+    assert_eq!(rows, later_turn);
+    assert_eq!(cold_rows, later_turn);
+    for text in ["\"a\"", "\"b\"", "Result for a.", "Result for b."] {
+        assert!(!body.to_string().contains(text), "{text}: {body}");
+    }
+    evidence.insert(
+        "cut_only_inside_result_group".into(),
+        json!({"view":cut_only.edits, "install":format!("{outcome:?}"), "window_start":window,
+            "first_step_tool_rows":rows, "first_step_body":body,
+            "cold_reopen_tool_rows":cold_rows,
+            "cold_reopen_body":request_body(&media, &cold.prompt)}),
+    );
+
+    if let Some(dir) = std::env::var_os("BROCA_SPLIT_RENDER_DIR") {
+        let dir = PathBuf::from(dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut bytes = serde_json::to_vec_pretty(&Value::Object(evidence)).unwrap();
+        bytes.push(b'\n');
+        fs::write(dir.join("first_step.json"), bytes).unwrap();
     }
 }
