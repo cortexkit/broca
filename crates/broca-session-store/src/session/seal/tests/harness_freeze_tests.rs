@@ -6,7 +6,7 @@ use crate::fold::conversation::Conversation;
 use crate::fold::media::MediaIndexRef;
 use crate::fold::operations::{
     AppliedView, CacheSend, Enrollment, Estimate, FoldError, Operations, OutputMeasure, Owner,
-    Pending, Plan, Run, SessionUsage, SetupInForce, ViewSlot,
+    Pending, Plan, Run, SessionUsage, SetupInForce, Undelivered, ViewSlot,
 };
 use crate::keys::Cipher;
 use crate::log::{ChainBase, LogEnd, LogError, LogReader};
@@ -55,6 +55,8 @@ crate::message! {
         33 opt [must] retention_policy: serde_json::Value,
         34 opt [must] released_at_ms: u64,
         35 opt refusal_round_started_at_ms: u64,
+        36 opt activity_watermark_ms: u64,
+        37 opt undelivered: Undelivered,
     }
 }
 
@@ -208,7 +210,7 @@ fn harness_freeze_reopens_from_hot_and_sealed_history() {
         let bytes = backend.read_log(&addr(), &log, 0..len).await.unwrap();
         assert!(
             matches!(previous_replay(&session, &bytes), Err(LogError::Checkpoint(error))
-            if error == "PreviousOperations: unknown field 36 marked must-understand: written by a newer build")
+            if error == "PreviousOperations: unknown field 38 marked must-understand: written by a newer build")
         );
         session.close().await.unwrap();
         let mut session = Session::load(&backend, addr(), &triple(), &key)
@@ -261,7 +263,7 @@ fn previous_operations_refuses_only_the_checkpoint_with_a_harness_freeze() {
         PreviousCheckpoint::decode(&with_freeze).unwrap_err(),
         DecodeError::new(
             "PreviousOperations",
-            DecodeErrorKind::MustUnderstand { field: 36 }
+            DecodeErrorKind::MustUnderstand { field: 38 }
         ),
     );
     let mut read = Checkpoint::decode(&with_freeze).unwrap();
@@ -317,7 +319,7 @@ fn harness_freeze_records_and_checkpoints_share_scalar_bounds() {
         );
         assert!(operations.harness_freeze.is_none());
         let mut bytes = operations.encode();
-        put_one(&mut bytes, 36, true, &ByteBuf(payload));
+        put_one(&mut bytes, 38, true, &ByteBuf(payload));
         assert_eq!(Operations::decode(&bytes).unwrap_err(), error);
     }
 }

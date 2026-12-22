@@ -15,8 +15,8 @@ use crate::fold::operations::{CallState, FoldError, OpenBatch, Operations};
 use crate::keys::Cipher;
 use crate::log::{ChainBase, LogError, LogReader};
 use crate::record::{
-    BatchEnd, BatchStart, CallOutcome, CancelPoint, CancelRequest, HarnessHeldResult, Record,
-    Stream, ToolHeld, ToolIntent, ToolOutcome,
+    BatchEnd, BatchStart, CallOutcome, CancelPoint, CancelRequest, HarnessHeldResult,
+    OutcomeDisplayFact, Record, Stream, ToolHeld, ToolIntent, ToolOutcome,
 };
 use crate::segment::Segment;
 use crate::session::{log_bind, Session, SessionError};
@@ -35,6 +35,10 @@ crate::message! {
         8 req routed: bool,
         9 opt [must] wake_at_ms: u64,
         10 opt [must] slept_from_ms: u64,
+        11 opt display_fact: OutcomeDisplayFact,
+        12 opt outcome_call_key: String,
+        13 opt schema_pin: broca_protocol::json::Json,
+        14 opt legacy_answered: bool,
     }
 }
 
@@ -350,7 +354,7 @@ fn held_result_previous_schema_refuses_new_payloads_and_reads_the_unchanged_defa
             PreviousCall::decode(&call.encode()).unwrap_err(),
             DecodeError::new(
                 "PreviousCall",
-                DecodeErrorKind::MustUnderstand { field: 11 },
+                DecodeErrorKind::MustUnderstand { field: 15 },
             )
         );
         assert_eq!(call.saved_held_result.as_deref(), Some(&saved));
