@@ -7301,12 +7301,14 @@ async fn production_executor_installs_hooks_and_describes_ordered_phases() {
     };
     let describe = response(route.request("role.describe", json!({})).await.unwrap());
     let served = route.describe_golden_bytes().await;
-    let golden = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../broca-wire/tests/golden")
-        .join("role_describe.json");
+    let golden =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/served_role_describe.json");
     if std::env::var_os("BROCA_REGENERATE_ROLE_DESCRIBE_GOLDEN").is_some() {
         std::fs::write(&golden, &served).unwrap();
-        println!("role_describe.json: {}", String::from_utf8_lossy(&served));
+        println!(
+            "served_role_describe.json: {}",
+            String::from_utf8_lossy(&served)
+        );
     }
     assert_eq!(
         served,

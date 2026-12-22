@@ -6,6 +6,24 @@ use broca_provider::service_tier::levels::TierRoute;
 
 use super::{AuthMode, AuthResolution, LiveLoopExecutor};
 
+pub(super) fn frozen_abstract_routing_tier(
+    config: &broca_records::record::RunConfig,
+) -> Option<&str> {
+    let render = &config.frozen_render_config;
+    if let Some(level) = broca_protocol::frozen_applied_service_tier(render) {
+        // Recording an automatic Standard send does not make it an explicit routing request.
+        return (level != "standard"
+            || broca_protocol::frozen_requested_service_tier(render).is_some())
+        .then_some(level);
+    }
+    // Legacy runs were admitted without an abstract routing tier; keep that request tierless.
+    if config.service_tier.is_some() {
+        return None;
+    }
+    let tier = broca_protocol::frozen_service_tier(render);
+    (tier != "standard").then_some(tier)
+}
+
 impl LiveLoopExecutor {
     /// The sign-in method a new run will use when routing gave it no account yet. Routing
     /// answered from the same vault listing, so the run can record this method's wire family now,
@@ -97,6 +115,8 @@ pub(super) fn admission<'a>(
         && original.is_some_and(|level| level != "standard")
         && approved.is_none()
         && !chatgpt_pause_only
+        // The reuse path checked this exact level against the preceding run's credential.
+        && !matches!(account, AccountChoice::Reused(..))
     {
         return Err(RunError::Config(
             "Routing did not confirm the requested ChatGPT service tier for this plan.".into(),

@@ -322,6 +322,10 @@ fn add_entry<'a>(
 }
 
 #[cfg(test)]
+#[path = "serves/describe_tests.rs"]
+mod describe_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

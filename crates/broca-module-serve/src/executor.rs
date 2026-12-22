@@ -34,6 +34,7 @@ mod refused_admission;
 mod routed_limits;
 mod saved_admission;
 mod selected_service_tier;
+use selected_service_tier::frozen_abstract_routing_tier;
 mod session_transport;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1935,18 +1936,6 @@ fn frozen_render_config(
     serde_json::from_value(config.frozen_render_config.clone()).ok()
 }
 
-fn frozen_abstract_routing_tier(config: &broca_records::record::RunConfig) -> Option<&str> {
-    if let Some(level) = broca_protocol::frozen_applied_service_tier(&config.frozen_render_config) {
-        return Some(level);
-    }
-    // Legacy runs were admitted without an abstract routing tier; keep that request tierless.
-    if config.service_tier.is_some() {
-        return None;
-    }
-    let tier = broca_protocol::frozen_service_tier(&config.frozen_render_config);
-    (tier != "standard").then_some(tier)
-}
-
 fn frozen_cache_policy(config: &broca_records::record::RunConfig) -> Option<CachePolicy> {
     frozen_render_config(config).and_then(|frozen| frozen.cache)
 }
@@ -2276,6 +2265,7 @@ struct EpisodeAccountPreference<'a> {
     credential_id: Option<&'a str>,
     reuse: Option<(
         &'a broca_session_store::fold::operations::Run,
+        Option<&'a broca_records::record::RunConfig>,
         Option<&'a broca_core::Clock>,
     )>,
     /// On a moved session's first run here, the credential its last run used (see
@@ -2622,7 +2612,7 @@ impl LiveLoopExecutor {
                             reuse: history
                                 .prior_folded_run
                                 .filter(|_| fresh_episode)
-                                .map(|previous| (previous, job.clock)),
+                                .map(|previous| (previous, history.last_config, job.clock)),
                             // A moved session's first run here names the credential it last ran on.
                             // A resume keeps its run's account, so only a fresh episode sends it.
                             warm_credential: (job.moved_here && fresh_episode)
@@ -4020,9 +4010,10 @@ impl LiveLoopExecutor {
             },
             async { Some(listing) },
             deadline,
-            preference.reuse.map(|(previous, clock)| {
+            preference.reuse.map(|(previous, previous_config, clock)| {
                 broca_module_serve::account_routing::AccountReuse {
                     previous,
+                    previous_config,
                     caller_method: pinned_method,
                     clock,
                     listing: &vault.listing,
