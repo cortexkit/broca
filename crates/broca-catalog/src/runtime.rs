@@ -127,6 +127,10 @@ const MODEL_CANONICAL_ID_FACT: &str = "model.canonical_id";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FusiformCatalogResponse {
     pub source: String,
+    /// The trust period the producer read these facts under. `None` from a producer that serves
+    /// no trust record, and from a copy saved before the id was read. It never means trusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_id: Option<String>,
     pub resolved_at_ms: i64,
     pub catalog_version: i64,
     pub models: BTreeMap<String, BTreeMap<String, Value>>,
@@ -168,6 +172,7 @@ struct LoadedCatalog {
     resolved_at_ms: i64,
     catalog_version: i64,
     source: CatalogSource,
+    trust_id: Option<String>,
     /// Present rows this catalog left out or kept from the catalog it replaced, because their
     /// facts could not be used. Shared with an equal-version republish, which reuses the index
     /// these describe.
@@ -717,6 +722,12 @@ impl CatalogSnapshot {
 
     pub fn catalog_version(&self) -> i64 {
         self.0.catalog_version
+    }
+
+    /// The trust id recorded in the saved copy this catalog was loaded from. `None` means no id
+    /// is known, never that the catalog is trusted.
+    pub fn trust_id(&self) -> Option<&str> {
+        self.0.trust_id.as_deref()
     }
 
     pub fn source(&self) -> CatalogSource {
@@ -2465,6 +2476,11 @@ impl CatalogCache {
         mut response: FusiformCatalogResponse,
         overlay_updates: AuthMethodContextLimits,
     ) -> Result<(), CatalogRefreshError> {
+        // A refresh can keep names, rows and overlays of the catalog it replaces, so the result
+        // may mix two trust periods. Neither the served catalog nor the saved copy takes the
+        // reply's id.
+        response.trust_id = None;
+
         // A backward clock step can re-arm withheld or uncertain facts. Refuse them even on
         // equal versions: a poll must not write a file that boot would reject.
         if !response.withheld.is_empty() || !response.uncertain.is_empty() {
@@ -2590,6 +2606,7 @@ impl CatalogCache {
             resolved_at_ms,
             catalog_version: 0,
             source,
+            trust_id: None,
             excluded_rows: Arc::from([]),
         });
         *self.current.write().expect("catalog cache lock poisoned") = Some(next);
@@ -2655,6 +2672,7 @@ fn loaded(
         return Ok(LoadedCatalog {
             resolved_at_ms: response.resolved_at_ms,
             source,
+            trust_id: response.trust_id.clone(),
             ..previous.clone()
         });
     }
@@ -2672,6 +2690,7 @@ fn loaded(
         resolved_at_ms: response.resolved_at_ms,
         catalog_version: response.catalog_version,
         source,
+        trust_id: response.trust_id.clone(),
         excluded_rows: assembled.excluded_rows.into(),
     })
 }
@@ -2968,6 +2987,7 @@ mod windows_acl_tests {
         let fixture = BroadParent::new("catalog-read");
         let path = fixture.path.join("catalog/lkg.json");
         let response = FusiformCatalogResponse {
+            trust_id: None,
             source: "fixture".into(),
             resolved_at_ms: 1,
             catalog_version: 1,
@@ -2996,6 +3016,7 @@ mod windows_acl_tests {
         let fixture = BroadParent::new("catalog");
         let path = fixture.path.join("catalog/lkg.json");
         let response = FusiformCatalogResponse {
+            trust_id: None,
             source: "fixture".into(),
             resolved_at_ms: 1,
             catalog_version: 1,

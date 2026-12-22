@@ -129,6 +129,7 @@ mod tests {
             service_tier: None,
             stop_when: vec![],
             context_management: None,
+            trust_id: None,
         }
     }
 

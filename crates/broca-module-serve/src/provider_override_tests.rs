@@ -430,6 +430,7 @@ async fn a_non_chat_catalog_model_is_refused_at_admission() {
     }
     // A chat row with no `model.kind`, beside fusiform's served Clef row.
     let mut response = broca_catalog::FusiformCatalogResponse {
+        trust_id: None,
         source: "test".into(),
         resolved_at_ms: 0,
         catalog_version: 1,

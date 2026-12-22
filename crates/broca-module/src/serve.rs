@@ -775,12 +775,7 @@ pub(crate) fn send_status_reply(
         crate::actor::SendOutcome::SendEnded {
             submission_id,
             reason,
-        } => {
-            return Err(ServeError::SendEnded {
-                submission_id: submission_id.0,
-                outcome: reason.as_str(),
-            })
-        }
+        } => return Err(ServeError::send_ended(submission_id, &reason)),
         crate::actor::SendOutcome::Error(message) => return Err(ServeError::Open(message, None)),
         _ => unreachable!("recorded send fate cannot admit work"),
     };
@@ -1605,12 +1600,13 @@ pub enum ServeError {
     SendRetracted {
         submission_id: String,
     },
-    /// The ordered send named by a deterministic send identity ended undelivered: `outcome` is
-    /// `superseded` (a newer send from the same sender replaced it under its dedupe key) or
-    /// `expired`.
+    /// The queued send named by a deterministic send identity ended undelivered: `outcome` is
+    /// `superseded` (a newer send from the same sender replaced it under its dedupe key),
+    /// `expired`, or `not_delivered`, which alone carries a `reason`.
     SendEnded {
         submission_id: String,
         outcome: &'static str,
+        reason: Option<&'static str>,
     },
     /// A send using the `delivery_order` group was refused by its sender: `code` is
     /// `sender_not_permitted` or `idle_start_not_granted`.
@@ -1709,6 +1705,26 @@ pub enum ServeError {
     },
 }
 
+impl ServeError {
+    /// The answer to a keyed send that ended undelivered for `reason`.
+    fn send_ended(
+        submission_id: broca_protocol::SubmissionId,
+        reason: &broca_records::record::SendEndReason,
+    ) -> Self {
+        use broca_records::record::SendEndReason;
+        Self::SendEnded {
+            submission_id: submission_id.0,
+            outcome: reason.as_str(),
+            reason: match reason {
+                SendEndReason::Superseded { .. } | SendEndReason::Expired => None,
+                SendEndReason::CatalogWithdrawn => {
+                    Some(cortexkit_role_llm_runner::send::REASON_CATALOG_WITHDRAWN)
+                }
+            },
+        }
+    }
+}
+
 impl From<OpenError> for ServeError {
     fn from(e: OpenError) -> Self {
         match e {
@@ -1769,6 +1785,7 @@ impl std::fmt::Display for ServeError {
             ServeError::SendEnded {
                 submission_id,
                 outcome,
+                ..
             } => write!(f, "submission '{submission_id}' ended {outcome}"),
             ServeError::DeliveryRefused { message, .. } => f.write_str(message),
             ServeError::MoveModelMismatch(_) => f.write_str("the first send's model or preset differs from the sealed move list"),
@@ -3323,10 +3340,7 @@ impl ServeHandler for crate::LineageRegistry {
             SendOutcome::SendEnded {
                 submission_id,
                 reason,
-            } => Err(ServeError::SendEnded {
-                submission_id: submission_id.0,
-                outcome: reason.as_str(),
-            }),
+            } => Err(ServeError::send_ended(submission_id, &reason)),
             SendOutcome::DeliveryRefused {
                 code: "invalid_params",
                 field,

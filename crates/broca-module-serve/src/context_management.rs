@@ -588,6 +588,7 @@ mod tests {
             context_management,
             variant: None,
             service_tier: None,
+            trust_id: None,
         }
     }
 
@@ -664,6 +665,7 @@ mod tests {
             context_management: None,
             variant: None,
             service_tier: None,
+            trust_id: None,
         };
         assert_eq!(
             PriorContextManagement::from_last_config(Some(&config)),

@@ -110,6 +110,12 @@ pub const SESSION_ADOPTED_FEATURE: &str = "record-fields/v14";
 /// provider's wire bytes, or lose the selection before admission.
 pub const LOGICAL_SERVICE_TIER_FEATURE: &str = "record-fields/v15";
 
+/// Folders of stored sessions that may hold a run frozen with the trust id of the model list it
+/// used (`RunConfig.trust_id`), or a queued send that ended undelivered in the same record as its
+/// run's error (`Retraction.ended`). A reader that drops the id can continue a run whose list is no
+/// longer trusted, and one that skips the end reports the send as retracted.
+pub const CATALOG_TRUST_FEATURE: &str = "record-fields/v16";
+
 /// Feature names this build accepts from session logs, store cuts and session moves. A name
 /// added here also goes to the end of [`FORMAT_FEATURES`].
 pub const KNOWN_FEATURES: &[&str] = &[
@@ -128,6 +134,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     ROUTING_ADMISSION_FEATURE,
     SESSION_ADOPTED_FEATURE,
     LOGICAL_SERVICE_TIER_FEATURE,
+    CATALOG_TRUST_FEATURE,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];
@@ -175,6 +182,7 @@ pub const FORMAT_FEATURES: &[&str] = &[
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
     USAGE_FACTS_FEATURE,
+    CATALOG_TRUST_FEATURE,
 ];
 
 /// The `sessions` format number this build reads, which `release-manifest.json` declares.

@@ -243,6 +243,7 @@ pub fn import_marker_config(request_digest: &str, tag_checkpoint: u64) -> RunCon
         // An import seed leaves context management unset; the session's first
         // real admission binds the value.
         context_management: None,
+        trust_id: None,
     }
 }
 

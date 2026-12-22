@@ -483,6 +483,7 @@ async fn a_store_run_with_unresolved_provider_url_is_refused_before_start() {
     let cache = Arc::new(broca_catalog::CatalogCache::empty());
     cache.install_for_test(
         broca_catalog::FusiformCatalogResponse {
+            trust_id: None,
             source: "test".into(),
             resolved_at_ms: 1,
             catalog_version: 1,

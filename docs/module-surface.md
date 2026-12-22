@@ -2046,7 +2046,11 @@ keep their existing behavior and omit this diagnostic.
   - started its own run (`idle_start`, or the plain queue): that run's status, with no
     `delivered` (`run_status.provisional_started.json`);
   - ended undelivered: `{state: "superseded"}`, `{state: "expired"}` or
-    `{state: "retracted"}`, for good.
+    `{state: "retracted"}`, for good;
+  - not delivered when its run was due, with the reason in its record: the run's own status,
+    `{state: "error", error, awaits}`, where `awaits.since_ms` is when it ended. The send itself
+    answers `{state: "not_delivered", run_id, submission_id, reason}`. This build reads such a
+    record but does not write one.
   An identical re-send, `send.status`, and `session.send_status` report the queued send's fate
   (§9 of the llm-runner role contract). Once delivered into X, they answer X's state with `run_id: X` and
   `delivered: {as: "step", ref: X}`. Once a send starts its own run Y, whether immediately or

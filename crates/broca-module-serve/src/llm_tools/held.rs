@@ -556,6 +556,7 @@ mod retry_tests {
             request: Some("{}".into()),
             args_digest: "digest".into(),
             frozen_row: "{}".into(),
+            trust_id: None,
             dedup_key: "card".into(),
             state: HeldState::Authorized,
             admitted_at_ms: 1000,

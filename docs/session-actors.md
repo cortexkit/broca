@@ -75,10 +75,11 @@ it.
 **A send while a run is active** is queued: it is written as a `QueuedSend` record and starts a
 run when the current one ends. A `Retraction` withdraws it. A queued send is consumed when a
 `RunStart` names its submission id, or ended when a `SendEnded` record closes it (a send whose
-admission failed, for example). The pending set is the queued sends that have none of these,
-read from the records, so a crash on either side of a start or a retraction leaves it
-unambiguous. The actor is the session's only writer, so a retraction and a start that race are
-ordered by whichever record it writes first.
+admission failed, for example). A `Retraction` with `ended` closes it as undelivered, with its
+run's error in the same record. The pending set is the queued sends that have none of these, read
+from the records, so a crash on either side of a start or a retraction leaves it unambiguous. The
+actor is the session's only writer, so a retraction and a start that race are ordered by
+whichever record it writes first.
 
 **Finding a run.** `run.status` finds a run by its id through the session store's id index,
 which covers both sealed history and the open log, and walks the run's records from its

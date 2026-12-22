@@ -1030,8 +1030,10 @@ mod records {
     });
     crate::fuzzing::gen::fields!(Retraction {
         submission_id,
-        failure
+        failure,
+        ended
     });
+    crate::fuzzing::gen::fields!(QueueEnd { reason, at_ms });
     crate::fuzzing::gen::fields!(SendEnded {
         submission_id,
         reason
@@ -1470,8 +1472,14 @@ mod operations {
         released_at_ms,
         refusal_round_started_at_ms,
         activity_watermark_ms,
+        undelivered,
     } runtime {
         pending_refusal_time,
+    });
+    crate::fuzzing::gen::fields!(Undelivered {
+        run_id,
+        error,
+        at_ms
     });
     crate::fuzzing::gen::fields!(Enrollment {
         through_ordinal,

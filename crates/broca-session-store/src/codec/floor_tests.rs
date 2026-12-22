@@ -6,13 +6,14 @@ use crate::fold::operations::{Operations, Pending, PendingInput, Plan};
 use crate::head::Head;
 use crate::record::{self, PartKind, Record};
 use broca_records::floor::{
-    CHAT_ARRIVAL_ORDER_FEATURE as V10, KNOWN_FEATURES, LOGICAL_SERVICE_TIER_FEATURE as V15,
-    PERSISTENT_REASONING_FEATURE as V8, RECORD_FIELDS_FEATURE_V1 as V1,
-    RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3, RECORD_FIELDS_FEATURE_V4 as V4,
-    RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6, RECORD_FIELDS_FEATURE_V7 as V7,
-    ROUTED_CONTEXT_WINDOW_FEATURE as V11, ROUTING_ADMISSION_FEATURE as V13,
-    SESSION_ADOPTED_FEATURE as V14, STOPPED_STEP_USAGE_FEATURE as V9, TOOL_REMOVALS_FEATURE as V12,
-    TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
+    CATALOG_TRUST_FEATURE as V16, CHAT_ARRIVAL_ORDER_FEATURE as V10, KNOWN_FEATURES,
+    LOGICAL_SERVICE_TIER_FEATURE as V15, PERSISTENT_REASONING_FEATURE as V8,
+    RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3,
+    RECORD_FIELDS_FEATURE_V4 as V4, RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6,
+    RECORD_FIELDS_FEATURE_V7 as V7, ROUTED_CONTEXT_WINDOW_FEATURE as V11,
+    ROUTING_ADMISSION_FEATURE as V13, SESSION_ADOPTED_FEATURE as V14,
+    STOPPED_STEP_USAGE_FEATURE as V9, TOOL_REMOVALS_FEATURE as V12, TOOL_ROUTES_FEATURE,
+    WRITTEN_RECORD_FIELDS_FEATURES,
 };
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -89,6 +90,7 @@ const MESSAGES: &[MessageCoverage] = &[
         (7, "named_speaker", V1),
         (8, "kept_notice", V1),
     ]),
+    message::<record::Retraction>(&[(3, "ended", V16)]),
     message::<record::StepRefused>(&[(9, "by_model", V1), (11, "credited", V3)]),
     message::<record::TranscriptReverted>(&[(6, "tag_high", V1)]),
     message::<Head>(&[(19, "cipher", V1)]),
@@ -263,6 +265,62 @@ fn session_adopted_floor_is_not_raised_on_open() {
     assert_eq!(V14, "record-fields/v14");
     check_floor(V14);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V14));
+}
+
+/// The fold keeps an undelivered run's end in a plain optional field: every build that knows
+/// this floor knows the field, so nothing has to refuse it. It is checked here because the
+/// coverage tables list only must-understand fields. Version 15 is reserved for
+/// another feature.
+#[test]
+fn catalog_trust_floor_is_not_raised_on_open() {
+    assert_eq!(V16, "record-fields/v16");
+    check_floor(V16);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V16));
+    assert!(!KNOWN_FEATURES.contains(&"record-fields/v15"));
+    assert!(Operations::FIELDS.contains(&(37, "undelivered", false)));
+}
+
+/// A retraction that says how its send ended is refused by a build that only knows retracted
+/// and refused sends. One that doesn't say keeps its bytes.
+#[test]
+fn an_undelivered_sends_end_round_trips_as_must_understand() {
+    crate::message! {
+        @fixture
+        #[derive(Debug)]
+        struct PreviousRetraction {
+            1 req submission_id: String,
+            2 opt failure: serde_json::Value,
+        }
+    }
+    let failure = serde_json::json!({"run_id": "r", "error": {"class": "transient"}});
+    for failure in [None, Some(failure)] {
+        let mut plain = Vec::new();
+        super::put_one(&mut plain, 1, false, &"sub-r".to_owned());
+        if let Some(failure) = &failure {
+            super::put_one(&mut plain, 2, false, failure);
+        }
+        let mut retraction = record::Retraction {
+            submission_id: "sub-r".into(),
+            failure,
+            ended: None,
+        };
+        let record = Record::Retraction(retraction.clone());
+        assert_eq!(record.encode_body(), plain);
+        assert_eq!(Record::decode(83, &plain).unwrap(), record);
+        assert!(PreviousRetraction::decode(&plain).is_ok());
+
+        retraction.ended = Some(record::QueueEnd {
+            reason: serde_json::json!({"kind": "catalog_withdrawn"}),
+            at_ms: 7,
+        });
+        let record = Record::Retraction(retraction);
+        let body = record.encode_body();
+        assert_eq!(Record::decode(83, &body).unwrap(), record);
+        assert_eq!(
+            PreviousRetraction::decode(&body).unwrap_err().kind,
+            super::DecodeErrorKind::MustUnderstand { field: 3 }
+        );
+    }
 }
 
 #[test]

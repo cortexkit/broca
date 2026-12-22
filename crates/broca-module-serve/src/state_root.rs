@@ -73,7 +73,9 @@ fn non_empty(value: Option<OsString>) -> Option<OsString> {
 /// The shared resolver's public API returns a lossy string without the source variable. Use
 /// its selection order here to preserve native paths and name a relative path's source in the
 /// error. Return `None` instead of guessing `.local/share` if no data-home variable is set.
-fn data_home_with(env: &impl Fn(&str) -> Option<OsString>) -> Option<(PathBuf, &'static str)> {
+pub(crate) fn data_home_with(
+    env: &impl Fn(&str) -> Option<OsString>,
+) -> Option<(PathBuf, &'static str)> {
     if let Some(xdg) = non_empty(env("XDG_DATA_HOME")) {
         return Some((PathBuf::from(xdg), "XDG_DATA_HOME"));
     }

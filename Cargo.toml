@@ -62,6 +62,7 @@ broca-owner-only = { path = "crates/broca-owner-only" }
 # Everything only broca's own programs use keeps an exact version.
 cortexkit-anthropic-policy = "0.1.4"
 cortexkit-chatgpt-policy = "=0.1.1"
+fusiform-protocol = { version = "=0.110.0", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
 # Keep shared normal-dependency features identical across package selections.
 # Tokio's paused-clock support is deliberately dev-only: test-util adds clock
@@ -94,13 +95,13 @@ cortexkit-role-tool-provider = "=0.15.40"
 cortexkit-llm-tools = "=0.4.0"
 cortexkit-role-tool-provider-conformance = "=0.15.45"
 cortexkit-role-budget = "0.1.9"
-cortexkit-role-llm-runner = "0.10.53"
+cortexkit-role-llm-runner = "0.10.54"
 # Recorded v1 requests must keep the exact tag-rendering bytes of their original contract.
 cortexkit-role-llm-runner-v1 = { package = "cortexkit-role-llm-runner", version = "0.7.48" }
 cortexkit-bus-naming = "0.5.22"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-bus-nats = "=0.5.10"
-cortexkit-role-llm-runner-conformance = "=0.19.57"
+cortexkit-role-llm-runner-conformance = "=0.19.58"
 cortexkit-usage-steps = "=0.2.11"
 # Draft 2020-12 validation of structured-output values. Default features are off so the
 # validator has no HTTP or file retriever: a schema can never make broca fetch anything.

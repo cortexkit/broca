@@ -402,7 +402,21 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         let finished = latest
             .filter(|run| run.run_id == last.run_id)
             .is_some_and(|run| run.finished.is_some());
-        if finished {
+        if let Some(run) = crate::store_read::latest_undelivered(operations) {
+            // That run has no records of its own: the fold keeps when it ended and why.
+            let wait =
+                crate::store_awaits::RunWait::undelivered(run).map_err(StoreHeadError::Setup)?;
+            let (snapshot, kept) = wait.for_head(&labels, retry, None, live);
+            last.awaits = snapshot.awaits;
+            clock = kept;
+            if let Some(error) = &mut reply.last_run_error {
+                error.cause = run
+                    .error
+                    .get("cause")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+            }
+        } else if finished {
             // A finished run waits on nothing but what its end says, so only its end is read,
             // through the id index: walking a long run's records, such as an import's seeded run
             // that spans the whole imported history, took seconds.

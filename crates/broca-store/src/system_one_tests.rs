@@ -141,6 +141,84 @@ fn a_resend_serves_the_stored_outcomes_byte_for_byte() {
     assert_eq!(record.admitted_at_ms, 1, "first admission time is kept");
 }
 
+const TRUST_ID: &str = "b5c5d3e41310b47d2bf2e7e3663c8c4f";
+
+/// Stores the trust id a later broca writes with the frozen row.
+fn set_trust_id(store: &SystemOneStore, batch_id: &str) {
+    let changed = store
+        .lock()
+        .execute(
+            "UPDATE batch SET trust_id=?1 WHERE batch_id=?2",
+            [TRUST_ID, batch_id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+#[test]
+fn a_stored_row_reads_with_and_without_a_trust_id() {
+    let path = scratch("trust-id");
+    let store = SystemOneStore::open(&path).unwrap();
+    for batch_id in ["old", "marked"] {
+        store.claim(&claim(batch_id, "d1", None, "p1", 1)).unwrap();
+        store.release(ROLE, batch_id, "p1").unwrap();
+    }
+    set_trust_id(&store, "marked");
+    drop(store);
+    let store = SystemOneStore::open(&path).unwrap();
+    for (batch_id, trust_id) in [("old", None), ("marked", Some(TRUST_ID))] {
+        let stored = store.lookup(ROLE, batch_id).unwrap().unwrap();
+        assert_eq!(stored.trust_id.as_deref(), trust_id);
+        assert_eq!(stored.frozen_row, "{}");
+        // Resuming keeps the recorded prices, so it keeps their id too.
+        let record = resumed(store.claim(&claim(batch_id, "d1", None, "p2", 2)).unwrap());
+        assert_eq!(record.trust_id.as_deref(), trust_id);
+        assert_eq!(record.frozen_row, "{}");
+        let stored = store.lookup(ROLE, batch_id).unwrap().unwrap();
+        assert_eq!(stored.trust_id.as_deref(), trust_id);
+    }
+}
+
+/// A later broca can leave a routed batch with an id. This one replaces the prices without
+/// knowing the new ones' id.
+#[test]
+fn replaced_prices_never_keep_the_old_trust_id() {
+    let path = scratch("trust-id-replaced");
+    let store = SystemOneStore::open(&path).unwrap();
+    store
+        .claim_routed(&claim("b", "d1", None, "p1", 1), 1)
+        .unwrap();
+    set_trust_id(&store, "b");
+    store.release(ROLE, "b", "p1").unwrap();
+    drop(store);
+
+    let store = SystemOneStore::open(&path).unwrap();
+    let record = resumed(
+        store
+            .claim_routed(&claim("b", "d1", None, "p2", 2), 2)
+            .unwrap(),
+    );
+    assert_eq!(record.trust_id.as_deref(), Some(TRUST_ID));
+    let routing = RoutingRecord {
+        choice: "{}".into(),
+        runs: "{}".into(),
+        pending: false,
+    };
+    let prices = r#"{"input_rate_nanos":42}"#;
+    assert!(store
+        .freeze_routing(ROLE, "b", "p2", "typesafe/jev-1.13.0", prices, &routing)
+        .unwrap());
+    let stored = store.lookup(ROLE, "b").unwrap().unwrap();
+    assert_eq!(stored.frozen_row, prices);
+    assert_eq!(stored.trust_id, None);
+
+    set_trust_id(&store, "b");
+    store.expire_routed(ROLE, "b", "p2", None).unwrap();
+    let stored = store.lookup(ROLE, "b").unwrap().unwrap();
+    assert_eq!(stored.frozen_row, "{}");
+    assert_eq!(stored.trust_id, None);
+}
+
 #[test]
 fn a_different_body_is_reuse_and_writes_nothing() {
     let store = SystemOneStore::open(scratch("reuse")).unwrap();

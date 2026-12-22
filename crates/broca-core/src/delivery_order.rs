@@ -245,7 +245,8 @@ pub enum QueuedSendFate {
     Delivered { run_id: RunId, mode: DeliveryMode },
     /// Started its own run under this run id. The run's own records answer for it.
     Started,
-    /// Ended undelivered: replaced by a newer send under the same dedupe key, or expired.
+    /// Ended undelivered: replaced by a newer send under the same dedupe key, expired, or its
+    /// model list could not be used when its run was due.
     Ended(SendEndReason),
     /// Withdrawn by `session.retract` before it started.
     Retracted,
