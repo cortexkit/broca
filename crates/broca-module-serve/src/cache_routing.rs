@@ -753,6 +753,7 @@ mod tests {
         cache
             .install_for_test(
                 broca_catalog::FusiformCatalogResponse {
+                    trust_id: None,
                     source: "models.dev".into(),
                     resolved_at_ms: 1,
                     catalog_version: 1,
