@@ -695,6 +695,128 @@ async fn a_handed_back_call_closes_even_when_its_final_frame_beats_the_yield_ans
     .unwrap();
 }
 
+/// A provider that can't hand a call back at the first moment is asked again, or one call would
+/// hold a restart up for its whole drain. A person's refused hand-back is not repeated, but the
+/// restart that follows asks for itself and gets a held call, not an interim result.
+#[tokio::test(start_paused = true)]
+async fn a_restart_asks_again_until_the_call_can_be_handed_back() {
+    for steered_first in [false, true] {
+        let (wire, mut provider) = wire();
+        let rig = Rig::new(true, true, true, true);
+        let plane = SubcToolPlane::with_connection(wire, "provider")
+            .with_provider_held_support(rig.clone(), rig.clone());
+        let ctx = ctx();
+        let call = call("call");
+        plane
+            .batch_started(
+                &ctx,
+                std::slice::from_ref(&call),
+                &manifest_with_yield(Some("tool-result/v1"), true, true),
+            )
+            .await
+            .unwrap();
+        plane
+            .register_dispatch_group(&ctx, &[registration(&call, "lineage:1", false)])
+            .await
+            .unwrap();
+        let (steers, seen) = tokio::sync::watch::channel(SteerYieldState::default());
+        let stop = CancellationToken::new();
+        let guard =
+            ToolOpenGuard::new(None, Some(&stop)).with_steer_yields(Some(SteerYields(seen)));
+        let mut dispatch = Box::pin(plane.dispatch_guarded(
+            &ctx,
+            &call,
+            Some(DispatchKey {
+                call_key: "lineage:1",
+                held_recorder: Some(rig.as_ref()),
+            }),
+            &guard,
+        ));
+        let refusal = br#"{"answer":"not_yieldable","reason":"inputs_uploading"}"#;
+        assert!(futures::poll!(&mut dispatch).is_pending());
+        let original = provider.next_request().await;
+        let capture = broca_test_support::LogCapture::new();
+        capture
+            .scope_future(async {
+                let reason = |frame: &subc_protocol::Frame| {
+                    serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap()["arguments"]
+                        ["reason"]
+                        .clone()
+                };
+                if steered_first {
+                    steers.send_modify(|state| state.record(SteerYield::PersonMessage));
+                    assert!(futures::poll!(&mut dispatch).is_pending());
+                    let asked = provider.next_request().await;
+                    assert_eq!(reason(&asked), "person_message");
+                    assert!(provider.reply(&asked, refusal.to_vec()));
+                    assert!(futures::poll!(&mut dispatch).is_pending());
+                    tokio::time::advance(Duration::from_secs(6)).await;
+                    assert!(futures::poll!(&mut dispatch).is_pending());
+                    assert!(provider.try_frame().is_none(), "a steer asks once");
+                }
+                stop.cancel();
+                for _ in 0..3 {
+                    assert!(futures::poll!(&mut dispatch).is_pending());
+                    let asked = provider.next_request().await;
+                    assert_eq!(reason(&asked), "runner_restart");
+                    assert!(provider.reply(&asked, refusal.to_vec()));
+                    assert!(futures::poll!(&mut dispatch).is_pending());
+                    assert!(provider.try_frame().is_none(), "not asked again at once");
+                    tokio::time::advance(Duration::from_secs(5)).await;
+                }
+                assert!(futures::poll!(&mut dispatch).is_pending());
+                let asked = provider.next_request().await;
+                assert!(provider.reply(&asked, br#"{"answer":"accepted"}"#.to_vec()));
+                assert!(futures::poll!(&mut dispatch).is_pending());
+                tokio::time::advance(Duration::from_secs(6)).await;
+                assert!(futures::poll!(&mut dispatch).is_pending());
+                assert!(
+                    provider.try_frame().is_none(),
+                    "an accepted call is left alone"
+                );
+            })
+            .await;
+        let answers = capture
+            .events()
+            .iter()
+            .filter(|event| event.message() == "tool yield answered")
+            .map(|event| {
+                (
+                    event.fields["reason"].clone(),
+                    event.fields["answer"].clone(),
+                    event.fields.get("refusal").cloned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let refused = |reason: &str| {
+            (
+                reason.to_owned(),
+                "not_yieldable".to_owned(),
+                Some("inputs_uploading".to_owned()),
+            )
+        };
+        let mut expected = vec![
+            refused("runner_restart"),
+            ("runner_restart".into(), "accepted".into(), None),
+        ];
+        if steered_first {
+            expected.insert(0, refused("person_message"));
+        }
+        assert_eq!(answers, expected, "repeated refusals are logged once");
+        let interim = json!({"content":[{"type":"text","text":"running"}],
+            "held":{"reason":"running","yielded":true,"detail":{"id":"opaque"}}});
+        assert!(provider.reply(&original, serde_json::to_vec(&interim).unwrap()));
+        let result = completed(dispatch.await);
+        assert_eq!(
+            result.output,
+            ToolOutput::Text {
+                text: "late terminal".into()
+            }
+        );
+        assert!(rig.held_synced.load(Ordering::SeqCst));
+    }
+}
+
 /// Without a hand-back asked for the person, a yielded held reply (a restart's) still goes the
 /// held path: only the person's yield turns interim content into the call's result.
 #[tokio::test]

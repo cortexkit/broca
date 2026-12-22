@@ -23,10 +23,18 @@ impl CallYieldLog {
         }
     }
 
-    pub fn answered(&self, mechanism: &str, reason: &str, answer: &str, elapsed_ms: u64) {
+    /// `refusal` is the provider's own word for why it said no, when it gave one.
+    pub fn answered(
+        &self,
+        mechanism: &str,
+        reason: &str,
+        answer: &str,
+        refusal: Option<&str>,
+        elapsed_ms: u64,
+    ) {
         tracing::info!(target: "tool_yield", session_address = self.session_address,
             run_id = self.run_id, call_id = self.call_id, provider = self.provider,
-            mechanism, reason, answer, elapsed_ms, "tool yield answered");
+            mechanism, reason, answer, refusal, elapsed_ms, "tool yield answered");
     }
 
     pub fn skipped(&self, mechanism: &str, reason: &str, cause: &str) {
