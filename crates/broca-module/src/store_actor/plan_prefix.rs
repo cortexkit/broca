@@ -605,6 +605,7 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
                     config.cache.as_ref(),
                     config.family_id,
                     &model.provider_module_id,
+                    config.on_moonshot_paid_api(),
                 ) {
                     Some(CacheLifetime::Explicit(ttl)) => Some(ttl),
                     Some(CacheLifetime::Implicit) | None => None,

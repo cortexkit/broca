@@ -273,7 +273,12 @@ covers those steps only, a lower bound.
 
 **Cache-write lifetimes.** A fact carries both lifetime fields or neither; when present, their
 sum equals `cache_write_tokens`. An absent lifetime is unknown and is never inferred from the
-total or the requested cache lifetime. A response whose split is incomplete, overflows or
+total or the requested cache lifetime, except for Kimi on Moonshot's paid API (`api.moonshot.ai`
+and `api.moonshot.cn`). There the lifetime comes from the response headers
+`Msh-Usage-Cache-Write-Tokens-5m` and `-1h`. Without those headers it is the lifetime the request
+asked for: 1 hour, or the API's default of 5 minutes when it asked for none. Facts from the Kimi
+coding plan have neither field, because the plan ignores the requested lifetime. A reply that
+reports no written tokens has neither field. A response whose split is incomplete, overflows or
 disagrees with its total has neither field.
 
 **Historical boundaries.** Facts with `export_seq ≤ 122061` have all five original keys always

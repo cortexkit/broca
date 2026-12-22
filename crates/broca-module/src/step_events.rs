@@ -190,7 +190,7 @@ fn cache_report(
     keep_warm: Option<&broca_protocol::request::KeepWarm>,
     stop: Option<&str>,
 ) -> Option<cortexkit_role_llm_runner::cache::Report> {
-    use broca_provider::wire::{cache_lifetime, CacheLifetime};
+    use broca_provider::wire::{cache_lifetime, is_moonshot_paid_api, CacheLifetime};
     use cortexkit_role_llm_runner::cache::{Report, Warming};
     let lifetime = (|| {
         let family = serde_json::from_value(frozen.get("family_id")?.clone()).ok()?;
@@ -200,7 +200,13 @@ fn cache_report(
             .map(|v| serde_json::from_value(v.clone()))
             .transpose()
             .ok()?;
-        cache_lifetime(policy.as_ref(), family, provider)
+        let moonshot = frozen
+            .get("moonshot_schema_types")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let base_url = frozen.get("base_url").and_then(serde_json::Value::as_str);
+        let paid_api = is_moonshot_paid_api(moonshot, base_url);
+        cache_lifetime(policy.as_ref(), family, provider, paid_api)
     })();
     // A route whose cache lifetime broca can't tell omits `cache` entirely, warming included:
     // the contract reads a missing object as unknown, and a present one must carry exactly one
@@ -391,6 +397,40 @@ mod tests {
                 cache_report(&Value::Null, "synthetic", keep_warm, Some("budget")),
                 None
             );
+        }
+    }
+
+    /// A run that froze the one-hour cache on Moonshot's paid API reports that hour, under any
+    /// provider id. The same run without the policy, or the same policy on the coding plan or a
+    /// reseller, stays implicit.
+    #[test]
+    fn a_kimi_hour_cache_is_reported_as_an_explicit_hour() {
+        let hour = json!({"version": 1, "class": "hints", "cache_key": "k", "retention": "1h"});
+        let paid = "https://api.moonshot.ai/v1";
+        for (cache, moonshot, base_url, expected) in [
+            (&hour, true, paid, Some(3_600_000)),
+            (&hour, true, "https://api.kimi.ai/coding/v1", None),
+            (&hour, true, "https://api.kimi.com/coding/v1", None),
+            (&hour, false, "https://llm.example.test/v1", None),
+            (&Value::Null, true, paid, None),
+        ] {
+            let mut frozen =
+                json!({"family_id": "openai_chat", "cache": cache, "base_url": base_url});
+            if moonshot {
+                frozen["moonshot_schema_types"] = json!(true);
+            }
+            for provider in ["moonshotai", "my-kimi"] {
+                let report = cache_report(&frozen, provider, None, None).unwrap();
+                report.check().unwrap();
+                let wanted = expected.map_or_else(
+                    cortexkit_role_llm_runner::cache::Report::implicit,
+                    cortexkit_role_llm_runner::cache::Report::explicit,
+                );
+                assert_eq!(
+                    serde_json::to_value(report).unwrap(),
+                    serde_json::to_value(wanted).unwrap()
+                );
+            }
         }
     }
 
