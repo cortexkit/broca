@@ -24,6 +24,11 @@ TARGETS = {
     'windows-x64': 'x86_64-pc-windows-msvc',
     'windows-arm64': 'aarch64-pc-windows-msvc',
 }
+WINDOWS_RUSTFLAGS = {
+    'windows-x64': 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS',
+    'windows-arm64': 'CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS',
+}
+STATIC_CRT = '-Ctarget-feature=+crt-static'
 SECRETS = {
     'DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64',
     'DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD',
@@ -429,6 +434,58 @@ print(json.dumps({'id': 'fixture', 'status': os.getenv('NOTARY_RESULT', 'Accepte
                     for binary in ('ck-broca', 'broca-session')
                 ] + [[*release_command, '--locked', '--release', *package,
                       '--bin', 'ck-broca', '--bin', 'broca-session']])
+
+    def assert_build_rustflags(self, platform, before, after):
+        for name in tuple(self.env):
+            if name in ('CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS') or (
+                    name.startswith('CARGO_TARGET_') and name.endswith('_RUSTFLAGS')):
+                del self.env[name]
+        self.calls.unlink(missing_ok=True)
+        self.stub('cargo', '''
+flags = {name: value for name, value in os.environ.items()
+         if name in ('CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS')
+         or (name.startswith('CARGO_TARGET_') and name.endswith('_RUSTFLAGS'))}
+with open(os.environ['CALLS'], 'a') as log:
+    log.write(json.dumps(['cargo-rustflags', flags]) + '\\n')
+''')
+        run = self.run_step('build-binaries', TARGET=TARGETS[platform], **before)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(self.events('cargo-rustflags'), [after] * 3)
+
+    def test_windows_build_adds_static_crt_for_the_selected_target(self):
+        for platform, name in WINDOWS_RUSTFLAGS.items():
+            other, = set(WINDOWS_RUSTFLAGS.values()) - {name}
+            for existing in (None, '-C debuginfo=1 -C target-feature=-crt-static'):
+                with self.subTest(platform=platform, existing=existing):
+                    before = {other: '--cfg other_target'}
+                    if existing is not None:
+                        before[name] = existing
+                    expected = f'{existing} {STATIC_CRT}' if existing else STATIC_CRT
+                    self.assert_build_rustflags(platform, before, {**before, name: expected})
+
+    def test_windows_build_preserves_cargo_rustflag_precedence(self):
+        platform = 'windows-x64'
+        target_flags = {WINDOWS_RUSTFLAGS[platform]: '--cfg target_fixture'}
+        plain = '-C debuginfo=1 --cfg plain_fixture'
+        encoded = '-Clink-arg=fixture path\x1f--cfg\x1fencoded_fixture'
+        for name, separator, value, shadowed in (
+                ('RUSTFLAGS', ' ', plain, {}),
+                ('RUSTFLAGS', ' ', '', {}),
+                ('CARGO_ENCODED_RUSTFLAGS', '\x1f', encoded, {}),
+                ('CARGO_ENCODED_RUSTFLAGS', '\x1f', encoded, {'RUSTFLAGS': plain}),
+                ('CARGO_ENCODED_RUSTFLAGS', '\x1f', '', {'RUSTFLAGS': plain})):
+            with self.subTest(name=name, value=value, shadowed=shadowed):
+                before = {**target_flags, **shadowed, name: value}
+                expected = f'{value}{separator}{STATIC_CRT}' if value else STATIC_CRT
+                self.assert_build_rustflags(platform, before, {**before, name: expected})
+
+    def test_non_windows_build_leaves_rustflags_untouched(self):
+        for platform in ('linux-x64', 'linux-arm64', 'darwin-arm64'):
+            for before in ({}, {'RUSTFLAGS': '--cfg plain_fixture',
+                                'CARGO_ENCODED_RUSTFLAGS': '--cfg\x1fencoded_fixture',
+                                WINDOWS_RUSTFLAGS['windows-x64']: '--cfg windows_fixture'}):
+                with self.subTest(platform=platform, before=before):
+                    self.assert_build_rustflags(platform, before, before)
 
     def test_glibc_floor_admits_2_28_and_refuses_2_29(self):
         executable = self.root / 'ck-broca'
