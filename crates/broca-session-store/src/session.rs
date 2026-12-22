@@ -460,6 +460,8 @@ pub struct Session<B: SessionBackend> {
     window: OpenLogIndex,
     /// The import's id map, once read (see `import`).
     imported: import::IdMapCache,
+    /// The import an archive session prepared last (see `import`).
+    checked_import: Option<import::Checked>,
     /// The enrollment's decisions, once read or written (see `enrollment`).
     enrollment: enrollment::OverlayCache,
     /// What the session keeps of its sealed history while it's open (see `entry_by_mid` and
@@ -511,6 +513,15 @@ pub enum Appended<'a> {
     /// A revert replaced the session's history after a cut: records told before may be gone
     /// from the branch the session now holds.
     Replaced,
+}
+
+/// Where an append's records come from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppendSource {
+    /// A caller, or the session's own bookkeeping.
+    Caller,
+    /// The prepared import of an archive, whose records were checked together.
+    Import,
 }
 
 /// The observer of a session's appends: it runs on the writer's task, right after each append
@@ -761,6 +772,7 @@ impl<B: SessionBackend> Session<B> {
             open_ids: OpenIds::new(idindex::hash_key(key)),
             window: OpenLogIndex::from_checkpoint(None, next_seq),
             imported: Default::default(),
+            checked_import: None,
             enrollment: Default::default(),
             sealed_entries: Default::default(),
             observer: None,
@@ -1008,6 +1020,7 @@ impl<B: SessionBackend> Session<B> {
             open_ids,
             window,
             imported: Default::default(),
+            checked_import: None,
             enrollment: Default::default(),
             sealed_entries: Default::default(),
             observer: None,
@@ -1113,7 +1126,18 @@ impl<B: SessionBackend> Session<B> {
     /// Folds `records` into the state, then appends them as one batch, synced if `barrier`.
     /// Returns the seq of the first record.
     pub async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
-        let (first, media) = self.append_folding(records, barrier).await?;
+        self.append_from(AppendSource::Caller, records, barrier)
+            .await
+    }
+
+    /// [`Session::append`], for records from `source`.
+    async fn append_from(
+        &mut self,
+        source: AppendSource,
+        records: &[Record],
+        barrier: bool,
+    ) -> Result<u64, SessionError> {
+        let (first, media) = self.append_folding(source, records, barrier).await?;
         self.media.handed(media);
         Ok(first)
     }
@@ -1127,6 +1151,7 @@ impl<B: SessionBackend> Session<B> {
     /// [`Session::append`], returning what the batch's records handed over to the image engine.
     async fn append_folding(
         &mut self,
+        source: AppendSource,
         records: &[Record],
         barrier: bool,
     ) -> Result<(u64, MediaFeed), SessionError> {
@@ -1139,9 +1164,10 @@ impl<B: SessionBackend> Session<B> {
         {
             return Err(SessionError::ChangeOpen);
         }
-        records
-            .iter()
-            .try_for_each(store_features::reject_imported_display)?;
+        store_features::reject_imported_displays(records)?;
+        if source == AppendSource::Caller {
+            self.check_archive_append(records)?;
+        }
         self.fence_routing_admission_records(records).await?;
         if records
             .iter()

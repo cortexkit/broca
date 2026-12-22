@@ -432,13 +432,11 @@ fn every_form_through_the_checked_seal(cipher: Cipher) {
 }
 
 #[test]
-#[ignore = "seal_import_end still refuses inline results, unanswered calls and results in user rows"]
 fn calls_of_every_form_seal_through_seal_import_end_plain() {
     every_form_through_the_checked_seal(Cipher::None);
 }
 
 #[test]
-#[ignore = "seal_import_end still refuses inline results, unanswered calls and results in user rows"]
 fn calls_of_every_form_seal_through_seal_import_end_encrypted() {
     every_form_through_the_checked_seal(Cipher::XChaCha20Poly1305);
 }

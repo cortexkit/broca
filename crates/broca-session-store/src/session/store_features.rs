@@ -8,8 +8,11 @@ use broca_records::floor::{
     TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
 };
 
-pub(super) fn reject_imported_display(record: &Record) -> Result<(), SessionError> {
-    if matches!(record, Record::EntryFacts(facts) if facts.imported_display.is_some()) {
+pub(super) fn reject_imported_displays<'a>(
+    records: impl IntoIterator<Item = &'a Record>,
+) -> Result<(), SessionError> {
+    let carries = |record: &Record| matches!(record, Record::EntryFacts(facts) if facts.imported_display.is_some());
+    if records.into_iter().any(carries) {
         return Err(SessionError::UnsupportedImportedDisplay);
     }
     Ok(())

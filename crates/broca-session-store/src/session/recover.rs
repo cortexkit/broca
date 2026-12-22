@@ -642,6 +642,7 @@ impl<B: SessionBackend> Session<B> {
             open_ids: OpenIds::new(idindex::hash_key(&key)),
             window: OpenLogIndex::from_checkpoint(activity_ms, intent_seq + 1),
             imported: Default::default(),
+            checked_import: None,
             enrollment: Default::default(),
             sealed_entries: Default::default(),
             observer: None,

@@ -1,13 +1,5 @@
 //! Tool-call outcomes in one imported group of a sealed archive.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "archive preparation and sealing do not call this yet"
-    )
-)]
-
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
