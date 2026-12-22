@@ -24,28 +24,65 @@ impl Permissions {
     }
 
     pub async fn answer(&self, body: &[u8], principal: Option<&BindPrincipal>) -> Answer {
-        // Admission precedes even reading grants: the inventory is operator authority too.
+        self.answer_envelope(body, principal, |body| {
+            let request: ToolCallRequest = serde_json::from_slice(body).map_err(|e| {
+                error(
+                    "invalid_params",
+                    format!("invalid permissions request: {e}"),
+                )
+            })?;
+            Ok((request.name, request.arguments))
+        })
+        .await
+    }
+
+    /// Answer the management envelope used by the manifest's operation list. Both entry points only
+    /// parse their respective request formats; both then call the same operation implementation.
+    pub async fn answer_management(
+        &self,
+        body: &[u8],
+        principal: Option<&BindPrincipal>,
+    ) -> Answer {
+        self.answer_envelope(body, principal, |body| {
+            let request: broca_wire::RouteRequest = serde_json::from_slice(body).map_err(|e| {
+                error(
+                    "invalid_params",
+                    format!("invalid permissions request: {e}"),
+                )
+            })?;
+            Ok((request.method, request.params))
+        })
+        .await
+    }
+
+    async fn answer_envelope(
+        &self,
+        body: &[u8],
+        principal: Option<&BindPrincipal>,
+        parse: impl FnOnce(&[u8]) -> Result<(String, Value), Vec<u8>>,
+    ) -> Answer {
+        // Admission precedes even reading grants: the inventory is operator authority too. Keep this
+        // ahead of both envelope parsers so a refused caller cannot probe either parser's errors.
         if !operator_admitted(principal) {
             return Err(error(
                 "permissions_operator_required",
                 "permissions operations require the direct operator or reserved:cingulate",
             ));
         }
-        let request: ToolCallRequest = serde_json::from_slice(body).map_err(|e| {
-            error(
-                "invalid_params",
-                format!("invalid permissions request: {e}"),
-            )
-        })?;
+        let (name, params) = parse(body)?;
+        self.answer_parsed(&name, params).await
+    }
+
+    async fn answer_parsed(&self, name: &str, params: Value) -> Answer {
         let now = super::held::epoch_ms();
-        match request.name.as_str() {
+        match name {
             "permissions.list" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Params {
                     agent_id: Option<String>,
                 }
-                let params: Params = serde_json::from_value(request.arguments).map_err(|e| {
+                let params: Params = serde_json::from_value(params).map_err(|e| {
                     error(
                         "invalid_params",
                         format!("invalid permissions.list arguments: {e}"),
@@ -71,7 +108,7 @@ impl Permissions {
                 struct Params {
                     id: String,
                 }
-                let params: Params = serde_json::from_value(request.arguments).map_err(|e| {
+                let params: Params = serde_json::from_value(params).map_err(|e| {
                     error(
                         "invalid_params",
                         format!("invalid permissions.revoke arguments: {e}"),

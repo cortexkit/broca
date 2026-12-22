@@ -1382,7 +1382,19 @@ where
                 ));
                 return Ok(true);
             }
-            if matches!(bind.role, RouteRole::ToolProvider | RouteRole::Permissions) {
+            // The manifest also offers permissions on ordinary management routes. A management
+            // bind with the LlmRunner role uses the management request format here. Other roles
+            // keep their own formats and unknown-method behaviour; a non-management route never
+            // qualifies.
+            let management_permissions = bind.management
+                && bind.role == RouteRole::LlmRunner
+                && matches!(
+                    request_operation(&frame.body).as_str(),
+                    "permissions.list" | "permissions.revoke"
+                );
+            if management_permissions
+                || matches!(bind.role, RouteRole::ToolProvider | RouteRole::Permissions)
+            {
                 let service = routes.llm_tools.clone();
                 let in_flight =
                     (bind.role == RouteRole::ToolProvider).then(|| routes.drain.sessionless_call());
@@ -1410,6 +1422,14 @@ where
                                             service
                                                 .permissions()
                                                 .answer(&frame.body, bind.principal.as_ref())
+                                                .await
+                                        } else if management_permissions {
+                                            service
+                                                .permissions()
+                                                .answer_management(
+                                                    &frame.body,
+                                                    bind.principal.as_ref(),
+                                                )
                                                 .await
                                         } else {
                                             service

@@ -3,6 +3,8 @@
 The `classifier/v1` route serves sessionless batches of decision-model requests.
 Its contract is `cortexkit-role-classifier` 0.6.3, using the shared model-batch
 0.3.4 rules; routed operations use `cortexkit-role-routing` 0.7.6.
+TypeSafe's Jev 1.13, 1.14 and 1.16 are available when the catalog lists their
+decision rows. Each uses its versioned provider model ID, not a moving alias.
 
 ## Routing readiness
 

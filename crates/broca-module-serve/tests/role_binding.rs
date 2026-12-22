@@ -12,33 +12,40 @@ use broca_module::serve::{
     ServeHandler, SessionReadRequest, SessionReadResponse, StatusResponse, SubscribeFrom,
 };
 use broca_module::LineageRegistry;
+use broca_module_serve::llm_tools::{LlmTools, NoPrivateContent};
 use broca_module_serve::serve::{
-    serve_connection_with_services, ServeEnd, ServeIoError, VaultGauge,
+    serve_connection_with_llm_tools, ServeEnd, ServeIoError, VaultGauge,
 };
 use broca_module_serve::system_one::{BatchCatalog, Config, SystemOne};
 use broca_protocol::BindIdentity;
+use broca_store::grants::{
+    Card, CardAnswer, CardState, Decision, Grant, GrantsStore, ScopeIdentity,
+};
 use serde_json::{json, Value};
 use subc_protocol::session::ModuleControlRequest;
 use subc_protocol::{
-    BindIdentity as SubcBindIdentity, Flags, Frame, FrameType, ModuleHelloAckBody, Priority,
-    PROTOCOL_VERSION,
+    BindIdentity as SubcBindIdentity, Flags, Frame, FrameType, ModuleHelloAckBody, Principal,
+    Priority, PROTOCOL_VERSION,
 };
 use subc_transport::{read_frame, write_frame};
 use tokio::sync::mpsc;
 
+// The manifest walk sends empty params to every operation. A transient refusal keeps a valid
+// empty read from panicking the fixture; role-isolation tests still fail because they require
+// unknown_method, and NoLineages separately proves that no session actor opens.
 struct NoSessions;
 
 #[async_trait::async_trait]
 impl ServeHandler for NoSessions {
     async fn send(&self, _: SendRequest) -> Result<SendResponse, ServeError> {
-        panic!("role dispatch reached session.send")
+        Err(ServeError::Transient("role fixture has no sessions".into()))
     }
     async fn retract(
         &self,
         _: &BindIdentity,
         _: broca_protocol::SubmissionId,
     ) -> Result<RetractResponse, ServeError> {
-        panic!("role dispatch reached session.retract")
+        Err(ServeError::Transient("role fixture has no sessions".into()))
     }
     async fn subscribe(
         &self,
@@ -46,27 +53,27 @@ impl ServeHandler for NoSessions {
         _: SubscribeFrom,
         _: mpsc::Sender<Delivery>,
     ) -> Result<(), ServeError> {
-        panic!("role dispatch reached session.subscribe")
+        Err(ServeError::Transient("role fixture has no sessions".into()))
     }
     async fn read(&self, _: SessionReadRequest) -> Result<SessionReadResponse, ServeError> {
-        panic!("role dispatch reached session.read")
+        Err(ServeError::Transient("role fixture has no sessions".into()))
     }
     async fn cancel(
         &self,
         _: &BindIdentity,
         _: broca_protocol::RunId,
     ) -> Result<CancelResponse, ServeError> {
-        panic!("role dispatch reached run.cancel")
+        Err(ServeError::Transient("role fixture has no sessions".into()))
     }
     async fn status(&self, _: &BindIdentity) -> Result<StatusResponse, ServeError> {
-        panic!("role dispatch reached session.status")
+        Err(ServeError::Transient("role fixture has no sessions".into()))
     }
     async fn run_status(
         &self,
         _: &BindIdentity,
         _: broca_protocol::RunId,
     ) -> Result<RunStatusResponse, ServeError> {
-        panic!("role dispatch reached run.status")
+        Err(ServeError::Transient("role fixture has no sessions".into()))
     }
 }
 
@@ -97,16 +104,16 @@ impl LineageOpener for NoLineages {
     }
 }
 
-/// The session-address inventory, with the scope reservation a stamped bind's history
-/// authorization reads poisoned: each such read is counted and refused, so a route that
-/// authorizes against session history can't pass unnoticed. Addresses resolve as usual.
+/// The session-address inventory counts history authorization reads. Most role tests poison
+/// those reads; permission tests allow the bind itself, then prove the operations add none.
 struct PoisonAddresses {
     reads: AtomicUsize,
+    refuse_reads: bool,
     inventory: Arc<broca_store::SqliteStore>,
 }
 
 impl PoisonAddresses {
-    fn new() -> Self {
+    fn new(refuse_reads: bool) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = broca_test_support::scratch_root().join(format!(
             "role-binding-inventory-{}-{}",
@@ -123,6 +130,7 @@ impl PoisonAddresses {
         .unwrap();
         Self {
             reads: AtomicUsize::new(0),
+            refuse_reads,
             inventory,
         }
     }
@@ -151,6 +159,9 @@ impl broca_store::SessionAddressResolver for PoisonAddresses {
         broca_store::session_address::SessionAddressError,
     > {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        if !self.refuse_reads {
+            return Ok(None);
+        }
         Err(
             broca_store::session_address::SessionAddressError::Unavailable(
                 broca_store::session_address::InventoryUnavailable::StoreError(
@@ -177,15 +188,24 @@ struct Rig {
     daemon: tokio::io::DuplexStream,
     opens: Arc<NoLineages>,
     history: Arc<PoisonAddresses>,
+    grants: Option<Arc<GrantsStore>>,
     serve: tokio::task::JoinHandle<Result<ServeEnd, ServeIoError>>,
 }
 
 impl Rig {
     async fn start(model_batches: bool) -> Self {
+        Self::start_configured(model_batches, false).await
+    }
+
+    async fn start_with_tools() -> Self {
+        Self::start_configured(true, true).await
+    }
+
+    async fn start_configured(model_batches: bool, with_tools: bool) -> Self {
         let (daemon, module) = tokio::io::duplex(1 << 20);
         let (reader, writer) = tokio::io::split(module);
         let opens = Arc::new(NoLineages::default());
-        let history = Arc::new(PoisonAddresses::new());
+        let history = Arc::new(PoisonAddresses::new(!with_tools));
         let system_one = model_batches.then(|| {
             use broca_module_serve::system_one::{
                 credential::NoCredential, workers_ai::WorkersAi, CLAIRIC_MODEL_PATH,
@@ -210,7 +230,24 @@ impl Rig {
                 .with_clairic(Arc::new(adapter)),
             )
         });
-        let serve = tokio::spawn(serve_connection_with_services(
+        let grants = with_tools.then(|| Arc::new(GrantsStore::open_in_memory().unwrap()));
+        let llm_tools = match (&system_one, &grants) {
+            (Some(system), Some(grants)) => Some(Arc::new(
+                LlmTools::new(
+                    Arc::new(system.fork_for_tools()),
+                    Default::default(),
+                    Arc::new(NoPrivateContent),
+                )
+                .with_held(Arc::new(
+                    broca_module_serve::llm_tools::held::HeldCalls::new(
+                        grants.clone(),
+                        "role-binding".into(),
+                    ),
+                )),
+            )),
+            _ => None,
+        };
+        let serve = tokio::spawn(serve_connection_with_llm_tools(
             reader,
             writer,
             "broca",
@@ -228,11 +265,15 @@ impl Rig {
             None,
             None,
             system_one,
+            llm_tools,
+            None,
+            None,
         ));
         let mut rig = Self {
             daemon,
             opens,
             history,
+            grants,
             serve,
         };
         let hello = rig.reply().await;
@@ -289,6 +330,18 @@ impl Rig {
         sessionless: bool,
         stamped: bool,
     ) -> Frame {
+        self.bind_with_caller(channel, roles, sessionless, stamped, None)
+            .await
+    }
+
+    async fn bind_with_caller(
+        &mut self,
+        channel: u16,
+        roles: Option<&[(&str, &str)]>,
+        sessionless: bool,
+        stamped: bool,
+        principal: Option<Principal>,
+    ) -> Frame {
         // Sessionless binds send an invalid identity to prove they bypass key validation.
         // They also carry a scope stamp, which must not trigger session-history authorization.
         let identity = if sessionless {
@@ -303,7 +356,7 @@ impl Rig {
                 module_id: "broca".into(),
             },
             identity,
-            principal: None,
+            principal,
             consumer_capabilities: None,
             admission_facts: None,
             scope: stamped.then(|| {
@@ -342,19 +395,33 @@ impl Rig {
     }
 
     async fn request_params(&mut self, channel: u16, method: &str, params: Value) -> Frame {
+        self.request_body(channel, json!({"method": method, "params": params}))
+            .await
+    }
+
+    async fn request_body(&mut self, channel: u16, body: Value) -> Frame {
+        self.write_body(channel, 1, body).await;
+        self.reply().await
+    }
+
+    async fn write_body(&mut self, channel: u16, corr: u64, body: Value) {
         self.write(
             Frame::build(
                 FrameType::Request,
                 flags(),
                 channel,
                 1,
-                1,
-                serde_json::to_vec(&json!({"method": method, "params": params})).unwrap(),
+                corr,
+                serde_json::to_vec(&body).unwrap(),
             )
             .unwrap(),
         )
         .await;
-        self.reply().await
+    }
+
+    async fn cancel(&mut self, channel: u16, corr: u64) {
+        self.write(Frame::build(FrameType::Cancel, flags(), channel, 1, corr, vec![]).unwrap())
+            .await;
     }
 
     async fn finish(mut self) {
@@ -450,9 +517,110 @@ fn assert_unknown(frame: &Frame, method: &str) {
     );
 }
 
+fn grant_identity(run: &str) -> ScopeIdentity {
+    ScopeIdentity {
+        owner: "reserved:owner".into(),
+        scope_ref: run.into(),
+        scope_epoch: 1,
+    }
+}
+
+fn seed_grant(store: &GrantsStore, key: &str, at: i64) -> Grant {
+    store
+        .put_card(&Card {
+            project_id: None,
+            dedup_key: key.into(),
+            scope: grant_identity(key),
+            agent_id: "agent".into(),
+            provider: "typesafe".into(),
+            content: "{}".into(),
+            card_id: Some(format!("card-{key}")),
+            state: CardState::Pending,
+        })
+        .unwrap();
+    store
+        .apply_answer(
+            &grant_identity(key),
+            CardAnswer {
+                dedup_key: key.into(),
+                card_id: format!("card-{key}"),
+                decision: Decision::Allow24h,
+                run_live: true,
+            },
+            at,
+        )
+        .unwrap();
+    store
+        .grants()
+        .unwrap()
+        .into_iter()
+        .find(|grant| grant.source_card_id == format!("card-{key}"))
+        .unwrap()
+}
+
+fn management_body(method: &str, params: Value) -> Value {
+    json!({"method":method,"params":params})
+}
+
+fn role_body(name: &str, arguments: Value) -> Value {
+    json!({"name":name,"arguments":arguments})
+}
+
+async fn bind_permission_pair(
+    rig: &mut Rig,
+    management_channel: u16,
+    role_channel: u16,
+    principal: Principal,
+    agent_scoped: bool,
+) {
+    for (channel, roles, sessionless) in [
+        (management_channel, None, false),
+        (role_channel, Some(&[("permissions", "v1")][..]), true),
+    ] {
+        let bound = rig
+            .bind_with_caller(
+                channel,
+                roles,
+                sessionless,
+                agent_scoped,
+                Some(principal.clone()),
+            )
+            .await;
+        assert_eq!(
+            bound.header.ty,
+            FrameType::Response,
+            "binding {channel}: {}",
+            body(&bound)
+        );
+    }
+}
+
+async fn request_permission_forms(
+    rig: &mut Rig,
+    management_channel: u16,
+    role_channel: u16,
+    method: &str,
+    params: Value,
+) -> (Frame, Frame) {
+    let management = rig
+        .request_body(management_channel, management_body(method, params.clone()))
+        .await;
+    let role = rig
+        .request_body(role_channel, role_body(method, params))
+        .await;
+    assert_eq!(
+        management.header.ty, role.header.ty,
+        "{method}: frame kinds differ"
+    );
+    assert_eq!(management.body, role.body, "{method}: reply bodies differ");
+    (management, role)
+}
+
 #[tokio::test]
 async fn legacy_and_explicit_runner_bindings_keep_the_same_bytes() {
-    let mut rig = Rig::start(true).await;
+    // These binds all target ManagementSurface, including the llm-runner declarations. Configure
+    // the permission service so their permissions calls test dispatch, not a missing service.
+    let mut rig = Rig::start_with_tools().await;
     let declarations: &[Option<&[(&str, &str)]>] = &[
         None,
         Some(&[]),
@@ -480,10 +648,13 @@ async fn legacy_and_explicit_runner_bindings_keep_the_same_bytes() {
             "tool.call",
             "late_results",
             "late_results.ack",
-            "permissions.list",
-            "permissions.revoke",
         ] {
             assert_unknown(&rig.request(channel, method).await, method);
+        }
+        for method in ["permissions.list", "permissions.revoke"] {
+            let reply = rig.request(channel, method).await;
+            assert_eq!(reply.header.ty, FrameType::Error);
+            assert_eq!(body(&reply)["code"], "permissions_operator_required");
         }
     }
     rig.finish().await;
@@ -639,6 +810,256 @@ async fn unconfigured_classifier_is_still_refused() {
         body(&reply)["message"],
         "this build does not serve classifier v1"
     );
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn management_permissions_match_role_bytes_for_callers_params_revokes_and_cancel() {
+    let mut rig = Rig::start_with_tools().await;
+    let store = rig.grants.clone().unwrap();
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let management_grant = seed_grant(&store, "management", at);
+    let role_grant = seed_grant(&store, "role", at);
+
+    bind_permission_pair(&mut rig, 1, 2, Principal::Direct, false).await;
+    bind_permission_pair(
+        &mut rig,
+        3,
+        4,
+        Principal::Reserved {
+            module_id: "cingulate".into(),
+        },
+        false,
+    )
+    .await;
+    bind_permission_pair(
+        &mut rig,
+        5,
+        6,
+        Principal::Reserved {
+            module_id: "basal".into(),
+        },
+        false,
+    )
+    .await;
+    // A scope's agent and run attributes never stand in for the attested caller. This pair must
+    // bind successfully so the request reaches the permission caller check itself.
+    bind_permission_pair(
+        &mut rig,
+        7,
+        8,
+        Principal::Reserved {
+            module_id: "owner".into(),
+        },
+        true,
+    )
+    .await;
+    let opens_after_binds = rig.opens.0.load(Ordering::SeqCst);
+    let reads_after_binds = rig.history.reads.load(Ordering::SeqCst);
+
+    let revoked_sample: Value = serde_json::from_str(include_str!(
+        "fixtures/permissions-v1/provider-revoke-revoked.json"
+    ))
+    .unwrap();
+    let not_found_sample: Value = serde_json::from_str(include_str!(
+        "fixtures/permissions-v1/provider-revoke-not-found.json"
+    ))
+    .unwrap();
+    for (management_channel, role_channel) in [(1, 2), (3, 4)] {
+        for params in [json!({}), json!({"agent_id":"agent"})] {
+            let (management, _) = request_permission_forms(
+                &mut rig,
+                management_channel,
+                role_channel,
+                "permissions.list",
+                params,
+            )
+            .await;
+            assert_eq!(management.header.ty, FrameType::Response);
+            assert_eq!(body(&management)["grants"].as_array().unwrap().len(), 2);
+        }
+        let (management, _) = request_permission_forms(
+            &mut rig,
+            management_channel,
+            role_channel,
+            "permissions.revoke",
+            json!({"id":"absent"}),
+        )
+        .await;
+        assert_eq!(body(&management), not_found_sample["reply"]);
+    }
+
+    // The provider contract makes the mint time mandatory because a reader drops rows without it.
+    // Keep the provider sample beside this test so that requirement is checked without the ignored
+    // contract-reference folder that supplied the sample.
+    let provider_list: Value =
+        serde_json::from_str(include_str!("fixtures/permissions-v1/provider-list.json")).unwrap();
+    let sample_row = &provider_list["reply"]["grants"][0];
+    let listing = body(
+        &request_permission_forms(&mut rig, 1, 2, "permissions.list", json!({}))
+            .await
+            .0,
+    );
+    for row in listing["grants"].as_array().unwrap() {
+        for member in [
+            "id",
+            "agent_id",
+            "holder",
+            "module",
+            "subject_label",
+            "scope",
+            "scope_label",
+            "granted_at_ms",
+            "card_ref",
+        ] {
+            assert!(sample_row.get(member).is_some(), "sample lacks {member}");
+            assert!(row.get(member).is_some(), "broca row lacks {member}: {row}");
+        }
+        assert_eq!(row["granted_at_ms"], json!(at));
+    }
+
+    for (method, params) in [
+        ("permissions.list", json!({"agent_id":7})),
+        ("permissions.revoke", json!({})),
+    ] {
+        let (management, _) = request_permission_forms(&mut rig, 1, 2, method, params).await;
+        assert_eq!(management.header.ty, FrameType::Error);
+        assert_eq!(body(&management)["code"], "invalid_params");
+    }
+    for (management_channel, role_channel) in [(5, 6), (7, 8)] {
+        for (method, params) in [
+            ("permissions.list", json!({})),
+            ("permissions.revoke", json!({"id":"absent"})),
+        ] {
+            let (management, _) = request_permission_forms(
+                &mut rig,
+                management_channel,
+                role_channel,
+                method,
+                params,
+            )
+            .await;
+            assert_eq!(management.header.ty, FrameType::Error);
+            assert_eq!(body(&management)["code"], "permissions_operator_required");
+        }
+    }
+
+    // A CANCEL must not cut off a grant mutation. Use one grant per envelope so both forms can
+    // prove the same successful answer, then prove each repeated revoke reports not_found.
+    rig.write_body(
+        1,
+        50,
+        management_body("permissions.revoke", json!({"id":management_grant.id})),
+    )
+    .await;
+    rig.cancel(1, 50).await;
+    let management = rig.reply().await;
+    rig.write_body(
+        2,
+        51,
+        role_body("permissions.revoke", json!({"id":role_grant.id})),
+    )
+    .await;
+    rig.cancel(2, 51).await;
+    let role = rig.reply().await;
+    assert_eq!(management.header.ty, FrameType::Response);
+    assert_eq!(management.header.ty, role.header.ty);
+    assert_eq!(management.body, role.body);
+    assert_eq!(body(&management), revoked_sample["reply"]);
+
+    let management_repeat = rig
+        .request_body(
+            1,
+            management_body("permissions.revoke", json!({"id":management_grant.id})),
+        )
+        .await;
+    let role_repeat = rig
+        .request_body(
+            2,
+            role_body("permissions.revoke", json!({"id":role_grant.id})),
+        )
+        .await;
+    assert_eq!(management_repeat.body, role_repeat.body);
+    assert_eq!(body(&management_repeat), not_found_sample["reply"]);
+    assert_eq!(store.generation("agent", "typesafe").unwrap(), 2);
+    assert_eq!(rig.opens.0.load(Ordering::SeqCst), opens_after_binds);
+    assert_eq!(
+        rig.history.reads.load(Ordering::SeqCst),
+        reads_after_binds,
+        "permission requests touched session history"
+    );
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn management_permissions_without_tools_match_the_role_form() {
+    let mut rig = Rig::start(true).await;
+    bind_permission_pair(&mut rig, 1, 2, Principal::Direct, false).await;
+    for (method, params) in [
+        ("permissions.list", json!({})),
+        ("permissions.revoke", json!({"id":"absent"})),
+    ] {
+        let (management, _) = request_permission_forms(&mut rig, 1, 2, method, params).await;
+        assert_eq!(management.header.ty, FrameType::Error);
+        assert_eq!(body(&management)["code"], "unknown_method");
+    }
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn every_manifest_management_operation_answers_or_names_its_role() {
+    // These operations belong to a separate role envelope. The table is deliberately exhaustive:
+    // an entry fails if management starts answering it, and any other unknown_method fails too.
+    let role_only = BTreeMap::from([
+        ("classify.run", "classifier"),
+        ("extract.run", "extractor"),
+        ("harness_move.list_page", "compaction-runner"),
+        ("late_results", "tool-provider"),
+        ("late_results.ack", "tool-provider"),
+        ("tool.catalog", "tool-provider"),
+    ]);
+    let manifest = broca_module_serve::manifest::manifest("broca");
+    let operations = manifest
+        .provides
+        .iter()
+        .find_map(|role| match role {
+            subc_protocol::manifest::ProviderRole::ManagementSurface { operations, .. } => {
+                Some(operations)
+            }
+            _ => None,
+        })
+        .unwrap();
+    for name in role_only.keys() {
+        assert!(
+            operations.iter().any(|operation| operation.name == *name),
+            "stale role-only table entry: {name}"
+        );
+    }
+    let mut rig = Rig::start_with_tools().await;
+    bind_permission_pair(&mut rig, 1, 2, Principal::Direct, false).await;
+    for operation in operations {
+        let reply = rig.request(1, &operation.name).await;
+        let unknown =
+            reply.header.ty == FrameType::Error && body(&reply)["code"] == json!("unknown_method");
+        if let Some(role) = role_only.get(operation.name.as_str()) {
+            assert!(
+                unknown,
+                "{} now answers on management; remove its {role} table entry: {}",
+                operation.name,
+                body(&reply)
+            );
+        } else {
+            assert!(
+                !unknown,
+                "manifest operation {} is unanswered on management: {}",
+                operation.name,
+                body(&reply)
+            );
+        }
+    }
     rig.finish().await;
 }
 
