@@ -449,11 +449,13 @@ impl<W: Writer> Writer for Before<'_, W> {
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<crate::responses_reasoning::ResponsesReasoningRemovals, SessionError> {
         self.writer
             .responses_reasoning_removals(
                 run_id,
+                from_ordinal,
                 Some(before_seq.map_or(self.request_seq, |seq| seq.min(self.request_seq))),
             )
             .await

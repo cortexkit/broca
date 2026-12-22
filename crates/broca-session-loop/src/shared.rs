@@ -93,6 +93,7 @@ pub enum Request {
     },
     ResponsesReasoningRemovals {
         run_id: String,
+        from_ordinal: u64,
         before_seq: Option<u64>,
         reply: Reply<crate::responses_reasoning::ResponsesReasoningRemovals>,
     },
@@ -466,10 +467,12 @@ impl Writer for ActorWriter {
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<crate::responses_reasoning::ResponsesReasoningRemovals, SessionError> {
         self.ask(|reply| Request::ResponsesReasoningRemovals {
             run_id: run_id.into(),
+            from_ordinal,
             before_seq,
             reply,
         })
@@ -917,12 +920,13 @@ impl RunLink {
             }
             Request::ResponsesReasoningRemovals {
                 run_id,
+                from_ordinal,
                 before_seq,
                 reply,
             } => {
                 let _ = reply.send(
                     session
-                        .responses_reasoning_removals(&run_id, before_seq)
+                        .responses_reasoning_removals(&run_id, from_ordinal, before_seq)
                         .await,
                 );
             }

@@ -235,8 +235,16 @@ pub struct StoreActor<B: SessionBackend> {
     /// What a cut still checks about sealed history, shared with the next actor to open it.
     sealed_view_summaries: Arc<SealedSummaryCache>,
     /// `session.apply_view` commands waiting for the compaction state, which a run holds while
-    /// it writes through this actor (see `apply_view`).
+    /// it writes through this actor, or for `summary_build` (see `apply_view`).
     pending_views: Vec<apply_view::PendingView>,
+    /// The read of sealed history the waiting views' check needs, off the actor.
+    summary_build: Option<apply_view::SummaryBuild>,
+    /// The last build failed, so the views that waited for it are checked with a read of the
+    /// actor's own.
+    summary_failed: bool,
+    /// Holds each `summary_build` until notified, so a test can act while one is running.
+    #[cfg(test)]
+    summary_build_gate: Option<Arc<tokio::sync::Notify>>,
     /// The module's stop, once the actor serves in a module: work a send waits on, such as its
     /// input transforms, gives up when it fires.
     seal: CancellationToken,
@@ -482,6 +490,7 @@ enum Event {
     Request(Option<broca_session_loop::shared::Request>),
     Done(Result<StoreRunEnd, tokio::task::JoinError>),
     MediaBuilt(Result<MediaHistory, tokio::task::JoinError>),
+    SummaryBuilt(apply_view::SummaryBuilt),
     /// A warm's task ended.
     Warmed(
         Result<Result<broca_core::WarmSent, crate::executor::WarmError>, tokio::task::JoinError>,
@@ -621,6 +630,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             compaction_session: Arc::default(),
             sealed_view_summaries: Arc::default(),
             pending_views: Vec::new(),
+            summary_build: None,
+            summary_failed: false,
+            #[cfg(test)]
+            summary_build_gate: None,
             held_release_pending: None,
             seal: CancellationToken::new(),
             fanout: None,
@@ -752,42 +765,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         fanout.attach_ordered(&self.session, from, sink, block_order);
         crate::actor::SubscribeOutcome::Attached
-    }
-
-    /// Work that keeps this session open past its idle deadline: a run, an owed sign-in
-    /// probe, a warm, an account-limit timer, or a subscriber.
-    /// A subscriber holds the actor until the stream can be parked without losing any controls.
-    fn idle_holds(&mut self) -> Vec<&'static str> {
-        let mut holds = Vec::new();
-        if self.sign_in_open_owed
-            && self
-                .sign_in_open_deadline
-                .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
-        {
-            // Waiting for readiness may hold an idle actor for at most two minutes.
-            // Shutdown still exits independently of idle holds.
-            holds.push("sign_in_probe");
-        }
-        if self.run.is_some() {
-            holds.push("active_run");
-        }
-        if self.warm.is_some() {
-            holds.push("manual_warm");
-        }
-        if self.account_limit_timer.is_some() {
-            holds.push("account_limit_pause");
-        }
-        if self.spend_limit_timer.is_some() {
-            holds.push("spend_limit_pause");
-        }
-        if self
-            .fanout
-            .as_mut()
-            .is_some_and(crate::store_fanout::StoreFanout::has_live_subscribers)
-        {
-            holds.push("live_subscriber");
-        }
-        holds
     }
 
     /// The session's writer, storing setup parts not yet durable before each append.
@@ -1074,6 +1051,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let spend_deadline = self.spend_deadline();
             let spend_due = spend_deadline.is_some_and(|deadline| deadline <= (self.now_ms)());
             let built = media_built(&mut self.media_build);
+            let summarized = apply_view::summary_built(&mut self.summary_build);
             let probe_wake = self
                 .sign_in_open_deadline
                 .filter(|_| self.sign_in_open_owed)
@@ -1118,6 +1096,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     end = &mut active.done => Event::Done(end),
                     result = warmed, if has_warm => Event::Warmed(result),
                     built = built => Event::MediaBuilt(built),
+                    summarized = summarized => Event::SummaryBuilt(summarized),
                     command = commands.recv(), if active.started => Event::Command(command),
                 },
                 None => tokio::select! {
@@ -1134,6 +1113,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     _ = expiry::wait(expiry_deadline, &clock) => continue,
                     result = warmed, if has_warm => Event::Warmed(result),
                     built = built => Event::MediaBuilt(built),
+                    summarized = summarized => Event::SummaryBuilt(summarized),
                     command = commands.recv() => Event::Command(command),
                     _ = expiry::wait(account_deadline, &clock) => {
                         Event::AccountLimit(timed_pause.expect("an account-limit timer is armed"))
@@ -1172,6 +1152,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
                 Event::Done(end) => self.finish_run(end).await,
                 Event::MediaBuilt(built) => self.media_built(built).await,
+                Event::SummaryBuilt(built) => self.take_summary(built),
                 Event::Warmed(result) => self.finish_warm(result).await,
                 Event::KeptWarm(record) => self.record_kept_warm(*record).await,
                 Event::Collect => self.collect_unreferenced().await,
@@ -1186,6 +1167,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     idle_deadline = idle_after(tokio::time::Instant::now());
                     answered |= commands::may_write(&command);
                     if let LineageCmd::CutLock { reply, mode } = command {
+                        self.settle_views(commands).await;
                         use broca_wire::agent_data::busy::reason_codes::RUN_ACTIVE;
                         let mut busy = if self.run.is_some() {
                             Some(RUN_ACTIVE)
@@ -1317,6 +1299,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 Event::MediaBuilt(built) => self.media_built(built).await,
                 Event::KeptWarm(record) => self.record_kept_warm(*record).await,
                 Event::Command(_)
+                | Event::SummaryBuilt(_)
                 | Event::Warmed(_)
                 | Event::IdleDeadline
                 | Event::Collect
@@ -4920,6 +4903,8 @@ mod differential;
 mod entries_comparison;
 #[cfg(test)]
 mod head_turn_tests;
+#[cfg(test)]
+mod hold_cost;
 #[cfg(test)]
 mod import_tests;
 #[cfg(test)]

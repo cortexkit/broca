@@ -16,7 +16,9 @@ use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::fold::operations::Operations;
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::Record;
-use broca_session_store::session::{MediaError, NewInputMedia, Session, SessionError};
+use broca_session_store::session::{
+    is_cut_boundary, is_floor_anchor, MediaError, NewInputMedia, Session, SessionError,
+};
 
 /// A run appends one model attempt at a time. Its live observer takes the matching request
 /// facts during the append, without writing them to the session log.
@@ -210,12 +212,14 @@ pub trait Writer {
         Err(SessionError::NotInMemory)
     }
 
-    /// Derive the session's Responses reasoning removals before `before_seq` (exclusive), or
-    /// through the current head when it is absent. A live session also reads attempts that a seal
-    /// moved from the open log into older, immutable ledger segments.
+    /// Derive the Responses reasoning removals of the message with ordinal `from_ordinal` and the
+    /// later ones, as reported before `before_seq` (exclusive), or through the current head when
+    /// it is absent. A live session also reads attempts that a seal moved from the open log into
+    /// older, immutable ledger segments, but none from before that message, which can't name it.
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        _from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<crate::responses_reasoning::ResponsesReasoningRemovals, SessionError> {
         let mut removals = crate::responses_reasoning::ResponsesReasoningRemovals::default();
@@ -568,12 +572,21 @@ impl<B: SessionBackend> Writer for Session<B> {
     }
 
     async fn cut_records(&self) -> Result<Vec<Record>, SessionError> {
-        let records = self
-            .ledger_tail_until(|record| {
-                is_floor_anchor(record)
-                    || matches!(record, Record::RunStart(start) if start.renderer_version < 4 && self.operations.run.as_ref().is_none_or(|run| run.run_id != start.run_id))
-            })
-            .await?;
+        let stops = |record: &Record| {
+            is_floor_anchor(record)
+                || matches!(record, Record::RunStart(start) if start.renderer_version < 4 && self.operations.run.as_ref().is_none_or(|run| run.run_id != start.run_id))
+        };
+        if let Some(tail) = self.cut_tail() {
+            let from = tail
+                .iter()
+                .rposition(|(_, record)| stops(record))
+                .unwrap_or_default();
+            return Ok(tail[from..]
+                .iter()
+                .map(|(_, record)| record.clone())
+                .collect());
+        }
+        let records = self.ledger_tail_until(stops).await?;
         Ok(records
             .into_iter()
             .rev()
@@ -639,15 +652,19 @@ impl<B: SessionBackend> Writer for Session<B> {
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<crate::responses_reasoning::ResponsesReasoningRemovals, SessionError> {
-        let mut removals = crate::responses_reasoning::ResponsesReasoningRemovals::default();
-        for (seq, record) in self.ledger_tail_until(|_| false).await? {
-            if before_seq.is_none_or(|before| seq < before) {
-                removals.observe_record(run_id, &record);
-            }
-        }
-        Ok(removals)
+        let reports = self
+            .input_reports(from_ordinal, before_seq.unwrap_or(u64::MAX))
+            .await?;
+        Ok(
+            crate::responses_reasoning::ResponsesReasoningRemovals::from_reports(
+                run_id,
+                from_ordinal,
+                &reports,
+            ),
+        )
     }
 
     async fn accepted_send(
@@ -1011,20 +1028,9 @@ pub fn is_cut_attempt(record: &Record) -> bool {
     matches!(record, Record::Attempt(attempt) if attempt.is_cut())
 }
 
-// A restart's sealed_in_flight attempt records spend, not the request's signed floor
-// (see cut_attempt_record). Its missing floor is not evidence that no floor applied.
-// Keep walking across it so replay also sees any intervening configuration changes.
-fn is_floor_anchor(record: &Record) -> bool {
-    matches!(record, Record::Attempt(a) if a.is_cut() && a.outcome != "sealed_in_flight")
+fn is_cut_record(record: &Record) -> bool {
+    is_floor_anchor(record) || is_cut_boundary(record)
 }
 
-fn is_cut_record(record: &Record) -> bool {
-    is_floor_anchor(record)
-        || matches!(
-            record,
-            Record::RunStart(_)
-                | Record::ConfigRefrozen(_)
-                | Record::RefreshApplied(_)
-                | Record::TranscriptReverted(_)
-        )
-}
+#[cfg(test)]
+mod cut_tests;

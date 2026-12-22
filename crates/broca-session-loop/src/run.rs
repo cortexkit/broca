@@ -1915,7 +1915,11 @@ where
     ) {
         Some(
             writer
-                .responses_reasoning_removals(&admission.run_id, None)
+                .responses_reasoning_removals(
+                    &admission.run_id,
+                    writer.conversation().window_start(),
+                    None,
+                )
                 .await?,
         )
     } else {
@@ -2469,6 +2473,11 @@ where
                 std::ops::ControlFlow::Continue(ready) => opts = *ready,
                 std::ops::ControlFlow::Break(closed) => return Ok(closed),
             }
+            if let Some(removals) = &mut responses_removals {
+                removals
+                    .cover(writer, &admission.run_id, &mut opts, step_id)
+                    .await?;
+            }
             shown_tags = broca_session_store::record::TagRange::of_sorted(&rendered.shown_tags());
             // The session's cut lies above the window's start: the history before its first kept
             // entry is sealed now, before the request goes out. The request is already built, so
@@ -2590,10 +2599,15 @@ where
                     &mut media_step,
                 ))
                 .await?;
-                let rebuilt = match rebuilt {
+                let mut rebuilt = match rebuilt {
                     std::ops::ControlFlow::Continue(ready) => *ready,
                     std::ops::ControlFlow::Break(closed) => return Ok(closed),
                 };
+                if let Some(removals) = &mut responses_removals {
+                    removals
+                        .cover(writer, &admission.run_id, &mut rebuilt, step_id)
+                        .await?;
+                }
                 let rebuilt = with_plan_system(writer, &next, &durable_system, rebuilt);
                 opts = mid_run::prepare_applied_step(
                     writer,

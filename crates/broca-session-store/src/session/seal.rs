@@ -585,6 +585,11 @@ impl<B: SessionBackend> Session<B> {
         let mut window =
             OpenLogIndex::from_checkpoint(self.window.newest_activity_ms, self.encoder.next_seq());
         window.attempts.last_cut = self.window.attempts.last_cut;
+        window.cuts = self.window.cuts.clone();
+        window.reports = self.window.reports.sealed(
+            self.head.ledger_dir.as_ref(),
+            transcript_dir.as_ref().map_or(0, |root| root.last_seq + 1),
+        );
         let mut open_ids = OpenIds::new(idindex::hash_key(&self.key));
         for batch in batches {
             let kept: Vec<(u64, Record)> = records[batch.clone()]
