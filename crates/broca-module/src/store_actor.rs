@@ -457,6 +457,8 @@ struct Prepared {
 /// What a run drained from the queue starts from.
 struct Drained {
     submission: broca_protocol::SubmissionId,
+    /// The queued record selected a fresh-turn level, possibly Standard by omission.
+    frozen_tier: bool,
     /// When the queued send's message was accepted, which the message keeps.
     written_at_ms: Option<u64>,
     /// What the send's input transforms did when it was queued, as its record kept it.
@@ -1894,6 +1896,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     return false;
                 }
                 let mut request = *request;
+                if let Err(outcome) = service_tier::requested_level(&request) {
+                    let _ = reply.send(outcome);
+                    return false;
+                }
                 if matches!(
                     &request.scope,
                     broca_protocol::SendScope::Stamped(bind)
@@ -1925,6 +1931,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // sends name parameters in `inherit_frozen`. The fill comes after the retry
                 // lookup above, which matches the send as it arrived.
                 if !request.inherit_frozen.is_empty() {
+                    service_tier::own_level_wins(&mut request);
                     match send_phase!(phases, FrozenSettings, self.latest_run_config()) {
                         Ok(Some(config)) => {
                             crate::actor::inherit_frozen_parameters(&mut request, &config)
@@ -2011,19 +2018,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         }
                     }
                 }
-                // A send's service tier level is admitted once its model is known, before the
-                // plan's model-bearing items are checked.
-                let immediate_tier = match send_phase!(
-                    phases,
-                    FrozenSettings,
-                    self.admit_service_tier(&request, manifest.as_deref(), steering || joins)
-                ) {
-                    Ok(tier) => tier,
-                    Err(outcome) => {
-                        let _ = reply.send(outcome);
-                        return false;
-                    }
-                };
                 // A send that leaves its model to the session checks its plan's model-bearing
                 // items against the resolved model. A steer that still leaves its model to the
                 // session runs on the run it joins, so its plan is checked against the latest
@@ -2204,15 +2198,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     }
                 } else {
                     phases.details.branch = Some("start");
-                    self.start_or_defer_send(
-                        start,
-                        delivery,
-                        immediate_tier,
-                        reply,
-                        mailbox,
-                        phases,
-                    )
-                    .await;
+                    self.start_or_defer_send(start, delivery, reply, mailbox, phases)
+                        .await;
                 }
                 false
             }
@@ -4017,7 +4004,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     Ok(class) => {
                         start.session_class = class;
                         let started = std::time::Instant::now();
-                        let result = match self.resolve_queued_tier(&mut start) {
+                        let result = match self.resolve_queued_tier(&mut start, drained.frozen_tier)
+                        {
                             Ok(()) => {
                                 self.freeze_plan(&mut start, mailbox.as_deref_mut(), phases)
                                     .await
@@ -4114,7 +4102,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .transpose()
                 .map_err(|error| format!("the queued send's {name}: {error}"))
         };
-        let mut request = queue::request_of(&send, &self.parts)?;
+        let frozen_tier = queue::has_frozen_tier(&send);
+        let mut request = queue::request_of_for_idle(&send, &self.parts)?;
         request.principal = principal("principal")?;
         // The send's marks, as its queued record kept them.
         let message_marks: Option<broca_protocol::MessageMarks> = send
@@ -4134,6 +4123,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         let identity = match queue::receipt_field(&send, "request_identity_digest") {
             Some(serde_json::Value::String(digest)) => digest.clone(),
+            // A frozen idle selection is admission state, not part of the caller's identity.
+            _ if frozen_tier => {
+                let mut original = request.clone();
+                original.service_tier_level = queue::service_tier_level(&send)?;
+                broca_core::submission_identity_digest(&original)
+            }
             // A send queued without a digest gets one computed from its request, as today.
             _ => broca_core::submission_identity_digest(&request),
         };
@@ -4194,6 +4189,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             start,
             Drained {
                 submission,
+                frozen_tier,
                 written_at_ms,
                 hooks,
                 media,
@@ -4287,6 +4283,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             system_note,
             accepted_at_ms: Some((self.now_ms)()),
         });
+        if service_tier::manifest_has_tier(&manifest) {
+            if let Err(error) = self.require_tier_floor().await {
+                return SessionRefreshOutcome::Error(error);
+            }
+        }
         match self.append_own(record).await {
             Ok(()) => {
                 if manifest

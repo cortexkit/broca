@@ -462,6 +462,7 @@ async fn real_metered_capture_body_with_synthetic_http_headers_reaches_attempt_h
             seal: None,
             progress: None,
             first_attempt: 1,
+            before_attempt: None,
             attempt_hook: Some(hook.clone()),
         },
     )
@@ -502,6 +503,7 @@ async fn synthetic_http_refusal_keeps_reported_usage_and_missing_header_unknown(
             seal: None,
             progress: None,
             first_attempt: 1,
+            before_attempt: None,
             attempt_hook: Some(hook.clone()),
         },
     )
@@ -567,6 +569,7 @@ async fn synthetic_response_evidence_refresh_witness_is_sticky_but_served_accoun
                 seal: None,
                 progress: None,
                 first_attempt: 1,
+                before_attempt: None,
                 attempt_hook: Some(hook.clone()),
             },
         )

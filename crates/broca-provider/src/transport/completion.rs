@@ -3,6 +3,48 @@
 
 use super::*;
 
+/// Send a finished step's last events to the caller, all of them or, when it is cancelled, none.
+pub(super) async fn publish_completion(
+    completion: Vec<NormalizedEvent>,
+    retries_used: u32,
+    tx: &mpsc::Sender<NormalizedEvent>,
+    cancel: &CancellationToken,
+) {
+    if completion.is_empty() {
+        return;
+    }
+
+    let completion = completion
+        .into_iter()
+        .map(|event| match event {
+            NormalizedEvent::Control(ProviderControl::Finished {
+                usage,
+                finish_reason,
+                ..
+            }) => NormalizedEvent::Control(ProviderControl::Finished {
+                usage,
+                finish_reason,
+                retries_used,
+            }),
+            event => event,
+        })
+        .collect::<Vec<_>>();
+
+    // Reserve the assembled message and final Finished control as one batch. Cancellation while
+    // waiting publishes nothing; after reservation, callers always receive both controls.
+    let permits = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        permits = tx.reserve_many(completion.len()) => match permits {
+            Ok(permits) => permits,
+            Err(_) => return,
+        },
+    };
+    for (permit, event) in permits.zip(completion) {
+        permit.send(event);
+    }
+}
+
 /// Whether the stream has closed its step, so a body that then fails or stalls lost nothing:
 /// either its last record is the one the grammar ends a step with, after which no record can
 /// change it (Anthropic's `message_stop`, a Responses `response.completed` or

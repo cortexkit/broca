@@ -1,8 +1,8 @@
-//! Check the requested tier before writing the send. Only sends that can join the active run
-//! are constrained by its tier. A queued send keeps exactly the caller's choice, including
-//! absence: the plan default can change before it starts a run.
+//! The caller's tier constrains joins. A new turn selects its own tier, and the queue keeps
+//! that selection separately from the original request.
 
 use broca_protocol::request::SubmissionRequest;
+use broca_records::record::PlanManifest;
 use broca_session_loop::writer::Writer as _;
 use broca_session_store::backend::SessionBackend;
 use cortexkit_role_llm_runner::service_tier::{ServiceTier, TierProblem};
@@ -11,161 +11,154 @@ use super::StoreActor;
 use crate::actor::SendOutcome;
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
-    /// The tier if this send lands now. Never copy a provisional answer into the queue.
-    pub(super) fn admit_service_tier(
+    /// Validate a join against the admitted run, without rechecking today's provider support.
+    pub(super) fn check_join_service_tier(
         &self,
         request: &SubmissionRequest,
-        manifest: Option<&broca_records::record::PlanManifest>,
-        may_join: bool,
-    ) -> Result<Option<String>, SendOutcome> {
-        use cortexkit_role_llm_runner::head_selection;
-        let operations = self.session.operations();
-        // The session's choice of next-run model, as the send's model inheritance reads it: a
-        // first send's from the plan it fetched, a later one's from the session.
-        let selection = if operations.owner.needs_admission() {
-            manifest.and_then(broca_core::head::manifest_selection)
-        } else {
-            broca_session_loop::plan::selection(operations, &self.parts).map_err(|error| {
-                super::warn_refusal(
-                    &self.key,
-                    operations.run.as_ref().map(|run| run.run_id.as_str()),
-                    "read the session's model selection",
-                    error,
-                );
-                SendOutcome::Transient(super::READ_PLAN_RETRY.into())
-            })?
+    ) -> Result<(), SendOutcome> {
+        let requested = requested_level(request)?;
+        let Some((run, start)) = self
+            .running()
+            .and_then(|run| run.start.as_ref().map(|start| (run, start)))
+        else {
+            return Ok(());
         };
-        if request
-            .service_tier_level
-            .as_deref()
-            .is_some_and(|tier| ServiceTier::parse(tier).is_none())
-        {
+        let config = super::warm::run_config(run, start, &self.parts).map_err(|error| {
             super::warn_refusal(
                 &self.key,
-                operations.run.as_ref().map(|run| run.run_id.as_str()),
-                "parse the requested service tier",
-                &request.service_tier_level,
+                Some(&run.run_id),
+                "read the running service tier",
+                error,
             );
-            return Err(SendOutcome::ServiceTierInvalid {
-                reason: "unsupported_tier",
-                message: "broca does not recognize the requested service tier. Choose a supported tier and try again.".into(),
-            });
-        }
-        // A fresh send with explicit parameters has no previous settings or fixed tier to read.
-        let joining = may_join && self.running().is_some();
-        if !joining
-            && request.service_tier_level.is_none()
-            && selection
-                .as_ref()
-                .and_then(|model| model.service_tier)
-                .is_none()
-        {
-            // Standard by omission needs neither route validation nor a copy of the input.
+            SendOutcome::Error(super::READ_RUN_FAILED.into())
+        })?;
+        let running = broca_protocol::frozen_service_tier(&config.frozen_render_config);
+        check_logical_join(requested, running)
+            .map(|_| ())
+            .map_err(|problem| SendOutcome::ServiceTierInvalid {
+                reason: problem.reason(),
+                message: if problem == TierProblem::RunTierFixed {
+                    format!("The running model call has a fixed {running} service tier. Omit the service tier to join it.")
+                } else {
+                    "broca does not recognize the running service tier. Start a new run to choose a supported tier.".into()
+                },
+            })
+    }
+
+    /// Pick the logical level of a fresh turn, keeping an explicit Standard distinct from omission.
+    pub(super) fn fresh_service_tier(
+        &self,
+        request: &SubmissionRequest,
+        manifest: Option<&PlanManifest>,
+    ) -> Result<Option<String>, SendOutcome> {
+        let requested = requested_level(request)?;
+        // The legacy typed `service_tier` overrides the plan without selecting a logical level.
+        if request.service_tier.is_some() {
             return Ok(None);
         }
-        let latest = if joining || !request.inherit_frozen.is_empty() {
-            operations
-                .run
-                .as_ref()
-                .and_then(|run| run.start.as_ref().map(|start| (run, start)))
-                .map(|(run, start)| {
-                    super::warm::run_config(run, start, &self.parts).map_err(|error| {
-                        super::warn_refusal(
-                            &self.key,
-                            Some(&run.run_id),
-                            "read the latest run's settings for service tier admission",
-                            error,
-                        );
-                        SendOutcome::Error(super::READ_RUN_FAILED.into())
-                    })
-                })
-                .transpose()?
-        } else {
-            None
+        let operations = self.session.operations();
+        let selected = match requested {
+            Some(requested) => Some(requested),
+            None if operations.owner.needs_admission() => manifest
+                .and_then(broca_core::head::manifest_selection)
+                .and_then(|model| model.service_tier),
+            None => broca_session_loop::plan::selection(operations, &self.parts)
+                .map_err(|error| {
+                    super::warn_refusal(
+                        &self.key,
+                        operations.run.as_ref().map(|run| run.run_id.as_str()),
+                        "read the session's model selection",
+                        error,
+                    );
+                    SendOutcome::Transient(super::READ_PLAN_RETRY.into())
+                })?
+                .and_then(|model| model.service_tier),
         };
-        if let Some(running) = latest.as_ref().filter(|_| joining).and_then(|config| {
-            broca_protocol::frozen_applied_service_tier(&config.frozen_render_config)
-        }) {
-            // A join does not admit a new model call. An already admitted tier does not
-            // require a new capability or quote check to accept another message.
-            let requested = request
-                .service_tier_level
-                .as_deref()
-                .and_then(ServiceTier::parse);
-            return check_logical_join(requested, running)
-                .map(|tier| Some(tier.as_str().to_owned()))
-                .map_err(|problem| SendOutcome::ServiceTierInvalid {
-                    reason: problem.reason(),
-                    message: if problem == TierProblem::RunTierFixed {
-                        format!("The running model call has a fixed {running} service tier. Omit the service tier to join it.")
-                    } else {
-                        "broca does not recognize the running service tier. Start a new run to choose a supported tier.".into()
-                    },
-                });
+        let selected = selected.map(|tier| tier.as_str().to_owned());
+        if selected == request.service_tier_level {
+            self.check_selected_tier(request)?;
+        } else {
+            let mut effective = request.clone();
+            effective.service_tier_level.clone_from(&selected);
+            self.check_selected_tier(&effective)?;
         }
-        let mut effective = request.clone();
-        if let Some(config) = &latest {
-            crate::actor::inherit_frozen_parameters(&mut effective, config);
-        }
-        let fixed = latest
-            .as_ref()
-            .filter(|_| joining)
-            .map(|config| {
-                ServiceTier::parse(broca_protocol::frozen_service_tier(
-                    &config.frozen_render_config,
-                ))
-                .ok_or_else(|| SendOutcome::Error(super::READ_RUN_FAILED.into()))
-            })
-            .transpose()?;
-        let model = head_selection::PlanModel::new(
-            &effective.model.provider_module_id,
-            &effective.model.model_id,
-        );
-        let wire = self
-            .executor
-            .head_selection_wire(&model)
-            .unwrap_or_default();
-        let applied = head_selection::check_send_tier(
-            request
-                .service_tier_level
-                .as_deref()
-                .and_then(ServiceTier::parse),
-            fixed,
-            selection.as_ref(),
-            &wire,
-            &broca_wire::broca_role_describe(env!("CARGO_PKG_VERSION")).role,
-        )
-        .map_err(|problem| {
-            tracing::warn!(session = ?self.key, run_id = ?operations.run.as_ref().map(|run| &run.run_id), service_tier = ?request.service_tier_level, provider = %effective.model.provider_module_id, model = %effective.model.model_id, error = ?problem.reason(), "service tier refused");
-            SendOutcome::ServiceTierInvalid {
-                reason: problem.reason(),
-                message: match request.service_tier_level.as_deref() {
-                    Some(tier) => format!("The {tier} service tier is not available for {}/{} in this send. Choose a supported tier and try again.", effective.model.provider_module_id, effective.model.model_id),
-                    None => "The session's service tier is not available for this send. Choose a supported tier and try again.".into(),
-                },
-            }
-        })?;
-        effective.service_tier_level = (!applied.is_standard()
-            || request.service_tier_level.is_some())
-        .then(|| applied.as_str().to_owned());
+        Ok(selected)
+    }
+
+    fn check_selected_tier(&self, effective: &SubmissionRequest) -> Result<(), SendOutcome> {
         self.executor
-            .check_service_tier(&effective)
+            .check_service_tier(effective)
             .map_err(|message| SendOutcome::ServiceTierInvalid {
                 reason: "unsupported_tier",
                 message,
-            })?;
-        Ok(effective.service_tier_level)
+            })
     }
 
-    /// A recorded level (including Standard) is already a choice. Only a send stored
-    /// without one needs the default in force when it reaches `idle_start` or drains.
-    pub(super) fn resolve_queued_tier(&self, start: &mut super::Start) -> Result<(), SendOutcome> {
+    pub(super) fn resolve_queued_tier(
+        &self,
+        start: &mut super::Start,
+        frozen: bool,
+    ) -> Result<(), SendOutcome> {
+        let _ = requested_level(&start.request)?;
+        if frozen {
+            // Recheck support without consulting the current plan, even when the queue selected
+            // Standard by omission.
+            return self.check_selected_tier(&start.request);
+        }
+        // Only a legacy send without a recorded choice looks up today's plan default.
         if start.request.service_tier_level.is_none() && start.request.service_tier.is_none() {
             start.request.service_tier_level =
-                self.admit_service_tier(&start.request, start.manifest.as_deref(), false)?;
+                self.fresh_service_tier(&start.request, start.manifest.as_deref())?;
         }
         Ok(())
     }
+
+    pub(super) async fn require_tier_floor(&mut self) -> Result<(), String> {
+        self.session
+            .require_logical_service_tier()
+            .await
+            .map_err(|error| {
+                super::warn_refusal(
+                    &self.key,
+                    None,
+                    "require the durable service tier feature",
+                    error,
+                );
+                "broca could not save the service tier for this session. Try again.".into()
+            })
+    }
+}
+
+pub(super) fn manifest_has_tier(manifest: &PlanManifest) -> bool {
+    broca_core::head::manifest_selection(manifest).is_some_and(|model| model.service_tier.is_some())
+}
+
+/// A send that names its own level doesn't take the session's frozen one as well.
+pub(super) fn own_level_wins(request: &mut SubmissionRequest) {
+    if request.service_tier_level.is_some() {
+        request
+            .inherit_frozen
+            .remove(&broca_protocol::request::InheritedParam::ServiceTier);
+    }
+}
+
+pub(super) fn requested_level(
+    request: &SubmissionRequest,
+) -> Result<Option<ServiceTier>, SendOutcome> {
+    let Some(level) = request.service_tier_level.as_deref() else {
+        return Ok(None);
+    };
+    let message = if request.service_tier.is_some() {
+        "A send cannot specify both a legacy typed service tier and an abstract service tier."
+    } else if let Some(level) = ServiceTier::parse(level) {
+        return Ok(Some(level));
+    } else {
+        "broca does not recognize the requested service tier. Choose a supported tier and try again."
+    };
+    Err(SendOutcome::ServiceTierInvalid {
+        reason: "unsupported_tier",
+        message: message.into(),
+    })
 }
 
 fn check_logical_join(
@@ -179,5 +172,7 @@ fn check_logical_join(
     Ok(running)
 }
 
+#[cfg(test)]
+mod actor_tests;
 #[cfg(test)]
 mod tests;

@@ -78,6 +78,7 @@ impl Provider for Walls {
             credential_refresh: None,
             served_account_ref: Some("A".into()),
             stopped_usage: None,
+            tier_observation: None,
             account_observation: Box::new(AttemptAccountObservation {
                 failure_received_at_ms: None,
                 ratelimit_headers: Default::default(),

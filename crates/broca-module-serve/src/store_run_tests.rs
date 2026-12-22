@@ -68,6 +68,11 @@ async fn serve_store_run_with_control(
     control: broca_core::run::RunControl,
     auth: Option<broca_protocol::AuthRequest>,
 ) -> broca_module::executor::StoreRunEnd {
+    // The production actor fences fresh logical renders before handing the executor a job.
+    // This driver stands in for that actor; resume keeps the session's existing requirement.
+    if mode == broca_module::executor::StoreRunMode::Fresh && req.service_tier.is_none() {
+        session.require_logical_service_tier().await.unwrap();
+    }
     // The session's image index, handed to the run as its actor hands it over once built.
     let backend: &'static broca_session_store::backend::MemoryBackend = session.backend();
     let mut index = broca_module::store_media::SessionIndex::new(&*session, Some(backend));

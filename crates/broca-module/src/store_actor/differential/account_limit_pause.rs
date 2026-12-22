@@ -102,6 +102,7 @@ impl Provider for Limited {
                 seal: None,
                 progress: None,
                 first_attempt: 0,
+                before_attempt: None,
                 attempt_hook: None,
             },
         )

@@ -37,26 +37,44 @@ mod durable_view_tests;
 /// A memory backend that records how far the session's log is written and how far a barrier
 /// made it durable, and can fail the next barrier.
 #[derive(Default)]
-struct Recording {
+pub(super) struct Recording {
     inner: MemoryBackend,
     /// Per log: its length, and its length at its last barrier.
     logs: Mutex<HashMap<Id128, (u64, u64)>>,
     last_log: Mutex<Option<Id128>>,
     barriers: AtomicUsize,
     fail_barrier: AtomicBool,
+    refuse_logical_tier: AtomicBool,
+    logical_tier_checks: AtomicUsize,
 }
 
 impl Recording {
     /// The newest log's length, its durable length, and how many barriers were appended.
-    fn log_state(&self) -> (u64, u64, usize) {
+    pub(super) fn log_state(&self) -> (u64, u64, usize) {
         let log = self.last_log.lock().unwrap().expect("a log was written");
         let (len, durable) = self.logs.lock().unwrap()[&log];
         (len, durable, self.barriers.load(Ordering::SeqCst))
+    }
+
+    pub(super) fn refuse_logical_tier(&self, refuse: bool) {
+        self.refuse_logical_tier.store(refuse, Ordering::SeqCst);
+    }
+
+    pub(super) fn logical_tier_checks(&self) -> usize {
+        self.logical_tier_checks.load(Ordering::SeqCst)
     }
 }
 
 impl SessionBackend for Recording {
     fn require_features(&self, features: &[&str]) -> Result<(), BackendError> {
+        if features.contains(&broca_records::floor::LOGICAL_SERVICE_TIER_FEATURE) {
+            self.logical_tier_checks.fetch_add(1, Ordering::SeqCst);
+            if self.refuse_logical_tier.load(Ordering::SeqCst) {
+                return Err(BackendError::Io(std::io::Error::other(
+                    "could not raise the service tier floor",
+                )));
+            }
+        }
         self.inner.require_features(features)
     }
 

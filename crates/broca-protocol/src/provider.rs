@@ -275,10 +275,19 @@ pub struct ModelAttempt {
     /// Boxed because it is empty on most attempts and every provider event carries this type.
     #[serde(skip)]
     pub account_observation: Box<AttemptAccountObservation>,
+    /// Raw service tier and speed reported by this attempt's response, never recorded.
+    #[serde(skip)]
+    pub tier_observation: Option<Box<AttemptTierObservation>>,
     /// Runner-local cost evidence for a request without a complete reply. The session loop
     /// records it separately so old transport traces and completed attempts keep their bytes.
     #[serde(skip)]
     pub stopped_usage: Option<Box<StoppedAttemptUsage>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttemptTierObservation {
+    pub service_tier_used: Option<String>,
+    pub speed_used: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -735,5 +744,30 @@ impl<'de> Deserialize<'de> for AttemptOutcome {
             "no_status" => AttemptOutcome::NoStatus,
             _ => AttemptOutcome::Unknown(name),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_attempt_tier_observation_does_not_change_serialized_bytes() {
+        let legacy = concat!(
+            r#"{"attempt":0,"request_body_len":1,"request_body_sha256":"request","#,
+            r#""http_status":200,"response_body_len":2,"response_body_sha256":"response","#,
+            r#""outcome":"complete","ts_ms":3,"transport":"https"}"#,
+        );
+        let mut attempt: ModelAttempt = serde_json::from_str(legacy).unwrap();
+        assert_eq!(attempt.tier_observation, None);
+
+        attempt.tier_observation = Some(Box::new(AttemptTierObservation {
+            service_tier_used: Some("Raw-Tier".into()),
+            speed_used: Some("Raw-Speed".into()),
+        }));
+        let serialized = serde_json::to_string(&attempt).unwrap();
+        assert_eq!(serialized, legacy);
+        let restored: ModelAttempt = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(restored.tier_observation, None);
     }
 }

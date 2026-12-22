@@ -22,6 +22,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     through: Option<&Option<String>>,
     retry: Option<broca_core::provider::CreditedRetry>,
     routing: crate::refusal::StepRouting<'_>,
+    admission: &Admission,
 ) -> Result<Result<Step, StepFailure>, LoopError> {
     let mut limited: Option<Box<FailedAccountLimitAttempt>> = None;
     let mut request_body = None;
@@ -39,6 +40,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
         account_limit_pause,
         request,
         routed_model: routing.routed_model.cloned(),
+        service_tier: attempt::TierContext::of(admission, routing.routed_model),
         sent_on_primary: routing.routed_model.is_none()
             && crate::refusal::has_configured_fallback(seams.provider),
     };
@@ -74,6 +76,12 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
             .map(|seal| seal.with_request_facts(Arc::clone(&context.request.sent))),
         progress: seams.step_progress.clone(),
         first_attempt,
+        before_attempt: fallback_send::before_attempt(
+            seams,
+            admission,
+            selection,
+            routing.routed_model,
+        ),
         attempt_hook: None,
     };
     // A cancel drops the call while it hasn't returned its stream, so a call slow to answer

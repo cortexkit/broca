@@ -39,11 +39,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         mut start: Start,
         delivery: broca_protocol::Delivery,
-        immediate_tier: Option<String>,
         mut reply: oneshot::Sender<SendOutcome>,
         mut mailbox: Option<&mut Commands>,
         phases: &mut send_preview::SendPhases,
     ) {
+        let selected_tier = match send_phase!(
+            phases,
+            FrozenSettings,
+            self.fresh_service_tier(&start.request, start.manifest.as_deref())
+        ) {
+            Ok(tier) => tier,
+            Err(outcome) => {
+                let _ = reply.send(outcome);
+                return;
+            }
+        };
         let outcome = async {
             let plan_started = std::time::Instant::now();
             let frozen = self.freeze_plan(&mut start, mailbox.as_deref_mut(), phases).await;
@@ -95,15 +105,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let outcome = if let Some(provider) = prepared.refused.clone() {
                 SendOutcome::PreUserUnavailable { provider }
             } else {
-                self.queue_transformed(start, delivery, prepared, &staged, phases)
-                    .await
+                self.queue_transformed(
+                    start,
+                    delivery,
+                    prepared,
+                    selected_tier.as_deref(),
+                    &staged,
+                    phases,
+                )
+                .await
             };
             let _ = reply.send(outcome);
             return;
         }
         // A fresh run still starts if a transform refused its input, then ends with that
         // refusal before any model call.
-        start.request.service_tier_level = immediate_tier;
+        start.request.service_tier_level = selected_tier;
         start.prepared.at_ms = at_ms;
         start.prepared.pre_model_error = prepared
             .refused
@@ -197,6 +214,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         ) {
             return retry;
         }
+        let selected_tier = match send_phase!(
+            phases,
+            FrozenSettings,
+            self.fresh_service_tier(&start.request, start.manifest.as_deref())
+        ) {
+            Ok(tier) => tier,
+            Err(outcome) => return outcome,
+        };
         // A send's attachments are staged into its input and checked before its input
         // transforms; the queued record keeps them.
         let staged = match send_phase!(
@@ -249,8 +274,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if let Some(provider) = prepared.refused.clone() {
             return SendOutcome::PreUserUnavailable { provider };
         }
-        self.queue_transformed(start, delivery, prepared, &staged, phases)
-            .await
+        self.queue_transformed(
+            start,
+            delivery,
+            prepared,
+            selected_tier.as_deref(),
+            &staged,
+            phases,
+        )
+        .await
     }
 
     /// The answer to a send that repeats one still queued under the same id, compared with its
@@ -310,6 +342,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         start: Start,
         delivery: broca_protocol::Delivery,
         prepared: crate::actor::pre_user::PreparedInput,
+        selected_tier: Option<&str>,
         staged: &[crate::person_media::StagedMedia],
         phases: &mut send_preview::SendPhases,
     ) -> SendOutcome {
@@ -334,6 +367,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // Save the new scope so the replacement opens tool routes under the admitted epoch.
         let accepting_drain = self.is_accepting_drain();
         let first_deferred = accepting_drain && self.session.operations().owner.needs_admission();
+        let saves_plan_tier = first_deferred
+            && manifest
+                .as_deref()
+                .is_some_and(service_tier::manifest_has_tier);
         let planless_creating = first_deferred && manifest.is_none();
         if planless_creating && start_prepared.tools_were_omitted {
             // An immediate send can cross into the drain after freeze_plan filled in empty
@@ -381,21 +418,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } else {
             None
         };
-        // Register for boot recovery before acknowledging the queue write, even if no run has
-        // registered this session yet.
-        if accepting_drain {
-            if let Err(error) = self.track_recovery() {
-                warn_refusal(
-                    &self.key,
-                    Some(&run_id.0),
-                    "register a queued send for recovery",
-                    error,
-                );
-                return SendOutcome::Transient(
-                    "broca could not queue your message. Try again.".into(),
-                );
-            }
-        }
         let send_awaits =
             self.restart_send_wait(delivery == broca_protocol::Delivery::Interrupt, None);
         let receipt = queue::Receipt {
@@ -418,7 +440,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             delivery: (delivery != broca_protocol::Delivery::Queue).then_some(delivery),
             keep_creating_cache: planless_creating,
         };
-        let record = match queue::queued_send(
+        let mut queued = match queue::queued_send(
             &submission_id.0,
             send_id.as_deref(),
             &request,
@@ -427,7 +449,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             message_marks.as_ref(),
             &mut self.parts,
         ) {
-            Ok(send) => Record::QueuedSend(send),
+            Ok(send) => send,
             Err(error) => {
                 warn_refusal(
                     &self.key,
@@ -438,6 +460,38 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 return SendOutcome::Error(SAVE_SEND_FAILED.into());
             }
         };
+        if request.service_tier.is_none() {
+            if let Err(error) = queue::freeze_queued_tier(&mut queued, selected_tier) {
+                warn_refusal(
+                    &self.key,
+                    Some(&run_id.0),
+                    "freeze the queued service tier",
+                    error,
+                );
+                return SendOutcome::Error(SAVE_SEND_FAILED.into());
+            }
+        }
+        if request.service_tier.is_none() || saves_plan_tier {
+            if let Err(error) = self.require_tier_floor().await {
+                return SendOutcome::Error(error);
+            }
+        }
+        // Register for boot recovery before acknowledging the queue write, even if no run has
+        // registered this session yet.
+        if accepting_drain {
+            if let Err(error) = self.track_recovery() {
+                warn_refusal(
+                    &self.key,
+                    Some(&run_id.0),
+                    "register a queued send for recovery",
+                    error,
+                );
+                return SendOutcome::Transient(
+                    "broca could not queue your message. Try again.".into(),
+                );
+            }
+        }
+        let record = Record::QueuedSend(queued);
         let mut batch = self.with_retention_set(record, start_prepared.retention_policy);
         // An interrupt accepted while a provider holds one of the running run's calls owes that
         // run's cancellation. The run may already have decided to pause for the call, before its

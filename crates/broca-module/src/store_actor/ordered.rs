@@ -29,8 +29,8 @@ use cortexkit_role_llm_runner::errors;
 use tokio::sync::oneshot;
 
 use super::{
-    retry_of_queued, warn_refusal, Start, StoreActor, READ_PLAN_RETRY, READ_RUN_FAILED,
-    READ_SEND_FAILED, SAVE_SEND_FAILED,
+    retry_of_queued, service_tier, warn_refusal, Start, StoreActor, READ_PLAN_RETRY,
+    READ_RUN_FAILED, READ_SEND_FAILED, SAVE_SEND_FAILED,
 };
 use crate::actor::{SendOutcome, StringSender};
 
@@ -787,6 +787,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 submission_id,
             ));
         }
+        let _ = service_tier::requested_level(&request)?;
+        let joins = joins_a_run(&order);
+        if joins {
+            send_phase!(
+                phases,
+                FrozenSettings,
+                self.check_join_service_tier(&request)
+            )?;
+        }
         // A list that starts its run now meets that run's plan check here, writing nothing when
         // it fails, as a plain send that starts a run does (`Self::freeze_plan`): a pending
         // refresh that applies at the run must accept the model the send runs on.
@@ -810,6 +819,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             result?;
         }
         let expired = order.expired_at(now_ms());
+        let idle_tier = if !expired && order.starts_runs() && request.service_tier.is_none() {
+            Some(send_phase!(
+                phases,
+                FrozenSettings,
+                self.fresh_service_tier(&request, manifest.as_deref())
+            )?)
+        } else {
+            None
+        };
         let staged = send_phase!(
             phases,
             Media,
@@ -837,10 +855,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // record keeps them, so the run it starts records them even when the process stops
         // between that record and the run's start.
         let frozen_scope = self.ownership().map_err(SendOutcome::Transient)?.scope;
-        let manifest_kept = match manifest
+        let receipt_plan = manifest
             .as_deref()
-            .filter(|_| self.session.operations().owner.needs_admission())
-        {
+            .filter(|_| self.session.operations().owner.needs_admission());
+        let manifest_kept = match receipt_plan {
             Some(manifest) => Some(
                 queue::receipt_manifest(manifest, &mut self.parts).map_err(SendOutcome::Error)?,
             ),
@@ -898,7 +916,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 && self.session.operations().owner.needs_admission(),
             ..queue::Queued::default()
         };
-        let queued = queue::queued_send(
+        let mut queued = queue::queued_send(
             &submission_id.0,
             send_id.as_deref(),
             &request,
@@ -925,6 +943,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             );
             SendOutcome::Error(SAVE_SEND_FAILED.into())
         };
+        if let Some(tier) = &idle_tier {
+            if joins {
+                queue::freeze_idle_tier(&mut queued, tier.as_deref())
+            } else {
+                queue::freeze_queued_tier(&mut queued, tier.as_deref())
+            }
+            .map_err(|error| save_error(&error))?;
+        }
         let mut records = Vec::with_capacity(4);
         if let Some(old) = &superseded {
             records.push(
@@ -955,6 +981,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } else {
             // A send refused as expired freezes nothing; one queued freezes its policy with it.
             records.extend(self.retention_set(run_prepared.retention_policy.clone()));
+        }
+        if idle_tier.is_some()
+            || request.service_tier_level.is_some()
+            || receipt_plan.is_some_and(service_tier::manifest_has_tier)
+        {
+            self.require_tier_floor()
+                .await
+                .map_err(SendOutcome::Error)?;
         }
         // The queued record keeps the send's media, stored as the session's own objects before
         // the batch, as a queued send's are.

@@ -784,6 +784,9 @@ async fn start_model(shared: Arc<Shared>) -> String {
 /// explicitly pinned to Chat rather than inheriting xAI's Responses default. Their capability
 /// facts below are synthetic test inputs, not claims about those production models.
 const STRUCTURED_OUTPUT_PROVIDER: &str = "xai";
+const SERVICE_TIER_PROVIDER: &str = "fireworks-ai";
+const SERVICE_TIER_MODEL: &str = "conformance-service-tier";
+const SERVICE_TIER_FAST_ID: &str = "conformance-service-tier-fast-wire";
 
 /// The catalog model a structured-output session resolves against, by what its route reports.
 fn structured_output_model(support: Option<bool>) -> &'static str {
@@ -852,11 +855,15 @@ fn seed_structured_output_catalog(state_root: &Path) -> std::io::Result<()> {
         models.insert(format!("xai/conformance-media-{accepts}"), facts);
     }
     let mut tier = row(None);
-    tier["rate.input.mode.priority"] =
+    tier["rate.input.mode.fast"] =
         json!({"currency":"USD","exponent":9,"state":"priced","units":2_000_000_000_u64});
-    tier["rate.output.mode.priority"] =
+    tier["rate.output.mode.fast"] =
         json!({"currency":"USD","exponent":9,"state":"priced","units":4_000_000_000_u64});
-    models.insert("xai/conformance-service-tier".into(), tier);
+    tier["route.mode_wire_ids"] = json!({"fast": SERVICE_TIER_FAST_ID});
+    models.insert(
+        format!("{SERVICE_TIER_PROVIDER}/{SERVICE_TIER_MODEL}"),
+        tier,
+    );
     models.insert(
         format!("{}/{}", output_refs::PROVIDER, output_refs::MODEL),
         output_refs::catalog_row(),
@@ -3324,7 +3331,7 @@ impl BrocaSubject {
             let mut fields = Map::new();
             fields.insert(
                 "model".into(),
-                json!({"provider":"xai","model":"conformance-service-tier"}),
+                json!({"provider":SERVICE_TIER_PROVIDER,"model":SERVICE_TIER_MODEL}),
             );
             // Cache scope carries fixture identity without adding system text beside a plan.
             fields.insert(
@@ -3737,11 +3744,11 @@ impl LlmRunnerSubject for BrocaSubject {
             broca_provider::hash::clamp_prompt_cache_key(&format!("tier-fixture-{session}")),
             session.into(),
         );
-        let mut selected = PlanModel::new("xai", "conformance-service-tier");
+        let mut selected = PlanModel::new(SERVICE_TIER_PROVIDER, SERVICE_TIER_MODEL);
         selected.service_tier = Some(ServiceTier::Fast);
         Ok(Some([
             selected,
-            PlanModel::new("xai", "head-selection-unavailable"),
+            PlanModel::new(SERVICE_TIER_PROVIDER, "head-selection-unavailable"),
         ]))
     }
 
@@ -4737,11 +4744,15 @@ impl LlmRunnerSubject for BrocaSubject {
                 } else {
                     observe_model_request(&request)
                 };
-                observation.service_tier_applied = request
-                    .get("service_tier")
-                    .and_then(Value::as_str)
-                    .filter(|tier| *tier != "default")
-                    .map(|tier| if tier == "priority" { "fast" } else { tier }.to_owned());
+                observation.service_tier_applied = if request["model"] == SERVICE_TIER_FAST_ID {
+                    Some("fast".into())
+                } else {
+                    request
+                        .get("service_tier")
+                        .and_then(Value::as_str)
+                        .filter(|tier| *tier != "default")
+                        .map(str::to_owned)
+                };
                 Ok(observation)
             })
             .collect()
@@ -7316,12 +7327,14 @@ async fn production_executor_installs_hooks_and_describes_ordered_phases() {
     };
     let describe = response(route.request("role.describe", json!({})).await.unwrap());
     let served = route.describe_golden_bytes().await;
-    let golden = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../broca-wire/tests/golden")
-        .join("role_describe.json");
+    let golden =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/served_role_describe.json");
     if std::env::var_os("BROCA_REGENERATE_ROLE_DESCRIBE_GOLDEN").is_some() {
         std::fs::write(&golden, &served).unwrap();
-        println!("role_describe.json: {}", String::from_utf8_lossy(&served));
+        println!(
+            "served_role_describe.json: {}",
+            String::from_utf8_lossy(&served)
+        );
     }
     assert_eq!(
         served,

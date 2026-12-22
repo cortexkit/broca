@@ -586,6 +586,8 @@ async fn the_executor_refuses_an_offer_whose_token_names_another_account() {
 struct AnswersAdmission {
     reply: Result<serde_json::Value, serde_json::Value>,
     asked: std::sync::atomic::AtomicUsize,
+    /// Routing declares no service levels.
+    tierless: bool,
     /// The params of each `route.account_for` asked.
     params: std::sync::Mutex<Vec<serde_json::Value>>,
 }
@@ -597,7 +599,7 @@ impl broca_module_serve::account_routing::RoutingTransport for AnswersAdmission 
     }
 
     async fn service_tier_supported(&self) -> Result<bool, String> {
-        Ok(true)
+        Ok(!self.tierless)
     }
 
     async fn request(&self, body: Vec<u8>) -> broca_module_serve::account_routing::RoutingReply {
@@ -695,6 +697,7 @@ struct ChatgptResumeFixture {
     frozen_fast: bool,
     legacy_service_tier: Option<broca_protocol::request::ServiceTier>,
     recheck_spend_admission: bool,
+    tierless: bool,
 }
 
 async fn admit_chatgpt_resume_capturing_requests(
@@ -733,6 +736,7 @@ async fn admit_chatgpt_resume_capturing_requests(
     let routing = Arc::new(AnswersAdmission {
         reply,
         asked: Default::default(),
+        tierless: fixture.tierless,
         params: Default::default(),
     });
     executor.routing = Some(Arc::new(
@@ -797,7 +801,7 @@ async fn admit_chatgpt_resume_capturing_requests(
             human_prompts: 0,
         },
     };
-    let mut queued_service_tier = None;
+    let queued_service_tier = None;
     let admitted = executor
         .admit_episode(
             EpisodeJob {
@@ -805,7 +809,7 @@ async fn admit_chatgpt_resume_capturing_requests(
                 kind: RunKind::FreshOrResume,
                 auth: &None,
                 conversation_key: &None,
-                queued_service_tier: &mut queued_service_tier,
+                queued_service_tier: &queued_service_tier,
                 media_profile: &None,
                 compaction_media_limits: false,
                 clock: None,
@@ -973,6 +977,51 @@ async fn a_moved_run_readmits_at_its_frozen_fast_tier() {
 #[tokio::test]
 async fn a_spend_limit_recheck_uses_the_runs_frozen_fast_tier() {
     assert_resume_routes_at_frozen_fast_tier("spend-recheck-fast", true).await;
+}
+
+/// A moved run that froze Fast is refused when routing answers any other level, a slower one
+/// included, or declares no levels: it does not go on with the account it recorded. The same
+/// answer to a spending recheck leaves that run waiting on its pause with no credential.
+#[tokio::test]
+async fn a_moved_run_is_refused_when_routing_does_not_answer_its_frozen_level() {
+    for (label, answered, tierless) in [
+        ("slower", Some("standard"), false),
+        ("faster", Some("ultrafast"), false),
+        ("none", None, false),
+        ("undeclared", Some("fast"), true),
+    ] {
+        for recheck_spend_admission in [false, true] {
+            let mut reply = chosen("chatgpt-a", "chatgpt:openai");
+            if let Some(level) = answered {
+                reply["result"]["service_tier_chosen"] = serde_json::json!(level);
+            }
+            let (admitted, requests) = admit_chatgpt_resume_capturing_requests(
+                "moved-resume-refused-level",
+                "chatgpt-a",
+                Ok(reply),
+                ChatgptResumeFixture {
+                    moved: !recheck_spend_admission,
+                    records_change: true,
+                    frozen_fast: true,
+                    recheck_spend_admission,
+                    tierless,
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(requests.len(), usize::from(!tierless), "{label}");
+            if recheck_spend_admission {
+                let admitted = admitted.unwrap_or_else(|error| panic!("{label}: {error}"));
+                assert!(admitted.resolution.selection.is_none(), "{label}");
+                assert!(!matches!(admitted.account_choice, AccountChoice::Routed { .. }), "{label}");
+            } else {
+                let Err(error) = admitted else {
+                    panic!("{label}: the run went on");
+                };
+                assert!(error.contains("service tier"), "{label}: {error}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -1436,6 +1485,7 @@ async fn a_fresh_run_after_chatgpt_a(label: &str, moved_here: bool) -> serde_jso
     let routing = Arc::new(AnswersAdmission {
         reply: Ok(chosen("chatgpt-a", "chatgpt:openai")),
         asked: Default::default(),
+        tierless: false,
         params: Default::default(),
     });
     executor.routing = Some(Arc::new(
@@ -1492,7 +1542,7 @@ async fn a_fresh_run_after_chatgpt_a(label: &str, moved_here: bool) -> serde_jso
             human_prompts: 0,
         },
     };
-    let mut queued_service_tier = None;
+    let queued_service_tier = None;
     executor
         .admit_episode(
             EpisodeJob {
@@ -1500,7 +1550,7 @@ async fn a_fresh_run_after_chatgpt_a(label: &str, moved_here: bool) -> serde_jso
                 kind: RunKind::FreshOrResume,
                 auth: &None,
                 conversation_key: &None,
-                queued_service_tier: &mut queued_service_tier,
+                queued_service_tier: &queued_service_tier,
                 media_profile: &None,
                 compaction_media_limits: false,
                 clock: None,

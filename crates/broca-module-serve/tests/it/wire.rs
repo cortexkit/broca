@@ -1632,7 +1632,7 @@ async fn session_send_refuses_an_unknown_service_tier_before_starting_a_run() {
     let _ = read_one(&mut creader).await;
 
     for (corr, value) in [
-        (11, serde_json::json!("priority")),
+        (11, serde_json::json!("default")),
         (12, serde_json::json!("auto")),
         (13, serde_json::json!("FAST")),
     ] {
@@ -1664,7 +1664,7 @@ async fn session_send_refuses_an_unknown_service_tier_before_starting_a_run() {
         );
         assert_eq!(
             error.message,
-            "Choose a service tier of standard, fast, or ultrafast and try again."
+            "Choose a service tier of standard, fast, ultrafast, priority, flex, or spot and try again."
         );
         assert!(!error.message.contains(['(', '{']) && !error.message.contains("::"));
     }

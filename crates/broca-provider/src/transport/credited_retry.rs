@@ -15,17 +15,6 @@ use super::*;
 /// One slot, because only the step under way can be retried.
 pub(super) type KeptRequests = Arc<std::sync::Mutex<Option<(StepId, Bytes)>>>;
 
-/// A step's runtime inputs: cancellation, deadline, shutdown seal, progress slot, first attempt
-/// ordinal and attempt hook.
-pub(super) type Runtime = (
-    CancellationToken,
-    Option<Instant>,
-    Option<ShutdownSeal>,
-    Option<broca_core::provider::LiveStepProgress>,
-    u32,
-    Option<Arc<dyn broca_core::run::AttemptHook>>,
-);
-
 /// A credited retry's body, sent in place of a render; when it carries a credit, the same body
 /// built with [`MASKED_CREDIT`] in the credit's place, for a request dump; and the credit, which
 /// the retry's control events are cleaned of.
@@ -412,14 +401,6 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
     ) -> Option<mpsc::Receiver<NormalizedEvent>> {
         let retry = self.prepare_credited_retry(step_id, retry)?;
         let secret = retry.prepared.secret.clone();
-        let runtime = (
-            runtime.cancel,
-            runtime.deadline,
-            runtime.seal,
-            runtime.progress,
-            runtime.first_attempt,
-            runtime.attempt_hook,
-        );
         let events = self.start_step_with(step_id, opts, runtime, Some(retry));
         Some(match secret {
             Some(secret) => redacted(events, secret),
