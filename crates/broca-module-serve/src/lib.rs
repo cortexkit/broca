@@ -21,6 +21,8 @@ pub mod bus_events_nats;
 pub mod cache_routing;
 pub mod cache_warm;
 pub mod catalog_refresh;
+#[cfg(test)]
+mod catalog_trust_contract_tests;
 pub mod chatgpt_identity;
 pub mod grant_revokes;
 // Moved into broca-module so the session converter, which the daemon now depends on, can use it
