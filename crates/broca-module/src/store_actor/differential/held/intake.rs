@@ -46,9 +46,10 @@ impl LateResultsFeed for Feed {
     }
 }
 
-struct Delivery {
+pub(super) struct Delivery {
     inner: SlotDelivery,
-    calls: AtomicUsize,
+    pub(super) calls: AtomicUsize,
+    registry: LineageRegistry,
 }
 
 #[async_trait]
@@ -62,18 +63,69 @@ impl HeldDelivery for Delivery {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.deliver(registration, id, entry).await
     }
+
+    /// Sends the notice as the module does: from the call's provider, with the settings the
+    /// session already has.
+    async fn notice(
+        &self,
+        registration: &LateResultRegistration,
+        call: &crate::late_results_puller::YieldedCall,
+        _: &LateEntry,
+    ) -> Result<crate::late_results_puller::NoticeOutcome, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut request = request(&format!("{} finished: late answer", call.tool_call_id.0));
+        request.tools = None;
+        request.inherit_frozen = broca_protocol::request::InheritedParam::ALL
+            .iter()
+            .map(|(param, _)| *param)
+            .collect();
+        request.message_marks = [("notice".to_owned(), json!(true))].into_iter().collect();
+        request.principal = Some(broca_protocol::BindPrincipal::Reserved {
+            module_id: registration.module.clone(),
+        });
+        request.scope = broca_protocol::SendScope::Internal;
+        let sent = self
+            .registry
+            .route_submission_with_order(
+                &registration.bind,
+                RunId("notice".into()),
+                request,
+                RunKind::FreshOrResume,
+                SendKey::SendId("notice".into()),
+                false,
+                broca_protocol::Delivery::Steer,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                serde_json::from_value(json!({"modes": ["tool_result", "steer", "idle_start"]}))
+                    .unwrap(),
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(
+            matches!(
+                sent,
+                SendOutcome::Active { .. } | SendOutcome::Pending { .. }
+            ),
+            "{sent:?}"
+        );
+        Ok(crate::late_results_puller::NoticeOutcome::Delivered)
+    }
 }
 
-struct Intake {
+pub(super) struct Intake {
     intake: Arc<LateResultsIntake>,
     feed: Arc<Feed>,
-    delivery: Arc<Delivery>,
+    pub(super) delivery: Arc<Delivery>,
     store: Arc<LateResultsStore>,
     key: String,
 }
 
 impl Intake {
-    async fn new(side: &Side) -> Self {
+    pub(super) async fn new(side: &Side) -> Self {
         let status = side.status().await;
         let key = status["held_calls"][0]["call_key"]
             .as_str()
@@ -82,7 +134,7 @@ impl Intake {
         Self::for_key(side, key).await
     }
 
-    async fn for_key(side: &Side, key: String) -> Self {
+    pub(super) async fn for_key(side: &Side, key: String) -> Self {
         let store = Arc::new(LateResultsStore::open(&side.dir.join("late-results.db")).unwrap());
         store
             .register_group(&[LateResultRegistration {
@@ -142,6 +194,7 @@ impl Intake {
                 }),
             ),
             calls: AtomicUsize::new(0),
+            registry: side.registry.clone(),
         });
         let intake = LateResultsIntake::new(store.clone(), "broca", delivery.clone(), feed.clone());
         intake.set_session_store(side.registry.store_runtime().unwrap());
@@ -155,7 +208,7 @@ impl Intake {
         }
     }
 
-    async fn tick(&self) {
+    pub(super) async fn tick(&self) {
         self.intake.tick_for_test("tools").await.unwrap();
     }
 }
