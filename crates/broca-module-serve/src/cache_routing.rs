@@ -6,6 +6,7 @@ use std::path::Path;
 
 use broca_catalog::live::{CacheClass, CachePolicy, CacheTtl, MarkerSyntax, WireFamilyId};
 use broca_protocol::BindIdentity;
+use broca_provider::wire::MOONSHOT_HOUR_RETENTION;
 use cortexkit_role_llm_runner::cache::{Cache, Ttl};
 use serde::Deserialize;
 
@@ -266,10 +267,18 @@ fn parse_provider_row(
 ///  - `ttl: none` places no markers and sends no hints;
 ///  - an omitted `ttl`, or no policy, takes the route's default ([`default_cache_policy`]);
 ///  - `short` and `long` take the shortest and longest explicit lifetime the provider's row
-///    offers. A route with no explicit lifetime to choose keeps its provider's own caching.
+///    offers. A route with no explicit lifetime to choose keeps its provider's own caching;
+///  - on Moonshot's paid API (Kimi), `long` asks for the one-hour cache, whatever a config row
+///    says, and `short` keeps the default of five minutes. The Kimi coding plan ignores a
+///    requested lifetime, so it gets no policy of its own and is treated like any other provider.
+///
+/// `moonshot_paid_api` is whether Moonshot's paid API serves the route, as
+/// `CatalogSnapshot::is_moonshot_paid_api` answers it. The provider id alone can't tell: a
+/// provider added by the user can point at that API under any id.
 pub fn resolve_cache_policy(
     family: WireFamilyId,
     provider_id: &str,
+    moonshot_paid_api: bool,
     cache: Option<&Cache>,
     table: &CacheTtlTable,
     bind: &BindIdentity,
@@ -299,6 +308,13 @@ pub fn resolve_cache_policy(
         })
     };
     match family {
+        WireFamilyId::OpenAiChat if moonshot_paid_api && long => Some(CachePolicy {
+            version: CACHE_POLICY_VERSION,
+            class: CacheClass::Hints {
+                cache_key: cache_key(bind),
+                retention: Some(MOONSHOT_HOUR_RETENTION.to_owned()),
+            },
+        }),
         WireFamilyId::AnthropicMessages => markers(MarkerSyntax::AnthropicCacheControl),
         WireFamilyId::BedrockConverse => markers(MarkerSyntax::BedrockCachePoint),
         WireFamilyId::OpenAiChat | WireFamilyId::OpenAiResponses => {
@@ -324,6 +340,18 @@ pub fn resolve_cache_policy(
         | WireFamilyId::Gemini
         | WireFamilyId::GoogleCodeAssist => None,
     }
+}
+
+/// Whether Moonshot's paid API serves a run on `model` through `provider`, by the catalog's
+/// current route. An auth method that picks its own wire family leaves that route.
+pub fn on_moonshot_paid_api(
+    family_override: Option<WireFamilyId>,
+    provider: &str,
+    model: &broca_protocol::ModelHandle,
+) -> bool {
+    family_override.is_none()
+        && broca_catalog::catalog()
+            .is_ok_and(|catalog| catalog.is_moonshot_paid_api(provider, &model.model_id))
 }
 
 /// The refusal a `session.send` gets for its `cache` member before anything is decoded or
@@ -564,6 +592,7 @@ mod tests {
         resolve_cache_policy(
             family,
             provider,
+            false,
             cache,
             &CacheTtlTable::shipped_defaults(),
             &bind("s1"),
@@ -696,6 +725,110 @@ mod tests {
         }
     }
 
+    /// The routes the Kimi policy table is checked on: the coding plan's two providers, the paid
+    /// API's two, providers added by the user that point at either, and a provider that resells
+    /// Kimi.
+    fn kimi_catalog() -> broca_catalog::CatalogSnapshot {
+        let row = |api: &str| {
+            serde_json::from_value(serde_json::json!({
+                "existence": "present",
+                "wire.npm": {"value": "@ai-sdk/openai-compatible", "from": "provider"},
+                "wire.api": {"value": api, "from": "provider"},
+                "capability.reasoning": true, "capability.tool_call": true,
+                "limit.context": 262_144, "limit.output": 32_768,
+            }))
+            .unwrap()
+        };
+        let models = [
+            ("kimi-code-plan-global/k3", "https://api.kimi.ai/coding/v1"),
+            ("kimi-code-plan-cn/k3", "https://api.kimi.com/coding/v1"),
+            ("moonshotai/k3", "https://api.moonshot.ai/v1"),
+            ("moonshotai-cn/k3", "https://api.moonshot.cn/v1"),
+            ("my-kimi-plan/k3", "https://api.kimi.ai/coding/v1"),
+            ("my-kimi/k3", "https://api.moonshot.ai/v1"),
+            ("reseller/k3", "https://llm.example.test/v1"),
+        ]
+        .map(|(id, api)| (id.to_owned(), row(api)));
+        let cache = broca_catalog::CatalogCache::empty();
+        cache
+            .install_for_test(
+                broca_catalog::FusiformCatalogResponse {
+                    source: "models.dev".into(),
+                    resolved_at_ms: 1,
+                    catalog_version: 1,
+                    models: models.into(),
+                    withheld: vec![],
+                    uncertain: vec![],
+                    wire_corrections: vec![],
+                },
+                broca_catalog::CatalogSource::Fusiform,
+            )
+            .unwrap();
+        cache.snapshot().unwrap()
+    }
+
+    #[test]
+    fn kimi_long_asks_for_one_hour_on_the_paid_api_only() {
+        let catalog = kimi_catalog();
+        let mut table = CacheTtlTable::shipped_defaults();
+        let resolve = |table: &CacheTtlTable, provider: &str, cache: Option<&Cache>| {
+            resolve_cache_policy(
+                catalog.wire_family(provider, "k3").expect("served"),
+                provider,
+                catalog.is_moonshot_paid_api(provider, "k3"),
+                cache,
+                table,
+                &bind("s1"),
+            )
+        };
+        let hour = CachePolicy {
+            version: 1,
+            class: CacheClass::Hints {
+                cache_key: cache_key(&bind("s1")),
+                retention: Some("1h".into()),
+            },
+        };
+        let long = cache(Some(Ttl::Long), None);
+        for (provider, paid_api) in [
+            ("kimi-code-plan-global", false),
+            ("kimi-code-plan-cn", false),
+            ("my-kimi-plan", false),
+            ("moonshotai", true),
+            ("moonshotai-cn", true),
+            ("my-kimi", true),
+            ("reseller", false),
+        ] {
+            assert_eq!(
+                resolve(&table, provider, Some(&long)),
+                paid_api.then(|| hour.clone()),
+                "{provider} long"
+            );
+            for other in [
+                None,
+                Some(cache(None, None)),
+                Some(cache(Some(Ttl::Short), None)),
+                Some(cache(Some(Ttl::None), None)),
+            ] {
+                assert_eq!(
+                    resolve(&table, provider, other.as_ref()),
+                    None,
+                    "{provider} {other:?}"
+                );
+            }
+        }
+        // A config row can't turn Kimi's `long` into a lifetime it has no value for, and `short`
+        // keeps following the row.
+        table.rows.insert(
+            "moonshotai".into(),
+            ProviderCacheRow::Hints {
+                retention: Some("24h".into()),
+            },
+        );
+        assert_eq!(resolve(&table, "moonshotai", Some(&long)), Some(hour));
+        let short = cache(Some(Ttl::Short), None);
+        assert_eq!(retention(resolve(&table, "moonshotai", Some(&short))), None);
+    }
+
     #[test]
     fn the_policy_key_wins_and_meta_alone_defaults_to_its_session() {
         let table = CacheTtlTable::shipped_defaults();
@@ -792,6 +925,7 @@ mod tests {
             marker_ttl(resolve_cache_policy(
                 WireFamilyId::AnthropicMessages,
                 "anthropic",
+                false,
                 Some(&long),
                 &table,
                 &bind("s1")

@@ -1404,6 +1404,18 @@ submissions, and is ignored on resume because the prior frozen render config is 
 `prompt_cache_retention: "24h"`; the ChatGPT/Codex backend rejects that field with HTTP 400, so
 there, and on every other provider, the send is refused at admission.
 
+A cache policy with `ttl: "long"` asks each route for the longest lifetime it offers. On
+Moonshot's paid API, which serves Kimi, that is 1 hour. The request carries `prompt_cache_options:
+{"mode": "implicit", "ttl": "1h"}` and a `prompt_cache_key`. This holds for every provider whose
+base URL is on `api.moonshot.ai` or `api.moonshot.cn`. With `short`, or with no lifetime, the
+request has neither member and the API's default of 5 minutes applies. A cached beginning keeps the
+lifetime it was first written with, and each hit renews it. Beginnings cached for 5 minutes and
+for 1 hour are separate, so a chat that changes its policy writes its beginning again. These rules
+follow Kimi's documentation and haven't been tested live on the paid API. The Kimi coding plan
+(`api.kimi.ai/coding` and `api.kimi.com/coding`) accepts the setting but ignores it (measured 22
+December 2026), so Model Runner doesn't send it there and `long` changes nothing. Model Runner
+doesn't keep a Kimi cache warm.
+
 `session.send.context_management` is OPTIONAL and picks how the session stays inside the model's
 context window (design and rationale: `docs/context-management-design.md`):
 

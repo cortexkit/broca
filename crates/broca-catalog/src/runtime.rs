@@ -768,6 +768,24 @@ impl CatalogSnapshot {
         self.0.catalog.wire_family(provider_id, model_id)
     }
 
+    /// Whether Moonshot's paid API serves this model's route. Of the APIs that serve Kimi, only
+    /// that one is documented to keep a cache for a requested lifetime. Applies the renderer's own
+    /// rule to the quirk and the base URL a run on the route freezes, so a choice made from this
+    /// answer and the frozen config agree. `false` for a model the catalog doesn't serve.
+    pub fn is_moonshot_paid_api(&self, provider_id: &str, model_id: &str) -> bool {
+        let route = self.catalog_route(provider_id, model_id).ok().or_else(|| {
+            let (provider, _) = self.model_for_serving(provider_id, model_id)?;
+            Some((provider.wire_family, provider.base_url))
+        });
+        route.is_some_and(|(family, base_url)| {
+            let quirks = crate::provider_quirks(provider_id, family, &base_url);
+            broca_provider::wire::is_moonshot_paid_api(
+                quirks.moonshot_schema_types,
+                Some(&base_url),
+            )
+        })
+    }
+
     /// Read the prompt-pressure limit retained for one model.
     pub fn context_limit(&self, provider_id: &str, model_id: &str) -> Option<u64> {
         self.0.catalog.context_limit(provider_id, model_id)

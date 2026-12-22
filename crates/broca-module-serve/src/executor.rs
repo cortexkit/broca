@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 
 use broca_catalog::live::WireFamilyId;
 use broca_module_serve::account_routing::{AccountChoice, RoutingClient, SPEND_LIMIT_REACHED};
-use broca_module_serve::{AuthMethod, CacheTtlTable};
+use broca_module_serve::{cache_routing::on_moonshot_paid_api, AuthMethod, CacheTtlTable};
 
 mod account_listing;
 mod account_persona;
@@ -4116,20 +4116,18 @@ impl LiveLoopExecutor {
                         catalog.wire_family(provider, req.model.model_id.as_str())
                     })
                 });
-                match family_for_cache {
-                    Some(family) => {
-                        let policy = broca_module_serve::resolve_cache_policy(
-                            family,
-                            provider,
-                            req.cache.as_ref(),
-                            &self.cache_table,
-                            &req.session,
-                        );
-                        warn_single_call_cache_markers(&policy, &req.tools);
-                        policy
-                    }
-                    None => None,
-                }
+                family_for_cache.and_then(|family| {
+                    let policy = broca_module_serve::resolve_cache_policy(
+                        family,
+                        provider,
+                        on_moonshot_paid_api(family_override, provider, &req.model),
+                        req.cache.as_ref(),
+                        &self.cache_table,
+                        &req.session,
+                    );
+                    warn_single_call_cache_markers(&policy, &req.tools);
+                    policy
+                })
             } else {
                 prior_run.and_then(|prior| frozen_cache_policy(&prior.config))
             },

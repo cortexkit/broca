@@ -149,6 +149,7 @@ fn an_anthropic_fork_request_is_the_head_request_plus_its_messages_and_one_moved
     frozen.cache = broca_module_serve::resolve_cache_policy(
         broca_catalog::live::WireFamilyId::AnthropicMessages,
         "anthropic",
+        false,
         None,
         &broca_module_serve::CacheTtlTable::shipped_defaults(),
         &broca_protocol::BindIdentity::new("/tmp/project", "runner", "session"),

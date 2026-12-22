@@ -342,6 +342,7 @@ fn the_plan_note_fixture_leaves_a_cached_prefix_for_note_delivery() {
         frozen.cache = broca_module_serve::resolve_cache_policy(
             frozen.family_id,
             output_refs::PROVIDER,
+            false,
             cache.as_ref(),
             &broca_module_serve::CacheTtlTable::shipped_defaults(),
             &broca_protocol::BindIdentity::new("/project", "conformance", bind),

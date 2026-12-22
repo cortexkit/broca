@@ -514,6 +514,13 @@ built-in behaviour. Each entry takes one form, chosen with
 OpenAI's own API always uses `24h` for a `long` cache. Some providers use their own caching
 instead.
 
+Kimi on Moonshot's paid API (`api.moonshot.ai` and `api.moonshot.cn`) always uses 1 hour for a
+`long` cache. A run that asks for a `short` cache, or for none in particular, gets that API's
+default of 5 minutes. A `/cache/provider_ttl` entry doesn't change that hour. This follows Kimi's
+documentation and hasn't been tested live. The Kimi coding plan ignores the setting (measured 22
+December 2026), so a `long` cache changes nothing there. Providers that only resell a Kimi model
+keep their own caching.
+
 - Default: no entries
 - Takes effect: restart
 

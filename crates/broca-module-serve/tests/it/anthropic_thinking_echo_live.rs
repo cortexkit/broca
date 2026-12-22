@@ -214,6 +214,7 @@ async fn run_conversation(token: &str, model: &str, run_label: &str) -> Outcome 
     let cache_policy = broca_module_serve::resolve_cache_policy(
         WireFamilyId::AnthropicMessages,
         provider_id,
+        false,
         Some(&{
             let mut cache = cortexkit_role_llm_runner::cache::Cache::default();
             cache.ttl = Some(cortexkit_role_llm_runner::cache::Ttl::Short);
