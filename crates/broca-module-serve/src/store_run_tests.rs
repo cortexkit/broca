@@ -147,6 +147,7 @@ fn request_kind(request: &broca_session_loop::shared::Request) -> &'static str {
         Request::SendRecords { .. } => "send records",
         Request::OpenLogRecords { .. } => "open log records",
         Request::CutRecords { .. } => "cut records",
+        Request::NewestAnsweredStep { .. } => "newest answered step",
         Request::ApplyMayEraseNotes { .. } => "apply may erase notes",
         Request::RunHasAttempt { .. } => "run has attempt",
         Request::SigningConfig { .. } => "signing config",
