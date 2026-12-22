@@ -69,11 +69,12 @@ impl FloorEvidence {
                 | LogError::CheckpointNotFirst
                 | LogError::Checkpoint(_),
             ) => Self::Damage,
-            SessionError::Head(HeadError::Format(_))
+            SessionError::Head(HeadError::Format(_) | HeadError::UnsupportedFeature(_))
             | SessionError::Log(LogError::BatchTooLarge(_))
             | SessionError::TripleMismatch
             | SessionError::InvalidToolRemovalFacts(_)
             | SessionError::InvalidRoutingAdmission(_)
+            | SessionError::UnsupportedImportedDisplay
             | SessionError::BadCut(_)
             | SessionError::ViewNotCarried
             | SessionError::EnrollmentNotCarried

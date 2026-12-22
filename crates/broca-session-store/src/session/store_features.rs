@@ -8,6 +8,13 @@ use broca_records::floor::{
     TOOL_ROUTES_FEATURE,
 };
 
+pub(super) fn reject_imported_display(record: &Record) -> Result<(), SessionError> {
+    if matches!(record, Record::EntryFacts(facts) if facts.imported_display.is_some()) {
+        return Err(SessionError::UnsupportedImportedDisplay);
+    }
+    Ok(())
+}
+
 pub(super) fn record_has_mid_run_apply(record: &Record) -> bool {
     matches!(record, Record::RefreshApplied(applied) if applied.at_step.is_some())
 }

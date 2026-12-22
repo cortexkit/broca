@@ -378,6 +378,9 @@ impl<B: SessionBackend> Session<B> {
         if read.end != log::LogEnd::Clean {
             return Err(SessionError::Damaged(read.end));
         }
+        for (_, record) in &read.records {
+            super::store_features::reject_imported_display(record)?;
+        }
         let checkpoint = checkpoint.ok_or(SessionError::Damaged(log::LogEnd::Clean))?;
         Ok((read.records, read.batches, checkpoint))
     }

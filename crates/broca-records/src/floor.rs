@@ -101,6 +101,9 @@ pub const ROUTING_ADMISSION_FEATURE: &str = "record-fields/v13";
 /// tell who is allowed to send or which plan a send must use without a run start.
 pub const SESSION_ADOPTED_FEATURE: &str = "record-fields/v14";
 
+/// Feature for sealed import archives. Not advertised until archives can be read in full.
+pub const SEALED_IMPORT_FEATURE: &str = "sealed-import/v1";
+
 /// Feature names this build accepts from session logs, store cuts and session moves.
 pub const KNOWN_FEATURES: &[&str] = &[
     RECORD_FIELDS_FEATURE_V1,

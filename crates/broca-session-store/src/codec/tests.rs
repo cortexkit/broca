@@ -5,6 +5,8 @@ use proptest::prelude::*;
 use super::*;
 use crate::{message, oneof, values};
 
+mod sealed_import_types;
+
 values! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Colour {

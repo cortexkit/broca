@@ -288,6 +288,7 @@ impl<B: SessionBackend> Session<B> {
             cold_since_ms: None,
             appends_in_conversation: head.appends_in_conversation,
             cipher: head.cipher,
+            start: head.start,
         };
         Session::create_from_head(staging, self.addr.clone(), replacement, &self.key, log).await
     }

@@ -1159,7 +1159,7 @@ fn delivery(
         })?;
     Ok(Some(broca_protocol::tags::DeliveryAttribution {
         mode,
-        tool_call_id: facts.delivery_tool_call_id.clone(),
+        tool_call_id: facts.delivery_tool_call_id.as_deref().map(str::to_owned),
     }))
 }
 

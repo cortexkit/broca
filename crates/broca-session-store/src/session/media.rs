@@ -564,6 +564,9 @@ impl<B: SessionBackend> Session<B> {
         if self.poisoned {
             return Err(SessionError::Poisoned);
         }
+        records
+            .iter()
+            .try_for_each(super::store_features::reject_imported_display)?;
         let first = self.next_seq();
         let mut records = records.to_vec();
         let mut written = false;
@@ -649,6 +652,9 @@ impl<B: SessionBackend> Session<B> {
         first: u64,
         media: Vec<super::NewInputMedia>,
     ) -> Result<bool, SessionError> {
+        records
+            .iter()
+            .try_for_each(super::store_features::reject_imported_display)?;
         // Objects written here, by digest: later media of the batch with the same bytes point at
         // the same object. The open log's index learns them only once the batch is appended, so
         // a failed append leaves it naming nothing the log doesn't.

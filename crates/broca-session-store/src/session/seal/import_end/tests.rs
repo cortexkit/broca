@@ -20,6 +20,8 @@ cipher_tests!(
     a_second_imported_group_seals_after_the_first_and_both_read_back,
     an_interrupted_import_end_loads_to_before_or_after_it,
     a_failed_import_end_undoes_itself_and_runs_again,
+    sealed_import_display_refuses_append_before_any_write,
+    sealed_import_display_in_the_log_refuses_seal_and_load,
 );
 
 fn triple() -> SessionTriple {
@@ -192,6 +194,7 @@ fn facts(ordinal: u64, mid: &str, tag_base: u64) -> Record {
         reasoning_summaries: Vec::new(),
         rich_ui: None,
         reply_method: None,
+        imported_display: None,
         notices: Vec::new(),
         runner_tag_base: None,
         legacy_view_seq: None,
@@ -375,6 +378,87 @@ async fn import(session: &mut Session<&MemoryBackend>, group: &Group, ids: Vec<(
         )
         .await
         .unwrap();
+}
+
+fn set_display(record: &mut Record) {
+    let Record::EntryFacts(facts) = record else {
+        panic!("expected entry facts");
+    };
+    std::sync::Arc::make_mut(facts).imported_display = Some(Box::new(
+        broca_protocol::json::Json::from_text(r#"{"completed_at":1234}"#).unwrap(),
+    ));
+}
+
+fn sealed_import_display_refuses_append_before_any_write(cipher: Cipher) {
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let mut session = create(&backend, cipher).await;
+        let mut group = group("run", 1, "display");
+        set_display(&mut group.records[2]);
+        let first = session.next_seq();
+        backend.crash_after(Some(0));
+
+        assert!(matches!(
+            session.append(&group.records, true).await,
+            Err(SessionError::UnsupportedImportedDisplay)
+        ));
+        assert!(matches!(
+            session
+                .append_input_media(&group.records, group.media.clone(), true)
+                .await,
+            Err(SessionError::UnsupportedImportedDisplay)
+        ));
+        assert!(matches!(
+            session
+                .prepare_import(
+                    &group.records,
+                    group.media,
+                    group.ids,
+                    &receipt(group.messages.len() as u64),
+                    None,
+                )
+                .await,
+            Err(SessionError::UnsupportedImportedDisplay)
+        ));
+        assert_eq!(session.next_seq(), first);
+        assert!(!session.poisoned);
+    });
+}
+
+fn sealed_import_display_in_the_log_refuses_seal_and_load(cipher: Cipher) {
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let mut session = create(&backend, cipher).await;
+        let group = group("run", 1, "display");
+        import(&mut session, &group, group.ids.clone()).await;
+
+        // Store a facts record directly as a fixture. The session writer can't append it.
+        let mut record = group.records[2].clone();
+        set_display(&mut record);
+        let encoded = session.encoder.batch(&[record]).unwrap();
+        backend
+            .append_log(
+                &addr(),
+                &session.log,
+                &encoded.bytes,
+                session.encoder.offset(),
+                session.version,
+                true,
+            )
+            .await
+            .unwrap();
+        session.encoder.written(&encoded);
+        backend.crash_after(Some(0));
+
+        assert!(matches!(
+            session.seal_import_end(100).await,
+            Err(SessionError::UnsupportedImportedDisplay)
+        ));
+        assert!(matches!(
+            Session::load(&backend, addr(), &triple(), &deployment(cipher)).await,
+            Err(SessionError::Fold(reason)) if reason.contains("UnsupportedImportedDisplay")
+        ));
+    });
 }
 
 /// Every message of `group` reads back from `session` whole, with its stored content (opaque

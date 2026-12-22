@@ -38,6 +38,7 @@ pub fn entry_facts(
         reasoning_summaries: Vec::new(),
         rich_ui: None,
         reply_method: None,
+        imported_display: None,
         runner_tag_base: None,
         legacy_view_seq: None,
         notices: Vec::new(),
