@@ -1580,8 +1580,9 @@ never dispatched to a tool module. A sleeping run stays `active`. An API key's t
 
 broca also serves the `classifier/v1` role (`cortexkit-role-classifier`, with the
 batch rules of `cortexkit-model-batch`) from the same management surface, for the
-decision models it routes: TypeSafe's `typesafe/jev-1.13.0`, Cloudflare Workers
-AI's `cloudflare-workers-ai/@cf/cloudflare/clef` and `.../clef-flash`, and OpenAI's
+decision models it routes: TypeSafe's `typesafe/jev-1.13.0`, `typesafe/jev-1.14.0`
+and `typesafe/jev-1.16.0`, Cloudflare Workers AI's
+`cloudflare-workers-ai/@cf/cloudflare/clef` and `.../clef-flash`, and OpenAI's
 `openai/gpt-6-luna-decisions` in this build.
 The manifest lists `classifier/v1` in `capabilities.provides`.
 

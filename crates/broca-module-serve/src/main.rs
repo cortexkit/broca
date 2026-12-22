@@ -903,7 +903,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
                 let typesafe = Arc::new(typesafe);
                 vec![
                     broca_module_serve::system_one::ModelPin::jev(typesafe.clone()),
-                    broca_module_serve::system_one::ModelPin::jev_1_14(typesafe),
+                    broca_module_serve::system_one::ModelPin::jev_1_14(typesafe.clone()),
+                    broca_module_serve::system_one::ModelPin::jev_1_16(typesafe),
                     broca_module_serve::system_one::ModelPin::clef(clef),
                     broca_module_serve::system_one::ModelPin::clef_flash(clef_flash),
                     broca_module_serve::system_one::ModelPin::openai_decisions(Arc::new(

@@ -254,6 +254,9 @@ pub struct ModelPin {
 /// newer versions come from the catalog and use the same TypeSafe endpoint and host as 1.13.0.
 pub const JEV_1_14_0: &str = "typesafe/jev-1.14.0";
 
+/// TypeSafe's Jev 1.16.0 row in the curated catalog.
+pub const JEV_1_16_0: &str = "typesafe/jev-1.16.0";
+
 /// A catalog key's provider id and model id. Catalog keys are `<provider>/<model>` and only
 /// the provider id is free of slashes, so the key splits once, at its first slash: Clef's
 /// `cloudflare-workers-ai/@cf/cloudflare/clef` is provider `cloudflare-workers-ai`, model
@@ -296,6 +299,11 @@ impl ModelPin {
     /// TypeSafe's Jev 1.14.0.
     pub fn jev_1_14(provider: Arc<dyn ClassifierProvider>) -> Self {
         Self::typesafe_jev(JEV_1_14_0, provider)
+    }
+
+    /// TypeSafe's Jev 1.16.0.
+    pub fn jev_1_16(provider: Arc<dyn ClassifierProvider>) -> Self {
+        Self::typesafe_jev(JEV_1_16_0, provider)
     }
 
     /// The TypeSafe Jev version `catalog_id` names, text only. The request's `model` is the

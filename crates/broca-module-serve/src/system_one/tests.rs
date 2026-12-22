@@ -623,6 +623,68 @@ async fn jev_1_14_sends_its_own_version_and_lists_with_its_catalog_row() {
     assert_eq!(sent["model"], "jev-1.14.0");
 }
 
+#[tokio::test]
+async fn jev_1_16_sends_its_own_version_and_lists_with_its_catalog_row() {
+    let stand_in = Arc::new(StandIn::default());
+    let with_row = |kind: Option<&str>| {
+        let mut rows = HashMap::from([
+            (JEV.to_owned(), row(Some("decision"))),
+            (JEV_1_14_0.to_owned(), row(Some("decision"))),
+        ]);
+        if let Some(kind) = kind {
+            let mut jev = row(Some(kind));
+            jev.context_tokens = Some(64_000);
+            jev.input_rate_nanos = Some(21_000_000);
+            rows.insert(JEV_1_16_0.to_owned(), jev);
+        }
+        Arc::new(SystemOne::new(
+            Arc::new(SystemOneStore::open_in_memory().unwrap()),
+            "this-process",
+            Arc::new(Rows(rows)),
+            vec![
+                ModelPin::jev(stand_in.clone()),
+                ModelPin::jev_1_14(stand_in.clone()),
+                ModelPin::jev_1_16(stand_in.clone()),
+            ],
+            Config::default(),
+            Arc::default(),
+        ))
+    };
+    let listed = |service: &SystemOne| {
+        serde_json::to_value(service.describe()).unwrap()["models"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    for kind in [None, Some("chat")] {
+        let models = listed(&with_row(kind));
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0]["model"], JEV);
+        assert_eq!(models[1]["model"], JEV_1_14_0);
+    }
+    let service = with_row(Some("decision"));
+    let models = listed(&service);
+    assert_eq!(models.len(), 3);
+    assert_eq!(models[2]["model"], JEV_1_16_0);
+    assert_eq!(models[2]["price"]["input_per_mtok_usd"], json!(0.021));
+    assert_eq!(models[2]["price"]["output_per_mtok_usd"], json!(0));
+    stand_in.script(
+        "a",
+        vec![Script::Answer(
+            r#"{"model":"jev-1.16.0","answers":{"q":{"type":"noul","noul":0.3}}}"#.to_owned(),
+        )],
+    );
+    let rig = Rig {
+        service,
+        stand_in: stand_in.clone(),
+        gauge: Arc::default(),
+        store: Arc::new(SystemOneStore::open_in_memory().unwrap()),
+    };
+    admitted(&rig, params("jev-1.16", JEV_1_16_0, &["a"], None)).await;
+    let sent: Value = serde_json::from_str(&stand_in.bodies.lock().unwrap()[0]).unwrap();
+    assert_eq!(sent["model"], "jev-1.16.0");
+}
+
 /// A reply naming another model is still answered and stored; only the difference is
 /// reported, so the row's pin, not the provider's alias resolution, decides what is billed.
 #[tokio::test]
