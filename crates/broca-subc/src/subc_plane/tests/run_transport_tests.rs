@@ -83,11 +83,14 @@ async fn run_transport_cache_expires_after_a_minute_and_route_invalidation_force
     );
     let plane = SubcToolPlane::with_connection(conn.clone(), provider);
     let bind = BindIdentity::new("/project", "test", "ttl");
-    assert!(plane.run_transport(&bind, None, &plan).await.is_empty());
+    assert!(plane
+        .run_transport(&bind, None, &plan, None)
+        .await
+        .is_empty());
     tokio::time::advance(Duration::from_secs(59)).await;
     let another_plane = SubcToolPlane::with_connection(conn.clone(), provider);
     assert!(another_plane
-        .run_transport(&bind, None, &plan)
+        .run_transport(&bind, None, &plan, None)
         .await
         .is_empty());
     assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 1);
@@ -96,7 +99,7 @@ async fn run_transport_cache_expires_after_a_minute_and_route_invalidation_force
         Some("worker")
     );
     tokio::time::advance(Duration::from_secs(1)).await;
-    let changed = plane.run_transport(&bind, None, &plan).await;
+    let changed = plane.run_transport(&bind, None, &plan, None).await;
     assert_eq!(
         changed[provider].yield_tools.as_ref().unwrap(),
         &BTreeSet::from(["bash".into(), "bash_watch".into()])
@@ -104,7 +107,10 @@ async fn run_transport_cache_expires_after_a_minute_and_route_invalidation_force
     assert!(changed[provider].schema_pins.is_none());
     assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 2);
     plane.invalidate_route(&bind);
-    assert!(plane.run_transport(&bind, None, &plan).await.is_empty());
+    assert!(plane
+        .run_transport(&bind, None, &plan, None)
+        .await
+        .is_empty());
     assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 3);
 }
 
@@ -118,7 +124,7 @@ async fn run_transport_malformed_catalog_keeps_the_manifest_and_warns_once() {
     let capture = broca_test_support::LogCapture::new();
     for _ in 0..2 {
         assert!(capture
-            .scope_future(plane.run_transport(&bind, None, &plan))
+            .scope_future(plane.run_transport(&bind, None, &plan, None))
             .await
             .is_empty());
     }
@@ -150,7 +156,7 @@ async fn run_transport_successfully_withdrawn_promises_override_but_never_replac
     );
     let plane = SubcToolPlane::with_connection(conn, provider);
     let bind = BindIdentity::new("/project", "test", provider);
-    let facts = plane.run_transport(&bind, None, &plan).await;
+    let facts = plane.run_transport(&bind, None, &plan, None).await;
     assert_eq!(
         facts[provider],
         broca_records::record::FrozenProviderDeclarations::default()
@@ -199,13 +205,16 @@ async fn run_transport_failed_or_slow_reads_keep_stale_facts_and_warn_once_per_c
         let plane = SubcToolPlane::with_connection(conn.clone(), provider);
         let bind = BindIdentity::new("/project", "test", provider);
         if stale {
-            assert!(!plane.run_transport(&bind, None, &plan).await.is_empty());
+            assert!(!plane
+                .run_transport(&bind, None, &plan, None)
+                .await
+                .is_empty());
         }
         tokio::time::advance(Duration::from_secs(60)).await;
         let capture = broca_test_support::LogCapture::new();
         for _ in 0..2 {
             let facts = capture
-                .scope_future(plane.run_transport(&bind, None, &plan))
+                .scope_future(plane.run_transport(&bind, None, &plan, None))
                 .await;
             assert_eq!(!facts.is_empty(), stale);
         }
@@ -213,7 +222,7 @@ async fn run_transport_failed_or_slow_reads_keep_stale_facts_and_warn_once_per_c
             tokio::time::advance(Duration::from_secs(60)).await;
             conn.script_route_open(provider, Duration::from_secs(10), None);
             let facts = capture
-                .scope_future(plane.run_transport(&bind, None, &plan))
+                .scope_future(plane.run_transport(&bind, None, &plan, None))
                 .await;
             assert_eq!(!facts.is_empty(), stale);
         }
@@ -258,10 +267,19 @@ async fn run_transport_failed_and_slow_attempts_are_throttled_until_invalidation
         let plane = SubcToolPlane::with_connection(conn.clone(), provider);
         let bind = BindIdentity::new("/project", "test", provider);
         let began = Instant::now();
-        assert!(plane.run_transport(&bind, None, &plan).await.is_empty());
-        assert!(plane.run_transport(&bind, None, &plan).await.is_empty());
+        assert!(plane
+            .run_transport(&bind, None, &plan, None)
+            .await
+            .is_empty());
+        assert!(plane
+            .run_transport(&bind, None, &plan, None)
+            .await
+            .is_empty());
         tokio::time::advance(Duration::from_secs(59).saturating_sub(began.elapsed())).await;
-        assert!(plane.run_transport(&bind, None, &plan).await.is_empty());
+        assert!(plane
+            .run_transport(&bind, None, &plan, None)
+            .await
+            .is_empty());
         assert_eq!(
             conn.catalog_calls.load(Ordering::SeqCst),
             1,
@@ -269,10 +287,16 @@ async fn run_transport_failed_and_slow_attempts_are_throttled_until_invalidation
         );
         conn.script_route_open(provider, Duration::ZERO, None);
         tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(!plane.run_transport(&bind, None, &plan).await.is_empty());
+        assert!(!plane
+            .run_transport(&bind, None, &plan, None)
+            .await
+            .is_empty());
         assert_eq!(conn.catalog_calls.load(Ordering::SeqCst), 2);
         plane.invalidate_route(&bind);
-        assert!(plane.run_transport(&bind, None, &plan).await.is_empty());
+        assert!(plane
+            .run_transport(&bind, None, &plan, None)
+            .await
+            .is_empty());
         assert_eq!(
             conn.catalog_calls.load(Ordering::SeqCst),
             3,
@@ -306,7 +330,7 @@ async fn run_transport_schema_drift_freezes_the_whole_provider_with_definition_f
         let plane = SubcToolPlane::with_connection(conn, &provider);
         let bind = BindIdentity::new("/project", "test", &provider);
         let (facts, logs) =
-            broca_test_support::capture_logs(plane.run_transport(&bind, None, &plan)).await;
+            broca_test_support::capture_logs(plane.run_transport(&bind, None, &plan, None)).await;
         assert_eq!(facts.is_empty(), drift);
         assert_eq!(
             logs.iter()
@@ -379,7 +403,7 @@ async fn tool_routes_unchanged_provider_schema_is_neither_drift_nor_compatible_c
     );
     let plane = SubcToolPlane::with_connection(conn, provider);
     let bind = BindIdentity::new("/project", "test", "routed-versions");
-    plane.run_transport(&bind, None, &plan).await;
+    plane.run_transport(&bind, None, &plan, None).await;
     assert!(plane.compatible_tools(&bind, None, &plan).await.is_empty());
 }
 
@@ -406,7 +430,7 @@ async fn compatible_tools_are_same_major_tools_the_newest_read_defines_different
             plane.compatible_tools(&bind, None, &plan).await.is_empty(),
             "nothing read yet"
         );
-        plane.run_transport(&bind, None, &plan).await;
+        plane.run_transport(&bind, None, &plan, None).await;
         let compatible = plane.compatible_tools(&bind, None, &plan).await;
         assert_eq!(compatible.len(), usize::from(listed), "{current}");
         if listed {
@@ -440,8 +464,8 @@ async fn run_transport_answers_serve_only_the_session_and_request_that_read_them
     let plane = SubcToolPlane::with_connection(conn.clone(), provider);
     let first = BindIdentity::new("/project", "test", "first");
     let second = BindIdentity::new("/project", "test", "second");
-    plane.run_transport(&first, None, &plan).await;
-    plane.run_transport(&second, None, &plan).await;
+    plane.run_transport(&first, None, &plan, None).await;
+    plane.run_transport(&second, None, &plan, None).await;
     assert_eq!(
         conn.tool_calls.load(Ordering::SeqCst),
         2,
@@ -468,7 +492,7 @@ async fn run_transport_answers_serve_only_the_session_and_request_that_read_them
         .to_string(),
     )
     .unwrap();
-    plane.run_transport(&first, None, &other_params).await;
+    plane.run_transport(&first, None, &other_params, None).await;
     assert_eq!(
         conn.tool_calls.load(Ordering::SeqCst),
         3,
@@ -510,7 +534,7 @@ async fn a_scoped_run_reads_no_catalog_on_a_daemon_without_scopes_v1() {
         run_id: None,
     };
     assert!(plane
-        .run_transport(&bind, Some(&scope), &plan)
+        .run_transport(&bind, Some(&scope), &plan, None)
         .await
         .is_empty());
     assert_eq!(
@@ -570,18 +594,24 @@ async fn a_run_takes_the_catalogs_its_own_message_read_and_a_run_a_minute_later_
     let bind = BindIdentity::new("/project", "test", "admitted");
     let read_at = Instant::now();
     tokio::time::advance(Duration::from_secs(4)).await;
-    keep_admitted_transport(&bind, None, &plan, read_at);
+    keep_admitted_transport(&bind, None, &plan, None, read_at);
 
-    assert!(plane.run_transport(&bind, None, &plan).await.is_empty());
+    assert!(plane
+        .run_transport(&bind, None, &plan, None)
+        .await
+        .is_empty());
     assert!(plane.compatible_tools(&bind, None, &plan).await.is_empty());
     tokio::time::advance(Duration::from_secs(55)).await;
-    assert!(plane.run_transport(&bind, None, &plan).await.is_empty());
+    assert!(plane
+        .run_transport(&bind, None, &plan, None)
+        .await
+        .is_empty());
     assert_eq!(conn.catalog_calls.load(Ordering::SeqCst), 0);
     assert_eq!(conn.route_open_calls.load(Ordering::SeqCst), 0);
     assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 0);
 
     tokio::time::advance(Duration::from_secs(1)).await;
-    let changed = plane.run_transport(&bind, None, &plan).await;
+    let changed = plane.run_transport(&bind, None, &plan, None).await;
     assert_eq!(changed.keys().collect::<Vec<_>>(), [first, second]);
     assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 2);
 }
@@ -600,15 +630,24 @@ async fn an_admission_is_kept_for_its_own_session_and_never_over_a_newer_read() 
     let bind = BindIdentity::new("/project", "test", "admitted-late");
     let read_at = Instant::now();
     tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(!plane.run_transport(&bind, None, &plan).await.is_empty());
-    keep_admitted_transport(&bind, None, &plan, read_at);
+    assert!(!plane
+        .run_transport(&bind, None, &plan, None)
+        .await
+        .is_empty());
+    keep_admitted_transport(&bind, None, &plan, None, read_at);
     assert!(
-        !plane.run_transport(&bind, None, &plan).await.is_empty(),
+        !plane
+            .run_transport(&bind, None, &plan, None)
+            .await
+            .is_empty(),
         "the newer read still stands"
     );
     assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 1);
     let other = BindIdentity::new("/project", "test", "admitted-other");
-    assert!(!plane.run_transport(&other, None, &plan).await.is_empty());
+    assert!(!plane
+        .run_transport(&other, None, &plan, None)
+        .await
+        .is_empty());
     assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 2);
 }
 
@@ -633,7 +672,7 @@ async fn a_run_asks_its_providers_together_and_a_silent_one_keeps_only_its_own_f
     let asked = Instant::now();
     let capture = broca_test_support::LogCapture::new();
     let changed = capture
-        .scope_future(plane.run_transport(&bind, None, &plan))
+        .scope_future(plane.run_transport(&bind, None, &plan, None))
         .await;
     assert_eq!(asked.elapsed(), Duration::from_secs(5));
     assert_eq!(changed.keys().collect::<Vec<_>>(), [answering]);
@@ -655,4 +694,203 @@ async fn a_run_asks_its_providers_together_and_a_silent_one_keeps_only_its_own_f
             [answering, "run_start", "answered", "3000"].map(str::to_owned),
         ])
     );
+}
+
+/// `provider` as the daemon lists it while its program runs as launch `spawn`.
+fn started(provider: &str, spawn: u64) -> Vec<CatalogEntry> {
+    let mut listed = inventory(provider);
+    listed[0].incarnation = Some("daemon".into());
+    listed[0].spawn = Some(spawn);
+    listed
+}
+
+/// Lets the tasks that are due run.
+async fn settle() {
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A provider whose program is still the one that was read last is not waited for: the run takes
+/// the newest read, and the provider is read beside it, once however many runs start meanwhile.
+/// That read reaches the session's next run, and nothing of the run under way.
+#[tokio::test(start_paused = true)]
+async fn a_run_starts_with_the_newest_read_of_a_provider_still_running() {
+    let provider = "transport-beside";
+    let plan = versioned_plan(provider, "2.1.0");
+    let conn = ScriptedToolPlaneConnection::new(
+        vec![started(provider, 1); 3],
+        vec![
+            Ok(versioned_catalog("2.1.0", "Run work", 'a')),
+            Ok(versioned_catalog("2.2.0", "Run work, with a timeout", 'b')),
+        ],
+    );
+    let plane = SubcToolPlane::with_connection(conn.clone(), provider);
+    let bind = BindIdentity::new("/project", "test", "beside");
+    conn.script_route_open(provider, Duration::from_secs(3), None);
+    let asked = Instant::now();
+    assert!(plane
+        .run_transport(&bind, None, &plan, None)
+        .await
+        .is_empty());
+    assert_eq!(asked.elapsed(), Duration::from_secs(3), "never read before");
+
+    tokio::time::advance(Duration::from_secs(60)).await;
+    for _ in 0..2 {
+        let asked = Instant::now();
+        assert!(plane
+            .run_transport(&bind, None, &plan, None)
+            .await
+            .is_empty());
+        assert_eq!(asked.elapsed(), Duration::ZERO);
+    }
+    settle().await;
+    assert_eq!(conn.route_open_calls.load(Ordering::SeqCst), 2);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    settle().await;
+    assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        plane.compatible_tools(&bind, None, &plan).await.is_empty(),
+        "the run that started before the read finished takes nothing from it"
+    );
+
+    plane.run_transport(&bind, None, &plan, None).await;
+    assert_eq!(
+        plane.compatible_tools(&bind, None, &plan).await[0]
+            .tool
+            .description,
+        "Run work, with a timeout"
+    );
+    assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 2);
+}
+
+/// A provider that stopped answering holds up no run while its program is the one read last.
+#[tokio::test(start_paused = true)]
+async fn a_silent_provider_still_running_holds_up_no_run() {
+    let provider = "transport-beside-silent";
+    let plan = plan(provider, true);
+    let conn = ScriptedToolPlaneConnection::new(
+        vec![started(provider, 1); 4],
+        vec![Ok(catalog(true, true))],
+    );
+    let plane = SubcToolPlane::with_connection(conn.clone(), provider);
+    let bind = BindIdentity::new("/project", "test", "beside-silent");
+    assert!(!plane
+        .run_transport(&bind, None, &plan, None)
+        .await
+        .is_empty());
+    conn.script_route_open(provider, Duration::from_secs(600), None);
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        settle().await;
+        let asked = Instant::now();
+        assert!(!plane
+            .run_transport(&bind, None, &plan, None)
+            .await
+            .is_empty());
+        assert_eq!(asked.elapsed(), Duration::ZERO);
+        settle().await;
+    }
+    assert_eq!(conn.route_open_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        conn.max_concurrent_route_opens.load(Ordering::SeqCst),
+        1,
+        "each read beside a run ended before the next began"
+    );
+}
+
+/// A provider started again since its last read is waited for, since its new program may have
+/// withdrawn what the old one promised. A connection that follows the daemon's list notices at the
+/// next run, however recent the last read is; a failed attempt on the new program is not repeated
+/// within the minute.
+#[tokio::test(start_paused = true)]
+async fn a_run_waits_for_a_provider_started_again_since_its_last_read() {
+    let provider = "transport-restarted";
+    let plan = plan(provider, true);
+    let conn = ScriptedToolPlaneConnection::new(
+        vec![
+            started(provider, 1),
+            started(provider, 2),
+            started(provider, 3),
+        ],
+        vec![
+            Ok(catalog(true, true)),
+            Ok(catalog(false, true)),
+            Err(ConnError::Protocol("unavailable".into())),
+        ],
+    );
+    let generation = |generation| {
+        *conn.catalog_generation.lock().unwrap() =
+            Some(crate::connection::CatalogGeneration::for_test(generation));
+    };
+    let plane = SubcToolPlane::with_connection(conn.clone(), provider);
+    let bind = BindIdentity::new("/project", "test", "restarted");
+    generation(1);
+    assert!(!plane
+        .run_transport(&bind, None, &plan, None)
+        .await
+        .is_empty());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    generation(2);
+    conn.script_route_open(provider, Duration::from_secs(3), None);
+    let asked = Instant::now();
+    assert!(
+        plane
+            .run_transport(&bind, None, &plan, None)
+            .await
+            .is_empty(),
+        "what the new program answered"
+    );
+    assert_eq!(asked.elapsed(), Duration::from_secs(3));
+
+    generation(3);
+    for _ in 0..2 {
+        assert!(plane
+            .run_transport(&bind, None, &plan, None)
+            .await
+            .is_empty());
+    }
+    assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 3, "one failed try");
+}
+
+/// The module whose message a run answers is never waited for, whether its program is new or it
+/// was never read: it may answer nothing until its message is answered. It is read beside the run.
+#[tokio::test(start_paused = true)]
+async fn a_run_never_waits_for_the_module_whose_message_it_answers() {
+    let provider = "transport-sender";
+    let plan = plan(provider, true);
+    let conn = ScriptedToolPlaneConnection::new(
+        vec![started(provider, 1), started(provider, 2)],
+        vec![Ok(catalog(true, true)), Ok(catalog(false, true))],
+    );
+    conn.script_route_open(provider, Duration::from_secs(3), None);
+    let plane = SubcToolPlane::with_connection(conn.clone(), provider);
+    let bind = BindIdentity::new("/project", "test", "sender");
+    let run = |plane: &SubcToolPlane| {
+        let asked = Instant::now();
+        let facts = futures::FutureExt::now_or_never(plane.run_transport(
+            &bind,
+            None,
+            &plan,
+            Some(provider),
+        ))
+        .expect("nothing is waited for");
+        assert_eq!(asked.elapsed(), Duration::ZERO);
+        !facts.is_empty()
+    };
+    let capture = broca_test_support::LogCapture::new();
+    capture.in_scope(|| assert!(!run(&plane), "never read: the plan's own facts"));
+    assert!(capture.events().iter().any(|event| {
+        event.target == "tool_transport" && event.fields["cause"] == "sender_never_read"
+    }));
+    settle().await;
+    tokio::time::advance(Duration::from_secs(3)).await;
+    settle().await;
+    assert!(run(&plane), "what was read beside the first run");
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(run(&plane), "a new program, still the newest known read");
+    settle().await;
+    tokio::time::advance(Duration::from_secs(3)).await;
+    settle().await;
+    assert!(!run(&plane), "what was read beside the last run");
 }

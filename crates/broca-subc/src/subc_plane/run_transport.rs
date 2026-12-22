@@ -3,9 +3,11 @@ use broca_core::tool_plane::{CompatibleTool, FrozenProviderDeclarations, PlanMan
 use broca_fetch_plan::admit::{decode_transport_catalog, ToolCatalog, OPTIONAL_TOOL_BUDGET};
 use std::sync::LazyLock;
 
-// A responsive provider's change reaches every run starting a minute later, with at most
-// one catalog read attempt per minute per catalog request ([`Key`]), even during an outage.
-// A route failure clears the throttle so a restarted provider can be read immediately.
+// A catalog read younger than this is not read again: at most one read attempt per minute per
+// catalog request ([`Key`]), even during an outage. A route failure clears the throttle so a
+// restarted provider can be read immediately. Past it, a run starts with the newest read and the
+// provider is read beside it ([`SubcToolPlane::read_beside`]), so a responsive provider's change
+// reaches the chat's next run; a provider started again since its last read is waited for.
 const TRANSPORT_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// The most catalog requests whose answers are kept at once. Past it, the request no run has
@@ -38,6 +40,47 @@ struct State {
     latest: Option<Arc<Snapshot>>,
     last_success: Option<Instant>,
     last_attempt: Option<Instant>,
+    /// The start of the provider the last attempt found running.
+    attempted: Option<Start>,
+    /// What the session's latest run was given. A read beside that run replaces `latest`, never
+    /// this, so everything the run takes comes from one read.
+    given: Option<Arc<Snapshot>>,
+}
+
+impl State {
+    fn attempt(&mut self, started: Option<Start>) {
+        self.last_attempt = Some(Instant::now());
+        self.attempted = started;
+    }
+
+    fn read(&mut self, snapshot: Snapshot, at: Instant) {
+        self.latest = Some(Arc::new(snapshot));
+        self.last_success = Some(at);
+    }
+}
+
+/// One start of a provider's program: the daemon's incarnation and the number it gave the launch,
+/// the pair a `route.open` pins a target by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Start {
+    incarnation: String,
+    spawn: u64,
+}
+
+impl Start {
+    /// The start `entry` runs under. `None` when that can't be told: the module isn't running (one
+    /// being restarted is still listed with its last start), or nothing the daemon launched.
+    fn of(entry: &CatalogEntry) -> Option<Self> {
+        Some(Self {
+            incarnation: entry.incarnation.clone()?,
+            spawn: entry.spawn?,
+        })
+        .filter(|_| entry.is_running())
+    }
+
+    fn listed(listed: &crate::provider_catalog::ProviderCatalog, provider: &str) -> Option<Self> {
+        Self::of(crate::provider_catalog::find_module(listed, provider)?)
+    }
 }
 type Slot = Arc<Entry>;
 struct Cached {
@@ -50,12 +93,22 @@ static CACHE: LazyLock<Cache> = LazyLock::new(Cache::default);
 static ROUTED_CACHE: LazyLock<Cache> = LazyLock::new(Cache::default);
 static WARNINGS: LazyLock<Mutex<HashSet<(String, &'static str)>>> = LazyLock::new(Mutex::default);
 
-/// The daemon's list of modules, once one of the providers asked at the same time has read it.
-type ListedModules = tokio::sync::OnceCell<Arc<crate::provider_catalog::ProviderCatalog>>;
+/// How a run gets a provider's newest catalog.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    /// The last read or attempt is recent: the run takes what is known.
+    Known,
+    /// The run takes what is known, and the provider is read beside it, for the next run.
+    Beside,
+    /// The run waits for the provider's answer.
+    Wait,
+}
 
 struct Snapshot {
     catalog: ToolCatalog,
     declarations: FrozenProviderDeclarations,
+    /// The start of the provider that answered, when the daemon's list named one.
+    started: Option<Start>,
 }
 
 /// Drop every cached catalog of `provider`. The cache is keyed by the provider id the plan froze,
@@ -210,8 +263,8 @@ fn drifted_tool<'a>(
 
 /// `manifest`'s versioned tools whose provider's newest catalog read serves the same major
 /// under another definition ([`broca_core::tool_plane::ToolPlane::compatible_tools`]). Reads only
-/// what [`SubcToolPlane::refresh_run_transport`] cached for the request this run of `bind` under
-/// `scope` sends each provider, never another session's or another request's answer.
+/// what [`SubcToolPlane::refresh_run_transport`] gave this run of `bind` under `scope` for the
+/// request it sends each provider, never another session's or another request's answer.
 pub(super) fn compatible_tools(
     bind: &BindIdentity,
     scope: Option<&SessionScope>,
@@ -238,7 +291,7 @@ pub(super) fn compatible_tools(
             let major = frozen.major?;
             let request = catalog_request(&plan, &dispatch, provider);
             let slot = cached(&cache_key(provider, &request, bind, scope)?, &CACHE)?;
-            let current = slot.state.lock().unwrap().latest.clone()?;
+            let current = slot.state.lock().unwrap().given.clone()?;
             let pin = current.catalog.schema_pins.get(&tool.name)?;
             if pin.major != Some(major) {
                 return None;
@@ -270,11 +323,13 @@ pub(super) fn compatible_tools(
 ///
 /// Every definition kept here is the one `manifest` froze, so a run of that plan finds nothing
 /// changed. It serves as long as any other read ([`TRANSPORT_CACHE_TTL`] from `read_at`); a run
-/// that starts later, as one waiting in the queue may, reads the catalogs again.
+/// that starts later, as one waiting in the queue may, reads the catalogs again. `listed` is the
+/// daemon's list as the admission saw it before it asked the providers.
 pub(crate) fn keep_admitted(
     bind: &BindIdentity,
     scope: Option<&SessionScope>,
     manifest: &PlanManifest,
+    listed: Option<&crate::provider_catalog::ProviderCatalog>,
     read_at: Instant,
 ) {
     let Ok(dispatch) =
@@ -305,12 +360,12 @@ pub(crate) fn keep_admitted(
                 schema_pins: declarations.schema_pins.clone().unwrap_or_default(),
             },
             declarations,
+            started: listed.and_then(|listed| Start::listed(listed, provider)),
         };
         let slot = slot(key, &CACHE);
         let mut state = slot.state.lock().unwrap();
         if state.last_success.is_none_or(|newest| newest <= read_at) {
-            state.latest = Some(Arc::new(snapshot));
-            state.last_success = Some(read_at);
+            state.read(snapshot, read_at);
         }
     }
 }
@@ -324,12 +379,21 @@ fn tool_providers(manifest: &PlanManifest) -> BTreeSet<&str> {
         .collect()
 }
 
+/// What one provider is asked for a run, and where its answer is kept.
+struct Asked<'a> {
+    provider: &'a str,
+    request: cortexkit_role_tool_provider::catalog::CatalogRequest,
+    slot: Slot,
+    session_identity: bool,
+}
+
 impl SubcToolPlane {
     pub(super) async fn refresh_run_transport(
         &self,
         bind: &BindIdentity,
         scope: Option<&SessionScope>,
         manifest: &PlanManifest,
+        asked_by: Option<&str>,
     ) -> BTreeMap<String, FrozenProviderDeclarations> {
         let Ok(dispatch) = ToolManifest::from_shared_tools(Arc::clone(&manifest.tools))
             .with_plan_manifest(manifest)
@@ -342,23 +406,60 @@ impl SubcToolPlane {
         else {
             return BTreeMap::new();
         };
-        // The daemon's list of modules, read afresh once for all the providers.
-        let listed = tokio::sync::OnceCell::new();
+        let asked: Vec<_> = tool_providers(manifest)
+            .into_iter()
+            .filter_map(|provider| {
+                let request = catalog_request(&plan, &dispatch, provider);
+                let slot = slot(cache_key(provider, &request, bind, scope)?, &CACHE);
+                Some(Asked {
+                    provider,
+                    request,
+                    slot,
+                    session_identity: dispatch.uses_session_identity(provider),
+                })
+            })
+            .collect();
+        let listed = self.listed_for(&asked, deadline).await;
+        let (mut wait, mut beside) = (Vec::new(), Vec::new());
+        for asked in &asked {
+            let mut need = asked.need(listed.as_deref());
+            // The module that sent this run's message waits for the run's start, so it may be
+            // unable to answer until then: waiting for it would only use up the time.
+            if need == Need::Wait
+                && asked_by
+                    .is_some_and(|module| broca_protocol::same_module(module, asked.provider))
+            {
+                if asked.slot.state.lock().unwrap().latest.is_none() {
+                    warn(asked.provider, "sender_never_read");
+                }
+                need = Need::Beside;
+            }
+            match need {
+                Need::Known => {}
+                Need::Beside => beside.push(asked),
+                Need::Wait => wait.push(asked),
+            }
+        }
+        let reader = CatalogReader::of(self, bind, scope);
+        reader.read_beside(&beside, listed.clone());
         // The providers are asked at the same time, so the run waits for the slowest of them, and
         // one that never answers doesn't use up the others' time.
-        let newest = join_all(tool_providers(manifest).into_iter().map(|provider| {
-            let (dispatch, plan, listed) = (&dispatch, &plan, &listed);
-            async move {
-                let request = catalog_request(plan, dispatch, provider);
-                let current = self
-                    .newest_transport(bind, scope, provider, &request, dispatch, listed, deadline)
-                    .await?;
-                Some((provider, current))
-            }
-        }))
+        join_all(
+            wait.iter()
+                .map(|asked| reader.read_now(asked, listed.as_deref(), deadline)),
+        )
         .await;
         let mut overrides = BTreeMap::new();
-        for (provider, current) in newest.into_iter().flatten() {
+        for Asked { provider, slot, .. } in &asked {
+            let current = {
+                let mut state = slot.state.lock().unwrap();
+                let latest = state.latest.clone();
+                state.given.clone_from(&latest);
+                latest
+            };
+            let Some(current) = current else {
+                continue;
+            };
             let frozen = dispatch
                 .provider_declarations(provider)
                 .cloned()
@@ -370,82 +471,309 @@ impl SubcToolPlane {
             }
             let current = transport_only(current.declarations.clone());
             if current != transport_only(frozen) {
-                overrides.insert(provider.to_owned(), current);
+                overrides.insert((*provider).to_owned(), current);
             }
         }
         overrides
     }
 
-    /// The newest known catalog of `provider` under `request`: read now when the last read or
-    /// attempt is [`TRANSPORT_CACHE_TTL`] old, giving up at `deadline`. `None` when no read ever
-    /// succeeded.
-    #[allow(clippy::too_many_arguments)]
-    async fn newest_transport(
+    /// The daemon's list of modules, to tell whether each asked provider was started again since
+    /// its last read. A connection that follows the list serves it from memory. One that doesn't
+    /// reads it when a provider is due, and otherwise a recent read is taken as it is. `None` when
+    /// it can't be read in time.
+    async fn listed_for(
         &self,
-        bind: &BindIdentity,
-        scope: Option<&SessionScope>,
-        provider: &str,
-        request: &cortexkit_role_tool_provider::catalog::CatalogRequest,
-        dispatch: &ToolManifest,
-        listed: &ListedModules,
+        asked: &[Asked<'_>],
         deadline: Instant,
-    ) -> Option<Arc<Snapshot>> {
-        let slot = slot(cache_key(provider, request, bind, scope)?, &CACHE);
-        let asked = Instant::now();
-        let waited = |outcome| {
-            broca_fetch_plan::provider_wait::observe(
-                provider,
-                broca_fetch_plan::CATALOG_OP,
-                "run_start",
-                asked.elapsed(),
-                outcome,
-            );
-        };
-        // Serialize refreshes for the same key, including across concurrent session starts.
-        let refresh = tokio::time::timeout_at(deadline, slot.refresh.lock()).await;
-        if let Ok(_guard) = refresh {
-            let due = {
-                let mut state = slot.state.lock().unwrap();
-                let recent = [state.last_success, state.last_attempt]
-                    .into_iter()
-                    .flatten()
-                    .any(|time| time.elapsed() < TRANSPORT_CACHE_TTL);
-                if !recent {
-                    state.last_attempt = Some(Instant::now());
-                }
-                !recent
-            };
-            if due {
-                match tokio::time::timeout_at(
-                    deadline,
-                    self.read_transport(bind, scope, provider, request, dispatch, listed),
-                )
-                .await
-                {
-                    Ok(Ok(snapshot)) => {
-                        waited("answered");
-                        let mut state = slot.state.lock().unwrap();
-                        state.latest = Some(Arc::new(snapshot));
-                        state.last_success = Some(Instant::now());
-                    }
-                    Ok(Err(_)) => {
-                        waited("failed");
-                        warn(provider, "lookup_failed");
-                    }
-                    Err(_) => {
-                        waited("unfinished");
-                        warn(provider, "lookup_unfinished");
-                    }
-                }
-            }
-        } else {
-            waited("unfinished");
-            warn(provider, "lookup_unfinished");
+    ) -> Option<Arc<crate::provider_catalog::ProviderCatalog>> {
+        let due = asked.iter().any(|asked| !asked.recent());
+        if asked.is_empty() || !(due || self.conn.catalog_generation().is_some()) {
+            return None;
         }
-        let latest = slot.state.lock().unwrap().latest.clone();
-        latest
+        let read = async {
+            match self.conn.catalog_generation() {
+                Some(_) => self.catalog_snapshot().await,
+                None => self.refresh_catalog_snapshot().await,
+            }
+        };
+        let began = Instant::now();
+        let listed = tokio::time::timeout_at(deadline, read).await;
+        let outcome = match &listed {
+            Ok(Ok(_)) => "answered",
+            Ok(Err(_)) => "failed",
+            Err(_) => "unfinished",
+        };
+        broca_fetch_plan::provider_wait::observe(
+            "subc",
+            "catalog.list",
+            "run_start",
+            began.elapsed(),
+            outcome,
+        );
+        listed.ok()?.ok()
+    }
+}
+
+impl Asked<'_> {
+    /// Whether the provider was read, or an attempt made, less than [`TRANSPORT_CACHE_TTL`] ago.
+    fn recent(&self) -> bool {
+        let state = self.slot.state.lock().unwrap();
+        [state.last_success, state.last_attempt]
+            .into_iter()
+            .flatten()
+            .any(|time| time.elapsed() < TRANSPORT_CACHE_TTL)
     }
 
+    fn need(&self, listed: Option<&crate::provider_catalog::ProviderCatalog>) -> Need {
+        let now = listed.and_then(|listed| Start::listed(listed, self.provider));
+        let recent = self.recent();
+        let state = self.slot.state.lock().unwrap();
+        let read = state.latest.as_ref().and_then(|read| read.started.as_ref());
+        let same = read.is_some() && read == now.as_ref();
+        // A new program may have withdrawn what the old one promised.
+        let another =
+            read.is_some() && now.is_some() && !same && state.attempted.as_ref() != now.as_ref();
+        match (recent, same) {
+            (true, _) if !another => Need::Known,
+            (false, true) => Need::Beside,
+            _ => Need::Wait,
+        }
+    }
+}
+
+/// Reads providers' catalogs over routes of its own, for one session. It holds only what a read
+/// needs of the plane, so a read can go on beside the run that wanted it.
+#[derive(Clone)]
+struct CatalogReader {
+    conn: Arc<dyn ToolPlaneConnection>,
+    closer: Arc<RouteCloser>,
+    describer: Option<Arc<dyn ScopeDescriber>>,
+    bind: BindIdentity,
+    scope: Option<SessionScope>,
+    /// The stamp the session's routes are held under at the run's epoch.
+    held: Option<ScopeStamp>,
+}
+
+/// The sessions whose catalogs are being read beside a run: one such read each at a time.
+static BESIDE: LazyLock<Mutex<HashSet<(SessionKey, ScopeKey)>>> = LazyLock::new(Mutex::default);
+
+/// A session's turn to read beside its run, given back when dropped.
+struct BesideTurn((SessionKey, ScopeKey));
+
+impl BesideTurn {
+    fn take(bind: &BindIdentity, scope: Option<&SessionScope>) -> Option<Self> {
+        let session = (SubcToolPlane::session_key(bind), scope_key(scope));
+        // The turn is made only once it is taken, and outside the lock: dropping one takes the
+        // lock and gives the session's turn back.
+        let taken = BESIDE.lock().unwrap().insert(session.clone());
+        taken.then(|| Self(session))
+    }
+}
+
+impl Drop for BesideTurn {
+    fn drop(&mut self) {
+        BESIDE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.0);
+    }
+}
+
+impl CatalogReader {
+    fn of(plane: &SubcToolPlane, bind: &BindIdentity, scope: Option<&SessionScope>) -> Self {
+        Self {
+            conn: Arc::clone(&plane.conn),
+            closer: Arc::clone(&plane.closer),
+            describer: plane.describer.lock().unwrap().clone(),
+            held: scope.and_then(|scope| plane.held_stamp_at_run_epoch(bind, scope)),
+            bind: bind.clone(),
+            scope: scope.cloned(),
+        }
+    }
+
+    /// Reads the catalogs of `asked` in a task of its own, for the session's next run. Nothing
+    /// waits for it, and it changes only what is known, not what this run was given. A session
+    /// whose last such read is still going on starts none.
+    fn read_beside(
+        &self,
+        asked: &[&Asked<'_>],
+        listed: Option<Arc<crate::provider_catalog::ProviderCatalog>>,
+    ) {
+        if asked.is_empty() {
+            return;
+        }
+        let Some(turn) = BesideTurn::take(&self.bind, self.scope.as_ref()) else {
+            return;
+        };
+        let reader = self.clone();
+        let asked: Vec<_> = asked
+            .iter()
+            .map(|asked| {
+                (
+                    asked.provider.to_owned(),
+                    asked.request.clone(),
+                    Arc::clone(&asked.slot),
+                    asked.session_identity,
+                )
+            })
+            .collect();
+        tokio::spawn(async move {
+            let _turn = turn;
+            let deadline = Instant::now() + OPTIONAL_TOOL_BUDGET;
+            join_all(
+                asked
+                    .iter()
+                    .map(|(provider, request, slot, session_identity)| {
+                        let asked = Asked {
+                            provider,
+                            request: request.clone(),
+                            slot: Arc::clone(slot),
+                            session_identity: *session_identity,
+                        };
+                        let (reader, listed) = (&reader, listed.as_deref());
+                        async move {
+                            if let Err(cause) = reader.read(&asked, listed, deadline).await {
+                                warn(provider, cause);
+                            }
+                        }
+                    }),
+            )
+            .await;
+        });
+    }
+
+    /// Reads the catalog of `asked` for a run that waits for it, until `deadline` at most.
+    async fn read_now(
+        &self,
+        asked: &Asked<'_>,
+        listed: Option<&crate::provider_catalog::ProviderCatalog>,
+        deadline: Instant,
+    ) {
+        let began = Instant::now();
+        let read = self.read(asked, listed, deadline).await;
+        broca_fetch_plan::provider_wait::observe(
+            asked.provider,
+            broca_fetch_plan::CATALOG_OP,
+            "run_start",
+            began.elapsed(),
+            match read {
+                Ok(()) => "answered",
+                Err("lookup_failed") => "failed",
+                Err(_) => "unfinished",
+            },
+        );
+        if let Err(cause) = read {
+            warn(asked.provider, cause);
+        }
+    }
+
+    /// One read of the catalog of `asked`, whose answer becomes the newest known one. Fails with
+    /// how it failed.
+    async fn read(
+        &self,
+        asked: &Asked<'_>,
+        listed: Option<&crate::provider_catalog::ProviderCatalog>,
+        deadline: Instant,
+    ) -> Result<(), &'static str> {
+        // Reads of the same request take turns, including those of concurrent session starts.
+        let Ok(_turn) = tokio::time::timeout_at(deadline, asked.slot.refresh.lock()).await else {
+            return Err("lookup_unfinished");
+        };
+        // A read that finished while this one waited for its turn answers it too.
+        if asked.need(listed) == Need::Known {
+            return Ok(());
+        }
+        asked
+            .slot
+            .state
+            .lock()
+            .unwrap()
+            .attempt(listed.and_then(|listed| Start::listed(listed, asked.provider)));
+        let read = self.read_transport(asked, listed.ok_or("lookup_failed")?);
+        match tokio::time::timeout_at(deadline, read).await {
+            Ok(Ok(snapshot)) => {
+                let mut state = asked.slot.state.lock().unwrap();
+                state.read(snapshot, Instant::now());
+                Ok(())
+            }
+            Ok(Err(_)) => Err("lookup_failed"),
+            Err(_) => Err("lookup_unfinished"),
+        }
+    }
+
+    /// The selector a scoped read of `provider` opens under: the run's frozen epoch, or a later
+    /// live epoch its owner re-synced the scope at ([`followed_scope_selector`]), compared against
+    /// the stamp the session's routes hold at the run's epoch when they hold one.
+    async fn selector(
+        &self,
+        scope: &SessionScope,
+        provider: &str,
+    ) -> Result<ScopeSelector, ToolPlaneError> {
+        scope_reading::admitted_selector(self.conn.as_ref(), scope)
+            .await
+            .map_err(RouteEnsureError::into_plane)?;
+        followed_scope_selector(
+            self.describer.as_deref(),
+            scope,
+            self.held.as_ref(),
+            &self.bind,
+            provider,
+        )
+        .await
+        .map(|followed| followed.selector)
+        .map_err(|detail| ToolPlaneError::ScopeRefused {
+            code: SCOPE_UNVERIFIABLE.into(),
+            detail,
+        })
+    }
+
+    async fn read_transport(
+        &self,
+        asked: &Asked<'_>,
+        listed: &crate::provider_catalog::ProviderCatalog,
+    ) -> Result<Snapshot, ToolPlaneError> {
+        let provider = asked.provider;
+        let entry = crate::provider_catalog::find_module(listed, provider).ok_or_else(|| {
+            ToolPlaneError::Unavailable("provider absent from daemon catalog".into())
+        })?;
+        // A daemon without `scopes/v1` would drop the selector and bind the route unscoped,
+        // so a scoped session's catalog is read only where the scope is attested.
+        let selector = match &self.scope {
+            Some(scope) => Some(self.selector(scope, provider).await?),
+            None => None,
+        };
+        let route = self
+            .conn
+            .route_open_dispatch(
+                provider,
+                &self.bind,
+                selector.as_ref(),
+                RouteShape {
+                    tool_provider_v1: true,
+                    session_identity: asked.session_identity,
+                    ..Default::default()
+                },
+                false,
+                Some(Arc::clone(&listed.aft_harness)),
+            )
+            .await
+            .map_err(conn_to_plane)?;
+        // Even a timed-out catalog must release the route it opened.
+        struct Close(Arc<RouteCloser>, RouteHandle);
+        impl Drop for Close {
+            fn drop(&mut self) {
+                let (closer, route) = (Arc::clone(&self.0), self.1);
+                tokio::spawn(async move {
+                    closer.close(route).await;
+                });
+            }
+        }
+        let _close = Close(Arc::clone(&self.closer), route);
+        read_transport_on_route(self.conn.as_ref(), provider, &asked.request, &route, entry).await
+    }
+}
+
+impl SubcToolPlane {
     pub(super) async fn routed_transport(
         &self,
         ctx: &BatchCtx,
@@ -476,7 +804,7 @@ impl SubcToolPlane {
                                 "provider absent from daemon catalog".into(),
                             )
                         })?;
-                    self.read_transport_on_route(provider, request, route, listed)
+                    read_transport_on_route(self.conn.as_ref(), provider, request, route, listed)
                         .await
                         .map(|s| s.declarations)
                 })
@@ -488,97 +816,44 @@ impl SubcToolPlane {
             .await
             .cloned()
     }
+}
 
-    async fn read_transport(
-        &self,
-        bind: &BindIdentity,
-        scope: Option<&SessionScope>,
-        provider: &str,
-        request: &cortexkit_role_tool_provider::catalog::CatalogRequest,
-        dispatch: &ToolManifest,
-        listed: &ListedModules,
-    ) -> Result<Snapshot, ToolPlaneError> {
-        let catalog = listed
-            .get_or_try_init(|| self.refresh_catalog_snapshot())
-            .await?;
-        let entry = crate::provider_catalog::find_module(catalog, provider).ok_or_else(|| {
-            ToolPlaneError::Unavailable("provider absent from daemon catalog".into())
-        })?;
-        // A daemon without `scopes/v1` would drop the selector and bind the route unscoped,
-        // so a scoped session's catalog is read only where the scope is attested.
-        let selector = match scope {
-            Some(scope) => Some(
-                self.followed_selector(bind, scope, provider)
-                    .await
-                    .map_err(RouteEnsureError::into_plane)?,
-            ),
-            None => None,
-        };
-        let route = self
-            .conn
-            .route_open_dispatch(
-                provider,
-                bind,
-                selector.as_ref(),
-                RouteShape {
-                    tool_provider_v1: true,
-                    session_identity: dispatch.uses_session_identity(provider),
-                    ..Default::default()
-                },
-                false,
-                Some(Arc::clone(&catalog.aft_harness)),
-            )
-            .await
-            .map_err(conn_to_plane)?;
-        // Even a timed-out catalog must release the route it opened.
-        struct Close<'a>(&'a SubcToolPlane, RouteHandle);
-        impl Drop for Close<'_> {
-            fn drop(&mut self) {
-                self.0.close_route_best_effort(self.1);
-            }
-        }
-        let _close = Close(self, route);
-        self.read_transport_on_route(provider, request, &route, entry)
-            .await
-    }
-
-    async fn read_transport_on_route(
-        &self,
-        provider: &str,
-        request: &cortexkit_role_tool_provider::catalog::CatalogRequest,
-        route: &RouteHandle,
-        entry: &subc_control::CatalogEntry,
-    ) -> Result<Snapshot, ToolPlaneError> {
-        let keepalive = crate::provider_catalog::catalog_entry_provides(
-            entry,
-            cortexkit_role_tool_provider::CALL_KEEPALIVE_CAPABILITY,
-        );
-        let call_yield = crate::provider_catalog::catalog_entry_provides(
-            entry,
-            cortexkit_role_tool_provider::CALL_YIELD_V1,
-        );
-        let args = serde_json::to_value(request)
-            .map_err(|error| ToolPlaneError::Unavailable(error.to_string()))?;
-        let answer = self
-            .conn
-            .tool_call(
-                route,
-                broca_fetch_plan::CATALOG_OP,
-                &args,
-                None,
-                OPTIONAL_TOOL_BUDGET,
-                args.get("preset").and_then(serde_json::Value::as_str),
-            )
-            .await
-            .map_err(conn_to_plane)?;
-        let (catalog, declarations) =
-            decode_transport_catalog(provider, answer, keepalive, call_yield)
-                .map_err(|_| ToolPlaneError::Unavailable("invalid transport catalog".into()))?;
-        Ok(Snapshot {
-            catalog,
-            declarations,
-        })
-    }
+/// Asks `provider`, which the daemon lists as `entry`, for its catalog over `route`.
+async fn read_transport_on_route(
+    conn: &dyn ToolPlaneConnection,
+    provider: &str,
+    request: &cortexkit_role_tool_provider::catalog::CatalogRequest,
+    route: &RouteHandle,
+    entry: &subc_control::CatalogEntry,
+) -> Result<Snapshot, ToolPlaneError> {
+    let keepalive = crate::provider_catalog::catalog_entry_provides(
+        entry,
+        cortexkit_role_tool_provider::CALL_KEEPALIVE_CAPABILITY,
+    );
+    let call_yield = crate::provider_catalog::catalog_entry_provides(
+        entry,
+        cortexkit_role_tool_provider::CALL_YIELD_V1,
+    );
+    let args = serde_json::to_value(request)
+        .map_err(|error| ToolPlaneError::Unavailable(error.to_string()))?;
+    let answer = conn
+        .tool_call(
+            route,
+            broca_fetch_plan::CATALOG_OP,
+            &args,
+            None,
+            OPTIONAL_TOOL_BUDGET,
+            args.get("preset").and_then(serde_json::Value::as_str),
+        )
+        .await
+        .map_err(conn_to_plane)?;
+    let (catalog, declarations) = decode_transport_catalog(provider, answer, keepalive, call_yield)
+        .map_err(|_| ToolPlaneError::Unavailable("invalid transport catalog".into()))?;
+    Ok(Snapshot {
+        catalog,
+        declarations,
+        started: Start::of(entry),
+    })
 }
 
 #[cfg(test)]

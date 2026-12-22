@@ -61,7 +61,12 @@ where
     if let Some(manifest) = admission.manifest.clone() {
         admission.transport = seams
             .tools
-            .run_transport(&seams.bind, admission.send.scope.as_ref(), &manifest)
+            .run_transport(
+                &seams.bind,
+                admission.send.scope.as_ref(),
+                &manifest,
+                admission.asked_by.as_deref(),
+            )
             .await;
         // A prefix rebuild writes the prompt afresh, so the run takes a versioned tool's
         // same-major definition there; its start records the tools it took.

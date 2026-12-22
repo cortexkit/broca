@@ -115,6 +115,12 @@ impl SubcPlanFetcher {
         }
     }
 
+    /// The daemon's list this fetcher read, once it has.
+    fn listed(&self) -> Option<Arc<crate::provider_catalog::ProviderCatalog>> {
+        let snapshot = self.catalog_snapshot.lock().unwrap();
+        snapshot.as_ref()?.peek()?.as_ref().ok().cloned()
+    }
+
     async fn catalog_snapshot(
         &self,
     ) -> Result<Arc<crate::provider_catalog::ProviderCatalog>, FetchError> {
@@ -406,7 +412,13 @@ impl broca_fetch_plan::PlanAdmitter for SubcPlanAdmitter {
         .await;
         fetcher.close().await;
         if let Ok(admitted) = &admitted {
-            crate::subc_plane::keep_admitted_transport(session, scope, &admitted.manifest, read_at);
+            crate::subc_plane::keep_admitted_transport(
+                session,
+                scope,
+                &admitted.manifest,
+                fetcher.listed().as_deref(),
+                read_at,
+            );
         }
         admitted
     }
@@ -1295,7 +1307,7 @@ mod first_run_tests {
         let plane = crate::SubcToolPlane::new(conn.clone(), PROVIDER);
         let (changed, read) = served(
             (&conn, &mut daemon),
-            plane.run_transport(&session, None, &manifest),
+            plane.run_transport(&session, None, &manifest, None),
         )
         .await;
         assert!(changed.is_empty());
@@ -1304,7 +1316,7 @@ mod first_run_tests {
         tokio::time::advance(Duration::from_secs(60)).await;
         let (changed, read) = served(
             (&conn, &mut daemon),
-            plane.run_transport(&session, None, &manifest),
+            plane.run_transport(&session, None, &manifest, None),
         )
         .await;
         assert!(changed.is_empty(), "the provider still answers the same");

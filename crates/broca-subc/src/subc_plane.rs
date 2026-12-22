@@ -2591,32 +2591,7 @@ impl SubcToolPlane {
         &self,
         scope: &SessionScope,
     ) -> Result<ScopeSelector, RouteEnsureError> {
-        match self.conn.server_capabilities().await {
-            Ok(capabilities) if capabilities.iter().any(|c| c == CAP_SCOPES_V1) => {}
-            Ok(_) => {
-                return Err(RouteEnsureError::Plane(ToolPlaneError::ScopeRefused {
-                    code: SCOPE_UNSUPPORTED.into(),
-                    detail: format!(
-                        "the subc daemon does not advertise {CAP_SCOPES_V1}, so no route is \
-                         opened for this scoped session (an unscoped one would drop its scope)"
-                    ),
-                }))
-            }
-            Err(error) => {
-                return Err(RouteEnsureError::Plane(ToolPlaneError::ScopeRefused {
-                    code: SCOPE_UNVERIFIABLE.into(),
-                    detail: format!(
-                        "could not ask the subc daemon whether it admits scoped routes: {error}"
-                    ),
-                }))
-            }
-        }
-        frozen_scope_selector(scope).map_err(|detail| {
-            RouteEnsureError::Plane(ToolPlaneError::ScopeRefused {
-                code: SCOPE_UNVERIFIABLE.into(),
-                detail,
-            })
-        })
+        scope_reading::admitted_selector(self.conn.as_ref(), scope).await
     }
 
     fn remove_batch_call_route(&self, ctx: &BatchCtx, tool_call_id: &ToolCallId) {
@@ -2930,30 +2905,6 @@ impl SubcToolPlane {
             .find(|held| held.scope_epoch == scope.scope_epoch)
             .cloned();
         held
-    }
-
-    /// The selector a scoped catalog read opens under: [`Self::scoped_selector`]'s checks,
-    /// then the run's frozen epoch, or a later live epoch its owner re-synced the scope at
-    /// ([`followed_scope_selector`]), compared against a route this plane holds at the run's
-    /// epoch when it holds one.
-    async fn followed_selector(
-        &self,
-        bind: &BindIdentity,
-        scope: &SessionScope,
-        module: &str,
-    ) -> Result<ScopeSelector, RouteEnsureError> {
-        self.scoped_selector(scope).await?;
-        let describer = self.describer.lock().unwrap().clone();
-        let held = self.held_stamp_at_run_epoch(bind, scope);
-        followed_scope_selector(describer.as_deref(), scope, held.as_ref(), bind, module)
-            .await
-            .map(|followed| followed.selector)
-            .map_err(|detail| {
-                RouteEnsureError::Plane(ToolPlaneError::ScopeRefused {
-                    code: SCOPE_UNVERIFIABLE.into(),
-                    detail,
-                })
-            })
     }
 
     /// Confirm the same frozen scope on both sides of a scoped route open. Management and tool
@@ -4302,8 +4253,10 @@ impl ToolPlane for SubcToolPlane {
         bind: &BindIdentity,
         scope: Option<&SessionScope>,
         manifest: &broca_core::tool_plane::PlanManifest,
+        asked_by: Option<&str>,
     ) -> BTreeMap<String, broca_core::tool_plane::FrozenProviderDeclarations> {
-        self.refresh_run_transport(bind, scope, manifest).await
+        self.refresh_run_transport(bind, scope, manifest, asked_by)
+            .await
     }
 
     async fn compatible_tools(
