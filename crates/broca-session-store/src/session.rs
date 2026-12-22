@@ -1570,6 +1570,7 @@ pub use stored::{replay_start, LogFrom, StoredRecords};
 pub use tail::{LedgerTail, ProjectedLedger, ReplayedLedger, StoredLedger};
 mod cold;
 pub use cold::Cold;
+mod display_activity;
 mod recover;
 pub use recover::{Recovered, Recovery, REMOVED_KEEP_MS};
 mod revert;

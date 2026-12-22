@@ -15,6 +15,9 @@ use crate::record::{
 };
 use crate::session::{Session, SessionError};
 
+#[path = "display_tests.rs"]
+mod display_tests;
+
 cipher_tests!(
     a_lost_tool_result_closes_open_work_and_warns_the_model,
     a_previous_reply_with_the_same_id_does_not_close_a_later_call,

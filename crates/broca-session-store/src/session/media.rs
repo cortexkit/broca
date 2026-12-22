@@ -92,15 +92,7 @@ impl OpenLogIndex {
     pub fn note(&mut self, seq: u64, record: &Record) {
         self.attempts.note(seq, record);
         if seq >= self.activity_from_seq {
-            if let Record::Moved(moved) = record {
-                // The move freezes the served activity time, so times in records converted from
-                // the old log format must not outrank it. Only records after this boundary can
-                // advance the session's activity again.
-                self.newest_activity_ms = Some(moved.source_activity_ms);
-            } else if let Some(at) = record.activity_ms() {
-                self.newest_activity_ms =
-                    Some(self.newest_activity_ms.map_or(at, |newest| newest.max(at)));
-            }
+            self.newest_activity_ms = real_activity_after(self.newest_activity_ms, record);
         }
         match record {
             Record::EntryFacts(facts) => {
@@ -115,6 +107,15 @@ impl OpenLogIndex {
                 }
             }
         }
+    }
+}
+
+pub(super) fn real_activity_after(previous: Option<u64>, record: &Record) -> Option<u64> {
+    if let Record::Moved(moved) = record {
+        // A move freezes activity. Records converted from the source log must not outrank it.
+        Some(moved.source_activity_ms)
+    } else {
+        previous.max(record.activity_ms())
     }
 }
 
