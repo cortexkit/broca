@@ -62,8 +62,14 @@ publishes nothing to GitHub Releases.
 
 For each of `darwin-arm64`, `linux-x64`, `linux-arm64`, `windows-x64`, and
 `windows-arm64`, the release has `ck-broca-<os>-<arch>.zip` and
-`broca-session-<os>-<arch>.zip`. Each archive contains its executable at the
-root (`.exe` on Windows) and has a sibling `.zip.sha256` in `shasum -a 256` format.
+`broca-session-<os>-<arch>.zip`. Each archive contains exactly two files at
+its root: the executable (`.exe` on Windows) and `THIRD-PARTY-NOTICES.md`, which lists
+the licenses of the third-party code in that program. Each archive has a sibling
+`.zip.sha256` in `shasum -a 256` format.
+The build generates the notices with the pinned `third-party-notices` action from
+`cortexkit/commons`, before packaging and macOS notarization, and checks them again in the
+finished ZIP. Third-party components that Cargo does not know about are listed in
+`licenses/components.json`.
 The release also has the exact tagged `release-manifest.json` with `requires_core`
 and `windows` status, and `module-broca.md`: the tagged `docs/module/broca.md`, the
 Model Runner's page for the public documentation site
@@ -83,7 +89,8 @@ The workflow first verifies the commit, tag, notes, manifest and module page and
 GitHub draft. After all five builds succeed, it adds the manifest, the module page and the
 page's checksum to the build artifacts, uploads the complete asset set (23 files) to
 that draft, downloads each asset from GitHub Releases by ID, and compares the
-bytes and checksums against the uploaded files. The publish job rechecks the draft's
+bytes and checksums against the uploaded files. Before the upload and after the download it
+also refuses any ZIP that does not hold exactly its executable and notices. The publish job rechecks the draft's
 asset IDs and tag before making it public. Failed builds or asset checks leave
 only a draft. Inspect the failed job and the draft before retrying; the script
 will not overwrite a draft or republish a released version.
@@ -100,7 +107,7 @@ Configure these repository Actions secrets (no local signing credentials are use
 
 The workflow uses a throwaway keychain under `RUNNER_TEMP` with a Developer ID
 Application certificate. Each binary is signed, strictly verified with hardened
-runtime, and run before it goes into its ZIP. Apple notarization must report
+runtime, and run before it goes into its ZIP with its third-party notices. Apple notarization must report
 `Accepted` before the checksum is written. A ZIP containing a standalone executable
 cannot be stapled; Gatekeeper verifies its notarization ticket online on first run.
 There is no ad-hoc or unsigned fallback for macOS. Linux and Windows assets are

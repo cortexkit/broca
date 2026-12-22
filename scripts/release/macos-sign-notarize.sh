@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Sign the executable, verify its hardened runtime, ZIP it, require accepted
-# notarization, and only then checksum the ZIP. Gatekeeper checks the ticket
-# online: Apple cannot staple a ZIP or a standalone executable.
+# Sign the executable, verify its hardened runtime, ZIP it with its third-party
+# notices, require accepted notarization, and only then checksum the ZIP.
+# Gatekeeper checks the ticket online: Apple cannot staple a ZIP or a standalone executable.
 set -euo pipefail
 source "$(dirname "$0")/../lib/exit-guard.sh"
 umask 077
@@ -24,11 +24,16 @@ for name in DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64 DEVELOPER_ID_APPLICATION
     APP_STORE_CONNECT_API_KEY APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID; do
     [[ -n ${!name:-} ]] || fail "missing Actions secret: $name"
 done
-source_dir=${1:?usage: macos-sign-notarize.sh SOURCE_DIR DIST_DIR darwin-arm64 VERSION}
+source_dir=${1:?usage: macos-sign-notarize.sh SOURCE_DIR DIST_DIR darwin-arm64 VERSION NOTICES_DIR}
 dist_dir=${2:?missing output directory}
 platform=${3:?missing platform}
 version=${4:?missing version}
+notices_dir=${5:?missing third-party notices directory}
 [[ $platform == darwin-arm64 ]] || fail "invalid macOS release platform: $platform"
+for binary in ck-broca broca-session; do
+    notices="$notices_dir/$binary/THIRD-PARTY-NOTICES.md"
+    [[ -s $notices ]] || fail "missing or empty third-party notices: $notices"
+done
 credentials_dir=$(mktemp -d "${RUNNER_TEMP:?missing Actions runner temp}/broca-sign.XXXXXX")
 keychain="$credentials_dir/developer-id.keychain-db"
 keychain_password=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
@@ -75,7 +80,7 @@ for binary in ck-broca broca-session; do
     details=$(codesign --display --verbose=4 "$executable" 2>&1)
     [[ $details =~ flags=[^[:space:]]*\(.*runtime ]] || fail "$binary is not signed with hardened runtime"
     [[ $("$executable" --version) == "$binary $version" ]] || fail "signed $binary does not report version $version"
-    zip -q -j "$dist_dir/$archive" "$executable"
+    zip -q -j "$dist_dir/$archive" "$executable" "$notices_dir/$binary/THIRD-PARTY-NOTICES.md"
     xcrun notarytool submit "$dist_dir/$archive" --key "$key" --key-id "$APP_STORE_CONNECT_API_KEY_ID" \
         --issuer "$APP_STORE_CONNECT_API_ISSUER_ID" --wait --output-format json > "$credentials_dir/result.json"
     python3 - "$credentials_dir/result.json" "$archive" <<'PY'

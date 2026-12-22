@@ -38,6 +38,14 @@ SECRETS = {
 }
 SIGNING_SECRETS = {name: '${{ secrets.' + name + ' }}' for name in SECRETS}
 MODULE_PAGE = 'module-broca.md'
+BINARIES = ('ck-broca', 'broca-session')
+NOTICES = 'THIRD-PARTY-NOTICES.md'
+NOTICES_ACTION = ('cortexkit/commons/.github/actions/third-party-notices'
+                  '@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e')
+
+
+def executable_name(binary, platform):
+    return binary + ('.exe' if platform.startswith('windows-') else '')
 
 
 class Workflow(unittest.TestCase):
@@ -91,6 +99,48 @@ class Workflow(unittest.TestCase):
         sign_step, = [step for step in build['steps'] if 'macos-sign-notarize.sh' in step.get('run', '')]
         self.assertEqual(sign_step['if'], "runner.os == 'macOS'")
         self.assertEqual(sign_step['env'], SIGNING_SECRETS)
+        self.assertEqual(sign_step['run'], 'bash scripts/release/macos-sign-notarize.sh '
+                         '"target/$TARGET/release" dist "$PLATFORM" "$VERSION" target/notices')
+
+    def test_notices_are_generated_before_packaging_and_checked_before_upload(self):
+        steps = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']['steps']
+
+        def position(match):
+            found, = [i for i, step in enumerate(steps) if match(step)]
+            return found
+
+        compiled = position(lambda step: 'build-binaries.sh' in step.get('run', ''))
+        packaging = [position(lambda step: 'macos-sign-notarize.sh' in step.get('run', '')),
+                     position(lambda step: '7z a -tzip' in step.get('run', ''))]
+        upload = position(lambda step: step.get('uses', '').startswith('actions/upload-artifact@'))
+        notices = [i for i, step in enumerate(steps) if 'third-party-notices' in step.get('uses', '')]
+        generate = [i for i in notices if compiled < i < min(packaging)]
+        check = [i for i in notices if max(packaging) < i < upload]
+        self.assertEqual(notices, generate + check)
+        for positions, inputs in (
+                (generate, lambda binary: {'output': f'target/notices/{binary}/{NOTICES}'}),
+                (check, lambda binary: {'mode': 'check',
+                                        'archive': 'dist/' + binary + '-${{ matrix.platform }}.zip'})):
+            self.assertEqual([steps[i]['with'] for i in positions], [{
+                'manifest-paths': 'crates/broca-module-serve/Cargo.toml',
+                'target': '${{ matrix.target }}',
+                'program-name': binary,
+                **inputs(binary),
+            } for binary in BINARIES])
+        for i in notices:
+            # No condition: every platform's ZIPs carry checked notices.
+            self.assertEqual(set(steps[i]), {'name', 'uses', 'with'})
+            self.assertEqual(steps[i]['uses'], NOTICES_ACTION)
+
+    def test_notices_components_are_tracked_at_the_exact_path_the_action_reads(self):
+        # A case-insensitive disk finds the file under any spelling of the folder, so ask Git
+        # which spelling a Linux checkout will have.
+        tracked = subprocess.run(['git', 'ls-files', '-z'], cwd=ROOT, text=True, capture_output=True,
+                                 check=True, timeout=20).stdout.split('\0')
+        self.assertIn('licenses/components.json', tracked)
+        self.assertEqual({name.split('/')[0] for name in tracked if name.lower().startswith('licenses/')},
+                         {'licenses'})
+        self.assertIsInstance(json.loads((ROOT / 'licenses/components.json').read_text()), list)
 
     def test_linux_uses_pinned_zigbuild_before_checking_glibc(self):
         build = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']
@@ -228,15 +278,36 @@ with open(os.environ['CALLS'], 'a') as log:
         rows = self.calls.read_text().splitlines() if self.calls.exists() else []
         return [args for executable, args in map(json.loads, rows) if executable == name]
 
+    @staticmethod
+    def write_archive(path, entries):
+        with zipfile.ZipFile(path, 'w') as bundle:
+            for name, data in entries:
+                bundle.writestr(name, data)
+        path.with_name(path.name + '.sha256').write_text(
+            f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n')
+
+    def prepare_notices(self):
+        for binary in BINARIES:
+            notices = self.root / 'target/notices' / binary / NOTICES
+            notices.parent.mkdir(parents=True)
+            notices.write_text(f'Fixture notices for {binary}.\n')
+
+    def assert_packaged(self, archive, binary, platform):
+        with zipfile.ZipFile(archive) as bundle:
+            self.assertEqual(bundle.namelist(), [executable_name(binary, platform), NOTICES])
+            self.assertEqual(bundle.read(NOTICES).decode(), f'Fixture notices for {binary}.\n')
+        run = subprocess.run(['python3', 'scripts/release/release.py', 'check-archive', str(archive)],
+                             cwd=self.root, text=True, capture_output=True, timeout=20)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def prepare_assets(self, platforms=TARGETS):
         assets = self.root / 'assets'
         assets.mkdir()
         for binary in ('ck-broca', 'broca-session'):
             for platform in platforms:
                 name = f'{binary}-{platform}.zip'
-                data = f'fixture bytes for {name}'.encode()
-                (assets / name).write_bytes(data)
-                (assets / (name + '.sha256')).write_text(f'{hashlib.sha256(data).hexdigest()}  {name}\n')
+                self.write_archive(assets / name, [(executable_name(binary, platform), f'fixture bytes for {name}'),
+                                                   (NOTICES, f'Fixture notices for {binary}.\n')])
         # The verify step adds the manifest, the module page and the page's sidecar itself.
         names = sorted([asset.name for asset in assets.iterdir()]
                        + ['release-manifest.json', MODULE_PAGE, MODULE_PAGE + '.sha256'])
@@ -359,6 +430,87 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
         self.assertIn("unexpected ['broca-session-darwin-x64.zip'", run.stderr)
         self.assertEqual(self.events('gh'), [])
 
+    def test_archive_without_exactly_its_executable_and_notices_refuses_before_upload(self):
+        self.prepare_assets()
+        linux, windows = 'ck-broca-linux-x64.zip', 'ck-broca-windows-x64.zip'
+        executable, notices = ('ck-broca', 'binary'), (NOTICES, 'notices')
+        for name, entries, error in (
+                (linux, [executable], 'must contain exactly'),
+                (linux, [notices], 'must contain exactly'),
+                (linux, [executable, notices, ('README.md', 'extra')], 'must contain exactly'),
+                (linux, [executable, ('docs/' + NOTICES, 'notices')], 'must contain exactly'),
+                (linux, [('broca-session', 'binary'), notices], 'must contain exactly'),
+                (windows, [executable, notices], 'must contain exactly'),
+                (windows, [('ck-broca.exe', 'binary'), notices, ('vcruntime140.dll', 'extra')], 'must contain exactly'),
+                (linux, [executable, (NOTICES, '')], f"has empty files: ['{NOTICES}']"),
+                (linux, [('ck-broca', ''), notices], "has empty files: ['ck-broca']")):
+            with self.subTest(name=name, entries=entries):
+                archive = self.root / 'assets' / name
+                original = archive.read_bytes(), archive.with_name(name + '.sha256').read_bytes()
+                self.write_archive(archive, entries)
+                run = self.run_step('github-assets', 'verify')
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn(f'{name} {error}', run.stderr)
+                self.assertEqual(self.events('gh'), [])
+                archive.write_bytes(original[0])
+                archive.with_name(name + '.sha256').write_bytes(original[1])
+                # The verify step creates these itself and refuses to replace them.
+                for added in ('release-manifest.json', MODULE_PAGE, MODULE_PAGE + '.sha256'):
+                    (self.root / 'assets' / added).unlink()
+        run = self.run_step('github-assets', 'verify')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def prepare_package_step(self, platform):
+        build = Workflow.workflow(Path(RELEASE_BUILD).name)['jobs']['build']
+        step, = [step for step in build['steps'] if '7z a -tzip' in step.get('run', '')]
+        release = self.root / 'target' / TARGETS[platform] / 'release'
+        release.mkdir(parents=True)
+        for binary in BINARIES:
+            executable = release / executable_name(binary, platform)
+            executable.write_text(f'#!/bin/sh\necho "{binary} {VERSION}"\n')
+            executable.chmod(0o755)
+        self.stub('7z', '''
+import zipfile
+assert args[:2] == ['a', '-tzip'] and len(args) == 4 and '/' not in args[3], args
+with zipfile.ZipFile(args[2], 'a') as bundle:
+    bundle.write(args[3])
+''')
+        self.stub('sha256sum', '''
+import hashlib
+print(hashlib.sha256(pathlib.Path(args[0]).read_bytes()).hexdigest() + '  ' + args[0])
+''')
+        env = {**self.env, 'TARGET': TARGETS[platform], 'PLATFORM': platform, 'VERSION': VERSION,
+               'RUNNER_OS': 'Windows' if platform.startswith('windows-') else 'Linux'}
+        return lambda: subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', step['run']],
+                                      cwd=self.root, env=env, text=True, capture_output=True, timeout=20)
+
+    def test_linux_and_windows_zips_hold_each_executable_with_its_own_notices(self):
+        self.prepare_notices()
+        for platform in TARGETS:
+            if platform == 'darwin-arm64':
+                continue
+            with self.subTest(platform=platform):
+                run = self.prepare_package_step(platform)()
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                for binary in BINARIES:
+                    archive = self.root / 'dist' / f'{binary}-{platform}.zip'
+                    self.assert_packaged(archive, binary, platform)
+                    self.assertEqual(archive.with_suffix('.zip.sha256').read_text(),
+                                     f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n')
+                shutil.rmtree(self.root / 'dist')
+
+    def test_linux_and_windows_packaging_refuses_missing_or_empty_notices(self):
+        self.prepare_notices()
+        notices = self.root / 'target/notices/broca-session' / NOTICES
+        for platform, damage in (('linux-x64', notices.unlink), ('windows-x64', notices.touch)):
+            with self.subTest(platform=platform):
+                damage()
+                run = self.prepare_package_step(platform)()
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn(f'missing or empty target/notices/broca-session/{NOTICES}', run.stdout)
+                self.assertFalse((self.root / 'dist' / f'broca-session-{platform}.zip').exists())
+                shutil.rmtree(self.root / 'dist')
+
     def test_corrupt_download_does_not_produce_publish_inventory(self):
         self.prepare_assets()
         run = self.run_step('github-assets', 'verify', CORRUPT='release-manifest.json')
@@ -409,6 +561,9 @@ else:
 assert args[:2] == ['notarytool', 'submit']
 archive = pathlib.Path(args[2])
 assert archive.is_file() and not archive.with_suffix('.zip.sha256').exists()
+# Apple must see the final contents: nothing may be added after notarization.
+import zipfile
+assert zipfile.ZipFile(archive).namelist()[1:] == ['THIRD-PARTY-NOTICES.md']
 print(json.dumps({'id': 'fixture', 'status': os.getenv('NOTARY_RESULT', 'Accepted')}))
 ''')
         source = self.root / 'source'
@@ -417,6 +572,7 @@ print(json.dumps({'id': 'fixture', 'status': os.getenv('NOTARY_RESULT', 'Accepte
             executable = source / binary
             executable.write_text(f'#!/bin/sh\necho "{binary} {VERSION}"\n')
             executable.chmod(0o755)
+        self.prepare_notices()
         return {name: 'Zml4dHVyZQ==' if name.endswith('BASE64') else 'fixture' for name in SECRETS}
 
     def test_standalone_checks_precede_linux_zigbuild_or_native_release_build(self):
@@ -518,7 +674,8 @@ with open(os.environ['CALLS'], 'a') as log:
 
     def test_macos_notarizes_each_signed_binary_before_writing_checksums(self):
         credentials = self.prepare_macos()
-        run = self.run_step('macos-sign-notarize', 'source', 'dist', 'darwin-arm64', VERSION, **credentials)
+        run = self.run_step('macos-sign-notarize', 'source', 'dist', 'darwin-arm64', VERSION,
+                            'target/notices', **credentials)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(len(self.events('xcrun')), 2)
         self.assertEqual([args[0] for args in self.events('codesign')],
@@ -527,8 +684,7 @@ with open(os.environ['CALLS'], 'a') as log:
             archive = self.root / 'dist' / f'{binary}-darwin-arm64.zip'
             self.assertEqual(archive.with_suffix('.zip.sha256').read_text(),
                              f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n')
-            with zipfile.ZipFile(archive) as bundle:
-                self.assertEqual(bundle.namelist(), [binary])
+            self.assert_packaged(archive, binary, 'darwin-arm64')
         self.assertEqual(self.events('security')[-1][0], 'delete-keychain')
         # codesign only finds an identity in a keychain on the search list: the temporary
         # keychain goes first while signing, and the original list comes back on exit.
@@ -541,15 +697,29 @@ with open(os.environ['CALLS'], 'a') as log:
 
     def test_macos_refuses_intel_target_without_touching_a_keychain(self):
         credentials = self.prepare_macos()
-        run = self.run_step('macos-sign-notarize', 'source', 'dist', 'darwin-x64', VERSION, **credentials)
+        run = self.run_step('macos-sign-notarize', 'source', 'dist', 'darwin-x64', VERSION,
+                            'target/notices', **credentials)
         self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('invalid macOS release platform: darwin-x64', run.stderr)
+        self.assertEqual(self.events('security'), [])
+
+    def test_macos_refuses_missing_or_empty_notices_without_touching_a_keychain(self):
+        credentials = self.prepare_macos()
+        notices = self.root / 'target/notices/broca-session' / NOTICES
+        for damage in (notices.unlink, notices.touch):
+            with self.subTest(damage=damage.__name__):
+                damage()
+                run = self.run_step('macos-sign-notarize', 'source', 'dist', 'darwin-arm64', VERSION,
+                                    'target/notices', **credentials)
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn(f'missing or empty third-party notices: target/notices/broca-session/{NOTICES}',
+                              run.stderr)
         self.assertEqual(self.events('security'), [])
 
     def test_macos_refuses_an_invalid_notary_result_even_when_notarytool_exits_zero(self):
         credentials = self.prepare_macos()
         run = self.run_step('macos-sign-notarize', 'source', 'dist', 'darwin-arm64', VERSION,
-                            NOTARY_RESULT='Invalid', **credentials)
+                            'target/notices', NOTARY_RESULT='Invalid', **credentials)
         self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('was not accepted', run.stderr)
         self.assertEqual(list((self.root / 'dist').glob('*.sha256')), [])

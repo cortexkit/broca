@@ -93,6 +93,20 @@ jobs:
       - name: Check Linux glibc requirements
         if: runner.os == 'Linux'
         run: bash scripts/release/check-glibc-floor.sh "target/$TARGET/release/ck-broca" "target/$TARGET/release/broca-session"
+      - name: Generate ck-broca third-party notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          manifest-paths: crates/broca-module-serve/Cargo.toml
+          target: ${{ matrix.target }}
+          program-name: ck-broca
+          output: target/notices/ck-broca/THIRD-PARTY-NOTICES.md
+      - name: Generate broca-session third-party notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          manifest-paths: crates/broca-module-serve/Cargo.toml
+          target: ${{ matrix.target }}
+          program-name: broca-session
+          output: target/notices/broca-session/THIRD-PARTY-NOTICES.md
       - name: Sign, notarize and checksum macOS ZIPs
         if: runner.os == 'macOS'
         env:
@@ -101,7 +115,7 @@ jobs:
           APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
-        run: bash scripts/release/macos-sign-notarize.sh "target/$TARGET/release" dist "$PLATFORM" "$VERSION"
+        run: bash scripts/release/macos-sign-notarize.sh "target/$TARGET/release" dist "$PLATFORM" "$VERSION" target/notices
       - name: Smoke-test and package Linux and Windows binaries
         if: runner.os != 'macOS'
         run: |
@@ -114,10 +128,16 @@ jobs:
               echo "::error::$executable does not report version $VERSION"
               exit 1
             fi
+            notices="target/notices/$binary/THIRD-PARTY-NOTICES.md"
+            if [[ ! -s $notices ]]; then
+              echo "::error::missing or empty $notices"
+              exit 1
+            fi
             if [[ $RUNNER_OS == Windows ]]; then
               ( cd "target/$TARGET/release" && 7z a -tzip "../../../dist/$archive" "$executable" )
+              ( cd "${notices%/*}" && 7z a -tzip "../../../dist/$archive" "${notices##*/}" )
             else
-              zip -q -j "dist/$archive" "target/$TARGET/release/$executable"
+              zip -q -j "dist/$archive" "target/$TARGET/release/$executable" "$notices"
             fi
             ( cd dist && sha256sum "$archive" > "$archive.sha256" )
           done
@@ -131,13 +151,29 @@ jobs:
           if (!$tool) { throw 'MSVC dumpbin not found' }
           $env:PATH = "$(Split-Path $tool);$env:PATH"
           foreach ($binary in 'ck-broca', 'broca-session') {
+            python scripts/release/release.py check-archive "dist/$binary-$env:PLATFORM.zip"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
             $dest = Join-Path $env:RUNNER_TEMP "inspect-$binary"
             Expand-Archive -LiteralPath "dist/$binary-$env:PLATFORM.zip" -DestinationPath $dest
-            $files = @(Get-ChildItem -LiteralPath $dest -Recurse -File -Force)
-            if ($files.Count -ne 1 -or $files[0].Name -ne "$binary.exe") { throw "Unexpected contents in $binary ZIP" }
-            python scripts/release/check_windows_imports.py $files[0].FullName
+            python scripts/release/check_windows_imports.py (Join-Path $dest "$binary.exe")
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+      - name: Check ck-broca third-party notices in the finished ZIP
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          mode: check
+          manifest-paths: crates/broca-module-serve/Cargo.toml
+          target: ${{ matrix.target }}
+          program-name: ck-broca
+          archive: dist/ck-broca-${{ matrix.platform }}.zip
+      - name: Check broca-session third-party notices in the finished ZIP
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          mode: check
+          manifest-paths: crates/broca-module-serve/Cargo.toml
+          target: ${{ matrix.target }}
+          program-name: broca-session
+          archive: dist/broca-session-${{ matrix.platform }}.zip
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ matrix.platform }}
