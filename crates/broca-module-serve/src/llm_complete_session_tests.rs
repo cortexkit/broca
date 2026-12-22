@@ -367,15 +367,11 @@ impl AwaitingKey {
 /// before the restarted broca has its deployment key. The refusal it gets says nothing about the
 /// run the key already started: that run goes on once the key loads, and it is billed. So the
 /// refusal must not become the key's answer, and a later repeat must get the run's.
-#[ignore = "a completion repeated before the deployment key loads is recorded as failed and free, while its run goes on and is billed"]
 #[tokio::test]
 async fn llm_complete_repeated_before_the_key_loads_still_gets_its_runs_answer() {
-    if !run_catalog_drift_child_with(
-        "llm_complete_repeated_before_the_key_loads_still_gets_its_runs_answer",
-        |command| {
-            command.arg("--include-ignored");
-        },
-    ) {
+    if !run_catalog_drift_child(
+"llm_complete_repeated_before_the_key_loads_still_gets_its_runs_answer",
+) {
         return;
     }
     let _catalog = install_queued_ultrafast_catalog();
@@ -441,7 +437,6 @@ async fn llm_complete_repeated_before_the_key_loads_still_gets_its_runs_answer()
 /// A person approved a held completion, and broca restarted before it ran. The start dispatches
 /// every approved call at once, before the vault has handed out the deployment key, so its first
 /// attempt can't open a session. The approval stands: the call runs once the key is there.
-#[ignore = "a completion the person approved is failed for good by any restart that finds it waiting"]
 #[tokio::test]
 async fn llm_complete_approved_before_a_restart_runs_once_the_key_loads() {
     use broca_module_serve::llm_tools::{complete::held_batch_id, held::HeldCalls, LlmTools};
@@ -449,12 +444,9 @@ async fn llm_complete_approved_before_a_restart_runs_once_the_key_loads() {
     use broca_store::grants::{
         Card, CardAnswer, CardState, Decision, GrantsStore, HeldState, HoldRequest, ScopeIdentity,
     };
-    if !run_catalog_drift_child_with(
-        "llm_complete_approved_before_a_restart_runs_once_the_key_loads",
-        |command| {
-            command.arg("--include-ignored");
-        },
-    ) {
+    if !run_catalog_drift_child(
+"llm_complete_approved_before_a_restart_runs_once_the_key_loads",
+) {
         return;
     }
     let _catalog = install_queued_ultrafast_catalog();

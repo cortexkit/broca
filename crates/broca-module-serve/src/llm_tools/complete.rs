@@ -22,6 +22,9 @@
 //! refusal too: a repeat of the key answers it with the same spend mark (`cost_usd`,
 //! `cost_unmeasured`, `cost_unknown` or `no_spend`) and runs nothing, as the
 //! cortexkit-llm-tools contract requires. A caller that wants another try sends a new `call_key`.
+//! A send the session runtime could not take just then (the store's key not loaded, broca
+//! stopping, routing unreachable) is no outcome: an earlier try under the key may have started a
+//! run, so the refusal is not recorded, and a repeat gets that run's answer or starts it.
 //! The record is kept seven days from the call's admission; the admission time in the session
 //! name keeps a key used again after that from reaching the old call's session.
 
@@ -203,6 +206,13 @@ pub trait Sessions: Send + Sync {
         run_id: RunId,
     ) -> Result<RunResultResponse, ServeError>;
     async fn cancel(&self, session: &LineageKey, run_id: RunId) -> Result<(), ServeError>;
+    /// What became of the session's send `send_id`; `Err(UnknownSend)` when it records none.
+    async fn send_status(
+        &self,
+        session: &LineageKey,
+        send_id: &str,
+        principal: Option<&BindPrincipal>,
+    ) -> Result<broca_wire::SendResult, ServeError>;
 }
 
 #[async_trait]
@@ -231,6 +241,17 @@ impl Sessions for broca_module::LineageRegistry {
         broca_module::ServeHandler::cancel(self, session, run_id)
             .await
             .map(|_| ())
+    }
+
+    async fn send_status(
+        &self,
+        session: &LineageKey,
+        send_id: &str,
+        principal: Option<&BindPrincipal>,
+    ) -> Result<broca_wire::SendResult, ServeError> {
+        broca_module::ServeHandler::send_status(self, session, send_id, principal)
+            .await
+            .map(|reply| reply.result)
     }
 }
 
@@ -512,10 +533,7 @@ impl Complete {
         let flight = {
             let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
             if flights.contains_key(&call.key) {
-                return Err(unspent(refused(
-                    batch::PROVIDER_ERROR,
-                    "this call is still running; repeat it with the same call_key later",
-                )));
+                return Err(still_running());
             }
             let (sender, receiver) = watch::channel(None);
             flights.insert(
@@ -570,12 +588,7 @@ impl Complete {
         let resumed = match self.store.claim(&claim) {
             Ok(Claimed::Fresh) => None,
             Ok(Claimed::Resumed(record)) => Some(record),
-            Ok(Claimed::InProgress) => {
-                return Err(unspent(refused(
-                    batch::PROVIDER_ERROR,
-                    "this call is still running; repeat it with the same call_key later",
-                )))
-            }
+            Ok(Claimed::InProgress) => return Err(still_running()),
             Ok(Claimed::Reuse { .. } | Claimed::ScopeMismatch | Claimed::Expired) => {
                 return Err(unspent(key_reused()))
             }
@@ -590,6 +603,7 @@ impl Complete {
         // sharing the store may have run and recorded the call in between. Its recorded outcome
         // is answered as recorded, and an unfinished attempt runs on the route and prices it
         // froze, gated again when that route's provider is not the one gated above.
+        let fresh = resumed.is_none();
         let (frozen, attempt, admitted_at, spent, ceiling) = match resumed {
             None => (frozen, 0, now, 0, call.ceiling_nanos),
             Some(record) => {
@@ -620,11 +634,18 @@ impl Complete {
             )));
         }
         let (answer, ended) = self
-            .execute(call, &frozen, admitted_at, attempt, principal, scope)
+            .execute(
+                call,
+                &frozen,
+                (admitted_at, attempt, fresh),
+                principal,
+                scope,
+            )
             .await;
         // An attempt whose run ended is recorded, a transient failure too: it is the key's final
         // outcome, which every repeat answers without running anything. One whose end broca
-        // didn't see (its run couldn't be read, or didn't stop when cancelled) is not recorded:
+        // didn't see (its run couldn't be read, or didn't stop when cancelled, or the send was
+        // refused without proof that the key has no run) is not recorded:
         // that run may still be running or may have answered, so a repeat reads the same
         // attempt's session again rather than answering a failure that isn't the run's.
         if let Some(Ended {
@@ -709,12 +730,13 @@ impl Complete {
 
     /// Run one attempt and turn its end into the answer and what the ended run spent. If broca
     /// can't establish an outcome, the reply is not recorded so a repeat can read the same run.
+    /// `fresh` says this process admitted the key just now, so no earlier send can have used the
+    /// attempt's session.
     async fn execute(
         &self,
         call: &Admitted,
         frozen: &Frozen,
-        admitted_at: i64,
-        attempt: u64,
+        (admitted_at, attempt, fresh): (i64, u64, bool),
         principal: Option<&BindPrincipal>,
         scope: &SendScope,
     ) -> (Answer, Option<Ended>) {
@@ -725,7 +747,8 @@ impl Complete {
         let session = session_of(&call.key, admitted_at, attempt);
         let send = match send_request(&session, call, frozen, principal, scope) {
             Ok(send) => send,
-            Err(refusal) => return (Err(unspent(refusal)), nothing),
+            Err(refusal) if fresh => return (Err(unspent(refusal)), nothing),
+            Err(refusal) => return (Err(serialize(Spend::Unknown.mark(refusal))), None),
         };
         let run_id = match self.sessions.send(send).await {
             Ok(SendResponse::Pending { submission_id, .. }) => {
@@ -755,7 +778,36 @@ impl Complete {
             ) => RunId(run_id),
             // The retraction may have been synced before broca recorded the tool's answer.
             Err(ServeError::SendRetracted { .. }) => return (Err(withdrawn()), nothing),
-            Err(error) => return (Err(unspent(send_refusal(&error))), nothing),
+            Err(error) => {
+                // What the refusal says about this send says nothing about an earlier one under
+                // the same key, whose run may be going on. Only the session's records do.
+                let earlier = if fresh {
+                    Err(ServeError::UnknownSend)
+                } else {
+                    self.sessions
+                        .send_status(&session, SEND_ID, principal)
+                        .await
+                };
+                use broca_wire::SendResult::{Active, Finished, Paused};
+                match earlier {
+                    Ok(Active { run_id } | Paused { run_id, .. } | Finished { run_id, .. }) => {
+                        RunId(run_id)
+                    }
+                    Err(ServeError::UnknownSend) if refuses_for_good(&error) => {
+                        return (Err(unspent(send_refusal(&error))), nothing);
+                    }
+                    // A store error without a class may have followed the run's start.
+                    Err(ServeError::UnknownSend)
+                        if fresh && !matches!(error, ServeError::Open(_, None)) =>
+                    {
+                        return (Err(unspent(send_refusal(&error))), None);
+                    }
+                    _ => {
+                        let refusal = Spend::Unknown.mark(send_refusal(&error));
+                        return (Err(serialize(refusal)), None);
+                    }
+                }
+            }
         };
         match self.wait(&session, &run_id).await {
             Ok((result, stop)) => {
@@ -1414,12 +1466,45 @@ fn pause_refusal(reason: &str) -> (Refusal, bool) {
     }
 }
 
-/// A send the session runtime refused wrote nothing and sent nothing.
+/// Whether a refused send was decided against, so that recording the refusal as the key's
+/// outcome is right once no earlier run exists. Anything else, an error this list doesn't know
+/// included, may be answered differently in a moment and leaves the key open.
+fn refuses_for_good(error: &ServeError) -> bool {
+    use broca_core::run::ReasoningModeRefusalKind;
+    match error {
+        ServeError::InvalidParams { .. }
+        | ServeError::ContextCeiling(_)
+        | ServeError::RetentionInvalid(_)
+        | ServeError::VariantUnsupported(_)
+        | ServeError::ProviderUrlUnresolved(_)
+        | ServeError::ServiceTierInvalid { .. }
+        | ServeError::NotServedOnNewStorage { .. }
+        | ServeError::ScopeRefused(_)
+        | ServeError::PlanRefused(_)
+        | ServeError::DeliveryRefused { .. }
+        | ServeError::CredentialAmbiguous { .. }
+        | ServeError::AccountSelectionRefused(_) => true,
+        ServeError::ReasoningModeRefused(refusal) => {
+            matches!(refusal.kind, ReasoningModeRefusalKind::Problem(_))
+        }
+        ServeError::Open(_, Some(class)) => *class != broca_protocol::ErrorClass::Transient,
+        _ => false,
+    }
+}
+
 fn send_refusal(error: &ServeError) -> Refusal {
     refused(
         batch::PROVIDER_ERROR,
         format!("the completion's run could not start: {error}"),
     )
+}
+
+/// The call runs elsewhere, so what it spends isn't known here yet.
+fn still_running() -> Vec<u8> {
+    serialize(Spend::Unknown.mark(refused(
+        batch::PROVIDER_ERROR,
+        "this call is still running; repeat it with the same call_key later",
+    )))
 }
 
 fn withdrawn() -> Vec<u8> {

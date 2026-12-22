@@ -78,7 +78,7 @@ pub(super) async fn assert_recovery(
         let parts = SharedParts::new(Box::new(copied_parts));
         let mut session = reopen_prefix(&records, applied.is_some()).await;
         let run = session.operations.run.as_ref().unwrap();
-        let config = store_prior_config(run, run.start.as_ref().unwrap(), &parts).unwrap();
+        let config = broca_session_loop::run::run_config_of_run(run, &parts).unwrap();
         assert_eq!(config.model.provider_module_id, provider);
         let requested = applied.map(|_| "standard");
         assert_eq!(

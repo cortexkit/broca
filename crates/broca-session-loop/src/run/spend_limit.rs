@@ -121,7 +121,7 @@ pub(super) async fn paused_at_start<W: Writer, P, T>(
     admission: &Admission,
     seams: &Seams<'_, P, T>,
 ) -> Result<Finished, LoopError> {
-    if let Err(error) = compaction_ctx(&*writer, parts, admission, seams, true).await {
+    if let Err(error) = compaction_ctx(&*writer, parts, admission, seams, true, None).await {
         tracing::warn!(target: "budget", run_id = %admission.run_id, ?error,
             "could not set up the compaction state of a run paused at its start");
     }

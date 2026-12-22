@@ -660,6 +660,20 @@ impl StoreRuntime {
         }
     }
 
+    /// Whether the session `key` has moved to another computer or into an archive, by its move
+    /// fence alone. Every finished release leaves that file and only the session's return removes
+    /// it, so a caller that asks often needn't look for the session's head as
+    /// [`check_move`](Self::check_move) does. A fence that can't be read counts as still here.
+    pub(crate) fn has_left(&self, key: &BindIdentity) -> bool {
+        let fence = self
+            .state_root
+            .join("session-store-moves/fences")
+            .join(broca_core::session_addr(key))
+            .with_extension("moved");
+        broca_records::move_fence::read_json::<broca_records::move_fence::Tombstone>(&fence)
+            .is_ok_and(|tombstone| tombstone.is_some())
+    }
+
     /// The class of the root holding the session `key`'s head, `None` when no root holds it.
     /// Errors as [`holds`](Self::holds).
     pub fn class_of(&self, key: &BindIdentity) -> Result<Option<StorageClass>, OpenError> {

@@ -26,6 +26,14 @@ where
     drive_live_body(stream, normalizer, tx, max_stream_bytes, trace, deadlines).await
 }
 
+fn take_counted(
+    evidence: &Option<crate::normalize::SharedResponseEvidence>,
+) -> crate::normalize::CountedOutput {
+    evidence.as_ref().map_or_else(Default::default, |evidence| {
+        evidence.lock().unwrap().take_counted()
+    })
+}
+
 fn timeout_failure(deadlines: &StepDeadlines, stage: &str) -> AttemptFailure {
     if deadlines.content() < deadlines.idle() {
         AttemptFailure::transport(
@@ -180,7 +188,9 @@ where
                         NormalizedEvent::Control(ProviderControl::Error { .. })
                     )
                 });
-            trace.stream_usage.observe(&events);
+            trace
+                .stream_usage
+                .observe(&events, take_counted(&trace.response_evidence));
         }
         let made_progress = next_marker != progress_marker || !events.is_empty();
         if next_marker != progress_marker {
@@ -256,7 +266,9 @@ where
     observe_response_finish(&trace.response_evidence, &final_events);
     if trace.stopped_model.is_some() {
         trace.stream_usage.began |= !final_events.is_empty();
-        trace.stream_usage.observe(&final_events);
+        trace
+            .stream_usage
+            .observe(&final_events, take_counted(&trace.response_evidence));
     }
     if !record_attempt_events(final_events, &mut completion, tx, trace).await? {
         return Ok(Vec::new());

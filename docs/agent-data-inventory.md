@@ -147,6 +147,6 @@ cut JSON files. A cut save publishes its fences before its intent, and removes t
 completion is durable. Checks then read only the named ref's fence, not every cut JSON file. A
 reader that finds the index uninitialized scans the cut files; cut JSON remains the authority.
 
-Busy probes inspect the requested session for active runs, queued sends and held calls, with the existing actor, lease and move-fence observations. INFO events
+Busy probes inspect the requested session for active runs, queued sends, held calls and handed-back calls whose provider still owes a result (`background_job`), with the existing actor, lease and move-fence observations. INFO events
 report op, cut id, ref count and elapsed milliseconds, including cancelled calls.
 `health.check.metrics.agent_data_ops` reports each operation's cumulative count.

@@ -1033,7 +1033,9 @@ impl OpenAiChatNormalizer {
         out: &mut Vec<NormalizedEvent>,
     ) -> Result<(), NormalizeError> {
         if let Some(evidence) = &self.response_evidence {
-            evidence.lock().unwrap().observe_response(v);
+            let mut evidence = evidence.lock().unwrap();
+            evidence.record_starts(out.len());
+            evidence.observe_response(v);
         }
 
         if let Some(error) = openai_chat_stream_error(v) {

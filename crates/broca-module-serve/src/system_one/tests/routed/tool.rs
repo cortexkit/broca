@@ -343,7 +343,6 @@ async fn classify_tool_private_content_holds_before_account_admission_and_resume
 /// The person approved a held call, and routing gives no answer the moment it runs, as when broca
 /// starts before routing does. Nothing was sent and nothing was decided about the call, so the
 /// approval stands and the call runs on its retry schedule.
-#[ignore = "an approved classify call is failed for good when routing gives no answer once"]
 #[tokio::test]
 async fn classify_tool_approved_call_waits_out_a_routing_outage() {
     let rig = ToolRig::new(Arc::new(Marked));
@@ -404,6 +403,25 @@ async fn classify_tool_approved_call_waits_out_a_routing_outage() {
         "the approved call never ran: {}",
         settled.body
     );
+    assert_eq!(rig.provider.calls("sample"), 1);
+}
+
+/// A call routing gave no answer to spent nothing and settled nothing: its key stays open, and a
+/// repeat runs it once.
+#[tokio::test]
+async fn classify_tool_routing_outage_leaves_the_call_key_open() {
+    let rig = ToolRig::new(Arc::new(Unmarked));
+    let scope = stamp();
+    rig.router.unreachable.store(true, Ordering::SeqCst);
+    let refused = rig.call(&scope, "outage", None).await.unwrap_err();
+    let refused: Value = serde_json::from_slice(&refused).unwrap();
+    assert_eq!(refused["detail"]["class"], "transient", "{refused}");
+    assert_eq!(refused["detail"]["no_spend"], true, "{refused}");
+    rig.router.unreachable.store(false, Ordering::SeqCst);
+    let answer = rig.call(&scope, "outage", None).await.unwrap();
+    assert_eq!(rig.provider.calls("sample"), 1);
+    let again = rig.call(&scope, "outage", None).await.unwrap();
+    assert_eq!(again.get(), answer.get());
     assert_eq!(rig.provider.calls("sample"), 1);
 }
 

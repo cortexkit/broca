@@ -708,6 +708,7 @@ impl StreamNormalizer for AnthropicStreamNormalizer {
     fn push(&mut self, chunk: &[u8]) -> Result<Vec<NormalizedEvent>, NormalizeError> {
         let mut out = Vec::new();
         for payload in self.sse.push_parsed(chunk)? {
+            self.inner.record_starts(out.len());
             out.extend(self.push_payload(payload)?);
         }
         Ok(out)

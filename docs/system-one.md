@@ -164,6 +164,9 @@ the selected provider before anything is sent to it. An approved hold runs on
 the selection it was held with, without selecting again. The result names the
 model actually used; repeating a recorded `call_key` returns that outcome
 without calling routing or the provider again.
+A call that ended before anything was sent because routing gave no answer, or because
+broca couldn't use its own records, is not recorded: a repeat of the key runs it, and an
+approved hold stays approved and is tried again on its retry schedule.
 
 Programs and flows call the model tools (`llm_classify`, `llm_extract` and
 `llm_complete`); a model can't call them directly. The catalog lists them for the modes
@@ -254,6 +257,10 @@ the same `call_key` within 7 days answers the recorded result and is never bille
 A recorded refusal is final too, a transient one included: the repeat answers it with the
 same spend mark (`cost_usd`, `cost_unmeasured`, `cost_unknown` or `no_spend`) and runs
 nothing. A caller that wants another try sends a new `call_key`.
+A try the session runtime could not take at that moment (after a start, before the store's
+key has loaded; while broca stops; while routing doesn't answer) is not recorded: the repeat
+gets the answer of a run an earlier try started, or starts it. Such a refusal says
+`cost_unknown` when an earlier try may have started a run.
 A repeat after the 7 days is a new call: until the hourly sweep removes the old record it is
 refused as a transient `provider_error` that spent nothing, and once removed it runs in new
 sessions, since the admission time in the session name differs.

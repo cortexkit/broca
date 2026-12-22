@@ -149,6 +149,8 @@ where
         rules,
         checkpoint,
     });
+    // Once this run's start is written, the fold no longer knows the run before it.
+    let previous = crate::compaction::EndedOn::of(writer.operations());
     let mut placed = Placed::for_run(writer, &admission, contract, runner);
     // A run routing refused at a spending limit is started in one batch with its pause, or with
     // its end when its caller already cancelled it: a start is never durable without either.
@@ -175,7 +177,8 @@ where
         }
         None => {}
     }
-    let compaction = compaction_ctx(&placed, parts, &admission, seams, true).await?;
+    let compaction =
+        compaction_ctx(&placed, parts, &admission, seams, true, previous.as_ref()).await?;
     let finished = match &admission.pre_model_error {
         Some(error) => {
             end_with_error(

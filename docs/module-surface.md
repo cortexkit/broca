@@ -2688,6 +2688,13 @@ also retires old inline-terminal registrations as it encounters them. A maintena
 checks at most 64 registrations every 3 s, starting after recovery, even for modules without
 a running puller. It lazily retires stale terminal rows without scanning every log at startup;
 held calls that still owe a batch commit keep their registrations for recovery.
+A session that is owed the result of a handed-back call answers `busy` (`background_job`) to
+an agent-data move until that result is stored as a notice, the session refuses the notice for
+good, or the registration is retired, and for at most 24 hours after the call was handed back,
+since broca can't tell that a provider is gone for good. A stored notice that only waits for the next run doesn't
+hold the move. An entry for a session that has moved away or was archived is acked without
+delivery, and its registration is retired as `session_moved`, so it can't hold back the ack of
+the provider's later entries.
 The intake reads the durable intent, held and terminal records and the operational run state. Delivery uses the same slots and the store actor's `ResumeHeld`
 continuation; a cancelling or ended run cannot take an answer, nor can a later run take an
 earlier run's key. Deferred entries and retired registrations log their session address,
