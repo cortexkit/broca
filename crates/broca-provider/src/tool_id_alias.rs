@@ -16,6 +16,19 @@
 //!    hashes in prompt order until each has a distinct alias. The fixed platform-stable hash
 //!    never depends on process-seeded state, so live and resume render the same bytes.
 //!
+//! ## Repeated ids
+//! A canonical id can name several calls of one prompt. Gemini sends no call ids, so its
+//! decoder numbers each step's calls from `call_0` again, and a chat that goes on with another
+//! provider brings those ids along. Anthropic and Bedrock refuse a request that repeats a call
+//! id anywhere in it, and no retry gets past that. So the first call with an id keeps the wire
+//! id described above, and each later one gets an alias made from the id and how many calls had
+//! it before. That count changes only when earlier calls leave the prompt, so appending to a
+//! prompt never changes an id already sent.
+//!
+//! A result names only the canonical id, so it is paired by position: it answers the nearest
+//! earlier step that still has an unanswered call with its id, and within that step the first
+//! such call, which is the order the session records a step's outcomes in.
+//!
 //! ## The render-edge-only invariant (load-bearing for resume byte-identity)
 //! The alias exists ONLY in the rendered request bytes. The canonical id is the SOLE
 //! persisted form (the session's log, materialized store, the in-memory `Message`). The alias map
@@ -25,7 +38,7 @@
 //! already-aliased id — breaking reproducible resume renders. So aliasing is strictly a
 //! render-time projection: build the map, look ids up while emitting bytes, discard it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, VecDeque};
 
 use broca_protocol::content::{ContentBlock, Message};
 
@@ -73,11 +86,7 @@ impl IdGrammar {
     /// The deterministic target-native alias for a canonical id that is INVALID for this
     /// family. `safe_prefix + base62(hash(family_tag ⊕ canonical))`, truncated to the
     /// length budget. The hash carries the entropy; the prefix only guarantees a non-empty,
-    /// grammar-valid leading character. Pure function of `(canonical, family)`.
-    fn alias(&self, canonical: &str) -> String {
-        self.alias_for_attempt(canonical, 0)
-    }
-
+    /// grammar-valid leading character. Pure function of `(canonical, family, attempt)`.
     fn alias_for_attempt(&self, canonical: &str, attempt: u64) -> String {
         // Mix the family tag into the hashed seed (NUL-separated so `tag+canonical` can't
         // collide with a different `tag'+canonical'` split), so the SAME canonical id maps
@@ -88,47 +97,100 @@ impl IdGrammar {
         } else {
             format!("{}\u{0}{}\u{0}probe:{attempt}", self.family_tag, canonical)
         };
+        self.hashed(&seed)
+    }
+
+    /// The alias of a call whose canonical id `earlier` calls before it already had. Its seed
+    /// differs from every seed above, and from that of any other call with the id.
+    fn alias_for_repeat(&self, canonical: &str, earlier: u64, attempt: u64) -> String {
+        let mut seed = format!("{}\u{0}{canonical}\u{0}repeat:{earlier}", self.family_tag);
+        if attempt > 0 {
+            seed.push_str(&format!("\u{0}probe:{attempt}"));
+        }
+        self.hashed(&seed)
+    }
+
+    fn hashed(&self, seed: &str) -> String {
         let mut out = String::from("t_");
-        out.push_str(&base62(fnv1a128(&seed)));
+        out.push_str(&base62(fnv1a128(seed)));
         out.truncate(self.max_len);
         out
     }
 }
 
+/// The first of the wire ids `candidate` offers, by attempt, that no canonical id of the prompt
+/// (`seen`) and no alias given so far is. The id returned counts as given.
+fn free_alias(
+    seen: &BTreeMap<&str, u64>,
+    aliases: &mut BTreeSet<String>,
+    candidate: impl Fn(u64) -> String,
+) -> String {
+    let mut attempt = 0u64;
+    loop {
+        let wire = candidate(attempt);
+        if !seen.contains_key(wire.as_str()) && aliases.insert(wire.clone()) {
+            return wire;
+        }
+        attempt = attempt
+            .checked_add(1)
+            .expect("tool-call-id alias probe space exhausted");
+    }
+}
+
+/// Where a tool call or result stands in a prompt: its message, and its block in that message.
+pub type BlockAt = (usize, usize);
+
 /// A per-request canonical-id → wire-id map for one target family. Identity for ids the
-/// family accepts verbatim; a deterministic alias for ids it rejects. Built from a
-/// read-only scan of the prompt (never mutates a `Message`), then consulted while emitting
-/// request bytes.
+/// family accepts verbatim; a deterministic alias for ids it rejects, and for each call that
+/// repeats an earlier call's id. Built from a read-only scan of the prompt (never mutates a
+/// `Message`), then consulted while emitting request bytes.
 pub struct ToolIdMap {
     map: BTreeMap<String, String>,
+    /// The wire id of every call that repeats an earlier call's id, and of every result that
+    /// answers one, by position. Empty for a prompt whose call ids are all different.
+    repeats: BTreeMap<BlockAt, String>,
+}
+
+/// The calls of a prompt read so far that share one canonical id. A call's wire id is `None`
+/// for the first one, which the canonical id's own wire id names.
+#[derive(Default)]
+struct SharedId {
+    calls: u64,
+    /// The unanswered calls of each step that has any, both in prompt order.
+    unanswered: Vec<(usize, VecDeque<Option<String>>)>,
+    last_answered: Option<String>,
 }
 
 impl ToolIdMap {
-    /// Build the map by scanning every tool-call and tool-result id in `prompt`. Valid ids
-    /// reserve their own wire bytes before invalid ids receive aliases, so a generated alias
-    /// can never displace a valid canonical id that appears later in the prompt.
+    /// Build the map by scanning every tool-call and tool-result id in `prompt`. Every canonical
+    /// id reserves its own bytes before any alias is given, so a generated alias can never
+    /// displace a valid canonical id that appears later in the prompt.
     pub fn build(prompt: &[Message], grammar: &IdGrammar) -> Self {
         let mut map: BTreeMap<String, String> = BTreeMap::new();
         let mut invalid = Vec::new();
-        let mut seen_invalid = BTreeSet::new();
-        // Valid canonical ids reserve their wire bytes by reference. Only an id that needs an
-        // alias gets an owned map entry; identity lookups fall through to the canonical string.
-        let mut valid: BTreeSet<&str> = BTreeSet::new();
+        // Canonical ids reserve their wire bytes by reference, each with how many calls have it.
+        // Only an id that needs an alias gets an owned map entry; identity lookups fall through
+        // to the canonical string.
+        let mut seen: BTreeMap<&str, u64> = BTreeMap::new();
         let mut aliases = BTreeSet::new();
 
         // Pass one reserves every already-valid id regardless of where it appears. Keep only the
         // unique invalid sequence for deterministic prompt-order allocation in pass two.
         for m in prompt {
             for b in &m.content {
-                let canonical = match b {
-                    ContentBlock::ToolCall(tc) => tc.tool_call_id.0.as_str(),
-                    ContentBlock::ToolResult(tr) => tr.tool_call_id.0.as_str(),
+                let (canonical, calls) = match b {
+                    ContentBlock::ToolCall(tc) => (tc.tool_call_id.0.as_str(), 1),
+                    ContentBlock::ToolResult(tr) => (tr.tool_call_id.0.as_str(), 0),
                     _ => continue,
                 };
-                if grammar.is_valid(canonical) {
-                    valid.insert(canonical);
-                } else if seen_invalid.insert(canonical) {
-                    invalid.push(canonical);
+                match seen.entry(canonical) {
+                    Entry::Occupied(mut entry) => *entry.get_mut() += calls,
+                    Entry::Vacant(entry) => {
+                        entry.insert(calls);
+                        if !grammar.is_valid(canonical) {
+                            invalid.push(canonical);
+                        }
+                    }
                 }
             }
         }
@@ -136,24 +198,9 @@ impl ToolIdMap {
         // Pass two gives invalid ids their legacy alias when free. A collision probes a
         // platform-stable salted seed, preserving determinism without changing the common path.
         for canonical in invalid {
-            let mut attempt = 0u64;
-            let wire = loop {
-                let candidate = if attempt == 0 {
-                    grammar.alias(canonical)
-                } else {
-                    grammar.alias_for_attempt(canonical, attempt)
-                };
-                if !valid.contains(candidate.as_str()) && !aliases.contains(candidate.as_str()) {
-                    break candidate;
-                }
-                attempt = attempt
-                    .checked_add(1)
-                    .expect("tool-call-id alias probe space exhausted");
-            };
-            assert!(
-                aliases.insert(wire.clone()),
-                "tool-call-id alias allocator selected an occupied wire id"
-            );
+            let wire = free_alias(&seen, &mut aliases, |attempt| {
+                grammar.alias_for_attempt(canonical, attempt)
+            });
             let previous = map.insert(canonical.to_owned(), wire);
             assert!(
                 previous.is_none(),
@@ -161,13 +208,78 @@ impl ToolIdMap {
             );
         }
 
-        Self { map }
+        let repeats = if seen.values().any(|calls| *calls > 1) {
+            Self::repeats(prompt, grammar, &seen, &mut aliases)
+        } else {
+            BTreeMap::new()
+        };
+        Self { map, repeats }
     }
 
-    /// The wire id for a canonical id (identity when valid, the alias when not). An id not
-    /// seen during `build` (none should occur — every rendered id is scanned) falls back to
-    /// the canonical string unchanged.
-    pub fn wire_id<'a>(&'a self, canonical: &'a str) -> &'a str {
+    /// Gives each call that repeats an earlier call's id an alias of its own, and pairs every
+    /// result with the call it answers.
+    fn repeats(
+        prompt: &[Message],
+        grammar: &IdGrammar,
+        seen: &BTreeMap<&str, u64>,
+        aliases: &mut BTreeSet<String>,
+    ) -> BTreeMap<BlockAt, String> {
+        let mut repeats = BTreeMap::new();
+        let mut shared: BTreeMap<&str, SharedId> = BTreeMap::new();
+        for (message, m) in prompt.iter().enumerate() {
+            for (block, b) in m.content.iter().enumerate() {
+                let (canonical, is_call) = match b {
+                    ContentBlock::ToolCall(tc) => (tc.tool_call_id.0.as_str(), true),
+                    ContentBlock::ToolResult(tr) => (tr.tool_call_id.0.as_str(), false),
+                    _ => continue,
+                };
+                if seen.get(canonical).is_none_or(|calls| *calls < 2) {
+                    continue;
+                }
+                let id = shared.entry(canonical).or_default();
+                let wire = if is_call {
+                    let earlier = id.calls;
+                    id.calls += 1;
+                    let wire = (earlier > 0).then(|| {
+                        free_alias(seen, aliases, |attempt| {
+                            grammar.alias_for_repeat(canonical, earlier, attempt)
+                        })
+                    });
+                    match id.unanswered.last_mut() {
+                        Some((step, calls)) if *step == message => calls.push_back(wire.clone()),
+                        _ => id
+                            .unanswered
+                            .push((message, VecDeque::from([wire.clone()]))),
+                    }
+                    wire
+                } else if let Some((_, calls)) = id.unanswered.last_mut() {
+                    let wire = calls.pop_front().flatten();
+                    if calls.is_empty() {
+                        id.unanswered.pop();
+                    }
+                    id.last_answered.clone_from(&wire);
+                    wire
+                } else {
+                    // One more result for a call that has one: it still names that call.
+                    id.last_answered.clone()
+                };
+                if let Some(wire) = wire {
+                    repeats.insert((message, block), wire);
+                }
+            }
+        }
+        repeats
+    }
+
+    /// The wire id of the call or result that stands `at` in the prompt this map was built from
+    /// and has the canonical id `canonical`: its own alias when it repeats an earlier call's id
+    /// or answers a call that does, else the id's (identity when valid, the alias when not). An
+    /// id not seen during `build` (none should occur — every rendered id is scanned) falls back
+    /// to the canonical string unchanged.
+    pub fn wire_id<'a>(&'a self, at: BlockAt, canonical: &'a str) -> &'a str {
+        if let Some(wire) = self.repeats.get(&at) {
+            return wire;
+        }
         self.map
             .get(canonical)
             .map(String::as_str)
@@ -224,6 +336,10 @@ mod tests {
     }
 
     impl IdGrammar {
+        fn alias(&self, canonical: &str) -> String {
+            self.alias_for_attempt(canonical, 0)
+        }
+
         // Test helper mirroring build's per-id decision.
         fn alias_or_identity(&self, id: &str) -> String {
             if self.is_valid(id) {
@@ -261,11 +377,11 @@ mod tests {
             ),
         ];
         let map = ToolIdMap::build(&prompt, &g);
-        let wire = map.wire_id(&foreign);
+        let wire = map.wire_id((0, 0), &foreign);
         assert_ne!(wire, foreign, "the foreign id must be aliased");
         assert!(g.is_valid(wire));
         // Both the call and the result resolve to the SAME wire id → the arc still pairs.
-        assert_eq!(map.wire_id(&foreign), wire);
+        assert_eq!(map.wire_id((1, 0), &foreign), wire);
     }
 
     #[test]
@@ -285,10 +401,10 @@ mod tests {
         let map = ToolIdMap::build(&prompt, &anthropic());
 
         assert!(
-            map.map.is_empty(),
+            map.map.is_empty() && map.repeats.is_empty(),
             "an already-valid id needs no owned identity entry"
         );
-        let wire = map.wire_id(&id);
+        let wire = map.wire_id((0, 0), &id);
         assert_eq!(wire, id);
         assert!(
             std::ptr::eq(wire.as_ptr(), id.as_ptr()),
@@ -322,11 +438,13 @@ mod tests {
 
         let first = ToolIdMap::build(&prompt, &anthropic());
         let second = ToolIdMap::build(&prompt, &anthropic());
-        assert_eq!(first.wire_id(INVALID), second.wire_id(INVALID));
-        assert_eq!(
-            first.wire_id(VALID_LEGACY_ALIAS),
-            second.wire_id(VALID_LEGACY_ALIAS)
-        );
-        assert_ne!(first.wire_id(INVALID), first.wire_id(VALID_LEGACY_ALIAS));
+        let ids = |map: &ToolIdMap| {
+            [
+                map.wire_id((0, 0), INVALID).to_owned(),
+                map.wire_id((0, 1), VALID_LEGACY_ALIAS).to_owned(),
+            ]
+        };
+        assert_eq!(ids(&first), ids(&second));
+        assert_ne!(ids(&first)[0], ids(&first)[1]);
     }
 }

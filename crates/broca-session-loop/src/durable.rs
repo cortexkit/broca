@@ -278,6 +278,14 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.open_run_tail(run_id, first).await
     }
 
+    async fn newest_pause(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(u64, std::sync::Arc<broca_session_store::record::Pause>)>, SessionError>
+    {
+        self.writer.newest_pause(run_id).await
+    }
+
     async fn enrollment(
         &self,
     ) -> Result<Option<broca_session_store::session::EnrollmentOverlay>, SessionError> {

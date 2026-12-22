@@ -292,6 +292,20 @@ pub trait Writer {
             .collect())
     }
 
+    /// The newest pause of the session's latest run `run_id`, with its seq. `None` when the run
+    /// never paused.
+    async fn newest_pause(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(u64, Arc<broca_session_store::record::Pause>)>, SessionError> {
+        Ok(self.open_log_records().await?.into_iter().rev().find_map(
+            |(seq, record)| match record {
+                Record::Pause(pause) if pause.run_id == run_id => Some((seq, Arc::new(pause))),
+                _ => None,
+            },
+        ))
+    }
+
     /// The start record of the session's run `run_id`, sealed or in the open log, found through
     /// the session's id lookup. `None` when the session has no such run.
     async fn run_start(
@@ -757,6 +771,13 @@ impl<B: SessionBackend> Writer for Session<B> {
         first: u64,
     ) -> Result<Vec<(u64, Record)>, SessionError> {
         Ok(self.kept_run_tail(run_id, first))
+    }
+
+    async fn newest_pause(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(u64, Arc<broca_session_store::record::Pause>)>, SessionError> {
+        Session::newest_pause(self, run_id).await
     }
 
     async fn enrollment(

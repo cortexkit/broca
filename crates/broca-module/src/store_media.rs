@@ -1085,6 +1085,13 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         Ok(self.session.kept_run_tail(run_id, first))
     }
 
+    async fn newest_pause(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(u64, Arc<broca_session_store::record::Pause>)>, SessionError> {
+        self.session.newest_pause(run_id).await
+    }
+
     async fn enrollment(
         &self,
     ) -> Result<Option<broca_session_store::session::EnrollmentOverlay>, SessionError> {

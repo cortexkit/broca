@@ -233,25 +233,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }) else {
             return Ok(None);
         };
-        let start = self
+        let pause = self
             .session
-            .find_id(IdKind::RunId, &run.run_id)
-            .await
-            .map_err(|error| format!("{error:?}"))?
-            .into_iter()
-            .find_map(|(seq, record)| matches!(record, Record::RunStart(_)).then_some(seq))
-            .ok_or("spend-limit pause has no run start")?;
-        let records = self
-            .session
-            .records_from(start)
+            .newest_pause(&run.run_id)
             .await
             .map_err(|error| format!("{error:?}"))?;
-        Ok(records.iter().rev().find_map(|(seq, record)| match record {
-            Record::Pause(pause) if pause.run_id == run.run_id => pause
+        Ok(pause.and_then(|(seq, pause)| {
+            pause
                 .spend_limit
                 .as_ref()
-                .map(|evidence| (RunId(run.run_id.clone()), *seq, evidence.detail.clone())),
-            _ => None,
+                .map(|evidence| (RunId(run.run_id.clone()), seq, evidence.detail.clone()))
         }))
     }
 

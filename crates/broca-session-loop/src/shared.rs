@@ -120,6 +120,10 @@ pub enum Request {
         first: u64,
         reply: Reply<Vec<(u64, Record)>>,
     },
+    NewestPause {
+        run_id: String,
+        reply: Reply<Option<(u64, Arc<broca_session_store::record::Pause>)>>,
+    },
     AcceptedSend {
         account: String,
         since_ms: u64,
@@ -647,6 +651,17 @@ impl Writer for ActorWriter {
         .await
     }
 
+    async fn newest_pause(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(u64, Arc<broca_session_store::record::Pause>)>, SessionError> {
+        self.ask(|reply| Request::NewestPause {
+            run_id: run_id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
     async fn run_start(&self, run_id: &str) -> Result<Option<RunStart>, SessionError> {
         self.ask(|reply| Request::RunStart {
             run_id: run_id.to_owned(),
@@ -940,6 +955,9 @@ impl RunLink {
                 reply,
             } => {
                 let _ = reply.send(session.open_run_tail(&run_id, first).await);
+            }
+            Request::NewestPause { run_id, reply } => {
+                let _ = reply.send(session.newest_pause(&run_id).await);
             }
             Request::AcceptedSend {
                 account,
