@@ -1,4 +1,5 @@
-//! Position-checked metadata for media reads that need the stored view.
+//! Position-checked metadata for media reads that need the stored view: per session, the index
+//! a scan of every record built, and the media index saved with the session's checkpoint.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,10 @@ struct Key {
     incarnation: [u8; 16],
     history_version: u64,
     import_log: Option<[u8; 16]>,
+    /// The entry holds the index saved with the session, not one built from its records. Only a
+    /// new checkpoint changes that index, and each checkpoint starts a new open log, so
+    /// `position` then names the log alone and the entry outlives appends and writer reopens.
+    saved: bool,
 }
 
 impl Key {
@@ -39,11 +44,26 @@ impl Key {
                 .imported_ids
                 .as_ref()
                 .map(|ids| ids.log.0),
+            saved: false,
+        }
+    }
+
+    fn of_saved<B: SessionBackend>(addr: &str, session: &Session<B>) -> Self {
+        let key = Self::of(addr, session);
+        Self {
+            position: Position {
+                version: 0,
+                len: 0,
+                ..key.position
+            },
+            saved: true,
+            ..key
         }
     }
 
     fn precedes(&self, later: &Self) -> bool {
         self.addr == later.addr
+            && self.saved == later.saved
             && self.incarnation == later.incarnation
             && (self.position.version < later.position.version
                 || (self.position.version == later.position.version
@@ -84,6 +104,8 @@ struct State {
     hits: u64,
     #[cfg(test)]
     full_builds: u64,
+    #[cfg(test)]
+    saved_loads: u64,
 }
 
 impl MediaIndices {
@@ -126,9 +148,49 @@ impl MediaIndices {
         .await
     }
 
+    /// The medium with digest `sha256` as the media index saved with the session names it, or
+    /// `None` when that index can't say: the caller must then scan the records ([`Self::get`]).
+    /// The index is loaded once per open log, however many callers wait for it.
+    pub(crate) async fn saved<B: SessionBackend>(
+        &self,
+        addr: &str,
+        session: &Session<B>,
+        sha256: &str,
+        generation: &MediaReadGeneration,
+    ) -> Option<NamedMedium> {
+        if !session.has_saved_named_media() {
+            return None;
+        }
+        let flight = generation.current(|| self.start_lookup(Key::of_saved(addr, session)))?;
+        let found = self
+            .finish_lookup(flight, sha256, |_| async {
+                #[cfg(test)]
+                {
+                    super::media_read_pause::at(super::media_read_pause::Phase::LoadingSaved).await;
+                    self.0.lock().unwrap().saved_loads += 1;
+                }
+                // An index that is missing, damaged or of an unknown version is kept as an empty
+                // one: it stays so until the next checkpoint, so reading it again tells nothing.
+                Ok::<_, SessionError>(Indexed {
+                    next_seq: session.next_seq(),
+                    index: session.saved_named_media().await?.unwrap_or_default(),
+                })
+            })
+            .await;
+        // A session deleted or moved away while its index loaded gets no answer from it.
+        let medium = found.ok().flatten().filter(|_| generation.is_current())?;
+        super::media_timing::set_index(super::media_timing::MediaIndexOutcome::Saved);
+        Some(medium)
+    }
+
     #[cfg(test)]
     pub(crate) fn full_builds(&self) -> u64 {
         self.0.lock().unwrap().full_builds
+    }
+
+    #[cfg(test)]
+    pub(crate) fn saved_loads(&self) -> u64 {
+        self.0.lock().unwrap().saved_loads
     }
 
     fn start_lookup(&self, key: Key) -> Flight<'_> {
@@ -280,11 +342,15 @@ impl State {
         }
     }
 
-    /// Keep a newer completed position if an older concurrent scan finishes after it.
+    /// Keep a newer completed position if an older concurrent scan finishes after it. A session's
+    /// saved index and the one built from its records are kept side by side.
     fn keep_one(&mut self, completed: &Key, used: u64) {
         let previous = self.entries.iter().find_map(|(key, entry)| {
-            (key.addr == completed.addr && key != completed && entry.bytes.is_some())
-                .then(|| (key.clone(), entry.used))
+            (key.addr == completed.addr
+                && key.saved == completed.saved
+                && key != completed
+                && entry.bytes.is_some())
+            .then(|| (key.clone(), entry.used))
         });
         if let Some((previous, previous_used)) = previous {
             if completed.precedes(&previous)
@@ -352,6 +418,7 @@ mod tests {
             incarnation: [2; 16],
             history_version: 0,
             import_log: None,
+            saved: false,
         }
     }
 

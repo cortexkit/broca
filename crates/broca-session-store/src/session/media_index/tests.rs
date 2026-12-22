@@ -626,11 +626,21 @@ fn a_missing_damaged_or_unknown_index_is_its_own_answer(cipher: Cipher) {
     });
     let saved = || {
         block_on(async {
-            Session::load_feeding_media(&backend, addr(), &triple(), &deployment(cipher))
+            let saved =
+                Session::load_feeding_media(&backend, addr(), &triple(), &deployment(cipher))
+                    .await
+                    .unwrap()
+                    .1
+                    .saved;
+            // A lookup of media by digest gets an index from a whole one only: any other answer
+            // sends it to the records.
+            let view = Session::view(&backend, addr(), &triple(), &deployment(cipher))
                 .await
-                .unwrap()
-                .1
-                .saved
+                .unwrap();
+            assert!(view.has_saved_named_media());
+            let named = view.saved_named_media().await.unwrap();
+            assert_eq!(named.is_some(), matches!(saved, SavedIndex::Saved(_)));
+            saved
         })
     };
     let whole = block_on(backend.get_object(&addr(), &name))

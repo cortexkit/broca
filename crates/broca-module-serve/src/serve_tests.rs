@@ -3176,6 +3176,11 @@ mod cancel_admission {
     include!("serve_cancel_admission_tests.rs");
 }
 
+mod media_turn {
+    use super::*;
+    include!("serve_media_turn_tests.rs");
+}
+
 struct RetractPrincipalProbe;
 
 #[async_trait::async_trait]

@@ -208,7 +208,7 @@ pub struct SettledRuns {
 }
 
 /// Media `session.media_read` found, under the session's address, incarnation and history version
-/// and the medium's digest: the medium as the first record that stored it names it, and its
+/// and the medium's digest: the medium as a record that stored it names it, and its
 /// bytes once read and checked against it. A client reads a medium in chunks, and each chunk
 /// used to find the medium among every record of the session and read, open and hash its whole
 /// object to serve a slice of it; an object is sealed and checked whole, so no part of it can be

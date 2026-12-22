@@ -487,7 +487,7 @@ impl MediaState {
         }
     }
 
-    fn named_object(&self) -> Option<&str> {
+    pub(super) fn named_object(&self) -> Option<&str> {
         match &self.named {
             Named::Ref(media) => media.object.as_deref(),
             _ => None,

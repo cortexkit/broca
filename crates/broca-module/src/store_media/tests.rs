@@ -70,7 +70,7 @@ const PNG: &str = "89504e470d0a1a0a0000000d4948445200000001000000010802000000907
 
 /// The bytes of image `n`: the 1x1 PNG with a text chunk naming `n` after its header, so each
 /// `n` has its own digest and every one reads back as a PNG.
-fn bytes(n: u32) -> Vec<u8> {
+pub(crate) fn bytes(n: u32) -> Vec<u8> {
     let png: Vec<u8> = (0..PNG.len())
         .step_by(2)
         .map(|at| u8::from_str_radix(&PNG[at..at + 2], 16).unwrap())
@@ -104,7 +104,7 @@ fn crc(bytes: &[u8]) -> u32 {
     !crc
 }
 
-fn reference(n: u32) -> MediaRef {
+pub(crate) fn reference(n: u32) -> MediaRef {
     let bytes = bytes(n);
     serde_json::from_value(json!({
         "kind": "image", "mime": "image/png", "byte_size": bytes.len(),
@@ -509,7 +509,7 @@ async fn a_recovery_cut_removes_the_images_it_may_have_lost() {
 }
 
 /// Flips a byte of the open log at `at`, as storage damage would.
-async fn damage(backend: &'static MemoryBackend, at: u64) {
+pub(crate) async fn damage(backend: &'static MemoryBackend, at: u64) {
     let (stored, _) = backend.read_head(&addr()).await.unwrap().unwrap();
     let (head, _) = broca_session_store::head::open(&stored, &deployment()).unwrap();
     let log = head.open_log.unwrap().change;
@@ -542,7 +542,7 @@ async fn a_record_the_index_cant_take_breaks_it_and_refuses_media_by_name() {
 }
 
 /// The start of the run an undo sends again, which names the send it repeats.
-fn resend(run: &str, setup: Vec<PartRef>) -> Record {
+pub(crate) fn resend(run: &str, setup: Vec<PartRef>) -> Record {
     let mut start = start(run, setup);
     if let Record::RunStart(start) = &mut start {
         start.send_id = Some("resend".into());
@@ -554,7 +554,7 @@ fn model() -> ModelHandle {
     ModelHandle::new("anthropic", "claude")
 }
 
-fn steer(messages: Vec<Message>) -> Record {
+pub(crate) fn steer(messages: Vec<Message>) -> Record {
     Record::Steer(Steer {
         input: messages,
         written_at_ms: None,
@@ -603,7 +603,7 @@ pub(crate) fn start(run: &str, setup: Vec<PartRef>) -> Record {
     }))
 }
 
-fn end(run: &str) -> Record {
+pub(crate) fn end(run: &str) -> Record {
     Record::RunEnd(RunEnd {
         run_id: run.into(),
         reason: RunFinishReason::Completed,

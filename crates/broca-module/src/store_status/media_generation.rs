@@ -13,6 +13,11 @@ impl fmt::Debug for MediaReadGeneration {
 }
 
 impl MediaReadGeneration {
+    /// Whether the session was neither deleted, moved nor restored since the read began.
+    pub(crate) fn is_current(&self) -> bool {
+        self.current(|| ()).is_some()
+    }
+
     /// Runs one cache operation only while the generation is current. Eviction takes the
     /// same lock, so it either clears the operation's result or prevents it from being kept.
     pub(crate) fn current<R>(&self, operation: impl FnOnce() -> R) -> Option<R> {

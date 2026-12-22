@@ -2719,8 +2719,9 @@ where
     let serves = matches!(&prepared, PreparedRouteRequest::Request(req)
         if describe && crate::serves::requested(&req.params))
     .then(|| Arc::clone(serves));
-    let fork_operation =
-        matches!(&prepared, PreparedRouteRequest::Request(req) if is_fork_operation(&req.method));
+    let frees_turn = matches!(&prepared, PreparedRouteRequest::Request(req)
+        if is_fork_operation(&req.method)
+            || req.method == cortexkit_role_llm_runner::ops::SESSION_MEDIA_READ);
 
     request_tasks.spawn(reply_on_panic(writer.clone(), (ver, channel, epoch, corr), terminal, async move {
         let method = match &prepared {
@@ -2741,8 +2742,10 @@ where
         let turn = dispatch_ticket.wait().await;
         // A fork operation reads its head without waiting on it and may hold a model call for
         // seconds: it gives the session's turn back once it has started, so the head's own
-        // requests, and the fork's other operations, are never queued behind it.
-        let _turn = (!fork_operation).then_some(turn);
+        // requests, and the fork's other operations, are never queued behind it. A media read
+        // may search the whole history for seconds: its turn makes it see every request before
+        // it, and no later one waits for it.
+        let _turn = (!frees_turn).then_some(turn);
         let _permit = request_slots.acquire_owned().await
             .map_err(|_| ServeIoError("request concurrency limiter closed".into()))?;
         drop(wait_timing);

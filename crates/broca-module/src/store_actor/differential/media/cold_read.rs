@@ -343,16 +343,30 @@ async fn media_read_extends_a_session_index_after_appends() {
         .await
         .unwrap();
     let (old, new) = tokio::join!(
-        read.media_read(&store.key, request_params(&b, 0, 0)),
+        read.media_read(&store.key, request_params(&b, 0, PIECE)),
         read.media_read(&store.key, request_params(&c, 0, payload.len())),
     );
+    // Both are found in the open log without the index. The type in the reply may be the newer
+    // record's: only a scan of the sealed history could tell that an older record names the same
+    // bytes with another type. Either reference names exactly these bytes, and a reader shows an
+    // attachment by the reference in its message, not by the one in this reply.
     let old = old.unwrap();
     assert_eq!(old["size"], 3 * PIECE);
-    assert_eq!(
-        old["mime"], "application/pdf",
-        "a later stored reference cannot win"
-    );
+    assert_eq!(old["data"], base64(&vec![0x72; PIECE]));
     assert_eq!(new.unwrap()["data"], base64(payload));
+    assert_eq!(cache.memory().loads, Some(1));
+    // Only the index can answer for a digest no record names.
+    let unknown = [digest(b"never stored"), digest(b"never stored either")];
+    let (first, second) = tokio::join!(
+        read.media_read(&store.key, request_params(&unknown[0], 0, 0)),
+        read.media_read(&store.key, request_params(&unknown[1], 0, 0)),
+    );
+    for (refused, digest) in [(first, &unknown[0]), (second, &unknown[1])] {
+        assert!(
+            matches!(refused.unwrap_err(), crate::serve::ServeError::Upload(error)
+            if error == broca_core::media_uploads::UploadError::new("unknown_media", digest))
+        );
+    }
     assert_eq!(
         cache.memory().loads,
         Some(2),
@@ -708,5 +722,63 @@ async fn restored_media_after_paused_read(phase: crate::store_reads::media_read_
             .unwrap_err();
         assert!(matches!(refused, crate::serve::ServeError::Upload(error)
             if error == broca_core::media_uploads::UploadError::new("unknown_media", &kept.3)));
+    }
+}
+
+/// What changes a session while a scan of its records is under way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum During {
+    Seal,
+    /// The files are gone and the read's generation not yet ended, as between a deletion's steps.
+    Delete,
+    DeleteAndForget,
+}
+
+/// Later requests of a session don't wait for a picture read that scans its history, so a seal or
+/// a deletion can overtake it. A sealed session still serves the picture; a deleted one answers
+/// as it does to a read that starts after the deletion.
+#[tokio::test]
+async fn a_scan_overtaken_by_a_seal_or_a_deletion_ends_in_a_clean_answer() {
+    for during in [During::Seal, During::Delete, During::DeleteAndForget] {
+        let (store, mut writer, [sealed, _], _) = fixture(12).await;
+        let read = registry_at(&store.dir, Vec::new(), CIPHER).await;
+        let runtime = read.store_runtime().unwrap();
+        let cache = &runtime.settled_runs().media_indices;
+        let params = request_params(&sealed, 0, PIECE);
+        let mut pending = std::pin::pin!(read.media_read(&store.key, params.clone()));
+        // The scan waits once before each block it reads.
+        while cache.full_builds() == 0 {
+            assert!(futures::poll!(pending.as_mut()).is_pending(), "{during:?}");
+            tokio::task::yield_now().await;
+        }
+        let addr = writer.address().clone();
+        if during == During::Seal {
+            writer.append(&input(13, Vec::new()), true).await.unwrap();
+            writer
+                .seal_at_entry(13, &Carry::default(), 11_000)
+                .await
+                .unwrap()
+                .unwrap();
+            writer.close().await.unwrap();
+            let reply = pending.await.unwrap();
+            assert_eq!(reply["data"], base64(&vec![0x31; PIECE]));
+            continue;
+        }
+        let version = writer.position().version;
+        drop(writer);
+        runtime
+            .backend(StorageClass::Ordinary)
+            .delete_session(&addr, version)
+            .await
+            .unwrap();
+        if during == During::DeleteAndForget {
+            runtime
+                .settled_runs()
+                .forget_media(&addr.0, crate::store_status::ForgetMediaReason::Retention);
+        }
+        let overtaken = pending.await.unwrap_err();
+        let afterwards = read.media_read(&store.key, params).await.unwrap_err();
+        assert_eq!(format!("{overtaken:?}"), format!("{afterwards:?}"));
+        assert!(matches!(overtaken, crate::serve::ServeError::Upload(_)));
     }
 }

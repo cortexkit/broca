@@ -147,13 +147,34 @@ pub(crate) async fn media_read(
     }
     // Only a medium the session's own durable records name authorizes a digest, so a session
     // the store doesn't hold names none.
-    match registry.store_holding(session)? {
-        Some(store) => store_media_read(registry, &store, session, &request).await,
-        None => Err(ServeError::Upload(UploadError::new(
+    let unknown = || {
+        Err(ServeError::Upload(UploadError::new(
             "unknown_media",
             &request.sha256,
-        ))),
+        )))
+    };
+    let Some(store) = registry.store_holding(session)? else {
+        return unknown();
+    };
+    let generation = store
+        .settled_runs()
+        .media_generation(&broca_core::session_addr(session));
+    let reply = store_media_read(registry, &store, session, &request, &generation).await;
+    if reply.is_ok() || (generation.is_current() && registry.store_holding(session)?.is_some()) {
+        return reply;
     }
+    // The session was deleted, moved away or restored while it was read, so files the read still
+    // needed may be gone and its failure says nothing about the session: answer as for a read
+    // that starts now. A deletion removes the session's head before anything else and ends the
+    // generation last, so either one shows it.
+    registry.check_move(session, false)?;
+    let Some(store) = registry.store_holding(session)? else {
+        return unknown();
+    };
+    let generation = store
+        .settled_runs()
+        .media_generation(&broca_core::session_addr(session));
+    store_media_read(registry, &store, session, &request, &generation).await
 }
 
 /// `session.media_read` on a session the store holds. Only a medium the session's own durable
@@ -165,13 +186,12 @@ async fn store_media_read(
     store: &crate::store_open::StoreRuntime,
     session: &LineageKey,
     request: &wire::MediaReadRequest,
+    generation: &crate::store_status::MediaReadGeneration,
 ) -> Result<serde_json::Value, ServeError> {
     use crate::store_reads::{StoreReadReply, StoreReadRequest};
     let read = StoreReadRequest::Media {
         sha256: request.sha256.clone(),
-        generation: store
-            .settled_runs()
-            .media_generation(&broca_core::session_addr(session)),
+        generation: generation.clone(),
     };
     let media = match store.read(registry, session, read).await? {
         Some(StoreReadReply::Media(media)) => media?,
