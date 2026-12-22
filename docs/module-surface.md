@@ -2611,7 +2611,9 @@ route, with `reason: "runner_restart"`. Admission freezes `yield_tools` in each 
 declarations only when its catalog snapshot declares `call-yield/v1` and its tool catalog
 declares `late_results`; the set contains only canonical tool names tagged `call.yield/v1`
 using `tool-result/v1`. Dispatch also requires a call key and a route declaring `call-yield/v1`.
-Older manifests without the set never yield. The yield answer does not settle the call: its
+Older manifests without the set never yield. A provider that answers `not_yieldable` is asked
+again every five seconds until it agrees or the call ends, because one call that stays holds the
+restart up for its whole drain. The yield answer does not settle the call: its
 original terminal frame does. A result is recorded normally; a held final frame follows the
 same durable hold and recovery path below. Refusals and accepted yields without a final frame
 within grace keep the existing abort, CANCEL and unknown-outcome seal. An accepted yield

@@ -2706,41 +2706,7 @@ impl SubcConnection {
             } => terminal,
             _ = async {
                 if let (Some(signals), Some(yielding)) = (signals, yielding.as_mut()) {
-                    // Ask once, on either drain or a steer. Ask while the routes are still open:
-                    // even a short call may hand back and finish by late result after restart,
-                    // just as in an ordinary drain. A normal result still settles the call.
-                    let reason = match yielding.steers_seen {
-                        Some(seen) => tokio::select! {
-                            _ = signals.restart_yield_requested() => "runner_restart",
-                             cause = signals.live_steer_yield_after(seen, yielding.waiter) => cause.as_str(),
-                        },
-                        None => {
-                            signals.restart_yield_requested().await;
-                            "runner_restart"
-                        }
-                    };
-                    // Noted before asking, not on the answer: the provider's yielded final frame
-                    // and its answer to this request are separate frames, and the final frame
-                    // may arrive first, which ends this wait before the answer is read. A held
-                    // reply saying `yielded` is the provider's own word that it honoured the
-                    // request, so the note only has to say which reason it was asked for.
-                     if reason == "runner_restart" {
-                         if let Some(waiter) = yielding.waiter {
-                             waiter.requested(None);
-                         }
-                     } else {
-                        self.shared
-                            .steer_yields
-                            .lock()
-                            .expect("person yields")
-                            .insert(yielding.call_key.to_owned());
-                    }
-                     let mut log = yield_log::YieldReplyLog::new(yielding.log, "live_yield", reason);
-                     let answer = self.yield_call_noted(route, yielding.call_key, reason, || log.enqueued()).await;
-                     log.finish(&answer);
-                    yielding.accepted = matches!(answer, Ok(cortexkit_role_tool_provider::call_yield::YieldAnswer::Accepted));
-                    tracing::debug!(provider = yielding.provider, tool = yielding.tool,
-                        call_key = yielding.call_key, reason, ?answer, "tool yield requested");
+                    self.ask_to_yield(route, signals, yielding).await;
                 }
                 std::future::pending::<()>().await;
             } => unreachable!(),
