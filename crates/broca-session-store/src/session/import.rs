@@ -43,6 +43,8 @@ use crate::record::{
 mod archive;
 mod calls;
 
+pub(super) mod numbers;
+
 /// The most records one log batch holds: a frame's header counts its batch's records in 16 bits.
 pub const MAX_BATCH_RECORDS: usize = u16::MAX as usize;
 

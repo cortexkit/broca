@@ -176,7 +176,13 @@ struct Folds {
 impl Folds {
     /// Folds starting from `checkpoint`, filing ids under `hash_key`, keeping records as a writer
     /// (`per_run`) or as a view does.
-    fn start(checkpoint: Checkpoint, hash_key: [u8; 32], per_run: bool) -> Box<Self> {
+    fn start(
+        mut checkpoint: Checkpoint,
+        head: &Head,
+        hash_key: [u8; 32],
+        per_run: bool,
+    ) -> Box<Self> {
+        checkpoint.conversation.archive = stored::is_archive(head, &checkpoint);
         Box::new(Self {
             reply_fallbacks: model_fallback::ReplyFallbacks::from_operations(
                 &checkpoint.operational,
@@ -262,7 +268,7 @@ fn fold_log(
         }
         if folds.is_none() {
             match stored::decode_checkpoint(head, reader.checkpoint()) {
-                Ok(checkpoint) => folds = Some(Folds::start(checkpoint, hash_key, per_run)),
+                Ok(checkpoint) => folds = Some(Folds::start(checkpoint, head, hash_key, per_run)),
                 Err(error) => {
                     failed = Some(SessionError::Checkpoint(error));
                     continue;
@@ -299,6 +305,7 @@ fn fold_log(
         Some(folds) => folds,
         None => Folds::start(
             stored::decode_checkpoint(head, &read.checkpoint).map_err(SessionError::Checkpoint)?,
+            head,
             hash_key,
             per_run,
         ),
@@ -332,7 +339,9 @@ pub fn apply(
             conversation.enrolled(operations.enrolled_through());
             conversation
                 .apply_at(Some(seq), record)
-                .map_err(|e| format!("conversation: {e:?}"))
+                .map_err(|e| format!("conversation: {e:?}"))?;
+            crate::placement::raise_tag_high(conversation, operations, record);
+            Ok(())
         }
         Stream::Ledger => {
             operations
@@ -738,7 +747,7 @@ impl<B: SessionBackend> Session<B> {
         let conversation = stored::starting_conversation(&head);
         let operations = Operations {
             history_version: head.history_version,
-            ..Operations::default()
+            ..stored::starting_operations(&head)
         };
         let checkpoint = Checkpoint {
             covers_through: 0,
@@ -1632,6 +1641,8 @@ pub use media::{
     NamedMediaIndex, NamedMedium, NewMedia,
 };
 mod import;
+pub(crate) use import::numbers::highest_after;
+pub use import::numbers::{numbered_part, NumberedPart};
 pub use import::{is_broca_id_form, NewInputMedia, PreparedImport, MAX_BATCH_RECORDS};
 mod media_index;
 pub use crate::fold::media::{
@@ -1673,6 +1684,8 @@ pub mod restore;
 mod archive_tests;
 #[cfg(test)]
 mod budget_tests;
+#[cfg(test)]
+mod part_number_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

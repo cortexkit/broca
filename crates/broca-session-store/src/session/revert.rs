@@ -433,6 +433,7 @@ impl<B: SessionBackend> Session<B> {
                 checkpoint.transcript_base,
             )
         };
+        conversation.archive = self.conversation.archive;
         self.fence_checkpoint(&settled)?;
         let checkpoint_body = Checkpoint {
             covers_through: reverted_seq,

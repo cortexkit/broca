@@ -325,6 +325,16 @@ state! {
             reset: "a read from storage",
             bound: Bound::Fixed,
         },
+        /// Whether the session is an archive: created at a chosen message number, or holding an
+        /// import whose end was sealed (see `Session::seal_import_end`). An archive keeps the
+        /// highest part number of every message in `Operations::tag_high_water`, folded from
+        /// each message's facts, because a chat goes on after messages whose numbers no window
+        /// and no compaction marker holds. The session sets this before it folds a record.
+        pub archive: bool => {
+            owner: "session",
+            reset: "a read from storage",
+            bound: Bound::Fixed,
+        },
     }
 }
 
@@ -617,6 +627,7 @@ impl Conversation {
             open_sources: OpenSources::default(),
             tool_repetition: ToolRepetitionState::default(),
             imported_displays: false,
+            archive: false,
         }
     }
 
@@ -675,6 +686,7 @@ impl Conversation {
             open_sources: self.open_sources.clone(),
             tool_repetition: ToolRepetitionState::default(),
             imported_displays: self.imported_displays,
+            archive: self.archive,
         }
     }
 

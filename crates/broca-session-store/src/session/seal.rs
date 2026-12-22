@@ -505,6 +505,16 @@ impl<B: SessionBackend> Session<B> {
         // The commit settles the intent, so state carried past it has no open change.
         let mut settled = Operations::clone(&self.operations);
         settled.open_change = None;
+        // Only the seal of an import's end keeps everything, and it makes any session an archive
+        // (see `Conversation::archive`). The next part number must not depend on the rows it
+        // seals, so their highest is kept from here on. It is never 0, by which a load
+        // recognises such a session.
+        at_cut.archive = self.conversation.archive;
+        if pruning == Pruning::Nothing {
+            at_cut.archive = true;
+            let sealed = crate::placement::window_tag_high(&self.conversation);
+            settled.tag_high_water = settled.tag_high_water.max(sealed).max(1);
+        }
         // The media index current through the intent, saved with the new checkpoint; an index the
         // checkpoint no longer names is deleted with the rest of what the change replaced.
         let (mut media, media_replaced) = self.media_for_seal(&name, intent_seq).await?;

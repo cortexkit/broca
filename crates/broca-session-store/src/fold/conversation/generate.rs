@@ -75,7 +75,7 @@ fields!(Conversation {
     changes,
     open_sources,
     tool_repetition,
-} runtime { imported_displays });
+} runtime { imported_displays, archive });
 
 fields!(PersistentDeadline {
     ordinal,

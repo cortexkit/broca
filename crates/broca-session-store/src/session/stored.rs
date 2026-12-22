@@ -15,6 +15,7 @@ use crate::checkpoint::Checkpoint;
 use crate::codec::{DecodeError, Id128, Message as _};
 use crate::directory::Pages;
 use crate::fold::conversation::Conversation;
+use crate::fold::operations::Operations;
 use crate::frame::{FrameHeader, FrameKey, FrameRead, FrameStream};
 use crate::head::Head;
 use crate::idindex::{self, IdKind, IndexPages, IndexRoot};
@@ -717,6 +718,7 @@ pub(super) fn starting_conversation(head: &Head) -> Conversation {
     let mut conversation = Conversation::new(head.appends_in_conversation.unwrap_or(false));
     conversation.placed = head.first_ordinal() - 1;
     conversation.imported_displays = head.takes_imported_displays();
+    conversation.archive = head.start.is_some();
     conversation
 }
 
@@ -729,13 +731,37 @@ pub(super) fn decode_checkpoint(head: &Head, body: &[u8]) -> Result<Checkpoint, 
     Ok(checkpoint)
 }
 
+/// The operational state the session's first log starts from: empty, but for the part numbers
+/// the messages before an archive's first one took.
+pub(super) fn starting_operations(head: &Head) -> Operations {
+    Operations {
+        tag_high_water: head.start.map_or(0, |start| start.tag_before),
+        ..Operations::default()
+    }
+}
+
+/// Whether the session whose open log starts from `checkpoint` is an archive (see
+/// `Conversation::archive`). One that wasn't created as an archive is one after it sealed an
+/// import's end, which always leaves a part number mark. Otherwise only an enrollment or a
+/// revert sets that mark, and both are told apart here: an enrollment is kept, and a revert
+/// moves the history version. So an archive of this second kind stops being one at a revert.
+pub(super) fn is_archive(head: &Head, checkpoint: &Checkpoint) -> bool {
+    let operations = &checkpoint.operational;
+    head.start.is_some()
+        || (checkpoint.conversation.placed > 0
+            && operations.imported_ids.is_some()
+            && operations.tag_high_water > 0
+            && operations.enrolled.is_none()
+            && head.history_version.max(operations.history_version) == 0)
+}
+
 /// The checkpoint the session's first log starts from: empty state.
 pub(super) fn first_log_checkpoint(head: &Head) -> Checkpoint {
     Checkpoint {
         covers_through: 0,
         next_seq: 1,
         conversation: starting_conversation(head),
-        operational: Default::default(),
+        operational: starting_operations(head),
         transcript_base: None,
         ledger_base: None,
         activity_ms: None,

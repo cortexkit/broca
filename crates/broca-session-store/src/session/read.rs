@@ -22,14 +22,18 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use broca_protocol::content::Message;
+use broca_protocol::tags::compaction::numbered_parts;
 
 use crate::backend::SessionBackend;
 use crate::directory::Pages;
 use crate::fold::conversation::{Conversation, EntryState, NotHeld};
 use crate::idindex::{self, IdKind, IndexPages, IndexRoot};
-use crate::record::{Record, Stream};
+use crate::record::{EntryFacts, Record, Stream};
 use crate::segment::SegmentLayout;
 
+use super::import::numbers::{
+    numbered_part, part_numbers, runner_checkpoint, HighMarks, NumberedPart, NumberedRow,
+};
 use super::{EnrollmentOverlay, Session, SessionError};
 
 mod range;
@@ -620,16 +624,24 @@ impl<B: SessionBackend> Session<B> {
     /// the rules its run numbered under, which the caller checks. An entry without a base (one
     /// no computed numbering placed, or converted from a session that predates the field) is
     /// taken to number nothing.
+    ///
+    /// An imported entry of an archive session may list its parts' numbers instead. Such an
+    /// entry is given only when it lists `tag`, and [`numbered_part`] then names the block. When
+    /// it doesn't, or says its numbers are unknown, there is no entry for `tag`: every number
+    /// before that entry is at or below its base. An entry that lists a number but has no base
+    /// of the runner's starts at its `EntryFacts::tag_base` here.
+    ///
+    /// [`numbered_part`]: super::numbered_part
     pub async fn tagged_entry(&self, tag: u64) -> Result<Option<StoredEntry>, SessionError> {
-        self.entry_numbering(tag, |facts| facts.runner_tag_base)
-            .await
+        self.entry_numbering(tag, runner_checkpoint).await
     }
 
     /// [`Self::tagged_entry`] under the numbering `session.entries` serves
     /// (`EntryFacts::tag_base`): the entry that numbers `tag` there, if any, is the last one
     /// whose base is below it, found by the same search. Whether its parts reach `tag` is the
-    /// caller's to check, by projecting the entry. A number a message before the session's first
-    /// took is on no entry here, whatever base the first entry was stored with.
+    /// caller's to check, by projecting the entry, unless the entry lists its numbers. A number
+    /// that a message before the session's first took is on no entry here, whatever base the
+    /// first entry was stored with.
     pub async fn compaction_tagged_entry(
         &self,
         tag: u64,
@@ -641,20 +653,75 @@ impl<B: SessionBackend> Session<B> {
             .await
     }
 
-    /// The last entry whose numbering base, as `base` reads it from the entry's facts, is below
-    /// `tag` (see [`Self::tagged_entry`]).
+    /// The entry that may hold part number `tag` under the numbering whose bases `base` reads
+    /// (see [`Self::tagged_entry`]).
     async fn entry_numbering(
         &self,
         tag: u64,
-        base: fn(&crate::record::EntryFacts) -> Option<u64>,
+        base: fn(&EntryFacts) -> Option<u64>,
     ) -> Result<Option<StoredEntry>, SessionError> {
+        let selected = self.last_entry_from(base, Some(tag)).await?;
+        Ok(selected.filter(|entry| {
+            entry
+                .state
+                .facts
+                .as_ref()
+                .is_some_and(|facts| numbered_part(facts, tag) != NumberedPart::Nothing)
+        }))
+    }
+
+    /// The last message placed, or the assistant message still waiting for its tool results.
+    async fn last_placed(&self) -> Result<Option<StoredEntry>, SessionError> {
+        let last = self.conversation.placed + u64::from(self.conversation.open_entry().is_some());
+        let entries = self.entries(last, 1).await?;
+        Ok(entries.into_iter().find(|entry| entry.ordinal == last))
+    }
+
+    /// How far the part numbers of the rows already placed, sealed or open, have come: what the
+    /// first row of a later import continues from. Reads the last row, and the last one the
+    /// runner's numbering places.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no import path calls the order check yet")
+    )]
+    pub(super) async fn placed_high_marks(&self) -> Result<HighMarks, SessionError> {
+        let tag_before = self.head.start.map_or(0, |start| start.tag_before);
+        let last = self.last_placed().await?;
+        let last = last.and_then(|entry| Some((entry.state.facts?, entry.message)));
+        let Some((facts, message)) = last else {
+            return Ok(HighMarks::before_the_first_row(tag_before));
+        };
+        let checkpointed = self.last_entry_from(runner_checkpoint, None).await?;
+        let checkpointed = checkpointed.and_then(|entry| Some((entry.state.facts?, entry.message)));
+        let numbers = part_numbers(&facts);
+        let last = NumberedRow::new(&facts, &numbers, || numbered_parts(&message));
+        let numbers = checkpointed.as_ref().map(|(facts, _)| part_numbers(facts));
+        let checkpointed =
+            checkpointed
+                .as_ref()
+                .zip(numbers.as_ref())
+                .map(|((facts, message), numbers)| {
+                    NumberedRow::new(facts, numbers, || numbered_parts(message))
+                });
+        Ok(HighMarks::after(tag_before, &last, checkpointed.as_ref()))
+    }
+
+    /// The last entry whose numbering base, as `base` reads it from the entry's facts, is below
+    /// `tag`, or the last one with a base at all when `tag` is `None` (see
+    /// [`Self::tagged_entry`]).
+    async fn last_entry_from(
+        &self,
+        base: fn(&EntryFacts) -> Option<u64>,
+        tag: Option<u64>,
+    ) -> Result<Option<StoredEntry>, SessionError> {
+        let is_below = |base: u64| tag.is_none_or(|tag| base < tag);
         let below = |entry: &StoredEntry| {
             entry
                 .state
                 .facts
                 .as_ref()
                 .and_then(|facts| base(facts))
-                .is_some_and(|base| base < tag)
+                .is_some_and(is_below)
         };
         if let Some((ordinal, message, state)) = self.conversation.open_entry() {
             let held = StoredEntry {
@@ -675,7 +742,7 @@ impl<B: SessionBackend> Session<B> {
                 .window_entry(ordinal)
                 .and_then(|(_, state)| state.facts.as_ref())
                 .and_then(|facts| base(facts));
-            if base.is_some_and(|base| base < tag) {
+            if base.is_some_and(is_below) {
                 return Ok(self.window_entries_whole(ordinal, 1).await?.pop());
             }
         }
@@ -689,7 +756,7 @@ impl<B: SessionBackend> Session<B> {
         };
         let mut memo = self.take_pages();
         let searched = self
-            .search_numbering(tag, base, &pages, &mut memo, window)
+            .search_numbering(base, tag, &pages, &mut memo, window)
             .await;
         self.keep_pages(memo);
         match searched? {
@@ -698,26 +765,36 @@ impl<B: SessionBackend> Session<B> {
         }
     }
 
-    /// The sealed part of [`Self::entry_numbering`]'s search, over ordinals before `window`,
+    /// The sealed part of [`Self::last_entry_from`]'s search, over ordinals before `window`,
     /// reading directory pages through `memo`.
+    ///
+    /// In an archive session any entry may lack a base of the runner's, so a block may hold
+    /// none. Such a block doesn't tell on which side the entry is. The search then reads the
+    /// blocks after it one by one, up to one that holds a base; if there is none, the entry is
+    /// before the first of these blocks. It never reads a block twice, but in an archive whose
+    /// entries have no such base at all it reads half of the blocks or more.
     async fn search_numbering(
         &self,
-        tag: u64,
-        base: fn(&crate::record::EntryFacts) -> Option<u64>,
+        base: fn(&EntryFacts) -> Option<u64>,
+        tag: Option<u64>,
         pages: &Pages<'_, B>,
         memo: &mut crate::directory::PageMemo,
         window: u64,
     ) -> Result<Option<StoredEntry>, SessionError> {
         let base = |entry: &StoredEntry| entry.state.facts.as_ref().and_then(|facts| base(facts));
-        let below = |entry: &StoredEntry| base(entry).is_some_and(|base| base < tag);
+        let below =
+            |entry: &StoredEntry| base(entry).is_some_and(|base| tag.is_none_or(|tag| base < tag));
         let key = self.key.frame_key();
         let start = self.head.first_ordinal();
         let (mut low, mut high) = (start, window.saturating_sub(1));
         // The last entry below `tag` in the sealed segments searched so far, all before `low`.
         let mut found = None;
+        // While the search passes over blocks without a base: the first ordinal of the first
+        // of them, and the ordinal after the last one read.
+        let mut blank: Option<(u64, u64)> = None;
         while low <= high {
             self.storage_read()?;
-            let middle = low + (high - low) / 2;
+            let middle = blank.map_or(low + (high - low) / 2, |(_, next)| next);
             let damaged =
                 || SessionError::Fold(format!("no sealed segment places message {middle}"));
             let segment = pages
@@ -730,13 +807,16 @@ impl<B: SessionBackend> Session<B> {
                 .iter()
                 .filter(|entry| base(entry).is_some())
                 .collect();
+            let passed = blank.take();
+            let first_blank = passed.map_or(first, |(from, _)| from);
             match (numbered.first(), numbered.last()) {
-                // The segment's first base is already at or past `tag`: look before it.
+                // The segment's first base is already at or past `tag`: look before it, and
+                // before the blocks without a base that led here.
                 (Some(earliest), _) if !below(earliest) => {
-                    if first <= start {
+                    if first_blank <= start {
                         break;
                     }
-                    high = first - 1;
+                    high = first_blank - 1;
                 }
                 // Its last base is below `tag`: the entry is its last, or one after it.
                 (_, Some(latest)) if below(latest) => {
@@ -751,8 +831,17 @@ impl<B: SessionBackend> Session<B> {
                         .find(|entry| below(entry))
                         .cloned());
                 }
-                // A segment whose entries have no facts numbers nothing.
-                _ => low = last + 1,
+                // Outside an archive the entries without a base are the oldest ones, imported or
+                // written before the field, so every entry that has one is after them.
+                _ if self.head.start.is_none() => low = last + 1,
+                // No block up to `high` holds a base: only those before can.
+                _ if last >= high => {
+                    if first_blank <= start {
+                        break;
+                    }
+                    high = first_blank - 1;
+                }
+                _ => blank = Some((first_blank, last + 1)),
             }
         }
         Ok(found)
