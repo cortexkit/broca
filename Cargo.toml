@@ -95,13 +95,13 @@ cortexkit-role-tool-provider = "=0.15.40"
 cortexkit-llm-tools = "=0.4.0"
 cortexkit-role-tool-provider-conformance = "=0.15.45"
 cortexkit-role-budget = "0.1.9"
-cortexkit-role-llm-runner = "0.10.54"
+cortexkit-role-llm-runner = "0.10.57"
 # Recorded v1 requests must keep the exact tag-rendering bytes of their original contract.
 cortexkit-role-llm-runner-v1 = { package = "cortexkit-role-llm-runner", version = "0.7.48" }
 cortexkit-bus-naming = "0.5.22"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-bus-nats = "=0.5.10"
-cortexkit-role-llm-runner-conformance = "=0.19.58"
+cortexkit-role-llm-runner-conformance = "=0.19.61"
 cortexkit-usage-steps = "=0.2.11"
 # Draft 2020-12 validation of structured-output values. Default features are off so the
 # validator has no HTTP or file retriever: a schema can never make broca fetch anything.
@@ -112,7 +112,7 @@ jiff = { version = "0.2.39", default-features = false, features = ["std", "tzdb-
 cortexkit-role-agent-data = "=0.5.1"
 cortexkit-role-step-transform-provider = "=0.5.2"
 cortexkit-role-compaction-provider = "=0.7.14"
-cortexkit-role-compaction = "0.5.3"
+cortexkit-role-compaction = "0.5.5"
 cortexkit-tokens = "0.2.1"
 cortexkit-compaction-view = "0.7.0"
 # System One: the one-pass decision-model role and the batch rules it shares with extraction.
