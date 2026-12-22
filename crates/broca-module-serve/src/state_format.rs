@@ -30,6 +30,9 @@ pub(crate) fn prepare(root: &Path) -> Result<(), String> {
 /// then refuses a rollback onto a build that cannot read those facts. Raising the floor is a
 /// startup step only: probes return before it, and a failed raise stops the start before the
 /// run index is opened.
+///
+/// The raise also gives a root last served by a build that wrote no `format-floor.json` that
+/// file, for every name its feature floor already holds. No session opens before this.
 pub(crate) fn open_run_index(root: &Path) -> Result<broca_store::SqliteStore, String> {
     let floor = root.join(broca_records::floor::FEATURE_FLOOR_FILENAME);
     broca_records::floor::raise_floor(&floor, &[broca_records::floor::USAGE_FACTS_FEATURE])
@@ -99,6 +102,12 @@ mod tests {
                 .collect()
         );
         assert!(root.join("run-index.db").exists());
+        // The root had no format floor: the start wrote one that covers both names.
+        assert_eq!(
+            std::fs::read_to_string(root.join(broca_records::floor::FORMAT_FLOOR_FILENAME))
+                .unwrap(),
+            "{\"floors\":{\"sessions\":18}}\n"
+        );
         drop(store);
         // A second start finds the name present and opens the same index.
         drop(open_run_index(&root).unwrap());

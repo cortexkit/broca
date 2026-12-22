@@ -5914,6 +5914,7 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         .chain(include_str!("golden/llm_runner_01029.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01033.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01040.applicability.txt").lines())
+        .chain(include_str!("golden/llm_runner_01053.applicability.txt").lines())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
             let (name, reason) = row.split_once(": ").unwrap_or((row, ""));
@@ -5950,6 +5951,31 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         })
         .chain(tool_result_cut::pins())
         .collect()
+}
+
+#[test]
+fn conformance_call_outcomes_declares_and_pins_all_cases() {
+    use cortexkit_role_llm_runner::{capabilities, describe::check_describe};
+    let response = serde_json::to_value(broca_wire::role::broca_role_describe("test")).unwrap();
+    let describe = check_describe(&response).unwrap();
+    // The conformance runner discovers this group from role.describe, not from a Capability variant.
+    assert!(describe.declares(capabilities::CALL_OUTCOMES));
+    assert!(describe.declares(capabilities::READ_DISPLAY_FACTS));
+    assert!(describe.declares(capabilities::HISTORY_DISPLAY));
+    let cases: BTreeSet<_> = cortexkit_role_llm_runner_conformance::CASES
+        .iter()
+        .filter_map(|case| case.name.starts_with("call_outcomes_").then_some(case.name))
+        .collect();
+    assert!(!cases.is_empty());
+    let pins: BTreeSet<_> = expected_native_case_pins()
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("call_outcomes_"))
+        .map(|(name, outcome)| {
+            assert_eq!(outcome, CaseOutcome::Passed, "{name}");
+            name
+        })
+        .collect();
+    assert_eq!(pins, cases);
 }
 
 fn check_native_case_pins(
@@ -6093,7 +6119,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 171);
+    assert_eq!(cases.len(), 175);
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
         for outcome in [

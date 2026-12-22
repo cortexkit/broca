@@ -1675,7 +1675,7 @@ impl StoreRuntime {
                     Err(SessionError::NeedsRecovery) => {
                         // The lease excludes other openers while recovery replaces the log.
                         // Don't expose the actor or its reads until the replacement opens.
-                        Box::pin(Session::recover(
+                        Box::pin(Session::recover_with_display_facts(
                             self.backend(class),
                             addr.clone(),
                             &triple,

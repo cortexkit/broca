@@ -94,6 +94,10 @@ pub struct Durable<'a, W, S> {
 }
 
 impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
+    fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
+        self.writer.record_tool_outcome_watermarks(records)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         self.writer.require_cycle_guidance().await
     }

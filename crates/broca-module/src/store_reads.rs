@@ -795,11 +795,28 @@ fn output_refs_failed(error: String) -> ServeError {
     )
 }
 
+/// A failed append can leave changes in the writer's memory even when the log never kept them.
+/// Check the writer only: a healthy read-only view sets the same flag to disallow appends.
+pub(crate) fn refuse_poisoned_writer<B: SessionBackend>(
+    writer: &mut Session<B>,
+) -> Option<StoreReadOutcome> {
+    writer.poisoned().then(|| {
+        StoreReadOutcome::Refused(ServeError::Open(
+            "session_needs_recovery: a failed append makes the in-memory session unsafe to read"
+                .into(),
+            Some(broca_protocol::ErrorClass::Transient),
+        ))
+    })
+}
+
 /// Makes `session`'s latest records durable before a read reports them: the read's refusal when
 /// they can't be.
 pub(crate) async fn durable_for_read<B: SessionBackend>(
     session: &mut Session<B>,
 ) -> Option<StoreReadOutcome> {
+    if let Some(refused) = refuse_poisoned_writer(session) {
+        return Some(refused);
+    }
     if session.unsynced() {
         // A batch appended without a barrier isn't durable yet; a read must not report it until
         // it is. Making it durable early is harmless.

@@ -402,6 +402,11 @@ impl<'a, W: Writer> Before<'a, W> {
 }
 
 impl<W: Writer> Writer for Before<'_, W> {
+    fn record_tool_outcome_watermarks(&self, _: &mut [Record]) -> Result<(), SessionError> {
+        // A historical request has a read-only view, not an appendable writer.
+        Err(SessionError::OwnerGone)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         Err(SessionError::OwnerGone)
     }

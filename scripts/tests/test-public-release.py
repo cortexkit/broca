@@ -342,6 +342,34 @@ with open(os.environ['CALLS'], 'a') as log:
                 self.assertIn('release-manifest.json must set windows to', run.stderr)
         self.assertEqual(self.events('gh'), [])
 
+    def test_draft_refuses_malformed_stores_and_formats_before_github(self):
+        path = self.root / 'release-manifest.json'
+        good = json.loads(path.read_text())
+        for member, value, error in (
+                *((member, value, f'{member} must be a non-empty JSON object')
+                  for member in ('stores', 'formats') for value in (None, {}, [1])),
+                *((member, {'name': number}, f"{member}: 'name' must be an integer from 1")
+                  for member in ('stores', 'formats') for number in (0, -1, 1.0, '1', True, None)),
+                *(('stores', {key: 1}, f'stores: {key!r} must be a path relative')
+                  for key in ('', '/a.db', 'a//b.db', '../a.db', './a.db', 'a/', 'a\\b.db', 'C:a.db')),
+                *(('formats', {key: 1}, f'formats: {key!r} must be 1 to 64')
+                  for key in ('', 'Sessions', 'a/b', 'a b', 'a\n', 'é', 'a' * 65)),
+                ('formats', {'grants.db': 1}, "formats: 'grants.db' is also in stores")):
+            with self.subTest(member=member, value=value):
+                path.write_text(json.dumps({**good, member: value}))
+                run = self.run_step('github-assets', 'draft')
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn(f'release-manifest.json {error}', run.stderr)
+        for member in ('stores', 'formats'):
+            with self.subTest(missing=member):
+                path.write_text(json.dumps({key: value for key, value in good.items() if key != member}))
+                run = self.run_step('github-assets', 'draft')
+                self.assertIn(f'release-manifest.json {member} must be', run.stderr)
+        self.assertEqual(self.events('gh'), [])
+        path.write_text(json.dumps({**good, 'stores': {'db/index.sqlite': 2}, 'formats': {'a' * 64: 3}}))
+        run = self.run_step('github-assets', 'draft')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_draft_creates_unpublished_release_and_emits_id(self):
         run = self.run_step('github-assets', 'draft')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)

@@ -12,6 +12,7 @@ import zipfile
 
 
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+FORMAT_NAME = re.compile(r"[a-z0-9._-]{1,64}")
 NOTICES = "THIRD-PARTY-NOTICES.md"
 # Each release ZIP and the one executable it ships beside its third-party notices.
 ARCHIVES = {
@@ -33,6 +34,28 @@ def version_key(value):
     return tuple(map(int, value.split(".")))
 
 
+def data_format_numbers(manifest):
+    """Check `stores` and `formats`, which `ck upgrade` compares between releases."""
+    for member in ("stores", "formats"):
+        numbers = manifest.get(member)
+        if not isinstance(numbers, dict) or not numbers:
+            raise ValueError(f"release-manifest.json {member} must be a non-empty JSON object")
+        for name, number in numbers.items():
+            if type(number) is not int or number < 1:
+                raise ValueError(f"release-manifest.json {member}: {name!r} must be an integer from 1, "
+                                 f"got {number!r}")
+    for path in manifest["stores"]:
+        # A plain path below the data folder, spelled the same on every platform.
+        if any(part in ("", ".", "..") for part in path.split("/")) or re.search(r'[\\:\x00-\x1f]', path):
+            raise ValueError(f"release-manifest.json stores: {path!r} must be a path relative to the data folder")
+    for name in manifest["formats"]:
+        if not FORMAT_NAME.fullmatch(name):
+            raise ValueError(f"release-manifest.json formats: {name!r} must be 1 to 64 lowercase letters, "
+                             "digits, '.', '_' or '-'")
+        if name in manifest["stores"]:
+            raise ValueError(f"release-manifest.json formats: {name!r} is also in stores")
+
+
 def inputs(version):
     version_key(version)
     notes = Path(f".cortexkit/release-notes/v{version}.md")
@@ -51,6 +74,7 @@ def inputs(version):
     if (not isinstance(windows, dict) or set(windows) != {"status", "native_suite_passed"}
             or windows["status"] != "complete" or windows["native_suite_passed"] is not True):
         raise ValueError('release-manifest.json must set windows to {"status": "complete", "native_suite_passed": true}')
+    data_format_numbers(manifest)
     page = MODULE_PAGE_SOURCE.read_text() if MODULE_PAGE_SOURCE.is_file() else ""
     if not page.strip():
         raise ValueError(f"missing or empty module page: {MODULE_PAGE_SOURCE}")

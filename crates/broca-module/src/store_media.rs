@@ -923,6 +923,10 @@ impl<B: SessionBackend> RunAppends<'_, B> {
 }
 
 impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
+    fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
+        self.session.record_tool_outcome_watermarks(records)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         self.session.require_cycle_guidance().await
     }
@@ -1026,13 +1030,14 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
                   + Send),
         barrier: bool,
     ) -> Result<Vec<Record>, SessionError> {
-        let records = build(
+        let mut records = build(
             &self.session.conversation,
             &self.session.operations,
             self.session.next_seq(),
         );
         if !records.is_empty() {
             let barrier = barrier || broca_session_loop::writer::ends_run(&records);
+            self.session.record_tool_outcome_watermarks(&mut records)?;
             broca_session_loop::Writer::append(self, &records, barrier).await?;
         }
         Ok(records)

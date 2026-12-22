@@ -55,7 +55,7 @@ pub struct HoldReply {
 struct HeldBatch {
     records: Vec<Record>,
     barrier: bool,
-    reply: Reply<u64>,
+    reply: Reply<(u64, Vec<Record>)>,
 }
 
 /// One call a run's writer makes to the actor that owns the session.
@@ -392,6 +392,12 @@ impl ActorWriter {
 }
 
 impl Writer for ActorWriter {
+    fn record_tool_outcome_watermarks(&self, _: &mut [Record]) -> Result<(), SessionError> {
+        // The run's copy does not own the writer or its current log activity. RunLink stamps
+        // held batches on the writer that will append them, after the run sends the batch.
+        Err(SessionError::OwnerGone)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         self.ask(|reply| Request::RequireCycleGuidance { reply })
             .await
@@ -527,12 +533,12 @@ impl Writer for ActorWriter {
         let (reply, receive) = oneshot::channel();
         batch
             .send(HeldBatch {
-                records: records.clone(),
+                records,
                 barrier,
                 reply,
             })
             .map_err(|_| SessionError::OwnerGone)?;
-        let first = receive.await.map_err(|_| SessionError::OwnerGone)??;
+        let (first, records) = receive.await.map_err(|_| SessionError::OwnerGone)??;
         self.fold_own(first, &records)?;
         if barrier && !records.is_empty() {
             self.durable_through(first + records.len() as u64 - 1);
@@ -851,16 +857,23 @@ impl RunLink {
                     batch,
                 }));
                 if let Ok(HeldBatch {
-                    records,
+                    mut records,
                     barrier,
                     reply,
                 }) = receive.await
                 {
                     let result = if records.is_empty() {
-                        Ok(session.next_seq())
+                        Ok((session.next_seq(), records))
+                    } else if let Err(error) = session.record_tool_outcome_watermarks(&mut records)
+                    {
+                        Err(error)
                     } else {
                         self.flush_display(&records).await;
-                        session.append(&records, barrier).await
+                        // The normal append stores any held input media named by the batch.
+                        session
+                            .append(&records, barrier)
+                            .await
+                            .map(|first| (first, records))
                     };
                     let _ = reply.send(result);
                 }

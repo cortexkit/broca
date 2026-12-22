@@ -99,6 +99,7 @@ fn media(media: &MediaRef) -> Reference {
 /// stable part keys served by session.read, including unnumbered tool calls.
 pub fn project(entry: &SessionReadMessage, limits: Option<&Limits>) -> DisplayRow {
     let exposed = broca_protocol::tags::exposed_message(&entry.message);
+    let mut call_index = 0;
     let parts = exposed
         .content
         .iter()
@@ -138,6 +139,8 @@ pub fn project(entry: &SessionReadMessage, limits: Option<&Limits>) -> DisplayRo
                 }
                 ContentBlock::Media(value) => DisplayPart::File(FilePart::media(key, media(value))),
                 ContentBlock::ToolCall(call) => {
+                    let position = call_index;
+                    call_index += 1;
                     let mut part = ToolCallPart::new(
                         key,
                         &call.tool_call_id.0,
@@ -147,16 +150,16 @@ pub fn project(entry: &SessionReadMessage, limits: Option<&Limits>) -> DisplayRo
                     );
                     if let Some(fact) = entry
                         .tool_calls
-                        .iter()
-                        .find(|fact| fact.tool_call_id == call.tool_call_id.0)
+                        .get(position)
+                        .filter(|fact| fact.tool_call_id == call.tool_call_id.0)
                     {
                         part.call_key = fact.call_key.clone();
                         part.call_carrier = fact.call_carrier.clone();
                     }
                     if let Some(time) = entry
                         .tool_times
-                        .iter()
-                        .find(|time| time.tool_call_id == call.tool_call_id.0)
+                        .get(position)
+                        .filter(|time| time.tool_call_id == call.tool_call_id.0)
                     {
                         part.call_key = time.call_key.clone();
                         part.call_carrier = time.call_carrier.clone();
@@ -164,6 +167,8 @@ pub fn project(entry: &SessionReadMessage, limits: Option<&Limits>) -> DisplayRo
                         part.started_at = time.started_at;
                         part.finished_at = time.finished_at;
                         part.unanswered = time.unanswered.clone();
+                        part.outcome.clone_from(&time.outcome);
+                        part.output_bytes = time.output_bytes;
                     }
                     DisplayPart::ToolCall(part)
                 }
