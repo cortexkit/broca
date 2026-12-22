@@ -1075,8 +1075,8 @@ state! {
         /// started a run that wasn't an import. Such a session can't be cut back to an earlier
         /// import (`Session::cut_import`), and only its whole ledger would say so otherwise. A
         /// reader that dropped it would let a later cut take away a run's work, so it is
-        /// must-understand.
-        36 opt pub [must] native_run: bool => {
+        /// must-understand. Fields 36 to 38 belong to builds that don't hold archives.
+        39 opt pub [must] native_run: bool => {
             owner: "import",
             reset: "never",
             bound: Bound::Fixed,

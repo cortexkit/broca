@@ -111,7 +111,7 @@ const MESSAGES: &[MessageCoverage] = &[
         (27, "source_lineage", V1),
         (33, "retention_policy", V1),
         (34, "released_at_ms", V1),
-        (36, "native_run", SEALED_IMPORT_FEATURE),
+        (39, "native_run", SEALED_IMPORT_FEATURE),
     ]),
     message::<Plan>(&[(13, "notes", V1)]),
     message::<crate::fold::operations::Run>(&[(36, "removals", V12)]),
