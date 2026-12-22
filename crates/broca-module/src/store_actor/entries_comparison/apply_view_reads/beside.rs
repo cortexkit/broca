@@ -42,9 +42,7 @@ async fn a_send_goes_ahead_of_views_waiting_for_sealed_history() {
         .cloned();
     let next_seq = session.next_seq();
     let gate = Arc::new(Notify::new());
-    let actor = actor(session, parts, None, None)
-        .with_readers(Arc::new(move || backend))
-        .with_summary_build_gate(Arc::clone(&gate));
+    let actor = actor(session, parts, None, None).with_summary_build_gate(Arc::clone(&gate));
     let (commands, served) = serve(actor, backend);
 
     crate::store_entries::PROJECTED.with(|count| count.set(0));

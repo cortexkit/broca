@@ -20,6 +20,8 @@ mod beside;
 mod broad;
 #[path = "apply_view_reads/long_chat.rs"]
 mod long_chat;
+#[path = "apply_view_reads/rebuilt.rs"]
+mod rebuilt;
 
 const SEALED: u64 = 24_576;
 const NAMED: usize = 256;

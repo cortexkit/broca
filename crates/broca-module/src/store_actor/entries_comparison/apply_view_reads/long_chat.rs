@@ -140,8 +140,7 @@ async fn what_applying_a_view_costs_on_a_long_chat() {
         session.close().await.unwrap();
         eprintln!("\n{messages} messages (window {window})");
         for (phase, versions) in [("after a start", 2..4), ("after another start", 4..5)] {
-            let actor = actor(reopen(backend).await, parts.clone(), None, None)
-                .with_readers(Arc::new(move || backend));
+            let actor = actor(reopen(backend).await, parts.clone(), None, None);
             let (commands, served) = serve(actor, backend);
             for version in versions {
                 let (objects, bytes) = (backend.object_reads(), backend.object_bytes_read());
