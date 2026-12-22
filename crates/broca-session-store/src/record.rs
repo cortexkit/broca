@@ -35,6 +35,7 @@ use crate::codec::{
 use crate::interned::{Interned, SharedJson};
 use crate::{message, values};
 
+mod outcome_display;
 mod tool_removals;
 use broca_protocol::session_change::ToolRemoval;
 use tool_removals::{moved_subject, validate_refresh_applied};
