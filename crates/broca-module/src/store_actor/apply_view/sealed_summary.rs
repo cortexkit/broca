@@ -16,7 +16,7 @@ use std::{
 const RUNNING_LIMIT: usize = 64;
 const SESSION_LIMIT: usize = 4096;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct History {
     incarnation: [u8; 16],
     version: u64,
@@ -24,6 +24,12 @@ pub(super) struct History {
 }
 
 impl History {
+    /// Names the history that replaces this one.
+    #[cfg(test)]
+    pub(super) fn replaced(&mut self) {
+        self.version += 1;
+    }
+
     pub(super) fn of<B: SessionBackend>(session: &Session<B>) -> Self {
         Self {
             incarnation: session.head().incarnation.0,
@@ -40,7 +46,7 @@ impl History {
 }
 
 /// Entries a cut check can need from the sealed prefix even when no edit names them.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(in crate::store_actor) struct SealedSummary {
     pub(super) history: History,
     /// Exclusive end. The last sealed entry is read with the window rather than summarized:

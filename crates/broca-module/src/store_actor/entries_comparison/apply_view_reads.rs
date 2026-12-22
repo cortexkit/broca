@@ -14,8 +14,12 @@ use tokio::sync::oneshot;
 use super::super::tests::{bind, deployment, send_planned, triple, Commands, Hold, ADDR};
 use super::super::StoreActor;
 
+#[path = "apply_view_reads/beside.rs"]
+mod beside;
 #[path = "apply_view_reads/broad.rs"]
 mod broad;
+#[path = "apply_view_reads/long_chat.rs"]
+mod long_chat;
 
 const SEALED: u64 = 24_576;
 const NAMED: usize = 256;
