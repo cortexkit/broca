@@ -4466,9 +4466,8 @@ fn response_envelope(
     };
     let mut tagged_iterations = false;
     let mut unattributed_iterations = false;
+    crate::normalize::record_cache_write_lifetimes(&mut envelope);
     if let Some(raw) = &envelope.usage_raw {
-        envelope.cache_write_5m_tokens = split(raw, "ephemeral_5m_input_tokens");
-        envelope.cache_write_1h_tokens = split(raw, "ephemeral_1h_input_tokens");
         if let Some(iterations) = raw.get("iterations").and_then(Value::as_array) {
             for entry in iterations {
                 let Some(model) = entry

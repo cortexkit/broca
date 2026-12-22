@@ -361,6 +361,7 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
     let updated_at = session
         .open_log_activity_ms()
         .or_else(|| latest_start.and_then(|start| start.written_at_ms.or(start.ts_ms)))
+        .max(operations.activity_watermark_ms)
         .ok_or(StoreHeadError::NoTime)?;
     let mut latest_model = latest_start.map(run_model);
     if let (Some(model), Some(run), Some(start)) = (&mut latest_model, latest, latest_start) {

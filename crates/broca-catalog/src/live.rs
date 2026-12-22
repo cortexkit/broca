@@ -1089,7 +1089,7 @@ fn resolve_provider_inner(
         frozen.renderer_version =
             broca_provider::families::openai_chat_renderer_version(frozen.moonshot_schema_types);
         frozen.max_output_tokens = max_tokens;
-        frozen.cache = opts.cache_policy.clone();
+        frozen.freeze_cache_policy(opts.cache_policy.clone());
         frozen.prompt_cache_key = opts
             .prompt_cache_key
             .map(broca_provider::hash::clamp_prompt_cache_key);
@@ -1299,7 +1299,7 @@ fn resolve_provider_inner(
         if family == WireFamilyId::GoogleCodeAssist {
             frozen.caller_max_output_tokens = caller_max_tokens;
         }
-        frozen.cache = opts.cache_policy.clone();
+        frozen.freeze_cache_policy(opts.cache_policy.clone());
         // The cloud project (Antigravity) is a BODY render input frozen at run start; it
         // reproduces on resume via the persisted frozen-config blob, like every render field.
         frozen.project_id = opts.project_id.map(str::to_string);
@@ -1578,7 +1578,7 @@ fn resolve_provider_inner(
     if family == WireFamilyId::GoogleCodeAssist {
         frozen.caller_max_output_tokens = caller_max_tokens;
     }
-    frozen.cache = opts.cache_policy.clone();
+    frozen.freeze_cache_policy(opts.cache_policy.clone());
     frozen.prompt_cache_key = opts
         .prompt_cache_key
         .map(broca_provider::hash::clamp_prompt_cache_key);
@@ -2473,6 +2473,7 @@ mod preserved_reasoning_tests;
 #[cfg(test)]
 mod tests {
     mod client_plan;
+    mod moonshot_hour;
     mod thinking_binding;
     #[test]
     fn temperature_catalog_resolution_and_join_use_current_model_facts() {

@@ -18,7 +18,8 @@ use serde_json::json;
 use super::tests::{executor, request, text_step, Inventory};
 use crate::actor::{SendKey, SendOutcome};
 use crate::executor::{RunExecutor, RunKind};
-use crate::registry::{LineageRegistry, OpenError, HEAD_SESSION_CLASS};
+use crate::opener::DefaultOpener;
+use crate::registry::{LineageOpener, LineageRegistry, OpenError, HEAD_SESSION_CLASS};
 
 pub(super) const IDLE: Duration = Duration::from_millis(100);
 
@@ -41,6 +42,15 @@ pub(super) async fn module(
     steps: Vec<Vec<NormalizedEvent>>,
     reservation: Option<&ScopeReservation>,
 ) -> Module {
+    module_opened_by(steps, reservation, |opener| Arc::new(opener)).await
+}
+
+/// [`module`], whose registry opens sessions through what `opened_by` makes of its opener.
+pub(super) async fn module_opened_by(
+    steps: Vec<Vec<NormalizedEvent>>,
+    reservation: Option<&ScopeReservation>,
+    opened_by: impl FnOnce(DefaultOpener<FileLeaseStore>) -> Arc<dyn LineageOpener>,
+) -> Module {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let dir = broca_test_support::scratch_root().join(format!(
@@ -59,13 +69,13 @@ pub(super) async fn module(
     )
     .await
     .unwrap();
-    let opener = crate::opener::DefaultOpener::new(
+    let opener = DefaultOpener::new(
         Arc::new(FileLeaseStore::new(dir.join("leases"))),
         executor,
         Arc::new(crate::store_open::StoreSlot::loaded(Arc::new(runtime))),
     )
     .with_idle_ttl(IDLE);
-    let registry = LineageRegistry::new(Arc::new(opener));
+    let registry = LineageRegistry::new(opened_by(opener));
     let inventory = Inventory::open(&dir, &dir);
     registry.set_session_address_inventory(Arc::clone(&inventory.store));
     let key = BindIdentity::new(
@@ -139,7 +149,7 @@ impl Module {
     }
 
     /// The class of the session store's root holding the session's head, if one does.
-    fn store_class(&self) -> Option<StorageClass> {
+    pub(super) fn store_class(&self) -> Option<StorageClass> {
         broca_records::session_storage::session_storage_class(
             &self.dir,
             &broca_core::session_addr(&self.key),

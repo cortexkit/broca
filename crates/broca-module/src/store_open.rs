@@ -1173,7 +1173,7 @@ impl StoreRuntime {
                 // The background inventory is only a liveness aid. This session's actor
                 // must recover before any read can observe state that recovery would change.
                 let _actor = Phase::Actor.start();
-                Box::pin(registry.actor_for_mode(key, None, None, true)).await?;
+                Box::pin(registry.actor_for_mode(key, None, None, true, None)).await?;
             }
         }
         let reached_actor = match self
@@ -1675,7 +1675,7 @@ impl StoreRuntime {
                     Err(SessionError::NeedsRecovery) => {
                         // The lease excludes other openers while recovery replaces the log.
                         // Don't expose the actor or its reads until the replacement opens.
-                        Box::pin(Session::recover(
+                        Box::pin(Session::recover_with_display_facts(
                             self.backend(class),
                             addr.clone(),
                             &triple,

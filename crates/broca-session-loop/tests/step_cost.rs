@@ -117,6 +117,10 @@ struct Counting<'s, 'b> {
 }
 
 impl Writer for Counting<'_, '_> {
+    fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
+        self.session.record_tool_outcome_watermarks(records)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         self.session.require_cycle_guidance().await
     }

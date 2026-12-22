@@ -519,10 +519,11 @@ fn apply_prompt_cache_hints(body: &mut Value, frozen: &FrozenRenderConfig) {
         return;
     };
     body["prompt_cache_key"] = Value::String(cache_key.clone());
-    if let Some(retention) = retention {
-        body["prompt_cache_retention"] = Value::String(
-            crate::cache_hints::openai_prompt_cache_retention_wire_value(retention).to_string(),
-        );
+    if let Some(retention) = retention
+        .as_deref()
+        .and_then(crate::cache_hints::openai_prompt_cache_retention_wire_value)
+    {
+        body["prompt_cache_retention"] = Value::String(retention.to_owned());
     }
 }
 

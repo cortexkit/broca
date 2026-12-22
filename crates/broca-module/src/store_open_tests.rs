@@ -1317,7 +1317,7 @@ async fn a_new_session_is_placed_by_one_rule() {
         // The session store, as a send the store actor serves creates the session.
         let stored = key(&root, &format!("store-{name}"));
         let handle = registry.handle();
-        handle.mark_store_eligible(&stored, StoreCreation::Send);
+        handle.mark_store_eligible(&stored, gen as u64 + 1, StoreCreation::Send);
         opener
             .open_with_class(
                 &stored,
@@ -1343,7 +1343,7 @@ async fn a_new_session_is_placed_by_one_rule() {
     );
     let fresh = key(&root, "store-fresh-head");
     let handle = registry.handle();
-    handle.mark_store_eligible(&fresh, StoreCreation::Send);
+    handle.mark_store_eligible(&fresh, 1, StoreCreation::Send);
     opener
         .open_with_class(&fresh, 1, handle, None, Some("head".into()))
         .await
@@ -1371,7 +1371,7 @@ async fn a_new_session_is_placed_by_one_rule() {
     {
         let imported = key(&root, name);
         let handle = registry.handle();
-        handle.mark_store_eligible(&imported, StoreCreation::Import);
+        handle.mark_store_eligible(&imported, gen as u64 + 2, StoreCreation::Import);
         opener
             .open_with_class(&imported, gen as u64 + 2, handle, retention, None)
             .await
@@ -1429,7 +1429,7 @@ async fn record_fields_floor_is_raised_on_startup_before_sessions_are_opened() {
     registry.actor_for(&existing).await.unwrap();
     let new_session = key(&root, "first-after-restart");
     let handle = registry.handle();
-    handle.mark_store_eligible(&new_session, StoreCreation::Send);
+    handle.mark_store_eligible(&new_session, 1, StoreCreation::Send);
     opener
         .open_with_class(&new_session, 1, handle, None, None)
         .await
@@ -1470,7 +1470,7 @@ async fn record_fields_floor_is_raised_by_the_first_session_on_a_new_root() {
     let session = key(&root, "first");
     let (opener, registry) = module(&root, runtime.clone());
     let handle = registry.handle();
-    handle.mark_store_eligible(&session, StoreCreation::Send);
+    handle.mark_store_eligible(&session, 1, StoreCreation::Send);
     opener
         .open_with_class(&session, 1, handle, None, None)
         .await

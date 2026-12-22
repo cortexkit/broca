@@ -319,6 +319,70 @@ async fn a_read_whose_sync_fails_is_refused_with_no_answer() {
     served.await.unwrap();
 }
 
+#[tokio::test]
+async fn a_poisoned_actor_refuses_a_head_snapshot_without_flushing() {
+    use broca_session_store::record::SessionAdopted;
+
+    let backend: &'static Recording = Box::leak(Box::default());
+    let mut session = Session::create(
+        backend,
+        SessionAddr(ADDR.into()),
+        super::tests::triple(),
+        &deployment(),
+        false,
+    )
+    .await
+    .unwrap();
+    let adoption = |send_id: &str, at_ms| {
+        Record::SessionAdopted(Box::new(SessionAdopted {
+            send_id: send_id.into(),
+            plan_identity: "test-plan".into(),
+            last_ordinal: None,
+            opening: None,
+            retention_policy: None,
+            at_ms: Some(at_ms),
+            request_plan_digest: None,
+        }))
+    };
+    session
+        .append(&[adoption("saved", 20)], true)
+        .await
+        .unwrap();
+
+    let parts = SharedParts::new(Box::new(MemoryParts::default()));
+    let mut actor = StoreActor::new(
+        bind(),
+        session,
+        Arc::new(executor(vec![], None)),
+        Box::new(parts),
+    );
+    let head = StoreReadRequest::Head;
+    let StoreReadOutcome::Served(reply) = actor.store_read_snapshot(&head).await else {
+        panic!("a healthy actor serves its snapshot");
+    };
+    let StoreReadReply::Head(Ok(reply)) = *reply else {
+        panic!("the snapshot contains the durable head");
+    };
+    assert_eq!(reply.reply.updated_at, Some(20));
+
+    backend.fail_barrier.store(true, Ordering::SeqCst);
+    assert!(actor
+        .session
+        .append(&[adoption("failed", 21)], true)
+        .await
+        .is_err());
+    assert!(actor.session.poisoned());
+    let before = backend.log_state();
+    assert!(matches!(
+        actor.store_read_snapshot(&head).await,
+        StoreReadOutcome::Refused(crate::serve::ServeError::Open(
+            message,
+            Some(broca_protocol::ErrorClass::Transient),
+        )) if message.starts_with("session_needs_recovery:")
+    ));
+    assert_eq!(backend.log_state(), before, "a snapshot does not flush");
+}
+
 async fn authorization_owner(commands: &super::tests::Commands) -> broca_core::SessionOwnershipV1 {
     match ask(commands, StoreReadRequest::AuthorizationOwnership).await {
         StoreReadOutcome::Served(answer) => match *answer {
@@ -1342,7 +1406,7 @@ async fn an_open_paused_head_with_a_sealed_run_start_loads_no_view() {
     writer.seal(None, 1).await.unwrap();
     writer.close().await.unwrap();
     m.registry
-        .actor_for_mode(&m.key, None, None, true)
+        .actor_for_mode(&m.key, None, None, true, None)
         .await
         .unwrap();
     assert_eq!(m.registry.slot_state(&m.key), Some("open"));
@@ -1592,7 +1656,7 @@ async fn paused_actor_with_sealed_pages(cursor_read_fails: bool) -> (Module, Str
     writer.close().await.unwrap();
 
     m.registry
-        .actor_for_mode(&m.key, None, None, true)
+        .actor_for_mode(&m.key, None, None, true, None)
         .await
         .unwrap();
     assert_eq!(m.status("paused").await["state"], "paused");

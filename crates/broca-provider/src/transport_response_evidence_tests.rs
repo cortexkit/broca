@@ -305,6 +305,41 @@ fn synthetic_response_evidence_retains_metadata_before_stream_completion() {
     assert_eq!(evidence.lock().unwrap().usage, None);
 }
 
+/// Moonshot's usage object holds no lifetime, so the attempt takes the split its normalizer
+/// worked out, and it passes the record's own check that the parts sum to the total.
+#[test]
+fn a_kimi_attempt_records_the_lifetime_of_its_writes() {
+    let mut frozen = families::openai_chat_frozen_config("kimi-k3.1-pro");
+    frozen.moonshot_schema_types = true;
+    frozen.base_url = Some("https://api.moonshot.ai/v1".into());
+    for (written, five, hour) in [(Some(7), Some(2), Some(5)), (None, None, None)] {
+        let mut normalizer = families::OpenAiChat.normalizer(&frozen, StepId(1));
+        let evidence = crate::normalize::SharedResponseEvidence::default();
+        normalizer.set_response_evidence(evidence.clone());
+        normalizer.observe_response_headers(&crate::wire::ResponseHeaders::new([
+            ("msh-usage-cache-write-tokens-5m", "2"),
+            ("msh-usage-cache-write-tokens-1h", "5"),
+        ]));
+        let mut usage = json!({"prompt_tokens": 9, "completion_tokens": 1});
+        if let Some(written) = written {
+            usage["prompt_tokens_details"] = json!({"cache_write_tokens": written});
+        }
+        let chunk = json!({"id": "c", "choices": [], "usage": usage});
+        normalizer
+            .push(format!("data: {chunk}\n\n").as_bytes())
+            .unwrap();
+        let mut envelope = response_envelope(std::mem::take(&mut *evidence.lock().unwrap()), None);
+        envelope.outcome = broca_records::record::BillingAttemptOutcome::Complete;
+        assert_eq!(envelope.usage.unwrap().cache_write_tokens, written);
+        assert_eq!(envelope.cache_write_5m_tokens, five);
+        assert_eq!(envelope.cache_write_1h_tokens, hour);
+        serde_json::from_value::<broca_records::record::AttemptEnvelope>(
+            serde_json::to_value(envelope).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn synthetic_anthropic_response_evidence_merges_ttl_split_and_unknown_keys() {
     let start = json!({"input_tokens":3,"output_tokens":1,"cache_creation_input_tokens":12,"cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":7},"service_tier":"future-tier","speed":"future-speed","new_detail":{"a":false}});

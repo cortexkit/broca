@@ -1212,6 +1212,10 @@ fn compacted_manifest() -> broca_records::record::PlanManifest {
 struct Unsealed<'a>(&'a mut Session<&'static MemoryBackend>);
 
 impl Writer for Unsealed<'_> {
+    fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
+        self.0.record_tool_outcome_watermarks(records)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         self.0.require_cycle_guidance().await
     }

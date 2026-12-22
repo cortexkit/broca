@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::policy::ReasoningPolicy;
 use crate::spec::WireFamilyId;
-use crate::wire::{CacheClass, CacheTtl, FrozenRenderConfig, MarkerSyntax};
+use crate::wire::{CacheClass, CacheTtl, FrozenRenderConfig, MarkerSyntax, MOONSHOT_HOUR_MS};
 
 /// Provider id for Anthropic's own API, not gateways using its request grammar. Only Anthropic
 /// itself documents the zero-output request used for warming.
@@ -42,7 +42,8 @@ pub struct CacheDeclaration {
     pub basis: Option<&'static str>,
     /// The cache lifetime the session's requests ask the provider for, when they ask for one
     /// the provider honours: a first-party Anthropic marker's `ttl` (or the 5 minutes its API
-    /// defines for a marker without one), or first-party OpenAI's 24-hour retention. `None`
+    /// defines for a marker without one), first-party OpenAI's 24-hour retention, or the one
+    /// hour Moonshot's paid API gives a Kimi request that asks for it. `None`
     /// where the request names no lifetime, such as ChatGPT's backend, where `ttl_ms` is broca's
     /// own estimate. Only this lifetime can prove a cache expired; `ttl_ms` only schedules warms.
     pub requested_ttl_ms: Option<u64>,
@@ -50,6 +51,9 @@ pub struct CacheDeclaration {
 
 /// See [`CacheDeclaration::requested_ttl_ms`].
 pub fn requested_ttl_ms(provider_id: &str, frozen: &FrozenRenderConfig) -> Option<u64> {
+    if frozen.asks_moonshot_hour() {
+        return Some(MOONSHOT_HOUR_MS);
+    }
     match (&frozen.cache.as_ref()?.class, frozen.family_id) {
         (
             CacheClass::Markers {
@@ -500,6 +504,38 @@ mod tests {
         );
         assert_eq!(responses(platform, "openai", None, true).1, None);
         assert_eq!(responses(platform, "gateway", Some("24h"), false).1, None);
+    }
+
+    /// A Kimi run that asked the paid API for one hour names the lifetime that proves its cache
+    /// expired, and still is not warmed: Moonshot documents no request that only refreshes a
+    /// cache. The coding plan ignores the lifetime, so there the policy proves nothing.
+    #[test]
+    fn a_kimi_hour_is_requested_but_never_warmed() {
+        let mut frozen =
+            crate::families::frozen_config_for_family(WireFamilyId::OpenAiChat, "k3.1-pro");
+        frozen.cache = Some(CachePolicy {
+            version: 1,
+            class: CacheClass::Hints {
+                cache_key: "k".into(),
+                retention: Some(crate::wire::MOONSHOT_HOUR_RETENTION.into()),
+            },
+        });
+        frozen.moonshot_schema_types = true;
+        for (provider, base_url, requested) in [
+            ("moonshotai", "https://api.moonshot.ai/v1", Some(3_600_000)),
+            (
+                "kimi-code-plan-global",
+                "https://api.kimi.ai/coding/v1",
+                None,
+            ),
+        ] {
+            frozen.base_url = Some(base_url.into());
+            let declared =
+                cache_declaration(provider, &frozen, &ToolChoice::Auto, &ResponseFormat::Text);
+            assert_eq!(declared.requested_ttl_ms, requested);
+            assert_eq!(declared.ttl_ms, None, "nothing schedules a warm");
+            assert!(declared.warm.is_err());
+        }
     }
 
     #[test]

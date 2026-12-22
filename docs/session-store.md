@@ -57,8 +57,9 @@ A new record kind or must-understand field takes the next `record-fields/vN` flo
 the session-store codec's coverage table in the same change, and add the name to `KNOWN_FEATURES`
 in a reader release at least one release before any build writes the new kind or field. The writer
 must raise that name in the state root's `feature-floor` before writing, so release placement
-refuses builds that cannot read those records. A frozen render config member that changes the
-bytes a run renders (such as `preserved_reasoning`) follows the same rule: it takes the next
+refuses builds that cannot read those records. The name also goes to the end of the ordered list
+`FORMAT_FEATURES`, which gives it the number `ck upgrade --undo` compares. A frozen render config
+member that changes the bytes a run renders (such as `preserved_reasoning`) follows the same rule: it takes the next
 `record-fields/vN`, listed in the coverage table's render-config member list, because a build
 that drops the member would resume the run with different requests. So does a member of the
 Claude refusal-fallback schedule (stored as JSON in a run start, step end or refusal) that

@@ -51,6 +51,22 @@ pub(crate) struct VisibleBlockStarts {
     pub(crate) arguments: Vec<(String, String)>,
 }
 
+/// Put the five-minute and one-hour parts of a response's cache writes on its attempt record.
+/// Anthropic reports them in its raw usage object. Moonshot reports them outside it, so its split
+/// exists only in the normalized usage.
+#[cfg(feature = "live")]
+pub(crate) fn record_cache_write_lifetimes(envelope: &mut broca_records::record::AttemptEnvelope) {
+    let reported = |key: &str| {
+        let creation = envelope.usage_raw.as_ref()?.get("cache_creation")?;
+        creation.get(key)?.as_u64()
+    };
+    let usage = envelope.usage.unwrap_or_default();
+    let five = reported("ephemeral_5m_input_tokens").or(usage.cache_write_5m_tokens);
+    let hour = reported("ephemeral_1h_input_tokens").or(usage.cache_write_1h_tokens);
+    envelope.cache_write_5m_tokens = five;
+    envelope.cache_write_1h_tokens = hour;
+}
+
 pub type SharedResponseEvidence = std::sync::Arc<std::sync::Mutex<ResponseEvidence>>;
 
 impl ResponseEvidence {

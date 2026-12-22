@@ -1281,6 +1281,15 @@ thread_local! {
     static HEAD_FILE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     #[cfg(feature = "fs-override")]
     static AFTER_HEAD_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    #[cfg(feature = "fs-override")]
+    static FULL_DISK_ON_APPEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the next log append on this thread write half its bytes and fail, as an append to a full
+/// disk does. The appends after it reach the disk again.
+#[cfg(feature = "fs-override")]
+pub fn fill_disk_for_next_append_for_test() {
+    FULL_DISK_ON_APPEND.set(true);
 }
 
 /// Runs `cut` after the next successful backend head read on this thread, before the caller
@@ -1696,6 +1705,11 @@ impl SessionBackend for LocalBackend {
             #[cfg(test)]
             if expected_end != 0 {
                 crate::session::cut_creation_log_write(file, bytes)?;
+            }
+            #[cfg(feature = "fs-override")]
+            if FULL_DISK_ON_APPEND.take() {
+                file.write_all(&bytes[..bytes.len() / 2])?;
+                return Err(io::Error::from(io::ErrorKind::StorageFull).into());
             }
             probe.time("log_write", || file.write_all(bytes))?;
             #[cfg(test)]

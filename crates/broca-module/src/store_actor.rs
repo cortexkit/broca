@@ -346,6 +346,10 @@ enum Exit {
     /// The session went idle at its idle deadline.
     Idle,
     Parked(Vec<crate::store_fanout::ParkedSubscription>),
+    /// A write failed, so nobody knows how much of it is in the log and the session accepts no
+    /// other. Opening the session again cuts the log back to what is known to be in it. The
+    /// subscriptions that were up to date wait for that open.
+    WriteFailed(Vec<crate::store_fanout::ParkedSubscription>),
     /// The module is stopping.
     Stop,
     Expired(u64),
@@ -562,7 +566,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.finish_pending_warm().await;
         self.stop_for_shutdown().await;
         self.collect_on_exit(&exit).await;
-        if !self.session.unsynced() {
+        if !self.session.unsynced() && !self.session.poisoned() {
             self.retire_recovery();
         }
         self.session
@@ -850,7 +854,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             self.finish_pending_warm().await;
         }
         let stop_reason = match &exit {
-            Exit::Idle | Exit::Parked(_) => None,
+            Exit::Idle | Exit::Parked(_) | Exit::WriteFailed(_) => None,
             Exit::Expired(_) => Some("expired"),
             Exit::Cut(_) => Some("released_or_moving"),
             Exit::Closed => Some("released"),
@@ -861,9 +865,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             self.close_session_releases();
         }
         let close = match &exit {
-            Exit::Idle | Exit::Parked(_) | Exit::Expired(_) | Exit::Cut(_) => {
-                life.registry.begin_close(&self.key, life.gen)
-            }
+            Exit::Idle
+            | Exit::Parked(_)
+            | Exit::WriteFailed(_)
+            | Exit::Expired(_)
+            | Exit::Cut(_) => life.registry.begin_close(&self.key, life.gen),
             Exit::Closed | Exit::Stop => None,
         };
         // Sends still waiting for a sign-in probe's decision are answered so their callers
@@ -897,13 +903,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         )
         .await;
         let key = self.key.clone();
+        // After a failed write the session in memory can hold records its log doesn't, such as
+        // a run's end. Nothing durable may be decided from it: the next open reads the log.
+        let write_failed = self.session.poisoned();
         let untouched = self.created_and_untouched() && !matches!(exit, Exit::Cut(_));
         // Paused cancellation and queue retraction can finish without a run task returning.
         // Retire their registration while the lease is still held, only from durable state.
-        if !self.session.unsynced() {
+        if !self.session.unsynced() && !write_failed {
             self.retire_recovery();
         }
-        if matches!(exit, Exit::Idle | Exit::Parked(_)) && !untouched {
+        if matches!(exit, Exit::Idle | Exit::Parked(_)) && !untouched && !write_failed {
             self.keep_closing_head(&life.registry).await;
         }
         let release_waiter = self.release_waiter.take();
@@ -943,6 +952,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 "session closed idle"
             );
         }
+        if matches!(exit, Exit::WriteFailed(_)) {
+            tracing::warn!(
+                session = %broca_core::session_addr(&key),
+                "session closed after a failed write; the next request opens it again"
+            );
+        }
         life.registry.note_actor_close(exit.close_reason());
         match exit {
             Exit::Cut(reply) => {
@@ -960,7 +975,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     return;
                 }
             }
-            Exit::Parked(parked) if close.is_some() && !untouched => {
+            Exit::Parked(parked) | Exit::WriteFailed(parked) if close.is_some() && !untouched => {
                 // Publish under the lease, so a sweep cannot delete this session before it
                 // can find its subscribers, or a reopening actor start without them.
                 life.registry.park_subscribers(&key, parked);
@@ -1016,9 +1031,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // What the registry was last told holds the session open; `None` until it took a note,
         // which it refuses until this actor's slot reads open.
         let mut noted: Option<Vec<&'static str>> = None;
+        // Whether this actor answered a request that may write. A caller whose request raced a
+        // close opens the session again, so one that closed on a failed write before answering
+        // anyone would be opened and closed for that caller for as long as the disk stays full.
+        let mut answered = false;
         let clock = self.retention_clock.clone().unwrap_or_default();
         let mut clock_changes = clock.subscribe();
         loop {
+            if answered && self.run.is_none() && self.session.poisoned() {
+                return self.write_failed_exit().await;
+            }
             self.probe_sign_in_on_open().await;
             // What the last event's writes handed over, before anything else reads the index.
             self.absorb_media();
@@ -1162,6 +1184,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 Event::Command(None) => return Exit::Closed,
                 Event::Command(Some(command)) => {
                     idle_deadline = idle_after(tokio::time::Instant::now());
+                    answered |= commands::may_write(&command);
                     if let LineageCmd::CutLock { reply, mode } = command {
                         use broca_wire::agent_data::busy::reason_codes::RUN_ACTIVE;
                         let mut busy = if self.run.is_some() {
@@ -1216,7 +1239,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             self.report_event_hold(hold, commands, &phases);
             // Sends that waited for a sign-in probe's decision are handled once it has made it,
-            // oldest first.
+            // oldest first. They don't check `started`, as reading a new command does, because no
+            // run can be starting here: the probe's decision is a record, so they are handled as
+            // that record is written, while the probe's own task is still running and holds the
+            // session, or, when the probe leaves the pause as it was, on the paused run.
             if !self.awaiting_probe.is_empty() && !self.sign_in_probing() {
                 for command in std::mem::take(&mut self.awaiting_probe) {
                     let hold = Some((
@@ -3775,6 +3801,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // barrier, and the run's task has returned.
         self.release_finished_budget(&active.run_id).await;
         self.bill_owed().await;
+        // A result can be deposited for a held call while its run is being stopped, too late for
+        // the run to take it.
+        self.settle_ended_calls();
         let one_shot_ended = active.one_shot
             && completed
             && self

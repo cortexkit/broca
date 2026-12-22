@@ -41,18 +41,16 @@ impl LineageRegistry {
         self.check_expired(key, None)
             .await
             .map_err(ServeError::from)?;
-        loop {
-            if opening.is_some() {
-                let class = request
+        let creation = opening.is_some().then(|| {
+            StoreCreation::Placed(
+                request
                     .retention_policy
                     .as_ref()
-                    .map_or(StorageClass::Ordinary, crate::retention::policy::class_for);
-                self.inner
-                    .store_eligible
-                    .lock()
-                    .unwrap()
-                    .insert(key.clone(), StoreCreation::Placed(class));
-            } else if self.store_holding(key).map_err(ServeError::from)?.is_none() {
+                    .map_or(StorageClass::Ordinary, crate::retention::policy::class_for),
+            )
+        });
+        loop {
+            if creation.is_none() && self.store_holding(key).map_err(ServeError::from)?.is_none() {
                 return Err(
                     ServeError::PlanRefused(broca_fetch_plan::Refusal::PlanDrift {
                         frozen: None,
@@ -61,11 +59,10 @@ impl LineageRegistry {
                     .into(),
                 );
             }
-            let handle = self.actor_for(key).await;
-            if opening.is_some() {
-                self.inner.store_eligible.lock().unwrap().remove(key);
-            }
-            let handle = handle.map_err(ServeError::from)?;
+            let handle = self
+                .actor_for_mode(key, None, None, false, creation)
+                .await
+                .map_err(ServeError::from)?;
             let (reply, rx) = tokio::sync::oneshot::channel();
             let command = LineageCmd::SessionAdopt {
                 request: Box::new(request.clone()),

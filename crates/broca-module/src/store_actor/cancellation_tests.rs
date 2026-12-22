@@ -343,3 +343,158 @@ async fn a_cancelled_task_before_admission_answers_transiently_and_writes_nothin
     assert_eq!(fixture.actor.session.next_seq(), before);
     assert!(fixture.actor.session.operations().run.is_none());
 }
+
+/// The process dies after an interrupt is durable and before the run it interrupts has ended.
+/// The next open ends that run once and starts the interrupt.
+#[tokio::test]
+async fn a_crash_after_an_interrupt_is_queued_ends_the_cut_run_once() {
+    let mut fixture = Fixture::new(executor(Vec::new(), Some(Arc::new(Notify::new())))).await;
+    assert!(matches!(
+        fixture.send("r1").await,
+        SendOutcome::Active { .. }
+    ));
+    let (interrupt, ()) = tokio::join!(
+        tests::send_as(
+            &fixture.commands,
+            "i1",
+            tests::request("do this instead"),
+            crate::actor::SendKey::Minted,
+            broca_protocol::Delivery::Interrupt,
+        ),
+        async {
+            let command = fixture.receiver.recv().await.unwrap();
+            assert!(!fixture.actor.handle(command).await);
+        }
+    );
+    assert!(
+        matches!(interrupt, SendOutcome::Pending { .. }),
+        "{interrupt:?}"
+    );
+    let Fixture {
+        actor,
+        backend,
+        parts,
+        ..
+    } = fixture;
+    drop(actor);
+    let executor = Arc::new(executor(vec![text_step("a1", "done")], None));
+    let (commands, served) = tests::reopen(backend, Arc::clone(&executor), &parts).await;
+    tests::idle(&commands).await;
+    drop(commands);
+    let session = served.await.expect("the actor opens the session");
+    let ends: Vec<_> = session
+        .open_log_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, record)| match record {
+            Record::RunEnd(end) => Some((end.run_id, end.reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ends,
+        [
+            ("r1".to_owned(), RunFinishReason::Cancelled),
+            ("i1".to_owned(), RunFinishReason::Completed),
+        ]
+    );
+    assert!(session.operations().queue.is_empty());
+}
+
+/// A queued send, `r2`, whose run the end of `r1` just started: the run's task is running and its
+/// start isn't written yet. Returns the send's submission id.
+async fn queued_send_starting(fixture: &mut Fixture) -> broca_protocol::SubmissionId {
+    assert!(matches!(
+        fixture.send("r1").await,
+        SendOutcome::Active { .. }
+    ));
+    let SendOutcome::Pending { submission_id, .. } = fixture.send("r2").await else {
+        panic!("a send behind a running run queues")
+    };
+    fixture.actor.run_current_to_end().await;
+    let starting = fixture.actor.run.as_ref().expect("the queued send drains");
+    assert_eq!(starting.run_id.0, "r2");
+    assert!(!run_starts(fixture).await.contains(&"r2".to_owned()));
+    submission_id
+}
+
+/// The runs whose start is written, in order.
+async fn run_starts(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .actor
+        .session
+        .open_log_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, record)| match record {
+            Record::RunStart(start) => Some(start.run_id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Serves the actor's command loop from where [`queued_send_starting`] leaves it, with `command`
+/// already waiting, until the session is idle. Returns the session.
+async fn serve_waiting(fixture: Fixture, command: LineageCmd) -> Session<&'static MemoryBackend> {
+    let Fixture {
+        actor,
+        commands,
+        receiver,
+        ..
+    } = fixture;
+    commands.send(command).unwrap();
+    let served = tokio::spawn(actor.serve(receiver));
+    tests::idle(&commands).await;
+    drop(commands);
+    served.await.unwrap()
+}
+
+/// A person withdraws a queued message just as its run starts. The loop takes no command until
+/// the run's start is written: before that the message is still in the queue, so a withdrawal
+/// would find it there and say it is withdrawn, while the starting run goes on to send it. Taken
+/// after the start, it says that the message was sent.
+#[tokio::test]
+async fn a_send_retracted_while_its_run_starts_already_started() {
+    use crate::actor::RetractOutcome;
+    let script = vec![text_step("a1", "first"), text_step("a2", "second")];
+    let mut fixture = Fixture::new(executor(script, None)).await;
+    let submission_id = queued_send_starting(&mut fixture).await;
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let retract = LineageCmd::Retract {
+        submission_id,
+        reply,
+    };
+    let session = serve_waiting(fixture, retract).await;
+    assert_eq!(answer.await.unwrap(), RetractOutcome::AlreadyStarted);
+    let run = session.operations().run.as_ref().unwrap();
+    assert_eq!(run.run_id, "r2");
+    assert_eq!(run.finished, Some(RunFinishReason::Completed));
+}
+
+/// A stop at the next step boundary reaches a run while it starts. It too waits for the run's
+/// start: a stop recorded before it names a run the session doesn't have yet, and is forgotten.
+/// The run then ends at its first boundary.
+#[tokio::test]
+async fn a_boundary_stop_of_a_starting_run_ends_it() {
+    use crate::actor::CancelOutcome;
+    let script = vec![
+        text_step("a1", "first"),
+        tests::read_step("a2"),
+        text_step("a3", "second"),
+    ];
+    let mut fixture = Fixture::new(executor(script, None)).await;
+    queued_send_starting(&mut fixture).await;
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let stop = LineageCmd::Cancel {
+        run_id: broca_protocol::RunId("r2".into()),
+        at: broca_records::record::RunCancelAt::StepBoundary,
+        reply,
+    };
+    let session = serve_waiting(fixture, stop).await;
+    assert_eq!(answer.await.unwrap(), CancelOutcome::Ack);
+    let run = session.operations().run.as_ref().unwrap();
+    assert_eq!(run.run_id, "r2");
+    assert_eq!(run.finished, Some(RunFinishReason::Cancelled));
+}

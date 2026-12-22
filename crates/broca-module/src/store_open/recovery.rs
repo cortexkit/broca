@@ -935,7 +935,7 @@ impl crate::registry::LineageRegistry {
         let started = Instant::now();
         let actor = crate::closed_view_load::startup_writer(
             Some(Pass::ResumedWriterOpens),
-            Box::pin(self.actor_for_mode(key, None, None, true)),
+            Box::pin(self.actor_for_mode(key, None, None, true, None)),
         )
         .await;
         waits.writer_open = started.elapsed();

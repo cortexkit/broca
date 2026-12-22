@@ -33,6 +33,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(super) async fn collect_on_exit(&mut self, exit: &Exit) {
         if self.collect_due
             && !matches!(exit, Exit::Stop | Exit::Expired(_) | Exit::Cut(_))
+            && !self.session.poisoned()
             && !self.created_and_untouched()
         {
             self.collect_unreferenced().await;

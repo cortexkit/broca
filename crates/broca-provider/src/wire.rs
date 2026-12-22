@@ -81,14 +81,60 @@ pub enum CacheLifetime {
     Implicit,
 }
 
-/// Project the frozen request's lifetime without changing its provider hints.
+/// The `retention` a cache policy freezes to ask Moonshot's paid API (Kimi) for its one-hour
+/// prompt cache. Also the wire value of `prompt_cache_options.ttl`.
+pub const MOONSHOT_HOUR_RETENTION: &str = "1h";
+
+/// How long Moonshot keeps a prefix written under [`MOONSHOT_HOUR_RETENTION`], from the request
+/// that last wrote or read it.
+pub const MOONSHOT_HOUR_MS: u64 = 3_600_000;
+
+/// Whether Moonshot's paid API serves a route: the one API that takes a prompt-cache lifetime.
+///
+/// `moonshot` is the catalog's answer that Moonshot serves the route at all, which a run freezes
+/// as [`FrozenRenderConfig::moonshot_schema_types`]. `base_url` then tells the paid API from the
+/// Kimi coding plan (`api.kimi.ai/coding`, `api.kimi.com/coding`). The plan accepts the lifetime
+/// and ignores it, so nothing may ask the plan for an hour or report one. The host decides, not
+/// the provider id: a user can add either API as a provider under any id.
+pub fn is_moonshot_paid_api(moonshot: bool, base_url: Option<&str>) -> bool {
+    moonshot
+        && base_url
+            .and_then(|base_url| url::Url::parse(base_url).ok())
+            .is_some_and(|url| {
+                matches!(
+                    url.host_str().map(|host| host.trim_end_matches('.')),
+                    Some("api.moonshot.ai" | "api.moonshot.cn")
+                )
+            })
+}
+
+/// Whether `policy` asks Moonshot's paid API for its one-hour prompt cache. `paid_api` is
+/// [`is_moonshot_paid_api`] for the run's route. The same retention on any other route is no such
+/// request.
+pub(crate) fn asks_moonshot_hour(policy: Option<&CachePolicy>, paid_api: bool) -> bool {
+    paid_api
+        && matches!(
+            policy.map(|policy| &policy.class),
+            Some(CacheClass::Hints {
+                retention: Some(retention),
+                ..
+            }) if retention == MOONSHOT_HOUR_RETENTION
+        )
+}
+
+/// Project the frozen request's lifetime without changing its provider hints. `paid_api` is
+/// [`is_moonshot_paid_api`] for the route the run froze.
 pub fn cache_lifetime(
     policy: Option<&CachePolicy>,
     family: WireFamilyId,
     provider: &str,
+    paid_api: bool,
 ) -> Option<CacheLifetime> {
     if policy.is_some_and(|policy| policy.version != 1) {
         return None;
+    }
+    if asks_moonshot_hour(policy, paid_api) {
+        return Some(CacheLifetime::Explicit(MOONSHOT_HOUR_MS));
     }
     match policy.map(|policy| &policy.class) {
         // Disabling explicit cache does not prove either a zero lifetime or implicit caching.
@@ -386,7 +432,8 @@ pub struct FrozenRenderConfig {
     /// `crate::tool_schema_enum_types`). Moonshot's API refuses a tool schema with a typeless
     /// `enum`, so this is set at admission on routes it serves. Only the request body changes;
     /// the stored tools keep their declared schemas. Older frozen configs omit this flag and
-    /// keep their prior bytes.
+    /// keep their prior bytes. With `base_url` it also tells whether Moonshot's paid API serves
+    /// the run (see [`is_moonshot_paid_api`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub moonshot_schema_types: bool,
     /// Whether rendered tool schemas lose every `pattern` keyword (see
@@ -532,6 +579,30 @@ pub struct RefusalFallbackConfig {
 }
 
 impl FrozenRenderConfig {
+    /// Whether Moonshot's paid API serves the run (see [`is_moonshot_paid_api`]).
+    pub fn on_moonshot_paid_api(&self) -> bool {
+        is_moonshot_paid_api(self.moonshot_schema_types, self.base_url.as_deref())
+    }
+
+    /// Whether the run asks for, and so gets, Moonshot's one-hour prompt cache.
+    pub(crate) fn asks_moonshot_hour(&self) -> bool {
+        asks_moonshot_hour(self.cache.as_ref(), self.on_moonshot_paid_api())
+    }
+
+    /// Freeze a new run's cache policy. Call it once the route is decided.
+    ///
+    /// Moonshot's one-hour policy is kept only where Moonshot's paid API serves the run. Anywhere
+    /// else, the Kimi coding plan included, the run freezes no policy at all, so it sends neither
+    /// the lifetime nor the policy's cache key to a provider that may refuse a request member it
+    /// doesn't know. The two can disagree when a session changes model and keeps the policy its
+    /// last run froze, or when the catalog refreshes between choosing the policy and resolving the
+    /// route. A resumed run never comes here: it keeps what it recorded.
+    pub fn freeze_cache_policy(&mut self, policy: Option<CachePolicy>) {
+        let foreign_hour =
+            !self.on_moonshot_paid_api() && asks_moonshot_hour(policy.as_ref(), true);
+        self.cache = policy.filter(|_| !foreign_hour);
+    }
+
     /// A refusal fallback can have tighter limits than the run but never looser ones.
     pub fn bound_fallback_limits(&mut self, cap: Option<u32>, window: Option<u64>) {
         let bound = |target: &mut RefusalFallbackConfig| {
@@ -1510,7 +1581,7 @@ mod tests {
                         },
                     };
                     assert_eq!(
-                        cache_lifetime(Some(&policy), family, "anthropic"),
+                        cache_lifetime(Some(&policy), family, "anthropic", false),
                         Some(Explicit(expected))
                     );
                 }
@@ -1530,23 +1601,100 @@ mod tests {
                         retention: retention.map(str::to_owned),
                     },
                 };
-                assert_eq!(cache_lifetime(Some(&policy), family, "openai"), expected);
                 assert_eq!(
-                    cache_lifetime(Some(&policy), family, "gateway"),
+                    cache_lifetime(Some(&policy), family, "openai", false),
+                    expected
+                );
+                assert_eq!(
+                    cache_lifetime(Some(&policy), family, "gateway", false),
                     Some(Implicit)
                 );
             }
         }
         for family in [OpenAiResponsesChatgpt, Gemini, GoogleCodeAssist] {
-            assert_eq!(cache_lifetime(None, family, "synthetic"), Some(Implicit));
+            assert_eq!(
+                cache_lifetime(None, family, "synthetic", false),
+                Some(Implicit)
+            );
         }
         let none = CachePolicy {
             version: 1,
             class: CacheClass::None,
         };
-        assert_eq!(cache_lifetime(Some(&none), Gemini, "google"), None);
-        assert_eq!(cache_lifetime(None, AnthropicMessages, "anthropic"), None);
-        assert_eq!(cache_lifetime(None, BedrockConverse, "bedrock"), None);
+        assert_eq!(cache_lifetime(Some(&none), Gemini, "google", false), None);
+        assert_eq!(
+            cache_lifetime(None, AnthropicMessages, "anthropic", false),
+            None
+        );
+        assert_eq!(
+            cache_lifetime(None, BedrockConverse, "bedrock", false),
+            None
+        );
+    }
+
+    /// The paid API is recognised by its two hosts, and only on a route the catalog says Moonshot
+    /// serves. The coding plan's hosts, lookalikes and gateways are not it.
+    #[test]
+    fn only_moonshots_paid_hosts_are_its_paid_api() {
+        for base_url in [
+            "https://api.moonshot.ai/v1",
+            "https://api.moonshot.cn/v1",
+            "https://API.MOONSHOT.AI:443/v1/",
+        ] {
+            assert!(is_moonshot_paid_api(true, Some(base_url)), "{base_url}");
+            assert!(!is_moonshot_paid_api(false, Some(base_url)), "{base_url}");
+        }
+        for base_url in [
+            "https://api.kimi.ai/coding/v1",
+            "https://api.kimi.com/coding/v1",
+            "https://api.moonshot.ai.example.test/v1",
+            "https://api.moonshot.ai@example.test/v1",
+            "https://gateway.example.test/api.moonshot.ai/v1",
+            "api.moonshot.ai",
+            "",
+        ] {
+            assert!(!is_moonshot_paid_api(true, Some(base_url)), "{base_url}");
+        }
+        assert!(!is_moonshot_paid_api(true, None));
+    }
+
+    /// Kimi keeps a prefix for an hour only when the run froze the one-hour retention and
+    /// Moonshot's paid API serves it, under any provider id. Everything else keeps the provider's
+    /// own caching.
+    #[test]
+    fn the_paid_moonshot_api_with_the_hour_retention_lives_one_hour() {
+        use CacheLifetime::{Explicit, Implicit};
+        let hints = |retention: Option<&str>| CachePolicy {
+            version: 1,
+            class: CacheClass::Hints {
+                cache_key: "synthetic".into(),
+                retention: retention.map(str::to_owned),
+            },
+        };
+        let hour = hints(Some(MOONSHOT_HOUR_RETENTION));
+        let chat = WireFamilyId::OpenAiChat;
+        for provider in ["moonshotai", "moonshotai-cn", "my-kimi"] {
+            assert_eq!(
+                cache_lifetime(Some(&hour), chat, provider, true),
+                Some(Explicit(3_600_000))
+            );
+            for other in [None, Some(&hints(None)), Some(&hints(Some("24h")))] {
+                assert_eq!(cache_lifetime(other, chat, provider, true), Some(Implicit));
+            }
+        }
+        for provider in ["kimi-code-plan-global", "my-kimi-plan", "reseller"] {
+            assert_eq!(
+                cache_lifetime(Some(&hour), chat, provider, false),
+                Some(Implicit)
+            );
+        }
+        assert_eq!(cache_lifetime(Some(&hour), chat, "openai", false), None);
+        let mut future = hour;
+        future.version = 2;
+        assert_eq!(
+            cache_lifetime(Some(&future), chat, "moonshotai", true),
+            None
+        );
     }
 
     #[test]

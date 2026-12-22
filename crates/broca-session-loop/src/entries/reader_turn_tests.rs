@@ -156,7 +156,7 @@ fn with_display(
 }
 
 #[tokio::test]
-async fn reader_turn_closure_with_and_without_a_seal() {
+async fn writer_turn_closure_with_and_without_a_seal() {
     for (with_fact, routed) in [(false, false), (true, false), (true, true)] {
         for seal in [false, true] {
             let backend = MemoryBackend::default();
@@ -243,7 +243,7 @@ async fn reader_turn_closure_with_and_without_a_seal() {
                 );
             }
             let turn = newest_turn(&session.conversation).unwrap();
-            let [sent, repeat, reader_closed] = turn.calls.as_slice() else {
+            let [sent, repeat, closed] = turn.calls.as_slice() else {
                 panic!("{turn:?}")
             };
             assert_eq!(sent.call_key, "dispatch");
@@ -260,11 +260,15 @@ async fn reader_turn_closure_with_and_without_a_seal() {
                 repeat.finished_at_ms, None,
                 "an old unanswered finish stays hidden"
             );
-            assert_eq!(reader_closed.finished_at_ms, None);
-            assert_eq!(reader_closed.unanswered, Some(Unanswered::Interrupted));
+            assert_eq!(closed.finished_at_ms, None);
+            assert_eq!(closed.unanswered, Some(Unanswered::Interrupted));
             assert_eq!(
-                reader_closed.display_fact, None,
-                "the reader never creates a fact"
+                closed.display_fact.as_deref(),
+                Some(&CallDisplayFact {
+                    finished_at_ms: Some(51),
+                    outcome: Some("interrupted".into()),
+                    output_bytes: Some(16),
+                })
             );
             if with_fact {
                 assert_eq!(sent.unanswered, routed.then_some(Unanswered::Interrupted));
@@ -286,14 +290,15 @@ async fn reader_turn_closure_with_and_without_a_seal() {
                     })
                 );
             } else {
-                assert_eq!(
-                    sent.unanswered,
-                    Some(Unanswered::Denied),
-                    "the old assignment is unchanged"
-                );
-                assert_eq!(repeat.unanswered, None);
-                assert!(turn.calls.iter().all(|call| call.display_fact.is_none()));
+                // This turn has a new fact, so even legacy times are assigned by copy.
+                // The old outcomes themselves do not gain any display facts.
+                assert_eq!(sent.unanswered, None);
+                assert_eq!(repeat.unanswered, Some(Unanswered::Denied));
+                assert_eq!(sent.display_fact, None);
+                assert_eq!(repeat.display_fact, None);
             }
+            let watermark = if with_fact { 1001 } else { 52 };
+            assert_eq!(session.operations.activity_watermark_ms, Some(watermark));
             let end = Record::RunEnd(RunEnd {
                 run_id: "r".into(),
                 reason: broca_protocol::RunFinishReason::Cancelled,
@@ -315,10 +320,7 @@ async fn reader_turn_closure_with_and_without_a_seal() {
                 expected.calls[0].unanswered = Some(Unanswered::Cancelled);
             }
             assert_eq!(newest_turn(&session.conversation), Some(expected));
-            assert_eq!(
-                session.operations.activity_watermark_ms,
-                with_fact.then_some(1000)
-            );
+            assert_eq!(session.operations.activity_watermark_ms, Some(watermark));
         }
     }
 }

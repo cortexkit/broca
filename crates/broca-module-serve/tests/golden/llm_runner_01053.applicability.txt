@@ -1,0 +1,4 @@
+PASS call_outcomes_members_and_order
+PASS call_outcomes_nothing_else_moves
+PASS call_outcomes_never_withdrawn
+PASS call_outcomes_survives_restart
