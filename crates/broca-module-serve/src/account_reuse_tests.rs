@@ -356,6 +356,53 @@ async fn routing_silence_reuses_the_only_listed_account() {
     }
 }
 
+/// A run that started on one account and was moved off it at that account's usage limit ended
+/// on the account routing moved it to. When routing gives no answer for the next send, "the
+/// previous account" is the one the run was moved to: the one it started on is still full.
+#[ignore = "with routing silent, the next send goes back to the full account the previous run was moved off"]
+#[tokio::test]
+async fn routing_silence_reuses_the_account_the_previous_run_was_moved_to() {
+    let mut rig = ReuseRig::new("reuse-after-a-move", true).await;
+    rig.first_run().await;
+    // Fold a run that began on the other listed account and moved to this one mid-run.
+    let start = rig.session.operations.run.as_ref().unwrap().start.clone();
+    let mut start = start.unwrap();
+    start.run_id = "moved-run".into();
+    let moved_to = start.auth_selection.clone().unwrap();
+    let mut started_on = moved_to.clone();
+    started_on["credential_id"] = json!(OTHER);
+    started_on["resolved_credential_id"] = json!(OTHER);
+    started_on["account_ref"] = json!("personal-account");
+    start.auth_selection = Some(started_on);
+    let moved = broca_session_store::record::AuthRefrozen {
+        run_id: start.run_id.clone(),
+        ts_ms: None,
+        auth_selection: moved_to,
+    };
+    let end = RunEnd {
+        run_id: start.run_id.clone(),
+        reason: RunFinishReason::Completed,
+        usage: None,
+        ts_ms: None,
+        retries_used: 0,
+        interrupt_reason: None,
+        error: None,
+    };
+    rig.session
+        .append(
+            &[
+                Record::RunStart(Box::new(start)),
+                Record::AuthRefrozen(moved),
+                Record::RunEnd(end),
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+    rig.router.answer(RoutingAnswer::Silent);
+    rig.reused("after-the-move", false).await;
+}
+
 #[tokio::test]
 async fn routing_silence_refuses_without_a_usable_previous_account() {
     for case in [
