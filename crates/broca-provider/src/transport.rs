@@ -117,6 +117,7 @@ mod retention_tests;
 mod refusal_fallback_tests;
 
 mod account_identity;
+mod attempt_observation;
 #[path = "transport_websocket.rs"]
 mod responses_websocket;
 use account_identity::{
@@ -557,6 +558,7 @@ struct AttemptTrace {
     cache_evidence: Option<Box<Value>>,
     attempt_hook: Option<Arc<dyn broca_core::run::AttemptHook>>,
     response_evidence: Option<crate::normalize::SharedResponseEvidence>,
+    settled_tier_observation: Option<Box<broca_protocol::AttemptTierObservation>>,
     stopped_model: Option<String>,
     stream_usage: StreamUsage,
     vendor_request_id: Option<String>,
@@ -666,37 +668,6 @@ impl AttemptTrace {
         Ok(())
     }
 
-    async fn settle_send(
-        &mut self,
-        digest: &RequestDigest,
-        outcome: AttemptOutcome,
-        billing_outcome: Option<BillingAttemptOutcome>,
-    ) -> Result<(), ProviderError> {
-        if let (Some(hook), Some(id)) = (&self.attempt_hook, self.attempt_id.take()) {
-            let billing_outcome = billing_outcome.unwrap_or_else(|| match outcome {
-                AttemptOutcome::SocketSilent => BillingAttemptOutcome::IdleTimeout,
-                // Unfamiliar attempt outcomes remain unknown for billing.
-                _ => serde_json::from_value(serde_json::Value::String(outcome.as_str().into()))
-                    .unwrap_or_default(),
-            });
-            hook.finished(
-                id,
-                self.clone()
-                    .into_attempt(self.attempt_ordinal as usize, digest, outcome),
-                billing_outcome,
-                Some(response_envelope(
-                    self.response_evidence
-                        .as_ref()
-                        .map(|evidence| std::mem::take(&mut *evidence.lock().unwrap()))
-                        .unwrap_or_default(),
-                    self.vendor_request_id.take(),
-                )),
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
     fn socket_age_ms(&self) -> Option<u64> {
         self.socket_age
             .map(|age| (age + self.elapsed_since_send().unwrap_or_default()).as_millis() as u64)
@@ -734,6 +705,7 @@ impl AttemptTrace {
             }
         }
         let stopped_usage = self.stopped_usage(&outcome);
+        let tier_observation = self.take_tier_observation();
         ModelAttempt {
             attempt: attempt as u32,
             request_body_len: request.len,
@@ -759,6 +731,7 @@ impl AttemptTrace {
             credential_refresh: self.credential_refresh.map(Box::new),
             served_account_ref: self.served_account_ref,
             account_observation: Box::new(self.account_observation),
+            tier_observation,
             stopped_usage,
         }
     }

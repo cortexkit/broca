@@ -412,6 +412,7 @@ mod tests {
             served_account_ref: None,
             stopped_usage: None,
             account_observation: Default::default(),
+            tier_observation: None,
         }
     }
 

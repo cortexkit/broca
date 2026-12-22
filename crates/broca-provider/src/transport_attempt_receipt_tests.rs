@@ -61,10 +61,12 @@ async fn failed_attempt_receipt_precedes_billing_and_is_not_serialized() {
     let server = ScriptedServer::start(vec![ScriptResponse::Http {
         status: 400,
         headers: vec![],
-        body: b"bad request",
+        body: br#"{"error":{"message":"bad request"},"service_tier":"Receipt-Tier","speed":"Receipt-Speed"}"#,
     }])
     .await;
-    let provider = retry_test_provider(&server, 0);
+    let mut frozen = openai_chat_frozen_config("test-model");
+    frozen.base_url = Some(server.url.clone());
+    let provider = LiveProvider::new(OpenAiChat, frozen, AuthHandle::None);
     let hook = Arc::new(TestAttemptHook::new(server.order.clone()));
     let mut stream = broca_core::Provider::step_with_runtime(
         &provider,
@@ -80,11 +82,24 @@ async fn failed_attempt_receipt_precedes_billing_and_is_not_serialized() {
         },
     )
     .await;
-    while stream.recv().await.is_some() {}
+    let mut events = Vec::new();
+    while let Some(event) = stream.recv().await {
+        events.push(event);
+    }
     let settled = hook.finished.lock().unwrap();
     assert_eq!(settled.len(), 1);
     let attempt = &settled[0].1;
     assert_eq!(attempt.outcome, AttemptOutcome::HttpError);
+    let tier = attempt.tier_observation.as_deref().unwrap();
+    assert_eq!(tier.service_tier_used.as_deref(), Some("Receipt-Tier"));
+    assert_eq!(tier.speed_used.as_deref(), Some("Receipt-Speed"));
+    let published = attempt_records(&events);
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].tier_observation.as_deref(), Some(tier));
+    let responses = hook.responses.lock().unwrap();
+    let envelope = responses[0].as_ref().unwrap();
+    assert_eq!(envelope.service_tier_used, tier.service_tier_used);
+    assert_eq!(envelope.speed_used, tier.speed_used);
     assert!(
         attempt.account_observation.failure_received_at_ms.is_some(),
         "billing settlement must already receive the original failure timestamp"

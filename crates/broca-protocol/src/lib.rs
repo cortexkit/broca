@@ -101,8 +101,8 @@ pub use error::{
 pub use ids::{BatchId, MessageId, RunId, StepId, StreamGen, SubmissionId, ToolCallId};
 pub use provider::{
     AttemptAccountLimit, AttemptAccountObservation, AttemptModelRetired, AttemptOutcome,
-    CredentialRefresh, InputTransformation, ModelAttempt, NormalizedEvent, ProviderControl,
-    RATELIMIT_UNIFIED_HEADER_PREFIX,
+    AttemptTierObservation, CredentialRefresh, InputTransformation, ModelAttempt, NormalizedEvent,
+    ProviderControl, RATELIMIT_UNIFIED_HEADER_PREFIX,
 };
 pub use request::{
     AuthRequest, BudgetConfig, BudgetKind, BudgetNudge, CacheTail, CallOptions, Delivery,

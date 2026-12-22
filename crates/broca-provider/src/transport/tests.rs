@@ -2065,8 +2065,8 @@ async fn chatgpt_response_deadline_http_errors_still_retry() {
 
 /// Make one test provider's retry waits virtual: they return at once and count as elapsed
 /// retry time. Returns the waits the step asked for, in order.
-fn use_virtual_retry_waits(
-    provider: &mut LiveProvider<RetryTestFamily>,
+fn use_virtual_retry_waits<F: WireFamily + 'static>(
+    provider: &mut LiveProvider<F>,
 ) -> Arc<Mutex<Vec<Duration>>> {
     let waits = Arc::new(Mutex::new(Vec::new()));
     provider.retry_clock = super::RetryClock {
@@ -5683,10 +5683,19 @@ async fn assert_streaming_attempt_handover(target: Option<broca_protocol::ModelH
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let request = read_http_request(&mut socket).await;
+        let chunk = concat!(
+            r#"data: {"id":"synthetic","service_tier":"Seal-Tier","speed":"Seal-Speed","#,
+            r#""choices":[{"index":0,"delta":{"content":"hello"}}]}"#,
+            "\n\n",
+        );
         socket
             .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
-                  Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                    Transfer-Encoding: chunked\r\n\r\n{:X}\r\n{chunk}\r\n",
+                    chunk.len(),
+                )
+                .as_bytes(),
             )
             .await
             .unwrap();
@@ -5695,26 +5704,24 @@ async fn assert_streaming_attempt_handover(target: Option<broca_protocol::ModelH
         // The response stays open, as a model still generating keeps it.
         std::future::pending::<()>().await;
     });
-    let provider = match &target {
-        Some(target) => {
-            let mut frozen = openai_chat_frozen_config("source-model");
-            frozen.base_url = Some(format!("http://{address}"));
-            let mut fallback = openai_chat_frozen_config("fallback-wire-model");
-            fallback.base_url = Some(format!("http://{address}/fallback"));
-            frozen.refusal_fallback = Some(Box::new(crate::wire::RefusalFallbackConfig {
-                model: target.clone(),
-                context_limit: None,
-                frozen: fallback,
-            }));
-            let provider = LiveProvider::new(RetryTestFamily::new(0), frozen, AuthHandle::None);
-            broca_core::Provider::set_step_route(
-                &provider,
-                broca_core::refusal_fallback::StepRoute::Fallback,
-            );
-            provider
-        }
-        None => retry_test_provider_at(format!("http://{address}")),
-    };
+    let mut frozen = openai_chat_frozen_config("source-model");
+    frozen.base_url = Some(format!("http://{address}"));
+    if let Some(target) = &target {
+        let mut fallback = openai_chat_frozen_config("fallback-wire-model");
+        fallback.base_url = Some(format!("http://{address}/fallback"));
+        frozen.refusal_fallback = Some(Box::new(crate::wire::RefusalFallbackConfig {
+            model: target.clone(),
+            context_limit: None,
+            frozen: fallback,
+        }));
+    }
+    let provider = LiveProvider::new(OpenAiChat, frozen, AuthHandle::None);
+    if target.is_some() {
+        broca_core::Provider::set_step_route(
+            &provider,
+            broca_core::refusal_fallback::StepRoute::Fallback,
+        );
+    }
     let seal = broca_core::ShutdownSeal::default();
     let mut rx = broca_core::Provider::step_with_shutdown_seal(
         &provider,
@@ -5727,11 +5734,23 @@ async fn assert_streaming_attempt_handover(target: Option<broca_protocol::ModelH
     .await;
     let (headers, body) = sent_rx.await.unwrap();
     let path = if target.is_some() {
-        "POST /fallback/retry HTTP/1.1"
+        "POST /fallback/chat/completions HTTP/1.1"
     } else {
-        "POST /retry HTTP/1.1"
+        "POST /chat/completions HTTP/1.1"
     };
     assert_eq!(headers.lines().next(), Some(path));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                rx.recv().await.expect("stream stays open before sealing"),
+                NormalizedEvent::Display(DisplayEvent::TextDelta { .. })
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the response is observed before sealing");
     assert!(
         seal.seal_and_wait(Duration::from_secs(10)).await,
         "the transport hands its attempt over"
@@ -5741,6 +5760,9 @@ async fn assert_streaming_attempt_handover(target: Option<broca_protocol::ModelH
     assert_eq!(sealed.routed_model, target);
     assert_eq!(sealed.attempt.outcome, AttemptOutcome::SealedInFlight);
     assert_eq!(sealed.attempt.attempt, 0);
+    let tier = sealed.attempt.tier_observation.unwrap();
+    assert_eq!(tier.service_tier_used.as_deref(), Some("Seal-Tier"));
+    assert_eq!(tier.speed_used.as_deref(), Some("Seal-Speed"));
     assert_eq!(
         sealed.attempt.request_body_sha256,
         broca_core::render::request_digest_hex(&body)

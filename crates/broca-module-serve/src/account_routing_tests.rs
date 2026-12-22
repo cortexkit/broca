@@ -2652,6 +2652,7 @@ fn attempt(http_status: Option<u16>, mut observation: AttemptAccountObservation)
         served_account_ref: None,
         stopped_usage: None,
         account_observation: Box::new(observation),
+        tier_observation: None,
     }
 }
 

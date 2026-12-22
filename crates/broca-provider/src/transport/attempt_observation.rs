@@ -1,0 +1,54 @@
+use super::{
+    response_envelope, AttemptOutcome, AttemptTrace, BillingAttemptOutcome, RequestDigest,
+};
+use broca_protocol::{AttemptTierObservation, ProviderError};
+
+impl AttemptTrace {
+    pub(super) async fn settle_send(
+        &mut self,
+        digest: &RequestDigest,
+        outcome: AttemptOutcome,
+        billing_outcome: Option<BillingAttemptOutcome>,
+    ) -> Result<(), ProviderError> {
+        if let (Some(hook), Some(id)) = (&self.attempt_hook, self.attempt_id.take()) {
+            let billing_outcome = billing_outcome.unwrap_or_else(|| match outcome {
+                AttemptOutcome::SocketSilent => BillingAttemptOutcome::IdleTimeout,
+                // Unfamiliar attempt outcomes remain unknown for billing.
+                _ => serde_json::from_value(serde_json::Value::String(outcome.as_str().into()))
+                    .unwrap_or_default(),
+            });
+            let attempt = self
+                .clone()
+                .into_attempt(self.attempt_ordinal as usize, digest, outcome);
+            // Settlement drains the response evidence before the transport publishes its attempt.
+            self.settled_tier_observation
+                .clone_from(&attempt.tier_observation);
+            hook.finished(
+                id,
+                attempt,
+                billing_outcome,
+                Some(response_envelope(
+                    self.response_evidence
+                        .as_ref()
+                        .map(|evidence| std::mem::take(&mut *evidence.lock().unwrap()))
+                        .unwrap_or_default(),
+                    self.vendor_request_id.take(),
+                )),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_tier_observation(&mut self) -> Option<Box<AttemptTierObservation>> {
+        self.settled_tier_observation.take().or_else(|| {
+            let evidence = self.response_evidence.as_ref()?.lock().unwrap();
+            (evidence.service_tier_used.is_some() || evidence.speed_used.is_some()).then(|| {
+                Box::new(AttemptTierObservation {
+                    service_tier_used: evidence.service_tier_used.clone(),
+                    speed_used: evidence.speed_used.clone(),
+                })
+            })
+        })
+    }
+}
