@@ -1077,7 +1077,7 @@ where
     if let Some(error) = seams.pause_for_auth_at_start.clone() {
         return sign_in_at_start(writer, parts, seams, &admission, None, error).await;
     }
-    let compaction = compaction_ctx(writer, parts, &admission, seams, false).await?;
+    let compaction = compaction_ctx(writer, parts, &admission, seams, false, None).await?;
     let finished = match resolution {
         Resolution::Idle(reason) => finish_idle(writer, seams, &admission, reason).await,
         Resolution::Interrupted(_) => close_interrupted(writer, seams, &admission, None).await,

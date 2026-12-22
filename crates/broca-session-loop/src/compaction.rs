@@ -59,10 +59,16 @@ pub struct Ctx {
 /// `admission`'s made it, rebuilt from that run's start, which the session's id lookup finds
 /// sealed or open; `None` in place of the context when that run started outside the current
 /// compaction contract. A run the fold names but the session can't find is damage.
+///
+/// That run may have moved to another account after its start, so the account comes from
+/// `previous`, read before this run's start replaced it in the fold. Without it, as when this
+/// run is resumed after a restart, the account is unknown and the ride names no account change:
+/// one that didn't happen would have the provider rewrite a prompt whose cache still lives.
 pub async fn earlier_context<W: Writer>(
     writer: &W,
     admission: &Admission,
     parts: &dyn crate::parts::Parts,
+    previous: Option<&EndedOn>,
 ) -> Result<Option<(String, Option<v2::conditions::SendContext>)>, LoopError> {
     let Some(run) = writer
         .operations()
@@ -82,8 +88,39 @@ pub async fn earlier_context<W: Writer>(
         return Ok(Some((run, None)));
     }
     let earlier = crate::run::admission_of_start(&start, parts)?;
-    let context = send_context(&earlier);
+    let mut context = send_context(&earlier);
+    context.account = previous
+        .filter(|previous| previous.run == run)
+        .and_then(|previous| previous.account.clone());
     Ok(Some((run, Some(context))))
+}
+
+/// The account a session's latest run last sent on, by the label a compaction call names it by.
+pub struct EndedOn {
+    run: String,
+    /// `None` when the account is one the calls don't name (see
+    /// [`broca_core::compaction::view::selection_account_label`]).
+    account: Option<String>,
+}
+
+impl EndedOn {
+    /// The session's latest run, moves to another account included. `None` before any run.
+    pub fn of(operations: &Operations) -> Option<Self> {
+        let run = operations.run.as_ref()?;
+        let selection = run.refrozen_auth.as_ref().or_else(|| {
+            run.start
+                .as_ref()
+                .and_then(|start| start.auth_selection.as_ref())
+        });
+        Some(Self {
+            run: run.run_id.clone(),
+            account: selection
+                .and_then(|selection| serde_json::from_value(selection.clone()).ok())
+                .and_then(|selection| {
+                    broca_core::compaction::view::selection_account_label(&selection)
+                }),
+        })
+    }
 }
 
 /// Compaction state is rebuilt from the open log's records (see
