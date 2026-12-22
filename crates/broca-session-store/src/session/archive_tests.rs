@@ -16,6 +16,7 @@ use crate::record::{Assistant, EntryFacts, Input, Placement, Record, ToolReply};
 mod batches;
 mod calls;
 mod imports;
+mod sealing;
 
 cipher_tests!(
     a_start_is_stored_and_reads_back_cold,

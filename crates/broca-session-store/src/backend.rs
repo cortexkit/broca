@@ -349,6 +349,10 @@ pub struct MemoryBackend {
     crash_after: Mutex<Option<usize>>,
     /// Mutations left before exactly one of them fails. Tests only.
     fail_at: Mutex<Option<usize>>,
+    /// The next head write lands, and its caller gets an error. Tests only.
+    head_reply_lost: std::sync::atomic::AtomicBool,
+    /// Requiring any reader feature fails. Tests only.
+    features_refused: std::sync::atomic::AtomicBool,
     /// How many objects were fetched (`get_object`, or a range by `get_object_range`), found or
     /// not. Tests only.
     object_reads: std::sync::atomic::AtomicUsize,
@@ -429,6 +433,20 @@ impl MemoryBackend {
     /// other. Tests only.
     pub fn fail_once(&self, mutations: usize) {
         *self.fail_at.lock().unwrap() = Some(mutations);
+    }
+
+    /// Makes the next head write land but answer with an error, as when its reply is lost. Tests
+    /// only.
+    pub fn lose_head_reply(&self) {
+        self.head_reply_lost
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Makes the backend refuse, or accept again, to name the reader features a record needs.
+    /// Tests only.
+    pub fn refuse_features(&self, refuse: bool) {
+        self.features_refused
+            .store(refuse, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn mutate(&self) -> Result<(), BackendError> {
@@ -553,6 +571,12 @@ impl MemoryBackend {
 
 impl SessionBackend for MemoryBackend {
     fn require_features(&self, _features: &[&str]) -> Result<(), BackendError> {
+        if self
+            .features_refused
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(BackendError::Io(io::Error::other("features refused")));
+        }
         Ok(())
     }
     async fn read_head(&self, s: &SessionAddr) -> Result<Option<(Vec<u8>, Version)>, BackendError> {
@@ -575,6 +599,12 @@ impl SessionBackend for MemoryBackend {
             return Err(BackendError::Fenced);
         }
         session.head = Some((head.to_vec(), next));
+        if self
+            .head_reply_lost
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(BackendError::Io(io::Error::other("the reply was lost")));
+        }
         Ok(next)
     }
 

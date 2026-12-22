@@ -1167,6 +1167,10 @@ impl<B: SessionBackend> Session<B> {
         store_features::reject_imported_displays(records)?;
         if source == AppendSource::Caller {
             self.check_archive_append(records)?;
+        } else {
+            // The head already needs the feature; a store copied to another state root can lack
+            // it there.
+            self.require_record_feature(SEALED_IMPORT_FEATURE).await?;
         }
         self.fence_routing_admission_records(records).await?;
         if records
