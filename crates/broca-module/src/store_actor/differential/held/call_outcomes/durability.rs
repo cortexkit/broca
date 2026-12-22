@@ -3,7 +3,6 @@
 
 use super::one_barrier::{step_count, Direct};
 use super::*;
-use crate::store_reads::StoreReadOutcome;
 use broca_session_store::session::SessionError;
 
 /// A run whose fast call answered 20 ms past `T` while its slow call runs on, with its
@@ -73,10 +72,10 @@ async fn an_end_is_stored_before_it_is_told() {
     live.told(&[left.calls[1].clone(), left.calls[0].clone()], &left);
 }
 
-/// The write of a call's answer fails once. Nobody hears of the end, the session's memory, which
-/// already had it, serves nobody and takes no more writes, and storage still shows the call
-/// running beside its answered sibling. The session is opened again; that closes the call as
-/// interrupted, which is an end of its own, told once.
+/// The write of a call's answer fails once. Nobody hears of the end. The session's memory, which
+/// already had it, serves nobody: the actor stops by itself, and the session it held takes no
+/// more writes. Storage still shows the call running beside its answered sibling. The session is
+/// opened again; that closes the call as interrupted, which is an end of its own, told once.
 #[tokio::test]
 async fn an_end_whose_write_failed_is_never_told_or_served() {
     let (mut run, mut live, before) = one_call_answered().await;
@@ -87,15 +86,8 @@ async fn an_end_whose_write_failed_is_never_told_or_served() {
     run.backend.fail_once(0);
     run.script().at(40);
     run.script().let_answer("slow");
-    super::super::super::super::tests::idle(&run.commands).await;
-    assert!(
-        matches!(
-            run.page().await,
-            StoreReadOutcome::Refused(crate::serve::ServeError::Open(message, _))
-                if message.starts_with("session_needs_recovery:")
-        ),
-        "the open session's memory has an end its storage doesn't"
-    );
+    // Nobody asks the actor to stop: it hands back the session it held on its own.
+    let mut session = (&mut run.served).await.unwrap();
     assert_eq!(
         run.writes.lock().unwrap().len(),
         writes,
@@ -105,9 +97,6 @@ async fn an_end_whose_write_failed_is_never_told_or_served() {
     live.settled().await;
     live.told(&before.calls[1..], &before);
 
-    // The actor stops, and hands back the session it held.
-    run.commands = Direct::nobody(run.backend);
-    let mut session = (&mut run.served).await.unwrap();
     assert!(session.poisoned());
     assert!(matches!(
         session
@@ -126,6 +115,7 @@ async fn an_end_whose_write_failed_is_never_told_or_served() {
     drop(session);
     assert_eq!(run.stored_in(run.backend).await, (before.clone(), 21));
 
+    run.commands = Direct::nobody(run.backend);
     run.script().at(90);
     run.open_again(resume_from).await;
     let mut live = run.live();

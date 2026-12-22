@@ -591,12 +591,12 @@ impl FrozenRenderConfig {
 
     /// Freeze a new run's cache policy. Call it once the route is decided.
     ///
-    /// Moonshot's one-hour policy is kept only where Moonshot's paid API serves the run; anywhere
-    /// else, the Kimi coding plan included, the run freezes no policy at all, so it sends neither the lifetime nor the policy's cache
-    /// key to a provider that may refuse a request member it doesn't know. The two can disagree
-    /// when a session changes model and keeps the policy its last run froze, or when the catalog
-    /// refreshes between choosing the policy and resolving the route. A resumed run never comes
-    /// here: it keeps what it recorded.
+    /// Moonshot's one-hour policy is kept only where Moonshot's paid API serves the run. Anywhere
+    /// else, the Kimi coding plan included, the run freezes no policy at all, so it sends neither
+    /// the lifetime nor the policy's cache key to a provider that may refuse a request member it
+    /// doesn't know. The two can disagree when a session changes model and keeps the policy its
+    /// last run froze, or when the catalog refreshes between choosing the policy and resolving the
+    /// route. A resumed run never comes here: it keeps what it recorded.
     pub fn freeze_cache_policy(&mut self, policy: Option<CachePolicy>) {
         let foreign_hour =
             !self.on_moonshot_paid_api() && asks_moonshot_hour(policy.as_ref(), true);
