@@ -2532,13 +2532,14 @@ where
             fallback_opts.as_ref(),
             overflowed,
         );
+        let blocked = fallback_send::blocked(seams, admission).await;
         let mut route = mid_run::first_route(
             writer,
             parts,
             &seams.bind,
             seams.provider,
             mid_run::FirstRoute {
-                blocked: &fallback_send::blocked(seams, admission).await,
+                blocked: &blocked,
                 cut_step: durable_media_step
                     .filter(|_| (next_boundary || replaying_spend_limit) && call_ready),
                 step: step_id,
@@ -2611,6 +2612,7 @@ where
                     mid_run::AppliedStepRoute {
                         route: &mut route,
                         step: step_id,
+                        blocked: &blocked,
                         overflowed,
                         fallback: &mut fallback_opts,
                         shown_tags: &mut shown_tags,

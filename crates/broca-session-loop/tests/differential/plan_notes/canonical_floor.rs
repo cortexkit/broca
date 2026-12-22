@@ -46,10 +46,10 @@ async fn an_applied_tool_reorder_keeps_signed_thinking_but_a_definition_edit_cut
         replay_script.tools = reordered.clone();
         let resumed = new_source(&replay_script, Some(after.cut(before_attempt)), replay_script.steps.clone()).await;
         assert_eq!(body(&wire, &resumed.outcome.requests[0]), expected);
-        let stored = historical::session_at(&after.records).await;
+        let stored = Box::pin(historical::session_at(&after.records)).await;
         let records = stored.open_log_records().await.unwrap();
         let parts = MemoryParts { parts: after.parts.clone() };
-        let rebuilt = broca_session_loop::recorded_request::rebuild(&stored, &records, &parts, &bind(), "r3", Some(1), broca_session_loop::recorded_request::Through::Request).await.unwrap();
+        let rebuilt = Box::pin(broca_session_loop::recorded_request::rebuild(&stored, &records, &parts, &bind(), "r3", Some(1), broca_session_loop::recorded_request::Through::Request)).await.unwrap();
         assert_eq!(body(&wire, &rebuilt.opts), expected);
         let mut changed = reordered;
         changed[0].description = "Search by path and content".into();

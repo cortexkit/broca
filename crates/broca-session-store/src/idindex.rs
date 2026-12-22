@@ -1061,6 +1061,21 @@ impl OpenIds {
         }
     }
 
+    /// The nearest run start before `seq` among the records held here, with its seq.
+    pub(crate) fn held_run_start_before(
+        &self,
+        seq: u64,
+    ) -> Option<(u64, &crate::record::RunStart)> {
+        self.0
+            .held
+            .range(..seq)
+            .rev()
+            .find_map(|(at, record)| match record {
+                Record::RunStart(start) => Some((*at, &**start)),
+                _ => None,
+            })
+    }
+
     /// Every record filed under the hash of `id` as a `kind`, in seq order, with where it is.
     /// Another id with the same hash finds the same records, so the caller checks each one names
     /// `id` ([`names`]).

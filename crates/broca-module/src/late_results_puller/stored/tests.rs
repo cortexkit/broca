@@ -36,11 +36,11 @@ fn fixture(held: bool) -> (StoredLineage, RegistrationRow, LateEntry) {
         ));
     }
     (
-        StoredLineage::Readable {
+        StoredLineage::from(HeldCallRecords {
             records,
             run: None,
             foreign: Vec::new(),
-        },
+        }),
         RegistrationRow {
             call: LateResultRegistration {
                 lineage: "lineage".into(),
@@ -79,10 +79,10 @@ fn an_intent_waits_until_its_store_held_record_is_durable() {
 #[test]
 fn a_store_cancel_settles_without_delivery_before_the_run_ends() {
     let (mut view, row, entry) = fixture(true);
-    let StoredLineage::Readable { records, .. } = &mut view else {
+    let StoredLineage::Readable(held) = &mut view else {
         unreachable!()
     };
-    records.push((
+    Arc::get_mut(held).unwrap().records.push((
         3,
         Record::CancelRequest(CancelRequest {
             run_id: "run".into(),

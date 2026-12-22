@@ -236,7 +236,6 @@ fn walk(
                     call_index,
                     batch_end_seq,
                     ordinal: ordinal.saturating_sub(1),
-                    after_batch: Vec::new(),
                 });
             }
         }

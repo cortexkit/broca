@@ -96,6 +96,6 @@ async fn choose_before_apply<W: Writer, P: Provider>(
             &before, provider, at.step, allowed, at.blocked, &prompt, clock,
         )
     }?;
-    route.refresh_legacy_resend(writer, provider, at.applied_eligibility);
+    route.refresh_legacy_resend(writer, provider, at.applied_eligibility, at.blocked);
     Ok(route)
 }

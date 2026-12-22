@@ -68,7 +68,7 @@ async fn an_end_is_stored_before_it_is_told() {
             ended("fast", 20, "ok", 5, None)
         ]
     );
-    assert_eq!(updated, 41);
+    assert_eq!(updated, 40);
     live.told(&[left.calls[1].clone(), left.calls[0].clone()], &left);
 }
 
