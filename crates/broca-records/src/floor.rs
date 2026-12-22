@@ -114,6 +114,9 @@ pub const LOGICAL_SERVICE_TIER_FEATURE: &str = "record-fields/v15";
 /// used (`RunConfig.trust_id`), or a queued send that ended undelivered in the same record as its
 /// run's error (`Retraction.ended`). A reader that drops the id can continue a run whose list is no
 /// longer trusted, and one that skips the end reports the send as retracted.
+///
+/// The saved model list raises the name too, in the state root's floor, before its copy first
+/// holds a trust id: a reader that drops that id can use a list that is no longer trusted.
 pub const CATALOG_TRUST_FEATURE: &str = "record-fields/v16";
 
 /// Feature names this build accepts from session logs, store cuts and session moves. A name
