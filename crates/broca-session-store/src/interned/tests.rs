@@ -140,6 +140,7 @@ fn the_interner_keeps_only_what_records_hold() {
         let mut record = Record::TurnFacts(Arc::new(TurnFacts {
             ordinal: n,
             calls: vec![crate::record::CallFacts {
+                display_fact: None,
                 tool_call_id: broca_protocol::ids::ToolCallId(format!("c{n}")),
                 call_key: format!("k{n}"),
                 schema_pin: None,

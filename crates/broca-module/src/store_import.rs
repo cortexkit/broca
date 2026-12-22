@@ -1052,6 +1052,7 @@ pub(crate) fn seed_with_source_map(
                         carrier: Some(call.carrier.as_str().into()),
                         dispatched_to: None,
                         tool_route: None,
+                        display_fact: None,
                         dispatched_at_ms: call.started_at,
                         finished_at_ms: call.finished_at,
                         unanswered: call

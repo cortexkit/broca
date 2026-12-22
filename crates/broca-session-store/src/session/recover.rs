@@ -482,6 +482,8 @@ impl<B: SessionBackend> Session<B> {
                             )
                         };
                     closing_ledger.push(Record::ToolOutcome(ToolOutcome {
+                        display_fact: None,
+                        activity_watermark_ms: None,
                         yielded_by: None,
                         unsent_intent_key: None,
                         run_id: run_id.to_owned(),

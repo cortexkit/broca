@@ -766,6 +766,8 @@ fn tool_step(run: &str, step: u64, ordinal: &mut u64) -> Vec<Vec<Record>> {
         ],
         vec![
             Record::ToolOutcome(ToolOutcome {
+                display_fact: None,
+                activity_watermark_ms: None,
                 yielded_by: None,
                 unsent_intent_key: None,
                 run_id: run.into(),

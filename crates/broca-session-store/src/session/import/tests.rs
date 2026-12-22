@@ -466,6 +466,7 @@ fn turn_facts_attach_to_their_message(cipher: Cipher) {
         let turn = TurnFacts {
             ordinal: 1,
             calls: vec![CallFacts {
+                display_fact: None,
                 tool_call_id: broca_protocol::ids::ToolCallId("c1".into()),
                 call_key: "msg_a/c1".into(),
                 schema_pin: None,

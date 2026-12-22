@@ -2042,6 +2042,8 @@ async fn a_deletion_withdraws_the_calls_a_provider_still_holds_first() {
     let outcome = |id: &str, outcome: CallOutcome| {
         Record::ToolOutcome(ToolOutcome {
             yielded_by: None,
+            display_fact: None,
+            activity_watermark_ms: None,
             unsent_intent_key: None,
             run_id: "r1".into(),
             batch_id: "b".into(),

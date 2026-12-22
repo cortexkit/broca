@@ -1430,6 +1430,7 @@ pub fn turn_facts(ordinal: u64, assistant: &Message, events: &[CallEvent]) -> Tu
                 finished_at_ms: slot.finished,
                 unanswered: slot.unanswered,
                 tool_route: slot.tool_route,
+                display_fact: None,
             })
         })
         .collect();

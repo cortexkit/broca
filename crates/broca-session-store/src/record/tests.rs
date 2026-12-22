@@ -358,6 +358,8 @@ fn one_of_each() -> Vec<Record> {
             wake_at_ms: None,
         }),
         Record::ToolOutcome(ToolOutcome {
+            display_fact: None,
+            activity_watermark_ms: None,
             yielded_by: None,
             unsent_intent_key: None,
             run_id: "run-1".into(),

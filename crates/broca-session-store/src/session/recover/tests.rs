@@ -214,6 +214,8 @@ fn answered_in(run: &str, id: &str, batch_id: &str) -> [Record; 2] {
             media: Vec::new(),
         }),
         Record::ToolOutcome(ToolOutcome {
+            display_fact: None,
+            activity_watermark_ms: None,
             yielded_by: None,
             unsent_intent_key: None,
             run_id: run.into(),
