@@ -151,6 +151,7 @@ fn legacy_turn_facts() -> TurnFacts {
             finished_at_ms: None,
             unanswered: Some(Unanswered::Interrupted),
             tool_route: None,
+            display_fact: None,
         }],
     }
 }

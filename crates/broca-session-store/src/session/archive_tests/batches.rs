@@ -125,6 +125,7 @@ fn a_last_call_without_an_outcome_is_refused_and_one_with_a_reason_accepted(ciph
                 finished_at_ms: None,
                 unanswered: Some(Unanswered::Interrupted),
                 tool_route: None,
+                display_fact: None,
             }],
         };
         let end = one.records.len() - 1;

@@ -123,6 +123,7 @@ fn fact(id: &str, key: &str, unanswered: Option<Unanswered>) -> CallFacts {
         finished_at_ms: Some(1200),
         unanswered,
         tool_route: None,
+        display_fact: None,
     }
 }
 

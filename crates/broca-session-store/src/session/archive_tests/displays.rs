@@ -50,6 +50,7 @@ fn call_facts(id: &str, unanswered: Option<Unanswered>) -> CallFacts {
         finished_at_ms: None,
         unanswered,
         tool_route: None,
+        display_fact: None,
     }
 }
 

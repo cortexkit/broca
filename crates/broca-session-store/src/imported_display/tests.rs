@@ -59,6 +59,7 @@ fn turn() -> TurnFacts {
         finished_at_ms: None,
         unanswered,
         tool_route: None,
+        display_fact: None,
     };
     TurnFacts {
         ordinal: 2,
