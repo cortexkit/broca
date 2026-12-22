@@ -111,19 +111,26 @@ impl<B: SessionBackend> Session<B> {
         if run.finished.is_none() || operations.run_going {
             return Err(refused("the seeded run hasn't finished"));
         }
-        if run.paused.is_some()
-            || run.open_batch.is_some()
-            || !run.pending_steers.is_empty()
-            || !run.unknown.is_empty()
-            || !operations.queue.is_empty()
-            || operations.ordered_next.is_some()
-        {
+        if self.work_waits() {
             return Err(refused("work is still waiting to run or be placed"));
         }
         if self.conversation.open_tool_turn().is_some() {
             return Err(refused("a tool turn is open"));
         }
         Ok(run.run_id.clone())
+    }
+
+    /// Whether the session still owes work after its last run: something to run, to answer or to
+    /// place.
+    pub(in crate::session) fn work_waits(&self) -> bool {
+        let operations = &self.operations;
+        let of_run = operations.run.as_ref().is_some_and(|run| {
+            run.paused.is_some()
+                || run.open_batch.is_some()
+                || !run.pending_steers.is_empty()
+                || !run.unknown.is_empty()
+        });
+        of_run || !operations.queue.is_empty() || operations.ordered_next.is_some()
     }
 }
 

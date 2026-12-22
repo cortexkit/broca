@@ -86,7 +86,15 @@ impl Pinned {
             .as_ref()
             .and_then(|root| root.last_ordinal);
         if sealed.is_none_or(|last| last < part.through.ordinal) {
-            return Err(PartError::Missing);
+            // An older copy of the session doesn't hold the part's end yet. In a session whose
+            // history was cut back, a record it already gave a seq to was dropped, and that seq
+            // is never given again.
+            let dropped = head.history_version > 0 && names.seq < head.next_seq;
+            return Err(if dropped {
+                PartError::Mismatch
+            } else {
+                PartError::Missing
+            });
         }
         let kept = Kept::default();
         let place = Place {
