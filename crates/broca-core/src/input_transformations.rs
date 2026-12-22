@@ -52,9 +52,39 @@ impl TransformationReading {
     }
 }
 
-/// Count and warn about every entry of an attempt's `input_transformations`, whatever its reason.
+/// The reason Anthropic gives for dropping signed thinking that another account's requests made.
+/// Every chat that moves to another account keeps such blocks in its history until a compaction
+/// view removes them, so they are expected and say nothing about the conversation.
+const OTHER_ACCOUNT: &str = "end_user_binding_mismatch";
+
+/// The [`OTHER_ACCOUNT`] entries last logged for each session, hashed. A dropped block stays in
+/// the history, so Anthropic lists it again on every later step.
+static LOGGED: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether `reasons` differ from the ones last logged for `session`, which they then replace.
+fn news(session: &str, reasons: &[String]) -> bool {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    // Forgetting a session costs one repeated line, so the map is emptied rather than aged.
+    const SESSIONS: usize = 4_096;
+    let mut hasher = DefaultHasher::new();
+    reasons.hash(&mut hasher);
+    let hash = hasher.finish();
+    let mut logged = LOGGED.lock().unwrap_or_else(|error| error.into_inner());
+    if logged.get(session) == Some(&hash) {
+        return false;
+    }
+    if logged.len() >= SESSIONS {
+        logged.clear();
+    }
+    logged.insert(session.to_owned(), hash);
+    true
+}
+
+/// Count every entry of an attempt's `input_transformations`, whatever its reason, and log them.
 /// A provider can silently drop mismatched signed thinking instead of refusing the request, so
-/// the log line and counter expose that loss.
+/// the log line and counter expose that loss. Entries that only show a move to another account
+/// ([`OTHER_ACCOUNT`]) are no warning, and aren't logged again until they change.
 pub fn report_input_transformations(
     session: &BindIdentity,
     run_id: &RunId,
@@ -106,6 +136,22 @@ pub fn report_input_transformations_filtered(
         })
         .collect();
     if reasons.is_empty() {
+        return;
+    }
+    if entries
+        .iter()
+        .all(|entry| entry.reason.as_deref() == Some(OTHER_ACCOUNT))
+    {
+        if news(&session.session, &reasons) {
+            tracing::info!(
+                target: "provider",
+                session = %session.session,
+                run_id = %run_id.0,
+                step = step_id.0,
+                count = reasons.len(),
+                "the provider leaves out signed thinking that another account made"
+            );
+        }
         return;
     }
     tracing::warn!(
@@ -173,6 +219,70 @@ pub(crate) mod tests {
         assert_eq!(
             TransformationReading::of(&transformation_attempt(None, false)),
             TransformationReading::Absent
+        );
+    }
+
+    /// After a move to another account, Anthropic lists the earlier account's blocks on every
+    /// step. One line tells it, another follows when the list changes, and an entry with another
+    /// reason still warns each time.
+    #[tokio::test]
+    async fn blocks_of_another_account_are_logged_once_until_they_change() {
+        let bind = |session: &str| BindIdentity {
+            project_root: "/synthetic".into(),
+            harness: "h".into(),
+            session: session.into(),
+        };
+        let dropped = |reason: &str, count: usize| {
+            let entries = (0..count).map(|at| broca_protocol::InputTransformation {
+                kind: Some("thinking_dropped".into()),
+                id: None,
+                action: None,
+                reason: Some(reason.into()),
+                path: Some(format!("messages.{at}.content.0")),
+            });
+            transformation_attempt(Some(entries.collect()), false)
+        };
+        let before = input_transformations_reported();
+        let ((), logs) = broca_test_support::capture_logs(async {
+            for (session, step, reason, count) in [
+                ("moved", 1, OTHER_ACCOUNT, 2),
+                ("moved", 2, OTHER_ACCOUNT, 2),
+                ("other", 1, OTHER_ACCOUNT, 2),
+                ("moved", 3, OTHER_ACCOUNT, 1),
+                ("moved", 4, "prefix_mismatch", 1),
+                ("moved", 5, "prefix_mismatch", 1),
+            ] {
+                report_input_transformations(
+                    &bind(session),
+                    &RunId("run".into()),
+                    StepId(step),
+                    &dropped(reason, count),
+                );
+            }
+        })
+        .await;
+        let lines: Vec<_> = logs
+            .iter()
+            .filter(|event| event.target == "provider")
+            .map(|event| {
+                let field = |name| event.fields[name].as_str();
+                (event.level, field("session"), field("step"))
+            })
+            .collect();
+        use tracing::Level;
+        assert_eq!(
+            lines,
+            [
+                (Level::INFO, "moved", "1"),
+                (Level::INFO, "other", "1"),
+                (Level::INFO, "moved", "3"),
+                (Level::WARN, "moved", "4"),
+                (Level::WARN, "moved", "5"),
+            ]
+        );
+        assert!(
+            input_transformations_reported() >= before + 9,
+            "every entry still counts"
         );
     }
 }
