@@ -826,13 +826,11 @@ async fn finished_calls_show_their_end_while_a_slower_call_runs(cipher: Cipher) 
     .await;
     assert_eq!(side.updated().await, 0);
 
-    // A call's answer is stored just before its end, at the same time, so an end moves the head
-    // one past its own time.
     let say = ended("say", 20, "error", 8, None);
     script.at(20);
     script.let_answer("say");
     live.ends(1).await;
-    assert_eq!(side.updated().await, 21);
+    assert_eq!(side.updated().await, 20);
     let shown = side
         .shows(
             "`say` failed",
@@ -847,8 +845,8 @@ async fn finished_calls_show_their_end_while_a_slower_call_runs(cipher: Cipher) 
     live.ends(2).await;
     assert_eq!(
         side.updated().await,
-        22,
-        "a second end in the same millisecond still moves the head"
+        20,
+        "ends in one millisecond share its time"
     );
     let shown = side
         .shows(
@@ -867,7 +865,7 @@ async fn finished_calls_show_their_end_while_a_slower_call_runs(cipher: Cipher) 
     broca_test_support::wait_for("every answer is in", reached.notified(), String::new).await;
     live.ends(3).await;
     let shown = side.shows("the batch waits to close", &all, false).await;
-    assert_eq!(side.updated().await, 41);
+    assert_eq!(side.updated().await, 40);
     live.told(&[say.clone(), fast.clone(), slow.clone()], &shown);
 
     close.notify_one();
