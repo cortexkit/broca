@@ -5,10 +5,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
 import unittest
+import urllib.request
+from unittest import mock
 import zipfile
 
 import yaml
@@ -18,6 +23,9 @@ WORKFLOWS = ROOT / '.github/workflows'
 RELEASE_BUILD = './.github/workflows/release-build.yml'
 VERSION = '1.2.3'
 TAG = f'v{VERSION}'
+DOCS_URL = 'https://docs.cortexkit.io/broca/'
+# A published (non-draft, non-prerelease) release older than VERSION.
+EARLIER_RELEASE = {'tag_name': 'v1.2.2', 'draft': False, 'prerelease': False}
 TARGETS = {
     'darwin-arm64': 'aarch64-apple-darwin',
     'linux-x64': 'x86_64-unknown-linux-gnu',
@@ -39,6 +47,20 @@ SECRETS = {
 }
 SIGNING_SECRETS = {name: '${{ secrets.' + name + ' }}' for name in SECRETS}
 MODULE_PAGE = 'module-broca.md'
+# The first paragraph of the fixture docs page has two sentences; only the first belongs
+# in the release text.
+PAGE_FIRST_SENTENCE = 'The Model Runner connects your Fonsos to AI models.'
+FIXTURE_PAGE = f'# Model Runner\n\n{PAGE_FIRST_SENTENCE} It keeps a log of each session.\n'
+SHARED_TEXT = (
+    f'{PAGE_FIRST_SENTENCE}\n'
+    '\n'
+    "CortexKit installs this for you: run `ck setup`, or `ck upgrade` if you already have it. "
+    "You don't need to download the files below.\n"
+    '\n'
+    'This is an alpha version. It needs CortexKit 2.3.4 or newer.\n'
+    '\n'
+    f'[What it does and how to set it up]({DOCS_URL})\n'
+)
 BINARIES = ('ck-broca', 'broca-session')
 NOTICES = 'THIRD-PARTY-NOTICES.md'
 NOTICES_ACTION = ('cortexkit/commons/.github/actions/third-party-notices'
@@ -217,31 +239,92 @@ class ReleaseSteps(unittest.TestCase):
         self.root = Path(tmp.name)
         for name in ('scripts/release/github-assets.sh', 'scripts/release/macos-sign-notarize.sh',
                      'scripts/release/wait-workflow.sh', 'scripts/release/release.py',
+                     'scripts/release/release_text.py',
                      'scripts/release/build-binaries.sh', 'scripts/release/check-glibc-floor.sh',
                      'scripts/lib/exit-guard.sh'):
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, self.root / name)
         self.notes = self.root / '.cortexkit/release-notes' / (TAG + '.md')
         self.notes.parent.mkdir(parents=True)
-        self.notes.write_text('Curated notes.\n')
+        self.notes.write_text('- Fixed a crash.\n- Added a tool.\n')
         self.page = self.root / 'docs/module/broca.md'
         self.page.parent.mkdir(parents=True)
-        self.page.write_text('# Model Runner\n\nFixture page.\n')
+        self.page.write_text(FIXTURE_PAGE)
         manifest = json.loads((ROOT / 'release-manifest.json').read_text())
         (self.root / 'release-manifest.json').write_text(json.dumps({**manifest, 'requires_core': '2.3.4'}))
         self.bin = self.root / 'bin'
         self.bin.mkdir()
+        # Keep `python3` calls inside the shell scripts on this test's interpreter even when
+        # the suite is started directly with python3.11 on a Mac whose python3 is older.
+        python_shim = self.bin / 'python3'
+        python_shim.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+        python_shim.chmod(0o755)
+
+        # Child Python processes must never open a real socket or sleep through retries.
+        # urllib is answered from DOCS_STATUS and every URL it asks for is logged.
+        guard_dir = self.root / 'py-guard'
+        guard_dir.mkdir()
+        (guard_dir / 'sitecustomize.py').write_text('''
+import io
+import os
+import socket
+import time
+import urllib.error
+import urllib.request
+
+def _no_network(*args, **kwargs):
+    raise OSError('network access is forbidden in release tests')
+
+socket.create_connection = _no_network
+socket.socket.connect = _no_network
+socket.socket.connect_ex = _no_network
+time.sleep = lambda *args, **kwargs: None
+
+def _fake_urlopen(request, *args, **kwargs):
+    url = request.full_url if isinstance(request, urllib.request.Request) else request
+    with open(os.environ['DOCS_LOG'], 'a', encoding='utf-8') as log:
+        log.write(url + '\\n')
+    status = int(os.environ.get('DOCS_STATUS', '200'))
+    if status == 200:
+        class Reply:
+            status = 200
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+        return Reply()
+    raise urllib.error.HTTPError(url, status, 'fixture', {}, io.BytesIO())
+
+urllib.request.urlopen = _fake_urlopen
+''')
+        self.docs_log = self.root / 'docs-log'
+        pythonpath = str(guard_dir) + (os.pathsep + os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else '')
         self.calls = self.root / 'calls'
         self.env = {name: value for name, value in os.environ.items() if name not in SECRETS}
-        self.env.update(PATH=f'{self.bin}:{os.environ["PATH"]}', CALLS=str(self.calls), TAG=TAG,
+        self.env.update(PATH=f'{self.bin}:{os.environ["PATH"]}', PYTHONPATH=pythonpath,
+                        PYTHONDONTWRITEBYTECODE='1', DOCS_LOG=str(self.docs_log), DOCS_STATUS='200',
+                        RELEASES=json.dumps([[EARLIER_RELEASE]]),
+                        CALLS=str(self.calls), TAG=TAG,
                         GITHUB_REPOSITORY='cortexkit/broca', GITHUB_OUTPUT=str(self.root / 'output'), RELEASE_ID='42',
                         RUNNER_TEMP=str(self.root))
+
+        # This process opens no sockets either.
+        def forbid_network(*args, **kwargs):
+            raise AssertionError('test opened the network')
+        for owner, attr in ((socket, 'create_connection'), (socket.socket, 'connect'),
+                            (socket.socket, 'connect_ex'), (urllib.request, 'urlopen')):
+            patcher = mock.patch.object(owner, attr, forbid_network)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
         self.stub('gh', '''
 if args[:3] == ['api', '--paginate', '--slurp']:
-    print('[[]]')
+    print(os.environ['RELEASES'])
 elif args[:2] == ['release', 'create']:
     assert args[2] == os.environ['TAG'] and '--verify-tag' in args and '--draft' in args
-    assert pathlib.Path(args[args.index('--notes-file') + 1]).read_text().startswith('Curated notes.')
+    assert '--generate-notes' not in args
+    assert args[args.index('--title') + 1].strip()
+    pathlib.Path(args[args.index('--notes-file') + 1]).read_text()
 elif args[:2] == ['release', 'view']:
     print(42)
 elif args[:2] == ['release', 'upload']:
@@ -299,7 +382,7 @@ with open(os.environ['CALLS'], 'a') as log:
         with zipfile.ZipFile(archive) as bundle:
             self.assertEqual(bundle.namelist(), [executable_name(binary, platform), NOTICES])
             self.assertEqual(bundle.read(NOTICES).decode(), f'Fixture notices for {binary}.\n')
-        run = subprocess.run(['python3', 'scripts/release/release.py', 'check-archive', str(archive)],
+        run = subprocess.run([sys.executable, 'scripts/release/release.py', 'check-archive', str(archive)],
                              cwd=self.root, text=True, capture_output=True, timeout=20)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
@@ -317,7 +400,12 @@ with open(os.environ['CALLS'], 'a') as log:
         inventory = [{'id': idx, 'name': name, 'state': 'uploaded'} for idx, name in enumerate(names, 100)]
         (self.root / 'fixture-inventory.json').write_text(json.dumps(inventory))
 
+    def assert_no_draft_created(self):
+        self.assertNotIn(['release', 'create'], [call[:2] for call in self.events('gh')])
+        self.assertFalse((self.root / 'output').exists())
+
     def test_draft_refuses_missing_or_blank_notes_before_github(self):
+        # Default RELEASES has an earlier published release, so notes are required here.
         for content in (None, ' \n'):
             with self.subTest(content=content):
                 if content is None:
@@ -327,7 +415,7 @@ with open(os.environ['CALLS'], 'a') as log:
                 run = self.run_step('github-assets', 'draft')
                 self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertIn('missing or empty release notes', run.stderr)
-        self.assertEqual(self.events('gh'), [])
+                self.assert_no_draft_created()
 
     def test_draft_refuses_a_windows_manifest_other_than_complete_before_github(self):
         for windows in ({'status': 'release incomplete', 'native_suite_passed': False},
@@ -377,6 +465,62 @@ with open(os.environ['CALLS'], 'a') as log:
         self.assertEqual([cmd[:2] for cmd in self.events('gh')],
                          [['api', '--paginate'], ['release', 'create'], ['release', 'view']])
 
+    def draft_create_call(self):
+        create, = [call for call in self.events('gh') if call[:2] == ['release', 'create']]
+        title = create[create.index('--title') + 1]
+        notes_file = create[create.index('--notes-file') + 1]
+        self.assertEqual(notes_file, 'release-text/text.md')
+        return title, (self.root / notes_file).read_text(encoding='utf-8'), create
+
+    def test_first_release_title_and_text_without_whats_new(self):
+        self.notes.unlink()
+        run = self.run_step('github-assets', 'draft', RELEASES='[[]]')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        title, text, create = self.draft_create_call()
+        self.assertEqual(title, 'Model Runner (Broca) 1.2.3')
+        self.assertEqual(text, SHARED_TEXT)
+        self.assertNotIn("What's new", text)
+        self.assertNotIn('--generate-notes', create)
+        # The docs address is checked only when publishing, never at draft time.
+        self.assertFalse(self.docs_log.exists())
+
+    def test_later_release_text_ends_with_whats_new_lines(self):
+        self.notes.write_text('- Fixed a crash.\n- Added a tool.\n')
+        run = self.run_step('github-assets', 'draft')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        title, text, _ = self.draft_create_call()
+        self.assertEqual(title, 'Model Runner (Broca) 1.2.3')
+        self.assertEqual(text, SHARED_TEXT + "\n## What's new\n\n- Fixed a crash.\n- Added a tool.\n")
+
+    def test_later_release_missing_notes_file_is_refused(self):
+        self.notes.unlink()
+        run = self.run_step('github-assets', 'draft')
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('missing or empty release notes', run.stderr)
+        self.assert_no_draft_created()
+
+    def test_first_release_with_a_notes_file_is_refused(self):
+        for releases in (
+                '[[]]',
+                json.dumps([[{'tag_name': 'v1.2.2', 'draft': True, 'prerelease': False}]]),
+                json.dumps([[{'tag_name': 'v1.2.2', 'draft': False, 'prerelease': True}]])):
+            with self.subTest(releases=releases):
+                run = self.run_step('github-assets', 'draft', RELEASES=releases)
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn('must not exist for the first public release', run.stderr)
+                self.assert_no_draft_created()
+        # Drafts and prereleases don't count as published: without a notes file this is
+        # still the first public release and drafts fine, without What's new.
+        releases = json.dumps([[
+            {'tag_name': 'v1.2.0', 'draft': True, 'prerelease': False},
+            {'tag_name': 'v1.2.1', 'draft': False, 'prerelease': True},
+        ]])
+        self.notes.unlink()
+        run = self.run_step('github-assets', 'draft', RELEASES=releases)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        _, text, _ = self.draft_create_call()
+        self.assertEqual(text, SHARED_TEXT)
+
     def test_draft_refuses_a_missing_or_blank_module_page_before_github(self):
         for content in (None, ' \n'):
             with self.subTest(content=content):
@@ -418,15 +562,23 @@ with open(os.environ['CALLS'], 'a') as log:
         self.prepare_assets()
         assets = self.root / 'assets'
         shutil.copy2(self.root / 'release-manifest.json', assets)
-        helper = ['python3', 'scripts/release/release.py']
+        helper = [sys.executable, 'scripts/release/release.py']
         page = subprocess.run([*helper, 'module-page', 'docs/module/broca.md', 'assets'], cwd=self.root,
-                              text=True, capture_output=True, timeout=20)
+                              env=self.env, text=True, capture_output=True, timeout=20)
         self.assertEqual(page.returncode, 0, page.stdout + page.stderr)
         (assets / MODULE_PAGE).write_text('# Model Runner\n\nEdited after hashing.\n')
         run = subprocess.run([*helper, 'check-assets', 'assets'], cwd=self.root, text=True,
                              capture_output=True, timeout=20)
         self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn(f'{MODULE_PAGE} checksum mismatch', run.stderr)
+
+    def stub_publish_git(self):
+        self.stub('git', '''
+if args[0] == 'rev-parse':
+    print('verified-commit')
+elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
+    sys.exit(f'unexpected git call: {args}')
+''')
 
     def test_all_23_assets_are_downloaded_before_publish(self):
         self.prepare_assets()
@@ -436,12 +588,7 @@ with open(os.environ['CALLS'], 'a') as log:
         self.assertEqual(calls[0][:2], ['release', 'upload'])
         self.assertEqual(len([call for call in calls if call[:2] == ['api', '-H']]), 23)
         self.assertNotIn('PATCH', [arg for call in calls for arg in call])
-        self.stub('git', '''
-if args[0] == 'rev-parse':
-    print('verified-commit')
-elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
-    sys.exit(f'unexpected git call: {args}')
-''')
+        self.stub_publish_git()
         run = self.run_step('github-assets', 'publish')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(self.events('gh')[-1][:3], ['api', '--method', 'PATCH'])
@@ -564,6 +711,51 @@ print(hashlib.sha256(pathlib.Path(args[0]).read_bytes()).hexdigest() + '  ' + ar
         self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('assets changed after verification', run.stderr)
         self.assertNotIn('PATCH', [arg for call in self.events('gh') for arg in call])
+
+    def test_publish_refuses_a_docs_address_that_does_not_answer_200(self):
+        self.prepare_assets()
+        verify = self.run_step('github-assets', 'verify')
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        self.stub_publish_git()
+        for status in ('404', '503'):
+            with self.subTest(status=status):
+                run = self.run_step('github-assets', 'publish', DOCS_STATUS=status)
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn(f'answers {status}, not 200', run.stderr)
+                self.assertNotIn('PATCH', [arg for call in self.events('gh') for arg in call])
+        self.assertEqual(set(self.docs_log.read_text().splitlines()), {DOCS_URL})
+        # Control: once the same address answers 200, the verified draft publishes.
+        run = self.run_step('github-assets', 'publish', DOCS_STATUS='200')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(self.events('gh')[-1][:3], ['api', '--method', 'PATCH'])
+
+    def test_no_test_opens_the_network(self):
+        # In this process, sockets and urllib fail before any syscall.
+        with self.assertRaisesRegex(AssertionError, 'test opened the network'):
+            socket.create_connection(('docs.cortexkit.io', 443), timeout=1)
+        with socket.socket() as sock, self.assertRaisesRegex(AssertionError, 'test opened the network'):
+            sock.connect(('127.0.0.1', 9))
+        with self.assertRaisesRegex(AssertionError, 'test opened the network'):
+            urllib.request.urlopen(DOCS_URL, timeout=1)
+        # In every child Python process (sitecustomize on PYTHONPATH), sockets fail too.
+        child = subprocess.run(
+            [sys.executable, '-c', "import socket; socket.create_connection(('127.0.0.1', 9), timeout=1)"],
+            env=self.env, text=True, capture_output=True, timeout=20)
+        self.assertNotEqual(child.returncode, 0)
+        self.assertIn('network access is forbidden in release tests', child.stderr)
+        # Full draft + verify + publish flow completes against the local mocks alone.
+        self.notes.unlink()
+        draft = self.run_step('github-assets', 'draft', RELEASES='[[]]')
+        self.assertEqual(draft.returncode, 0, draft.stdout + draft.stderr)
+        self.assertFalse(self.docs_log.exists())
+        self.prepare_assets()
+        verify = self.run_step('github-assets', 'verify')
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        self.stub_publish_git()
+        publish = self.run_step('github-assets', 'publish')
+        self.assertEqual(publish.returncode, 0, publish.stdout + publish.stderr)
+        self.assertEqual(self.docs_log.read_text().splitlines(), [DOCS_URL])
+        self.assertEqual(self.events('gh')[-1][:3], ['api', '--method', 'PATCH'])
 
     def test_each_missing_macos_credential_is_a_hard_failure(self):
         self.stub('security', 'sys.exit("must not touch a keychain without credentials")\n')

@@ -14,8 +14,15 @@ for green CI before publishing the deploy tag.
 
 ## Prepare and release a version
 
-1. Commit nonempty `.cortexkit/release-notes/vX.Y.Z.md` at the version to be
-   released. Its body is used as-is on GitHub.
+1. From the second public release on, commit a nonempty
+   `.cortexkit/release-notes/vX.Y.Z.md` at the version to be released. It holds only
+   the Markdown lines (such as bullets) for the `What's new` section of the GitHub
+   release text, not the whole text. Drafts and prereleases don't count as published:
+   until a non-draft, non-prerelease release exists, the next one is still the first
+   public release. For that first public release the file must not exist —
+   `scripts/release.sh` and the workflow refuse one. From the second release on,
+   `scripts/release.sh` and the workflow refuse a missing, uncommitted, or empty file
+   before any draft is made.
 
 2. Set `release-manifest.json`'s `requires_core` to the first compatible public
    core version (`X.Y.Z`, no `v`). The checked-in placeholder is not a version and
@@ -105,15 +112,26 @@ Both Linux targets use checksum-pinned Zig and cargo-zigbuild to build against
 glibc 2.28, the CortexKit core minimum. Before packaging, the workflow uses
 `readelf -V` to verify that neither Linux executable requires a newer glibc.
 
-The workflow first verifies the commit, tag, notes, manifest and module page and creates a
-GitHub draft. After all five builds succeed, it adds the manifest, the module page and the
-page's checksum to the build artifacts, uploads the complete asset set (23 files) to
-that draft, downloads each asset from GitHub Releases by ID, and compares the
-bytes and checksums against the uploaded files. Before the upload and after the download it
-also refuses any ZIP that does not hold exactly its executable and notices. The publish job rechecks the draft's
-asset IDs and tag before making it public. Failed builds or asset checks leave
-only a draft. Inspect the failed job and the draft before retrying; the script
-will not overwrite a draft or republish a released version.
+The workflow first verifies the commit, tag, manifest and module page, then builds the
+release title and text with `scripts/release/release_text.py` and creates a GitHub
+draft with them. The title is `Model Runner (Broca) X.Y.Z` (the heading of
+`docs/module/broca.md`, `(Broca)`, and the version without `v`). The text is the shared
+CortexKit wording: the first sentence of `docs/module/broca.md`, the install/upgrade
+note, the minimum required core version from `release-manifest.json`'s `requires_core`,
+and a link to
+<https://docs.cortexkit.io/broca/>. From the second public release on it ends with a
+`What's new` section holding `.cortexkit/release-notes/vX.Y.Z.md`, never a list of
+commits; the first public release has no `What's new` section. After all five builds
+succeed, it adds the manifest, the module page and the page's checksum to the build
+artifacts, uploads the complete asset set (23 files) to that draft, downloads each
+asset from GitHub Releases by ID, and compares the bytes and checksums against the
+uploaded files. Before the upload and after the download it also refuses any ZIP that
+does not hold exactly its executable and notices. The publish job rechecks the draft's
+asset IDs and tag and checks that <https://docs.cortexkit.io/broca/> answers HTTP 200
+before making it public. The docs check runs only when publishing, not in a rehearsal
+or dry run, so a dead docs link leaves the draft unpublished. Failed builds, asset
+checks or a dead docs link leave only a draft. Inspect the failed job and the draft
+before retrying; the script will not overwrite a draft or republish a released version.
 
 ## macOS signing
 

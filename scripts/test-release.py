@@ -108,7 +108,9 @@ else:
     sys.exit(int(os.environ.get('NEXT_EXIT', '0')))
 ''')
         self.env = {**os.environ, 'PATH': f'{bins}:{os.environ["PATH"]}', 'EVENTS': str(self.events),
-                    'CORE_ZIP': str(core), 'OPERATOR_GH_FALLBACK_PATHS': ''}
+                    'CORE_ZIP': str(core), 'OPERATOR_GH_FALLBACK_PATHS': '',
+                    # Later-release case by default: one earlier public release exists.
+                    'RELEASES': json.dumps([[{'tag_name': 'v1.2.2', 'draft': False, 'prerelease': False}]])}
 
     def stub(self, path, body):
         path.write_text('''#!/usr/bin/env python3
@@ -197,6 +199,43 @@ with open(os.environ['EVENTS'], 'a') as log:
             with self.subTest(tag=tag, draft=draft):
                 releases = [[], [{'tag_name': tag, 'draft': draft}]]
                 self.assert_refused(self.release(RELEASES=json.dumps(releases)), reason)
+        self.assertEqual(self.commands('curl'), [])
+
+    def test_first_release_with_a_notes_file_is_refused(self):
+        self.assert_refused(self.release(RELEASES='[[]]'), 'must not exist for the first public release')
+        self.assertEqual(self.commands('curl'), [])
+
+    def test_first_release_without_a_notes_file_passes(self):
+        self.repo.joinpath(NOTES).unlink()
+        self.land()
+        run = self.release(RELEASES='[[]]')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('dry run passed', run.stdout)
+
+    def test_later_release_without_a_notes_file_is_refused(self):
+        self.repo.joinpath(NOTES).unlink()
+        self.land()
+        self.assert_refused(self.release(), 'missing or empty release notes')
+        self.assertEqual(self.commands('curl'), [])
+
+    def test_drafts_and_prereleases_do_not_count_as_published(self):
+        releases = json.dumps([[
+            {'tag_name': 'v1.2.0', 'draft': True, 'prerelease': False},
+            {'tag_name': 'v1.2.1', 'draft': False, 'prerelease': True},
+        ]])
+        self.assert_refused(self.release(RELEASES=releases), 'must not exist for the first public release')
+        self.repo.joinpath(NOTES).unlink()
+        self.land()
+        run = self.release(RELEASES=releases)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('dry run passed', run.stdout)
+
+    def test_later_release_uncommitted_notes_are_refused_even_when_ignored(self):
+        self.git('rm', '-q', '--cached', NOTES)
+        self.repo.joinpath('.gitignore').write_text('/target/\n.cortexkit/release-notes/\n')
+        self.repo.joinpath(NOTES).write_text('Uncommitted notes.\n')
+        self.land()
+        self.assert_refused(self.release(), f'{NOTES} must be committed')
         self.assertEqual(self.commands('curl'), [])
 
     def test_failed_ci_refuses_before_download(self):
