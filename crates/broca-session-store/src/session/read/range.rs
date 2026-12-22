@@ -271,13 +271,19 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
     }
     /// Imported tool results can live outside their assistant's block. Keep the joined turn even
     /// when its results are beyond the selected range.
+    ///
+    /// An imported row of an archive session needs no such look: its result rows are sealed in
+    /// its own block, so a tool row after it is already its `next`, and without one its calls
+    /// were answered on the row itself or by a user row, or have a stored reason.
     pub(super) async fn join_split_turns(
         &self,
         mut entries: Vec<StoredEntry>,
     ) -> Result<Vec<StoredEntry>, SessionError> {
+        let archive = self.place.head.start.is_some();
         for index in 0..entries.len() {
             let entry = &entries[index];
             if entry.open
+                || (archive && imported(entry))
                 || entry.next.is_some()
                 || entry.ordinal >= self.window
                 || !called_tools(&entry.message)
@@ -315,6 +321,13 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
     }
 }
 
+/// Whether an import placed the entry. The facts of every other row name the run that placed it
+/// or say that a model step wrote it. A row without facts is not taken for an imported one.
+fn imported(entry: &StoredEntry) -> bool {
+    let facts = entry.state.facts.as_ref();
+    facts.is_some_and(|facts| !facts.native && facts.run_id.is_none())
+}
+
 impl<B: SessionBackend> StoredLedger<B> {
     /// Where the pinned session starts in the original conversation, as
     /// [`Session::session_start`] returns it.
@@ -330,7 +343,8 @@ impl<B: SessionBackend> StoredLedger<B> {
 
     /// Read a sealed ordinal range without loading the open log. `window` and `rules` must come
     /// from this pin's position. If a split tool turn needs the open window, the caller must use
-    /// a full view instead of treating the results as absent.
+    /// a full view instead of treating the results as absent. An imported row of an archive
+    /// session never needs it.
     pub async fn sealed_entries(
         &self,
         rules: SealedConversation,

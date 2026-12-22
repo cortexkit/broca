@@ -23,9 +23,11 @@
 
 use std::ops::Range;
 
+use broca_protocol::content::{ContentBlock, Role};
+
 use crate::codec::{ByteBuf, DecodeError, Id128, Message as _};
 use crate::frame::FrameKey;
-use crate::record::{Record, Stream};
+use crate::record::{Placement, Record, Stream};
 
 pub const SEGMENT_MAGIC: &[u8; 4] = b"BSEG";
 pub const SEGMENT_FORMAT: u8 = 1;
@@ -161,6 +163,36 @@ pub struct SegmentMeta {
 /// `EntryFacts` holds every message's; one holding none (a session from before facts) groups as
 /// before.
 pub fn groups(records: &[(u64, Record)]) -> Vec<Range<usize>> {
+    groups_joining(records, |_| false)
+}
+
+/// [`groups`] for the transcript of an archive session (one `Session::create_at_ordinal` made):
+/// an imported user row that carries results joins the group of the assistant row it answers, as
+/// an imported tool row does. Elsewhere such a row starts a group, as it always has.
+pub fn archive_groups(records: &[(u64, Record)]) -> Vec<Range<usize>> {
+    groups_joining(records, carries_imported_results)
+}
+
+/// Whether `record` is a row of an import that carries results of the calls an assistant row
+/// before it made: a tool row, or a user row with a result among its content.
+pub(crate) fn carries_imported_results(record: &Record) -> bool {
+    let Record::Input(input) = record else {
+        return false;
+    };
+    input.placement == Placement::Imported
+        && match input.message.role {
+            Role::Tool => true,
+            Role::User => input
+                .message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolResult(_))),
+            _ => false,
+        }
+}
+
+/// The groups of `records`, where an input `joins` accepts joins the group before it too.
+fn groups_joining(records: &[(u64, Record)], joins: impl Fn(&Record) -> bool) -> Vec<Range<usize>> {
     let mut out: Vec<Range<usize>> = Vec::new();
     let tracks_facts = records
         .iter()
@@ -171,7 +203,7 @@ pub fn groups(records: &[(u64, Record)]) -> Vec<Range<usize>> {
         let starts = match record {
             // An imported tool message is an input record of its own; it joins its call's
             // group, as a `ToolReply` does for a run broca made itself.
-            Record::Input(input) if input.message.role == broca_protocol::content::Role::Tool => {
+            Record::Input(input) if input.message.role == Role::Tool || joins(record) => {
                 owed += usize::from(tracks_facts);
                 false
             }
@@ -208,6 +240,32 @@ pub fn build(
     records: &[(u64, Record)],
     meta: SegmentMeta,
 ) -> Result<Vec<u8>, SegmentError> {
+    build_blocks(key, name, records, meta, groups, BLOCK_TARGET)
+}
+
+/// [`build`] for an archive session, whose transcript is grouped by [`archive_groups`].
+pub fn build_archive(
+    key: &FrameKey,
+    name: &[u8],
+    records: &[(u64, Record)],
+    meta: SegmentMeta,
+) -> Result<Vec<u8>, SegmentError> {
+    build_blocks(key, name, records, meta, archive_groups, BLOCK_TARGET)
+}
+
+/// How transcript records are split into groups: [`groups`] or [`archive_groups`].
+type Grouping = fn(&[(u64, Record)]) -> Vec<Range<usize>>;
+
+/// Builds a segment whose transcript records are grouped by `group`, closing each block at
+/// `target` encoded bytes.
+fn build_blocks(
+    key: &FrameKey,
+    name: &[u8],
+    records: &[(u64, Record)],
+    meta: SegmentMeta,
+    group: Grouping,
+    target: usize,
+) -> Result<Vec<u8>, SegmentError> {
     let first = records.first().ok_or(SegmentError::BadRecords(
         "a segment holds at least one record",
     ))?;
@@ -239,7 +297,7 @@ pub fn build(
     out.extend_from_slice(&header);
 
     let ranges = match stream {
-        Stream::Transcript => groups(records),
+        Stream::Transcript => group(records),
         Stream::Ledger => (0..records.len()).map(|i| i..i + 1).collect(),
     };
     let stored: Vec<StoredRecord> = records
@@ -296,7 +354,7 @@ pub fn build(
                 "a group of records too large for one block",
             ));
         }
-        if !block.is_empty() && block_bytes + group_bytes > BLOCK_TARGET {
+        if !block.is_empty() && block_bytes + group_bytes > target {
             flush(&mut block, &mut block_bytes, block_first, &mut out)?;
         }
         if block.is_empty() {
@@ -304,7 +362,7 @@ pub fn build(
         }
         block.extend(stored[range].iter().cloned());
         block_bytes += group_bytes;
-        if block_bytes >= BLOCK_TARGET {
+        if block_bytes >= target {
             flush(&mut block, &mut block_bytes, block_first, &mut out)?;
         }
     }
