@@ -410,6 +410,39 @@ async fn cut_summary_overflow_keeps_the_full_check() {
     assert_eq!(refusal_code(&answer).unwrap().0, "running_tool");
 }
 
+/// A generated history of messages of every kind the summary tells apart, and the ordinal its
+/// window starts at.
+fn generated(seed: usize) -> (Vec<Message>, u64) {
+    let count = 30 + seed * 7 % 160;
+    let mut messages = vec![text(Role::User, "input")];
+    while messages.len() < count {
+        match (messages.len() * 13 + seed * 7) % 19 {
+            0 | 1 => messages.push(text(Role::System, "system")),
+            2..=4 => messages.push(text(Role::User, "")),
+            5 => messages.push(signed()),
+            6 => messages.push(encrypted()),
+            7..=10 => messages.extend([
+                Message::new(Role::Assistant, vec![call("one")]),
+                Message::new(Role::Tool, vec![result("one")]),
+            ]),
+            // Results in two messages: the second call never reads as finished.
+            11 if seed % 3 == 0 => messages.extend([
+                Message::new(Role::Assistant, vec![call("one"), call("two")]),
+                Message::new(Role::Tool, vec![result("one")]),
+                Message::new(Role::Tool, vec![result("two")]),
+            ]),
+            _ => messages.push(text(Role::User, "visible")),
+        }
+    }
+    let window_start = (messages.len() - 1 - seed % 9) as u64;
+    // A seal starts the window at a message that isn't a tool result.
+    let window_start = (1..=window_start)
+        .rev()
+        .find(|ordinal| messages[*ordinal as usize - 1].role != Role::Tool)
+        .unwrap();
+    (messages, window_start)
+}
+
 /// The history read beside the actor gives the summary the actor's own read gives, from the start
 /// or continuing one, whatever the history holds.
 #[tokio::test]
@@ -417,33 +450,7 @@ async fn a_summary_built_beside_the_actor_is_the_actors_own() {
     let mut running = 0;
     for seed in 0..60usize {
         let backend: &'static MemoryBackend = Box::leak(Box::default());
-        let count = 30 + seed * 7 % 160;
-        let mut messages = vec![text(Role::User, "input")];
-        while messages.len() < count {
-            match (messages.len() * 13 + seed * 7) % 19 {
-                0 | 1 => messages.push(text(Role::System, "system")),
-                2..=4 => messages.push(text(Role::User, "")),
-                5 => messages.push(signed()),
-                6 => messages.push(encrypted()),
-                7..=10 => messages.extend([
-                    Message::new(Role::Assistant, vec![call("one")]),
-                    Message::new(Role::Tool, vec![result("one")]),
-                ]),
-                // Results in two messages: the second call never reads as finished.
-                11 if seed % 3 == 0 => messages.extend([
-                    Message::new(Role::Assistant, vec![call("one"), call("two")]),
-                    Message::new(Role::Tool, vec![result("one")]),
-                    Message::new(Role::Tool, vec![result("two")]),
-                ]),
-                _ => messages.push(text(Role::User, "visible")),
-            }
-        }
-        let window_start = (messages.len() - 1 - seed % 9) as u64;
-        // A seal starts the window at a message that isn't a tool result.
-        let window_start = (1..=window_start)
-            .rev()
-            .find(|ordinal| messages[*ordinal as usize - 1].role != Role::Tool)
-            .unwrap();
+        let (messages, window_start) = generated(seed);
         let actor = fixture_on(backend, messages, window_start, None).await;
         let before = actor.summary_before();
         let history = build::SealedHistory {
@@ -594,3 +601,6 @@ async fn cut_summary_rebuilds_after_revert_and_does_not_reuse_an_old_id() {
     let (_, answer) = compare(&mut actor, &repl, None, &view, None).await;
     assert_eq!(refusal_code(&answer).unwrap().0, "unknown_message");
 }
+
+#[path = "summary_files_tests.rs"]
+mod summary_files_tests;

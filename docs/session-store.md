@@ -29,6 +29,12 @@ of the triple addresses a different session.
 | `setup/`, `setup-plain/` | Setup parts (tool definitions, system text), named by their content and shared by every session that uses them. `setup-plain/` holds the parts of plain sessions. |
 | `recovery-candidates/` | The sessions that may need recovery when broca starts (see Resume). |
 
+Beside these roots, `restart-cache/` holds small files per session address that only spare a
+restarted broca some work. `restart-cache/sealed-summaries/` keeps what the check of a compaction
+view needs of a long sealed history, so the first view after a start reads only what was sealed
+since. Each file counts only for the history it was made of, and a missing or damaged one is made
+again by reading that history once.
+
 ## The head
 
 A head holds pointers: the open log, the roots of the transcript and ledger directories, the

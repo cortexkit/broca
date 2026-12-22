@@ -24,8 +24,12 @@ mod broad;
 mod handed_over;
 #[path = "apply_view_reads/long_chat.rs"]
 mod long_chat;
+#[path = "apply_view_reads/on_disk.rs"]
+mod on_disk;
 #[path = "apply_view_reads/rebuilt.rs"]
 mod rebuilt;
+#[path = "apply_view_reads/restarted.rs"]
+mod restarted;
 
 const SEALED: u64 = 24_576;
 const NAMED: usize = 256;
