@@ -240,6 +240,16 @@ impl Head {
         self.start.map_or(1, |start| start.first_ordinal)
     }
 
+    /// Whether the rows an import writes into the session may carry `EntryFacts::imported_display`:
+    /// only an archive's may, whose head has both the start and the feature.
+    pub(crate) fn takes_imported_displays(&self) -> bool {
+        self.start.is_some()
+            && self
+                .features
+                .iter()
+                .any(|name| name == SEALED_IMPORT_FEATURE)
+    }
+
     /// The start and the feature are written together, so a head with only one of them wasn't
     /// written by a session store. Opening it would count its messages from the wrong ordinal.
     fn check_start(&self) -> Result<(), DecodeError> {

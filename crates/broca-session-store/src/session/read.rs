@@ -318,12 +318,14 @@ const READ_TOGETHER: u64 = 64;
 pub struct SealedConversation {
     appends: bool,
     enrolled_through: Option<u64>,
+    imported_displays: bool,
 }
 
 impl SealedConversation {
     fn empty(self) -> Conversation {
         let mut conversation = Conversation::new(self.appends);
         conversation.enrolled(self.enrolled_through);
+        conversation.imported_displays = self.imported_displays;
         conversation
     }
 }
@@ -339,6 +341,7 @@ impl<B: SessionBackend> Session<B> {
         SealedConversation {
             appends: self.conversation.appends_in_conversation,
             enrolled_through: self.operations.enrolled_through(),
+            imported_displays: self.head.takes_imported_displays(),
         }
     }
 

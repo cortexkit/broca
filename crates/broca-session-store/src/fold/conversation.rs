@@ -51,7 +51,8 @@ pub enum FoldError {
     RepetitionCheckpoint(String),
     /// Entry facts for an ordinal the conversation hasn't placed or reserved.
     FactsWithoutEntry(u64),
-    /// Entry facts carry imported display metadata this fold cannot serve.
+    /// Entry facts carry imported display metadata, in a session that isn't an archive or on a
+    /// row a run wrote.
     UnsupportedImportedDisplay,
     /// A seal would keep more runs past the window than their declared cap.
     Bound(&'static str),
@@ -316,6 +317,13 @@ state! {
             owner: "run loop",
             reset: "a run starts or ends, or a cut",
             bound: Bound::Capped(broca_protocol::tool_repetition::WINDOW_CAP),
+        },
+        /// Whether imported rows may carry `EntryFacts::imported_display`, as the session's head
+        /// says (`Head::takes_imported_displays`). Off until whoever reads the head sets it.
+        pub(crate) imported_displays: bool => {
+            owner: "head",
+            reset: "a read from storage",
+            bound: Bound::Fixed,
         },
     }
 }
@@ -608,6 +616,7 @@ impl Conversation {
             changes: WindowChanges::default(),
             open_sources: OpenSources::default(),
             tool_repetition: ToolRepetitionState::default(),
+            imported_displays: false,
         }
     }
 
@@ -665,6 +674,7 @@ impl Conversation {
             changes: WindowChanges::default(),
             open_sources: self.open_sources.clone(),
             tool_repetition: ToolRepetitionState::default(),
+            imported_displays: self.imported_displays,
         }
     }
 
@@ -1119,7 +1129,9 @@ impl Conversation {
                 }
             }
             Record::EntryFacts(facts) => {
-                if facts.imported_display.is_some() {
+                if facts.imported_display.is_some()
+                    && (!self.imported_displays || facts.native || facts.run_id.is_some())
+                {
                     return Err(FoldError::UnsupportedImportedDisplay);
                 }
                 let start = self.window_start();
@@ -1253,6 +1265,7 @@ impl Conversation {
         };
         let mut scratch = Conversation::new(self.appends_in_conversation);
         scratch.joined_through = self.joined_through;
+        scratch.imported_displays = self.imported_displays;
         scratch.placed = first - 1;
         for record in records {
             scratch.apply(record).map_err(ReadBackError::Fold)?;

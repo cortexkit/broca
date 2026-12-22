@@ -15,6 +15,7 @@ use crate::record::{Assistant, EntryFacts, Input, Placement, Record, ToolReply};
 
 mod batches;
 mod calls;
+mod displays;
 mod imports;
 mod sealing;
 

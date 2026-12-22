@@ -53,7 +53,8 @@ pub enum SessionError {
     InvalidToolRemovalFacts(DecodeError),
     /// Saved admission evidence was attached to the wrong pause. Nothing was published.
     InvalidRoutingAdmission(crate::record::InvalidRoutingAdmission),
-    /// The records carry imported display metadata this store does not support.
+    /// The records carry imported display metadata, which only the prepared import of an archive
+    /// may write.
     UnsupportedImportedDisplay,
     /// The open log is damaged, or acknowledged bytes are missing from it. Nothing was changed.
     Damaged(LogEnd),
@@ -232,7 +233,7 @@ impl Folds {
     }
 }
 
-/// Reads an open log from its `bytes` batch by batch and folds each batch as it is read, so a load
+/// Reads the open log of `head`'s session from its `bytes` batch by batch and folds each batch as it is read, so a load
 /// never holds the whole decoded log: each batch is folded and then dropped, but for what the
 /// session keeps. Returns the log as read, and the folds. A clean log, or one ending in a torn
 /// tail (a write cut short, or zero-filled blocks), opens; debris needs a recovery first, and
@@ -242,6 +243,7 @@ impl Folds {
 /// room in that read's future or its stack frame.
 #[inline(never)]
 fn fold_log(
+    head: &Head,
     bytes: Vec<u8>,
     frame_key: &crate::frame::FrameKey,
     bind: &[u8],
@@ -259,7 +261,7 @@ fn fold_log(
             continue;
         }
         if folds.is_none() {
-            match Checkpoint::decode(reader.checkpoint()) {
+            match stored::decode_checkpoint(head, reader.checkpoint()) {
                 Ok(checkpoint) => folds = Some(Folds::start(checkpoint, hash_key, per_run)),
                 Err(error) => {
                     failed = Some(SessionError::Checkpoint(error));
@@ -296,7 +298,7 @@ fn fold_log(
     let mut folds = match folds {
         Some(folds) => folds,
         None => Folds::start(
-            Checkpoint::decode(&read.checkpoint).map_err(SessionError::Checkpoint)?,
+            stored::decode_checkpoint(head, &read.checkpoint).map_err(SessionError::Checkpoint)?,
             hash_key,
             per_run,
         ),
@@ -983,6 +985,7 @@ impl<B: SessionBackend> Session<B> {
         let bind = log_bind(&head.session_id, &open.change);
         let frame_key = key.frame_key();
         let (read, folds) = fold_log(
+            &head,
             bytes,
             &frame_key,
             &bind,
@@ -1164,8 +1167,8 @@ impl<B: SessionBackend> Session<B> {
         {
             return Err(SessionError::ChangeOpen);
         }
-        store_features::reject_imported_displays(records)?;
         if source == AppendSource::Caller {
+            store_features::reject_imported_displays(records)?;
             self.check_archive_append(records)?;
         } else {
             // The head already needs the feature; a store copied to another state root can lack
@@ -1381,7 +1384,7 @@ impl<B: SessionBackend> Session<B> {
             Ok(crate::frame::FrameRead::Frame { header, body, .. })
                 if header.frame_index == 0 && header.stream == crate::frame::FrameStream::None =>
             {
-                Checkpoint::decode(&body).map_err(SessionError::Checkpoint)
+                stored::decode_checkpoint(&self.head, &body).map_err(SessionError::Checkpoint)
             }
             Ok(_) => Err(SessionError::Fold(
                 "the open log's first frame no longer reads back as its checkpoint".into(),

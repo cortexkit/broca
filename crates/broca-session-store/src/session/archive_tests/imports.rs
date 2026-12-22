@@ -19,7 +19,6 @@ cipher_tests!(
     the_last_ordinal_is_accepted_and_the_one_after_it_refused,
     an_import_that_breaks_a_rule_is_refused_with_nothing_written,
     an_import_waits_for_an_open_tool_turn,
-    an_import_with_a_display_stays_refused,
     a_session_from_another_constructor_takes_what_an_archive_refuses,
 );
 
@@ -503,26 +502,6 @@ fn an_import_waits_for_an_open_tool_turn(cipher: Cipher) {
         session.append(&turn, true).await.unwrap();
         let one = import("one", 901);
         refused(&mut session, &one, ids(&[&one]), "a tool turn is open").await;
-    });
-}
-
-fn an_import_with_a_display_stays_refused(cipher: Cipher) {
-    block_on(async {
-        let backend = MemoryBackend::default();
-        let mut session = try_create(&backend, cipher, super::START).await.unwrap();
-        let mut one = import("one", 901);
-        let display = broca_protocol::json::Json::from_text(r#"{"completed_at":1}"#).unwrap();
-        one.facts(0).imported_display = Some(Box::new(display));
-        let before = snapshot(&backend).await;
-        assert!(matches!(
-            write(&mut session, &one, ids(&[&one])).await,
-            Err(SessionError::UnsupportedImportedDisplay)
-        ));
-        assert!(matches!(
-            session.append(&one.records, true).await,
-            Err(SessionError::UnsupportedImportedDisplay)
-        ));
-        assert_eq!(snapshot(&backend).await, before);
     });
 }
 

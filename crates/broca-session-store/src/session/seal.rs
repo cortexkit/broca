@@ -353,7 +353,15 @@ impl<B: SessionBackend> Session<B> {
     /// The open log's records, its batches and its checkpoint, read back from the backend.
     /// Every change that replaces the log reads it here first, so an archive refuses them all
     /// while an import is unfinished: sealed, part of an import couldn't be told from a whole one.
+    /// It also refuses rows with display facts: only [`Session::seal_import_end`] checks those.
     pub(super) async fn read_open_log(&self) -> Result<OpenLogRead, SessionError> {
+        let open = self.read_imported_log().await?;
+        super::store_features::reject_imported_displays(open.0.iter().map(|(_, r)| r))?;
+        Ok(open)
+    }
+
+    /// [`Session::read_open_log`] for the seal that checks each imported row it reads.
+    pub(super) async fn read_imported_log(&self) -> Result<OpenLogRead, SessionError> {
         if self.head.start.is_some() && self.import_unfinished() {
             return Err(SessionError::Fold(
                 "an archive can't be sealed while an import isn't finished".into(),
@@ -373,7 +381,8 @@ impl<B: SessionBackend> Session<B> {
             &log_bind(&self.head.session_id, &self.log),
             open.synced_len,
             |body| {
-                let decoded = Checkpoint::decode(body).map_err(|e| e.to_string())?;
+                let decoded = super::stored::decode_checkpoint(&self.head, body)
+                    .map_err(|e| e.to_string())?;
                 let base = ChainBase {
                     transcript: decoded.transcript_base,
                     ledger: decoded.ledger_base,
@@ -385,7 +394,6 @@ impl<B: SessionBackend> Session<B> {
         if read.end != log::LogEnd::Clean {
             return Err(SessionError::Damaged(read.end));
         }
-        super::store_features::reject_imported_displays(read.records.iter().map(|(_, r)| r))?;
         let checkpoint = checkpoint.ok_or(SessionError::Damaged(log::LogEnd::Clean))?;
         Ok((read.records, read.batches, checkpoint))
     }

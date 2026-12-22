@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::backend::{BackendError, SessionAddr, SessionBackend};
 use crate::checkpoint::Checkpoint;
-use crate::codec::{Id128, Message as _};
+use crate::codec::{DecodeError, Id128, Message as _};
 use crate::directory::Pages;
 use crate::fold::conversation::Conversation;
 use crate::frame::{FrameHeader, FrameKey, FrameRead, FrameStream};
@@ -244,8 +244,8 @@ impl<B: SessionBackend> Place<'_, B> {
         let mut records = Vec::new();
         while let Some(batch) = reader.next_batch()? {
             if checkpoint.is_none() {
-                let start =
-                    Checkpoint::decode(reader.checkpoint()).map_err(SessionError::Checkpoint)?;
+                let start = decode_checkpoint(self.head, reader.checkpoint())
+                    .map_err(SessionError::Checkpoint)?;
                 wanted = want.take().and_then(|want| want(&start));
                 checkpoint = Some(start);
             }
@@ -280,7 +280,9 @@ impl<B: SessionBackend> Place<'_, B> {
         let checkpoint = match checkpoint {
             Some(checkpoint) => checkpoint,
             // A log of only its checkpoint: no batch handed it on.
-            None => Checkpoint::decode(&read.checkpoint).map_err(SessionError::Checkpoint)?,
+            None => {
+                decode_checkpoint(self.head, &read.checkpoint).map_err(SessionError::Checkpoint)?
+            }
         };
         let map = OpenMap {
             checkpoint,
@@ -533,7 +535,8 @@ impl<B: SessionBackend> Place<'_, B> {
                 .log_start
                 .as_ref()
                 .ok_or(SessionError::CheckpointLost)?;
-            let checkpoint = Checkpoint::decode(&start.0).map_err(SessionError::Checkpoint)?;
+            let checkpoint =
+                decode_checkpoint(self.head, &start.0).map_err(SessionError::Checkpoint)?;
             if checkpoint.covers_through < seq {
                 return Ok(checkpoint);
             }
@@ -713,7 +716,17 @@ pub(super) async fn read_block<B: SessionBackend>(
 pub(super) fn starting_conversation(head: &Head) -> Conversation {
     let mut conversation = Conversation::new(head.appends_in_conversation.unwrap_or(false));
     conversation.placed = head.first_ordinal() - 1;
+    conversation.imported_displays = head.takes_imported_displays();
     conversation
+}
+
+/// The checkpoint in `body` of a log of `head`'s session, ready to fold the log's records from.
+/// A checkpoint doesn't store what the head decides about its conversation, so a fold that starts
+/// from one decoded alone refuses an archive's display facts.
+pub(super) fn decode_checkpoint(head: &Head, body: &[u8]) -> Result<Checkpoint, DecodeError> {
+    let mut checkpoint = Checkpoint::decode(body)?;
+    checkpoint.conversation.imported_displays = head.takes_imported_displays();
+    Ok(checkpoint)
 }
 
 /// The checkpoint the session's first log starts from: empty state.

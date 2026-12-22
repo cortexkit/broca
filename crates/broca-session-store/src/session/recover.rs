@@ -300,7 +300,8 @@ impl<B: SessionBackend> Session<B> {
                 }
             }
         };
-        let checkpoint = Checkpoint::decode(&body).map_err(SessionError::Checkpoint)?;
+        let checkpoint =
+            super::stored::decode_checkpoint(&head, &body).map_err(SessionError::Checkpoint)?;
         let first_damage = debris.at();
         // The media fold continues from the damaged log's checkpoint over the records the
         // recovery keeps, as a load would; the recovery's cut leaves no saved index.

@@ -26,6 +26,8 @@
 
 use std::sync::Arc;
 
+use broca_protocol::json::Json;
+
 use super::media::MediaError;
 use super::{AppendSource, Appended, Session, SessionError};
 use crate::backend::{SessionBackend, Version};
@@ -208,7 +210,14 @@ impl<B: SessionBackend> Session<B> {
             if let Some(Record::RunStart(start)) = records.first_mut() {
                 start.imported_ids = Some(pointer.clone());
             }
-            self.check_archive_import(&records, &ids).await?;
+            if !self.head.takes_imported_displays() {
+                super::store_features::reject_imported_displays(&records)?;
+            }
+            for (at, display) in self.check_archive_import(&records, &ids).await? {
+                if let Record::EntryFacts(facts) = &mut records[at] {
+                    Arc::make_mut(facts).imported_display = Some(Box::new(display));
+                }
+            }
             super::media::check_input_media(&records, &media)?;
             if !move_list_matches(receipt, move_list) {
                 return Err(refused("the sealed move list doesn't match its receipt"));
@@ -228,7 +237,9 @@ impl<B: SessionBackend> Session<B> {
                 part: new.block as usize,
             }));
         }
-        super::store_features::reject_imported_displays(&records)?;
+        if !archive {
+            super::store_features::reject_imported_displays(&records)?;
+        }
         self.store_input_media(&mut records, first, media).await?;
         let Some(Record::RunStart(start)) = records.first_mut() else {
             return Err(SessionError::Fold(
@@ -278,12 +289,13 @@ impl<B: SessionBackend> Session<B> {
     }
 
     /// Checks an import into an archive session, whose run start already names its id map,
-    /// before anything of it is stored (see `archive`).
+    /// before anything of it is stored (see `archive`). Returns the display facts to store, each
+    /// with the position of the record that carries them.
     async fn check_archive_import(
         &self,
         records: &[Record],
         ids: &[ImportedId],
-    ) -> Result<(), SessionError> {
+    ) -> Result<Vec<(usize, Json)>, SessionError> {
         if self.operations.open_change.is_some() {
             return Err(SessionError::ChangeOpen);
         }
@@ -300,12 +312,13 @@ impl<B: SessionBackend> Session<B> {
         }
         let previous = self.imported_map().await?;
         let numbered = (self.next_seq()..).zip(records);
-        let groups = archive::groups(self.conversation.placed, numbered).map_err(refused)?;
-        let ([group], Some(Record::RunEnd(_))) = (groups.as_slice(), records.last()) else {
+        let mut groups = archive::groups(self.conversation.placed, numbered).map_err(refused)?;
+        let ([group], Some(Record::RunEnd(_))) = (groups.as_mut_slice(), records.last()) else {
             return Err(refused("it isn't one imported group"));
         };
         let first_ordinal = self.head.first_ordinal();
-        archive::check_ids(first_ordinal, previous.as_deref(), group, ids).map_err(refused)
+        archive::check_ids(first_ordinal, previous.as_deref(), group, ids).map_err(refused)?;
+        Ok(std::mem::take(&mut group.displays))
     }
 
     /// Checks an archive's open log again by the rules its imports were checked by, with the

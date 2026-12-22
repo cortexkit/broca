@@ -12,10 +12,12 @@
 use std::collections::HashMap;
 
 use broca_protocol::caller::RunFinishReason;
+use broca_protocol::json::Json;
 
 use super::calls::{CallCheck, ImportedRow};
 use super::is_broca_id_form;
 use crate::head::SessionStart;
+use crate::imported_display;
 use crate::record::{
     EntryFacts, ImportedId, ImportedIdMap, ImportedIds, Input, Placement, Record, Stream, TurnFacts,
 };
@@ -28,6 +30,9 @@ pub(in crate::session) struct Group<'a> {
     pub(in crate::session) ids: &'a ImportedIds,
     /// The ordinal and id of each row; never empty.
     rows: Vec<(u64, &'a str)>,
+    /// For each row with display facts, the position of its entry facts among the records, and
+    /// the value to store in them.
+    pub(in crate::session) displays: Vec<(usize, Json)>,
 }
 
 impl Group<'_> {
@@ -47,7 +52,7 @@ pub(in crate::session) fn groups<'a>(
     let mut placed = placed;
     let mut groups = Vec::new();
     let mut open: Option<OpenGroup<'a>> = None;
-    for (seq, record) in records {
+    for (position, (seq, record)) in records.enumerate() {
         match (record, open.as_mut()) {
             (Record::RunStart(_), Some(_)) => {
                 return Err(format!("run start {seq} is inside an imported group"));
@@ -65,6 +70,7 @@ pub(in crate::session) fn groups<'a>(
                         run_id: &start.run_id,
                         ids,
                         rows: Vec::new(),
+                        displays: Vec::new(),
                     },
                     row: None,
                     calls: CallCheck::default(),
@@ -101,7 +107,7 @@ pub(in crate::session) fn groups<'a>(
             }
             (Record::EntryFacts(facts), Some(group)) => {
                 let row = group.row_of(facts.ordinal)?;
-                if row.facts.replace(facts).is_some() {
+                if row.facts.replace((position, facts)).is_some() {
                     return Err(format!("message {} has its facts twice", facts.ordinal));
                 }
             }
@@ -143,7 +149,8 @@ struct OpenGroup<'a> {
 struct Row<'a> {
     ordinal: u64,
     input: &'a Input,
-    facts: Option<&'a EntryFacts>,
+    /// With their position among the records.
+    facts: Option<(usize, &'a EntryFacts)>,
     turn: Option<&'a TurnFacts>,
 }
 
@@ -161,7 +168,7 @@ impl<'a> OpenGroup<'a> {
         let Some(row) = self.row.take() else {
             return Ok(());
         };
-        let Some(facts) = row.facts else {
+        let Some((position, facts)) = row.facts else {
             return Err(format!("message {} has no entry facts", row.ordinal));
         };
         self.calls
@@ -172,6 +179,16 @@ impl<'a> OpenGroup<'a> {
                 turn_facts: row.turn,
             })
             .map_err(|error| error.to_string())?;
+        if let Some(display) = &facts.imported_display {
+            let checked = imported_display::check(
+                display.text(),
+                &row.input.message,
+                row.turn,
+                &facts.notices,
+            )
+            .map_err(|error| format!("message {}: {error}", row.ordinal))?;
+            self.group.displays.push((position, checked));
+        }
         self.group.rows.push((row.ordinal, &facts.mid));
         Ok(())
     }
