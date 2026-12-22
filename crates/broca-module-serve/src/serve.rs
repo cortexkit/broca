@@ -1395,6 +1395,9 @@ where
             if management_permissions
                 || matches!(bind.role, RouteRole::ToolProvider | RouteRole::Permissions)
             {
+                if management_permissions {
+                    count_management_operation(&request_operation(&frame.body));
+                }
                 let service = routes.llm_tools.clone();
                 let in_flight =
                     (bind.role == RouteRole::ToolProvider).then(|| routes.drain.sessionless_call());
