@@ -133,6 +133,7 @@ fn catalog(cache: &CatalogCache, version: i64, extra_provider: bool) {
     cache
         .install_for_test(
             FusiformCatalogResponse {
+                trust_id: None,
                 source: "test".into(),
                 resolved_at_ms: version,
                 catalog_version: version,

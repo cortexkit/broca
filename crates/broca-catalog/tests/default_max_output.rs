@@ -44,6 +44,7 @@ mod gated {
         static INSTALLED: Once = Once::new();
         INSTALLED.call_once(|| {
             let response = FusiformCatalogResponse {
+                trust_id: None,
                 source: "models.dev".into(),
                 resolved_at_ms: 1,
                 catalog_version: 1,

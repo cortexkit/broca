@@ -11,8 +11,10 @@
 //!
 //! - `batch`: one row per admitted batch, keyed by role and `batch_id`. It holds the body
 //!   identity the batch was admitted with (the role's own digest structure, as JSON), the
-//!   catalog facts frozen at admission, the spend ceiling, the spend recorded so far, and the
-//!   single-flight state: `running` with the owning process and its start time, or `idle`.
+//!   catalog facts frozen at admission and the trust id of the catalog they came from (null when
+//!   no id is known; whatever replaces the facts sets the id too), the spend ceiling, the spend
+//!   recorded so far, and the single-flight state: `running` with the owning process and its
+//!   start time, or `idle`.
 //! - `item_outcome`: one row per item that has a stored outcome, either the provider's answer
 //!   text exactly as it came, or an item error.
 //!
@@ -93,6 +95,9 @@ pub struct BatchRecord {
     pub model: String,
     pub identity: String,
     pub frozen_row: String,
+    /// The trust id of the catalog `frozen_row` was taken from. `None` means no id is known,
+    /// never that the row is trusted.
+    pub trust_id: Option<String>,
     /// The recorded ceiling after this call's claim: the lower of the recorded one and the
     /// call's own.
     pub ceiling_nanos: Option<u64>,
@@ -117,6 +122,9 @@ pub struct StoredBatch {
     pub args_digest: String,
     /// The catalog facts frozen at first admission, as JSON.
     pub frozen_row: String,
+    /// The trust id of the catalog `frozen_row` was taken from. `None` means no id is known,
+    /// never that the row is trusted.
+    pub trust_id: Option<String>,
     pub ceiling_nanos: Option<u64>,
     pub spent_nanos: u64,
     /// The time the batch's seven-day retention runs from.
@@ -322,6 +330,7 @@ impl SystemOneStore {
             "routing_choice TEXT",
             "routing_runs TEXT",
             "routing_pending INTEGER",
+            "trust_id TEXT",
         ] {
             let name = column.split_once(' ').expect("a column has a type").0;
             if schema
@@ -587,7 +596,8 @@ impl SystemOneStore {
         let existing = tx
             .query_row(
                 "SELECT model, identity, body_digest, frozen_row, ceiling_nanos, spent_nanos,
-                        state, admitted_at_ms, scope_json, routing_choice IS NOT NULL, owner
+                        state, admitted_at_ms, scope_json, routing_choice IS NOT NULL, owner,
+                        trust_id
                    FROM batch WHERE role = ?1 AND batch_id = ?2",
                 rusqlite::params![claim.role, claim.batch_id],
                 |row| {
@@ -603,6 +613,7 @@ impl SystemOneStore {
                         row.get::<_, Option<String>>(8)?,
                         row.get::<_, bool>(9)?,
                         row.get::<_, Option<String>>(10)?,
+                        row.get::<_, Option<String>>(11)?,
                     ))
                 },
             )
@@ -621,6 +632,7 @@ impl SystemOneStore {
             scope,
             was_routed,
             owner,
+            trust_id,
         )) = existing
         else {
             tx.execute(
@@ -693,6 +705,7 @@ impl SystemOneStore {
             model,
             identity,
             frozen_row,
+            trust_id,
             ceiling_nanos: ceiling,
             spent_nanos: to_u64(Some(spent)).unwrap_or(0),
             admitted_at_ms: admitted,
@@ -1018,7 +1031,8 @@ impl SystemOneStore {
         let row = tx
             .query_row(
                 "SELECT model, scope_json, identity, body_digest, frozen_row, ceiling_nanos,
-                        spent_nanos, admitted_at_ms, state, routing_choice IS NOT NULL
+                        spent_nanos, admitted_at_ms, state, routing_choice IS NOT NULL,
+                        trust_id
                    FROM batch WHERE role = ?1 AND batch_id = ?2",
                 rusqlite::params![role, batch_id],
                 |row| {
@@ -1033,6 +1047,7 @@ impl SystemOneStore {
                         row.get::<_, i64>(7)?,
                         row.get::<_, String>(8)?,
                         row.get::<_, bool>(9)?,
+                        row.get::<_, Option<String>>(10)?,
                     ))
                 },
             )
@@ -1048,6 +1063,7 @@ impl SystemOneStore {
             admitted,
             state,
             routed,
+            trust_id,
         )) = row
         else {
             return Ok(None);
@@ -1068,6 +1084,7 @@ impl SystemOneStore {
             identity,
             args_digest: digest,
             frozen_row,
+            trust_id,
             ceiling_nanos: to_u64(ceiling),
             spent_nanos: to_u64(Some(spent)).unwrap_or(0),
             admitted_at_ms: admitted,
@@ -1180,6 +1197,7 @@ mod lookup_tests {
                 identity: r#"{"items":["x"]}"#.into(),
                 args_digest: "digest-1".into(),
                 frozen_row: r#"{"input_rate_nanos":42}"#.into(),
+                trust_id: None,
                 ceiling_nanos: Some(7),
                 spent_nanos: 3,
                 admitted_at_ms: 1_000,

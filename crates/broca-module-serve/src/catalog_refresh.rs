@@ -696,6 +696,7 @@ mod tests {
 
     fn response(resolved_at_ms: i64) -> FusiformCatalogResponse {
         FusiformCatalogResponse {
+            trust_id: None,
             source: "models.dev".into(),
             resolved_at_ms,
             catalog_version: 7,
@@ -1123,6 +1124,39 @@ mod tests {
             let prefixes = args["fact_prefixes"].as_array().unwrap();
             assert!(prefixes.contains(&serde_json::json!("model.name")));
             assert!(prefixes.contains(&serde_json::json!("provider.")));
+        }
+    }
+
+    /// Model Catalog's own sample reply, bare and as a tool result, and the same reply from a
+    /// Model Catalog that serves no trust record.
+    #[tokio::test]
+    async fn a_data_reply_carries_its_trust_id_only_when_the_catalog_sends_one() {
+        let reply: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/catalog-trust/catalog-get.json"
+        ))
+        .unwrap();
+        let mut legacy = reply.clone();
+        legacy.as_object_mut().unwrap().remove("trust_id").unwrap();
+        for (sent, trust_id) in [
+            (reply.clone(), Some("b5c5d3e41310b47d2bf2e7e3663c8c4f")),
+            (
+                tool_reply(reply, false),
+                Some("b5c5d3e41310b47d2bf2e7e3663c8c4f"),
+            ),
+            (legacy.clone(), None),
+            (tool_reply(legacy, false), None),
+        ] {
+            let poller = CatalogPoller::with_route(
+                scripted_route(vec![Ok(sent)]),
+                identity(),
+                Arc::new(CatalogCache::empty()),
+            );
+            let (read, _) = poller
+                .read_catalog(MAX_CATALOG_PAGES, MAX_CATALOG_BYTES)
+                .await
+                .unwrap();
+            assert_eq!(read.trust_id.as_deref(), trust_id);
+            assert!(read.models.contains_key("fixture/example"));
         }
     }
 
