@@ -94,17 +94,21 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/release/check-glibc-floor.sh "target/$TARGET/release/ck-broca" "target/$TARGET/release/broca-session"
       - name: Generate ck-broca third-party notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
         with:
           manifest-paths: crates/broca-module-serve/Cargo.toml
-          target: ${{ matrix.target }}
+          target: ${{ matrix.target }}${{ runner.os == 'Linux' && '.2.28' || '' }}
+          linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
+          repository: https://github.com/cortexkit/broca
           program-name: ck-broca
           output: target/notices/ck-broca/THIRD-PARTY-NOTICES.md
       - name: Generate broca-session third-party notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
         with:
           manifest-paths: crates/broca-module-serve/Cargo.toml
-          target: ${{ matrix.target }}
+          target: ${{ matrix.target }}${{ runner.os == 'Linux' && '.2.28' || '' }}
+          linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
+          repository: https://github.com/cortexkit/broca
           program-name: broca-session
           output: target/notices/broca-session/THIRD-PARTY-NOTICES.md
       - name: Sign, notarize and checksum macOS ZIPs
@@ -159,19 +163,23 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
       - name: Check ck-broca third-party notices in the finished ZIP
-        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
         with:
           mode: check
           manifest-paths: crates/broca-module-serve/Cargo.toml
-          target: ${{ matrix.target }}
+          target: ${{ matrix.target }}${{ runner.os == 'Linux' && '.2.28' || '' }}
+          linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
+          repository: https://github.com/cortexkit/broca
           program-name: ck-broca
           archive: dist/ck-broca-${{ matrix.platform }}.zip
       - name: Check broca-session third-party notices in the finished ZIP
-        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
         with:
           mode: check
           manifest-paths: crates/broca-module-serve/Cargo.toml
-          target: ${{ matrix.target }}
+          target: ${{ matrix.target }}${{ runner.os == 'Linux' && '.2.28' || '' }}
+          linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
+          repository: https://github.com/cortexkit/broca
           program-name: broca-session
           archive: dist/broca-session-${{ matrix.platform }}.zip
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

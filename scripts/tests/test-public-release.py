@@ -42,7 +42,7 @@ MODULE_PAGE = 'module-broca.md'
 BINARIES = ('ck-broca', 'broca-session')
 NOTICES = 'THIRD-PARTY-NOTICES.md'
 NOTICES_ACTION = ('cortexkit/commons/.github/actions/third-party-notices'
-                  '@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e')
+                  '@f2b7e501a87a7f6d119086b331c7743406807ded')
 
 
 def executable_name(binary, platform):
@@ -124,7 +124,9 @@ class Workflow(unittest.TestCase):
                                         'archive': 'dist/' + binary + '-${{ matrix.platform }}.zip'})):
             self.assertEqual([steps[i]['with'] for i in positions], [{
                 'manifest-paths': 'crates/broca-module-serve/Cargo.toml',
-                'target': '${{ matrix.target }}',
+                'target': "${{ matrix.target }}${{ runner.os == 'Linux' && '.2.28' || '' }}",
+                'linker': "${{ runner.os == 'Linux' && 'zig' || '' }}",
+                'repository': 'https://github.com/cortexkit/broca',
                 'program-name': binary,
                 **inputs(binary),
             } for binary in BINARIES])
