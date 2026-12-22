@@ -323,6 +323,14 @@ pub(in crate::store_actor::differential::plan_notes) async fn start_run_with_ste
     context_limit: Option<u64>,
     steps: u64,
 ) {
+    start_run_keyed(commands, context_limit, steps, SendKey::Minted).await;
+}
+pub(super) async fn start_run_keyed(
+    commands: &mpsc::Sender<LineageCmd>,
+    context_limit: Option<u64>,
+    steps: u64,
+    key: SendKey,
+) {
     let mut next = request("run");
     next.model = ModelHandle::new("anthropic", "claude-opus-5-5");
     next.context_limit = context_limit;
@@ -341,7 +349,7 @@ pub(in crate::store_actor::differential::plan_notes) async fn start_run_with_ste
             run_id: Some(broca_protocol::RunId("run".into())),
             request: Box::new(next),
             kind: crate::RunKind::FreshOrResume,
-            key: SendKey::Minted,
+            key,
             skip_materialization: false,
             delivery: broca_protocol::Delivery::Queue,
             plan: None,
