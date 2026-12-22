@@ -63,6 +63,8 @@ impl FetchMiss {
         let retryable = match &error {
             FetchError::Refused { retryable, .. }
             | FetchError::ProviderRefused { retryable, .. } => Some(*retryable),
+            // The caller may ask again later, when the module may run again.
+            FetchError::NotReturning { .. } => Some(true),
             FetchError::UnknownModule | FetchError::Lost(_) => None,
         };
         let detail = match &error {
@@ -89,7 +91,9 @@ impl FetchMiss {
                     field_truncated,
                 })
             }
-            FetchError::UnknownModule | FetchError::Lost(_) => None,
+            FetchError::UnknownModule | FetchError::NotReturning { .. } | FetchError::Lost(_) => {
+                None
+            }
         };
         Self {
             unanswered: unanswered(error),
@@ -373,6 +377,9 @@ pub enum FetchError {
         message_truncated: bool,
         retryable: bool,
     },
+    /// The daemon refuses routes to the provider for now and says that waiting won't bring it
+    /// back: nothing is starting it. Not retried, and reported as the retryable refusal it is.
+    NotReturning { code: String },
     /// The call was lost in transport; retried until the deadline.
     Lost(String),
 }
@@ -383,7 +390,7 @@ impl FetchError {
             Self::Refused { code, detail, .. } | Self::ProviderRefused { code, detail, .. } => {
                 cortexkit_role_step_transform_provider::errors::refused_field(code, detail.as_ref())
             }
-            Self::UnknownModule | Self::Lost(_) => None,
+            Self::UnknownModule | Self::NotReturning { .. } | Self::Lost(_) => None,
         }
     }
 
@@ -718,6 +725,7 @@ where
             Ok(Ok(answer)) => return Ok(answer),
             Ok(Err(
                 error @ (FetchError::UnknownModule
+                | FetchError::NotReturning { .. }
                 | FetchError::Refused {
                     retryable: false, ..
                 }
@@ -748,9 +756,9 @@ fn unanswered(error: FetchError) -> Unanswered {
     match error {
         FetchError::UnknownModule => Unanswered::UnknownModule,
         // A retryable refusal still refusing at the deadline is reported as that refusal.
-        FetchError::Refused { code, .. } | FetchError::ProviderRefused { code, .. } => {
-            Unanswered::Refused { code }
-        }
+        FetchError::Refused { code, .. }
+        | FetchError::ProviderRefused { code, .. }
+        | FetchError::NotReturning { code } => Unanswered::Refused { code },
         FetchError::Lost(_) => Unanswered::Timeout,
     }
 }

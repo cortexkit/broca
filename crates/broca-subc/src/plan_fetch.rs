@@ -253,6 +253,13 @@ impl SubcPlanFetcher {
             .route_open_tool_provider_with_policy(provider, &self.identity, selector, policy)
             .await
             .map_err(|error| {
+                if let crate::ConnError::Rejected(refusal) = &error {
+                    if not_returning(refusal) {
+                        return FetchError::NotReturning {
+                            code: refusal.code().to_owned(),
+                        };
+                    }
+                }
                 open_error(if self.direct_carrier_scope.is_some() {
                     crate::carrier_scope::private_route_error(error)
                 } else {
@@ -492,6 +499,15 @@ impl Fetcher for SubcPlanFetcher {
             .describe(provider, &self.identity, self.scope.as_ref(), self.deadline)
             .await
     }
+}
+
+/// Whether the daemon refused a route in a way that is otherwise worth waiting out, and says that
+/// waiting won't bring the module back.
+fn not_returning(refusal: &crate::connection::RejectedMessage) -> bool {
+    use subc_protocol::error_codes::{is_retryable_route_open, is_retryable_route_open_refusal};
+    let mut body = subc_protocol::ErrorBody::new(refusal.code(), refusal.message());
+    body.detail = refusal.provider_detail().cloned();
+    is_retryable_route_open(refusal.code()) && !is_retryable_route_open_refusal(&body)
 }
 
 #[cfg(test)]
@@ -1321,6 +1337,76 @@ mod first_run_tests {
         .await;
         assert!(changed.is_empty(), "the provider still answers the same");
         assert_eq!(read, 1, "a later run");
+    }
+
+    /// A tool provider the daemon refuses is retried while it may come back, and given up at once
+    /// when the daemon says it won't: the answer is the same, without the wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_the_daemon_does_not_expect_back_is_not_waited_for() {
+        let items = json!({"tool_items": [{"provider": PROVIDER, "preset": "reader", "params": {}}],
+            "system_text_items": [], "step_transform_items": []});
+        let mut answers = Vec::new();
+        for (code, detail, waits) in [
+            ("target_unavailable", None, true),
+            (
+                "target_unavailable",
+                Some(json!({"expected_back": true})),
+                true,
+            ),
+            (
+                "target_unavailable",
+                Some(json!({"expected_back": false})),
+                false,
+            ),
+            ("module_warming", None, true),
+        ] {
+            let (conn, _, mut daemon) = SubcConnection::in_process_for_test(1, 1);
+            let conn = Arc::new(conn);
+            let session = BindIdentity::new("/project", "runner", "absent-provider");
+            let fetcher = SubcPlanFetcher::new(conn.clone(), session, None);
+            let asked = tokio::time::Instant::now();
+            let compose =
+                broca_fetch_plan::compose(&items, &fetcher, broca_fetch_plan::ADMISSION_DEADLINE);
+            let refuse = async {
+                loop {
+                    let request = daemon.next_request().await;
+                    let body: Value = serde_json::from_slice(&request.body).unwrap();
+                    if body["op"] == "catalog.list" {
+                        let listed = subc_control::ClientControlResponse::CatalogList {
+                            generation: 1,
+                            modules: vec![subc_control::CatalogEntry::new(
+                                PROVIDER,
+                                vec![],
+                                vec![],
+                            )],
+                            subc_ops: vec![],
+                        };
+                        assert!(daemon.reply(&request, serde_json::to_vec(&listed).unwrap()));
+                    } else {
+                        let mut refusal = subc_protocol::ErrorBody::new(code, "not running");
+                        refusal.detail = detail.clone();
+                        assert!(daemon.refuse_with(&request, &refusal));
+                    }
+                }
+            };
+            let refusal = tokio::select! {
+                refusal = compose => refusal.unwrap_err(),
+                () = refuse => unreachable!(),
+            };
+            assert_eq!(
+                asked.elapsed() >= broca_fetch_plan::ADMISSION_DEADLINE,
+                waits,
+                "{code} {detail:?}: {:?}",
+                asked.elapsed()
+            );
+            if code == "target_unavailable" {
+                answers.push((refusal.code().to_owned(), refusal.detail()));
+            }
+        }
+        assert!(
+            answers.windows(2).all(|pair| pair[0] == pair[1]),
+            "{answers:?}"
+        );
     }
 }
 
