@@ -11,8 +11,8 @@ pub(super) const PARK_AFTER: Duration = Duration::from_secs(5 * 60);
 const CATCH_UP: Duration = Duration::from_millis(500);
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
-    /// Work that keeps this session open past its idle deadline: a run, an owed sign-in
-    /// probe, a warm, a view whose check reads sealed history, an account-limit timer, or a
+    /// Work that keeps this session open past its idle deadline: a run, a saved late result
+    /// that can resume its run, an owed sign-in probe, a warm, a view whose check reads sealed history, an account-limit timer, or a
     /// subscriber.
     /// A subscriber holds the actor until the stream can be parked without losing any controls.
     pub(super) fn idle_holds(&mut self) -> Vec<&'static str> {
@@ -28,6 +28,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         if self.run.is_some() {
             holds.push("active_run");
+        }
+        if self.saved_held_ready() {
+            holds.push("saved_held_result");
         }
         if self.warm.is_some() {
             holds.push("manual_warm");

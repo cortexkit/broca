@@ -1050,17 +1050,15 @@ async fn an_earlier_cancelled_episode_does_not_drop_a_later_runs_held_answer() {
     );
 }
 
-/// The other side of the episode scope: a cancel requested in the dispatching run itself
-/// still settles that run's held answer as a no-op, and nothing is delivered into a run
-/// that is being cancelled.
+/// A durable cancel request is not the held call's terminal: keep the feed pinned.
 #[tokio::test]
-async fn a_cancel_in_the_dispatching_run_settles_its_held_answer_without_delivery() {
+async fn cancel_now_without_a_terminal_pins_the_held_answer_without_delivery() {
     let call_key = "lineage:4";
     let bind = session("same-cancel");
     let mut records = held_records(call_key, "tools");
     records.push(Record::CancelRequest(CancelRequest {
         run_id: "run".into(),
-        at: CancelPoint::StepBoundary,
+        at: CancelPoint::Now,
     }));
     let rig = Rig::new(
         "same-cancel",
@@ -1077,7 +1075,13 @@ async fn a_cancel_in_the_dispatching_run_settles_its_held_answer_without_deliver
     )]);
     rig.intake.tick("tools").await.unwrap();
     assert!(rig.delivery.delivered.lock().unwrap().is_empty());
-    assert_eq!(rig.feed.acks(), vec![cursor(1)]);
+    assert!(rig.feed.acks().is_empty());
+    assert_eq!(
+        rig.store
+            .receipt(&entry(kinds::RESULT, call_key, "ev-1").intake_key("tools"))
+            .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]
@@ -2766,6 +2770,24 @@ struct LosesFirstResume {
 
 #[async_trait]
 impl crate::held_slots::HeldRunResumer for LosesFirstResume {
+    async fn accept_late_result(
+        &self,
+        entry: crate::held_slots::HeldIntake,
+    ) -> Result<crate::held_slots::HeldIntakeDecision, String> {
+        let terminal = entry.slots.deposit_entry(
+            &entry.registration,
+            &entry.tool_call_id,
+            ("run", "b"),
+            entry.event_id,
+            entry.result.expect("the fake provider maps this entry"),
+        )?;
+        self.resume_for_late_result(&entry.registration.bind)
+            .await?;
+        Ok(crate::held_slots::HeldIntakeDecision::WaitForTerminal {
+            synced: terminal,
+            cancel: None,
+        })
+    }
     async fn resume_for_late_result(&self, session: &BindIdentity) -> Result<(), String> {
         use broca_core::tool_plane::ProviderHeldLifecycle as _;
         let lost = self

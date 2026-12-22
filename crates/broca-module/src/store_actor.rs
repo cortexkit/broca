@@ -1016,7 +1016,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let mut answered = false;
         let clock = self.retention_clock.clone().unwrap_or_default();
         let mut clock_changes = clock.subscribe();
+        let mut saved_wake = held::SavedHeldWake::new(self.registry.as_ref());
         loop {
+            saved_wake.resume_if_ready(self).await;
             if answered && self.run.is_none() && self.session.poisoned() {
                 return self.write_failed_exit().await;
             }
@@ -1034,7 +1036,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             if expiry_deadline.is_some_and(|deadline| deadline <= clock.now_ms()) {
                 return Exit::Expired(expiry_deadline.unwrap());
             }
-            // A release that isn't due yet is pending: a run or a queued send holds it.
+            // A release that isn't due yet is pending: work or a harness move holds it.
             self.release_reply(false);
             if let Some(gauge) = gauge {
                 gauge.store(
@@ -1052,6 +1054,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             let spend_deadline = self.spend_deadline();
             let spend_due = spend_deadline.is_some_and(|deadline| deadline <= (self.now_ms)());
+            let wait_for_saved_readiness = self.saved_held_ready();
             let built = media_built(&mut self.media_build);
             let summarized = apply_view::summary_built(&mut self.summary_build);
             let probe_wake = self
@@ -1104,6 +1107,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 None => tokio::select! {
                     biased;
                     _ = seal.cancelled() => return Exit::Stop,
+                    _ = saved_wake.wait(self.registry.as_ref()), if wait_for_saved_readiness => continue,
                     _ = async { if !spend_due { expiry::wait(spend_deadline, &clock).await; } } => Event::SpendLimit,
                     _ = clock_changes.changed() => continue,
                     _ = async {
@@ -1152,7 +1156,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         active.writer_gone = true;
                     }
                 }
-                Event::Done(end) => self.finish_run(end).await,
+                Event::Done(end) => saved_wake.finish_run(self, end).await,
                 Event::MediaBuilt(built) => self.media_built(built).await,
                 Event::SummaryBuilt(built) => self.take_summary(built),
                 Event::Warmed(result) => self.finish_warm(result).await,
@@ -1356,7 +1360,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 if key.is_keyed()
                     || (order.is_none() && *delivery == broca_protocol::Delivery::Interrupt)
         );
-        if waits_for_probe && self.sign_in_probing() {
+        let harness_frozen = self.harness_frozen();
+        if waits_for_probe && !harness_frozen && self.sign_in_probing() {
             phases.details.branch = Some("parked_probe");
             self.awaiting_probe.push(command);
             return false;
@@ -1383,6 +1388,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 order,
                 mut reply,
             } => {
+                if harness_frozen {
+                    let proposed = plan.as_ref().and_then(|plan| plan.manifest.as_deref());
+                    if let Err(outcome) = self
+                        .admit_frozen_send(&request, delivery, order.as_deref(), &key, proposed)
+                        .await
+                    {
+                        let _ = reply.send(outcome);
+                        return false;
+                    }
+                }
                 let run_id = match self.send_run_id(assigned.as_ref(), &key, phases).await {
                     Ok(run_id) => run_id,
                     Err(outcome) => {
@@ -1523,6 +1538,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // frozen principal, as an internal send. The sender is recorded on its
                 // `DeliveryOrdered` record alone.
                 let mut request = request;
+                let late_notice =
+                    order.is_some() && ordered::internal_late_notice(&request.scope, &key);
                 // The scope the send's route was stamped with, kept before a plan-named sender's
                 // send continues as an internal send, to compare with the scope admission records.
                 let stamped_scope = match &request.scope {
@@ -2103,7 +2120,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 };
                 if let Some(order) = order {
                     phases.details.branch = Some("ordered_queue");
-                    self.queue_ordered(start, order, ordered_by, reply, mailbox, phases)
+                    let origin = ordered::OrderedOrigin {
+                        ordered_by,
+                        late_notice,
+                    };
+                    self.queue_ordered(start, order, origin, reply, mailbox, phases)
                         .await;
                 } else if steering && (self.run.is_some() || self.waiting_on_hold()) {
                     phases.details.branch = Some(if self.run.is_some() {
@@ -2199,6 +2220,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             LineageCmd::ResumeHeld { reply } => {
                 let result = self.resume_held().await;
                 let _ = reply.send(result);
+                false
+            }
+            LineageCmd::AcceptHeldResult { entry, reply } => {
+                let _ = reply.send(self.accept_held_result(*entry).await);
+                false
+            }
+            #[cfg(test)]
+            LineageCmd::HarnessTransitionForTest { record, reply } => {
+                let _ = reply.send(self.harness_transition_for_test(*record).await);
                 false
             }
             LineageCmd::Cancel { run_id, at, reply } => {
@@ -3319,26 +3349,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         planned_tools: bool,
         other_queued_run_starts: bool,
     ) -> Result<Option<broca_protocol::SessionScope>, SendOutcome> {
-        if let Some(refused) = scopes::agent_run_tools(
-            &request.scope,
-            request
-                .tools
-                .as_ref()
-                .is_some_and(|tools| !tools.is_empty()),
-            planned_tools,
-        ) {
-            return Err(refused);
-        }
-        let mut ownership = self.ownership().map_err(SendOutcome::Transient)?;
-        if request.scope != broca_protocol::SendScope::Internal {
-            ownership.reservation = self
-                .scope_reservation()
-                .await
-                .map_err(SendOutcome::Transient)?;
-        }
-        match broca_core::decide_scope(&ownership, request.principal.as_ref(), &request.scope) {
-            Err(refusal) => Err(SendOutcome::ScopeRefused(refusal)),
-            Ok(broca_core::ScopeDecision::Reopen(reopened)) => {
+        let (ownership, decision) = self.authorize_send_scope(request, planned_tools).await?;
+        match decision {
+            broca_core::ScopeDecision::Reopen(reopened) => {
                 let frozen = ownership
                     .scope
                     .as_ref()
@@ -3354,7 +3367,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     None => Ok(Some(reopened)),
                 }
             }
-            Ok(decision @ broca_core::ScopeDecision::Freeze(_)) => {
+            decision @ broca_core::ScopeDecision::Freeze(_) => {
                 if let Some(active) = self.run.as_ref().filter(|active| active.run_id != *run_id) {
                     return Err(SendOutcome::ScopeFreezeBusy {
                         reason: crate::actor::ScopeFreezeBusyReason::RunActive,
@@ -3369,7 +3382,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
                 Ok(decision.scope().cloned())
             }
-            Ok(decision) => Ok(decision.scope().cloned()),
+            decision => Ok(decision.scope().cloned()),
         }
     }
 
@@ -3620,11 +3633,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 let unfinished = self.session.operations().run.as_ref().is_some_and(|run| {
                     run.run_id == active.run_id.0
                         && run.finished.is_none()
-                        && !(active.preserve_auth_pause && run.paused == Some(broca_protocol::PauseReason::AuthRequired))
-                        && !(self.spend_limit_timer.is_some() && run.paused == Some(broca_protocol::PauseReason::SpendLimit))
-                        && (run.paused.is_none()
-                            || matches!(error, StoreRunError::Admission(error)
-                                if error.admission_error_class() == broca_protocol::ErrorClass::Permanent))
+                        && !(active.preserve_auth_pause
+                            && run.paused == Some(broca_protocol::PauseReason::AuthRequired))
+                        && !(self.spend_limit_timer.is_some()
+                            && run.paused == Some(broca_protocol::PauseReason::SpendLimit))
+                        && pauses::resume_failure_ends_run(run, error)
                 });
                 unfinished.then(|| match error {
                     StoreRunError::Loop(error) => format!("{error:?}"),
@@ -4588,8 +4601,12 @@ fn retry_of_queued(
 /// serves is what the next open records.
 pub(crate) fn recovery_mode(
     run: &broca_session_store::fold::operations::Run,
+    harness_frozen: bool,
 ) -> Option<StoreRunMode> {
     use broca_session_store::fold::operations::Resolution;
+    if harness_frozen {
+        return harness_freeze::recovery_mode(run);
+    }
     if run.finished.is_none() && run.cancel.is_some() {
         return Some(StoreRunMode::Resume);
     }
@@ -4610,12 +4627,13 @@ pub(crate) fn recovery_mode(
 pub(crate) fn pause_interrupt_waits(
     operations: &broca_session_store::fold::operations::Operations,
 ) -> bool {
-    operations
-        .run
-        .as_ref()
-        .filter(|run| run.finished.is_none())
-        .and_then(|run| run.paused)
-        .is_some_and(|reason| reason != broca_protocol::PauseReason::ToolHeld)
+    operations.harness_freeze.is_none()
+        && operations
+            .run
+            .as_ref()
+            .filter(|run| run.finished.is_none())
+            .and_then(|run| run.paused)
+            .is_some_and(|reason| reason != broca_protocol::PauseReason::ToolHeld)
         && operations
             .queue
             .first()
@@ -4630,10 +4648,11 @@ pub(crate) fn recovery_changes_reads(
         Some(run) => {
             // Use the actor's seal/resume decision. A queued interrupt or a missing durable
             // held pause also changes state before a read can answer it.
-            recovery_mode(run).is_some()
+            let frozen = operations.harness_freeze.is_some();
+            recovery_mode(run, frozen).is_some()
                 || pause_interrupt_waits(operations)
                 || (run.paused != Some(broca_protocol::PauseReason::ToolHeld)
-                    && matches!(run.resolution(), Resolution::ProviderHeld(waiting) if !waiting.is_empty()))
+                    && matches!(run.resolution(), Resolution::ProviderHeld(waiting) if frozen || !waiting.is_empty()))
         }
         None => {
             let now = broca_core::clock::epoch_millis();
@@ -4710,9 +4729,13 @@ fn reopen(command: LineageCmd) {
         LineageCmd::ResumeRestart { reply } => {
             let _ = reply.send(Err(CLOSING.into()));
         }
-        // Dropped unanswered, as the registry reads a reply the actor never sent: it opens the
-        // session again and asks the next actor, as for every other command.
+        // The registry can route another resume to a fresh actor.
         LineageCmd::ResumeHeld { reply } => drop(reply),
+        LineageCmd::AcceptHeldResult { reply, .. } => drop(reply),
+        #[cfg(test)]
+        LineageCmd::HarnessTransitionForTest { reply, .. } => {
+            let _ = reply.send(Err(CLOSING.into()));
+        }
         LineageCmd::Send { reply, .. } => {
             let _ = reply.send(SendOutcome::Reopen);
         }
@@ -4784,7 +4807,6 @@ fn refuse(command: LineageCmd) {
         LineageCmd::RepairRetention { reply } => {
             let _ = reply.send(Err(unserved("retention repair")));
         }
-        // Served by `handle`; never refused here.
         LineageCmd::Store { reply, .. } => {
             let _ = reply.send(crate::store_import::StoreOutcome::Reopen);
         }
@@ -4796,6 +4818,13 @@ fn refuse(command: LineageCmd) {
         }
         LineageCmd::ResumeHeld { reply } => {
             let _ = reply.send(Err(unserved("a late tool result")));
+        }
+        LineageCmd::AcceptHeldResult { reply, .. } => {
+            let _ = reply.send(Err(unserved("a late tool result")));
+        }
+        #[cfg(test)]
+        LineageCmd::HarnessTransitionForTest { reply, .. } => {
+            let _ = reply.send(Err(unserved("a synthetic harness transition")));
         }
         LineageCmd::Import { reply, .. } => {
             let _ = reply.send(crate::actor::ImportOutcome::Error(
@@ -4854,6 +4883,7 @@ mod builders;
 mod cache_policy;
 mod collect;
 mod expiry;
+mod harness_freeze;
 mod held;
 mod held_release;
 mod idle_warm;

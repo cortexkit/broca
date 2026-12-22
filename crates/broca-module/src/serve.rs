@@ -1563,6 +1563,7 @@ pub enum ServeError {
     MediaTooLarge(cortexkit_role_llm_runner::errors::MediaTooLargeDetail),
     ContextCeiling(broca_protocol::ContextCeilingDetail),
     UnknownSend,
+    HarnessFrozen,
     SessionMoving {
         cut_id: String,
     },
@@ -1760,6 +1761,7 @@ impl std::fmt::Display for ServeError {
             Self::Upload(error) => f.write_str(&admission_refusal::upload_message(error)),
             Self::MediaTooLarge(_) => f.write_str("committed image exceeds a reported image limit"),
             ServeError::UnknownSend => write!(f, "send_id is not recorded for this caller"),
+            ServeError::HarnessFrozen => write!(f, "the session is frozen for a harness move"),
             ServeError::SessionMoving { cut_id } => write!(f, "session is moving under cut {cut_id}"),
             ServeError::SessionMoved { .. } => {
                 write!(f, "this session moved to another computer and is held there")
@@ -3319,6 +3321,7 @@ impl ServeHandler for crate::LineageRegistry {
                 pause_reason: reason,
                 delivered,
             }),
+            SendOutcome::HarnessFrozen => Err(ServeError::HarnessFrozen),
             SendOutcome::SessionMoving { cut_id } => Err(ServeError::SessionMoving { cut_id }),
             SendOutcome::SessionMoved { holder } => Err(ServeError::SessionMoved { holder }),
             SendOutcome::Active { run_id, delivered } => Ok(SendResponse::Active {

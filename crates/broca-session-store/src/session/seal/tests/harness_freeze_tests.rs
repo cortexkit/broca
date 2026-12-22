@@ -1,0 +1,395 @@
+use super::{addr, deployment, end, input, start, triple};
+use crate::backend::{MemoryBackend, SessionBackend};
+use crate::checkpoint::Checkpoint;
+use crate::codec::{hex, put_one, put_req, ByteBuf, DecodeError, DecodeErrorKind, Message as _};
+use crate::fold::conversation::Conversation;
+use crate::fold::media::MediaIndexRef;
+use crate::fold::operations::{
+    AppliedView, CacheSend, Enrollment, Estimate, FoldError, Operations, OutputMeasure, Owner,
+    Pending, Plan, Run, SessionUsage, SetupInForce, ViewSlot,
+};
+use crate::keys::Cipher;
+use crate::log::{ChainBase, LogEnd, LogError, LogReader};
+use crate::record::{HarnessFrozen, HarnessThawed, ImportedIds, Pause, Record, Stream};
+use crate::segment::Segment;
+use crate::session::{log_bind, Session, SessionError};
+use broca_protocol::caller::PauseReason;
+use futures::executor::block_on;
+
+crate::message! {
+    @fixture
+    #[derive(Debug)]
+    struct PreviousOperations {
+        1 opt run: Run,
+        2 opt refusal_schedule: serde_json::Value,
+        3 rep queue: Pending,
+        4 opt view_accepted: ViewSlot,
+        5 opt view_applied: AppliedView,
+        6 opt open_change: crate::codec::Id128,
+        7 opt transcript_changed: u64,
+        8 req history_version: u64,
+        9 req unattributed_risk: bool,
+        10 opt setup: SetupInForce,
+        11 opt ordered_next: String,
+        12 opt estimate: Estimate,
+        13 opt last_send_run: String,
+        14 opt last_cache_send: CacheSend,
+        15 req first_protocol_compaction: bool,
+        16 opt output_measure: OutputMeasure,
+        17 opt output_attempt_bytes: u64,
+        18 opt last_cache_attempt_digest: crate::codec::Digest,
+        19 req owner: Owner,
+        20 opt session_usage: SessionUsage,
+        21 rep billing_owed: String,
+        22 opt imported_ids: ImportedIds,
+        23 opt title: String,
+        24 opt plan: Plan,
+        25 opt enrolled: Enrollment,
+        26 req tag_high_water: u64,
+        27 opt [must] source_lineage: String,
+        28 req run_going: bool,
+        29 opt ordered_next_starts_run: bool,
+        30 opt ordered_next_waits_for_run: bool,
+        31 opt ordered_next_expires_at_ms: u64,
+        32 opt move_cut: String,
+        33 opt [must] retention_policy: serde_json::Value,
+        34 opt [must] released_at_ms: u64,
+        35 opt refusal_round_started_at_ms: u64,
+    }
+}
+
+crate::message! {
+    #[derive(Debug)]
+    struct PreviousCheckpoint {
+        1 req covers_through: u64,
+        2 req next_seq: u64,
+        3 req conversation: Conversation,
+        4 req operational: PreviousOperations,
+        5 opt transcript_base: u64,
+        6 opt ledger_base: u64,
+        7 opt activity_ms: u64,
+        8 opt media: MediaIndexRef,
+    }
+}
+
+fn previous_base(body: &[u8]) -> Result<ChainBase, String> {
+    let checkpoint = PreviousCheckpoint::decode(body).map_err(|error| error.to_string())?;
+    Ok(ChainBase {
+        transcript: checkpoint.transcript_base,
+        ledger: checkpoint.ledger_base,
+    })
+}
+
+fn previous_record(kind: u32, body: &[u8]) -> Result<Record, DecodeError> {
+    match kind {
+        1..=10 | 64..=110 => Record::decode(kind, body),
+        _ => Err(DecodeError::new(
+            "Record",
+            DecodeErrorKind::UnknownVariant(kind.into()),
+        )),
+    }
+}
+
+pub(super) fn frozen(move_id: &str, request_key: &str) -> Record {
+    Record::HarnessFrozen(HarnessFrozen {
+        move_id: move_id.into(),
+        request_key: request_key.into(),
+    })
+}
+
+pub(super) fn thawed(move_id: &str, request_key: &str) -> Record {
+    Record::HarnessThawed(HarnessThawed {
+        move_id: move_id.into(),
+        request_key: request_key.into(),
+    })
+}
+
+fn assert_frozen(operations: &Operations) {
+    let freeze = operations.harness_freeze.as_ref().unwrap();
+    assert_eq!(freeze.move_id(), "move-1");
+    assert_eq!(freeze.request_key(), "freeze-1");
+}
+
+fn previous_replay(
+    session: &Session<&MemoryBackend>,
+    bytes: &[u8],
+) -> Result<Vec<Record>, LogError> {
+    let key = session.key.frame_key();
+    let bind = log_bind(&session.head().session_id, &session.open_log().0);
+    let mut reader = LogReader::new(bytes, &key, &bind, 0, previous_base);
+    let mut records = Vec::new();
+    while let Some(batch) = reader.next_batch_decoding(previous_record)? {
+        records.extend(batch.records.into_iter().map(|(_, record)| record));
+    }
+    assert_eq!(reader.finish().end, LogEnd::Clean);
+    Ok(records)
+}
+
+#[test]
+fn harness_freeze_reopens_from_hot_and_sealed_history() {
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let key = deployment(Cipher::None);
+        let mut session = Session::create(&backend, addr(), triple(), &key, false)
+            .await
+            .unwrap();
+        session
+            .append(&[start("r"), input("r", "hello")], true)
+            .await
+            .unwrap();
+        let (log, freeze_at) = session.open_log();
+        let conversation = session.conversation.encode();
+        let features = session.head().features.clone();
+        let freeze = frozen("move-1", "freeze-1");
+        let freeze_seq = session
+            .append(std::slice::from_ref(&freeze), true)
+            .await
+            .unwrap();
+        assert_eq!(session.conversation.encode(), conversation);
+        assert_eq!(session.head().features, features);
+        assert_eq!(session.next_seq(), freeze_seq + 1);
+        let bytes = backend
+            .read_log(&addr(), &log, 0..session.open_log().1)
+            .await
+            .unwrap();
+        let previous_prefix = previous_replay(&session, &bytes[..freeze_at as usize]).unwrap();
+        assert!(matches!(previous_prefix.last(), Some(Record::Input(_))));
+        assert!(matches!(
+            previous_replay(&session, &bytes),
+            Err(LogError::Undecodable { offset, error: DecodeError { kind: DecodeErrorKind::UnknownVariant(111), .. } })
+                if offset == freeze_at
+        ));
+
+        session
+            .append(
+                &[Record::Pause(Pause {
+                    run_id: "r".into(),
+                    reason: PauseReason::Restart,
+                    ts_ms: Some(10),
+                    error: None,
+                    account_limit: None,
+                    spend_limit: None,
+                    routing_admission: None,
+                })],
+                true,
+            )
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+        let view = Session::view(&backend, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert_frozen(&view.operations);
+        assert_eq!(
+            view.operations.run.as_ref().unwrap().paused,
+            Some(PauseReason::Restart)
+        );
+        let mut session = Session::load(&backend, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert_frozen(&session.operations);
+        session.append(&[end("r")], true).await.unwrap();
+        assert_frozen(&session.operations);
+
+        let change = session.seal(None, 1_000).await.unwrap().change;
+        let open = session.open_log_records().await.unwrap();
+        assert!(open
+            .iter()
+            .all(|(_, record)| !matches!(record, Record::HarnessFrozen(_) | Record::Event(_))));
+        let name = format!("{}/l", hex(&change.0));
+        let bytes = backend.get_object(&addr(), &name).await.unwrap().unwrap();
+        let frame_key = session.key.frame_key();
+        let ledger = Segment::open(&bytes, &frame_key, name.as_bytes()).unwrap();
+        assert!((0..ledger.index.blocks.len())
+            .flat_map(|i| ledger.block(i).unwrap())
+            .any(|(seq, record)| (seq, record) == (freeze_seq, freeze.clone())));
+
+        let (log, len) = session.open_log();
+        let bytes = backend.read_log(&addr(), &log, 0..len).await.unwrap();
+        assert!(
+            matches!(previous_replay(&session, &bytes), Err(LogError::Checkpoint(error))
+            if error == "PreviousOperations: unknown field 36 marked must-understand: written by a newer build")
+        );
+        session.close().await.unwrap();
+        let mut session = Session::load(&backend, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert_frozen(&session.operations);
+        assert!(session.operations.run.as_ref().unwrap().finished.is_some());
+        session
+            .append(&[thawed("move-1", "abort-1")], true)
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+        let view = Session::view(&backend, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert!(view.operations.harness_freeze.is_none());
+    });
+}
+
+#[test]
+fn previous_operations_refuses_only_the_checkpoint_with_a_harness_freeze() {
+    let mut operational = Operations::default();
+    operational.apply(&start("r")).unwrap();
+    let mut checkpoint = Checkpoint {
+        covers_through: 2,
+        next_seq: 3,
+        conversation: Conversation::new(false),
+        operational,
+        transcript_base: None,
+        ledger_base: Some(2),
+        activity_ms: None,
+        media: None,
+    };
+    let without_freeze = checkpoint.encode();
+    let previous = PreviousCheckpoint::decode(&without_freeze).unwrap();
+    assert_eq!(previous.operational.run.as_ref().unwrap().run_id, "r");
+    assert_eq!(previous.encode(), without_freeze);
+    assert!(Checkpoint::decode(&without_freeze)
+        .unwrap()
+        .operational
+        .harness_freeze
+        .is_none());
+
+    checkpoint
+        .operational
+        .apply(&frozen("move-1", "freeze-1"))
+        .unwrap();
+    let with_freeze = checkpoint.encode();
+    assert_eq!(
+        PreviousCheckpoint::decode(&with_freeze).unwrap_err(),
+        DecodeError::new(
+            "PreviousOperations",
+            DecodeErrorKind::MustUnderstand { field: 36 }
+        ),
+    );
+    let mut read = Checkpoint::decode(&with_freeze).unwrap();
+    assert_frozen(&read.operational);
+    read.operational.harness_freeze = None;
+    assert_eq!(read.encode(), without_freeze);
+}
+
+#[test]
+fn harness_freeze_records_and_checkpoints_share_scalar_bounds() {
+    let max_move = "😀".repeat(128);
+    let max_key = "e\u{301}".repeat(128);
+    for (move_id, request_key) in [("m", "k"), (&max_move, &max_key)] {
+        let mut operations = Operations::default();
+        for (kind, record) in [
+            (111, frozen(move_id, request_key)),
+            (112, thawed(move_id, request_key)),
+        ] {
+            assert_eq!(record.kind(), kind);
+            assert_eq!(record.stream(), Stream::Ledger);
+            assert_eq!(Record::decode(kind, &record.encode_body()).unwrap(), record);
+        }
+        operations.apply(&frozen(move_id, request_key)).unwrap();
+        let operations = Operations::decode(&operations.encode()).unwrap();
+        let freeze = operations.harness_freeze.unwrap();
+        assert_eq!(
+            (freeze.move_id(), freeze.request_key()),
+            (move_id, request_key)
+        );
+    }
+
+    let long_move = format!("{max_move}😀");
+    let long_key = format!("{max_key}\u{301}");
+    for (field, move_id, request_key) in [
+        ("move_id", "", "k"),
+        ("move_id", &long_move, "k"),
+        ("request_key", "m", ""),
+        ("request_key", "m", &long_key),
+    ] {
+        // Use the canonical encoding, which omits an empty required string.
+        let mut payload = Vec::new();
+        put_req(&mut payload, 1, false, &move_id.to_owned());
+        put_req(&mut payload, 2, false, &request_key.to_owned());
+        let error = Record::decode(111, &payload).unwrap_err();
+        assert_eq!(error.at, field);
+        assert!(matches!(error.kind, DecodeErrorKind::BadValue(_)));
+        assert_eq!(Record::decode(112, &payload).unwrap_err(), error);
+
+        let mut operations = Operations::default();
+        assert_eq!(
+            operations.apply(&frozen(move_id, request_key)),
+            Err(FoldError::InvalidHarnessMove(error.clone())),
+        );
+        assert!(operations.harness_freeze.is_none());
+        let mut bytes = operations.encode();
+        put_one(&mut bytes, 36, true, &ByteBuf(payload));
+        assert_eq!(Operations::decode(&bytes).unwrap_err(), error);
+    }
+}
+
+#[test]
+fn invalid_harness_freeze_transitions_refuse_to_open() {
+    block_on(async {
+        for (prefix, invalid, expected) in [
+            (
+                None,
+                thawed("move-1", "abort-1"),
+                FoldError::HarnessNotFrozen,
+            ),
+            (
+                Some(frozen("move-1", "freeze-1")),
+                thawed("move-2", "abort-1"),
+                FoldError::HarnessThawMoveMismatch,
+            ),
+            (
+                Some(frozen("move-1", "freeze-1")),
+                thawed("move-1", "freeze-1"),
+                FoldError::HarnessThawReusedFreezeKey,
+            ),
+            (
+                Some(frozen("move-1", "freeze-1")),
+                frozen("move-1", "freeze-1"),
+                FoldError::HarnessAlreadyFrozen,
+            ),
+            (
+                Some(frozen("move-1", "freeze-1")),
+                frozen("move-2", "freeze-2"),
+                FoldError::HarnessAlreadyFrozen,
+            ),
+        ] {
+            let backend = MemoryBackend::default();
+            let key = deployment(Cipher::None);
+            let mut session = Session::create(&backend, addr(), triple(), &key, false)
+                .await
+                .unwrap();
+            if let Some(prefix) = prefix {
+                session.append(&[prefix], true).await.unwrap();
+            }
+            let mut operations = session.operations.clone();
+            assert_eq!(operations.apply(&invalid), Err(expected.clone()));
+            assert_eq!(operations.harness_freeze, session.operations.harness_freeze);
+
+            // Write a real batch below the fold so open, not append, sees the contradiction.
+            let (log, len) = session.open_log();
+            let bytes = session.encoder.batch(&[invalid]).unwrap().bytes;
+            backend
+                .append_log(&addr(), &log, &bytes, len, session.version, true)
+                .await
+                .unwrap();
+            drop(session);
+            let before = Session::stored_position(&backend, &addr(), &key)
+                .await
+                .unwrap();
+            let expected = format!("operations: {expected:?}");
+            assert!(
+                matches!(Session::view(&backend, addr(), &triple(), &key).await,
+                Err(SessionError::Fold(error)) if error == expected)
+            );
+            assert!(
+                matches!(Session::load(&backend, addr(), &triple(), &key).await,
+                Err(SessionError::Fold(error)) if error == expected)
+            );
+            assert_eq!(
+                Session::stored_position(&backend, &addr(), &key)
+                    .await
+                    .unwrap(),
+                before
+            );
+        }
+    });
+}

@@ -6,7 +6,7 @@ use crate::actor::CancelOutcome;
 use crate::held_slots::SlotDelivery;
 use crate::held_withdrawals::HeldWithdrawals;
 use crate::late_results_puller::{
-    FeedError, FeedReply, HeldDelivery, LateResultsFeed, LateResultsIntake,
+    FeedError, FeedReply, HeldDelivery, HeldDeliveryOutcome, LateResultsFeed, LateResultsIntake,
 };
 use crate::late_results_store::LateResultsStore;
 use broca_core::tool_plane::{LateResultRegistration, LateResultsIntake as _};
@@ -14,9 +14,14 @@ use cortexkit_role_tool_provider::late_results::{Cursor, LateEntry};
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+#[path = "intake/harness_freeze.rs"]
+mod harness_freeze;
+
 struct Feed {
     entries: Mutex<Vec<LateEntry>>,
     acks: Mutex<Vec<Cursor>>,
+    refuse_ack: std::sync::atomic::AtomicBool,
+    cursor_seq: std::sync::atomic::AtomicU64,
     pulled: Notify,
 }
 
@@ -34,13 +39,16 @@ impl LateResultsFeed for Feed {
             entries,
             cursor: Cursor {
                 provider_incarnation: "provider".into(),
-                seq: 1,
+                seq: self.cursor_seq.load(Ordering::SeqCst),
             },
             more: false,
         })
     }
 
     async fn ack(&self, _: &str, through: &Cursor) -> Result<(), FeedError> {
+        if self.refuse_ack.load(Ordering::SeqCst) {
+            return Err(FeedError::Retryable("synthetic ack refusal".into()));
+        }
         self.acks.lock().unwrap().push(through.clone());
         Ok(())
     }
@@ -60,8 +68,19 @@ impl HeldDelivery for Delivery {
         id: &ToolCallId,
         entry: &LateEntry,
     ) -> Result<(), String> {
+        self.deliver_outcome(registration, id, entry)
+            .await
+            .map(drop)
+    }
+
+    async fn deliver_outcome(
+        &self,
+        registration: &LateResultRegistration,
+        id: &ToolCallId,
+        entry: &LateEntry,
+    ) -> Result<HeldDeliveryOutcome, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.deliver(registration, id, entry).await
+        self.inner.deliver_outcome(registration, id, entry).await
     }
 
     /// Sends the notice as the module does: from the call's provider, with the settings the
@@ -175,17 +194,23 @@ impl Intake {
                 ),
             ]),
             acks: Mutex::new(Vec::new()),
+            refuse_ack: false.into(),
+            cursor_seq: 1.into(),
             pulled: Notify::new(),
         });
+        Self::with_feed(side, key, store, feed)
+    }
+
+    fn with_feed(side: &Side, key: String, store: Arc<LateResultsStore>, feed: Arc<Feed>) -> Self {
         let delivery = Arc::new(Delivery {
             inner: SlotDelivery::new(
                 side.executor.slots.clone(),
                 Arc::new(side.registry.clone()),
-                Arc::new(|id, _| {
+                Arc::new(|id, entry| {
                     Some(ToolResult {
                         tool_call_id: id.clone(),
                         output: ToolOutput::Text {
-                            text: "late answer".into(),
+                            text: format!("late answer from {}", entry.event_id).into(),
                         },
                         cut: None,
                         provider_error_code: None,

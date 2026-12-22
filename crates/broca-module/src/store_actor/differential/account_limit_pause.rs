@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const RESET: u64 = 61_000;
 
+mod harness_freeze;
+
 #[tokio::test]
 async fn run_awaits_account_pause_keeps_the_future_floor_on_all_surfaces() {
     for store in [true] {

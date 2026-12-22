@@ -501,6 +501,9 @@ impl crate::registry::LineageRegistry {
         executor: &dyn crate::executor::RunExecutor,
         now_ms: u64,
     ) -> Option<u64> {
+        if operations.harness_freeze.is_some() {
+            return None;
+        }
         let run = operations
             .run
             .as_ref()

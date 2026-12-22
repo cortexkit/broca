@@ -322,6 +322,54 @@ async fn timed_holds_use_the_later_of_the_router_time_and_thirty_second_floor() 
 }
 
 #[tokio::test]
+async fn harness_freeze_clears_a_due_sign_in_timer_and_an_owed_probe() {
+    for frozen in [true, false] {
+        let mut fixture = Fixture::new(
+            &format!("frozen-timed-hold-{frozen}"),
+            vec![RoutingReply::Hold(Some(2_000)), RoutingReply::Move],
+        )
+        .await;
+        fixture.check().await;
+        assert_eq!(fixture.executor.asks.load(Ordering::SeqCst), 1);
+        if frozen {
+            fixture
+                .actor
+                .append_own(Record::HarnessFrozen(
+                    broca_session_store::record::HarnessFrozen {
+                        move_id: "move-one".into(),
+                        request_key: "freeze-one".into(),
+                    },
+                ))
+                .await
+                .unwrap();
+        }
+        fixture.time(fixture.next());
+        let before = fixture.actor.session.next_seq();
+        fixture.wake().await;
+        let run = fixture.actor.session.operations().run.as_ref().unwrap();
+        if frozen {
+            assert_eq!(run.paused, Some(broca_protocol::PauseReason::AuthRequired));
+            assert_eq!(run.finished, None);
+            assert!(fixture.actor.account_limit_timer.is_none());
+            fixture.actor.sign_in_open_owed = true;
+            fixture.actor.sign_in_open_deadline =
+                Some(tokio::time::Instant::now() + std::time::Duration::from_secs(120));
+            fixture.actor.probe_sign_in_on_open().await;
+            assert!(!fixture.actor.sign_in_open_owed);
+            assert!(fixture.actor.sign_in_open_deadline.is_none());
+            assert_eq!(fixture.actor.session.next_seq(), before);
+            assert_eq!(fixture.executor.asks.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(
+                run.finished,
+                Some(broca_protocol::RunFinishReason::Completed)
+            );
+            assert_eq!(fixture.executor.asks.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_untimed_hold_has_a_floor_but_never_schedules_a_timer() {
     let mut fixture = Fixture::new(
         "untimed-floor",
@@ -492,6 +540,17 @@ async fn reopened(
     Commands,
     tokio::task::JoinHandle<Session<&'static MemoryBackend>>,
 ) {
+    reopened_with(fixture, None).await
+}
+
+async fn reopened_with(
+    fixture: Fixture,
+    seed: Option<Record>,
+) -> (
+    Arc<ScriptedExecutor>,
+    Commands,
+    tokio::task::JoinHandle<Session<&'static MemoryBackend>>,
+) {
     let Fixture {
         actor,
         executor,
@@ -500,9 +559,12 @@ async fn reopened(
         ..
     } = fixture;
     drop(actor);
-    let session = Session::load(backend, SessionAddr(ADDR.into()), &triple(), &deployment())
+    let mut session = Session::load(backend, SessionAddr(ADDR.into()), &triple(), &deployment())
         .await
         .unwrap();
+    if let Some(record) = seed {
+        session.append(&[record], true).await.unwrap();
+    }
     let actor = StoreActor::new(bind(), session, executor.clone(), Box::new(parts))
         .with_retention_clock(executor.clock.clone());
     let (tx, rx) = mpsc::unbounded_channel();
@@ -510,6 +572,8 @@ async fn reopened(
     let task = tokio::spawn(actor.serve(rx));
     (executor, commands, task)
 }
+
+mod harness_freeze;
 
 /// A keyed send to a session whose sign-in probe moved the run to another account and resumed
 /// it is answered while that run works, as for any running run; the actor doesn't wait for the

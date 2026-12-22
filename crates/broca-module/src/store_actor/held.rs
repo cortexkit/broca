@@ -1,16 +1,251 @@
 //! Provider-held continuations rejoin their original batch; they never dispatch it again.
 
 use super::*;
-use broca_session_store::fold::operations::Resolution;
+use crate::held_slots::{HeldIntake, HeldIntakeDecision};
+use broca_session_store::fold::operations::{Resolution, Run};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+pub(super) fn has_saved_held_result(run: &Run) -> bool {
+    run.open_batch.as_ref().is_some_and(|batch| {
+        (0..batch.calls.len()).any(|position| batch.saved_held_result(position).is_some())
+    })
+}
+
+pub(super) struct SavedHeldWake {
+    readiness: Option<tokio::sync::watch::Receiver<u64>>,
+    attempted: u64,
+    in_flight: Option<usize>,
+    retry_at: Option<Instant>,
+    failed_attempts: u8,
+    shutdown: Option<(CancellationToken, CancellationToken)>,
+}
+
+impl SavedHeldWake {
+    pub(super) fn new(registry: Option<&crate::registry::RegistryHandle>) -> Self {
+        Self {
+            readiness: registry.map(crate::registry::RegistryHandle::restart_resume_changes),
+            attempted: 0,
+            in_flight: None,
+            retry_at: None,
+            failed_attempts: 0,
+            shutdown: None,
+        }
+    }
+
+    /// Thaw, fresh readiness or an expired retry delay can take the saved answer without a
+    /// provider wake. Before the first readiness signal, leave admission parked.
+    pub(super) async fn resume_if_ready<B: SessionBackend + Send + Sync + 'static>(
+        &mut self,
+        actor: &mut StoreActor<B>,
+    ) {
+        if actor.harness_frozen() {
+            self.attempted = 0;
+            self.clear_retry();
+            return;
+        }
+        if actor.run.is_some() {
+            return;
+        }
+        let Some(pending) = actor.ready_saved_held_count() else {
+            self.clear_retry();
+            return;
+        };
+        let generation = self
+            .readiness
+            .as_mut()
+            .map_or(1, |changes| *changes.borrow_and_update());
+        let retry_due = self.retry_at.is_some_and(|at| Instant::now() >= at);
+        if generation == 0 || (self.attempted == generation && !retry_due) {
+            return;
+        }
+        self.attempted = generation;
+        self.retry_at = None;
+        actor.resume_saved_held().await;
+        if actor.run.is_some() {
+            self.in_flight = Some(pending);
+        } else {
+            self.rearm_after_attempt(actor, pending);
+        }
+    }
+
+    pub(super) async fn finish_run<B: SessionBackend + Send + Sync + 'static>(
+        &mut self,
+        actor: &mut StoreActor<B>,
+        end: Result<StoreRunEnd, tokio::task::JoinError>,
+    ) {
+        let attempted = self.in_flight.take();
+        actor.finish_run(end).await;
+        if let Some(pending) = attempted {
+            self.rearm_after_attempt(actor, pending);
+        }
+    }
+
+    fn rearm_after_attempt<B: SessionBackend + Send + Sync + 'static>(
+        &mut self,
+        actor: &StoreActor<B>,
+        pending: usize,
+    ) {
+        let Some(remaining) = actor.ready_saved_held_count() else {
+            self.clear_retry();
+            return;
+        };
+        if remaining < pending {
+            // A synced terminal removed a saved answer. Take the next answer on the same
+            // readiness signal; each immediate retry must shrink the remaining work.
+            self.clear_retry();
+            self.attempted = 0;
+            return;
+        }
+        // A refusal or a park without a terminal gets the same bounded backoff as local
+        // account-limit admission checks (30 seconds to ten minutes).
+        self.failed_attempts = self.failed_attempts.saturating_add(1);
+        let seconds = (30 << (self.failed_attempts - 1).min(5)).min(600);
+        self.retry_at = Some(Instant::now() + std::time::Duration::from_secs(seconds));
+    }
+
+    fn clear_retry(&mut self) {
+        self.retry_at = None;
+        self.failed_attempts = 0;
+    }
+
+    pub(super) async fn wait(&mut self, registry: Option<&crate::registry::RegistryHandle>) {
+        if let Some(registry) = registry {
+            self.shutdown.get_or_insert_with(|| {
+                (
+                    registry.stopping_signal(),
+                    registry.accepting_drain_signal(),
+                )
+            });
+        }
+        let shutdown = self.shutdown.as_ref();
+        tokio::select! {
+            _ = async { self.readiness.as_mut().unwrap().changed().await }, if self.readiness.is_some() => {},
+            _ = async { tokio::time::sleep_until(self.retry_at.unwrap()).await }, if self.retry_at.is_some() => {},
+            _ = async { shutdown.unwrap().0.cancelled().await }, if shutdown.is_some() => {},
+            _ = async { shutdown.unwrap().1.cancelled().await }, if shutdown.is_some() => {},
+            else => std::future::pending().await,
+        }
+    }
+}
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
-    /// An open held batch stays parked until a late result wakes it. A crash may have lost
-    /// the pause after the held record, so make that boundary durable before serving commands.
+    pub(super) async fn accept_held_result(
+        &mut self,
+        entry: HeldIntake,
+    ) -> Result<HeldIntakeDecision, String> {
+        let HeldIntake {
+            slots,
+            registration,
+            tool_call_id,
+            event_id,
+            result,
+        } = entry;
+        if registration.bind != self.key || self.session.poisoned() {
+            return Err("the session actor cannot confirm the held call".into());
+        }
+        let call = self.unfinished_run().and_then(|run| {
+            let batch = run.open_batch.as_ref()?;
+            let call = batch.calls.iter().find(|call| {
+                call.id == tool_call_id
+                    && call.intent
+                    && call.terminal.is_none()
+                    && call.key.as_deref() == Some(&registration.call_key)
+            })?;
+            let held = call.held_reply.as_ref().filter(|held| {
+                held.batch_id == batch.batch_id
+                    && held.tool_call_id == tool_call_id
+                    && held.call_key == registration.call_key
+                    && broca_protocol::same_module(&held.module, &registration.module)
+            })?;
+            Some((run, call, held))
+        });
+        let Some((run, call, held)) = call else {
+            return crate::late_results_puller::confirmed_held_result(
+                &self.session,
+                &registration,
+                &tool_call_id,
+                &event_id,
+            )
+            .await;
+        };
+        if let Some(saved) = &call.saved_held_result {
+            slots.discard_deposit(&registration, &tool_call_id);
+            slots.close_call_release(&registration.module, &registration.call_key);
+            return Ok(HeldIntakeDecision::saved_event(&saved.event_id, &event_id));
+        }
+        let frozen = self.harness_frozen();
+        let live = self
+            .run
+            .as_ref()
+            .filter(|active| active.run_id.0 == run.run_id);
+        let live_step_boundary = !frozen
+            && run.paused.is_none()
+            && live.is_some_and(|active| !active.cancel.is_cancelled());
+        if (self.run.is_some() && live.is_none())
+            || live.is_some_and(|active| active.cancel.is_cancelled())
+            || run
+                .cancel
+                .is_some_and(|point| point != CancelPoint::StepBoundary || !live_step_boundary)
+            || (self.run.is_none() && (self.restart_stopping() || self.is_accepting_drain()))
+        {
+            return Err("the held call is closing or changing owners".into());
+        }
+        let result = result
+            .filter(|result| result.tool_call_id == tool_call_id)
+            .ok_or("the feed entry did not map to the registered held call")?;
+        if frozen {
+            if self.run.is_some() || !self.waiting_on_hold() {
+                return Err("the frozen held batch has not parked".into());
+            }
+            let record = Record::HarnessHeldResult(Arc::new(
+                broca_session_store::record::HarnessHeldResult {
+                    run_id: run.run_id.clone(),
+                    batch_id: held.batch_id.clone(),
+                    tool_call_id: tool_call_id.clone(),
+                    module: held.module.clone(),
+                    call_key: registration.call_key.clone(),
+                    event_id,
+                    result,
+                },
+            ));
+            self.session
+                .require_saved_held_result()
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            let saved = self.append_own(record).await;
+            if saved.is_ok() || self.session.poisoned() {
+                // Even if a failed sync is later recovered, an older live deposit must never
+                // take that record's place when the parked batch thaws.
+                slots.discard_deposit(&registration, &tool_call_id);
+            }
+            saved?;
+            slots.close_call_release(&registration.module, &registration.call_key);
+            return Ok(HeldIntakeDecision::Saved);
+        }
+        if self.run.is_none() && !matches!(run.resolution(), Resolution::ProviderHeld(_)) {
+            return Err("the held batch is not eligible to resume".into());
+        }
+        let synced = slots.deposit_entry(
+            &registration,
+            &tool_call_id,
+            (&run.run_id, &held.batch_id),
+            event_id,
+            result,
+        )?;
+        self.resume_held().await?;
+        let cancel = self.run.as_ref().map(|active| active.cancel.clone());
+        Ok(HeldIntakeDecision::WaitForTerminal { synced, cancel })
+    }
+
+    /// Make the held pause durable before serving commands or attempting saved-result admission.
     pub(super) async fn park_held(&mut self) -> bool {
+        let frozen = self.harness_frozen();
         let Some(run) = self.session.operations().run.as_ref() else {
             return false;
         };
-        if !matches!(run.resolution(), Resolution::ProviderHeld(waiting) if !waiting.is_empty()) {
+        if !matches!(run.resolution(), Resolution::ProviderHeld(waiting) if frozen || !waiting.is_empty())
+        {
             return false;
         }
         if run.paused != Some(broca_protocol::PauseReason::ToolHeld) {
@@ -53,8 +288,47 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 
+    /// A saved result is its own wake once thawed. Neither a feed deposit nor a pending hold on
+    /// a sibling should decide whether we try this continuation.
+    pub(super) fn saved_held_ready(&self) -> bool {
+        self.ready_saved_held_count().is_some()
+    }
+
+    fn ready_saved_held_count(&self) -> Option<usize> {
+        if self.run.is_some() || self.harness_frozen() || self.session.poisoned() {
+            return None;
+        }
+        let run = self.unfinished_run().filter(|run| run.cancel.is_none())?;
+        let batch = run.open_batch.as_ref()?;
+        let pending = (0..batch.calls.len())
+            .filter(|&position| batch.saved_held_result(position).is_some())
+            .count();
+        (pending != 0
+            && matches!(run.resolution(), Resolution::ProviderHeld(_))
+            && !self.restart_stopping()
+            && !self.is_accepting_drain())
+        .then_some(pending)
+    }
+
+    async fn resume_saved_held(&mut self) {
+        if !self.waiting_on_hold() {
+            self.park_held().await;
+            if self.session.poisoned() {
+                return;
+            }
+        }
+        if let Err(error) = self.resume_held().await {
+            tracing::warn!(target: "broca.store_actor", %error, "could not resume a saved held result");
+        }
+    }
+
     pub(super) async fn resume_held(&mut self) -> Result<(), String> {
         self.settle_ended_calls();
+        if self.harness_frozen() && (self.run.is_none() || self.paused().is_some()) {
+            // The held batch cannot sync the deposit until thaw. Leave the provider's entry
+            // unacknowledged, without delaying other deliveries for this provider's feed.
+            return Err("session_moving: the held run is frozen".into());
+        }
         if self.is_accepting_drain() && self.run.is_none() {
             return Ok(());
         }

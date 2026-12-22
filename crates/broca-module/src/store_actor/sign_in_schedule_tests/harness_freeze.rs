@@ -1,0 +1,77 @@
+use super::*;
+use broca_session_store::record::HarnessFrozen;
+
+#[tokio::test]
+async fn harness_freeze_suppresses_the_routed_sign_in_probe_on_cold_open() {
+    for frozen in [false, true] {
+        let mut fixture = Fixture::new(
+            &format!("cold-sign-in-{frozen}"),
+            vec![RoutingReply::Refuse, RoutingReply::Move],
+        )
+        .await;
+        fixture.check().await;
+        assert_eq!(fixture.executor.asks.load(Ordering::SeqCst), 1);
+        let before = fixture.actor.session.next_seq();
+        let (executor, commands, task) = reopened_with(
+            fixture,
+            frozen.then(|| {
+                Record::HarnessFrozen(HarnessFrozen {
+                    move_id: "move-one".into(),
+                    request_key: "freeze-one".into(),
+                })
+            }),
+        )
+        .await;
+        idle(&commands).await;
+        if frozen {
+            let (reply, answer) = oneshot::channel();
+            commands
+                .send(LineageCmd::Cancel {
+                    run_id: RunId("r1".into()),
+                    at: broca_records::record::RunCancelAt::Now,
+                    reply,
+                })
+                .unwrap();
+            let cancelled = broca_test_support::wait_for("cancel frozen sign-in", answer, || {
+                format!("routing attempts: {}", executor.asks.load(Ordering::SeqCst))
+            })
+            .await
+            .unwrap();
+            assert_eq!(cancelled, crate::actor::CancelOutcome::Ack);
+            idle(&commands).await;
+        }
+        drop(commands);
+        let session = task.await.unwrap();
+        let run = session.operations().run.as_ref().unwrap();
+        assert_eq!(run.run_id, "r1");
+        let after = session.records_from(before).await.unwrap();
+        let resumed = after
+            .iter()
+            .filter(|(_, record)| matches!(record, Record::Resumed(_)))
+            .count();
+        let steps = after
+            .iter()
+            .filter(|(_, record)| matches!(record, Record::StepStart(_)))
+            .count();
+        if frozen {
+            assert_eq!(executor.asks.load(Ordering::SeqCst), 1);
+            assert_eq!(resumed, 0);
+            assert_eq!(steps, 0);
+            assert_eq!(
+                run.finished,
+                Some(broca_protocol::RunFinishReason::Cancelled)
+            );
+            assert!(after
+                .iter()
+                .all(|(_, record)| !matches!(record, Record::Pause(_))));
+        } else {
+            assert_eq!(executor.asks.load(Ordering::SeqCst), 2);
+            assert_eq!(resumed, 1);
+            assert_eq!(steps, 1);
+            assert_eq!(
+                run.finished,
+                Some(broca_protocol::RunFinishReason::Completed)
+            );
+        }
+    }
+}

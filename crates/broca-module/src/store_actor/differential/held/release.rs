@@ -5,7 +5,7 @@ use broca_core::tool_plane::{HeldRelease, HeldReleaseDelivery, SteerYield};
 use broca_protocol::{BindPrincipal, Delivery, DeliveryOrder, SubmissionRequest};
 use broca_records::record::{FetchOutcome, FrozenProviderDeclarations, ProviderFetch};
 
-fn person(text: &str) -> SubmissionRequest {
+pub(super) fn person(text: &str) -> SubmissionRequest {
     let mut request = request(text);
     request.tools = None;
     request.policy_allowed = Default::default();
@@ -15,7 +15,7 @@ fn person(text: &str) -> SubmissionRequest {
     request
 }
 
-fn plan() -> SendPlan {
+pub(super) fn plan() -> SendPlan {
     plan_with_yield(true)
 }
 
@@ -55,7 +55,7 @@ fn plan_with_yield(yieldable: bool) -> SendPlan {
     }
 }
 
-async fn send(
+pub(super) async fn send(
     side: &Side,
     id: &str,
     request: SubmissionRequest,
@@ -597,7 +597,7 @@ async fn ordered_steer_into_a_held_run_checks_media_on_the_frozen_model() {
 }
 
 /// A step that calls `read` twice, as `c1` and `c2`.
-fn two_reads(id: &str) -> Vec<broca_protocol::NormalizedEvent> {
+pub(super) fn two_reads(id: &str) -> Vec<broca_protocol::NormalizedEvent> {
     let mut step = super::super::super::tests::read_step(id);
     if let broca_protocol::NormalizedEvent::Control(
         broca_protocol::ProviderControl::AssistantMessage { message },
@@ -627,7 +627,7 @@ impl HeldReleaseTransport for Asked {
     }
 }
 
-fn held_key(side: &Side, id: &str) -> String {
+pub(super) fn held_key(side: &Side, id: &str) -> String {
     let held = side.executor.tools.3.lock().unwrap();
     held.iter()
         .find(|(call, _)| call.0 == id)

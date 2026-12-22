@@ -1,7 +1,7 @@
 //! Cancellation evidence for held calls on the session store, without reading the transcript.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use broca_core::tool_plane::LateResultRegistration;
 use broca_protocol::{BindIdentity, RunFinishReason};
@@ -140,7 +140,7 @@ pub(super) async fn cancellation_identities(
                 &triple,
                 runtime.deployment(),
                 None,
-                crate::late_results_puller::withdrawal_record,
+                cancellation_record,
                 &[],
             ))
             .await?
@@ -183,6 +183,17 @@ pub(super) async fn cancellation_identities(
         identities.insert(call.call_key.clone(), identity);
     }
     Ok(identities)
+}
+
+fn cancellation_record(record: Record) -> Option<Record> {
+    match record {
+        Record::HarnessHeldResult(saved) => {
+            let mut identity = Arc::unwrap_or_clone(saved);
+            identity.result.output = broca_protocol::ToolOutput::Text { text: "".into() };
+            Some(Record::HarnessHeldResult(Arc::new(identity)))
+        }
+        record => crate::late_results_puller::withdrawal_record(record),
+    }
 }
 
 /// A call's suffix contains its terminal and its run's end. The tail can find run starts by
@@ -236,8 +247,17 @@ async fn call_identity(
         matches!(record, Record::RunEnd(end) if end.run_id == intent.run_id
             && end.reason == RunFinishReason::Cancelled)
     });
+    // The terminal clears the saved answer from the open batch, but the ledger retains evidence
+    // that the provider already answered. This call doesn't need a withdrawal.
+    let answered = records.iter().any(|(_, record)| {
+        matches!(record, Record::HarnessHeldResult(saved)
+            if saved.call_key == call.call_key && saved.run_id == intent.run_id
+            && saved.batch_id == intent.batch_id && saved.tool_call_id == intent.tool_call_id
+            && broca_protocol::same_module(&saved.module, &call.module))
+    });
     if !held
         || !cancelled
+        || answered
         || !terminal.is_some_and(|outcome| {
             outcome.outcome == CallOutcome::Interrupted
                 && outcome.reason.as_deref() == Some("provider_held_cancelled")

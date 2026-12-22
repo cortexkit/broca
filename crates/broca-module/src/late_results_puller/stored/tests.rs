@@ -40,6 +40,7 @@ fn fixture(held: bool) -> (StoredLineage, RegistrationRow, LateEntry) {
             records,
             run: None,
             foreign: Vec::new(),
+            confirmed_through: u64::MAX,
         },
         RegistrationRow {
             call: LateResultRegistration {
@@ -77,7 +78,7 @@ fn an_intent_waits_until_its_store_held_record_is_durable() {
 }
 
 #[test]
-fn a_store_cancel_settles_without_delivery_before_the_run_ends() {
+fn a_store_cancel_intent_does_not_settle_the_feed() {
     let (mut view, row, entry) = fixture(true);
     let StoredLineage::Readable { records, .. } = &mut view else {
         unreachable!()
@@ -89,7 +90,10 @@ fn a_store_cancel_settles_without_delivery_before_the_run_ends() {
             at: CancelPoint::Now,
         }),
     ));
-    assert_eq!(view.classify("tools", &entry, &row), Classified::NoOp);
+    assert!(matches!(
+        view.classify("tools", &entry, &row),
+        Classified::Blocked(_)
+    ));
     assert_eq!(
         view.retirement_reason(&row.call.call_key),
         None,

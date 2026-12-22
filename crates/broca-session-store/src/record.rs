@@ -35,9 +35,13 @@ use crate::codec::{
 use crate::interned::{Interned, SharedJson};
 use crate::{message, values};
 
+mod harness_move;
 mod outcome_display;
 mod tool_removals;
 use broca_protocol::session_change::ToolRemoval;
+pub(crate) use harness_move::validate_held_result;
+pub(crate) use harness_move::validate_move_keys;
+pub use harness_move::{HarnessFrozen, HarnessHeldResult, HarnessThawed};
 use tool_removals::{moved_subject, validate_refresh_applied};
 pub(crate) use tool_removals::{validate_plan_notes, validate_removals};
 
@@ -2659,6 +2663,9 @@ records! {
         108 Retention,
         109 PlanNotes,
         110 SessionAdopted boxed,
+        111 HarnessFrozen,
+        112 HarnessThawed,
+        113 HarnessHeldResult shared,
     }
 }
 
