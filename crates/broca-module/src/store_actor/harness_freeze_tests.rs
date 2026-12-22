@@ -20,7 +20,7 @@
 //! | The end of a sign-in pause after 14 days | the pause stands, however old | `*keeps_a_sign_in_pause_past_its_limit*` |
 //! | A restart pause, at open and by the start-up sweep | stands, also one older than an hour | `differential::held::restart` |
 //! | A crash orphan | sealed without a model; the pause that leaves stands | `differential::restart_cut::harness_freeze` |
-//! | An interrupt queued behind a pause | waits; only a cancel ends the pause | `*waiting_interrupt_runs_only_after_thaw*`, `*interrupt_cannot_end_restart_pause*` |
+//! | An interrupt queued behind a pause | waits; only a cancel ends the pause | `*waiting_interrupt_runs_only_after_thaw*`, `*keeps_a_new_pause_from_an_interrupt*`, `*interrupt_cannot_end_restart_pause*` |
 //! | The queue, at open and after a run's end | sends accepted before the freeze run; expired ones end | `*drains_startable_orders*` |
 //! | The idle cache warm: its timer, its command, and the start-up sweep | ends; nothing is armed | `differential::keep_warm::resumed::idle::harness_freeze`, `*sweep_arms_no_warm*` |
 //! | `session.warm` | refused; nothing sent or written | `differential::keep_warm::resumed::idle::harness_freeze` |

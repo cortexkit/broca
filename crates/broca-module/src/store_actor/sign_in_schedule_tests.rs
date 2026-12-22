@@ -246,6 +246,12 @@ impl Fixture {
         self.executor.clock.refresh().unwrap();
     }
     async fn check(&mut self) {
+        let answer = self.begin().await;
+        self.actor.run_current_to_end().await;
+        answer.await.unwrap();
+    }
+    /// Sends the first message, or its retry, and leaves its run to be served.
+    async fn begin(&mut self) -> oneshot::Receiver<SendOutcome> {
         let (reply, answer) = oneshot::channel();
         self.actor
             .handle(LineageCmd::Send {
@@ -265,8 +271,7 @@ impl Fixture {
                 reply,
             })
             .await;
-        self.actor.run_current_to_end().await;
-        answer.await.unwrap();
+        answer
     }
     async fn wake(&mut self) {
         let timer = self
@@ -355,6 +360,7 @@ async fn harness_freeze_clears_a_due_sign_in_timer_and_an_owed_probe() {
             fixture.actor.sign_in_open_deadline =
                 Some(tokio::time::Instant::now() + std::time::Duration::from_secs(120));
             fixture.actor.probe_sign_in_on_open().await;
+            assert!(fixture.actor.run.is_none(), "no probe is on its way");
             assert!(!fixture.actor.sign_in_open_owed);
             assert!(fixture.actor.sign_in_open_deadline.is_none());
             assert_eq!(fixture.actor.session.next_seq(), before);

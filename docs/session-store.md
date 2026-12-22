@@ -100,8 +100,8 @@ A session frozen for a move to another harness takes `record-fields/v17`: the le
 `HarnessFrozen` (kind 111), `HarnessThawed` (112) and `HarnessHeldResult` (113, a late tool result
 saved while its call can't go on), and the fields that carry the freeze and the saved result into
 a sealed checkpoint. An older build would admit messages or resume a paused run. This build honours
-a freeze and saves late results under it, for which it raises the name; it never writes a freeze or
-a thaw.
+a freeze, but never writes a freeze or a thaw. Under a freeze it saves late results, and before the
+first one it raises `record-fields/v17` in the state root and in the session head.
 
 The floor names a build raises regardless of which records a session holds are
 `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a subset of the names it knows.

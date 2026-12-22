@@ -51,8 +51,9 @@ pub(crate) fn pause_interrupt_waits(operations: &Operations) -> bool {
 pub(crate) fn recovery_changes_reads(operations: &Operations) -> bool {
     match operations.run.as_ref().filter(|run| run.finished.is_none()) {
         Some(run) => {
-            // Use the actor's seal/resume decision. A queued interrupt or a missing durable
-            // held pause also changes state before a read can answer it.
+            // Use the actor's seal/resume decision. Two more things change the state before a
+            // read can answer it: a queued interrupt, and a run waiting on held calls whose pause
+            // a crash kept from being written, which opening the session writes.
             let frozen = operations.harness_freeze.is_some();
             recovery_mode(run, frozen).is_some()
                 || pause_interrupt_waits(operations)

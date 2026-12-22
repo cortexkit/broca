@@ -28,9 +28,9 @@ impl HarnessFreeze {
 }
 
 impl Operations {
-    /// Whether the latest run is going on. A resumed run is, before its next step clears the
-    /// pause it was stopped with, for as long as the tool calls it still has to send take. A
-    /// freeze keeps a paused run where it is, so there the pause stands until a step follows:
+    /// Whether the latest run is going on. A resumed run is, although the pause it was stopped
+    /// with is only cleared by its next step: it may first send the tool calls the stop kept back,
+    /// which can take an hour. A freeze keeps a paused run where it is, so there the pause stands until a step follows:
     /// the process that recorded the resume may have ended before the run went on.
     pub fn run_goes_on(&self) -> bool {
         self.run_going
