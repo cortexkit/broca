@@ -58,7 +58,12 @@ where
     // it moves onto it at the first run whose plan names a compaction provider: that run enrolls
     // it (see `crate::enroll`).
     let mut admission = admission;
+    let bind = seams.bind.clone();
+    let mut preparing: RunPreparing = broca_session_store::metrics::Phase::RunPrepare
+        .start()
+        .with_session(Box::new(move || Some(broca_core::session_addr(&bind))));
     if let Some(manifest) = admission.manifest.clone() {
+        preparing.pause();
         admission.transport = seams
             .tools
             .run_transport(
@@ -82,6 +87,7 @@ where
                 admission.tools = tools;
             }
         }
+        preparing.resume();
     }
     let contract =
         crate::admit::session_contract(writer.operations(), admission.compaction_plan_version);
@@ -124,6 +130,7 @@ where
         writer,
         parts,
         signed_floor::drops_reasoning(&admission.render_config),
+        &run_facts::held(seams),
     )
     .await?;
     // The enrolling run decides what the session serves about the messages placed before it,
@@ -215,6 +222,7 @@ where
                     seams,
                     compaction.as_ref(),
                     previous_cut_run,
+                    Some(preparing),
                 ))
                 .await?
             }
@@ -229,6 +237,7 @@ where
     if finished.paused.is_none() {
         tell_run_end(&placed, parts, &admission, seams, compaction.as_ref()).await;
     }
+    compaction_setup::leave_for_next_run(&placed, seams, compaction);
     transport.finished(&finished);
     Ok(finished)
 }

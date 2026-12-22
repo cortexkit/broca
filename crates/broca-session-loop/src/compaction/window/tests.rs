@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use broca_core::compaction_v2 as v2;
 use broca_core::provider::StubProvider;
 use broca_core::stub_plane::StubToolPlane;
 use broca_protocol::content::{AssistantMessage, ContentBlock, FinishReason, ToolCall};
@@ -157,6 +158,19 @@ async fn compacted_run_as(
     steps: Vec<Vec<NormalizedEvent>>,
     render_config: Option<&Value>,
 ) -> Vec<broca_protocol::request::CallOptions> {
+    compacted_run_in(None, session, parts, run_id, steps, render_config).await
+}
+
+/// [`compacted_run_as`] under the compaction state `compaction`, which an open session keeps for
+/// all its runs.
+async fn compacted_run_in(
+    compaction: Option<&Arc<v2::session::Session>>,
+    session: &mut Session<&MemoryBackend>,
+    parts: &mut MemoryParts,
+    run_id: &str,
+    steps: Vec<Vec<NormalizedEvent>>,
+    render_config: Option<&Value>,
+) -> Vec<broca_protocol::request::CallOptions> {
     let provider = StubProvider::new(steps);
     let request: SubmissionRequest = serde_json::from_value(json!({
         "model": {"provider_module_id": "stub", "model_id": "m"},
@@ -208,7 +222,7 @@ async fn compacted_run_as(
         now_ms: &now,
         session_address: None,
         compaction_plane: Some(&Quiet),
-        compaction_session: None,
+        compaction_session: compaction.cloned(),
         compaction_changes: true,
         keep_warm: None,
         account_reports: None,
@@ -598,4 +612,5 @@ async fn a_view_that_shows_a_sealed_message_again_hides_its_removed_reasoning() 
     );
 }
 
+mod between_runs;
 mod step_cost;

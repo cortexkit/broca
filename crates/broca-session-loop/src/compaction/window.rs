@@ -17,24 +17,30 @@
 //!   both are projected again, with everything after them;
 //! - the assistant message whose calls are still running is projected again at every read.
 //!
-//! A seal or a revert moves the window's start, and an enrollment changes how messages placed
-//! before it are served: either replaces everything kept, as does a transcript read through
-//! another session. The sealed entries the views name come in front of the window's, rebuilt
-//! when the views or the window's start change.
+//! A run leaves what it kept to the session's next run (`compaction_v2::between_runs`), which
+//! reads another copy of the conversation, and a seal rebuilds the window's messages. Either way
+//! the conversation can't say what changed, so each kept message is compared with the window's:
+//! the records its content came from, which never change, and its entry state. A seal moves the
+//! window's start forward, and the entries of the messages it moved out go. An enrollment changes
+//! how messages placed before it are served, so it replaces everything kept, as does a window
+//! that starts earlier or a transcript read through another session. The sealed entries the
+//! views name come in front of the window's, rebuilt when the views or the window's start change.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use broca_core::compaction_v2::entries::RideEnvelopes;
-use broca_protocol::content::{ContentBlock, Message, ToolOutput};
+use broca_protocol::content::{ContentBlock, Message, Role, ToolOutput};
+use broca_protocol::text::Text;
 use broca_session_store::fold::conversation::{
-    BlockRef, ChangeMark, Conversation, Delivered, EntryState,
+    BlockRef, ChangeMark, Conversation, Delivered, EntryState, WindowMessage,
 };
 use broca_session_store::held::{serde_heap_bytes, HeldBytes};
 use broca_session_store::session::{EnrollmentOverlay, StoredEntry};
 use cortexkit_role_compaction::part::{Part, PartBody};
 use cortexkit_role_compaction::read::Entry;
 
+use super::prompt::KeptPrompt;
 use super::{BuiltFor, Transcript};
 
 /// What a run keeps of the transcript between its steps' reads. Every read the run makes shares
@@ -43,13 +49,37 @@ use super::{BuiltFor, Transcript};
 #[derive(Clone, Default)]
 pub struct WindowTranscript(Arc<Mutex<Kept>>);
 
-/// What the window's entries were served under: a change to any of it replaces them all.
-#[derive(Clone, PartialEq)]
+/// What the window's entries were served under.
+#[derive(Clone)]
 struct WindowKey {
     session: String,
     window_start: u64,
-    /// The newest message placed before the session enrolled, for a session that enrolled.
-    enrolled_through: Option<u64>,
+    /// How the messages placed before the session enrolled are served, for a session that
+    /// enrolled.
+    enrollment: Option<EnrollmentOverlay>,
+}
+
+impl WindowKey {
+    /// Whether an entry served under this key is served the same under `other`, wherever the two
+    /// windows start.
+    fn serves_as(&self, other: &Self) -> bool {
+        self.session == other.session
+            && match (&self.enrollment, &other.enrollment) {
+                (Some(ours), Some(theirs)) => ours.same_as(theirs),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+/// What of the kept window still stands for a conversation.
+struct Standing {
+    /// How many of the first kept messages left the window.
+    gone: usize,
+    /// How many of the kept messages after those stand.
+    stand: usize,
+    /// Whether the window may hold them as other copies than the kept entries share text with.
+    copied: bool,
 }
 
 #[derive(Default)]
@@ -72,6 +102,8 @@ struct Kept {
     /// when `rides_stale` is set.
     rides: Arc<RideEnvelopes>,
     rides_stale: bool,
+    /// The run's stored prompt, while no run uses it.
+    prompt: Option<KeptPrompt>,
 }
 
 /// One projected window message: its entry state as it was when projected, and whether it is a
@@ -80,6 +112,32 @@ struct Kept {
 struct KeptMessage {
     state: EntryState,
     suppressed: bool,
+    content: Content,
+}
+
+/// What tells the content of one window message, for a reader that keeps what it derived from it.
+pub(super) struct Content {
+    /// The records the content came from. A record never changes, so a message from the same ones
+    /// has the same content.
+    sources: Arc<[u64]>,
+    /// The message itself, when its records aren't known.
+    message: Option<Arc<Message>>,
+}
+
+impl Content {
+    pub(super) fn of(message: &WindowMessage) -> Self {
+        let sources = message.shared_sources();
+        let message = message.held().filter(|_| sources.is_empty()).cloned();
+        Self { sources, message }
+    }
+
+    /// Whether `message` has this content.
+    pub(super) fn is(&self, message: &WindowMessage) -> bool {
+        match &self.message {
+            Some(kept) => message.held().is_some_and(|held| Arc::ptr_eq(kept, held)),
+            None => !self.sources.is_empty() && *self.sources == *message.sources(),
+        }
+    }
 }
 
 /// The held assistant message's id and delivered texts, whose rides a transcript adds.
@@ -121,20 +179,129 @@ impl Kept {
         Arc::make_mut(&mut self.entries).truncate(keep);
     }
 
-    /// The window position of the first kept message whose entry changed since the last read:
-    /// its entry state was restated, or the message after it changed (text joined into a tool
-    /// message changes the entry of the assistant message whose calls it answers, too).
-    fn first_changed(&self, conversation: &Conversation) -> Option<usize> {
+    /// What of the kept window stands for `conversation`, served under `key`; `None` when nothing
+    /// does.
+    fn standing(&self, key: &WindowKey, conversation: &Conversation) -> Option<Standing> {
+        let kept = self.key.as_ref().filter(|kept| kept.serves_as(key))?;
+        let gone = key.window_start.checked_sub(kept.window_start)? as usize;
+        let left = self.states.len().checked_sub(gone)?;
+        let changed = self.first_changed(conversation);
+        let copied = changed == Some(0);
+        let changed = match changed {
+            // Everything: a seal replaced the window, or this is another copy of it.
+            Some(0) => self.first_differing(gone, conversation),
+            changed => {
+                changed.map(|ordinal| ordinal.saturating_sub(conversation.window_start()) as usize)
+            }
+        };
+        Some(Standing {
+            gone,
+            stand: changed.unwrap_or(left).min(left),
+            copied,
+        })
+    }
+
+    /// The lowest ordinal whose entry changed since the last read, by the conversation's own
+    /// record of changes: its entry state was restated, or the message after it changed (text
+    /// joined into a tool message changes the entry of the assistant message whose calls it
+    /// answers, too). 0 when that record can't tell.
+    fn first_changed(&self, conversation: &Conversation) -> Option<u64> {
         let changes = &conversation.changes;
         let restated = changes.states_since(self.seen);
         let rewritten = changes
             .messages_since(self.seen)
             .map(|ordinal| ordinal.saturating_sub(1));
-        let ordinal = match (restated, rewritten) {
-            (Some(a), Some(b)) => a.min(b),
-            (a, b) => a.or(b)?,
-        };
-        Some(ordinal.saturating_sub(conversation.window_start()) as usize)
+        match (restated, rewritten) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The window position of the first kept message, after the `gone` that left the window,
+    /// whose entry may differ from the one `conversation`'s message has now: its entry state
+    /// differs, or the content of the message after it does. The newest kept message is always
+    /// one, since what was placed after it may belong to its entry.
+    fn first_differing(&self, gone: usize, conversation: &Conversation) -> Option<usize> {
+        let kept = &self.states[gone..];
+        let start = conversation.window_start();
+        for (at, kept) in kept.iter().enumerate() {
+            match conversation.window_entry(start + at as u64) {
+                Some((message, _)) if !kept.content.is(message) => {
+                    return Some(at.saturating_sub(1))
+                }
+                Some((_, state)) if kept.state != *state => return Some(at),
+                Some(_) => {}
+                None => return Some(at.saturating_sub(1)),
+            }
+        }
+        kept.len().checked_sub(1)
+    }
+
+    /// Forgets the entries of the first `gone` kept messages, which left the window, and their
+    /// rides. The sealed entries in front were for the window as it started before.
+    fn drop_front(&mut self, gone: usize) {
+        if gone == 0 {
+            return;
+        }
+        if !self.rides_stale {
+            let rides = Arc::make_mut(&mut self.rides);
+            for kept in &self.states[..gone] {
+                if let (false, Some(facts)) = (kept.suppressed, &kept.state.facts) {
+                    crate::entries::forget_rides(rides, &facts.mid, &kept.state.delivered);
+                }
+            }
+        }
+        self.states.drain(..gone);
+        let sealed = self.sealed;
+        Arc::make_mut(&mut self.entries).drain(sealed..sealed + gone);
+        self.sealed_for = None;
+    }
+
+    /// Shares the kept window entries' tool outputs and facts with `conversation`'s messages
+    /// again, where equal: a seal reads the window's messages anew, and the entries would
+    /// otherwise hold a second copy of every output.
+    fn share_with(&mut self, conversation: &Conversation) {
+        let (sealed, start) = (self.sealed, conversation.window_start());
+        for (at, kept) in self.states.iter_mut().enumerate() {
+            let ordinal = start + at as u64;
+            if let Some((_, state)) = conversation.window_entry(ordinal) {
+                kept.state = state.clone();
+            }
+            let Some(results) = conversation
+                .window_message(ordinal + 1)
+                .filter(|next| next.role() == Role::Tool)
+            else {
+                continue;
+            };
+            let unshared = |part: &Part, text: &Text| match &part.body {
+                PartBody::Tool(tool) => tool
+                    .output
+                    .as_deref()
+                    .is_some_and(|output| output.as_ptr() != text.as_ptr() && *output == **text),
+                _ => false,
+            };
+            for block in results.blocks() {
+                let BlockRef::Held(ContentBlock::ToolResult(result)) = block else {
+                    continue;
+                };
+                let ToolOutput::Text { text } = &result.output else {
+                    continue;
+                };
+                let entry = sealed + at;
+                let Some(part) = self.entries[entry]
+                    .parts
+                    .iter()
+                    .position(|part| unshared(part, text))
+                else {
+                    continue;
+                };
+                if let PartBody::Tool(tool) =
+                    &mut Arc::make_mut(&mut self.entries)[entry].parts[part].body
+                {
+                    tool.output = Some(text.shared().into());
+                }
+            }
+        }
     }
 
     fn rebuild_rides(&mut self) {
@@ -251,6 +418,7 @@ impl Kept {
             + open
             + self.sealed_messages.heap_bytes()
             + self.sealed_delivered.heap_bytes()
+            + self.prompt.as_ref().map_or(0, KeptPrompt::held_bytes)
             + 2 * std::mem::size_of::<usize>()
             + std::mem::size_of::<RideEnvelopes>()
     }
@@ -332,13 +500,9 @@ impl WindowTranscript {
     ) -> u64 {
         let kept = self.0.lock().expect("window transcript");
         let key = window_key(session, conversation, enrollment);
-        let from =
-            if kept.key.as_ref() != Some(&key) || kept.states.len() > conversation.entries.len() {
-                0
-            } else {
-                kept.first_changed(conversation)
-                    .map_or(kept.states.len(), |changed| changed.min(kept.states.len()))
-            };
+        let from = kept
+            .standing(&key, conversation)
+            .map_or(0, |standing| standing.stand);
         conversation.window_start() + from as u64
     }
 
@@ -355,16 +519,25 @@ impl WindowTranscript {
     ) -> Result<(), String> {
         let mut kept = self.0.lock().expect("window transcript");
         let key = window_key(session, conversation, enrollment);
-        if kept.key.as_ref() != Some(&key) || kept.states.len() > conversation.entries.len() {
-            kept.reset_window(key);
-        }
         // The held assistant message's entry, projected at the last read, goes first: it is
         // projected again below.
         if kept.open.take().is_some() {
             Arc::make_mut(&mut kept.entries).pop();
         }
-        if let Some(from) = kept.first_changed(conversation) {
-            kept.truncate_window(from);
+        match kept.standing(&key, conversation) {
+            Some(Standing {
+                gone,
+                stand,
+                copied,
+            }) => {
+                kept.drop_front(gone);
+                kept.truncate_window(stand);
+                kept.key = Some(key);
+                if copied {
+                    kept.share_with(conversation);
+                }
+            }
+            None => kept.reset_window(key),
         }
         kept.seen = conversation.changes.mark();
         let from = conversation.window_start() + kept.states.len() as u64;
@@ -382,6 +555,8 @@ impl WindowTranscript {
         for stored in window {
             let state = stored.state.clone();
             let suppressed = enrollment.is_some_and(|overlay| overlay.suppressed(stored.ordinal));
+            let placed = conversation.window_message(stored.ordinal);
+            let content = Content::of(placed.ok_or("a served window message isn't in the window")?);
             let stored = served(enrollment, stored);
             let entry = project(&stored)?;
             Arc::make_mut(&mut kept.entries).push(entry);
@@ -393,7 +568,11 @@ impl WindowTranscript {
                     &stored.state.delivered,
                 );
             }
-            kept.states.push(KeptMessage { state, suppressed });
+            kept.states.push(KeptMessage {
+                state,
+                suppressed,
+                content,
+            });
         }
         if let Some((ordinal, message, state)) = conversation.open_entry() {
             let stored = served(
@@ -419,6 +598,37 @@ impl WindowTranscript {
             });
         }
         Ok(())
+    }
+
+    /// The stored prompt a run before left with this transcript, or a new one. The run gives it
+    /// back with [`WindowTranscript::keep_prompt`].
+    pub(crate) fn take_prompt(&self) -> KeptPrompt {
+        let mut kept = self.0.lock().expect("window transcript");
+        kept.prompt.take().unwrap_or_default()
+    }
+
+    pub(crate) fn keep_prompt(&self, prompt: KeptPrompt) {
+        self.0.lock().expect("window transcript").prompt = Some(prompt);
+    }
+
+    /// The transcript a run left between runs (see [`WindowTranscript::leave`]).
+    pub(crate) fn left(kept: Arc<dyn std::any::Any + Send + Sync>) -> Option<Self> {
+        kept.downcast().ok().map(Self)
+    }
+
+    /// What this run leaves of its transcript for the session's next run, with the bytes it
+    /// holds. The sealed entries in front stay only until that run's first read: a revert into
+    /// sealed history between the runs could have changed them.
+    pub(crate) fn leave(
+        self,
+        conversation: &Conversation,
+    ) -> Option<(Arc<dyn std::any::Any + Send + Sync>, usize)> {
+        let bytes = {
+            let mut kept = self.0.lock().ok()?;
+            kept.sealed_for = None;
+            kept.held_bytes(conversation)
+        };
+        Some((self.0, bytes))
     }
 
     /// What decided the sealed entries in front, if any are kept.
@@ -500,6 +710,6 @@ fn window_key(
     WindowKey {
         session,
         window_start: conversation.window_start(),
-        enrolled_through: enrollment.map(EnrollmentOverlay::through_ordinal),
+        enrollment: enrollment.cloned(),
     }
 }

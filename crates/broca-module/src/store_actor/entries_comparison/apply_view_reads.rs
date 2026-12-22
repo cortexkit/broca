@@ -16,6 +16,8 @@ use super::super::StoreActor;
 
 #[path = "apply_view_reads/beside.rs"]
 mod beside;
+#[path = "apply_view_reads/between_runs.rs"]
+mod between_runs;
 #[path = "apply_view_reads/broad.rs"]
 mod broad;
 #[path = "apply_view_reads/handed_over.rs"]

@@ -47,6 +47,12 @@ thread_local! {
 }
 
 impl EnrollmentOverlay {
+    /// Whether `other` decides the same. Two copies of one overlay are told by what they share,
+    /// without comparing the decisions.
+    pub fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.entries, &other.entries) || self == other
+    }
+
     /// The overlay over `entries`, which must hold one entry per ordinal from 1, in order.
     pub fn new(entries: Arc<EnrolledEntries>) -> Result<Self, String> {
         #[cfg(test)]
