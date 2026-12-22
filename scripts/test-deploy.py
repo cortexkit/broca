@@ -435,9 +435,13 @@ raise SystemExit(int(os.environ.get("CI_EXIT", "0")))
             self.assertEqual(self.remote("refs/tags/v0.0.2"), "")
         finally:
             release.touch()
-            while "published v0.0.2" not in log.read_text() and time.monotonic() < deadline:
+            # The job's last act. Leaving earlier would remove the repositories while it still
+            # pushes to them.
+            last = f"deleted refs/heads/train/deploy-{self.sha}"
+            while last not in log.read_text() and time.monotonic() < deadline:
                 time.sleep(.01)
         self.assertIn("published v0.0.2", log.read_text())
+        self.assertIn(last, log.read_text())
         self.assert_checkout_untouched()
 
 
