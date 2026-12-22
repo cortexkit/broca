@@ -457,6 +457,7 @@ fn made(id: &str, key: &str, unanswered: Option<Unanswered>) -> CallFacts {
         finished_at_ms: None,
         unanswered,
         tool_route: None,
+        display_fact: None,
     }
 }
 
