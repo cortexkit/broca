@@ -155,7 +155,7 @@ async fn overlay_trust_mismatch_restarts_from_page_one_and_installs_only_the_sec
     });
     let started = Instant::now();
     poller.poll().await.unwrap();
-    assert!(started.elapsed() < REFRESH_BUDGET);
+    assert!(started.elapsed() < REQUESTED_REFRESH_BUDGET);
     assert_eq!(route.arguments.lock().unwrap().len(), 6);
     let args = route.arguments.lock().unwrap();
     assert_eq!(args[0], args_at_page_one());
@@ -204,7 +204,9 @@ async fn trust_id_restarts_charge_the_page_and_byte_budgets_without_touching_a_c
         let poller = trusted_poller(&dir, route.clone(), cache.clone(), move || {
             TrustObservation::Record(observed.clone())
         });
-        let result = poller.poll_with_limits(pages, bytes).await;
+        let result = poller
+            .poll_with_limits(pages, bytes, RefreshKind::Requested)
+            .await;
         assert!(
             matches!(result, Err(PollError::Refused { reason: ref message, .. }) if message.contains(reason)),
             "{result:?}"
@@ -237,8 +239,27 @@ async fn refresh_times_out_at_ten_seconds_including_time_on_abandoned_passes() {
         TrustObservation::Record(record.clone())
     });
     let started = Instant::now();
-    assert_eq!(poller.poll().await, Err(PollError::TimedOut));
+    assert_eq!(poller.poll().await, Err(PollError::WaitTimedOut));
     assert_eq!(started.elapsed(), Duration::from_secs(10));
+    assert_eq!(route.arguments.lock().unwrap().len(), 3);
+    assert!(cache.snapshot().is_err());
+    assert!(!dir.join("lkg.json").exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_refresh_times_out_at_sixty_seconds_across_passes() {
+    let dir = test_dir();
+    let cache = test_pass_cache(&dir);
+    let stale = serde_json::to_value(marked_response(7, 10, &replacement_trust())).unwrap();
+    let route = scripted_route((0..3).map(|_| Ok(stale.clone())).collect());
+    *route.delay.lock().unwrap() = Some(Duration::from_secs(25));
+    let record = verified(5);
+    let poller = trusted_poller(&dir, route.clone(), cache.clone(), move || {
+        TrustObservation::Record(record.clone())
+    });
+    let started = Instant::now();
+    assert_eq!(poller.poll_background().await, Err(PollError::TimedOut));
+    assert_eq!(started.elapsed(), Duration::from_secs(60));
     assert_eq!(route.arguments.lock().unwrap().len(), 3);
     assert!(cache.snapshot().is_err());
     assert!(!dir.join("lkg.json").exists());
@@ -266,7 +287,9 @@ async fn withdrawal_is_terminal_even_outside_the_remaining_byte_budget() {
             TrustObservation::Record(record.clone())
         });
         assert_eq!(
-            poller.poll_with_limits(MAX_CATALOG_PAGES, bytes).await,
+            poller
+                .poll_with_limits(MAX_CATALOG_PAGES, bytes, RefreshKind::Requested)
+                .await,
             Err(PollError::Withdrawn)
         );
         assert_eq!(route.arguments.lock().unwrap().len(), calls);
@@ -345,6 +368,139 @@ fn hold_first_call(route: &FakeRoute) -> Arc<FirstCallGate> {
     });
     *route.first_call_gate.lock().unwrap() = Some(gate.clone());
     gate
+}
+
+fn first_install(poller: &CatalogPoller) -> tokio::sync::oneshot::Receiver<()> {
+    let (installed, done) = tokio::sync::oneshot::channel();
+    *poller.first_refresh.lock().unwrap() = Some(Box::new(move |_| {
+        let _ = installed.send(());
+    }));
+    done
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_joins_a_background_refresh_but_only_waits_ten_seconds() {
+    let dir = test_dir();
+    let cache = test_pass_cache(&dir);
+    let record = verified(5);
+    let page = serde_json::to_value(marked_response(7, 10, &record)).unwrap();
+    let route = scripted_route(vec![Ok(page), Ok(wrapped_refusal("no_coverage"))]);
+    *route.delay.lock().unwrap() = Some(Duration::from_millis(7500));
+    let gate = hold_first_call(&route);
+    let poller = trusted_poller(&dir, route.clone(), cache.clone(), move || {
+        TrustObservation::Record(record.clone())
+    });
+    let background = tokio::spawn({
+        let poller = poller.clone();
+        async move { poller.poll_background().await }
+    });
+    broca_test_support::wait_for(
+        "background catalog page",
+        gate.entered.notified(),
+        String::new,
+    )
+    .await;
+
+    let started = Instant::now();
+    let mut request = Box::pin(poller.poll());
+    assert!(futures::poll!(&mut request).is_pending());
+    gate.release.add_permits(1);
+    assert_eq!(request.await, Err(PollError::WaitTimedOut));
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
+    assert!(!background.is_finished());
+    assert!(!dir.join("lkg.json").exists());
+
+    background.await.unwrap().unwrap();
+    assert_eq!(route.arguments.lock().unwrap().len(), 2);
+    assert_eq!(cache.snapshot().unwrap().catalog_version(), 7);
+    assert_eq!(
+        test_pass_cache(&dir).snapshot().unwrap().catalog_version(),
+        7
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_startup_poll_joins_a_requested_refresh_and_retries_after_its_deadline() {
+    let dir = test_dir();
+    let cache = test_pass_cache(&dir);
+    let record = verified(5);
+    let page = serde_json::to_value(marked_response(7, 10, &record)).unwrap();
+    let route = scripted_route(vec![
+        Ok(page.clone()),
+        Ok(page),
+        Ok(wrapped_refusal("no_coverage")),
+    ]);
+    let gate = hold_first_call(&route);
+    let poller = trusted_poller(&dir, route.clone(), cache.clone(), move || {
+        TrustObservation::Record(record.clone())
+    });
+    let installed = first_install(&poller);
+    let started = Instant::now();
+    let requested = tokio::spawn({
+        let poller = poller.clone();
+        async move { poller.poll().await }
+    });
+    broca_test_support::wait_for(
+        "requested catalog page",
+        gate.entered.notified(),
+        String::new,
+    )
+    .await;
+    let background = spawn_catalog_poll(poller);
+
+    assert_eq!(requested.await.unwrap(), Err(PollError::WaitTimedOut));
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        route.arguments.lock().unwrap().len(),
+        1,
+        "the poll joined the request and is in backoff"
+    );
+    assert_eq!(cache.total_refusals(), 1, "the shared flight expired");
+    assert!(!dir.join("lkg.json").exists());
+
+    broca_test_support::wait_for("successful startup retry", installed, String::new)
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(16),
+        "the first retry follows the five-second failure backoff"
+    );
+    assert_eq!(route.arguments.lock().unwrap().len(), 3);
+    assert_eq!(cache.snapshot().unwrap().catalog_version(), 7);
+    background.abort();
+    assert!(background.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_start_installs_after_fifteen_seconds_of_catalog_replies() {
+    let dir = test_dir();
+    let cache = test_pass_cache(&dir);
+    let record = verified(5);
+    let page = serde_json::to_value(marked_response(7, 10, &record)).unwrap();
+    let route = scripted_route(vec![Ok(page), Ok(wrapped_refusal("no_coverage"))]);
+    *route.delay.lock().unwrap() = Some(Duration::from_millis(7500));
+    let poller = trusted_poller(&dir, route.clone(), cache.clone(), move || {
+        TrustObservation::Record(record.clone())
+    });
+    let installed = first_install(&poller);
+    let started = Instant::now();
+    let task = spawn_catalog_poll(poller);
+
+    broca_test_support::wait_for("first catalog install", installed, String::new)
+        .await
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(15));
+    assert!(started.elapsed() < Duration::from_secs(16));
+    assert_eq!(route.arguments.lock().unwrap().len(), 2);
+    assert_eq!(cache.total_refusals(), 0);
+    assert_eq!(cache.snapshot().unwrap().catalog_version(), 7);
+    assert_eq!(
+        test_pass_cache(&dir).snapshot().unwrap().catalog_version(),
+        7
+    );
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]

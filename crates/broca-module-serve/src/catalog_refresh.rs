@@ -26,7 +26,11 @@ const CATALOG_WARMUP: Duration = Duration::from_secs(10 * 60);
 const MAX_CATALOG_PAGES: usize = 256;
 const MAX_CATALOG_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CATALOG_PASSES: usize = 3;
-const REFRESH_BUDGET: Duration = Duration::from_secs(10);
+// Bound the delay for work that needs the catalog before it can proceed.
+const REQUESTED_REFRESH_BUDGET: Duration = Duration::from_secs(10);
+// Startup and periodic polls have no caller to delay. A busy host should still be able to
+// finish reading its first list rather than timing out on each poll.
+const BACKGROUND_REFRESH_BUDGET: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PollError {
@@ -39,6 +43,7 @@ pub enum PollError {
     },
     Withdrawn,
     TimedOut,
+    WaitTimedOut,
     Cache(String),
 }
 
@@ -52,6 +57,7 @@ impl std::fmt::Display for PollError {
             Self::Refused { reason, .. } => write!(f, "fusiform refused: {reason}"),
             Self::Withdrawn => write!(f, "fusiform refused: {CODE_CATALOG_WITHDRAWN}"),
             Self::TimedOut => write!(f, "fusiform catalog refresh exceeded its time limit"),
+            Self::WaitTimedOut => write!(f, "timed out waiting for the fusiform catalog refresh"),
             Self::Cache(error) => write!(f, "catalog cache: {error}"),
         }
     }
@@ -173,6 +179,21 @@ struct ReadBudget {
     transport_retried: bool,
 }
 
+#[derive(Clone, Copy)]
+enum RefreshKind {
+    Requested,
+    Background,
+}
+
+impl RefreshKind {
+    fn budget(self) -> Duration {
+        match self {
+            Self::Requested => REQUESTED_REFRESH_BUDGET,
+            Self::Background => BACKGROUND_REFRESH_BUDGET,
+        }
+    }
+}
+
 impl CatalogPoller {
     pub fn new(
         connection: Arc<SubcConnection>,
@@ -208,17 +229,27 @@ impl CatalogPoller {
     }
 
     pub async fn poll(self: &Arc<Self>) -> Result<(), PollError> {
-        self.poll_with_limits(MAX_CATALOG_PAGES, MAX_CATALOG_BYTES)
+        self.poll_with_limits(MAX_CATALOG_PAGES, MAX_CATALOG_BYTES, RefreshKind::Requested)
             .await
+    }
+
+    async fn poll_background(self: &Arc<Self>) -> Result<(), PollError> {
+        self.poll_with_limits(
+            MAX_CATALOG_PAGES,
+            MAX_CATALOG_BYTES,
+            RefreshKind::Background,
+        )
+        .await
     }
 
     async fn poll_with_limits(
         self: &Arc<Self>,
         max_pages: usize,
         max_bytes: usize,
+        kind: RefreshKind,
     ) -> Result<(), PollError> {
         let started = Instant::now();
-        let deadline = started + REFRESH_BUDGET;
+        let deadline = started + kind.budget();
         let budget = ReadBudget {
             deadline,
             pages_left: max_pages,
@@ -259,9 +290,20 @@ impl CatalogPoller {
                 }
             }
         };
-        let finished = result
-            .wait_for(Option::is_some)
-            .await
+        // The flight keeps the deadline of the poll that started it. Only a requesting caller
+        // stops waiting at its own deadline; it must not report a shared failure or end the flight.
+        let wait = result.wait_for(Option::is_some);
+        let completed = match kind {
+            RefreshKind::Requested => {
+                let result = timeout_at(deadline, wait).await;
+                if Instant::now() >= deadline {
+                    return Err(PollError::WaitTimedOut);
+                }
+                result.map_err(|_| PollError::WaitTimedOut)?
+            }
+            RefreshKind::Background => wait.await,
+        };
+        let finished = completed
             .map_err(|error| PollError::Transport(format!("catalog refresh stopped: {error}")))?
             .clone();
         finished.expect("refresh published its result")
@@ -299,6 +341,7 @@ impl CatalogPoller {
                 PollError::Protocol(_) => "catalog_protocol",
                 PollError::Refused { .. } | PollError::Withdrawn => "catalog_refused",
                 PollError::Cache(_) => "catalog_cache_refused",
+                PollError::WaitTimedOut => return result,
             };
             broca_module::diagnostics::CATALOG_REFUSALS.record(broca_module::diagnostics::Event {
                 at_ms: broca_module::diagnostics::now_ms(),
@@ -637,7 +680,7 @@ fn counts_at_the_loop(error: &PollError) -> bool {
         | PollError::TimedOut
         | PollError::Withdrawn
         | PollError::Refused { .. } => true,
-        PollError::Cache(_) => false,
+        PollError::Cache(_) | PollError::WaitTimedOut => false,
     }
 }
 
@@ -677,7 +720,7 @@ pub fn spawn_catalog_poll(poller: Arc<CatalogPoller>) -> tokio::task::JoinHandle
         tokio::time::sleep(Duration::from_millis(1)).await;
         let mut consecutive_failures: u32 = 0;
         loop {
-            match poller.poll().await {
+            match poller.poll_background().await {
                 Ok(()) => consecutive_failures = 0,
                 Err(error) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
@@ -898,7 +941,7 @@ mod tests {
                 .read_passes(
                     None,
                     ReadBudget {
-                        deadline: Instant::now() + REFRESH_BUDGET,
+                        deadline: Instant::now() + REQUESTED_REFRESH_BUDGET,
                         pages_left,
                         bytes_left,
                         transport_retried: false,
