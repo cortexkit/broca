@@ -1921,10 +1921,6 @@ where
     } else {
         None
     };
-    // The changes a batch tells the compaction provider read the transcript the run's steps keep,
-    // and report the signed floor the run's requests carry.
-    let changes = crate::compaction::Changes::of(admission, seams, episodes.signed_floor)
-        .map(|changes| changes.sharing(compaction));
     // Each window run's frozen part numbering, read from its start once for the whole run.
     let mut tag_rules = TagRulesCache::default();
     // Each waiting ordered send, read once while it waits rather than at every boundary.
@@ -2058,6 +2054,8 @@ where
         if (seams.stop.is_cancelled() || seams.is_accepting_drain()) && known.is_empty() {
             return pause_before_batch(writer, seams, admission).await;
         }
+        let changes = crate::compaction::Changes::of(admission, seams, episodes.signed_floor)
+            .map(|changes| changes.sharing(compaction));
         match batch(
             writer,
             seams,
@@ -3536,6 +3534,10 @@ where
         if seams.stop.is_cancelled() || seams.is_accepting_drain() {
             return pause_before_batch(writer, seams, admission).await;
         }
+        // A plan applied during the run changes the admission and can move the signed floor, so
+        // each batch reports under its own step's.
+        let changes = crate::compaction::Changes::of(admission, seams, episodes.signed_floor)
+            .map(|changes| changes.sharing(compaction));
         match batch(
             writer,
             seams,

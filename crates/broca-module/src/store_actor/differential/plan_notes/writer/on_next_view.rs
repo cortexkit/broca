@@ -442,21 +442,12 @@ async fn expect_over_limit_apply(refused_step: u64) {
     let view = later_drop(&session).await;
     store_pending(&module, &mut session).await;
 
-    let refusal = NormalizedEvent::Control(ProviderControl::Error {
-        error: serde_json::from_value(serde_json::json!({
-            "class": "context_overflow",
-            "message": "prompt is too long: 201000 tokens > 200000 maximum",
-            "status": 400,
-        }))
-        .unwrap(),
-        retries_used: 0,
-    });
     let mut steps = Vec::new();
     if refused_step == 2 {
         steps.push(confirmed(read_step("before-refusal")));
     }
     steps.extend([
-        vec![refusal],
+        vec![too_long()],
         confirmed(read_step("refused-step-reply")),
         confirmed(text_step("next-step-reply", "done")),
     ]);
@@ -487,6 +478,105 @@ async fn expect_over_limit_apply(refused_step: u64) {
     assert_eq!(applied.len(), 1);
     assert_eq!(applied[0].at_step, Some(refused_step + 1));
     assert_eq!(applied[0].reason.as_deref(), Some("next_view"));
+}
+
+fn too_long() -> NormalizedEvent {
+    NormalizedEvent::Control(ProviderControl::Error {
+        error: serde_json::from_value(serde_json::json!({
+            "class": "context_overflow",
+            "message": "prompt is too long: 201000 tokens > 200000 maximum",
+            "status": 400,
+        }))
+        .unwrap(),
+        retries_used: 0,
+    })
+}
+
+/// A plan applied during a run moves the signed floor. From then on, every call to the
+/// compaction provider names the new floor, including the notices about finished tool batches.
+#[tokio::test]
+async fn no_call_names_the_old_floor_after_a_plan_applies_during_the_run() {
+    let (module, _) = seeded_session().await;
+    let mut session = module.load().await;
+    let view = later_drop(&session).await;
+    let pending = in_place::compacted("after", &["read", "grep"], "plan-2");
+    store_next_view(&module, &mut session, &pending).await;
+
+    // The refused first step takes the view, so the plan applies at the second one. Two more
+    // steps then finish a tool batch under the new plan.
+    let mut executor = claude(vec![
+        vec![too_long()],
+        confirmed(read_step("before-apply")),
+        confirmed(read_step("after-apply")),
+        confirmed(read_step("later")),
+        confirmed(text_step("end", "done")),
+    ]);
+    let plane = Arc::new(FloorSpy {
+        inner: OverLimitView(view),
+        floors: Default::default(),
+    });
+    executor.planes.compaction = Some(plane.clone());
+    in_place::start_with_writer(&module, Arc::new(executor), session, model(), None).await;
+    assert_eq!(records_of_apply(&module).await[0].at_step, Some(2));
+
+    let calls = plane.floors.lock().unwrap();
+    let mut floors: Vec<_> = calls.iter().map(|(_, floor)| floor).collect();
+    floors.dedup();
+    assert_eq!(floors.len(), 2, "the floor moves once: {calls:#?}");
+    let moved = calls.iter().position(|(_, floor)| floor == floors[1]);
+    let notices = calls[moved.unwrap()..]
+        .iter()
+        .filter(|(method, _)| method == "compaction.notice");
+    // Each of the two later tool steps is told twice: its answer, then its tool results.
+    assert!(notices.count() >= 4, "{calls:#?}");
+}
+
+/// Records the signed floor each call to the compaction provider names.
+struct FloorSpy {
+    inner: OverLimitView,
+    floors: std::sync::Mutex<Vec<(String, Option<serde_json::Value>)>>,
+}
+
+#[async_trait::async_trait]
+impl CompactionPlane for FloorSpy {
+    async fn setup(
+        &self,
+        provider: &str,
+        bind: &BindIdentity,
+        scope: Option<&broca_protocol::SessionScope>,
+        request: broca_core::compaction_provider::setup::SetupRequest,
+    ) -> Result<
+        broca_core::compaction_provider::setup::SetupAnswer,
+        broca_core::CompactionUnavailable,
+    > {
+        self.inner.setup(provider, bind, scope, request).await
+    }
+
+    async fn provider_capabilities(&self, _: &str) -> broca_core::ProviderCapabilities {
+        broca_core::ProviderCapabilities::Declared(vec![
+            broca_core::compaction_v2::protocol::COMPACTION_SIGNED_FLOOR_PROVIDES.into(),
+        ])
+    }
+
+    async fn call_v2(
+        &self,
+        provider: &str,
+        bind: &BindIdentity,
+        scope: Option<&broca_protocol::SessionScope>,
+        method: &str,
+        params: serde_json::Value,
+        timeout_ms: u64,
+    ) -> Result<Box<serde_json::value::RawValue>, broca_core::compaction_v2::runtime::CallError>
+    {
+        let floor = params
+            .pointer("/conditions/signed_floor")
+            .or_else(|| params.get("signed_floor"))
+            .cloned();
+        self.floors.lock().unwrap().push((method.into(), floor));
+        self.inner
+            .call_v2(provider, bind, scope, method, params, timeout_ms)
+            .await
+    }
 }
 
 struct OverLimitView(View);
