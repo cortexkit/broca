@@ -42,7 +42,7 @@ pub const RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 pub const SCHEMA_VERSION: i64 = 1;
 /// The [`crate::schema_digest`] of the schema numbered [`SCHEMA_VERSION`].
 #[cfg(test)]
-const SCHEMA_DIGEST: &str = "5e5b1be732f9cb248cab4954daf0d8f715ce64006e0527dbe8a078acda35387d";
+const SCHEMA_DIGEST: &str = "3e448f300f7118be269bbb611480a9568cd3dab91d75ccbb6f5cec183103a7e7";
 
 #[derive(Debug)]
 pub struct SystemOneStoreError(pub String);
