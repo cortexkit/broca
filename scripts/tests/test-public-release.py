@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check the workflow gate graph and exercise its helpers with no GitHub or Apple calls."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -484,12 +485,21 @@ print(hashlib.sha256(pathlib.Path(args[0]).read_bytes()).hexdigest() + '  ' + ar
         return lambda: subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', step['run']],
                                       cwd=self.root, env=env, text=True, capture_output=True, timeout=20)
 
+    @contextmanager
+    def package_case(self, platform):
+        with self.subTest(platform=platform):
+            try:
+                yield
+            finally:
+                if (self.root / 'dist').exists():
+                    shutil.rmtree(self.root / 'dist')
+
     def test_linux_and_windows_zips_hold_each_executable_with_its_own_notices(self):
         self.prepare_notices()
         for platform in TARGETS:
             if platform == 'darwin-arm64':
                 continue
-            with self.subTest(platform=platform):
+            with self.package_case(platform):
                 run = self.prepare_package_step(platform)()
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 for binary in BINARIES:
@@ -497,19 +507,17 @@ print(hashlib.sha256(pathlib.Path(args[0]).read_bytes()).hexdigest() + '  ' + ar
                     self.assert_packaged(archive, binary, platform)
                     self.assertEqual(archive.with_suffix('.zip.sha256').read_text(),
                                      f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n')
-                shutil.rmtree(self.root / 'dist')
 
     def test_linux_and_windows_packaging_refuses_missing_or_empty_notices(self):
         self.prepare_notices()
         notices = self.root / 'target/notices/broca-session' / NOTICES
         for platform, damage in (('linux-x64', notices.unlink), ('windows-x64', notices.touch)):
-            with self.subTest(platform=platform):
+            with self.package_case(platform):
                 damage()
                 run = self.prepare_package_step(platform)()
                 self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertIn(f'missing or empty target/notices/broca-session/{NOTICES}', run.stdout)
                 self.assertFalse((self.root / 'dist' / f'broca-session-{platform}.zip').exists())
-                shutil.rmtree(self.root / 'dist')
 
     def test_corrupt_download_does_not_produce_publish_inventory(self):
         self.prepare_assets()
