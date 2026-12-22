@@ -12,6 +12,7 @@ mod costs;
 mod enrolled;
 mod files;
 mod fixture;
+mod numbering;
 mod refusals;
 
 cipher_tests!(

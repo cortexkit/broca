@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use broca_protocol::content::{ContentBlock, Role};
 
-use super::numbers::numbered_blocks;
+use super::numbers::highest_number;
 use super::{NoPartRef, PartThrough};
 use crate::backend::SessionBackend;
 use crate::codec::Message as _;
@@ -135,9 +135,10 @@ impl LastMessage {
             Some(overlay) => overlay.apply(entry),
             None => entry,
         };
-        let tag_checkpoint = numbered_blocks(&entry)
-            .and_then(|(base, blocks)| base.checked_add(blocks.len() as u64))
-            .ok_or_else(|| lost(ordinal))?;
+        let tag_before = place.head.start.map_or(0, |start| start.tag_before);
+        let tag_checkpoint = highest_number(&entry)
+            .ok_or_else(|| lost(ordinal))?
+            .max(tag_before);
         Ok(Self {
             through: PartThrough {
                 ordinal,

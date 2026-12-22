@@ -8,7 +8,7 @@ use broca_protocol::content::{ContentBlock, ToolOutput, ToolOutputPart, ToolResu
 use super::backend::ReadOnly;
 use super::last::{LastMessage, SealedState};
 use super::names::{self, Names};
-use super::numbers::numbered_blocks;
+use super::numbers::block_with_number;
 use super::{CallLookup, NoPartRef, PageDirection, PartError, PartMedia, PartRef, SealedPart};
 use super::{NumberedBlock, PartResult};
 use crate::backend::{BackendError, SessionBackend};
@@ -448,11 +448,7 @@ impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
             return Ok(None);
         };
         let entry = recount(entry);
-        let block = numbered_blocks(&entry).and_then(|(base, blocks)| {
-            let at = number.checked_sub(base)?.checked_sub(1)?;
-            blocks.get(usize::try_from(at).ok()?).copied()
-        });
-        Ok(block.map(|block| NumberedBlock { entry, block }))
+        Ok(block_with_number(&entry, number).map(|block| NumberedBlock { entry, block }))
     }
 
     pub(super) async fn entry_by_call_key(
