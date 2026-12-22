@@ -711,7 +711,18 @@ pub(super) async fn import<B: SessionBackend>(
     for ((at, message), tag_base) in messages.into_iter().enumerate().zip(bases) {
         let ordinal = first + at as u64;
         records.push(input(&run, Placement::Imported, message));
-        records.push(facts(ordinal, source_id(ordinal), tag_base, false));
+        let mut row = facts(ordinal, source_id(ordinal), tag_base, false);
+        if at == 3 {
+            // Another runner's rows come with display facts, and only an archive may hold them:
+            // a reader of a sealed part must know that it reads one.
+            let Record::EntryFacts(facts) = &mut row else {
+                unreachable!("`facts` builds entry facts");
+            };
+            let shown = serde_json::json!({"completed_at": 1_700_000_000_000u64});
+            Arc::make_mut(facts).imported_display =
+                Some(Box::new(broca_protocol::json::Json::from_value(&shown)));
+        }
+        records.push(row);
         if at == 1 {
             let named: Vec<_> = model_ids
                 .iter()
