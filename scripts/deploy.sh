@@ -151,11 +151,12 @@ if [ ! -x "${CARGO_TARGET_DIR:-./target}/release/broca-session" ] || ! acceptanc
   exit 1
 fi
 # Project-free builds check mason/sidekick admissions whose plan fetched the aft
-# tool provider, then wait for any candidate to complete. Runs without an aft
-# fetch are counted as ignored; other terminal reasons are counted, not failures.
+# tool provider, then wait for any candidate to complete or to finish two steps:
+# a worker can run for an hour. Runs without an aft fetch are counted as ignored;
+# other terminal reasons are counted, not failures.
 # Older builds compose and send an acceptance turn with their project folder.
 # Observation sends nothing and reports metadata only; it never creates a
-# daemon-authenticated project scope. It waits at most ten minutes for completion.
+# daemon-authenticated project scope. It waits at most ten minutes.
 if ! python3 scripts/acceptance-worker-turn.py --placement-report "$report" \
     >"$logdir/acceptance-worker.log" 2>&1; then
   cat "$logdir/acceptance-worker.log" >&2

@@ -6,7 +6,6 @@ import importlib.util
 import io
 import json
 import os
-import shutil
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -19,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from lib import acceptance_scoped as scoped
 from lib import acceptance_contract as contract
+from lib import recent_sessions as recent
 
 
 def load(name, path):
@@ -29,6 +29,57 @@ def load(name, path):
     return module
 
 
+def usage_records(root, *records):
+    """Adds usage records to the fixture's run index, one for each (session, sent_at_ms)."""
+    with sqlite3.connect(root / "run-index.db") as db:
+        db.execute("CREATE TABLE IF NOT EXISTS export_facts "
+                   "(export_seq INTEGER PRIMARY KEY AUTOINCREMENT, segment_json TEXT NOT NULL)")
+        for session, sent_at_ms in records:
+            db.execute("INSERT INTO export_facts (segment_json) VALUES (?)", (json.dumps({
+                "kind": "model_attempt", "sent_at_ms": sent_at_ms,
+                "session": {"harness": "core", "session": session}}),))
+
+
+class RecentSessionsTests(unittest.TestCase):
+    def setUp(self):
+        scratch = ROOT / "target/scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def names(self, after_ms=100):
+        found = recent.recent_sessions(self.root, after_ms)
+        return {names[2]: number for names, number in found.values()}
+
+    def test_addresses_match_the_session_store(self):
+        # Pinned from the formula in ARCHITECTURE.md, which names the folders of real sessions.
+        self.assertEqual(recent.session_address("/w/project", "broca", "s1"), "bdc2cc75a92a46fc")
+
+    def test_a_session_is_named_once_with_its_newest_request(self):
+        usage_records(self.root, ("a", 101), ("b", 102), ("a", 103))
+        self.assertEqual(self.names(), {"a": 3, "b": 2})
+        (names, _), = [v for v in recent.recent_sessions(self.root, 102).values() if v[0][2] == "b"]
+        self.assertEqual(names, ("broca-unscoped-v1", "core", "b"))
+
+    def test_requests_from_before_the_moment_and_other_records_dont_count(self):
+        usage_records(self.root, ("old", 99), ("now", 100))
+        with sqlite3.connect(self.root / "run-index.db") as db:
+            db.execute("INSERT INTO export_facts (segment_json) VALUES ('{\"terminal_reason\":\"completed\"}')")
+        self.assertEqual(self.names(), {"now": 2})
+
+    def test_the_search_goes_on_past_older_records_and_ends_at_a_chunk_without_a_recent_one(self):
+        with patch.object(recent, "CHUNK", 2):
+            usage_records(self.root, ("missed", 101), ("x", 1), ("x", 1), ("x", 1), ("first", 101),
+                          ("cut", 50), ("cut", 51), ("last", 102))
+            self.assertEqual(self.names(), {"first": 5, "last": 8})
+
+    def test_a_missing_database_is_an_error_and_is_not_created(self):
+        with self.assertRaises(sqlite3.Error):
+            self.names()
+        self.assertFalse((self.root / "run-index.db").exists())
+
+
 class ScopedTrafficTests(unittest.TestCase):
     def setUp(self):
         scratch = ROOT / "target/scratch"
@@ -36,23 +87,13 @@ class ScopedTrafficTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(dir=scratch)
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.address = "1234567890abcdef"
+        usage_records(self.root)
         self.principal = {"kind": "reserved", "module_id": "core"}
         self.result = {"result": {"tool_call_id": "fixture-call", "is_error": False,
                                   "output": {"kind": "text", "text": "DO-NOT-PRINT-FIXTURE-CONTENT"}}}
 
-    def store(self, folder="session-store"):
-        root = self.root / folder
-        (root / "heads" / self.address).mkdir(parents=True, exist_ok=True)
-        (root / "heads" / self.address / "head").write_bytes(b"DO-NOT-READ-ENCRYPTED-HEAD")
-        log = root / "logs" / self.address / ("0" * 32)
-        log.parent.mkdir(parents=True, exist_ok=True)
-        log.write_bytes(b"DO-NOT-READ-ENCRYPTED-LOG")
-        with sqlite3.connect(self.root / "run-index.db") as db:
-            db.execute("CREATE TABLE IF NOT EXISTS agent_data_session_ref "
-                       "(address TEXT, project_root TEXT, harness TEXT, session TEXT)")
-            db.execute("INSERT INTO agent_data_session_ref VALUES (?, ?, ?, ?)",
-                       (self.address, "broca-unscoped-v1", "core", "DO-NOT-PRINT-SESSION"))
+    def store(self):
+        usage_records(self.root, ("DO-NOT-PRINT-SESSION", 101))
         self.commands = []
         self.admission = {"run_id": "fixture-run", "storage": "store", "started_at_ms": 101,
                           "scope": {"principal": self.principal, "owner": self.principal,
@@ -101,7 +142,8 @@ class ScopedTrafficTests(unittest.TestCase):
             status, output = self.wait(timeout=600)
         self.assertEqual(status, 0, output)
         sleep.assert_called_once_with(1)
-        shutil.rmtree(self.root / "session-store")
+        (self.root / "run-index.db").unlink()
+        usage_records(self.root)
         with patch.object(scoped.time, "monotonic", side_effect=[0, 0, 600]), \
                 patch.object(scoped.time, "sleep") as sleep:
             status, output = self.wait(timeout=600)
@@ -141,8 +183,7 @@ class ScopedTrafficTests(unittest.TestCase):
 
     def test_new_storage_only_success_uses_daemon_and_counts_examined_sessions(self):
         self.store()
-        with patch.object(scoped, "invoke", side_effect=self.reply, create=True), \
-                patch.object(Path, "read_bytes", side_effect=AssertionError("encrypted content opened")):
+        with patch.object(scoped, "invoke", side_effect=self.reply, create=True):
             status, output = self.wait()
         self.assertEqual(status, 0, output)
         self.assertIn("examined_sessions=1 qualifying_results=1", output)
@@ -155,7 +196,7 @@ class ScopedTrafficTests(unittest.TestCase):
         self.assertEqual(params["limit"], 500)
 
     def test_new_storage_empty_read_is_no_traffic_with_counts(self):
-        self.store("session-store-durable")
+        self.store()
         self.messages = []
         with patch.object(scoped, "invoke", side_effect=self.reply):
             status, output = self.wait()
@@ -164,7 +205,7 @@ class ScopedTrafficTests(unittest.TestCase):
         self.assertIn("examined_sessions=1 qualifying_results=0", output)
 
     def test_new_storage_pre_restart_or_errored_results_never_count(self):
-        self.store("session-store-ephemeral")
+        self.store()
         for timestamp, error, outcome in ((100, False, "succeeded"), (99, False, "succeeded"),
                                            (102, True, "failed"), (102, False, "indeterminate")):
             with self.subTest(timestamp=timestamp, error=error, outcome=outcome):
@@ -414,7 +455,7 @@ class WorkerTrafficFixture(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(dir=scratch)
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.address = "1234567890abcdef"
+        usage_records(self.root)
         self.fetches = [{"provider": "aft", "declarations_frozen": {"late_results": True}}]
 
     def wait(self, timeout=0):
@@ -432,23 +473,8 @@ class StoreWorkerTrafficTests(WorkerTrafficFixture):
                           "fetches": self.fetches}
         self.commands = []
 
-    def store(self, folder="session-store", address=None, changed_ms=101):
-        address = address or self.address
-        root = self.root / folder
-        (root / "heads" / address).mkdir(parents=True)
-        (root / "heads" / address / "head").write_bytes(b"DO-NOT-READ-ENCRYPTED-HEAD")
-        log = root / "logs" / address / ("0" * 32)
-        log.parent.mkdir(parents=True)
-        log.write_bytes(b"DO-NOT-READ-ENCRYPTED-LOG")
-        timestamp = changed_ms * 1_000_000
-        os.utime(log, ns=(timestamp, timestamp))
-        os.utime(log.parent, ns=(timestamp, timestamp))
-        with sqlite3.connect(self.root / "run-index.db") as db:
-            db.execute("CREATE TABLE IF NOT EXISTS agent_data_session_ref "
-                       "(session_ref TEXT, address TEXT, project_root TEXT, harness TEXT, session TEXT)")
-            db.execute("INSERT INTO agent_data_session_ref VALUES (?, ?, ?, ?, ?)",
-                       ("f" * 32, address, "broca-unscoped-v1", "core", "DO-NOT-PRINT-SESSION"))
-        return log
+    def store(self, sent_at_ms=101):
+        usage_records(self.root, ("DO-NOT-PRINT-SESSION", sent_at_ms))
 
     def reply(self, command, timeout):
         self.commands.append(command)
@@ -461,20 +487,17 @@ class StoreWorkerTrafficTests(WorkerTrafficFixture):
         self.assertEqual(op, "run.status")
         return json.dumps({"result": {"state": "completed"}})
 
-    def test_store_completed_sidekick_passes_in_every_storage_class(self):
-        for folder in ("session-store", "session-store-durable", "session-store-ephemeral"):
-            with self.subTest(folder=folder):
-                self.store(folder)
-                with patch.object(self.worker, "invoke", side_effect=self.reply):
-                    status, output = self.wait()
-                self.assertEqual(status, 0, output)
-                self.assertIn("class=sidekick", output)
-                self.assertEqual(len(self.commands), 3)
-                self.commands.clear()
+    def test_store_completed_sidekick_passes(self):
+        self.store()
+        with patch.object(self.worker, "invoke", side_effect=self.reply):
+            status, output = self.wait()
+        self.assertEqual(status, 0, output)
+        self.assertIn("class=sidekick", output)
+        self.assertEqual(len(self.commands), 3)
 
-    def test_store_sessions_not_written_since_the_last_poll_are_not_asked_again(self):
-        # A session that holds no worker run is asked about once, then not again until its log
-        # is written: each question costs the daemon a read of the session, every poll.
+    def test_store_sessions_without_a_new_request_are_not_asked_again(self):
+        # A session that holds no worker run is asked about once, then not again until it sends
+        # another request: each question costs the daemon a read of the session, every poll.
         self.store()
         self.admission["session_class"] = "head"
 
@@ -514,24 +537,33 @@ class StoreWorkerTrafficTests(WorkerTrafficFixture):
             self.assertIn("unreadable_store_client", output)
             self.assertNotIn("PASS", output)
 
-    def test_store_log_append_is_seen_even_when_folder_mtime_predates_restart(self):
-        log = self.store()
-        os.utime(log.parent, ns=(99_000_000, 99_000_000))
-        with patch.object(self.worker, "invoke", side_effect=self.reply):
-            status, output = self.wait()
-        self.assertEqual(status, 0, output)
+    def test_store_run_seen_going_is_asked_about_until_it_ends(self):
+        # The run's end is written after the usage record of its last request.
+        self.store()
+        states = iter(("active", "completed"))
 
-    def test_stale_store_logs_do_not_need_a_client_or_database(self):
-        self.store(changed_ms=99)
-        (self.root / "run-index.db").unlink()
+        def reply(command, timeout):
+            if command[command.index("--op") + 1] != "run.status":
+                return self.reply(command, timeout)
+            return json.dumps({"result": {"state": next(states)}})
+
+        with patch.object(self.worker, "invoke", side_effect=reply), \
+                patch.object(self.worker.time, "monotonic", return_value=0), \
+                patch.object(self.worker.time, "sleep") as sleep:
+            status, output = self.wait(timeout=600)
+        self.assertEqual(status, 0, output)
+        sleep.assert_called_once()
+
+    def test_store_requests_from_before_the_restart_need_no_client(self):
+        self.store(sent_at_ms=99)
         with patch.object(self.worker, "invoke") as invoke:
             status, output = self.wait()
         self.assertEqual(status, 1, output)
         self.assertIn("no_worker_candidate", output)
         invoke.assert_not_called()
 
-    def test_store_log_written_without_a_new_run_is_not_a_candidate_or_a_failure(self):
-        # A head's idle warm-up appends to its log after the restart but starts no run.
+    def test_store_request_without_a_new_run_is_not_a_candidate_or_a_failure(self):
+        # A head's idle warm-up sends a request after the restart but starts no run.
         self.store()
         self.admission["started_at_ms"] = 99
         with patch.object(self.worker, "invoke", side_effect=self.reply):
@@ -546,15 +578,14 @@ class StoreWorkerTrafficTests(WorkerTrafficFixture):
         self.assertEqual(status, 1, output)
         self.assertIn("no_worker_candidate", output)
 
-    def test_missing_store_inventory_is_named_and_is_not_created(self):
-        self.store()
+    def test_missing_usage_records_are_named_and_not_created(self):
         (self.root / "run-index.db").unlink()
         status, output = self.wait()
         self.assertEqual(status, 1, output)
-        self.assertIn("unreadable_store_inventory", output)
+        self.assertIn("unreadable_usage_records", output)
         self.assertFalse((self.root / "run-index.db").exists())
 
-    def test_store_start_boundary_and_class_are_checked_not_inferred_from_log_activity(self):
+    def test_store_start_boundary_and_class_are_checked_not_inferred_from_requests(self):
         self.store()
         for update in ({"started_at_ms": 100}, {"session_class": "head"}, {"session_class": None}):
             with self.subTest(update=update), patch.object(self.worker, "invoke", side_effect=self.reply):
@@ -575,6 +606,22 @@ class StoreWorkerTrafficTests(WorkerTrafficFixture):
                 status, output = self.wait()
             self.assertEqual(status, 1, output)
             self.assertIn("worker_completion_timeout", output)
+
+    def test_store_worker_passes_once_it_has_finished_two_steps(self):
+        # Workers can run for an hour. The second step starts only after the first one's tool
+        # results, so two finished steps show what a finished run would.
+        self.store()
+        for state, steps, passes in (("active", 1, False), ("active", 2, True), ("active", 40, True),
+                                     ("active", None, False), ("active", True, False),
+                                     ("paused", 2, False), ("error", 9, False)):
+            head = {"last_run_state": {"run_id": self.admission["run_id"], "state": state}}
+            with self.subTest(state=state, steps=steps), patch.object(self.worker, "invoke", side_effect=[
+                    json.dumps({"result": head}), json.dumps({"result": self.admission}),
+                    json.dumps({"result": {"state": state, "usage": {"steps": steps}}})]):
+                status, output = self.wait()
+            self.assertEqual(status, 0 if passes else 1, output)
+            if passes:
+                self.assertIn("admitted, 2 or more steps finished", output)
 
     def test_store_aft_declarations_cannot_be_borrowed_from_another_provider(self):
         self.store()
