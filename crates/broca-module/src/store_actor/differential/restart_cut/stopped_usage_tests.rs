@@ -273,6 +273,47 @@ async fn stopped_usage_cancel_mid_text_records_cost_without_a_message() {
     rig.stop().await;
 }
 
+/// Anthropic's `message_start` always carries an output count, a placeholder of a few tokens sent
+/// before any output exists; the real count comes with the final `message_delta`. A stream
+/// stopped in between streamed far more than the placeholder says, so what it streamed is
+/// counted and marked as an estimate.
+#[ignore = "a stopped Claude reply is billed at message_start's placeholder output count, as if measured"]
+#[tokio::test]
+async fn stopped_usage_counts_a_claude_reply_beyond_the_message_start_placeholder() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let rig = rig(&url, scratch_dir()).await;
+    send(&rig).await;
+    let mut events = text();
+    events[0] = begin(Some(json!({"input_tokens":31,"output_tokens":2})));
+    events[2]["delta"]["text"] = json!("hello world ".repeat(500));
+    let _socket = stream(&listener, &events).await;
+    observed(&rig, "last_content_at_ms").await;
+    rig.registry
+        .route_cancel(&rig.key, RunId("r1".into()))
+        .await
+        .unwrap();
+    rig.ended().await;
+    let rows = attempts(&rig).await;
+    let [(_, attempt)] = rows.as_slice() else {
+        panic!("expected one attempt: {rows:?}");
+    };
+    let usage = attempt.stopped_usage.expect("the stream began");
+    assert_eq!(usage.input_tokens, Some(31), "message_start measures input");
+    assert!(
+        usage.output_tokens.is_some_and(|tokens| tokens >= 500),
+        "1000 words were streamed, but the stop records {:?} output tokens, estimated: {:?}",
+        usage.output_tokens,
+        attempt.estimated
+    );
+    assert!(attempt.estimated.contains(&"output_tokens".to_owned()));
+    assert_eq!(
+        attempt_facts(&rig)[0].usage_by_model.as_ref().unwrap()[0].usage,
+        usage
+    );
+    rig.stop().await;
+}
+
 #[tokio::test]
 async fn stopped_usage_cancel_mid_tool_arguments_records_output_cost() {
     let (rig, _) = cancel_after("cancel-arguments", arguments()).await;
