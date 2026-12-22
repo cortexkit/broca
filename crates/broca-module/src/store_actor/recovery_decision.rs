@@ -1,0 +1,70 @@
+//! What opening a session does with the work it finds unfinished, decided from the session's
+//! folded state alone, so that a read without an actor predicts the same.
+
+use broca_session_store::fold::operations::{Operations, Resolution, Run};
+
+use crate::executor::StoreRunMode;
+
+/// What opening the session does with its unfinished latest run `run` before it takes any
+/// command: seal it as a crash's orphan, which pauses it for the restart when it continues
+/// after a cut (`broca_session_loop::run::continues_after_cut`), or resume it to its end. `None`
+/// leaves it as it is: a sign-in/account pause, or one waiting on calls a provider holds. A
+/// restart pause has a resume mode whose actor waits for registration readiness. A held batch
+/// with every result already durable resumes to finish its barrier. A read of the session that
+/// no actor holds predicts the run's end from this same decision (`store_status`), so what it
+/// serves is what the next open records.
+pub(crate) fn recovery_mode(run: &Run, harness_frozen: bool) -> Option<StoreRunMode> {
+    if harness_frozen {
+        return super::harness_freeze::recovery_mode(run);
+    }
+    if run.finished.is_none() && run.cancel.is_some() {
+        return Some(StoreRunMode::Resume);
+    }
+    match run.resolution() {
+        Resolution::Resume | Resolution::Interrupted(_) => Some(match run.cancel {
+            None => StoreRunMode::Seal(broca_core::seal::SealCause::CrashOrphan),
+            Some(_) => StoreRunMode::Resume,
+        }),
+        Resolution::Idle(_) => Some(StoreRunMode::Resume),
+        Resolution::ProviderHeld(waiting) if waiting.is_empty() => Some(StoreRunMode::Resume),
+        Resolution::Paused(broca_protocol::PauseReason::Restart) => Some(StoreRunMode::Resume),
+        Resolution::ProviderHeld(_) | Resolution::Paused(_) => None,
+    }
+}
+
+/// An interrupt can end an ordinary pause on open; provider-held calls stay parked until
+/// their late results arrive. Reads and the actor must agree on this queued-work exception.
+pub(crate) fn pause_interrupt_waits(operations: &Operations) -> bool {
+    operations.harness_freeze.is_none()
+        && operations
+            .run
+            .as_ref()
+            .filter(|run| run.finished.is_none())
+            .and_then(|run| run.paused)
+            .is_some_and(|reason| reason != broca_protocol::PauseReason::ToolHeld)
+        && operations
+            .queue
+            .first()
+            .is_some_and(|first| first.interrupt)
+}
+
+pub(crate) fn recovery_changes_reads(operations: &Operations) -> bool {
+    match operations.run.as_ref().filter(|run| run.finished.is_none()) {
+        Some(run) => {
+            // Use the actor's seal/resume decision. A queued interrupt or a missing durable
+            // held pause also changes state before a read can answer it.
+            let frozen = operations.harness_freeze.is_some();
+            recovery_mode(run, frozen).is_some()
+                || pause_interrupt_waits(operations)
+                || (run.paused != Some(broca_protocol::PauseReason::ToolHeld)
+                    && matches!(run.resolution(), Resolution::ProviderHeld(waiting) if frozen || !waiting.is_empty()))
+        }
+        None => {
+            let now = broca_core::clock::epoch_millis();
+            operations
+                .queue
+                .iter()
+                .any(|pending| crate::store_open::recovery::opening_drains(pending, now))
+        }
+    }
+}

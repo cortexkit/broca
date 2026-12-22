@@ -134,6 +134,8 @@ fn terminal(batch: &str, call: &str, outcome: CallOutcome) -> Record {
         call_key: None,
         yielded_by: None,
         unsent_intent_key: None,
+        display_fact: None,
+        activity_watermark_ms: None,
     })
 }
 

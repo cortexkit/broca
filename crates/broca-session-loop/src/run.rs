@@ -87,6 +87,7 @@ use call_plan::{hook_plan, plan_calls, CallPlan};
 mod dispatch;
 mod dispatch_records;
 mod fallback_send;
+mod frozen;
 use dispatch_records::{terminal, terminal_with_reason};
 mod client_fallback;
 mod live_step;
@@ -547,27 +548,8 @@ where
     P: Provider,
     T: ToolPlane,
 {
-    // The actor schedules continuations after thaw. An explicit cancel can still end a frozen
-    // batch, but must go straight to close-out without taking any held answer or starting a step.
-    let operations = writer.operations();
-    if let Some(run) = operations.run.as_ref().filter(|run| {
-        operations.harness_freeze.is_some()
-            && run.open_batch.as_ref().is_some_and(|batch| {
-                (0..batch.calls.len()).any(|position| batch.saved_held_result(position).is_some())
-            })
-    }) {
-        // A paused run has no running step to finish, so either recorded cancel point ends it.
-        if !(seams.cancel.is_cancelled()
-            || run.cancel == Some(CancelPoint::Now)
-            || (run.paused.is_some() && run.cancel.is_some()))
-        {
-            return Err(dispatch::FROZEN_HELD_RESUME);
-        }
-        let admission = frozen_admission(run, parts)?;
-        let runner = runner_of_start(writer, parts, &admission.run_id).await?;
-        let contract = admission.compaction_plan_version.is_some();
-        let mut placed = Placed::for_run(writer, &admission, contract, runner);
-        return finish_held_cancelled(&mut placed, seams, &admission).await;
+    if let Some(ended) = frozen::end_or_refuse(writer, parts, seams).await {
+        return ended;
     }
     let timing = RestartTiming::from_run(&seams.bind, writer.operations().run.as_ref());
     let mut transport = crate::transport::Guard::for_run(writer, seams.provider, &seams.bind);
