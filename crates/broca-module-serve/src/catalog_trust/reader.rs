@@ -21,6 +21,17 @@ impl Observe for CatalogTrustSource {
     }
 }
 
+#[cfg(test)]
+struct TestSource<F>(F);
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl<F: Fn() -> TrustObservation + Send + Sync> Observe for TestSource<F> {
+    async fn observe(&self, _: Instant) -> TrustObservation {
+        (self.0)()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Ticket {
     generation: u64,
@@ -159,6 +170,20 @@ pub struct CatalogTrustReader {
 }
 
 impl CatalogTrustReader {
+    #[cfg(test)]
+    pub(crate) fn with_test_source(
+        state_root: &Path,
+        observe: impl Fn() -> TrustObservation + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        let reader = Self::new(
+            Arc::new(DiskStore::new(state_root.to_owned())),
+            Ok(SavedTrust::default()),
+            Instant::now,
+        );
+        reader.install_source(TestSource(observe));
+        reader
+    }
+
     /// Load after acquiring the serving process's state-root lock. Loading is read-only.
     pub async fn open_locked(state_root: &Path) -> Arc<Self> {
         let disk = Arc::new(DiskStore::new(state_root.to_owned()));

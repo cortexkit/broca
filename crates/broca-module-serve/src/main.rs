@@ -466,7 +466,12 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // a last-known-good copy is loaded, otherwise after the first successful refresh.
     let catalog_poller = provider_overrides.report_unserved(
         &catalog_cache,
-        CatalogPoller::new(catalog_conn, catalog_identity, Arc::clone(&catalog_cache)),
+        CatalogPoller::new(
+            catalog_conn,
+            catalog_identity,
+            Arc::clone(&catalog_cache),
+            Some(catalog_trust.clone()),
+        ),
         |notice| tracing::warn!(target: "catalog", "{notice}"),
     );
     let _catalog_poll = spawn_catalog_poll(Arc::new(catalog_poller));
