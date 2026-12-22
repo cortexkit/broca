@@ -27,7 +27,7 @@ use broca_core::tool_media::MediaCapture;
 use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::fold::operations::Operations;
 use broca_session_store::record::{Record, RunStart};
-use broca_session_store::session::{Carry, SessionError, StoredEntry};
+use broca_session_store::session::{Carry, OpenCallRecords, SessionError, StoredEntry};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::writer::{AttemptRequests, Writer};
@@ -88,7 +88,8 @@ pub enum Request {
         reply: Reply<(Missed, Vec<Record>)>,
     },
     OpenLogRecords {
-        reply: Reply<Vec<(u64, Record)>>,
+        include_sealed_calls: bool,
+        reply: Reply<OpenCallRecords>,
     },
     ResponsesReasoningRemovals {
         run_id: String,
@@ -604,7 +605,20 @@ impl Writer for ActorWriter {
     }
 
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError> {
-        self.ask(|reply| Request::OpenLogRecords { reply }).await
+        self.ask(|reply| Request::OpenLogRecords {
+            include_sealed_calls: false,
+            reply,
+        })
+        .await
+        .map(|read| read.records)
+    }
+
+    async fn open_call_records(&self) -> Result<OpenCallRecords, SessionError> {
+        self.ask(|reply| Request::OpenLogRecords {
+            include_sealed_calls: true,
+            reply,
+        })
+        .await
     }
 
     async fn log_before(
@@ -862,8 +876,16 @@ impl RunLink {
                 let _ =
                     reply.send(result.map(|records| (std::mem::take(&mut self.missed), records)));
             }
-            Request::OpenLogRecords { reply } => {
-                let _ = reply.send(session.open_log_records().await);
+            Request::OpenLogRecords {
+                include_sealed_calls,
+                reply,
+            } => {
+                let result = if include_sealed_calls {
+                    session.open_call_records().await
+                } else {
+                    session.open_log_records().await.map(OpenCallRecords::open)
+                };
+                let _ = reply.send(result);
             }
             Request::ResponsesReasoningRemovals {
                 run_id,

@@ -1442,6 +1442,42 @@ impl<B: SessionBackend> Session<B> {
         self.records_between_kept_as(first, last, false).await
     }
 
+    /// The records needed to restate the open batch's call facts. A ledger seal can move
+    /// the outcomes away from their replies, so read both streams from the batch's start
+    /// when that start predates the checkpoint. An ordinary batch needs only the open log.
+    pub async fn open_call_records(&self) -> Result<super::OpenCallRecords, SessionError> {
+        use super::OpenCallRecords;
+        let Some((run, batch, first)) = self.operations.run.as_ref().and_then(|run| {
+            let batch = run.open_batch.as_ref()?;
+            let first = minted_seq(batch.results_mid.as_deref()?)?;
+            Some((run, batch, first))
+        }) else {
+            return self.open_log_records().await.map(OpenCallRecords::open);
+        };
+        let sealed_before = self.attempt_position().tail_start;
+        if first >= sealed_before {
+            return self.open_log_records().await.map(OpenCallRecords::open);
+        }
+        let records = self.records_between(first, self.next_seq() - 1).await?;
+        match records.first() {
+            Some((seq, Record::BatchStart(start)))
+                if *seq == first
+                    && start.run_id == run.run_id
+                    && start.batch_id == batch.batch_id
+                    && start.mid == batch.results_mid =>
+            {
+                Ok(OpenCallRecords {
+                    records,
+                    sealed_before,
+                })
+            }
+            _ => Err(SessionError::Fold(format!(
+                "the start of open batch {} is missing at record {first}",
+                batch.batch_id
+            ))),
+        }
+    }
+
     /// [`Self::records_between`], except that a kept record whose content was released from
     /// memory comes in its released form (ids kept, content blocks released) rather than making
     /// the read go to storage. For a reader that reads only ids, kinds and counts, such as the

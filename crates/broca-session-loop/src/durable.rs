@@ -260,6 +260,12 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.open_log_records().await
     }
 
+    async fn open_call_records(
+        &self,
+    ) -> Result<broca_session_store::session::OpenCallRecords, SessionError> {
+        self.writer.open_call_records().await
+    }
+
     async fn open_run_tail(
         &self,
         run_id: &str,

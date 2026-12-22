@@ -189,6 +189,15 @@ pub trait Writer {
     /// whole when the folds keep only a summary of it, such as the compaction views.
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError>;
 
+    /// The open batch's original replies and ledger records, even if a seal split them.
+    async fn open_call_records(
+        &self,
+    ) -> Result<broca_session_store::session::OpenCallRecords, SessionError> {
+        self.open_log_records()
+            .await
+            .map(broca_session_store::session::OpenCallRecords::open)
+    }
+
     /// The checkpoint and records needed to fold the session as it stood just before `seq`.
     async fn log_before(
         &self,
@@ -714,6 +723,12 @@ impl<B: SessionBackend> Writer for Session<B> {
 
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError> {
         Session::open_log_records(self).await
+    }
+
+    async fn open_call_records(
+        &self,
+    ) -> Result<broca_session_store::session::OpenCallRecords, SessionError> {
+        Session::open_call_records(self).await
     }
 
     async fn log_before(

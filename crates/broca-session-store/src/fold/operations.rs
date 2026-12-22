@@ -85,7 +85,8 @@ crate::message! {
         11 opt display_fact: OutcomeDisplayFact,
         /// The terminal's own key, even if a repeated ID inherited the intent's key in `key`.
         12 opt outcome_call_key: String,
-        /// The pin from this copy's dispatch intent, in the intent's recorded form.
+        /// Identifies the exact tool schema at dispatch, so replay can show the same version
+        /// as the live event. Kept in the dispatch intent's recorded form.
         13 opt schema_pin: broca_protocol::json::Json,
         /// Whether this copy owns an outcome without a display fact. Absent while the
         /// scheduler's terminal marker alone identifies the copy that received the answer.
@@ -304,7 +305,7 @@ impl OpenBatch {
 }
 
 impl Call {
-    fn display_answered(&self) -> bool {
+    pub fn display_answered(&self) -> bool {
         self.display_fact.is_some()
             || self.outcome_call_key.is_some()
             || self.legacy_answered.unwrap_or(self.terminal.is_some())
