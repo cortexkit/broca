@@ -73,6 +73,8 @@ struct RecordedDelivery {
     /// Each notice the stand-in delivered for a handed-back call: the call's key, the call,
     /// and the event id of the late-results entry that carried its terminal.
     noticed: Mutex<Vec<(String, YieldedCall, String)>>,
+    /// The session takes no notice, for good.
+    refuse_notice: Mutex<Option<String>>,
 }
 
 impl Default for RecordedDelivery {
@@ -82,6 +84,7 @@ impl Default for RecordedDelivery {
             refuse: Mutex::new(None),
             refuse_only: Mutex::new(None),
             noticed: Mutex::new(Vec::new()),
+            refuse_notice: Mutex::new(None),
         }
     }
 }
@@ -99,6 +102,9 @@ impl HeldDelivery for RecordedDelivery {
             call.clone(),
             entry.event_id.clone(),
         ));
+        if let Some(reason) = self.refuse_notice.lock().unwrap().clone() {
+            return Ok(NoticeOutcome::Refused(reason));
+        }
         Ok(NoticeOutcome::Delivered)
     }
 
@@ -2970,6 +2976,48 @@ async fn a_handed_back_calls_terminal_is_delivered_as_a_notice() {
         "no batch waits for it"
     );
     assert_eq!(rig.feed.acks(), vec![cursor(1)]);
+}
+
+/// A handed-back call's result that its session refuses for good is dropped, and with it the
+/// call's registration: the session's records never say that the call is done, so a registration
+/// left behind would keep the feed running, and the session from moving, forever.
+#[tokio::test]
+async fn a_refused_notice_ends_the_calls_registration() {
+    let call_key = "lineage:7";
+    let bind = session("notice-refused");
+    let rig = Rig::new(
+        "notice-refused",
+        None,
+        vec![registration(call_key, "tools", &bind)],
+    )
+    .await;
+    let mut handed_back = outcome("run", "b", "a", CallOutcome::Completed);
+    if let Record::ToolOutcome(record) = &mut handed_back {
+        record.yielded_by = Some("tools".into());
+    }
+    rig.seed(
+        &bind,
+        &[
+            run_start("run"),
+            batch_start("run", "b", &["a"]),
+            intent("run", "b", "a", "tools", Some(call_key)),
+            handed_back,
+            batch_end("run", "b"),
+            run_end("run", RunFinishReason::Completed),
+        ],
+    )
+    .await;
+    *rig.delivery.refuse_notice.lock().unwrap() = Some("not a sender".into());
+    let _puller = rig.puller("tools");
+    rig.feed.replies(vec![reply(
+        vec![entry(kinds::RESULT, call_key, "ev-1")],
+        1,
+        false,
+    )]);
+    rig.intake.tick("tools").await.unwrap();
+    assert_eq!(rig.feed.acks(), vec![cursor(1)]);
+    assert!(rig.store.registration("tools", call_key).unwrap().is_none());
+    assert!(!rig.intake.module_needs_feed("tools").await.unwrap());
 }
 
 /// A session deleted while a call of it was registered, then created again at the same triple

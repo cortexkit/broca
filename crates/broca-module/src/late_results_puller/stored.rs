@@ -244,6 +244,49 @@ async fn rebuild_registrations(
     Ok(registrations)
 }
 
+/// Whether a provider still owes `session` the final result of a call handed back for the
+/// person's steer: a background job whose result broca would write into the session as a notice.
+///
+/// The debt ends when the notice is in the session, which every terminal of the provider brings
+/// about, its own `expired` included, and when the intake retired the call's registration
+/// without one. A Stop doesn't end it: it ends the turn, and the provider works on.
+pub async fn owes_result<B: SessionBackend>(
+    registry: &crate::LineageRegistry,
+    bind: &BindIdentity,
+    session: &Session<B>,
+) -> Result<bool, SessionError> {
+    let registered = registry
+        .late_results()
+        .and_then(|intake| intake.registered_calls(bind));
+    let (keys, lineage): (Vec<String>, StoredLineage) = match registered {
+        Some(keys) if keys.is_empty() => return Ok(false),
+        Some(keys) => {
+            let lineage = held_call_records(session, &keys).await?.into();
+            (keys, lineage)
+        }
+        // Without registrations to go by, as while a lost database is rebuilt, the session's own
+        // records say which calls were handed back.
+        None => {
+            let mut records = session.ledger_tail_until(|_| false).await?;
+            records.reverse();
+            let keys = records
+                .iter()
+                .filter_map(|(_, record)| match record {
+                    Record::ToolIntent(intent) => intent.call_key.clone(),
+                    _ => None,
+                })
+                .collect();
+            let lineage = StoredLineage::Readable {
+                records,
+                run: None,
+                foreign: Vec::new(),
+            };
+            (keys, lineage)
+        }
+    };
+    Ok(keys.iter().any(|key| lineage.yielded_call(key).is_some()))
+}
+
 pub(super) enum StoredLineage {
     Readable {
         records: Vec<(u64, Record)>,

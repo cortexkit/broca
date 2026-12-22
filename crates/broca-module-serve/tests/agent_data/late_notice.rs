@@ -157,49 +157,93 @@ struct Outcome {
     acknowledged: bool,
 }
 
-/// The provider finishes the call, and broca reads its feed once.
-async fn read_feed(rig: &Rig, session: &BindIdentity) -> Outcome {
-    let before = rig.stored(session);
-    let store = Arc::new(LateResultsStore::open(&rig.root.join("late-results.db")).unwrap());
-    store
-        .register_calls(&[broca_core::tool_plane::LateResultRegistration {
-            lineage: "lineage".into(),
-            call_key: CALL_KEY.into(),
-            module: PROVIDER.into(),
-            bind: session.clone(),
-            scope: None,
-            routed: false,
-        }])
-        .unwrap();
-    let resumer = Arc::new(broca_module_serve::held_runtime::LateBoundResumer::default());
-    resumer.bind(rig.registry.clone());
-    let feed = Arc::new(OneResult::default());
-    let intake = LateResultsIntake::new(
-        store,
-        "broca",
-        Arc::new(SlotDelivery::new(
-            HeldSlots::new(),
-            resumer,
-            Arc::new(broca_subc::late_entry_tool_result),
-        )),
-        feed.clone(),
-    );
-    intake.set_session_store(rig.registry.store_runtime().unwrap());
-    intake.set_registry(rig.registry.clone());
-    // A tick reads the feed only for a provider whose puller runs.
-    intake.wake_puller(PROVIDER);
-    intake.tick(PROVIDER).await.unwrap();
-    Outcome {
-        reached_the_session: rig.stored(session) != before,
-        acknowledged: feed.acknowledged.load(Ordering::SeqCst),
+/// broca's intake of late results, installed as the daemon installs it.
+struct Intake {
+    intake: Arc<LateResultsIntake>,
+    store: Arc<LateResultsStore>,
+    feed: Arc<OneResult>,
+}
+
+impl Intake {
+    fn install(rig: &Rig) -> Self {
+        let store = Arc::new(LateResultsStore::open(&rig.root.join("late-results.db")).unwrap());
+        let resumer = Arc::new(broca_module_serve::held_runtime::LateBoundResumer::default());
+        resumer.bind(rig.registry.clone());
+        let feed = Arc::new(OneResult::default());
+        let intake = LateResultsIntake::new(
+            store.clone(),
+            "broca",
+            Arc::new(SlotDelivery::new(
+                HeldSlots::new(),
+                resumer,
+                Arc::new(broca_subc::late_entry_tool_result),
+            )),
+            feed.clone(),
+        );
+        intake.set_session_store(rig.registry.store_runtime().unwrap());
+        intake.set_registry(rig.registry.clone());
+        Self {
+            intake,
+            store,
+            feed,
+        }
     }
+
+    /// Records, as the call's dispatch does, that the session waits for the call's results.
+    fn register(&self, session: &BindIdentity) {
+        self.store
+            .register_calls(&[broca_core::tool_plane::LateResultRegistration {
+                lineage: "lineage".into(),
+                call_key: CALL_KEY.into(),
+                module: PROVIDER.into(),
+                bind: session.clone(),
+                scope: None,
+                routed: false,
+            }])
+            .unwrap();
+    }
+
+    /// The provider finishes the call, and broca reads its feed once.
+    async fn read_feed(&self, rig: &Rig, session: &BindIdentity) -> Outcome {
+        let before = rig.stored(session);
+        // A tick reads the feed only for a provider whose puller runs.
+        self.intake.wake_puller(PROVIDER);
+        self.intake.tick(PROVIDER).await.unwrap();
+        Outcome {
+            reached_the_session: rig.stored(session) != before,
+            acknowledged: self.feed.acknowledged.load(Ordering::SeqCst),
+        }
+    }
+}
+
+/// [`Intake::read_feed`] of an intake installed only now, for a call it knows.
+async fn read_feed(rig: &Rig, session: &BindIdentity) -> Outcome {
+    let intake = Intake::install(rig);
+    intake.register(session);
+    intake.read_feed(rig, session).await
+}
+
+/// What `busy` answers for the session.
+async fn busy(rig: &Rig, session: &BindIdentity) -> Value {
+    let refs = rig.params(CUT, std::slice::from_ref(session))["refs"].clone();
+    let mut mover = Wire::new(rig, entorhinal(), true).await;
+    mover.call("busy", json!({ "refs": refs })).await.unwrap()["refs"][0].clone()
+}
+
+/// Moves the session to another computer.
+async fn move_away(rig: &Rig, session: &BindIdentity) {
+    let params = rig.params(CUT, std::slice::from_ref(session));
+    let mut mover = Wire::new(rig, entorhinal(), true).await;
+    mover.call("prepare", params.clone()).await.unwrap();
+    mover.call("export", params.clone()).await.unwrap();
+    let release = json!({"cutId": CUT, "refs": params["refs"], "holder": "receiver"});
+    mover.call("release", release).await.unwrap();
 }
 
 /// A handed-back call still runs at its provider, and its final result is written into the session
 /// as a notice, so it is one of the background jobs that would change the session during a move.
 /// The computer the session leaves can no longer write the notice, and the one it goes to doesn't
 /// know the call, so a session that moved first never gets the result. It waits instead.
-#[ignore = "a session moves away while a handed-back call still runs, and never gets the call's final result"]
 #[tokio::test]
 async fn a_session_owed_a_handed_back_calls_result_does_not_move_without_it() {
     let stays = Rig::new("handed-back-stays", Arc::new(FakeDoor::default())).await;
@@ -235,4 +279,66 @@ async fn a_session_owed_a_handed_back_calls_result_does_not_move_without_it() {
     }
     assert_code(prepared, "busy");
     assert_eq!(busy["refs"][0]["state"], "busy", "{busy}");
+}
+
+/// The session is held only while the result can still come: once it is stored, or once the
+/// intake has given the call's registration up, the session moves.
+#[tokio::test]
+async fn a_session_moves_once_its_handed_back_calls_result_is_stored_or_given_up() {
+    let rig = Rig::new("handed-back-done", Arc::new(FakeDoor::default())).await;
+    let session = rig.session("handed-back");
+    seed_handed_back(&rig, &session).await;
+    let intake = Intake::install(&rig);
+    intake.register(&session);
+    let owed = busy(&rig, &session).await;
+    assert_eq!(owed["state"], "busy", "{owed}");
+    assert_eq!(owed["reason_code"], "background_job", "{owed}");
+    let outcome = intake.read_feed(&rig, &session).await;
+    assert!(outcome.reached_the_session && outcome.acknowledged);
+    let stored = busy(&rig, &session).await;
+    assert_eq!(stored["state"], "idle", "{stored}");
+    move_away(&rig, &session).await;
+
+    let rig = Rig::new("handed-back-given-up", Arc::new(FakeDoor::default())).await;
+    seed_handed_back(&rig, &session).await;
+    let intake = Intake::install(&rig);
+    intake.register(&session);
+    assert_eq!(busy(&rig, &session).await["state"], "busy");
+    intake
+        .store
+        .remove_calls(&[(PROVIDER.to_owned(), CALL_KEY.to_owned())])
+        .unwrap();
+    let given_up = busy(&rig, &session).await;
+    assert_eq!(given_up["state"], "idle", "{given_up}");
+}
+
+/// A session that moved away while it was still owed a result can't take it here any more. Its
+/// provider's entry is acknowledged all the same: the acknowledgement covers a feed only up to
+/// its first unsettled entry, so keeping this one would hold back every later result.
+#[tokio::test]
+async fn a_result_for_a_session_that_moved_away_does_not_block_its_providers_feed() {
+    let rig = Rig::new("handed-back-moved", Arc::new(FakeDoor::default())).await;
+    let session = rig.session("handed-back");
+    seed_handed_back(&rig, &session).await;
+    // Nothing is registered yet, so nothing holds the session here.
+    let intake = Intake::install(&rig);
+    move_away(&rig, &session).await;
+    intake.register(&session);
+    assert_eq!(
+        intake.read_feed(&rig, &session).await,
+        Outcome {
+            reached_the_session: false,
+            acknowledged: true
+        }
+    );
+    broca_test_support::wait_until("the call's registration to be given up", || async {
+        intake
+            .store
+            .registrations()
+            .unwrap()
+            .is_empty()
+            .then_some(())
+            .ok_or_else(|| "still registered".to_owned())
+    })
+    .await;
 }

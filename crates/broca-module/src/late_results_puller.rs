@@ -35,11 +35,13 @@ use cortexkit_role_tool_provider::late_results::{Cursor, EntryKind, IntakeKey, L
 use crate::late_results_store::{
     Disposition, FeedPosition, LateResultsStore, RegistrationRow, RegistrationState,
 };
+use crate::registry::OpenError;
 
 mod stored;
 use stored::StoredLineage;
 pub use stored::{
-    held_call_records, notice_send_id, rebuild_store_from_sessions_with_progress, HeldCallRecords,
+    held_call_records, notice_send_id, owes_result, rebuild_store_from_sessions_with_progress,
+    HeldCallRecords,
 };
 pub(crate) use stored::{held_call_records_replayed, is_notice_send_id, withdrawal_record};
 
@@ -339,8 +341,10 @@ impl LateResultsIntake {
     }
 
     /// Install the registry whose open actors answer the intake's reads of their sessions from
-    /// memory. Until it is installed, every session is read as stored.
-    pub fn set_registry(&self, registry: Arc<crate::LineageRegistry>) {
+    /// memory. Until it is installed, every session is read as stored. The registry in turn asks
+    /// this intake which results a session is still owed before the session moves.
+    pub fn set_registry(self: &Arc<Self>, registry: Arc<crate::LineageRegistry>) {
+        registry.set_late_results(Arc::downgrade(self));
         *self.registry.lock().expect("registry") = Some(registry);
     }
 
@@ -358,6 +362,21 @@ impl LateResultsIntake {
 
     pub fn is_rebuilding(&self) -> bool {
         self.rebuilding.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The keys of the calls registered for the session `bind`, or `None` while the registrations
+    /// can't be trusted to be complete.
+    fn registered_calls(&self, bind: &BindIdentity) -> Option<Vec<String>> {
+        if self.is_rebuilding() {
+            return None;
+        }
+        let rows = self.store.registration_rows().ok()?;
+        Some(
+            rows.into_iter()
+                .filter(|row| &row.call.bind == bind)
+                .map(|row| row.call.call_key)
+                .collect(),
+        )
     }
 
     /// The custodian string the provider stamps on entries served to this process.
@@ -438,23 +457,16 @@ impl LateResultsIntake {
                 );
             }
             let view = views.get(&row.call.bind).expect("lineage view");
-            match &view.source {
-                Source::Stored(stored) => {
-                    if let Some(reason) = stored.retirement_reason(&row.call.call_key) {
-                        let key = (row.call.module.clone(), row.call.call_key.clone());
-                        if stored.withdrawal_never_owed(&row.call.call_key) {
-                            spent.push(key);
-                        } else {
-                            settled.push(key);
-                        }
-                        retired.push((&row.call, reason));
-                    }
+            if let Some((reason, withdrawal_never_owed)) =
+                view.source.retirement(&row.call.call_key)
+            {
+                let key = (row.call.module.clone(), row.call.call_key.clone());
+                if withdrawal_never_owed {
+                    spent.push(key);
+                } else {
+                    settled.push(key);
                 }
-                Source::Gone => {
-                    spent.push((row.call.module.clone(), row.call.call_key.clone()));
-                    retired.push((&row.call, "session_deleted"));
-                }
-                Source::Unknown => {}
+                retired.push((&row.call, reason));
             }
         }
         self.store.remove_calls(&settled)?;
@@ -488,14 +500,25 @@ impl LateResultsIntake {
             // The store isn't installed yet: nothing about the session is known.
             None => Source::Unknown,
             Some(runtime) => {
-                let keys = rows
+                let bind = &registration.bind;
+                let keys: Vec<String> = rows
                     .iter()
-                    .filter(|row| row.call.bind == registration.bind)
+                    .filter(|row| &row.call.bind == bind)
                     .map(|row| row.call.call_key.clone())
                     .collect();
-                match StoredLineage::read(&runtime, registry.as_deref(), &registration.bind, keys)
-                    .await
-                {
+                match StoredLineage::read(&runtime, registry.as_deref(), bind, keys.clone()).await {
+                    // The records of a session that left stay here and still read as before, so
+                    // ask for its residence, but only when one of its calls keeps a feed running.
+                    Some(stored)
+                        if keys.iter().any(|key| stored.needs_intake(key))
+                            && matches!(
+                                runtime.check_move(bind, false),
+                                Err(OpenError::SessionMoved { .. }
+                                    | OpenError::SessionArchived { .. })
+                            ) =>
+                    {
+                        Source::Left(stored)
+                    }
                     Some(stored) => Source::Stored(stored),
                     // A session with a registered call ran, so a store that holds no head for
                     // it deleted it: nothing of it can be delivered any more.
@@ -731,27 +754,24 @@ impl LateResultsIntake {
                 );
             }
             let view = views.get(&row.call.bind).expect("lineage view");
-            match &view.source {
-                Source::Stored(stored) => {
-                    if let Some(reason) = stored.retirement_reason(&row.call.call_key) {
-                        let key = (module.to_owned(), row.call.call_key.clone());
-                        if stored.withdrawal_never_owed(&row.call.call_key) {
-                            spent.push(key);
-                        } else {
-                            settled.push(key);
-                        }
-                        retired.push((&row.call, reason));
-                    } else {
-                        holds |= stored.needs_intake(&row.call.call_key);
-                    }
+            if let Some((reason, withdrawal_never_owed)) =
+                view.source.retirement(&row.call.call_key)
+            {
+                let key = (module.to_owned(), row.call.call_key.clone());
+                if withdrawal_never_owed {
+                    spent.push(key);
+                } else {
+                    settled.push(key);
                 }
-                Source::Gone => {
-                    spent.push((module.to_owned(), row.call.call_key.clone()));
-                    retired.push((&row.call, "session_deleted"));
-                }
-                // Until the store answers, a registration may still hide a hold.
-                Source::Unknown => holds = true,
+                retired.push((&row.call, reason));
+                continue;
             }
+            holds |= match &view.source {
+                Source::Stored(stored) => stored.needs_intake(&row.call.call_key),
+                Source::Left(_) | Source::Gone => false,
+                // Until the store answers, a registration may still hide a hold.
+                Source::Unknown => true,
+            };
         }
         self.store.remove_calls(&settled)?;
         self.store.remove_spent_calls(&spent)?;
@@ -1041,6 +1061,19 @@ impl LateResultsIntake {
         }
         Ok(match &view.source {
             Source::Stored(stored) => stored.classify(module, entry, row),
+            // Nothing can be written into it here any more, and waiting would keep every later
+            // result of this provider unacknowledged behind this one.
+            Source::Left(_) => {
+                tracing::info!(
+                    target: "late_results",
+                    module,
+                    call_key = entry.call_key,
+                    event_id = entry.event_id,
+                    session_address = broca_core::session_addr(&row.call.bind),
+                    "late-results entry settled without delivery: session_moved"
+                );
+                Classified::NoOp
+            }
             // The session was deleted; its late entries are no-ops, never Blocked.
             Source::Gone => Classified::NoOp,
             Source::Unknown => Classified::Blocked("session_store_unavailable".into()),
@@ -1071,7 +1104,7 @@ impl LateResultsIntake {
                 .get(&row.call.bind)
                 .and_then(|view| match &view.source {
                     Source::Stored(stored) => Some(stored),
-                    Source::Gone | Source::Unknown => None,
+                    Source::Left(_) | Source::Gone | Source::Unknown => None,
                 });
             if let Some((tool_call_id, tool_name)) =
                 stored.and_then(|stored| stored.yielded_call(&entry.call_key))
@@ -1089,6 +1122,11 @@ impl LateResultsIntake {
                             call_key = entry.call_key,
                             "a handed-back call's result could not be delivered as a notice: {reason}"
                         );
+                        // The provider gave its one terminal and the session won't take it, so
+                        // nothing is owed any more. Its records alone would never say so.
+                        let done = [(module.to_owned(), entry.call_key.clone())];
+                        self.store.remove_spent_calls(&done)?;
+                        log_retirement(&row.call, "notice_refused");
                         Disposition::NoOp
                     }
                 };
@@ -1237,10 +1275,28 @@ pub(crate) struct LineageView {
 /// Where a registered session's facts come from.
 enum Source {
     Stored(StoredLineage),
+    /// The session moved to another computer or into an archive: its records are still here, but
+    /// nothing may be written into it.
+    Left(StoredLineage),
     /// The store holds no session at this address any more.
     Gone,
     /// The store isn't installed yet.
     Unknown,
+}
+
+impl Source {
+    /// Why the registration of the call `key` is over, if it is, and whether no withdrawal can
+    /// be owed for the call either, so its watch goes with it.
+    fn retirement(&self, key: &str) -> Option<(&'static str, bool)> {
+        match self {
+            Source::Stored(stored) => stored
+                .retirement_reason(key)
+                .map(|reason| (reason, stored.withdrawal_never_owed(key))),
+            Source::Left(stored) => Some(("session_moved", stored.withdrawal_never_owed(key))),
+            Source::Gone => Some(("session_deleted", true)),
+            Source::Unknown => None,
+        }
+    }
 }
 
 fn log_retirement(call: &LateResultRegistration, reason: &str) {
