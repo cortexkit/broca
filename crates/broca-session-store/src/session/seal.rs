@@ -229,7 +229,7 @@ impl<B: SessionBackend> Session<B> {
         Box::pin(async move {
             let open = self.read_open_log().await?;
             let (records, _, checkpoint) = &open;
-            let cut = placing_seq(checkpoint, records, ordinal)?;
+            let cut = placing_seq(checkpoint, records, ordinal, self.starts_log())?;
             let places_before_cut = records.iter().any(|(seq, record)| {
                 *seq < cut && matches!(record, Record::Input(_) | Record::Assistant(_))
             });
@@ -385,15 +385,30 @@ impl<B: SessionBackend> Session<B> {
         Ok((read.records, read.batches, checkpoint))
     }
 
+    /// Which records may be the first a cut leaves in the open log: an input or an assistant
+    /// message. In an archive session that leaves out an imported row carrying results: a sealed
+    /// read of an imported call relies on every result row after it being sealed with it.
+    fn starts_log(&self) -> fn(&Record) -> bool {
+        fn places(record: &Record) -> bool {
+            matches!(record, Record::Input(_) | Record::Assistant(_))
+        }
+        if self.head.start.is_some() {
+            |record| places(record) && !segment::carries_imported_results(record)
+        } else {
+            places
+        }
+    }
+
     fn check_cut(
         &self,
         records: &[(u64, Record)],
         checkpoint: &Checkpoint,
         cut: u64,
     ) -> Result<(), SessionError> {
-        let starts_entry = records.iter().any(|(seq, record)| {
-            *seq == cut && matches!(record, Record::Input(_) | Record::Assistant(_))
-        });
+        let starts_log = self.starts_log();
+        let starts_entry = records
+            .iter()
+            .any(|(seq, record)| *seq == cut && starts_log(record));
         let before = conversation_at(checkpoint, records, cut).map_err(SessionError::Fold)?;
         if !starts_entry || before.open_tool_turn().is_some() || owes_facts(records, cut) {
             return Err(SessionError::BadCut(cut));
@@ -508,7 +523,12 @@ impl<B: SessionBackend> Session<B> {
                 placed_counts(&checkpoint.conversation, &transcript).map_err(SessionError::Fold)?;
             let ordinals =
                 (placed_after > placed_before[0]).then(|| (placed_before[0] + 1, placed_after));
-            let bytes = segment::build(
+            let build = if self.head.start.is_some() {
+                segment::build_archive
+            } else {
+                segment::build
+            };
+            let bytes = build(
                 &key,
                 object.as_bytes(),
                 &transcript,
@@ -922,11 +942,13 @@ fn owes_facts(records: &[(u64, Record)], cut: u64) -> bool {
 /// earlier message still waiting for its `EntryFacts` (see `segment::groups`: messages placed
 /// together come before all their facts, and a log starting between them would leave a sealed
 /// message's facts in the open log). Every entry the log knows counts: those it placed, and an
-/// assistant message waiting for its results.
+/// assistant message waiting for its results. `starts_log` says which records can start a log
+/// (see `Session::starts_log`).
 fn placing_seq(
     checkpoint: &Checkpoint,
     records: &[(u64, Record)],
     ordinal: u64,
+    starts_log: fn(&Record) -> bool,
 ) -> Result<u64, SessionError> {
     let known = |conversation: &Conversation| {
         conversation.placed + u64::from(conversation.open_tool_turn().is_some())
@@ -955,7 +977,7 @@ fn placing_seq(
             .map_err(|e| SessionError::Fold(format!("conversation: {e:?}")))?;
         let after = known(&conversation);
         if after > before && before < ordinal {
-            if matches!(record, Record::Input(_) | Record::Assistant(_)) && !open_before {
+            if starts_log(record) && !open_before {
                 start = Some(*seq);
             }
             reached |= after >= ordinal;
