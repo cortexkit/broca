@@ -27,8 +27,13 @@ class WindowsImports(unittest.TestCase):
         script = steps[check]['run']
         self.assertIn("foreach ($binary in 'ck-broca', 'broca-session')", script)
         self.assertIn('Expand-Archive -LiteralPath "dist/$binary-$env:PLATFORM.zip"', script)
-        self.assertIn('check_windows_imports.py $files[0].FullName', script)
-        self.assertIn('if ($LASTEXITCODE) { exit $LASTEXITCODE }', script)
+        # The ZIP must hold only the executable and its notices before that executable is inspected.
+        loop = [line.strip() for line in script.split('foreach', 1)[1].splitlines()[1:]]
+        stop = 'if ($LASTEXITCODE) { exit $LASTEXITCODE }'
+        contents = loop.index('python scripts/release/release.py check-archive "dist/$binary-$env:PLATFORM.zip"')
+        inspect = loop.index('python scripts/release/check_windows_imports.py (Join-Path $dest "$binary.exe")')
+        self.assertLess(contents, inspect)
+        self.assertEqual([loop[contents + 1], loop[inspect + 1]], [stop, stop])
 
     @patch.object(imports.subprocess, 'run')
     def test_dependency_tables(self, run):

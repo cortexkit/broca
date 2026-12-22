@@ -1,6 +1,6 @@
 // The 300-second idle limit is adapted from OpenAI Codex,
 // revision a6baf8867cb4c9726213c0884a5c8b11f0cfd8bf (Apache-2.0). Copyright 2025 OpenAI.
-// See THIRD-PARTY-NOTICES.md and LICENSES/Apache-2.0.txt. The ChatGPT usage-limit
+// See THIRD-PARTY-NOTICES.md and licenses/Apache-2.0.txt. The ChatGPT usage-limit
 // classifier, also adapted from Codex, is in the cortexkit-chatgpt-policy crate.
 // broca applies these policies to its shared HTTP/WebSocket transport and account-limit errors.
 

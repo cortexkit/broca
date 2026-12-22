@@ -16,7 +16,7 @@ The ChatGPT Responses WebSocket transport in
 connects these to its run-local transport, shared Responses normalizer, HTTPS
 fallback and account-limit error handling.
 
-The full upstream license is in [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt).
+The full upstream license is in [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt).
 The applicable upstream NOTICE is:
 
 ```text
