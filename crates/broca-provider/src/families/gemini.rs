@@ -1240,7 +1240,7 @@ impl GeminiNormalizer {
         if let Some(fr) = candidate.get("finishReason").and_then(Value::as_str) {
             self.raw_finish_reason = Some(fr.to_owned());
             self.finish_reason = map_finish_reason(fr);
-            if self.finish_reason == FinishReason::Other {
+            if self.finish_reason == FinishReason::Other && !failed_answer(fr) {
                 // A caller sees only `Other`, which can't tell a stop at an output limit from
                 // anything else, and the provider's own token is kept only in the step's
                 // records. Logging it names the token the mapping is missing the next time
@@ -1491,30 +1491,44 @@ impl GeminiNormalizer {
             return Vec::new();
         }
         self.emitted_final = true;
+        let failed = self.raw_finish_reason.as_deref().is_some_and(failed_answer)
+            && !self.parts.iter().any(|part| {
+                matches!(part, GeminiPartBuf::FunctionCall(call) if !call.name.is_empty() && call.args.is_object())
+            });
+        if failed {
+            self.finish_reason = FinishReason::Error;
+            if let Some(evidence) = &self.response_evidence {
+                evidence.lock().unwrap().finish_reason = Some(self.finish_reason);
+            }
+        }
+        let step = NormalizedEvent::Control(ProviderControl::StepFinished {
+            raw_finish_reason: self.raw_finish_reason.take(),
+            step_id: self.step_id,
+            usage: self.usage,
+            finish_reason: self.finish_reason,
+            service_tier_used: self
+                .header_service_tier
+                .clone()
+                .or_else(|| self.body_service_tier.clone()),
+            speed_used: None,
+            served_model: None,
+            usage_iterations: None,
+        });
+        if failed {
+            // Report the stop and its usage, but leave the completion incomplete. The
+            // transport can retry without publishing a partial answer as a finished step.
+            return vec![step];
+        }
         let message = self.assemble_message();
-        let mut out = Vec::new();
-        out.extend([
+        vec![
             NormalizedEvent::Control(ProviderControl::AssistantMessage { message }),
-            NormalizedEvent::Control(ProviderControl::StepFinished {
-                raw_finish_reason: self.raw_finish_reason.take(),
-                step_id: self.step_id,
-                usage: self.usage,
-                finish_reason: self.finish_reason,
-                service_tier_used: self
-                    .header_service_tier
-                    .clone()
-                    .or_else(|| self.body_service_tier.clone()),
-                speed_used: None,
-                served_model: None,
-                usage_iterations: None,
-            }),
+            step,
             NormalizedEvent::Control(ProviderControl::Finished {
                 usage: self.usage,
                 finish_reason: self.finish_reason,
                 retries_used: 0,
             }),
-        ]);
-        out
+        ]
     }
 }
 
@@ -1595,6 +1609,19 @@ impl StreamNormalizer for GeminiNormalizer {
             evidence.lock().unwrap().service_tier_used = self.header_service_tier.clone();
         }
     }
+}
+
+/// A finish reason that reports failed generation rather than a normal stop or a refusal.
+fn failed_answer(reason: &str) -> bool {
+    matches!(
+        reason,
+        "MALFORMED_FUNCTION_CALL"
+            | "UNEXPECTED_TOOL_CALL"
+            | "TOO_MANY_TOOL_CALLS"
+            | "MISSING_THOUGHT_SIGNATURE"
+            | "MALFORMED_RESPONSE"
+            | "NO_IMAGE"
+    )
 }
 
 fn map_finish_reason(fr: &str) -> FinishReason {

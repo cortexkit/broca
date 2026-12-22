@@ -55,7 +55,7 @@ fn claude_answer(text: &str) -> ScriptResponse {
     ])
 }
 
-fn send(bind: &BindIdentity, run: &str, model: ModelHandle, text: &str) -> RunRequest {
+pub(super) fn send(bind: &BindIdentity, run: &str, model: ModelHandle, text: &str) -> RunRequest {
     RunRequest {
         account_route: None,
         route_decision_id: None,

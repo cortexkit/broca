@@ -7,10 +7,10 @@ public lane releases only a chosen version, from its existing deploy tag, and do
 not place or restart broca, bump versions, land commits, or create or move tags.
 Pushing a tag does not start the `Release` workflow.
 
-Unless `--no-publish` is set, `scripts/deploy.sh` puts the staged commit on an origin
-branch before placement, attempts to write the development record for the installed
-binary before restart, and after live acceptance starts a detached worker that waits
-for green CI before publishing the deploy tag.
+`scripts/deploy.sh` puts the staged commit on an origin branch before placement and
+attempts to write the development record for the installed binary before restart. After
+live acceptance it starts a detached worker that waits for green CI before publishing
+the deploy tag, unless `--no-publish` is set. A `--features` build is never pushed.
 
 ## Prepare and release a version
 

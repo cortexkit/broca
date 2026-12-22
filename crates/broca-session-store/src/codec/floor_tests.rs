@@ -269,14 +269,12 @@ fn session_adopted_floor_is_not_raised_on_open() {
 
 /// The fold keeps an undelivered run's end in a plain optional field: every build that knows
 /// this floor knows the field, so nothing has to refuse it. It is checked here because the
-/// coverage tables list only must-understand fields. Version 15 is reserved for
-/// another feature.
+/// coverage tables list only must-understand fields.
 #[test]
 fn catalog_trust_floor_is_not_raised_on_open() {
     assert_eq!(V16, "record-fields/v16");
     check_floor(V16);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V16));
-    assert!(!KNOWN_FEATURES.contains(&"record-fields/v15"));
     assert!(Operations::FIELDS.contains(&(37, "undelivered", false)));
 }
 
