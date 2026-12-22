@@ -42,7 +42,7 @@ MODULE_PAGE = 'module-broca.md'
 BINARIES = ('ck-broca', 'broca-session')
 NOTICES = 'THIRD-PARTY-NOTICES.md'
 NOTICES_ACTION = ('cortexkit/commons/.github/actions/third-party-notices'
-                  '@f2b7e501a87a7f6d119086b331c7743406807ded')
+                  '@b8c9cef42b81dba891102af55617177ae4618d07')
 
 
 def executable_name(binary, platform):
