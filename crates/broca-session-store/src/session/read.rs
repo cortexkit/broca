@@ -42,7 +42,11 @@ use range::{FactsLookup, SealedRange};
 pub struct StoredEntry {
     pub ordinal: u64,
     pub message: Arc<Message>,
-    /// For an assistant message that called tools: the tool message with their results.
+    /// For an assistant message that called tools: the tool message directly after it, which
+    /// holds their results. `None` for a call that is still running (`open`). An imported call
+    /// can also be answered on its own row or by a user row, or have a stored reason instead of
+    /// a result: then this is `None` too, and `open` is false. A user row with results and any
+    /// further result row are entries of their own only.
     pub next: Option<Arc<Message>>,
     pub state: EntryState,
     /// An assistant message still waiting for its tool results, at its reserved ordinal.

@@ -13,6 +13,7 @@ use crate::head::{self, Head, HeadError, Residence, SessionStart, SessionTriple}
 use crate::keys::{Cipher, DeploymentKey};
 use crate::record::{Assistant, EntryFacts, Input, Placement, Record, ToolReply};
 
+mod calls;
 mod imports;
 
 cipher_tests!(
