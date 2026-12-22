@@ -61,7 +61,7 @@ broca-owner-only = { path = "crates/broca-owner-only" }
 # program can resolve its own patch version; Cargo.lock fixes the version broca builds with.
 # Everything only broca's own programs use keeps an exact version.
 cortexkit-anthropic-policy = "0.1.4"
-cortexkit-chatgpt-policy = "=0.1.0"
+cortexkit-chatgpt-policy = "=0.1.1"
 serde = { version = "1", features = ["derive", "rc"] }
 # Keep shared normal-dependency features identical across package selections.
 # Tokio's paused-clock support is deliberately dev-only: test-util adds clock
@@ -112,7 +112,7 @@ cortexkit-role-agent-data = "=0.5.1"
 cortexkit-role-step-transform-provider = "=0.5.2"
 cortexkit-role-compaction-provider = "=0.7.14"
 cortexkit-role-compaction = "0.5.3"
-cortexkit-tokens = "0.2.0"
+cortexkit-tokens = "0.2.1"
 cortexkit-compaction-view = "0.7.0"
 # System One: the one-pass decision-model role and the batch rules it shares with extraction.
 cortexkit-role-classifier = "=0.6.7"
