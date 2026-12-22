@@ -13,6 +13,10 @@
 //! finds the state held waits in the actor until the run lets it go. The actor continues
 //! serving the run while the command waits; waiting on the state there would stop that
 //! service.
+//!
+//! The check needs a few facts about the whole sealed history, kept in a summary (see
+//! `sealed_summary`). Reading a long history for the first one takes many seconds, so it is read
+//! beside the actor (see `build`), and a view that needs it waits as one does for a run.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -33,9 +37,11 @@ use super::{Commands, StoreActor};
 use crate::store_import::{ApplyViewCommand, ImportRefusal, StoreOutcome};
 use crate::store_timing::{millis, SLOW_HOLD};
 
+mod build;
 mod sealed_summary;
 #[cfg(test)]
 mod tests;
+pub(super) use build::{summary_built, SummaryBuild, SummaryBuilt};
 pub(crate) use sealed_summary::SealedSummaryCache;
 use sealed_summary::{History, SealedSummary};
 
@@ -153,18 +159,25 @@ impl<B: SessionBackend> Journal for ActorJournal<'_, B> {
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Serves `command` and answers `reply`, or keeps both until a run lets the compaction
-    /// state go.
+    /// state go and what the check reads of sealed history is known.
     pub(super) async fn apply_view_or_wait(
         &mut self,
         command: ApplyViewCommand,
         reply: oneshot::Sender<StoreOutcome>,
     ) {
-        self.serve_view(PendingView {
+        let mut view = PendingView {
             command,
             reply,
             timing: ViewTiming::new(),
-        })
-        .await;
+        };
+        if self.pending_views.is_empty() {
+            self.serve_view(view).await;
+        } else {
+            // A provider's views are answered in the order it sent them: each is checked
+            // against the one accepted before it.
+            view.timing.pending_since = Some(Instant::now());
+            self.pending_views.push(view);
+        }
     }
 
     async fn serve_view(&mut self, mut view: PendingView) {
@@ -181,24 +194,36 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 
-    /// Serves the commands kept while a run held the compaction state, in the order they came.
+    /// Serves the commands kept while a run held the compaction state or a summary was built, in
+    /// the order they came.
     pub(super) async fn retry_views(&mut self, commands: &Commands) {
-        if self.pending_views.is_empty() {
+        if self.pending_views.is_empty() || self.summary_build.is_some() || self.stopping {
             return;
         }
         for view in std::mem::take(&mut self.pending_views) {
             let started = Instant::now();
-            self.serve_view(view).await;
+            if self.pending_views.is_empty() {
+                self.serve_view(view).await;
+            } else {
+                self.pending_views.push(view);
+            }
             self.report_hold(Some(("Store::ApplyView", started)), commands);
         }
+        // The views that waited for the failed build have been answered from the actor's own
+        // read; a later one may be built again.
+        self.summary_failed &= !self.pending_views.is_empty();
     }
 
-    /// `None` while a run holds the compaction state.
+    /// `None` while a run holds the compaction state, or while what the check reads of sealed
+    /// history is being read beside the actor.
     async fn try_apply_view(
         &mut self,
         command: &ApplyViewCommand,
         timing: &mut ViewTiming,
     ) -> Option<StoreOutcome> {
+        if self.summary_build.is_some() || self.starts_summary_build(command).await {
+            return None;
+        }
         let compaction = std::sync::Arc::clone(&self.compaction_session);
         if !compaction.is_initialized() {
             // No run of this actor read the state from the session yet; read it as a run would.

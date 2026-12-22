@@ -32,6 +32,9 @@ use crate::record::{
 };
 use crate::session::{Session, SessionError};
 
+mod long;
+pub use long::{reasoning_id, with_reasoning, write_long, Long};
+
 /// The shape of a synthetic session. [`Shape::production`] gives the measured one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shape {

@@ -71,7 +71,8 @@ impl<B: SessionBackend> Session<B> {
             .await
     }
 
-    async fn visit_sealed_with(
+    /// [`Self::visit_sealed`], decoding only the records of the kinds `select` accepts.
+    pub(in crate::session) async fn visit_sealed_with(
         &self,
         first: u64,
         last: u64,

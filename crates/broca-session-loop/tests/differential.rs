@@ -2700,11 +2700,12 @@ impl Writer for Recording<'_, '_> {
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<broca_session_loop::responses_reasoning::ResponsesReasoningRemovals, SessionError>
     {
         self.session
-            .responses_reasoning_removals(run_id, before_seq)
+            .responses_reasoning_removals(run_id, from_ordinal, before_seq)
             .await
     }
 

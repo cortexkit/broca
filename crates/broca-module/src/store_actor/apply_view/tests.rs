@@ -73,8 +73,23 @@ async fn fixture(
     window_start: u64,
     generated_under: Option<&ProviderView>,
 ) -> StoreActor<MemoryBackend> {
-    let mut session = Session::create(
+    fixture_on(
         MemoryBackend::default(),
+        messages,
+        window_start,
+        generated_under,
+    )
+    .await
+}
+
+async fn fixture_on<B: SessionBackend + Send + Sync + 'static>(
+    backend: B,
+    messages: Vec<Message>,
+    window_start: u64,
+    generated_under: Option<&ProviderView>,
+) -> StoreActor<B> {
+    let mut session = Session::create(
+        backend,
         SessionAddr(ADDR.into()),
         triple(),
         &deployment().creating(Cipher::XChaCha20Poly1305),
@@ -393,6 +408,83 @@ async fn cut_summary_overflow_keeps_the_full_check() {
     let (selected, answer) = compare(&mut actor, &full, None, &view, None).await;
     assert_eq!(selected, full);
     assert_eq!(refusal_code(&answer).unwrap().0, "running_tool");
+}
+
+/// The history read beside the actor gives the summary the actor's own read gives, from the start
+/// or continuing one, whatever the history holds.
+#[tokio::test]
+async fn a_summary_built_beside_the_actor_is_the_actors_own() {
+    let mut running = 0;
+    for seed in 0..60usize {
+        let backend: &'static MemoryBackend = Box::leak(Box::default());
+        let count = 30 + seed * 7 % 160;
+        let mut messages = vec![text(Role::User, "input")];
+        while messages.len() < count {
+            match (messages.len() * 13 + seed * 7) % 19 {
+                0 | 1 => messages.push(text(Role::System, "system")),
+                2..=4 => messages.push(text(Role::User, "")),
+                5 => messages.push(signed()),
+                6 => messages.push(encrypted()),
+                7..=10 => messages.extend([
+                    Message::new(Role::Assistant, vec![call("one")]),
+                    Message::new(Role::Tool, vec![result("one")]),
+                ]),
+                // Results in two messages: the second call never reads as finished.
+                11 if seed % 3 == 0 => messages.extend([
+                    Message::new(Role::Assistant, vec![call("one"), call("two")]),
+                    Message::new(Role::Tool, vec![result("one")]),
+                    Message::new(Role::Tool, vec![result("two")]),
+                ]),
+                _ => messages.push(text(Role::User, "visible")),
+            }
+        }
+        let window_start = (messages.len() - 1 - seed % 9) as u64;
+        // A seal starts the window at a message that isn't a tool result.
+        let window_start = (1..=window_start)
+            .rev()
+            .find(|ordinal| messages[*ordinal as usize - 1].role != Role::Tool)
+            .unwrap();
+        let actor = fixture_on(backend, messages, window_start, None).await;
+        let before = actor.summary_before();
+        let history = build::SealedHistory {
+            records: actor.session.stored_records(backend),
+            rules: actor.session.sealed_conversation(),
+            window: window_start,
+            overlay: actor.session.enrollment().await.unwrap(),
+        };
+        for from in [1, before / 2, before - 1] {
+            let mut start = SealedSummary::new(History::of(&actor.session));
+            start.before = from.max(1);
+            let mut own = start.clone();
+            actor.extend_summary(&mut own, before).await.unwrap();
+            let built = history
+                .summarize(start, before, &Default::default())
+                .await
+                .unwrap();
+            assert_eq!(built, own, "seed {seed}, from {from} to {before}");
+            running += own.ordinals().map_or(0, |ordinals| ordinals.count());
+        }
+    }
+    assert!(running > 300, "the histories hold what a summary names");
+}
+
+/// A summary of a history an undo replaced meanwhile is dropped, and a build that failed leaves
+/// its views to the actor's own read, which answers them.
+#[tokio::test]
+async fn a_build_overtaken_or_failed_is_not_used() {
+    let messages = vec![text(Role::User, "visible"); 40];
+    let mut actor = fixture(messages, 30, None).await;
+    let address = actor.session.address().clone();
+    let mut other = History::of(&actor.session);
+    let current = SealedSummary::new(other.clone());
+    other.replaced();
+    actor.take_summary(Ok(Ok(SealedSummary::new(other))));
+    assert!(!actor.sealed_view_summaries.contains(&address));
+    assert!(!actor.summary_failed);
+    actor.take_summary(Ok(Ok(current)));
+    assert!(actor.sealed_view_summaries.contains(&address));
+    actor.take_summary(Ok(Err("a damaged segment".into())));
+    assert!(actor.summary_failed);
 }
 
 fn cached_summary(actor: &StoreActor<MemoryBackend>) -> Option<Arc<SealedSummary>> {

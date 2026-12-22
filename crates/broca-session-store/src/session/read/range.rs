@@ -4,7 +4,7 @@ use super::*;
 use crate::directory::PageMemo;
 use crate::record::EntryFacts;
 use crate::session::stored::{read_block, read_layout, Place};
-use crate::session::StoredLedger;
+use crate::session::{StoredLedger, StoredRecords};
 
 mod batch;
 use batch::BlockBatch;
@@ -46,9 +46,9 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
         }
     }
 
-    fn stored(ledger: &'a StoredLedger<B>, rules: SealedConversation, window: u64) -> Self {
+    fn stored(place: Place<'a, B>, rules: SealedConversation, window: u64) -> Self {
         Self {
-            place: ledger.place(),
+            place,
             rules,
             window,
             session: None,
@@ -315,6 +315,24 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
     }
 }
 
+impl<R: SessionBackend> StoredRecords<R> {
+    /// [`Session::entries`] for sealed messages alone, read apart from the session's writer:
+    /// `rules` and `window` are the session's when this pin was taken. The tool results of the
+    /// last sealed message can be in the open window, which this pin doesn't read, so asking for
+    /// that message when they are is refused.
+    pub async fn sealed_entries(
+        &self,
+        rules: SealedConversation,
+        window: u64,
+        from: u64,
+        limit: usize,
+    ) -> Result<Vec<StoredEntry>, SessionError> {
+        let range = SealedRange::stored(self.place(), rules, window);
+        let (entries, _) = range.scan(from, limit, &mut PageMemo::default()).await?;
+        range.join_split_turns(entries).await
+    }
+}
+
 impl<B: SessionBackend> StoredLedger<B> {
     /// Only a committed local position can reuse the closing actor's page facts.
     pub fn local_head(&self) -> Option<&crate::head::Head> {
@@ -332,7 +350,7 @@ impl<B: SessionBackend> StoredLedger<B> {
         from: u64,
         limit: usize,
     ) -> Result<Vec<StoredEntry>, SessionError> {
-        let range = SealedRange::stored(self, rules, window);
+        let range = SealedRange::stored(self.place(), rules, window);
         let (entries, _) = range.scan(from, limit, &mut PageMemo::default()).await?;
         range.join_split_turns(entries).await
     }
@@ -354,7 +372,7 @@ impl<B: SessionBackend> StoredLedger<B> {
         window: u64,
         mid: &str,
     ) -> Result<Option<u64>, SessionError> {
-        let range = SealedRange::stored(self, rules, window);
+        let range = SealedRange::stored(self.place(), rules, window);
         let ordinal = if let Some(seq) = minted_seq(mid) {
             range
                 .facts_ordinal(seq, mid, &mut FactsLookup::default())

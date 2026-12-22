@@ -16,7 +16,7 @@ use cortexkit_role_compaction::{
     part::{PartBody, ToolPart, ToolStatus},
     read::{Entry, Role},
     rules::ProviderRules,
-    view::{Edit, EditOp, InsertAt, InsertedImage, View},
+    view::{Edit, EditOp, InsertAt, InsertedImage, View, ViewRefusal},
 };
 
 mod release;
@@ -74,17 +74,26 @@ pub fn plan_for_render(
             .map_err(|error| format!("compaction render plan refused: {error:?}"))?;
         return Ok((edits, plan));
     };
+    let refused = |error| format!("compaction render plan refused: {error:?}");
+    let edits = render::edits_for_transcript(entries, &view.edits);
+    // Planning checks the checksum of the view it is given, a hash over all its edits. A step
+    // whose transcript holds every edit's target plans the view itself, for that one hash.
+    if edits.len() == view.edits.len() {
+        let plan =
+            super::views::plan_view(entries, view, rules, floor, plan_version).map_err(refused)?;
+        return Ok((edits, plan));
+    }
     if !view.verify() {
-        return Err("compaction render plan refused: BadChecksum".into());
+        return Err(refused(ViewRefusal::BadChecksum));
     }
     let filtered = View::seal_with_policy(
         view.version,
-        render::edits_for_transcript(entries, &view.edits),
+        edits,
         view.built_through.clone(),
         view.new_signed.clone(),
     );
-    let plan = super::views::plan_view(entries, &filtered, rules, floor, plan_version)
-        .map_err(|error| format!("compaction render plan refused: {error:?}"))?;
+    let plan =
+        super::views::plan_view(entries, &filtered, rules, floor, plan_version).map_err(refused)?;
     Ok((filtered.edits, plan))
 }
 
