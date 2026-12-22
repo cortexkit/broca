@@ -64,7 +64,7 @@ impl LateResultsFeed for OneResult {
 
 /// A finished run whose one call was handed back when the person steered: the model went on with
 /// the call's interim result, and its provider still works on it and owes its final one.
-fn handed_back_history() -> Seed {
+fn handed_back_history(at_ms: u64) -> Seed {
     let mut seeded = seed_history(true);
     let run_id = seeded
         .records
@@ -120,7 +120,7 @@ fn handed_back_history() -> Seed {
                 result_digest: Digest([0; 32]),
                 is_error: false,
                 reason: None,
-                finished_at_ms: Some(2),
+                finished_at_ms: Some(at_ms),
                 detail: None,
                 hooks: None,
                 call_key: None,
@@ -131,12 +131,17 @@ fn handed_back_history() -> Seed {
     seeded
 }
 
-/// Stores [`handed_back_history`] as `session`, with its ref in the session-ref index.
+/// Stores the history of a call handed back a moment ago as `session`.
 async fn seed_handed_back(rig: &Rig, session: &BindIdentity) {
+    seed_handed_back_at(rig, session, broca_core::clock::epoch_millis().unwrap()).await;
+}
+
+/// Stores [`handed_back_history`] as `session`, with its ref in the session-ref index.
+async fn seed_handed_back_at(rig: &Rig, session: &BindIdentity, at_ms: u64) {
     store_session_with(
         rig,
         session,
-        handed_back_history(),
+        handed_back_history(at_ms),
         broca_records::session_storage::StorageClass::Durable,
     )
     .await;
@@ -341,4 +346,26 @@ async fn a_result_for_a_session_that_moved_away_does_not_block_its_providers_fee
             .ok_or_else(|| "still registered".to_owned())
     })
     .await;
+}
+
+/// A provider that was uninstalled never settles its call, so a handed-back call holds its
+/// session for a day at most, though its registration is still there.
+#[tokio::test]
+async fn a_handed_back_call_holds_its_session_for_a_day_at_most() {
+    let day = broca_module::late_results_puller::HANDED_BACK_HOLDS_SESSION.as_millis() as u64;
+    let minute = 60_000;
+    for (age, state) in [(day - minute, "busy"), (day + minute, "idle")] {
+        let rig = Rig::new("handed-back-age", Arc::new(FakeDoor::default())).await;
+        let session = rig.session("handed-back");
+        let now = broca_core::clock::epoch_millis().unwrap();
+        seed_handed_back_at(&rig, &session, now - age).await;
+        let intake = Intake::install(&rig);
+        intake.register(&session);
+        let answer = busy(&rig, &session).await;
+        assert_eq!(answer["state"], state, "handed back {age} ms ago: {answer}");
+        if state == "idle" {
+            move_away(&rig, &session).await;
+        }
+        assert_eq!(intake.store.registrations().unwrap().len(), 1);
+    }
 }

@@ -244,12 +244,20 @@ async fn rebuild_registrations(
     Ok(registrations)
 }
 
+/// How long a call handed back for the person's steer keeps its session from moving. Nothing
+/// tells broca that a provider was uninstalled or dropped the result, and without a bound such a
+/// session could never move again. The provider contract keeps a settled result for the same 24
+/// hours (`CONTRACT.md` §7, "Retention").
+pub const HANDED_BACK_HOLDS_SESSION: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Whether a provider still owes `session` the final result of a call handed back for the
 /// person's steer: a background job whose result broca would write into the session as a notice.
 ///
 /// The debt ends when the notice is in the session, which every terminal of the provider brings
 /// about, its own `expired` included, and when the intake retired the call's registration
-/// without one. A Stop doesn't end it: it ends the turn, and the provider works on.
+/// without one. A Stop doesn't end it: it ends the turn, and the provider works on. It counts for
+/// [`HANDED_BACK_HOLDS_SESSION`] after the hand-back at most; a result that comes after the
+/// session has moved is acknowledged without delivery.
 pub async fn owes_result<B: SessionBackend>(
     registry: &crate::LineageRegistry,
     bind: &BindIdentity,
@@ -284,7 +292,15 @@ pub async fn owes_result<B: SessionBackend>(
             (keys, lineage)
         }
     };
-    Ok(keys.iter().any(|key| lineage.yielded_call(key).is_some()))
+    let since_ms =
+        crate::actor::epoch_ms().saturating_sub(HANDED_BACK_HOLDS_SESSION.as_millis() as u64);
+    Ok(keys.iter().any(|key| {
+        lineage.call(key).is_some_and(|call| {
+            call.yielded_by.is_some()
+                && !call.noticed
+                && call.finished_at_ms.is_some_and(|at| at > since_ms)
+        })
+    }))
 }
 
 pub(super) enum StoredLineage {
@@ -312,6 +328,8 @@ struct Call<'a> {
     /// The provider the call was handed back from for the person's steer, whose terminal for
     /// it is delivered as a notice.
     yielded_by: Option<&'a str>,
+    /// When its terminal was recorded: for a handed-back call, when it was handed back.
+    finished_at_ms: Option<u64>,
     /// Whether that notice is already in the session.
     noticed: bool,
 }
@@ -602,6 +620,7 @@ impl StoredLineage {
             closing: false,
             held_closed: false,
             yielded_by: None,
+            finished_at_ms: None,
             noticed: false,
         };
         let notice = notice_send_id(key);
@@ -616,6 +635,7 @@ impl StoredLineage {
                     {
                         call.terminal = true;
                         call.yielded_by = outcome.yielded_by.as_deref();
+                        call.finished_at_ms = outcome.finished_at_ms;
                         call.held_closed = held.is_some()
                             && matches!(
                                 outcome.outcome,

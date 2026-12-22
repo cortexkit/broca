@@ -41,7 +41,7 @@ mod stored;
 use stored::StoredLineage;
 pub use stored::{
     held_call_records, notice_send_id, owes_result, rebuild_store_from_sessions_with_progress,
-    HeldCallRecords,
+    HeldCallRecords, HANDED_BACK_HOLDS_SESSION,
 };
 pub(crate) use stored::{held_call_records_replayed, is_notice_send_id, withdrawal_record};
 
