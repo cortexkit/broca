@@ -19,6 +19,13 @@ use serde::{Deserialize, Serialize};
 pub(crate) const REGISTRATION_MARKER: &str = "late-results-registered";
 pub const REBUILD_REQUIRED_MARKER: &str = "late-results-rebuild-required";
 
+/// The schema number of `late-results.db`, which `release-manifest.json` declares under `stores`:
+/// `ck` copies the database before an upgrade that changes it.
+pub const SCHEMA_VERSION: i64 = 1;
+/// The `broca_store::schema_digest` of the schema numbered [`SCHEMA_VERSION`].
+#[cfg(test)]
+const SCHEMA_DIGEST: &str = "8e54ca60fc31846d8535a0da297dfe2deb5eac78b61f1ca8bea7eed0acd34b28";
+
 // subc-protocol 0.33.4 defines these two route-open refusals for a missing or ended
 // scope. Keep the durable outbox states unchanged: even old failed rows are diagnostic
 // rather than health failures, without making any completed attempt eligible for retry.
@@ -992,6 +999,20 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         broca_test_support::scratch_root().join(name)
+    }
+
+    #[test]
+    fn the_late_results_schema_matches_its_number() {
+        let root = scratch("late-results-schema-digest");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = LateResultsStore::open(&root.join("late-results.db")).unwrap();
+        // The first registration creates the withdrawal table.
+        store.register_calls(&[call("lineage:1")]).unwrap();
+        broca_store::schema_digest::assert_recorded(
+            &store.lock().unwrap(),
+            "late-results.db",
+            SCHEMA_DIGEST,
+        );
     }
 
     #[cfg(target_os = "macos")]

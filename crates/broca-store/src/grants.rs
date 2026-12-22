@@ -31,6 +31,13 @@ impl From<rusqlite::Error> for GrantsError {
 
 type Result<T> = std::result::Result<T, GrantsError>;
 
+/// The schema number of `grants.db`, which `release-manifest.json` declares under `stores`: `ck`
+/// copies the database before an upgrade that changes it.
+pub const SCHEMA_VERSION: i64 = 1;
+/// The [`crate::schema_digest`] of the schema numbered [`SCHEMA_VERSION`].
+#[cfg(test)]
+const SCHEMA_DIGEST: &str = "05a19e5cb994b1c56601ed2131f65f5b66495aa0d7a59ce1eb427e661b3da49f";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopeIdentity {
     pub owner: String,
@@ -1157,6 +1164,16 @@ mod bootstrap_tests {
         let root = broca_test_support::scratch_root().join(name);
         broca_owner_only::create_dir_all(&root).unwrap();
         root.join("grants.db")
+    }
+
+    #[test]
+    fn the_grants_schema_matches_its_number() {
+        let store = GrantsStore::open(path("grants-schema-digest")).unwrap();
+        crate::schema_digest::assert_recorded(
+            &store.conn.lock().unwrap(),
+            "grants.db",
+            SCHEMA_DIGEST,
+        );
     }
 
     #[cfg(target_os = "macos")]

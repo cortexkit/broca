@@ -15,10 +15,14 @@
 //! surrounding whitespace are ignored when reading. The file only ever grows, and is replaced
 //! by writing a temporary file in the same directory and renaming it over the old one, so a
 //! reader never sees a half-written floor.
+//!
+//! `ck upgrade --undo` compares numbers, not names, so every raise also keeps `format-floor.json`
+//! beside this file (see [`FORMAT_FLOOR_FILENAME`]).
 
 use crate::fs_ops;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
@@ -106,7 +110,8 @@ pub const SESSION_ADOPTED_FEATURE: &str = "record-fields/v14";
 /// provider's wire bytes, or lose the selection before admission.
 pub const LOGICAL_SERVICE_TIER_FEATURE: &str = "record-fields/v15";
 
-/// Feature names this build accepts from session logs, store cuts and session moves.
+/// Feature names this build accepts from session logs, store cuts and session moves. A name
+/// added here also goes to the end of [`FORMAT_FEATURES`].
 pub const KNOWN_FEATURES: &[&str] = &[
     RECORD_FIELDS_FEATURE_V1,
     RECORD_FIELDS_FEATURE_V2,
@@ -137,6 +142,52 @@ pub const USAGE_FACTS_FEATURE: &str = "usage-facts/v1";
 /// generation but cannot place a build that only reads stamped facts.
 pub fn placement_features() -> impl Iterator<Item = &'static str> {
     KNOWN_FEATURES.iter().copied().chain([USAGE_FACTS_FEATURE])
+}
+
+/// The file beside the feature floor that tells `ck` the same thing as one number:
+/// `{"floors":{"sessions":N}}`. `ck upgrade --undo` refuses a release whose
+/// `release-manifest.json` declares a lower `sessions` format than N.
+pub const FORMAT_FLOOR_FILENAME: &str = "format-floor.json";
+
+/// The name `release-manifest.json` and `format-floor.json` give the storage formats in
+/// [`FORMAT_FEATURES`].
+pub const SESSIONS_FORMAT_NAME: &str = "sessions";
+
+/// Every name of [`placement_features`], in the order that gives each its number, starting at
+/// one. Released programs and the floors on people's computers hold these numbers, so a new
+/// name goes at the end and no name ever moves or leaves.
+pub const FORMAT_FEATURES: &[&str] = &[
+    RECORD_FIELDS_FEATURE_V1,
+    RECORD_FIELDS_FEATURE_V2,
+    RECORD_FIELDS_FEATURE_V3,
+    RECORD_FIELDS_FEATURE_V4,
+    RECORD_FIELDS_FEATURE_V5,
+    RECORD_FIELDS_FEATURE_V6,
+    RECORD_FIELDS_FEATURE_V7,
+    PERSISTENT_REASONING_FEATURE,
+    STOPPED_STEP_USAGE_FEATURE,
+    CHAT_ARRIVAL_ORDER_FEATURE,
+    ROUTED_CONTEXT_WINDOW_FEATURE,
+    TOOL_REMOVALS_FEATURE,
+    ROUTING_ADMISSION_FEATURE,
+    SESSION_ADOPTED_FEATURE,
+    LOGICAL_SERVICE_TIER_FEATURE,
+    SESSION_STORAGE_FEATURE,
+    TOOL_ROUTES_FEATURE,
+    USAGE_FACTS_FEATURE,
+];
+
+/// The `sessions` format number this build reads, which `release-manifest.json` declares.
+pub const SESSIONS_FORMAT: u64 = FORMAT_FEATURES.len() as u64;
+
+/// The lowest `sessions` format number a program must read when the feature floor holds `names`:
+/// the highest number among them. A name this build doesn't know adds nothing: the newer build
+/// that raised it wrote its own number to `format-floor.json` first, and that is never lowered.
+fn sessions_floor(names: &BTreeSet<String>) -> Option<u64> {
+    let last = FORMAT_FEATURES
+        .iter()
+        .rposition(|name| names.contains(*name))?;
+    Some(last as u64 + 1)
 }
 
 /// The prefix every record-fields floor name starts with, followed by `v` and its number.
@@ -219,11 +270,58 @@ pub fn read_floor(path: &Path) -> std::io::Result<BTreeSet<String>> {
     }
 }
 
-/// Make sure the floor at `path` lists every name in `names`, adding the missing ones.
+/// The contents of [`FORMAT_FLOOR_FILENAME`].
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FormatFloor {
+    /// Broca writes only `sessions`; a floor a newer build added is kept.
+    floors: BTreeMap<String, NonZeroU64>,
+}
+
+/// The format floor at `path`. A missing file holds no floors. As with the feature floor, a file
+/// that exists but can't be read is an error: replacing it could lower a floor.
+fn read_format_floor(path: &Path) -> std::io::Result<FormatFloor> {
+    match fs_ops::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: {error}", path.display()),
+            )
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(FormatFloor::default()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Make sure the format floor at `path` is at least `number` for `sessions`. The caller holds
+/// the feature floor's lock and syncs the directory afterwards.
+fn raise_format_floor(path: &Path, number: NonZeroU64) -> std::io::Result<()> {
+    #[cfg(any(test, feature = "test-io-trace"))]
+    io_trace::observe(io_trace::Io::Read)?;
+    let mut floor = read_format_floor(path)?;
+    if floor
+        .floors
+        .get(SESSIONS_FORMAT_NAME)
+        .is_some_and(|current| *current >= number)
+    {
+        return sync_existing(path);
+    }
+    floor.floors.insert(SESSIONS_FORMAT_NAME.to_owned(), number);
+    let mut contents = serde_json::to_string(&floor)?;
+    contents.push('\n');
+    replace(path, &contents)
+}
+
+/// Make sure the floor at `path` lists every name in `names`, adding the missing ones, and that
+/// `format-floor.json` beside it covers every name the floor then lists.
 ///
 /// Names already proved durable by this process return without filesystem I/O. A cold call
-/// syncs even an already-covered floor; new names are written to a temporary file, synced,
-/// renamed over the floor and directory-synced before the caller writes what needs them.
+/// syncs even already-covered floors; a changed one is written to a temporary file, synced,
+/// renamed over the old one and directory-synced before the caller writes what needs it.
+///
+/// `format-floor.json` is replaced first. A crash between the two then leaves a number that is
+/// too high for the names, which only makes `ck` stricter until the next raise; the other order
+/// would leave a name that `ck` doesn't know about.
 pub fn raise_floor(path: &Path, names: &[&str]) -> std::io::Result<()> {
     let memo_path = std::path::absolute(path)?;
     if memo_covers(&memo_path, names) {
@@ -261,27 +359,43 @@ pub fn raise_floor(path: &Path, names: &[&str]) -> std::io::Result<()> {
     process_tests::after_read();
     let before = floor.len();
     floor.extend(names.iter().map(|name| (*name).to_owned()));
+    if let Some(number) = sessions_floor(&floor).and_then(NonZeroU64::new) {
+        raise_format_floor(&path.with_file_name(FORMAT_FLOOR_FILENAME), number)?;
+    }
     if floor.len() == before {
-        // A prior process may have renamed this readable floor without syncing
-        // its parent directory. Visibility now does not prove the rename durable.
-        // Sync through a writable handle: Windows `FlushFileBuffers` refuses a read-only one
-        // with "Access is denied", while unix accepts either.
-        if fs_ops::try_exists(path)? {
-            #[cfg(any(test, feature = "test-io-trace"))]
-            io_trace::observe(io_trace::Io::Open)?;
-            let file = fs_ops::OpenOptions::ordinary().write(true).open(path)?;
-            #[cfg(any(test, feature = "test-io-trace"))]
-            io_trace::observe(io_trace::Io::FileSync)?;
-            file.sync_all()?;
-        }
-        #[cfg(any(test, feature = "test-io-trace"))]
-        io_trace::observe(io_trace::Io::DirSync)?;
-        crate::directory_sync::sync_dir(dir)?;
-        remember_durable_floor(memo_path, floor);
+        sync_existing(path)?;
+    } else {
+        let contents: String = floor.iter().map(|name| format!("{name}\n")).collect();
+        replace(path, &contents)?;
+    }
+    #[cfg(any(test, feature = "test-io-trace"))]
+    io_trace::observe(io_trace::Io::DirSync)?;
+    crate::directory_sync::sync_dir(dir)?;
+    remember_durable_floor(memo_path, floor);
+    Ok(())
+}
+
+/// Sync a floor file that already covers what is asked of it, if there is one. A prior process
+/// may have renamed this readable file without syncing its parent directory, so visibility now
+/// does not prove it durable; the caller syncs the directory too.
+fn sync_existing(path: &Path) -> std::io::Result<()> {
+    if !fs_ops::try_exists(path)? {
         return Ok(());
     }
+    // Sync through a writable handle: Windows `FlushFileBuffers` refuses a read-only one
+    // with "Access is denied", while unix accepts either.
+    #[cfg(any(test, feature = "test-io-trace"))]
+    io_trace::observe(io_trace::Io::Open)?;
+    let file = fs_ops::OpenOptions::ordinary().write(true).open(path)?;
+    #[cfg(any(test, feature = "test-io-trace"))]
+    io_trace::observe(io_trace::Io::FileSync)?;
+    file.sync_all()
+}
+
+/// Write `contents` to a synced temporary file and rename it over `path`. The rename is durable
+/// only once the caller has synced the directory.
+fn replace(path: &Path, contents: &str) -> std::io::Result<()> {
     let temp = temp_path(path);
-    let contents: String = floor.iter().map(|name| format!("{name}\n")).collect();
     let written = (|| {
         let mut options = fs_ops::OpenOptions::new();
         options.write(true).create_new(true);
@@ -296,15 +410,10 @@ pub fn raise_floor(path: &Path, names: &[&str]) -> std::io::Result<()> {
         io_trace::observe(io_trace::Io::Rename)?;
         fs_ops::rename(&temp, path)
     })();
-    if let Err(error) = written {
+    if written.is_err() {
         let _ = fs_ops::remove_file(&temp);
-        return Err(error);
     }
-    #[cfg(any(test, feature = "test-io-trace"))]
-    io_trace::observe(io_trace::Io::DirSync)?;
-    crate::directory_sync::sync_dir(dir)?;
-    remember_durable_floor(memo_path, floor);
-    Ok(())
+    written
 }
 
 fn lock_path(path: &Path) -> PathBuf {
@@ -449,19 +558,31 @@ mod windows_acl_tests {
             || {
                 raise_floor(&path, &["first"]).unwrap();
                 raise_floor(&path, &["second"]).unwrap();
+                // A name with a number also replaces the format floor, once from nothing and
+                // once over an existing file.
+                raise_floor(&path, &[RECORD_FIELDS_FEATURE_V1]).unwrap();
+                raise_floor(&path, &[RECORD_FIELDS_FEATURE_V2]).unwrap();
             },
         );
         assert_eq!(
             seen.get(),
-            4,
+            10,
             "stable lock and temporary publication opens must all be inspected"
         );
         assert_private(&path);
+        let format = path.with_file_name(FORMAT_FLOOR_FILENAME);
+        assert_private(&format);
+        assert_eq!(
+            std::fs::read_to_string(format).unwrap(),
+            "{\"floors\":{\"sessions\":2}}\n"
+        );
         assert_private(path.parent().unwrap());
         assert_private(&fixture.path.join("floor"));
     }
 }
 
+#[cfg(test)]
+mod format_tests;
 #[cfg(test)]
 mod process_tests;
 

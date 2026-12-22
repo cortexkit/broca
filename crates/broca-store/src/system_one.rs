@@ -35,6 +35,13 @@ use sha2::{Digest, Sha256};
 /// after this is a new batch and is sent to the provider (and billed) again.
 pub const RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
+/// The schema number of `system-one.db`, which `release-manifest.json` declares under `stores`:
+/// `ck` copies the database before an upgrade that changes it.
+pub const SCHEMA_VERSION: i64 = 1;
+/// The [`crate::schema_digest`] of the schema numbered [`SCHEMA_VERSION`].
+#[cfg(test)]
+const SCHEMA_DIGEST: &str = "5e5b1be732f9cb248cab4954daf0d8f715ce64006e0527dbe8a078acda35387d";
+
 #[derive(Debug)]
 pub struct SystemOneStoreError(pub String);
 

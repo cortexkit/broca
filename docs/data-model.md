@@ -43,6 +43,7 @@ paths rather than begin an empty history (`crates/broca-module-serve/src/state_r
   logs/                     daily log files
   state-format              format marker, when present; naming the removed broca-state/2 refuses startup
   feature-floor             storage formats this root's sessions use; placement checks it
+  format-floor.json         the same as one number, for `ck upgrade --undo`       (below)
   broca.lock                held by the one ck-broca serving this root   (below)
 ```
 
@@ -50,6 +51,15 @@ A root that served a build before 0.4.112 may still hold folders named `wal*`, `
 `media-durable`, `media-ephemeral` or `conversion-*`, a `conversion-ledger.db`, a `caps.db` and a
 `wal-feature-floor`. broca reads none of them; `scripts/migrate-feature-floor.py` moves the floor
 and removes the rest.
+
+`format-floor.json` holds `{"floors":{"sessions":N}}`. N is the lowest session format number a
+program must read to use this root safely. `ck upgrade --undo` reads it and refuses to put back a
+release whose `release-manifest.json` declares a lower `sessions` number. Each name in
+`feature-floor` has a number, its place in `FORMAT_FEATURES` in
+`crates/broca-records/src/floor.rs`, and N is the highest of them. Broca raises both files
+together, before the first write that needs a new name, and never lowers N. A root that has only
+`feature-floor` gets the file when Broca starts. The SQLite databases have no floor here, because
+`ck` copies them before an upgrade that changes their schema number.
 
 Only one `ck-broca` process may serve a state root. At boot, before it touches anything else
 in the root, it takes an exclusive OS advisory lock on `broca.lock` (`flock` on Unix,

@@ -47,6 +47,26 @@ result, and then confirms `components.broca.version` and
 An index timeout after a successful workflow means the release may already be public.
 Do not move its tag or cut another release to work around an index delay.
 
+## Data format numbers
+
+`release-manifest.json` also tells `ck` which data formats the release reads. `ck` compares the
+numbers with those of the installed release. A test fails when a number does not match the code.
+
+- **`stores`** holds one schema number for each of the four SQLite databases. Raise it when the
+  tables or indexes of that database change, or when an older release could misread what the new
+  one writes there. The number is a constant beside the schema. Raise it once per public release,
+  however many changes that release has. `ck` then copies the database before the upgrade, and
+  `ck upgrade --undo` puts the copy back.
+- **`formats.sessions`** is the number of names in `FORMAT_FEATURES` in
+  `crates/broca-records/src/floor.rs`. Raise it by one for each name you add to the end of that
+  list. Never lower it. `ck upgrade --undo` refuses a release whose number is lower than the one
+  in the state root's `format-floor.json`.
+
+A format inside one of the four databases is covered by that database's schema number, never by a
+new name in the list: undo puts the database back but not `format-floor.json`, so a floor for it
+would block a release that can read the copy. `usage-facts/v1` is older than this rule and does no
+harm, because every public release knows it.
+
 ## Rehearsal
 
 Once the rehearsal workflow is on the default branch, run
@@ -70,8 +90,8 @@ The build generates the notices with the pinned `third-party-notices` action fro
 `cortexkit/commons`, before packaging and macOS notarization, and checks them again in the
 finished ZIP. Third-party components that Cargo does not know about are listed in
 `licenses/components.json`.
-The release also has the exact tagged `release-manifest.json` with `requires_core`
-and `windows` status, and `module-broca.md`: the tagged `docs/module/broca.md`, the
+The release also has the exact tagged `release-manifest.json` with `requires_core`,
+`windows` status, `stores` and `formats`, and `module-broca.md`: the tagged `docs/module/broca.md`, the
 Model Runner's page for the public documentation site
 (<https://docs.cortexkit.io/modules/broca>). The page has a sibling
 `module-broca.md.sha256` in the same `shasum -a 256` format as the archives. The build

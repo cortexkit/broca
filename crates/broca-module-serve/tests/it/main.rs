@@ -73,6 +73,7 @@ mod preset_real_daemon;
 mod prompt_blocks_render;
 mod provider_override_boot;
 mod provisional_run_status;
+mod release_manifest;
 mod resolution_refusal_class;
 mod scope_carrier;
 mod scope_workdir;
