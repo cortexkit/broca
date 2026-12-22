@@ -14,6 +14,7 @@
 
 pub mod admit;
 mod keepalive_discovery;
+pub mod provider_wait;
 mod yield_discovery;
 pub use keepalive_discovery::health as keepalive_discovery_health;
 pub mod plan;

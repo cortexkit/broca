@@ -737,6 +737,12 @@ where
     }
 }
 
+/// Reports the wait since `asked` for `provider` to answer `op`, when it was long.
+fn observe_wait(provider: &str, op: &'static str, asked: Instant, answered: bool) {
+    let outcome = if answered { "answered" } else { "failed" };
+    crate::provider_wait::observe(provider, op, "admission", asked.elapsed(), outcome);
+}
+
 /// How a fetch that ended without an answer is reported.
 fn unanswered(error: FetchError) -> Unanswered {
     match error {
@@ -1323,16 +1329,24 @@ pub async fn admit(
             deadline
         };
         async move {
-            // If this probe fails, omit the optional provider and its text as for a catalog failure.
-            if fetch.optional_tools() && fetch.has_facts() {
-                fetch.facts_supported = within_deadline(fetch_deadline, || {
-                    fetcher.system_text_facts_supported(fetch.provider)
-                })
-                .await
-                .map_err(FetchMiss::from_error)?;
+            let provider = fetch.provider;
+            let asked = Instant::now();
+            let answer = async {
+                // If this probe fails, omit the optional provider and its text as for a catalog
+                // failure.
+                if fetch.optional_tools() && fetch.has_facts() {
+                    fetch.facts_supported = within_deadline(fetch_deadline, || {
+                        fetcher.system_text_facts_supported(provider)
+                    })
+                    .await
+                    .map_err(FetchMiss::from_error)?;
+                }
+                let request = fetch.request(plan, fetch.tool_item);
+                catalog_with_optional_keepalive(fetcher, provider, &request, fetch_deadline).await
             }
-            let request = fetch.request(plan, fetch.tool_item);
-            catalog_with_optional_keepalive(fetcher, fetch.provider, &request, fetch_deadline).await
+            .await;
+            observe_wait(provider, CATALOG_OP, asked, answer.is_ok());
+            answer
         }
     }));
     let declarations = futures::future::join_all(plan.step_items.iter().map(|step| {
@@ -1342,8 +1356,11 @@ pub async fn admit(
             request = request.with_preset(preset.clone());
         }
         async move {
-            match within_deadline(deadline, || fetcher.declare(&step.item.provider, &request)).await
-            {
+            let asked = Instant::now();
+            let answer =
+                within_deadline(deadline, || fetcher.declare(&step.item.provider, &request)).await;
+            observe_wait(&step.item.provider, DECLARE_OP, asked, answer.is_ok());
+            match answer {
                 Ok(answer) => match serde_json::from_value::<Declaration>(answer.clone()) {
                     Ok(declaration) => DeclarationOutcome::Answered {
                         declaration: Box::new(declaration),
@@ -1458,11 +1475,13 @@ pub async fn admit(
             }
             let request = fetch.request(&admitted_plan, None);
             Some(async move {
-                let outcome =
-                    within_deadline(deadline, || fetcher.catalog(fetch.provider, &request))
-                        .await
-                        .map_err(FetchMiss::from_error)
-                        .and_then(|answer| decode_answer(answer, true));
+                let asked = Instant::now();
+                let answer =
+                    within_deadline(deadline, || fetcher.catalog(fetch.provider, &request)).await;
+                observe_wait(fetch.provider, CATALOG_OP, asked, answer.is_ok());
+                let outcome = answer
+                    .map_err(FetchMiss::from_error)
+                    .and_then(|answer| decode_answer(answer, true));
                 (fetch.provider, outcome)
             })
         }))

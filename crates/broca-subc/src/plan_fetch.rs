@@ -396,6 +396,7 @@ impl broca_fetch_plan::PlanAdmitter for SubcPlanAdmitter {
         if let Some(describer) = &self.describer {
             fetcher = fetcher.with_scope_describer(describer.clone());
         }
+        let read_at = tokio::time::Instant::now();
         let admitted = broca_fetch_plan::admit(
             plan,
             &fetcher,
@@ -404,6 +405,9 @@ impl broca_fetch_plan::PlanAdmitter for SubcPlanAdmitter {
         )
         .await;
         fetcher.close().await;
+        if let Ok(admitted) = &admitted {
+            crate::subc_plane::keep_admitted_transport(session, scope, &admitted.manifest, read_at);
+        }
         admitted
     }
 }
@@ -1193,6 +1197,118 @@ mod default_text_tests {
                 "checking a capability must not forward a provider request"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod first_run_tests {
+    use super::*;
+    use broca_core::ToolPlane as _;
+    use broca_fetch_plan::PlanAdmitter as _;
+    use serde_json::json;
+
+    const PROVIDER: &str = "first-run-tools";
+
+    /// Runs `work` while the daemon end of `conn` answers for one tool provider, each route it
+    /// opens on a channel of its own, and counts the catalogs it read.
+    async fn served<T>(
+        (conn, daemon): (&SubcConnection, &mut crate::connection::InProcessModuleEnd),
+        work: impl std::future::Future<Output = T>,
+    ) -> (T, usize) {
+        static CHANNEL: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(2);
+        let mut read = 0;
+        tokio::pin!(work);
+        loop {
+            let request = tokio::select! {
+                biased;
+                done = &mut work => return (done, read),
+                request = daemon.next_request() => request,
+            };
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let answer = match (body["op"].as_str(), body["name"].as_str()) {
+                (Some("catalog.list"), _) => {
+                    let mut entry = subc_control::CatalogEntry::new(PROVIDER, vec![], vec![]);
+                    entry.capabilities = Some(
+                        serde_json::from_value(
+                            json!({"provides": ["tool-provider/v1", "call-keepalive/v1"]}),
+                        )
+                        .unwrap(),
+                    );
+                    serde_json::to_value(subc_control::ClientControlResponse::CatalogList {
+                        generation: 1,
+                        modules: vec![entry],
+                        subc_ops: vec![],
+                    })
+                    .unwrap()
+                }
+                (Some("route.open"), _) => {
+                    let channel = CHANNEL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    conn.allow_test_route(channel, 1);
+                    json!({"op": "route.open", "route_channel": channel, "route_epoch": 1})
+                }
+                (None, Some(CATALOG_OP)) => {
+                    read += 1;
+                    let mut answer = json!({"generation": "live", "catalog_digest": "opaque",
+                        "tools": [{"name": "read", "description": "Read", "input_schema": {},
+                            "schema_digest": "r", "semantics": 1, "capabilities": []}]});
+                    // An admission sends the plan's tools, and is answered with their digest.
+                    if let Some(composition) = body["arguments"].get("composition") {
+                        answer["composition_digest"] =
+                            cortexkit_role_tool_provider::catalog::composition_digest(composition)
+                                .unwrap()
+                                .into();
+                    }
+                    answer
+                }
+                other => panic!("an unexpected request: {other:?}"),
+            };
+            assert!(daemon.reply(&request, serde_json::to_vec(&answer).unwrap()));
+        }
+    }
+
+    /// A session's first message reads each tool provider's catalog once. The run it starts takes
+    /// what the message's admission read, instead of asking the provider again while the session
+    /// serves nothing else; a run a minute later asks again.
+    #[tokio::test(start_paused = true)]
+    async fn the_run_a_message_starts_asks_no_provider_its_admission_just_read() {
+        let (conn, _, mut daemon) = SubcConnection::in_process_for_test(1, 1);
+        let conn = Arc::new(conn);
+        let session = BindIdentity::new("/project", "runner", "first-message");
+        let items = json!({"tool_items": [{"provider": PROVIDER, "preset": "reader", "params": {}}],
+            "system_text_items": [], "step_transform_items": []});
+        let fetcher = SubcPlanFetcher::new(conn.clone(), session.clone(), None);
+        let compose =
+            broca_fetch_plan::compose(&items, &fetcher, broca_fetch_plan::ADMISSION_DEADLINE);
+        let (plan, _) = served((&conn, &mut daemon), compose).await;
+        let plan = broca_fetch_plan::parse_plan(
+            &plan.unwrap(),
+            broca_fetch_plan::CompactionSupport::Unsupported,
+        )
+        .unwrap();
+
+        let admitter = SubcPlanAdmitter::new(conn.clone());
+        let admission = admitter.admit(&plan, &session, None);
+        let (admitted, read) = served((&conn, &mut daemon), admission).await;
+        let manifest = admitted.unwrap().manifest;
+        assert_eq!(read, 1, "the admission");
+
+        let plane = crate::SubcToolPlane::new(conn.clone(), PROVIDER);
+        let (changed, read) = served(
+            (&conn, &mut daemon),
+            plane.run_transport(&session, None, &manifest),
+        )
+        .await;
+        assert!(changed.is_empty());
+        assert_eq!(read, 0, "the run the message starts");
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let (changed, read) = served(
+            (&conn, &mut daemon),
+            plane.run_transport(&session, None, &manifest),
+        )
+        .await;
+        assert!(changed.is_empty(), "the provider still answers the same");
+        assert_eq!(read, 1, "a later run");
     }
 }
 

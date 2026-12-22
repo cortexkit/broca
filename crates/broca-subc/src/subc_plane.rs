@@ -62,6 +62,7 @@ mod daemon_upgrade;
 mod held_release;
 pub use held_release::release_held_call;
 mod run_transport;
+pub(crate) use run_transport::keep_admitted as keep_admitted_transport;
 mod scope_reading;
 pub(crate) use scope_reading::followed_scope_selector;
 use scope_reading::{describe_either_owner, followable_later_epoch, read_describe, EPOCH_MOVED};

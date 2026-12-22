@@ -520,3 +520,139 @@ async fn a_scoped_run_reads_no_catalog_on_a_daemon_without_scopes_v1() {
     );
     assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 0);
 }
+
+/// A frozen plan of the tools of both `first` and `second`.
+fn plan_of_two(first: &str, second: &str) -> PlanManifest {
+    let mut both = plan(first, true);
+    let other = plan(second, true);
+    both.plan = OpaqueJson::from_json_text(
+        json!({"tool_items":[
+            {"provider":first,"preset":"worker"},{"provider":second,"preset":"worker"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    both.fetches.extend(other.fetches);
+    let mut tools = both.tools.to_vec();
+    tools.extend(other.tools.iter().map(|tool| {
+        let mut tool = tool.clone();
+        tool.name = format!("other_{}", tool.name);
+        tool
+    }));
+    both.tools = tools.into();
+    both
+}
+
+fn both_listed(first: &str, second: &str) -> Vec<CatalogEntry> {
+    let mut listed = inventory(first);
+    listed.extend(inventory(second));
+    listed
+}
+
+/// The run a message starts takes the catalogs the message's own admission read: it asks no
+/// provider again, and freezes nothing over the plan. The read counts from when the admission
+/// began, so a run a minute later reads the catalogs again, as after any other read.
+#[tokio::test(start_paused = true)]
+async fn a_run_takes_the_catalogs_its_own_message_read_and_a_run_a_minute_later_reads_again() {
+    let (first, second) = ("transport-admitted-a", "transport-admitted-b");
+    let plan = plan_of_two(first, second);
+    let mut newer = catalog(true, true);
+    for tool in catalog(true, true)["tools"].as_array().unwrap() {
+        let mut tool = tool.clone();
+        tool["name"] = json!(format!("other_{}", tool["name"].as_str().unwrap()));
+        newer["tools"].as_array_mut().unwrap().push(tool);
+    }
+    let conn = ScriptedToolPlaneConnection::new(
+        vec![both_listed(first, second)],
+        vec![Ok(newer.clone()), Ok(newer)],
+    );
+    let plane = SubcToolPlane::with_connection(conn.clone(), first);
+    let bind = BindIdentity::new("/project", "test", "admitted");
+    let read_at = Instant::now();
+    tokio::time::advance(Duration::from_secs(4)).await;
+    keep_admitted_transport(&bind, None, &plan, read_at);
+
+    assert!(plane.run_transport(&bind, None, &plan).await.is_empty());
+    assert!(plane.compatible_tools(&bind, None, &plan).await.is_empty());
+    tokio::time::advance(Duration::from_secs(55)).await;
+    assert!(plane.run_transport(&bind, None, &plan).await.is_empty());
+    assert_eq!(conn.catalog_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(conn.route_open_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 0);
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let changed = plane.run_transport(&bind, None, &plan).await;
+    assert_eq!(changed.keys().collect::<Vec<_>>(), [first, second]);
+    assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 2);
+}
+
+/// What an admission read never takes the place of a newer read, and never serves another
+/// session.
+#[tokio::test(start_paused = true)]
+async fn an_admission_is_kept_for_its_own_session_and_never_over_a_newer_read() {
+    let provider = "transport-admitted-late";
+    let plan = plan(provider, true);
+    let conn = ScriptedToolPlaneConnection::new(
+        vec![inventory(provider); 2],
+        vec![Ok(catalog(true, true)), Ok(catalog(true, true))],
+    );
+    let plane = SubcToolPlane::with_connection(conn.clone(), provider);
+    let bind = BindIdentity::new("/project", "test", "admitted-late");
+    let read_at = Instant::now();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(!plane.run_transport(&bind, None, &plan).await.is_empty());
+    keep_admitted_transport(&bind, None, &plan, read_at);
+    assert!(
+        !plane.run_transport(&bind, None, &plan).await.is_empty(),
+        "the newer read still stands"
+    );
+    assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 1);
+    let other = BindIdentity::new("/project", "test", "admitted-other");
+    assert!(!plane.run_transport(&other, None, &plan).await.is_empty());
+    assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 2);
+}
+
+/// A run asks its providers at the same time: it waits for the slowest, not for all in turn, and
+/// a provider that doesn't answer in time costs the others nothing. The daemon's module list is
+/// read once for all of them.
+#[tokio::test(start_paused = true)]
+async fn a_run_asks_its_providers_together_and_a_silent_one_keeps_only_its_own_frozen_facts() {
+    // The silent provider sorts first: asked in turn, it used up the whole budget.
+    let (silent, answering) = ("transport-together-a", "transport-together-b");
+    let plan = plan_of_two(silent, answering);
+    let mut newer = catalog(true, true);
+    for tool in newer["tools"].as_array_mut().unwrap() {
+        tool["name"] = json!(format!("other_{}", tool["name"].as_str().unwrap()));
+    }
+    let conn =
+        ScriptedToolPlaneConnection::new(vec![both_listed(silent, answering)], vec![Ok(newer)]);
+    conn.script_route_open(silent, Duration::from_secs(60), None);
+    conn.script_route_open(answering, Duration::from_secs(3), None);
+    let plane = SubcToolPlane::with_connection(conn.clone(), silent);
+    let bind = BindIdentity::new("/project", "test", "together");
+    let asked = Instant::now();
+    let capture = broca_test_support::LogCapture::new();
+    let changed = capture
+        .scope_future(plane.run_transport(&bind, None, &plan))
+        .await;
+    assert_eq!(asked.elapsed(), Duration::from_secs(5));
+    assert_eq!(changed.keys().collect::<Vec<_>>(), [answering]);
+    assert_eq!(conn.catalog_calls.load(Ordering::SeqCst), 1);
+
+    // Both waits are reported, each with its provider and how it ended.
+    let waits: BTreeSet<_> = capture
+        .events()
+        .iter()
+        .filter(|event| event.target == "provider_wait")
+        .map(|event| {
+            ["provider", "during", "outcome", "elapsed_ms"].map(|field| event.fields[field].clone())
+        })
+        .collect();
+    assert_eq!(
+        waits,
+        BTreeSet::from([
+            [silent, "run_start", "unfinished", "5000"].map(str::to_owned),
+            [answering, "run_start", "answered", "3000"].map(str::to_owned),
+        ])
+    );
+}
