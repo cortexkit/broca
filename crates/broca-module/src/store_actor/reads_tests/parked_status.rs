@@ -94,6 +94,7 @@ async fn closed_run_status_provisional_ids_match_fresh_bytes() {
                 Record::Retraction(Retraction {
                     submission_id: "sub-provisional-retracted".into(),
                     failure: None,
+                    ended: None,
                 }),
             ],
             true,
@@ -179,6 +180,7 @@ async fn closed_send_status_repeat_does_not_load_whole_view() {
                 broca_session_store::record::Retraction {
                     submission_id: "sub-unrelated".into(),
                     failure: None,
+                    ended: None,
                 },
             )],
             true,

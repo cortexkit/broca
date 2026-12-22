@@ -8,6 +8,7 @@ use broca_session_store::record::{
 use serde_json::json;
 
 mod memory_relief;
+mod undelivered;
 
 fn send(id: &str, key: &str, principal: Option<BindPrincipal>) -> StoreReadRequest {
     StoreReadRequest::SendStatus {
@@ -35,7 +36,13 @@ fn bytes(reply: StoreReadReply) -> Vec<u8> {
         StoreReadReply::SendStatus(Err(ServeError::SendEnded {
             submission_id,
             outcome,
-        })) => serde_json::to_vec(&json!({"state":outcome,"submission_id":submission_id})).unwrap(),
+            reason,
+        })) => serde_json::to_vec(&broca_wire::ordered_send_ended_reply(
+            &submission_id,
+            outcome,
+            reason,
+        ))
+        .unwrap(),
         StoreReadReply::SendStatus(Err(error)) | StoreReadReply::RunStatusReply(Err(error)) => {
             panic!("{error:?}")
         }
@@ -103,6 +110,7 @@ fn retracted(id: &str) -> Record {
     Record::Retraction(Retraction {
         submission_id: format!("sub-{id}"),
         failure: None,
+        ended: None,
     })
 }
 

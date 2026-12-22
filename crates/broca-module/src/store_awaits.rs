@@ -221,37 +221,70 @@ impl RunWait {
                     })
                     .transpose()
                     .map_err(|error| format!("a run end's error: {error}"))?;
-                self.message = error
-                    .as_ref()
-                    .and_then(broca_protocol::provider::await_message);
-                // Await policy needs the code and retry times, not the public error's
-                // diagnostic details. Do not pass the stored error JSON through this type.
-                let error = error.map(|error| {
-                    let shared = broca_protocol::caller::SharedProviderError::from(error);
-                    let mut wait_error = cortexkit_role_llm_runner::run::RunError::new(
-                        shared.class_wire(),
-                        shared.message.as_str(),
-                        shared
-                            .provider_code
-                            .as_deref()
-                            .expect("shared error has a code"),
-                    );
-                    wait_error.retry_after_secs = shared.retry_after_secs;
-                    wait_error.resets_at_ms = shared.resets_at_ms;
-                    wait_error
-                });
-                self.end = Some((end.reason, end.ts_ms, error));
-                self.pause = None;
-                self.held.clear();
+                self.ended(end.reason, end.ts_ms, error);
             }
             Record::Retraction(retraction) if retraction.failure.is_some() => {
                 let labels = self.labels.clone();
                 *self = Self::default();
                 self.labels = labels;
+                // A send that ended undelivered records when its run ended, so that run waits
+                // like any other that ended in error.
+                if let (Some(ended), Some(failure)) = (&retraction.ended, &retraction.failure) {
+                    let failure: broca_records::record::QueuedAdmissionFailure =
+                        serde_json::from_value(failure.clone())
+                            .map_err(|error| format!("an undelivered send's error: {error}"))?;
+                    self.ended(
+                        RunFinishReason::Error,
+                        Some(ended.at_ms),
+                        Some(failure.error),
+                    );
+                }
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// The wait of a run that ended before it started, from what the fold keeps of it.
+    pub(crate) fn undelivered(
+        run: &broca_session_store::fold::operations::Undelivered,
+    ) -> Result<Self, String> {
+        let error = serde_json::from_value(run.error.clone())
+            .map_err(|error| format!("an undelivered send's error: {error}"))?;
+        let mut wait = Self::default();
+        wait.ended(RunFinishReason::Error, Some(run.at_ms), Some(error));
+        Ok(wait)
+    }
+
+    /// Records that the run ended at `at_ms` for `reason`, with its error when it had one.
+    fn ended(
+        &mut self,
+        reason: RunFinishReason,
+        at_ms: Option<u64>,
+        error: Option<broca_protocol::ProviderError>,
+    ) {
+        self.message = error
+            .as_ref()
+            .and_then(broca_protocol::provider::await_message);
+        // Await policy needs the code and retry times, not the public error's diagnostic
+        // details. Do not pass the stored error JSON through this type.
+        let error = error.map(|error| {
+            let shared = broca_protocol::caller::SharedProviderError::from(error);
+            let mut wait_error = cortexkit_role_llm_runner::run::RunError::new(
+                shared.class_wire(),
+                shared.message.as_str(),
+                shared
+                    .provider_code
+                    .as_deref()
+                    .expect("shared error has a code"),
+            );
+            wait_error.retry_after_secs = shared.retry_after_secs;
+            wait_error.resets_at_ms = shared.resets_at_ms;
+            wait_error
+        });
+        self.end = Some((reason, at_ms, error));
+        self.pause = None;
+        self.held.clear();
     }
 
     pub(crate) fn snapshot(

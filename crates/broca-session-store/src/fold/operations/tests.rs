@@ -544,6 +544,7 @@ fn the_queue_drains_interrupts_first_and_drops_consumed_and_retracted_sends() {
         Record::Retraction(crate::record::Retraction {
             submission_id: "plain-3".into(),
             failure: None,
+            ended: None,
         }),
     ];
     let order: Vec<String> = fold(&records)
@@ -553,6 +554,50 @@ fn the_queue_drains_interrupts_first_and_drops_consumed_and_retracted_sends() {
         .map(|pending| pending.submission_id)
         .collect();
     assert_eq!(order, ["interrupt-1", "interrupt-2", "plain-2"]);
+}
+
+/// The fold keeps the run of an undelivered send until a later run starts or ends, through a
+/// checkpoint. A retraction that names no end leaves the state, and its bytes, as they were.
+#[test]
+fn an_undelivered_run_is_kept_until_a_later_run_starts_or_ends() {
+    use crate::codec::Message as _;
+    let error = serde_json::json!({"class": "transient", "message": "not sent"});
+    let retraction = |ended: bool| {
+        Record::Retraction(crate::record::Retraction {
+            submission_id: "sub-r2".into(),
+            failure: Some(serde_json::json!({"run_id": "r2", "error": error})),
+            ended: ended.then(|| crate::record::QueueEnd {
+                reason: serde_json::json!({"kind": "catalog_withdrawn"}),
+                at_ms: 7,
+            }),
+        })
+    };
+    let undelivered = fold(&[start(), ended("r"), retraction(true)]).unwrap();
+    let expected = super::Undelivered {
+        run_id: "r2".into(),
+        error: error.clone(),
+        at_ms: 7,
+    };
+    assert_eq!(undelivered.undelivered.as_ref(), Some(&expected));
+    let decoded = Operations::decode(&undelivered.encode()).unwrap();
+    assert_eq!(decoded.undelivered, Some(expected));
+
+    let refused = fold(&[start(), ended("r"), retraction(false)]).unwrap();
+    assert_eq!(refused.undelivered, None);
+    let mut cleared = undelivered.clone();
+    cleared.undelivered = None;
+    assert_eq!(refused.encode(), cleared.encode());
+    let added: Vec<u32> = crate::codec::Fields::new(&undelivered.encode(), "Operations")
+        .map(|field| field.unwrap().number)
+        .filter(|number| *number > 35)
+        .collect();
+    assert_eq!(added, [36]);
+
+    for later in [start(), ended("r")] {
+        let mut next = undelivered.clone();
+        next.apply(&later).unwrap();
+        assert_eq!(next.undelivered, None, "{later:?}");
+    }
 }
 
 /// An accepted view doesn't replace the applied one until a step applies it.

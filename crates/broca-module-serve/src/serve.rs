@@ -3989,8 +3989,9 @@ async fn send_serve_error(
         ServeError::SendEnded {
             submission_id,
             outcome,
+            reason,
         } => {
-            let reply = broca_wire::ordered_send_ended_reply(submission_id, outcome);
+            let reply = broca_wire::ordered_send_ended_reply(submission_id, outcome, *reason);
             return send_json_response(writer, ver, channel, epoch, corr, &reply).await;
         }
         ServeError::TemplatePartGone { slot } => {

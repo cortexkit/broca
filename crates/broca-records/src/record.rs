@@ -630,7 +630,8 @@ pub enum RunCancelAt {
     StepBoundary,
 }
 
-/// Why a queued send ended undelivered ([`WalRecord::SendEnded`]).
+/// Why a queued send ended undelivered ([`WalRecord::SendEnded`], and the session store's
+/// `SendEnded.reason` and `Retraction.ended`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SendEndReason {
@@ -638,14 +639,18 @@ pub enum SendEndReason {
     Superseded { by: SubmissionId },
     /// Its `expires_at_ms` passed before any request boundary could deliver it.
     Expired,
+    /// The model list was withdrawn, replaced or could not be checked when its run was due. The
+    /// run's error says which. Stored only in a `Retraction`, whose one record holds that error too.
+    CatalogWithdrawn,
 }
 
 impl SendEndReason {
-    /// The outcome name a caller sees for the send: `superseded` or `expired`.
+    /// The outcome name a caller sees for the send: `superseded`, `expired` or `not_delivered`.
     pub fn as_str(&self) -> &'static str {
         match self {
             SendEndReason::Superseded { .. } => "superseded",
             SendEndReason::Expired => "expired",
+            SendEndReason::CatalogWithdrawn => "not_delivered",
         }
     }
 }
@@ -981,6 +986,14 @@ pub struct RunConfig {
     /// reads only the transcript input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global_system: Option<Arc<Vec<Message>>>,
+    /// The Model Catalog's trust id for the model list this run's settings were read from, as the
+    /// catalog's data reply named it (`trust_id`). Kept beside `frozen_render_config`, never in
+    /// it, so it cannot change a rendered request. Absent, and then serialized to no bytes, when
+    /// the catalog named none and on every record written before the field existed. Must-understand
+    /// when present (feature `record-fields/v16`): a reader that ignored it could continue the run
+    /// on a list that is no longer trusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_id: Option<String>,
 }
 
 impl RunConfig {
@@ -1375,6 +1388,36 @@ pub enum ApprovalDecision {
     Allow,
     AllowNarrowed { input: Value },
     Deny { reason: String },
+}
+
+#[cfg(test)]
+mod run_config_tests {
+    use super::*;
+
+    /// A config written before the trust id existed keeps its bytes. One with an id reads it
+    /// back, outside the render config.
+    #[test]
+    fn a_trust_id_is_omitted_when_absent_and_kept_beside_the_render_config() {
+        let mut stored = serde_json::json!({
+            "model": broca_protocol::ModelHandle::new("p", "m"),
+            "tools": [],
+            "tool_choice": ToolChoice::default(),
+            "generation": GenerationConfig::default(),
+            "response_format": ResponseFormat::default(),
+            "context_epoch": 0,
+            "renderer_version": 1,
+            "frozen_render_config": {"family": "x"},
+        });
+        let old: RunConfig = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(old.trust_id, None);
+        assert_eq!(serde_json::to_value(&old).unwrap(), stored);
+
+        stored["trust_id"] = "list-a".into();
+        let new: RunConfig = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(new.trust_id.as_deref(), Some("list-a"));
+        assert_eq!(new.frozen_render_config, old.frozen_render_config);
+        assert_eq!(serde_json::to_value(&new).unwrap(), stored);
+    }
 }
 
 #[cfg(test)]

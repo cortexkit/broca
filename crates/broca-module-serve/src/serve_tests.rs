@@ -1336,6 +1336,7 @@ async fn ended_ordered_send_retries_are_successful_terminal_replies() {
             &ServeError::SendEnded {
                 submission_id: "sub-note".into(),
                 outcome,
+                reason: None,
             },
         )
         .await

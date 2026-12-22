@@ -10,7 +10,8 @@
 //! - `QueuedSend`: queued, `pending`; a status re-read can see a restart wait in the receipt;
 //! - `RunStart` naming the send, or a `Delivery` of it into a running run: `active`;
 //! - `SendEnded`: `superseded` or `expired` (`not_delivered` for a reason this build can't read);
-//! - `Retraction`: `retracted`, or `finished` when admitting the send failed;
+//! - `Retraction`: `retracted`, or `finished` when admitting the send failed, or `not_delivered`
+//!   when it names how the send ended undelivered;
 //! - the `Pause` and `RunEnd` of the run a send started or was delivered into: `paused`,
 //!   `finished`.
 //!
@@ -110,6 +111,16 @@ fn module_of(principal: &serde_json::Value) -> Option<String> {
         BindPrincipal::Reserved { module_id } => Some(module_id),
         _ => None,
     }
+}
+
+/// The state a send that ended undelivered moved to, from the end reason its record stores.
+fn end_state(reason: Option<&serde_json::Value>) -> &'static str {
+    reason
+        .cloned()
+        .and_then(|reason| {
+            serde_json::from_value::<broca_records::record::SendEndReason>(reason).ok()
+        })
+        .map_or("not_delivered", |reason| reason.as_str())
 }
 
 struct Projector {
@@ -231,23 +242,15 @@ impl Projector {
             }
             Record::SendEnded(ended) => {
                 if let Some(sent) = self.queued.remove(&ended.submission_id) {
-                    let reason = ended
-                        .reason
-                        .clone()
-                        .and_then(|reason| {
-                            serde_json::from_value::<broca_records::record::SendEndReason>(reason)
-                                .ok()
-                        })
-                        .map_or("not_delivered", |reason| reason.as_str());
-                    self.notice(&sent, seq, reason);
+                    self.notice(&sent, seq, end_state(ended.reason.as_ref()));
                 }
             }
             Record::Retraction(retraction) => {
                 if let Some(sent) = self.queued.remove(&retraction.submission_id) {
-                    let state = if retraction.failure.is_some() {
-                        "finished"
-                    } else {
-                        "retracted"
+                    let state = match (&retraction.ended, &retraction.failure) {
+                        (Some(ended), _) => end_state(Some(&ended.reason)),
+                        (None, Some(_)) => "finished",
+                        (None, None) => "retracted",
                     };
                     self.notice(&sent, seq, state);
                 }
@@ -465,7 +468,8 @@ mod tests {
     }
 
     /// A send that starts a run at once has no queued record: its run start names it and its
-    /// sender. A replaced, expired, retracted or refused send ends with its own notice.
+    /// sender. A replaced, expired, retracted, refused or undelivered send ends with its own
+    /// notice.
     #[test]
     fn a_direct_start_and_each_way_a_queued_send_ends_have_notices() {
         // The reasons as the queue writes them (`store_actor::ordered`).
@@ -490,11 +494,22 @@ mod tests {
             Record::Retraction(Retraction {
                 submission_id: "sub-3".into(),
                 failure: None,
+                ended: None,
             }),
             queued("sub-4", Some("d"), module("aft")),
             Record::Retraction(Retraction {
                 submission_id: "sub-4".into(),
                 failure: Some(json!({"class": "permanent"})),
+                ended: None,
+            }),
+            queued("sub-5", Some("e"), module("aft")),
+            Record::Retraction(Retraction {
+                submission_id: "sub-5".into(),
+                failure: Some(json!({"class": "transient"})),
+                ended: Some(broca_session_store::record::QueueEnd {
+                    reason: json!({"kind": "catalog_withdrawn"}),
+                    at_ms: 7,
+                }),
             }),
         ]);
         assert_eq!(
@@ -509,6 +524,8 @@ mod tests {
                 row("aft", "c", 7, "retracted"),
                 row("aft", "d", 8, "pending"),
                 row("aft", "d", 9, "finished"),
+                row("aft", "e", 10, "pending"),
+                row("aft", "e", 11, "not_delivered"),
             ]
         );
     }

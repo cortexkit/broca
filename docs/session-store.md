@@ -85,6 +85,14 @@ drops the unknown config member on decode and refuses a crash resume as
 admissions freeze the mark. Before persisting it, the store requires this floor in the state
 root and the authenticated session head. Other families and unmarked runs do not raise it.
 
+A run frozen with the Model Catalog's trust id (the run config's `trust_id`, stored beside the
+render config) and a `Retraction` whose `ended` says why and when its send ended undelivered take
+`record-fields/v16`. An older build that dropped the id could continue a run on a list that is no
+longer trusted, and one that skipped `ended` would report the send as retracted. This build reads
+both and writes neither. `record-fields/v15` is reserved. The operational fold keeps the run of
+the latest undelivered send in the ordinary optional field `undelivered`, so `session.head` and
+`session.read` still name that run after a seal.
+
 The floor names a build raises regardless of which records a session holds are
 `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a subset of the names it knows.
 This build lists `record-fields/v1` through `record-fields/v4`, `record-fields/v7` and

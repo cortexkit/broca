@@ -428,8 +428,8 @@ pub enum SendOutcome {
     TemplatePartGone {
         slot: String,
     },
-    /// A retry of an ordered send that ended undelivered: replaced by a newer send under its
-    /// dedupe key, or expired.
+    /// A retry of a queued send that ended undelivered: replaced by a newer send under its
+    /// dedupe key, expired, or its model list could not be used when its run was due.
     SendEnded {
         submission_id: broca_protocol::SubmissionId,
         reason: broca_records::record::SendEndReason,

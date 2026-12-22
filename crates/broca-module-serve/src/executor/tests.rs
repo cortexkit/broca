@@ -121,6 +121,7 @@ fn an_inheriting_episode_takes_the_frozen_cache_policy_and_key() {
         service_tier: None,
         stop_when: vec![],
         context_management: None,
+        trust_id: None,
     };
     req.inherit_frozen_cache = true;
     assert_eq!(

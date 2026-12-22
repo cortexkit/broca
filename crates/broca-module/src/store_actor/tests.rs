@@ -1906,6 +1906,18 @@ async fn a_refused_queued_send_ends_and_the_next_one_runs() {
         .expect("the refused send's retraction carries its refusal");
     assert_eq!(failure["run_id"], "r2");
     assert!(session.operations().queue.is_empty());
+    // This build only reads a run's model-list id and an undelivered send's end: it writes
+    // neither for a started run or for a refused send.
+    for (_, record) in &records {
+        match record {
+            Record::RunStart(start) => {
+                let config = &start.run_choices.as_ref().unwrap()["config"];
+                assert!(config.get("trust_id").is_none(), "{config}");
+            }
+            Record::Retraction(retraction) => assert!(retraction.ended.is_none()),
+            _ => {}
+        }
+    }
     // Its sender heard `pending`, so the log names the send that ran nothing.
     let logged = refusals.events();
     assert_eq!(logged.len(), 1, "{logged:?}");
@@ -1914,6 +1926,55 @@ async fn a_refused_queued_send_ends_and_the_next_one_runs() {
         "queued send ended refused at its run's start"
     );
     assert_eq!(logged[0].fields["run_id"], "r2");
+}
+
+/// A run start decodes with the model list's trust id and without one. The id stays beside the
+/// run's render config, which reads the same either way.
+#[tokio::test]
+async fn a_run_start_reads_its_trust_id_beside_its_render_config() {
+    let parts = SharedParts::new(Box::new(MemoryParts::default()));
+    let (commands, served, _) = actor_with(
+        executor(vec![text_step("a1", "hello")], None),
+        parts.clone(),
+    )
+    .await;
+    assert!(matches!(
+        send(&commands, "r1", "first").await,
+        SendOutcome::Active { .. }
+    ));
+    idle(&commands).await;
+    drop(commands);
+    let session = served.await.unwrap();
+    let old = session
+        .open_log_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|(_, record)| match record {
+            Record::RunStart(start) => Some(*start),
+            _ => None,
+        })
+        .unwrap();
+    let mut new = old.clone();
+    new.run_choices.as_mut().unwrap()["config"]["trust_id"] = serde_json::json!("list-a");
+    let config = |start: &broca_session_store::record::RunStart| {
+        let record = Record::RunStart(Box::new(start.clone()));
+        let Record::RunStart(read) = Record::decode(64, &record.encode_body()).unwrap() else {
+            unreachable!("a run start decodes as one")
+        };
+        broca_session_loop::run::run_config_of_start(&read, &parts).unwrap()
+    };
+    let (old, new) = (config(&old), config(&new));
+    assert_eq!(old.trust_id, None);
+    assert_eq!(new.trust_id.as_deref(), Some("list-a"));
+    assert_eq!(new.frozen_render_config, old.frozen_render_config);
+    assert_eq!(
+        broca_records::record::RunConfig {
+            trust_id: None,
+            ..new
+        },
+        old
+    );
 }
 
 /// A steer while a run runs joins it: it is answered `active` naming that run, and the run places

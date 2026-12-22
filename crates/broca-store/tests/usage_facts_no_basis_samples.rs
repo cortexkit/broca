@@ -81,6 +81,7 @@ fn run_config(auth_selection: Option<AuthSelection>) -> RunConfig {
         context_management: None,
         render_tags: false,
         computed_tags: None,
+        trust_id: None,
     }
 }
 

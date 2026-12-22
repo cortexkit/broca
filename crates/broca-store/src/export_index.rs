@@ -1089,6 +1089,7 @@ pub(crate) mod tests {
             service_tier: None,
             stop_when: Vec::new(),
             context_management: None,
+            trust_id: None,
         }
     }
 

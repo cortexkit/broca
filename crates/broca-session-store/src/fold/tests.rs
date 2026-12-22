@@ -2,7 +2,7 @@ use super::conversation::Conversation;
 use super::media::{Captured, MediaFold, MediaIndexRef};
 use super::operations::{
     Budget, EffectiveChange, Enrollment, ManifestRef, ModelTotals, OpenBatch, Operations, Owner,
-    PendingChange, Plan, Run, SessionUsage, SetupInForce, UsageTotals,
+    PendingChange, Plan, Run, SessionUsage, SetupInForce, Undelivered, UsageTotals,
 };
 use super::{Bound, FieldSpec};
 
@@ -23,6 +23,7 @@ const STATES: &[(&str, &[FieldSpec])] = &[
     ("EffectiveChange", EffectiveChange::SCHEMA),
     ("ManifestRef", ManifestRef::SCHEMA),
     ("Enrollment", Enrollment::SCHEMA),
+    ("Undelivered", Undelivered::SCHEMA),
     ("MediaFold", MediaFold::SCHEMA),
     ("Captured", Captured::SCHEMA),
     ("MediaIndexRef", MediaIndexRef::SCHEMA),
@@ -36,6 +37,7 @@ const DECLARED: &[(&str, &str, &str)] = &[
     ("Operations", "session_usage", "SessionUsage"),
     ("Operations", "plan", "Plan"),
     ("Operations", "enrolled", "Enrollment"),
+    ("Operations", "undelivered", "Undelivered"),
     ("Owner", "opened_plan", "ManifestRef"),
     ("Plan", "pending", "PendingChange"),
     ("Plan", "effective", "EffectiveChange"),

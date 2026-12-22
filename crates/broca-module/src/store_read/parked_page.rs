@@ -43,7 +43,9 @@ pub(crate) struct PageContext {
     lineage: SessionReadLineageState,
     start: Option<Box<RunStart>>,
     clean_imports: bool,
-    latest_finished: bool,
+    /// The latest started run and whether it finished. `lineage` can name a later run that
+    /// ended without starting, which has no messages of its own.
+    latest: Option<(String, bool)>,
     has_reply_fallbacks: bool,
     prompt_len: u64,
     window: u64,
@@ -59,6 +61,7 @@ impl PageContext {
             + self.lineage.error.as_ref().map_or(0, serde_heap_bytes)
             + self.lineage.usage.as_ref().map_or(0, serde_heap_bytes)
             + self.start.as_ref().map_or(0, HeldBytes::heap_bytes)
+            + self.latest.as_ref().map_or(0, |(id, _)| id.heap_bytes())
     }
 }
 
@@ -91,7 +94,7 @@ impl ParkedPages {
             lineage: lineage_state(session),
             start: None,
             clean_imports: crate::store_exposure::clean_imports(&session.operations),
-            latest_finished: run.is_some_and(|run| run.finished.is_some()),
+            latest: run.map(|run| (run.run_id.clone(), run.finished.is_some())),
             has_reply_fallbacks: session.has_reply_model_fallbacks(),
             prompt_len: transcript_len(session),
             window,
@@ -285,10 +288,9 @@ impl<'a, B: SessionBackend> PageSource<'a, B> {
                 .as_ref()
                 .map(|run| (run.run_id.as_str(), run.finished.is_some())),
             Self::Sealed { facts, .. } => facts
-                .lineage
-                .last_run_id
+                .latest
                 .as_ref()
-                .map(|id| (id.0.as_str(), facts.latest_finished)),
+                .map(|(id, finished)| (id.as_str(), *finished)),
         }
     }
 

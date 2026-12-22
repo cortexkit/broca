@@ -250,6 +250,7 @@ async fn ledger_retention_matches_the_full_fold_across_seal_and_reopen() {
             Record::Retraction(Retraction {
                 submission_id: "sub-queued".into(),
                 failure: None,
+                ended: None,
             }),
             30,
         ),

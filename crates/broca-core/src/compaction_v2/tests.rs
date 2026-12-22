@@ -1757,6 +1757,7 @@ fn the_output_reserve_falls_back_to_the_models_output_cap() {
         service_tier: None,
         stop_when: Vec::new(),
         context_management: None,
+        trust_id: None,
     };
     let reserve = |config: RunConfig| {
         super::host::conditions(&config, &[], false, None, None)
