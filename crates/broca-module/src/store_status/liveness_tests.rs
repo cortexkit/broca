@@ -11,6 +11,7 @@ fn step_liveness_wait_only_after_the_first_model_step() {
             admission_error_detail: None,
             interrupt_reason: None,
             wake_directive: false,
+            applied_mid_run: false,
             final_message: None,
         };
         serde_json::to_value(status_response(Some(facts), "run", None).unwrap()).unwrap()

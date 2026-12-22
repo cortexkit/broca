@@ -281,7 +281,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } else {
             None
         };
+        // The sender of a message is answered once its run's start is durable, so until then it
+        // may be waiting for this run.
+        let asked_by = match (&reply, &sent_by) {
+            (Some(_), Some(broca_protocol::BindPrincipal::Reserved { module_id })) => {
+                Some(module_id.clone())
+            }
+            _ => None,
+        };
         let control = RunControl {
+            asked_by,
             steer_yields: Some(broca_core::tool_plane::SteerYields(steer_yields_seen)),
             clock: self.retention_clock.clone(),
             conversation_key,

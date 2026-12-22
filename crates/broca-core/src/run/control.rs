@@ -158,6 +158,9 @@ pub struct RunControl {
     /// plan change: the points where it takes a versioned tool's same-major definition
     /// (llm-runner `tool_versions`). Not frozen: a run read back from its start has none.
     pub rebuild_point: bool,
+    /// The module whose message starts a fresh run and that waits for its start, if one does.
+    /// Nothing the run does before its start is durable may wait for that module. Not frozen.
+    pub asked_by: Option<String>,
     /// Told the log position of a fresh run's `RunStarted` once it is durable, and of each
     /// provider attempt record as it is appended, so the caller can report them to the routing
     /// module that chooses provider accounts. `None` reports nothing; either way the loop writes
@@ -229,6 +232,7 @@ impl Default for RunControl {
             plan_notes: None,
             note_route: None,
             rebuild_point: false,
+            asked_by: None,
             account_reporter: None,
             keep_warm: None,
             hook_plane: None,

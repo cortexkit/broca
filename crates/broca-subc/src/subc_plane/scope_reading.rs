@@ -201,3 +201,37 @@ pub(crate) struct FollowedSelector {
     /// live there; a caller may keep it to compare a later epoch's agent with.
     pub(crate) stamp_at_run_epoch: Option<ScopeStamp>,
 }
+
+/// `scope`'s frozen selector, once the daemon said that it admits scoped routes: one that
+/// doesn't would open an unscoped route.
+pub(super) async fn admitted_selector(
+    conn: &dyn ToolPlaneConnection,
+    scope: &SessionScope,
+) -> Result<ScopeSelector, RouteEnsureError> {
+    match conn.server_capabilities().await {
+        Ok(capabilities) if capabilities.iter().any(|c| c == CAP_SCOPES_V1) => {}
+        Ok(_) => {
+            return Err(RouteEnsureError::Plane(ToolPlaneError::ScopeRefused {
+                code: SCOPE_UNSUPPORTED.into(),
+                detail: format!(
+                    "the subc daemon does not advertise {CAP_SCOPES_V1}, so no route is \
+                     opened for this scoped session (an unscoped one would drop its scope)"
+                ),
+            }))
+        }
+        Err(error) => {
+            return Err(RouteEnsureError::Plane(ToolPlaneError::ScopeRefused {
+                code: SCOPE_UNVERIFIABLE.into(),
+                detail: format!(
+                    "could not ask the subc daemon whether it admits scoped routes: {error}"
+                ),
+            }))
+        }
+    }
+    frozen_scope_selector(scope).map_err(|detail| {
+        RouteEnsureError::Plane(ToolPlaneError::ScopeRefused {
+            code: SCOPE_UNVERIFIABLE.into(),
+            detail,
+        })
+    })
+}

@@ -249,6 +249,9 @@ pub struct Admission {
     /// `crate::plan::take_compatible_tools`). Not frozen: a run read back from its start reads
     /// false, and keeps the tools its start recorded.
     pub rebuild_point: bool,
+    /// The module waiting for this run's start (`RunControl::asked_by`). Not frozen: a run read
+    /// back from its start has none.
+    pub asked_by: Option<String>,
     /// Whether the run is a head's turn (`RunRequest::head_turn`), which a continue request
     /// at a usage wall or sign-in loss tells routing. Not frozen: a run read back from its
     /// start reads false.
@@ -1549,6 +1552,7 @@ pub fn admission_of_start(
         applies_refresh: None,
         plan_notes: None,
         rebuild_point: false,
+        asked_by: None,
         head_turn: false,
         mid_run: Default::default(),
     })

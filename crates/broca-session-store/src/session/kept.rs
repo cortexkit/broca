@@ -484,6 +484,16 @@ impl<B: SessionBackend> Session<B> {
         Ok(found)
     }
 
+    /// Whether `matches` holds for some record of the latest run `run_id`, from its start on, read
+    /// in memory without copying any. `None` when the run's start isn't kept, as after a seal.
+    /// `matches` sees a record whose content was released in its released form.
+    pub fn kept_run_any(&self, run_id: &str, matches: impl Fn(&Record) -> bool) -> Option<bool> {
+        let start = self.kept_run_start(run_id)?;
+        let (kept, _) = self.kept.tail();
+        let from = kept.partition_point(|(seq, _)| *seq < start);
+        Some(kept[from..].iter().any(|(_, record)| matches(record)))
+    }
+
     /// How many of the open log's records the session keeps in memory.
     pub fn kept_records(&self) -> usize {
         self.kept.len()

@@ -2578,3 +2578,154 @@ async fn busy_session_operations_read_none_of_its_log(policy: bool) {
         );
     }
 }
+
+/// A read of an open session gives its turn back once its command is in the actor's queue, while
+/// the actor is still busy with something else, so whatever is sent next only follows it there.
+#[tokio::test]
+async fn a_read_of_an_open_session_gives_its_turn_back_once_the_actor_has_it() {
+    use crate::serve::ServeHandler;
+    let m = module(vec![text_step("a1", "one")]).await;
+    active(m.send("r1", "hello").await);
+    m.gate.notify_one();
+    m.ended("r1", "completed").await;
+    let handle = m.registry.open_handle(&m.key).expect("the actor is open");
+    let (reply, locked) = oneshot::channel();
+    let lock = LineageCmd::CutLock {
+        mode: crate::registry::CutLockMode::Inspect,
+        reply,
+    };
+    assert!(handle.send(lock).await.is_ok(), "the actor takes commands");
+    let busy = locked.await.unwrap();
+
+    let turn = Arc::new(());
+    let head = {
+        let (registry, key, turn) = (m.registry.clone(), m.key.clone(), Arc::clone(&turn));
+        tokio::spawn(async move {
+            let read = async { ServeHandler::head(&registry, &key).await };
+            crate::store_reads::turn::giving_back(turn, read).await
+        })
+    };
+    broca_test_support::wait_until("the read gives its turn back", || {
+        std::future::ready(match Arc::strong_count(&turn) {
+            1 => Ok(()),
+            _ => Err("it still holds the turn".to_owned()),
+        })
+    })
+    .await;
+    assert!(!head.is_finished(), "the actor hasn't answered it");
+    drop(busy);
+    let head = head.await.unwrap().unwrap();
+    assert_eq!(head.last_run_state.unwrap().run_id, "r1");
+}
+
+/// A read of a session no actor holds gives its turn back before it loads the session. It counts
+/// log reads, which the store runtime keeps only under `test-clock`.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn a_read_of_a_closed_session_gives_its_turn_back_before_it_loads_the_session() {
+    struct Turn(Arc<crate::store_open::StoreRuntime>, Arc<AtomicUsize>);
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            self.1
+                .store(self.0.log_reads.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+    let m = module(vec![text_step("a1", "one")]).await;
+    active(m.send("r1", "hello").await);
+    m.gate.notify_one();
+    m.ended("r1", "completed").await;
+    m.close().await;
+    let runtime = m.runtime();
+    runtime.log_reads.store(0, Ordering::Relaxed);
+    let given_back_after = Arc::new(AtomicUsize::new(usize::MAX));
+    let turn = Turn(Arc::clone(&runtime), Arc::clone(&given_back_after));
+    let read = runtime.read(&m.registry, &m.key, entries());
+    let reply = crate::store_reads::turn::giving_back(turn, read)
+        .await
+        .unwrap();
+    assert!(matches!(reply, Some(StoreReadReply::Entries(Ok(entries))) if entries.len() == 2));
+    assert_eq!(given_back_after.load(Ordering::Relaxed), 0);
+    assert!(
+        runtime.log_reads.load(Ordering::Relaxed) > 0,
+        "it loaded the session"
+    );
+}
+
+/// A send that overtakes a read of a session no actor holds opens the session under the read. At
+/// whichever of its waits the read was overtaken, it answers with the session as it stood at one
+/// moment, before the send or after it, never with some of each: the page's messages, ordinals and
+/// history version, and the state of the run beside them, belong together.
+#[tokio::test]
+async fn a_read_overtaken_by_a_send_answers_from_one_moment() {
+    let steps = (0..80).map(|n| text_step(&format!("a{n}"), &format!("answer {n}")));
+    let m = module(steps.collect()).await;
+    let mut sent = 0;
+    let mut send = async |m: &Module| {
+        sent += 1;
+        let run = format!("r{sent}");
+        active(m.send(&run, &format!("message {sent}")).await);
+        m.in_step(&run, 1).await;
+        run
+    };
+    let finish = async |m: &Module, run: &str| {
+        m.gate.notify_one();
+        m.ended(run, "completed").await;
+        m.close().await;
+    };
+    let mut latest = send(&m).await;
+    finish(&m, &latest).await;
+    let (mut older, mut newer) = (0, 0);
+    for read in 0..6 {
+        for waits in 1.. {
+            let request = match read {
+                0 => StoreReadRequest::Head,
+                1 => StoreReadRequest::RunStatusReply(RunId(latest.clone())),
+                2 => entries(),
+                3 => StoreReadRequest::PlanView,
+                page => StoreReadRequest::Page(opted(pages()[page - 4].clone())),
+            };
+            let before = shape(m.fresh(&request).await);
+            let runtime = m.runtime();
+            let turn = Arc::new(());
+            let mut overtaken = Box::pin(crate::store_reads::turn::giving_back(
+                Arc::clone(&turn),
+                runtime.read(&m.registry, &m.key, request.clone()),
+            ));
+            let mut answer = None;
+            for _ in 0..waits {
+                if let std::task::Poll::Ready(reply) = futures::poll!(overtaken.as_mut()) {
+                    answer = Some(reply);
+                    break;
+                }
+                assert_eq!(
+                    Arc::strong_count(&turn),
+                    1,
+                    "it holds no turn while it waits"
+                );
+            }
+            let answered = answer.is_some();
+            latest = send(&m).await;
+            let after = shape(m.served(&request).await);
+            let answer = match answer {
+                Some(reply) => reply,
+                None => overtaken.await,
+            };
+            let answer = shape(answer.expect("the read is served").expect("the session"));
+            if answer == before {
+                older += 1;
+            } else {
+                assert_eq!(answer, after, "{request:?}, overtaken at wait {waits}");
+                newer += 1;
+            }
+            finish(&m, &latest).await;
+            if answered {
+                break;
+            }
+        }
+    }
+    assert!(newer > 0, "a send overtook some read before it looked");
+    assert!(
+        older > 0,
+        "and some read was done, or past its look, when it did"
+    );
+}

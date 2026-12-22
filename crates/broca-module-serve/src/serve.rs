@@ -2745,7 +2745,7 @@ where
         // requests, and the fork's other operations, are never queued behind it. A media read
         // may search the whole history for seconds: its turn makes it see every request before
         // it, and no later one waits for it.
-        let _turn = (!frees_turn).then_some(turn);
+        let turn = (!frees_turn).then_some(turn);
         let _permit = request_slots.acquire_owned().await
             .map_err(|_| ServeIoError("request concurrency limiter closed".into()))?;
         drop(wait_timing);
@@ -2873,7 +2873,7 @@ where
                 }
             }
         };
-        request.await
+        dispatch_lane::run_in_turn(turn, &operation, request).await
         }).await
     }));
     Ok(())
