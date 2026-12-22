@@ -635,3 +635,119 @@ async fn commands_during_an_undecided_probe_meet_the_paused_run() {
     );
     assert_eq!(executor.asks.load(Ordering::SeqCst), 2);
 }
+
+/// The caller's stop ends the paused run while its sign-in probe is still deciding, with `sends`
+/// already waiting for that decision. Returns their answers and the session once it is idle.
+async fn stopped_while_probing(
+    label: &str,
+    sends: &[(&str, broca_protocol::Delivery)],
+) -> (
+    Vec<crate::actor::SendOutcome>,
+    Session<&'static MemoryBackend>,
+) {
+    let mut fixture =
+        Fixture::new(label, vec![RoutingReply::Refuse, RoutingReply::Hold(None)]).await;
+    fixture.check().await;
+    fixture.executor.gate_asks.store(true, Ordering::SeqCst);
+    let (executor, commands, task) = reopened(fixture).await;
+    executor.ask_entered.notified().await;
+    let (answers, ()) = tokio::join!(
+        futures::future::join_all(sends.iter().map(|&(id, delivery)| tests::send_as(
+            &commands,
+            id,
+            tests::untooled(id),
+            SendKey::SendId(format!("key-{id}")),
+            delivery,
+        ))),
+        async {
+            tokio::task::yield_now().await;
+            let (reply, stopped) = oneshot::channel();
+            commands
+                .send(LineageCmd::Cancel {
+                    run_id: RunId("r1".into()),
+                    at: broca_records::record::RunCancelAt::Now,
+                    reply,
+                })
+                .unwrap();
+            assert_eq!(stopped.await.unwrap(), CancelOutcome::Ack);
+            executor.ask_release.notify_one();
+        }
+    );
+    idle(&commands).await;
+    drop(commands);
+    (answers, task.await.unwrap())
+}
+
+/// Each run's start and end in the session, in order: a start as `None`.
+async fn starts_and_ends(
+    session: &Session<&'static MemoryBackend>,
+) -> Vec<(String, Option<broca_protocol::RunFinishReason>)> {
+    let records = session.open_log_records().await.unwrap();
+    records
+        .into_iter()
+        .filter_map(|(_, record)| match record {
+            Record::RunStart(start) => Some((start.run_id, None)),
+            Record::RunEnd(end) => Some((end.run_id, Some(end.reason))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A caller repeats its keyed send while both wait for a sign-in probe, and the probe's run is
+/// stopped. The first is queued behind the run that is ending, and the second is answered as the
+/// same queued send, so the message runs once.
+#[tokio::test]
+async fn a_send_repeated_behind_a_probe_runs_once() {
+    use broca_protocol::{Delivery, RunFinishReason};
+    let (answers, session) = stopped_while_probing(
+        "repeated-behind-probe",
+        &[("r2", Delivery::Queue), ("r2", Delivery::Queue)],
+    )
+    .await;
+    for answer in &answers {
+        assert!(
+            matches!(answer, crate::actor::SendOutcome::Pending { submission_id, .. }
+                if submission_id.0 == "sub-r2"),
+            "{answers:?}"
+        );
+    }
+    assert_eq!(
+        starts_and_ends(&session).await,
+        [
+            ("r1".to_owned(), None),
+            ("r1".to_owned(), Some(RunFinishReason::Cancelled)),
+            ("r2".to_owned(), None),
+            ("r2".to_owned(), Some(RunFinishReason::Completed)),
+        ]
+    );
+}
+
+/// An interrupt waits for a sign-in probe behind a plain send, and the probe's run is stopped.
+/// Neither send has started a run when the interrupt is taken, so it interrupts nothing: it runs
+/// first, and the send ahead of it still runs in full.
+#[tokio::test]
+async fn an_interrupt_behind_a_probe_cuts_no_send_that_waited_with_it() {
+    use broca_protocol::{Delivery, RunFinishReason};
+    let (answers, session) = stopped_while_probing(
+        "interrupt-behind-probe",
+        &[("r2", Delivery::Queue), ("i3", Delivery::Interrupt)],
+    )
+    .await;
+    assert!(
+        answers
+            .iter()
+            .all(|answer| matches!(answer, crate::actor::SendOutcome::Pending { .. })),
+        "{answers:?}"
+    );
+    assert_eq!(
+        starts_and_ends(&session).await,
+        [
+            ("r1".to_owned(), None),
+            ("r1".to_owned(), Some(RunFinishReason::Cancelled)),
+            ("i3".to_owned(), None),
+            ("i3".to_owned(), Some(RunFinishReason::Completed)),
+            ("r2".to_owned(), None),
+            ("r2".to_owned(), Some(RunFinishReason::Completed)),
+        ]
+    );
+}

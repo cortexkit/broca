@@ -1406,7 +1406,7 @@ async fn an_open_paused_head_with_a_sealed_run_start_loads_no_view() {
     writer.seal(None, 1).await.unwrap();
     writer.close().await.unwrap();
     m.registry
-        .actor_for_mode(&m.key, None, None, true)
+        .actor_for_mode(&m.key, None, None, true, None)
         .await
         .unwrap();
     assert_eq!(m.registry.slot_state(&m.key), Some("open"));
@@ -1656,7 +1656,7 @@ async fn paused_actor_with_sealed_pages(cursor_read_fails: bool) -> (Module, Str
     writer.close().await.unwrap();
 
     m.registry
-        .actor_for_mode(&m.key, None, None, true)
+        .actor_for_mode(&m.key, None, None, true, None)
         .await
         .unwrap();
     assert_eq!(m.status("paused").await["state"], "paused");

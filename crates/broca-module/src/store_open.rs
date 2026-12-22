@@ -1173,7 +1173,7 @@ impl StoreRuntime {
                 // The background inventory is only a liveness aid. This session's actor
                 // must recover before any read can observe state that recovery would change.
                 let _actor = Phase::Actor.start();
-                Box::pin(registry.actor_for_mode(key, None, None, true)).await?;
+                Box::pin(registry.actor_for_mode(key, None, None, true, None)).await?;
             }
         }
         let reached_actor = match self

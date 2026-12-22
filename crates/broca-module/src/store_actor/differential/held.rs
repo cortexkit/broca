@@ -465,12 +465,20 @@ impl Side {
         Self::at(dir, key, store, cipher, steps, Arc::default(), None).await
     }
     async fn send(&self) {
+        self.send_run("r1").await;
+    }
+    async fn send_run(&self, run_id: &str) {
+        let mut request = request("hello");
+        if run_id != "r1" {
+            // The session's first send froze its tools, so a later one names none.
+            request.tools = None;
+        }
         assert!(matches!(
             self.registry
                 .route_submission_with_order(
                     &self.key,
-                    RunId("r1".into()),
-                    request("hello"),
+                    RunId(run_id.into()),
+                    request,
                     RunKind::FreshOrResume,
                     SendKey::Minted,
                     false,

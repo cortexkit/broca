@@ -292,7 +292,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 }
 
-fn open_holds(run: &Run) -> impl Iterator<Item = &ToolHeld> {
+pub(super) fn open_holds(run: &Run) -> impl Iterator<Item = &ToolHeld> {
     // A live hand-back answers the call instead of recording a hold. Its eventual late result
     // becomes a notice instead of resuming a held run.
     run.open_batch.iter().flat_map(|batch| {

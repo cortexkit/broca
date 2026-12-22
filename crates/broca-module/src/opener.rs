@@ -274,7 +274,7 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
             }
         }
         let creating = if held.is_none() && !status {
-            registry.take_store_eligible(key)
+            registry.take_store_eligible(key, gen)
         } else {
             None
         };

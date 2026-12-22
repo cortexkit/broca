@@ -114,10 +114,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // restart continues as any restart pause does.
                 if matches!(mode, StoreRunMode::Seal(_)) {
                     self.run_current_to_end().await;
-                    let paused = self.session.operations().run.as_ref().is_some_and(|run| {
-                        run.finished.is_none()
-                            && run.paused == Some(broca_protocol::PauseReason::Restart)
-                    });
+                    // An interrupt queued before the crash ends the paused run, and the seal's own
+                    // end already started that ending (`finish_run`). Its pause still stands here
+                    // until the ending is written, but nothing is left to recover.
+                    let paused = self.run.is_none()
+                        && self.session.operations().run.as_ref().is_some_and(|run| {
+                            run.finished.is_none()
+                                && run.paused == Some(broca_protocol::PauseReason::Restart)
+                        });
                     if paused {
                         return Box::pin(self.recover()).await;
                     }

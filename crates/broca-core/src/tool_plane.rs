@@ -129,6 +129,11 @@ pub trait ProviderHeldLifecycle: Send + Sync {
     /// acked); before this point a crash could still lose it.
     async fn terminal_synced(&self, _ctx: &BatchCtx, _tool_call_id: &ToolCallId) {}
 
+    /// The session `bind` waits for the calls whose keys are in `waiting` and for no others: a
+    /// late result deposited for any other call answers one that already has a durable terminal,
+    /// so no batch will take it. Forget it and tell whoever handed it over to stop waiting.
+    fn settle_ended_calls(&self, _bind: &BindIdentity, _waiting: &[&str]) {}
+
     /// The batch has synced the terminal of a call its provider, `carrier`, handed back for the
     /// person's steer ([`DispatchResult::Yielded`]). The provider still owes the call's own
     /// terminal, which arrives on its late-results feed and becomes a notice, so that feed must

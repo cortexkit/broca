@@ -440,7 +440,10 @@ async fn reboot_an_automatic_session(sent_at_ms: u64, class: Option<&str>) -> Re
     // A real run is the one stop that leaves the session free to arm again. A status read of a
     // closed session answers from the store, so the actor is opened as the sweep used to.
     reboot.handle().stop_idle_warm(&key, "real_run");
-    let actor = reboot.actor_for_mode(&key, None, None, true).await.unwrap();
+    let actor = reboot
+        .actor_for_mode(&key, None, None, true, None)
+        .await
+        .unwrap();
     let (reply, response) = tokio::sync::oneshot::channel();
     assert!(actor
         .send(crate::actor::LineageCmd::Status { reply })

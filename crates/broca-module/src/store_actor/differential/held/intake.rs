@@ -1083,3 +1083,108 @@ async fn unreadable_new_storage_blocks_feed_and_retirement() {
     assert!(rig.intake.module_needs_feed("tools").await.unwrap());
     assert!(side.registry.stop_and_seal().await);
 }
+
+/// A delivery whose chat's run the person stops after the intake read the chat as still waiting
+/// for the call, and before the result is handed over. With `replaced`, the person's next send
+/// has its own run waiting on a call by then.
+struct StoppedBeforeDelivery {
+    side: Arc<Side>,
+    replaced: bool,
+    inner: Arc<Delivery>,
+}
+
+#[async_trait]
+impl HeldDelivery for StoppedBeforeDelivery {
+    async fn deliver(
+        &self,
+        registration: &LateResultRegistration,
+        id: &ToolCallId,
+        entry: &LateEntry,
+    ) -> Result<(), String> {
+        assert_eq!(
+            self.side
+                .registry
+                .route_cancel(&self.side.key, RunId("r1".into()))
+                .await
+                .unwrap(),
+            CancelOutcome::Ack
+        );
+        cancelled(&self.side).await;
+        if self.replaced {
+            self.side.send_run("r2").await;
+            self.side.idle().await;
+        }
+        self.inner.deliver(registration, id, entry).await
+    }
+}
+
+/// A held call's result that arrives as the person stops its run has no run left to take it. The
+/// feed goes on with the provider's other entries at once, and the result isn't kept: a feed
+/// that waited for the stopped run would hold up every other chat's results from that provider.
+#[tokio::test]
+async fn a_result_arriving_as_its_run_is_stopped_does_not_hold_up_the_feed() {
+    a_result_arrives_as_its_run_is_stopped(false).await;
+}
+
+/// The same when another run already waits on a call of its own, under the same id: that call
+/// isn't answered with the stopped run's result, and still takes its own.
+#[tokio::test]
+async fn a_result_arriving_after_its_run_is_replaced_does_not_hold_up_the_feed() {
+    a_result_arrives_as_its_run_is_stopped(true).await;
+}
+
+async fn a_result_arrives_as_its_run_is_stopped(replaced: bool) {
+    let side = Arc::new(
+        Side::new(
+            true,
+            Cipher::XChaCha20Poly1305,
+            vec![
+                super::super::super::tests::read_step("m1"),
+                super::super::super::tests::read_step("m2"),
+                super::super::super::tests::text_step("m3", "done"),
+            ],
+        )
+        .await,
+    );
+    side.send().await;
+    side.idle().await;
+    let rig = Intake::new(&side).await;
+    let intake = LateResultsIntake::new(
+        rig.store.clone(),
+        "broca",
+        Arc::new(StoppedBeforeDelivery {
+            side: side.clone(),
+            replaced,
+            inner: rig.delivery.clone(),
+        }),
+        rig.feed.clone(),
+    );
+    intake.set_session_store(side.registry.store_runtime().unwrap());
+    intake.set_registry(Arc::new(side.registry.clone()));
+    let round = tokio::time::timeout(
+        SlotDelivery::DEFAULT_TIMEOUT / 2,
+        intake.tick_for_test("tools"),
+    )
+    .await;
+    if replaced {
+        side.idle().await;
+    }
+    assert!(
+        side.executor.slots.is_empty(),
+        "the stopped run's result is kept"
+    );
+    assert!(round.is_ok(), "the feed waited for a run that has ended");
+    assert_eq!(rig.delivery.calls.load(Ordering::SeqCst), 1);
+    if replaced {
+        let status = |side: Arc<Side>| async move {
+            let run = RunId("r2".into());
+            serde_json::to_value(side.registry.run_status(&side.key, run).await.unwrap()).unwrap()
+        };
+        let waiting = status(side.clone()).await;
+        let key = waiting["held_calls"][0]["call_key"].as_str().unwrap();
+        Intake::for_key(&side, key.to_owned()).await.tick().await;
+        side.idle().await;
+        assert_eq!(status(side.clone()).await["state"], "completed");
+    }
+    assert!(side.registry.stop_and_seal().await);
+}

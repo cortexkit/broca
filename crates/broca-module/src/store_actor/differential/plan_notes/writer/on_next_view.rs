@@ -107,7 +107,7 @@ async fn a_history_cut_resumes_the_same_post_tool_request_bytes() {
             store_pending(&module, &mut session).await;
         }
         let (calls, session) =
-            send_with_live_view(&module, session, view, AfterSend::Restart).await;
+            send_with_live_view(&module, session, view, AfterSend::Restart(None)).await;
         let [_, first_send] = calls.as_slice() else {
             panic!("the second step did not reach the provider");
         };
@@ -139,6 +139,70 @@ async fn a_history_cut_resumes_the_same_post_tool_request_bytes() {
             body(&config, &resumed[0]),
             body(&config, first_send),
             "pending plan: {pending}"
+        );
+    }
+}
+
+/// A step's request keeps the view it was sent with when a restart cuts the step and it is sent
+/// again: a newer view the session accepted during the call waits for the next step. It must
+/// not matter that the step's own view cut the history, which sealed the log the step's start
+/// was written in.
+#[tokio::test]
+#[ignore = "a step whose view cut the history takes a newer view when a restart sends it again"]
+async fn a_view_accepted_during_a_step_waits_for_the_next_one_after_a_restart() {
+    use broca_core::compaction_v2::protocol::{
+        read::Role as ViewRole,
+        view::{InsertAt, InsertedMessage},
+    };
+    for cuts in [false, true] {
+        let (module, session, view) = if cuts {
+            let (module, session, _, view) = seed_for_cut().await;
+            (module, session, view)
+        } else {
+            let (module, _) = seeded_session().await;
+            let session = module.load().await;
+            let view = later_drop(&session).await;
+            (module, session, view)
+        };
+        let mut edits = view.edits.clone();
+        edits.push(Edit::new(
+            2,
+            EditOp::Insert {
+                at: InsertAt::Start,
+                message: InsertedMessage::new("summary", ViewRole::User, vec!["Summary.".into()]),
+            },
+        ));
+        let later = View::seal(2, edits);
+        let (calls, session) =
+            send_with_live_view(&module, session, view, AfterSend::Restart(Some(later))).await;
+        let sent = calls.last().unwrap();
+        assert_eq!(sent.applied_view_version, 1);
+        assert_eq!(session.conversation.window_start() > 1, cuts);
+        drop(session);
+
+        let session = module.load().await;
+        let mut executor = claude(vec![confirmed(text_step("a4", "done"))]);
+        let config =
+            serde_json::from_value(executor.provider.render_config.clone().unwrap()).unwrap();
+        executor.planes.compaction = Some(Arc::new(in_place::Compactor));
+        let executor = Arc::new(executor);
+        let mut actor = with_executor(&module, session, executor.clone());
+        let start = actor
+            .recovery_start(actor.session.operations.run.as_ref().unwrap())
+            .unwrap();
+        actor
+            .start_run(start, None, None, crate::executor::StoreRunMode::Resume)
+            .await;
+        guarded(actor.run_current_to_end()).await;
+        let resumed = executor.provider.inner.calls();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(
+            resumed[0].applied_view_version, 1,
+            "the view cut the history: {cuts}"
+        );
+        assert!(
+            body(&config, &resumed[0]) == body(&config, sent),
+            "the resent request's bytes differ; the view cut the history: {cuts}"
         );
     }
 }
@@ -187,9 +251,50 @@ async fn seed_for_cut() -> (Module, LocalSession, u64, View) {
     (module, session, through, view)
 }
 
+/// Every unit of the control stream resumes with exactly the units after it, also in a step
+/// whose view cut the history: the cut seals the log between the step's start and its end.
+#[tokio::test]
+#[ignore = "a cursor in a step whose view cut the history is refused as expired"]
+async fn every_unit_of_a_step_that_cut_the_history_resumes() {
+    let (module, session, through, view) = seed_for_cut().await;
+    let (_, session) = send_with_live_view(&module, session, view, AfterSend::Finish).await;
+    assert_eq!(session.conversation.window_start(), through + 1);
+    let runtime = module.registry.store_runtime().unwrap();
+    let actor = with_executor(&module, session, Arc::new(claude(Vec::new())))
+        .with_readers(Arc::new(move || runtime.backend(StorageClass::Ordinary)));
+    let (commands, receiver) = mpsc::unbounded_channel();
+    let serving = tokio::spawn(actor.serve(receiver));
+    crate::store_actor::subscribe_tests::every_unit_resumes(&commands).await;
+    drop(commands);
+    guarded(serving).await.unwrap();
+}
+
 enum AfterSend {
     Finish,
-    Restart,
+    /// The process stops with the second step's call in flight, once the session accepted this
+    /// newer view during that call, if any.
+    Restart(Option<View>),
+}
+
+/// Hands the session `view` as its compaction provider does (`session.apply_view`).
+async fn accept_view(commands: &mpsc::Sender<crate::actor::LineageCmd>, view: &View) {
+    use crate::store_import::{ApplyViewCommand, StoreCommand, StoreOutcome};
+    let (reply, answer) = oneshot::channel();
+    assert!(commands
+        .send(crate::actor::LineageCmd::Store {
+            command: StoreCommand::ApplyView(Box::new(ApplyViewCommand {
+                view: serde_json::value::to_raw_value(view).unwrap(),
+                caller: Some("z-compactor".into()),
+            })),
+            reply,
+        })
+        .await
+        .is_ok());
+    let answer = guarded(answer).await.unwrap();
+    let StoreOutcome::ViewApplied(answer) = answer else {
+        panic!("the view was not answered as one")
+    };
+    assert_eq!(answer, r#"{"answer":"accepted"}"#);
 }
 
 async fn send_with_live_view(
@@ -201,7 +306,6 @@ async fn send_with_live_view(
     use crate::{
         actor::{LineageCmd, LineageStatus},
         store_actor::tests::Hold,
-        store_import::{ApplyViewCommand, StoreCommand, StoreOutcome},
     };
 
     let mut exec = claude(vec![
@@ -219,20 +323,7 @@ async fn send_with_live_view(
     let serving = tokio::spawn(actor.serve_with_idle(receiver, None));
     mid_run_preview::start_run(&commands, Some(200_000)).await;
     guarded(hold.reached.notified()).await;
-    let (reply, answer) = oneshot::channel();
-    assert!(commands
-        .send(LineageCmd::Store {
-            command: StoreCommand::ApplyView(Box::new(ApplyViewCommand {
-                view: serde_json::value::to_raw_value(&view).unwrap(),
-                caller: Some("z-compactor".into()),
-            })),
-            reply,
-        })
-        .await
-        .is_ok());
-    assert!(
-        matches!(guarded(answer).await.unwrap(), StoreOutcome::ViewApplied(answer) if answer == r#"{"answer":"accepted"}"#)
-    );
+    accept_view(&commands, &view).await;
     gate.notify_one();
     let interrupted = {
         let idle = broca_test_support::wait_until("the run finishes", || async {
@@ -254,7 +345,13 @@ async fn send_with_live_view(
                     }
                     // Closing the actor's command channel seals the in-flight model step.
                     // Keep the options the provider received before it waited for the reply.
-                    AfterSend::Restart => Some(hold.options.lock().unwrap().as_ref().unwrap().upgrade().unwrap()),
+                    AfterSend::Restart(later) => {
+                        let sent = hold.options.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
+                        if let Some(later) = &later {
+                            accept_view(&commands, later).await;
+                        }
+                        Some(sent)
+                    }
                 }
             }
         }

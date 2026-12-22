@@ -439,11 +439,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         };
         let mut batch = self.with_retention_set(record, start_prepared.retention_policy);
-        // An interrupt accepted while the task is handing back a held pause owes cancellation.
-        // Record it with the queued send: on reopen, a queue entry alone still waits for held calls.
+        // An interrupt accepted while a provider holds one of the running run's calls owes that
+        // run's cancellation. The run may already have decided to pause for the call, before its
+        // pause is written or while its task hands the written pause back, and then it no longer
+        // looks at its cancel token. Record the cancellation with the queued send: the pause's
+        // write reads it and ends the run instead, and on reopen, where a queue entry alone still
+        // waits for held calls, it ends the run too. Every other pause ends for the queued
+        // interrupt itself (`pause_interrupt_waits`).
         if delivery == broca_protocol::Delivery::Interrupt {
             if let Some(run) = self.unfinished_run().filter(|run| {
-                run.paused == Some(broca_protocol::PauseReason::ToolHeld)
+                (run.paused == Some(broca_protocol::PauseReason::ToolHeld)
+                    || held_release::open_holds(run).next().is_some())
                     && run.cancel != Some(CancelPoint::Now)
                     && self
                         .run
