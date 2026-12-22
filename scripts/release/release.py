@@ -58,10 +58,6 @@ def data_format_numbers(manifest):
 
 def inputs(version):
     version_key(version)
-    notes = Path(f".cortexkit/release-notes/v{version}.md")
-    body = notes.read_text() if notes.is_file() else ""
-    if not body.strip():
-        raise ValueError(f"missing or empty release notes: {notes}")
     manifest = json.loads(Path("release-manifest.json").read_text())
     if not isinstance(manifest, dict):
         raise ValueError("release-manifest.json must be a JSON object")
@@ -104,6 +100,24 @@ def release_available(version, pages):
             if not release["draft"] and tag.startswith("v") and VERSION.fullmatch(tag[1:]):
                 if proposed <= version_key(tag[1:]):
                     raise ValueError(f"v{version} must be newer than published release {tag}")
+
+
+def check_notes(version, pages):
+    """`What's new` lines come from .cortexkit/release-notes, only once a public release exists.
+
+    Drafts and prereleases are not public releases. The first public release has no
+    `What's new` section, so its notes file must not exist at all.
+    """
+    published = any(not release.get("draft") and not release.get("prerelease", False)
+                    for page in pages for release in page)
+    notes = Path(f".cortexkit/release-notes/v{version}.md")
+    if published:
+        body = notes.read_text(encoding="utf-8") if notes.is_file() else ""
+        if not body.strip():
+            raise ValueError(f"missing or empty release notes: {notes} "
+                             "(required for What's new once a public release exists)")
+    elif notes.exists():
+        raise ValueError(f"{notes} must not exist for the first public release (it holds only What's new lines)")
 
 
 def digest(path):
@@ -193,7 +207,9 @@ def main():
     elif command == "inputs":
         inputs(args[0])
     elif command == "available":
-        release_available(args[0], json.load(sys.stdin))
+        pages = json.load(sys.stdin)
+        release_available(args[0], pages)
+        check_notes(args[0], pages)
     elif command == "unpack-core":
         unpack_core(*args)
     elif command == "module-page":

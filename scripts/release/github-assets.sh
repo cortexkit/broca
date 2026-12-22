@@ -5,17 +5,39 @@ cd "$(dirname "$0")/../.."
 source scripts/lib/exit-guard.sh
 trap 'broca_exit_guard :' EXIT
 helper=scripts/release/release.py
+text_script=scripts/release/release_text.py
+docs_url=https://docs.cortexkit.io/broca/
 repo=${GITHUB_REPOSITORY:?missing Actions repository}
 tag=${TAG:?missing release tag}
+
+# release_text.py reads module-broca.md and release-manifest.json from a folder and
+# writes title.txt and text.md there. module-page gives it the tagged docs page.
+write_release_text() {
+    local out=release-text
+    rm -rf "$out"
+    mkdir -p "$out"
+    cp release-manifest.json "$out/release-manifest.json"
+    python3 "$helper" module-page docs/module/broca.md "$out"
+    python3 "$text_script" "$out" --module Broca --version "${tag#v}" \
+        --docs "$docs_url" --output "$out" "$@"
+}
 
 case "${1:-}" in
     draft)
         version=${tag#v}
         [[ $tag == "v$version" ]]
         python3 "$helper" inputs "$version"
+        # available also checks the notes file against earlier published releases:
+        # required and non-empty from the second public release on, absent on the first.
         gh api --paginate --slurp "repos/$repo/releases?per_page=100" | python3 "$helper" available "$version"
-        gh release create "$tag" --repo "$repo" --verify-tag --draft --title "broca $tag" \
-            --notes-file ".cortexkit/release-notes/$tag.md"
+        notes=".cortexkit/release-notes/$tag.md"
+        set --
+        if [[ -f $notes ]]; then
+            set -- --changes "$notes"
+        fi
+        write_release_text "$@"
+        gh release create "$tag" --repo "$repo" --verify-tag --draft \
+            --title "$(cat release-text/title.txt)" --notes-file release-text/text.md
         id=$(gh release view "$tag" --repo "$repo" --json databaseId,isDraft \
             --jq 'select(.isDraft) | .databaseId')
         [[ $id =~ ^[1-9][0-9]*$ ]]
@@ -60,6 +82,9 @@ case "${1:-}" in
                 echo "release: $tag changed after verification; leaving draft unpublished" >&2
                 exit 2
             fi
+            # The docs page can still be unpublished when the draft is created. Only
+            # make the release public once the address its text links to answers 200.
+            write_release_text --check-docs
             gh api --method PATCH "$endpoint" -F draft=false --jq '.html_url'
         fi
         ;;
