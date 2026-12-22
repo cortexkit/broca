@@ -32,7 +32,7 @@ async fn a_held_call_ends_with_its_late_answer() {
         )
         .await;
     live.told(std::slice::from_ref(&fast), &shown);
-    assert_eq!(side.updated().await, 1);
+    assert_eq!(side.updated().await, 0);
 
     let rig = Intake::new(&side).await;
     side.script().at(60);

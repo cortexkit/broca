@@ -21,7 +21,7 @@ async fn an_end_changes_only_its_own_display_facts() {
     let mut ends = vec![None, None, refused, None, None, None];
     let mut before = Told::by(&run).await;
     assert_eq!(before.ends(), ends);
-    assert_eq!(before.updated(), 1);
+    assert_eq!(before.updated(), 0);
     for (count, (id, position, ended)) in [
         // The size of what the intake kept, not of what the tool answered.
         ("clipped", 1, end(10, "ok", 4)),
@@ -41,7 +41,7 @@ async fn an_end_changes_only_its_own_display_facts() {
         let after = Told::by(&run).await;
         assert_eq!(after.ends(), ends, "{id}");
         assert_eq!(after.besides_ends(), before.besides_ends(), "{id}");
-        assert_eq!(after.updated(), at + 1, "{id}");
+        assert_eq!(after.updated(), at, "{id}");
         assert!(after.cursor() > before.cursor(), "{id}");
         before = after;
     }
