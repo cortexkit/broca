@@ -42,6 +42,54 @@ pub struct ResponseEvidence {
     pub(crate) speed_used: Option<String>,
     /// Anthropic can send visible content in a block's opening event, before any delta.
     pub(crate) visible_starts: VisibleBlockStarts,
+    /// How far the latest reported output counts reach into the events of the current read.
+    counted: CountedOutput,
+    /// Whether any report so far measured output that already existed.
+    pub(crate) output_counted: bool,
+}
+
+/// How much of the streamed output the provider's latest counts include, as a number of events
+/// from the start of one network read. A count is cumulative and reaches to the end of the
+/// record that carries it; what streams after that record is in no count yet. `None` when the
+/// read brought no such count.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct CountedOutput {
+    /// Text and tool arguments, as part of the output total.
+    pub(crate) visible: Option<usize>,
+    /// Reasoning, as part of the output total.
+    pub(crate) reasoning_in_output: Option<usize>,
+    /// Reasoning, as its own count.
+    pub(crate) reasoning: Option<usize>,
+}
+
+impl CountedOutput {
+    /// Stands for the end of the record being read, until the next record begins.
+    const RECORD_END: usize = usize::MAX;
+
+    /// Whether this report counts output at all.
+    fn observe(&mut self, raw: &Value) -> bool {
+        let reports =
+            |count: Option<&Value>| count.is_some_and(Value::is_u64).then_some(Self::RECORD_END);
+        // Gemini reports thinking beside the visible output, so neither count includes the
+        // other. Elsewhere one output count covers both: it includes the reasoning, or, as from
+        // xAI, comes together with the reasoning count that broca adds to it.
+        let thoughts = reports(raw.get("thoughtsTokenCount"));
+        let candidates = reports(raw.get("candidatesTokenCount"));
+        let output = ["output_tokens", "completion_tokens", "outputTokens"]
+            .iter()
+            .find_map(|key| reports(raw.get(key)));
+        let reasoning = [
+            "/output_tokens_details/thinking_tokens",
+            "/output_tokens_details/reasoning_tokens",
+            "/completion_tokens_details/reasoning_tokens",
+        ]
+        .iter()
+        .find_map(|path| reports(raw.pointer(path)));
+        self.visible = candidates.or(output).or(self.visible);
+        self.reasoning_in_output = thoughts.or(output).or(self.reasoning_in_output);
+        self.reasoning = thoughts.or(reasoning).or(self.reasoning);
+        thoughts.or(candidates).or(output).is_some()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -114,7 +162,39 @@ impl ResponseEvidence {
             self.reported_usage = Some(canonical);
             self.usage = Some(canonical.with_complete_cache_write_lifetimes());
             self.observe_response(raw);
+            if self.counted.observe(raw) {
+                self.output_counted = true;
+                self.visible_starts = VisibleBlockStarts::default();
+            }
         }
+    }
+
+    /// The usage just observed was sent before any output existed, so whatever it says about
+    /// output is a placeholder and not a count.
+    fn output_not_counted_yet(&mut self) {
+        self.counted = CountedOutput::default();
+        self.output_counted = false;
+    }
+
+    /// A new record begins after `events` events of the current read: a count that came with
+    /// the record before it ends there.
+    pub(crate) fn record_starts(&mut self, events: usize) {
+        let counted = &mut self.counted;
+        for end in [
+            &mut counted.visible,
+            &mut counted.reasoning_in_output,
+            &mut counted.reasoning,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *end = (*end).min(events);
+        }
+    }
+
+    #[cfg(feature = "live")]
+    pub(crate) fn take_counted(&mut self) -> CountedOutput {
+        std::mem::take(&mut self.counted)
     }
 }
 
@@ -289,6 +369,12 @@ impl AnthropicNormalizer {
         self.response_evidence = Some(evidence);
     }
 
+    pub(crate) fn record_starts(&self, events: usize) {
+        if let Some(evidence) = &self.response_evidence {
+            evidence.lock().unwrap().record_starts(events);
+        }
+    }
+
     pub(crate) fn observe_error_response(&mut self, response: &Value) {
         if self.response_evidence.is_none() {
             return;
@@ -424,6 +510,11 @@ impl AnthropicNormalizer {
                 }
                 if let Some(u) = msg.and_then(|m| m.get("usage")) {
                     self.merge_usage(u);
+                    // Anthropic always puts a few output tokens here, before it has written
+                    // any. Only a later event counts output.
+                    if let Some(evidence) = &self.response_evidence {
+                        evidence.lock().unwrap().output_not_counted_yet();
+                    }
                 }
                 self.inline_content = msg
                     .and_then(|m| m.get("content"))
