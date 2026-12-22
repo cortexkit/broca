@@ -1377,7 +1377,10 @@ async fn run_facts_from<B: SessionBackend>(
         walk.record(*seq, record)?;
         wait.record(record).map_err(damaged)?;
     }
-    let unfinished = latest.filter(|run| run.finished.is_none() && run.paused.is_none());
+    // A resumed run goes on before its next step clears the pause, for as long as the tool calls
+    // it still has to send take.
+    let going = live && source.operations().run_going;
+    let unfinished = latest.filter(|run| run.finished.is_none() && (run.paused.is_none() || going));
     let mut predicted = false;
     if let Some(run) = unfinished.filter(|_| !live) {
         if let Some(end) = match source.full() {

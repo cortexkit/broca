@@ -143,6 +143,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .is_some_and(|registry| registry.restart_resume_ready())
     }
 
+    /// Whether the run stopped by the restart goes on or has ended, so callers no longer wait for
+    /// it. It goes on once its `Resumed` record is written. Its next step, which clears the
+    /// pause, can be an hour away: tool calls the restart kept from being sent go out first.
+    pub(super) fn restart_wait_over(&self) -> bool {
+        self.restart_continued
+            || self.session.operations().run.as_ref().is_some_and(|run| {
+                run.paused != Some(broca_protocol::PauseReason::Restart) || run.finished.is_some()
+            })
+    }
+
     pub(super) fn is_accepting_drain(&self) -> bool {
         self.registry
             .as_ref()
