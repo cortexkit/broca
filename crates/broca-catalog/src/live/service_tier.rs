@@ -1,6 +1,167 @@
 use std::collections::BTreeMap;
 
+use broca_protocol::LogicalServiceTier;
+use broca_provider::service_tier::{
+    levels::{resolve_tier, TierPlan, TierReservation, TierRoute},
+    tier_bytes, TierBytes,
+};
+
 use super::{FrozenRenderConfig, ServiceTier, WireFamilyId};
+use crate::CatalogSnapshot;
+
+/// Quote provenance and reservation can differ: Flex and Spot require a priced mode but
+/// reserve the Standard schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TierQuote {
+    pub mode: Option<&'static str>,
+    pub reservation: TierReservation,
+}
+
+impl From<TierPlan<'_>> for TierQuote {
+    fn from(plan: TierPlan<'_>) -> Self {
+        Self {
+            mode: plan.quote_mode,
+            reservation: plan.reservation,
+        }
+    }
+}
+
+const STANDARD_QUOTE: TierQuote = TierQuote {
+    mode: None,
+    reservation: TierReservation::Standard,
+};
+
+fn tier_plan<'a>(
+    route: TierRoute<'_>,
+    provider_id: &str,
+    catalog_model: &str,
+    level: LogicalServiceTier,
+    modes: TierModes<'a>,
+) -> Result<TierPlan<'a>, String> {
+    if route.catalog_vendor() == provider_id {
+        if let Some(plan) = resolve_tier(route, level, modes.priced, modes.wire_ids) {
+            return Ok(plan);
+        }
+    }
+    Err(format!(
+        "The {} service tier is not available for {catalog_model} on {}/{}.",
+        level.as_str(),
+        route.account_provider,
+        route.wire_api
+    ))
+}
+
+/// Check a fresh request and identify its quote on the selected direct route. On ChatGPT the
+/// caller must confirm that the selected account's subscription allows the level before sending.
+pub fn check_route_service_tier(
+    catalog: &CatalogSnapshot,
+    route: TierRoute<'_>,
+    provider_id: &str,
+    model_id: &str,
+    level: LogicalServiceTier,
+) -> Result<TierQuote, String> {
+    if level == LogicalServiceTier::Standard {
+        return Ok(STANDARD_QUOTE);
+    }
+    if !catalog.contains_model(provider_id, model_id) {
+        return Err(format!(
+            "The catalog has no model {provider_id}/{model_id} to check for a service tier."
+        ));
+    }
+    tier_plan(
+        route,
+        provider_id,
+        &format!("{provider_id}/{model_id}"),
+        level,
+        TierModes {
+            priced: &catalog.quoted_modes(provider_id, model_id),
+            wire_ids: &catalog.mode_wire_ids(provider_id, model_id),
+        },
+    )
+    .map(TierQuote::from)
+}
+
+/// Reauthorize a new frozen selection against current prices and the current exact route.
+/// If the catalog maps the level to a different twin model ID, refuse instead of sending it.
+/// Legacy renders without a logical level have no new quote precondition.
+pub fn recheck_frozen_service_tier(
+    catalog: &CatalogSnapshot,
+    route: TierRoute<'_>,
+    provider_id: &str,
+    model_id: &str,
+    frozen: &FrozenRenderConfig,
+) -> Result<Option<TierQuote>, String> {
+    let Some(level) = frozen.service_tier_applied else {
+        return Ok(None);
+    };
+    check_family(route, frozen)?;
+    if level == LogicalServiceTier::Standard {
+        if frozen.wire_mode.is_some()
+            || frozen.speed.is_some()
+            || !matches!(frozen.service_tier.as_deref(), None | Some("default"))
+        {
+            return Err(
+                "The frozen Standard service tier carries nonstandard request bytes.".into(),
+            );
+        }
+        return Ok(Some(STANDARD_QUOTE));
+    }
+    let ids = catalog.mode_wire_ids(provider_id, model_id);
+    let priced = catalog.quoted_modes(provider_id, model_id);
+    let plan = tier_plan(
+        route,
+        provider_id,
+        &format!("{provider_id}/{model_id}"),
+        level,
+        TierModes {
+            priced: &priced,
+            wire_ids: &ids,
+        },
+    )?;
+    if !plan.matches_frozen(frozen) {
+        return Err(format!("The frozen {} service tier for {provider_id}/{model_id} no longer matches the catalog route.", level.as_str()));
+    }
+    Ok(Some(plan.into()))
+}
+
+pub(super) fn check_family(
+    route: TierRoute<'_>,
+    frozen: &FrozenRenderConfig,
+) -> Result<(), String> {
+    if route.family != frozen.family_id {
+        return Err(format!(
+            "The service tier route uses {:?}, not the resolved {:?} wire family.",
+            route.family, frozen.family_id
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn freeze_route_service_tier(
+    frozen: &mut FrozenRenderConfig,
+    route: TierRoute<'_>,
+    provider_id: &str,
+    catalog_model: &str,
+    requested: Option<LogicalServiceTier>,
+    applied: LogicalServiceTier,
+    modes: TierModes<'_>,
+) -> Result<(), String> {
+    check_family(route, frozen)?;
+    if applied == LogicalServiceTier::Standard {
+        if requested.is_some() && route.direct && route.catalog_vendor() == provider_id {
+            if let Some(TierBytes::BodyServiceTier(value)) =
+                tier_bytes(provider_id, route.family, ServiceTier::Default)
+            {
+                frozen.service_tier = Some(value.into());
+            }
+        }
+        frozen.service_tier_requested = requested;
+        frozen.service_tier_applied = Some(applied);
+    } else {
+        tier_plan(route, provider_id, catalog_model, applied, modes)?.freeze(frozen, requested);
+    }
+    Ok(())
+}
 
 /// Freeze the episode's service tier into its render config.
 ///
@@ -10,13 +171,64 @@ use super::{FrozenRenderConfig, ServiceTier, WireFamilyId};
 /// otherwise it is refused, never downgraded silently.
 pub(super) fn apply_service_tier(
     frozen: &mut FrozenRenderConfig,
-    restored: Option<ServiceTier>,
-    requested: Option<ServiceTier>,
-    queued: Option<&str>,
+    choice: TierChoice<'_>,
     provider_id: &str,
     catalog_model: &str,
     modes: TierModes<'_>,
+    route: Option<TierRoute<'_>>,
 ) -> Result<(), String> {
+    let TierChoice {
+        restored,
+        requested,
+        queued,
+        approved,
+    } = choice;
+    if let Some(route) = route {
+        check_family(route, frozen)?;
+        if queued.is_some() || approved.is_some() || (restored.is_none() && requested.is_none()) {
+            if restored.is_some() || requested.is_some() {
+                return Err(
+                    "service_tier_level conflicts with the legacy service_tier member".into(),
+                );
+            }
+            let level = queued
+                .map(|level| {
+                    LogicalServiceTier::parse(level).ok_or_else(|| {
+                        format!("service_tier_level {level:?} is not a routing level")
+                    })
+                })
+                .transpose()?;
+            let selected = level.unwrap_or(LogicalServiceTier::Standard);
+            let applied = approved.unwrap_or(selected);
+            use LogicalServiceTier::{Fast, Standard, Ultrafast};
+            if selected != applied
+                && !matches!(
+                    (selected, applied),
+                    (Ultrafast, Fast | Standard) | (Fast, Standard)
+                )
+            {
+                return Err(format!(
+                    "The approved service tier {:?} does not match the requested {:?}.",
+                    applied.as_str(),
+                    selected.as_str()
+                ));
+            }
+            return freeze_route_service_tier(
+                frozen,
+                route,
+                provider_id,
+                catalog_model,
+                level,
+                applied,
+                modes,
+            );
+        }
+        if restored.is_none() && (!route.direct || route.catalog_vendor() != provider_id) {
+            return Err(format!(
+                "A legacy service tier cannot use a borrowed or gateway route for {catalog_model}."
+            ));
+        }
+    }
     if let Some(level) = queued {
         if restored.is_some() || requested.is_some() {
             return Err("service_tier_level conflicts with the legacy service_tier member".into());
@@ -113,13 +325,23 @@ fn apply_queued_service_tier(
     };
     apply_service_tier(
         frozen,
-        None,
-        Some(legacy),
-        None,
+        TierChoice {
+            requested: Some(legacy),
+            ..Default::default()
+        },
         provider_id,
         catalog_model,
         modes,
+        None,
     )
+}
+
+#[derive(Default)]
+pub(super) struct TierChoice<'a> {
+    pub(super) restored: Option<ServiceTier>,
+    pub(super) requested: Option<ServiceTier>,
+    pub(super) queued: Option<&'a str>,
+    pub(super) approved: Option<LogicalServiceTier>,
 }
 
 /// Apply a lower service level that routing approved for a run that has not sent a request yet.

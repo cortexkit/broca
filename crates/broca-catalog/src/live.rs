@@ -40,11 +40,15 @@ mod reasoning_mode;
 mod service_tier;
 mod token_limits;
 mod unresolved_endpoint;
-use client_plan::freeze_client_fallback_plan;
+use broca_provider::service_tier::levels::TierRoute;
+use client_plan::{freeze_client_fallback_plan, freeze_refusal_fallback, FallbackAdmission};
 use reasoning_mode::apply_reasoning_mode;
 pub use reasoning_mode::ReasoningModeAdmission;
-pub use service_tier::{apply_approved_service_tier, check_service_tier_level};
-use service_tier::{apply_service_tier, TierModes};
+pub use service_tier::{
+    apply_approved_service_tier, check_route_service_tier, check_service_tier_level,
+    recheck_frozen_service_tier, TierQuote,
+};
+use service_tier::{apply_service_tier, freeze_route_service_tier, TierChoice, TierModes};
 use token_limits::catalog_context_limit;
 pub use token_limits::episode_context_limit;
 pub use unresolved_endpoint::direct_url_placeholder;
@@ -334,6 +338,7 @@ pub fn resolve_provider(
             http_client: None,
             chatgpt_pause_only: false,
             catalog_base_url: None,
+            tier_route: None,
             episode_render: EpisodeRenderConfig::default(),
         },
     )
@@ -363,6 +368,7 @@ pub fn resolve_provider_with_client(
             http_client: Some(&http_client),
             chatgpt_pause_only: false,
             catalog_base_url: None,
+            tier_route: None,
             episode_render: EpisodeRenderConfig::default(),
         },
     )
@@ -438,6 +444,7 @@ pub fn resolve_catalog_episode_at_base_url(
             http_client: Some(&http_client),
             chatgpt_pause_only: false,
             catalog_base_url: use_catalog.then_some(base_url),
+            tier_route: None,
             episode_render: render,
         },
     )
@@ -492,6 +499,7 @@ pub fn resolve_chatgpt_pause_episode_with_client(
             http_client: Some(&http_client),
             chatgpt_pause_only: true,
             catalog_base_url: None,
+            tier_route: None,
             episode_render: render,
         },
     )
@@ -843,6 +851,47 @@ pub fn resolve_catalog_episode_with_client(
             http_client: Some(&http_client),
             chatgpt_pause_only: false,
             catalog_base_url: None,
+            tier_route: None,
+            episode_render: render,
+        },
+    )
+}
+
+/// The account route and any approved level when preparing a run's first provider request.
+pub struct TierAdmission<'a> {
+    pub route: TierRoute<'a>,
+    /// An already validated routing answer. If the run names a routing decision, the caller
+    /// must first check that the answer matches the level fixed by that decision. `None` leaves
+    /// the original selection unchanged.
+    pub approved: Option<broca_protocol::LogicalServiceTier>,
+    /// The same catalog-preserving fixture endpoint as `resolve_catalog_episode_at_base_url`.
+    pub base_url: Option<&'a str>,
+}
+
+/// Freeze a fresh episode against the exact account route. Callers must require readers that
+/// understand the new stored service-tier fields. Recorded episodes keep their existing bytes.
+pub fn resolve_catalog_episode_for_tier(
+    model: &str,
+    max_tokens: Option<u32>,
+    auth: &AuthMode,
+    opts: &ResolveOptions,
+    http_client: ProviderHttpClient,
+    render: EpisodeRenderConfig<'_>,
+    admission: TierAdmission<'_>,
+) -> Result<ProviderResolution, ResolutionError> {
+    resolve_provider_inner(
+        model,
+        None,
+        max_tokens,
+        ResolveContext {
+            auth,
+            opts,
+            http_client: Some(&http_client),
+            chatgpt_pause_only: false,
+            catalog_base_url: admission
+                .base_url
+                .filter(|_| render.recorded_config.is_none()),
+            tier_route: Some((admission.route, admission.approved)),
             episode_render: render,
         },
     )
@@ -865,6 +914,7 @@ struct ResolveContext<'a> {
     http_client: Option<&'a ProviderHttpClient>,
     chatgpt_pause_only: bool,
     catalog_base_url: Option<&'a str>,
+    tier_route: Option<(TierRoute<'a>, Option<broca_protocol::LogicalServiceTier>)>,
     episode_render: EpisodeRenderConfig<'a>,
 }
 
@@ -880,10 +930,29 @@ fn resolve_provider_inner(
         http_client,
         chatgpt_pause_only,
         catalog_base_url,
+        tier_route,
         episode_render,
     } = context;
+    let gateway =
+        matches!(auth, AuthMode::Gateway { .. }) || opts.auth_method == Some(AuthMethod::Gateway);
+    let approved = tier_route.and_then(|(_, level)| level);
+    let tier_route = tier_route.map(|(mut route, _)| {
+        route.direct &= !gateway;
+        route
+    });
     reasoning_mode::refuse_effort(model, opts)?;
     if let Some(recorded) = episode_render.recorded_config {
+        if let Some(route) = tier_route.filter(|_| recorded.service_tier_applied.is_some()) {
+            let (vendor, model_id) = model
+                .split_once('/')
+                .ok_or("The frozen service tier has no catalog model.")?;
+            if recorded.service_tier_applied == Some(broca_protocol::LogicalServiceTier::Standard) {
+                service_tier::check_family(route, recorded)?;
+            } else {
+                let catalog = crate::catalog().map_err(|error| error.to_string())?;
+                recheck_frozen_service_tier(&catalog, route, vendor, model_id, recorded)?;
+            }
+        }
         let model_provider = model
             .split_once('/')
             .map_or("openai-compatible", |(provider, _)| provider);
@@ -962,6 +1031,18 @@ fn resolve_provider_inner(
             context_limit: None,
         });
     }
+    if gateway
+        && episode_render.service_tier.is_none()
+        && opts.queued_service_tier.is_none()
+        && opts
+            .service_tier
+            .is_some_and(|tier| tier != ServiceTier::Default)
+    {
+        return Err(format!(
+            "A nonstandard legacy service tier cannot use a gateway route for {model}."
+        )
+        .into());
+    }
     // Production resumes use the complete recorded config, not a partial compatibility override.
     let max_tokens_override = episode_render.max_output_tokens;
     let max_tokens_for = |family, output_limit: Option<u64>, context_limit: Option<u64>| {
@@ -1034,12 +1115,16 @@ fn resolve_provider_inner(
         // tier is refused as unmapped.
         apply_service_tier(
             &mut frozen,
-            episode_render.service_tier,
-            opts.service_tier,
-            opts.queued_service_tier,
+            TierChoice {
+                restored: episode_render.service_tier,
+                requested: opts.service_tier,
+                queued: opts.queued_service_tier,
+                approved,
+            },
             "openai-compatible",
             model,
             TierModes::none(),
+            tier_route,
         )?;
         // No catalog row either: support is unknown, and the family is OpenAI Chat.
         apply_structured_output(
@@ -1096,6 +1181,16 @@ fn resolve_provider_inner(
     // Without a catalog snapshot, provider resolution fails as configuration rather than
     // reporting an unsupported variant for a model whose options we cannot inspect.
     let catalog = crate::catalog().map_err(|error| error.to_string())?;
+    let mode_wire_ids = if gateway {
+        Default::default()
+    } else {
+        catalog.mode_wire_ids(provider_id, model_id)
+    };
+    let priced_modes = if tier_route.is_some() && opts.service_tier.is_none() {
+        catalog.quoted_modes(provider_id, model_id)
+    } else {
+        catalog.priced_modes(provider_id, model_id)
+    };
     let episode_render = EpisodeRenderConfig {
         recorded_config: None,
         wire_family: episode_render.wire_family,
@@ -1278,15 +1373,19 @@ fn resolve_provider_inner(
         // Priced against the same catalog row the variant resolves against.
         apply_service_tier(
             &mut frozen,
-            episode_render.service_tier,
-            opts.service_tier,
-            opts.queued_service_tier,
+            TierChoice {
+                restored: episode_render.service_tier,
+                requested: opts.service_tier,
+                queued: opts.queued_service_tier,
+                approved,
+            },
             provider_id,
             &format!("{provider_id}/{model_id}"),
             TierModes {
-                priced: &catalog.priced_modes(provider_id, model_id),
-                wire_ids: &catalog.mode_wire_ids(provider_id, model_id),
+                priced: &priced_modes,
+                wire_ids: &mode_wire_ids,
             },
+            tier_route,
         )?;
         // Support is read from the same catalog row the variant resolves against.
         apply_structured_output(
@@ -1499,15 +1598,19 @@ fn resolve_provider_inner(
     )?;
     apply_service_tier(
         &mut frozen,
-        episode_render.service_tier,
-        opts.service_tier,
-        opts.queued_service_tier,
+        TierChoice {
+            restored: episode_render.service_tier,
+            requested: opts.service_tier,
+            queued: opts.queued_service_tier,
+            approved,
+        },
         provider_id,
         &format!("{provider_id}/{model_id}"),
         TierModes {
-            priced: &catalog.priced_modes(provider_id, model_id),
-            wire_ids: &catalog.mode_wire_ids(provider_id, model_id),
+            priced: &priced_modes,
+            wire_ids: &mode_wire_ids,
         },
+        tier_route,
     )?;
     apply_structured_output(
         &mut frozen,
@@ -1584,8 +1687,11 @@ fn resolve_provider_inner(
             model_id,
             fallback_model,
             auth_method,
-            opts,
-            &fallback_cap,
+            FallbackAdmission {
+                opts,
+                max_tokens_for: &fallback_cap,
+                tier_route,
+            },
         ) {
             Ok(fallback) => frozen.refusal_fallback = Some(Box::new(fallback)),
             Err(reason) => tracing::info!(
@@ -1603,8 +1709,11 @@ fn resolve_provider_inner(
             provider_id,
             model_id,
             auth_method,
-            opts,
-            &fallback_cap,
+            FallbackAdmission {
+                opts,
+                max_tokens_for: &fallback_cap,
+                tier_route,
+            },
         );
     }
     // The fallback plan inherits explicit choices, not the primary model's adaptive default.
@@ -1763,183 +1872,6 @@ fn decide_server_side_fallback(
         EpisodeFallback::Fresh => eligible,
         EpisodeFallback::Recorded(recorded) => recorded,
     }
-}
-
-/// Freeze the client-side refusal fallback for a fresh episode: the render config a step the
-/// source model refuses is re-sent with, resolved from the same catalog snapshot and options as
-/// the source so the fallback speaks for the same account and session.
-///
-/// `Err` names why the episode is not eligible; the caller then freezes no fallback and the
-/// episode renders exactly as it would with the fallback switched off. Eligible only when:
-/// - the source is the Anthropic OAuth (identity-lead) shape;
-/// - its thinking is either off or echoed across Anthropic models (`AnyAnthropicModel`). Under
-///   `SameModelOnly` a switch to another model and back would strip the source's thinking from
-///   the middle of history and then restore it, which invalidates the thinking after it;
-/// - the fallback is another served chat model of the same provider, on the same wire family,
-///   with the same system-prompt policy and an eligible thinking policy of its own;
-/// - structured output, decided for the fallback model, is exactly the source's decision, so
-///   the transcript's submit tool cannot change shape mid-run.
-///
-/// The fallback keeps the source's endpoint, cache policy, prompt-cache key and Claude Code
-/// persona; the caller's variant and service tier carry over by name only where the fallback
-/// row offers them; its output cap comes from its own catalog limits under the caller's cap.
-/// The fallback config never carries a fallback of its own, so a fallback cannot chain.
-// The source config, the catalog, both model ids, the auth method, the options and the output
-// cap rule are each separate admission inputs; grouping them would only rename them.
-#[allow(clippy::too_many_arguments)]
-fn freeze_refusal_fallback(
-    source: &FrozenRenderConfig,
-    catalog: &crate::CatalogSnapshot,
-    provider_id: &str,
-    model_id: &str,
-    fallback_model: &str,
-    auth_method: Option<AuthMethod>,
-    opts: &ResolveOptions,
-    max_tokens_for: &dyn Fn(Option<u64>, Option<u64>) -> u32,
-) -> Result<broca_provider::wire::RefusalFallbackConfig, String> {
-    fn thinking_eligible(reasoning: &ReasoningPolicy) -> bool {
-        matches!(
-            reasoning,
-            ReasoningPolicy::None
-                | ReasoningPolicy::AnthropicInterleaved {
-                    cross_model: CrossModelThinking::AnyAnthropicModel,
-                    ..
-                }
-        )
-    }
-    let identity_lead = |frozen: &FrozenRenderConfig| {
-        frozen.family_id == WireFamilyId::AnthropicMessages
-            && matches!(
-                frozen.system_prompt,
-                SystemPromptPolicy::RequiredIdentityLead { .. }
-            )
-    };
-    if provider_id != "anthropic" || auth_method != Some(AuthMethod::Oauth) {
-        return Err("only Anthropic OAuth episodes have a client-side refusal fallback".into());
-    }
-    if !identity_lead(source) {
-        return Err("the episode does not render the Anthropic OAuth identity-lead shape".into());
-    }
-    if !thinking_eligible(&source.reasoning) {
-        return Err(
-            "the episode echoes thinking only to the model that produced it (SameModelOnly)".into(),
-        );
-    }
-    if fallback_model == model_id {
-        return Err("the fallback is the episode's own model".into());
-    }
-    if catalog.is_withdrawn(provider_id, fallback_model) {
-        return Err("the fallback model was withdrawn upstream".into());
-    }
-    refuse_non_chat_model(catalog, provider_id, fallback_model)
-        .map_err(|error| error.to_string())?;
-    let route = if catalog.routing_facts(provider_id, fallback_model).is_some() {
-        Some(catalog.resolve_route(provider_id, fallback_model)?)
-    } else {
-        None
-    };
-    let (mut provider_spec, model_spec) = catalog
-        .model_for_serving(provider_id, fallback_model)
-        .ok_or_else(|| "the catalog does not serve the fallback model".to_string())?;
-    if let Some((family, api)) = route {
-        provider_spec = crate::runtime::serving_provider_spec(provider_id, family, api);
-    }
-    let family = provider_spec.wire_family;
-    if family != source.family_id {
-        return Err(format!(
-            "the fallback model speaks {family:?}, not the episode's {:?}",
-            source.family_id
-        ));
-    }
-    let max_tokens = max_tokens_for(model_spec.limits.max_output, model_spec.limits.context);
-    let mut fallback = resolve_frozen(
-        &provider_spec,
-        &model_spec,
-        max_tokens,
-        source.renderer_version,
-    )
-    .map_err(|error| error.to_string())?;
-    fallback.preserved_reasoning = catalog.preserved_reasoning(provider_id, fallback_model, family);
-    apply_auth_method_quirks(provider_id, auth_method, &mut fallback);
-    if fallback.system_prompt != source.system_prompt {
-        return Err("the fallback model's system-prompt policy differs from the episode's".into());
-    }
-    if !thinking_eligible(&fallback.reasoning) {
-        return Err("the fallback model echoes thinking only to the model that produced it".into());
-    }
-    fallback.max_output_tokens = max_tokens;
-    fallback.image_notice_labels = source.image_notice_labels;
-    fallback.base_url = source.base_url.clone();
-    fallback.cache = source.cache.clone();
-    fallback.prompt_cache_key = source.prompt_cache_key.clone();
-    fallback.claude_code_persona = source.claude_code_persona.clone();
-    let catalog_model = format!("{provider_id}/{fallback_model}");
-    // A variant or tier the fallback row does not offer is dropped rather than refusing the
-    // episode: the source admitted it, and the fallback only answers refused steps.
-    if source.variant.is_some() {
-        let mut with_variant = fallback.clone();
-        if apply_variant(
-            &mut with_variant,
-            None,
-            opts.variant,
-            &catalog_model,
-            None,
-            Some(&model_spec.reasoning_options),
-            model_spec.limits.max_output,
-            model_spec.reasoning_default_effort.as_deref(),
-        )
-        .is_ok()
-        {
-            fallback = with_variant;
-        }
-    }
-    if source.service_tier_request.is_some() || opts.queued_service_tier.is_some() {
-        let mut with_tier = fallback.clone();
-        if apply_service_tier(
-            &mut with_tier,
-            None,
-            opts.service_tier,
-            opts.queued_service_tier,
-            provider_id,
-            &catalog_model,
-            TierModes {
-                priced: &catalog.priced_modes(provider_id, fallback_model),
-                wire_ids: &catalog.mode_wire_ids(provider_id, fallback_model),
-            },
-        )
-        .is_ok()
-        {
-            fallback = with_tier;
-        } else if opts.queued_service_tier.is_some() {
-            // A recovered abstract tier is fixed for the run; an ineligible fallback must
-            // not silently send a request at the fallback model's default tier.
-            return Err("fallback cannot apply the queued service_tier_level".into());
-        }
-    }
-    client_plan::freeze_fallback_schema(
-        source,
-        &mut fallback,
-        opts.structured_output,
-        provider_id,
-        model_spec.capabilities.structured_output,
-    )?;
-    if fallback.structured_output != source.structured_output {
-        return Err("structured output would render differently on the fallback model".into());
-    }
-    if source.media.is_some() {
-        broca_provider::media_profile::freeze_media_profile_for_compaction(
-            &mut fallback,
-            &provider_spec,
-            &model_spec,
-            opts.compaction_media_limits,
-        );
-    }
-    fallback.refusal_fallback = None;
-    Ok(broca_provider::wire::RefusalFallbackConfig {
-        model: broca_protocol::request::ModelHandle::new(provider_id, fallback_model),
-        context_limit: model_spec.limits.context,
-        frozen: fallback,
-    })
 }
 
 fn gate_media_profile(frozen: &mut FrozenRenderConfig, opts: &ResolveOptions<'_>) {
