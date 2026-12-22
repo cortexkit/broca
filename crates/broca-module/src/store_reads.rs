@@ -436,6 +436,7 @@ pub(crate) async fn execute_head<B: SessionBackend>(
                     .and_then(|live| live.step.as_ref())
                     .and_then(|step| step.retry_awaits.as_deref()),
                 ctx.heads,
+                ctx.settled.map(|(settled, addr)| (&settled.walks, addr)),
             )
             .await
             .map_err(|error| {

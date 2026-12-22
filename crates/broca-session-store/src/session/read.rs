@@ -1481,7 +1481,10 @@ impl<B: SessionBackend> Session<B> {
     /// [`Self::records_between`], except that a kept record whose content was released from
     /// memory comes in its released form (ids kept, content blocks released) rather than making
     /// the read go to storage. For a reader that reads only ids, kinds and counts, such as the
-    /// walk of a run's status, so a poll of a long run stays in memory.
+    /// walk of a run's status, so a poll of a long run stays in memory. The kept records serve it
+    /// whenever they are all there, on a writer too: the writer appended or loaded every one of
+    /// them, and reading its log back for each `session.head` of a running session read and
+    /// decoded the whole log.
     pub async fn records_between_released(
         &self,
         first: u64,
@@ -1504,8 +1507,7 @@ impl<B: SessionBackend> Session<B> {
         } else {
             BTreeMap::new()
         };
-        let kept = self
-            .reads_kept()
+        let kept = (released || self.reads_kept())
             .then(|| {
                 if released {
                     self.kept.between_released(first, last)
