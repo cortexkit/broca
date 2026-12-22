@@ -1609,6 +1609,9 @@ fn resolve_provider_inner(
     }
     // The fallback plan inherits explicit choices, not the primary model's adaptive default.
     freeze_adaptive_thinking_default(&mut frozen, opts.variant)?;
+    // Likewise only the episode's own model takes the thinking-binding renderer version; a
+    // fallback target keeps the version it was frozen with above.
+    freeze_thinking_binding_version(&mut frozen, provider_id, auth_method);
     if let Some(window) = episode_render.admitted_context_limit {
         frozen.bound_fallback_limits(None, Some(window));
     }
@@ -2128,6 +2131,28 @@ fn freeze_adaptive_thinking_default(
     .map_err(ResolutionError::Config)
 }
 
+/// Admit a fresh direct run on Claude Opus 5.6 or Sonnet 5.6 at the Anthropic renderer version
+/// that binds the signed reasoning it sends back (see
+/// [`broca_provider::families::ANTHROPIC_THINKING_BINDING_RENDERER_VERSION`]). Direct means
+/// Model Runner's own requests to Anthropic on the `anthropic` provider, with a Claude sign-in
+/// or an Anthropic API key (the `anthropic-platform` accounts borrow this provider). A company
+/// gateway's key, any other provider and every other model keep the default version.
+fn freeze_thinking_binding_version(
+    frozen: &mut FrozenRenderConfig,
+    provider_id: &str,
+    auth_method: Option<AuthMethod>,
+) {
+    if provider_id == "anthropic"
+        && matches!(auth_method, Some(AuthMethod::Oauth | AuthMethod::ApiKey))
+        && frozen.family_id == WireFamilyId::AnthropicMessages
+        && frozen.renderer_version == renderer_version_for(WireFamilyId::AnthropicMessages)
+        && broca_provider::families::binds_signed_thinking_model(&frozen.wire_model_id)
+    {
+        frozen.renderer_version =
+            broca_provider::families::ANTHROPIC_THINKING_BINDING_RENDERER_VERSION;
+    }
+}
+
 /// Admit a fresh variant on Google Code Assist, where a thinking level is rendered as a backend
 /// tier id rather than as request parameters.
 ///
@@ -2516,6 +2541,7 @@ mod preserved_reasoning_tests;
 #[cfg(test)]
 mod tests {
     mod client_plan;
+    mod thinking_binding;
     #[test]
     fn temperature_catalog_resolution_and_join_use_current_model_facts() {
         use broca_protocol::request::ModelHandle;

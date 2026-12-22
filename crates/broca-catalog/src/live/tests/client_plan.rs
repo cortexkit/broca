@@ -3,10 +3,10 @@
 use super::*;
 use serde_json::{json, Value};
 
-const ADAPTIVE_ONLY_MODELS: [&str; 2] = ["claude-opus-5-6", "claude-sonnet-5-6"];
+pub(super) const ADAPTIVE_ONLY_MODELS: [&str; 2] = ["claude-opus-5-6", "claude-sonnet-5-6"];
 const EXPLICIT_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
-fn with_thinking_catalog(default: Option<&str>, test: impl FnOnce()) {
+pub(super) fn with_thinking_catalog(default: Option<&str>, test: impl FnOnce()) {
     let _catalog = crate::test_catalog_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -43,7 +43,7 @@ fn with_thinking_catalog(default: Option<&str>, test: impl FnOnce()) {
     test();
 }
 
-fn resolve_thinking_episode(
+pub(super) fn resolve_thinking_episode(
     wire_model: &str,
     method: AuthMethod,
     variant: Option<&str>,
