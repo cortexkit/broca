@@ -425,6 +425,30 @@ async fn classify_tool_routing_outage_leaves_the_call_key_open() {
     assert_eq!(rig.provider.calls("sample"), 1);
 }
 
+/// Once an attempt has gone out the call may have cost something, so an outage while routing
+/// picks another account ends it: the same key gets the same refusal, and nothing more is sent.
+#[tokio::test]
+async fn classify_tool_routing_outage_after_an_attempt_ends_the_call() {
+    let rig = ToolRig::new(Arc::new(Unmarked));
+    let scope = stamp();
+    rig.provider.script(
+        "sample",
+        vec![Script::AccountError, Script::Answer(answered(Some(19)))],
+    );
+    rig.router
+        .reselect_unreachable
+        .store(true, Ordering::SeqCst);
+    let bytes = rig.call(&scope, "outage", None).await.unwrap_err();
+    let refused: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(refused["detail"].get("no_spend").is_none(), "{refused}");
+    assert_eq!(rig.provider.calls("sample"), 1);
+    rig.router
+        .reselect_unreachable
+        .store(false, Ordering::SeqCst);
+    assert_eq!(rig.call(&scope, "outage", None).await.unwrap_err(), bytes);
+    assert_eq!(rig.provider.calls("sample"), 1);
+}
+
 #[tokio::test]
 async fn classify_tool_routing_refusal_keeps_detail_and_replays_no_spend() {
     let rig = ToolRig::new(Arc::new(Unmarked));
