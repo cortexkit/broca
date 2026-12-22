@@ -163,6 +163,7 @@ fn call_facts(id: &str, key: &str) -> CallFacts {
         finished_at_ms: None,
         unanswered: None,
         tool_route: None,
+        display_fact: None,
     }
 }
 
