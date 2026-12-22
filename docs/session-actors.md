@@ -85,6 +85,15 @@ which covers both sealed history and the open log, and walks the run's records f
 `RunStart`. `run.cancel` applies to the session's active or paused run: the actor writes a
 `CancelRequest` and syncs it before it acknowledges the cancel, and the run ends `Cancelled`.
 
+**The order of requests.** A session's requests take turns in the order they arrived
+(`crates/broca-module-serve/src/serve/dispatch_lane.rs`). A request that changes the session, and a
+subscription, keeps its turn until it is answered. A read gives its turn back as soon as it has
+taken its place: when its command is in the actor's queue, or, for a session no actor holds, just
+before it loads the session as stored. So a slow read holds up no later request. A caller can rely
+on this: a read sees everything the session was sent before it, and it may see more, such as a
+message sent right after it that opened the session. Whatever it sees is one consistent snapshot:
+the messages, their ordinals, the history version and the run's state are from the same moment.
+
 ## 5. Subscriptions
 
 Subscribers get two lanes. The **control lane** is reliable: its units are projected from the

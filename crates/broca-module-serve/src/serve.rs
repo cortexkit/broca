@@ -2742,7 +2742,7 @@ where
         // A fork operation reads its head without waiting on it and may hold a model call for
         // seconds: it gives the session's turn back once it has started, so the head's own
         // requests, and the fork's other operations, are never queued behind it.
-        let _turn = (!fork_operation).then_some(turn);
+        let turn = (!fork_operation).then_some(turn);
         let _permit = request_slots.acquire_owned().await
             .map_err(|_| ServeIoError("request concurrency limiter closed".into()))?;
         drop(wait_timing);
@@ -2870,7 +2870,7 @@ where
                 }
             }
         };
-        request.await
+        dispatch_lane::run_in_turn(turn, &operation, request).await
         }).await
     }));
     Ok(())

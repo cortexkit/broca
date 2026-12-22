@@ -1055,6 +1055,10 @@ impl StoreRuntime {
             None => self.class_of(key)?,
         };
         let mut position = probe.map(|(_, position)| position);
+        if !request.is_authorization() && registry.open_handle(key).is_none() {
+            // No actor holds the session: from here the read loads it as stored, on its own.
+            crate::store_reads::turn::place_taken().await;
+        }
         let expiry_timing = Phase::Expiry.start();
         let expiry = registry
             .check_expired_with_view(key, run, Some(class))
@@ -1417,7 +1421,12 @@ impl StoreRuntime {
                 .map(|operation| (operation, tokio::time::Instant::now()));
             let actor_timing = crate::store_reads::media_timing::Phase::Actor.start();
             let outcome = match handle.send(command).await {
-                Ok(()) => answer.await.ok(),
+                Ok(()) => {
+                    if !request.is_authorization() {
+                        crate::store_reads::turn::place_taken().await;
+                    }
+                    answer.await.ok()
+                }
                 Err(_) => None,
             };
             drop(actor_timing);
