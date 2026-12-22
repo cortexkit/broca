@@ -571,7 +571,16 @@ async fn sealed_entries<W: Writer>(
             .collect()
     };
     let mut read = Vec::new();
-    for stored in writer.entries_by_mid(&missing).await? {
+    // An imported tool turn's results can span several rows; the projection reads all of them.
+    let named = crate::entries::join_read_turns(
+        conversation.placed,
+        writer.entries_by_mid(&missing).await?,
+        move |ordinal| async move {
+            Ok(writer.entry_at(ordinal).await?.map(|entry| entry.message))
+        },
+    )
+    .await?;
+    for stored in named {
         if stored.ordinal >= window_start {
             continue;
         }
@@ -633,9 +642,12 @@ fn matches_full_projection(
 ) {
     // A window whose content is partly released can't be projected whole from memory; the
     // kept transcript holds only the shapes of those parts, so there is nothing to compare.
-    let Ok(served) = broca_session_store::session::served_window(conversation) else {
+    let Ok(mut served) = broca_session_store::session::served_window(conversation) else {
         return;
     };
+    if crate::entries::join_window_turns(conversation, &mut served, |_| None).is_err() {
+        return;
+    }
     let window = broca_session_store::session::EnrollmentOverlay::serve(enrollment, served);
     let full: Vec<_> = window
         .iter()

@@ -14,6 +14,9 @@
 #[cfg(test)]
 #[path = "entries/message_ids_tests.rs"]
 mod message_ids_tests;
+#[path = "entries/split_turns.rs"]
+mod split_turns;
+pub use split_turns::{join_read_turns, join_split_turns, join_window_turns};
 #[cfg(test)]
 #[path = "entries/reader_turn_tests.rs"]
 mod reader_turn_tests;

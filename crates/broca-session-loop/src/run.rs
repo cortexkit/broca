@@ -4000,15 +4000,15 @@ fn call_options<W: Writer>(
     // This render copies the stored prompt rather than rendering through a view's plan, so the
     // placeholders the prompt holds for the global system messages an enrollment suppressed
     // (`compaction::prompt::contract_prompt`) come out of it.
-    let entries = broca_session_store::session::EnrollmentOverlay::serve(
-        enrollment,
-        broca_session_store::session::window_entries(conversation, 1, usize::MAX)
-            .map_err(crate::compaction::not_held)?,
-    )
-    .iter()
-    .map(crate::entries::project)
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(LoopError::Parts)?;
+    let mut window = broca_session_store::session::window_entries(conversation, 1, usize::MAX)
+        .map_err(crate::compaction::not_held)?;
+    crate::entries::join_window_turns(conversation, &mut window, |_| None)
+        .map_err(crate::compaction::not_held)?;
+    let entries = broca_session_store::session::EnrollmentOverlay::serve(enrollment, window)
+        .iter()
+        .map(crate::entries::project)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(LoopError::Parts)?;
     let mut rides = crate::entries::ride_envelopes(conversation);
     rides.set_after_results(rides_after_results(admission));
     let mut prompt = broca_core::compaction_v2::render::deliveries_only_with_rides(

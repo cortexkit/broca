@@ -37,6 +37,8 @@ mod move_edits;
 mod repetition;
 #[path = "import_stage_tests.rs"]
 mod staged;
+#[path = "import_tool_result_reads_tests.rs"]
+mod tool_result_reads;
 
 const ADDR: &str = "fedcba9876543210";
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";

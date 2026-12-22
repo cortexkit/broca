@@ -368,10 +368,18 @@ impl WindowTranscript {
         }
         kept.seen = conversation.changes.mark();
         let from = conversation.window_start() + kept.states.len() as u64;
-        for stored in
-            broca_session_store::session::window_entries_with(conversation, from, usize::MAX, whole)
-                .map_err(|not| format!("window message {} isn't held in memory", not.ordinal))?
-        {
+        let not_held = |not: broca_session_store::fold::conversation::NotHeld| {
+            format!("window message {} isn't held in memory", not.ordinal)
+        };
+        let mut window = broca_session_store::session::window_entries_with(
+            conversation,
+            from,
+            usize::MAX,
+            &whole,
+        )
+        .map_err(not_held)?;
+        crate::entries::join_window_turns(conversation, &mut window, &whole).map_err(not_held)?;
+        for stored in window {
             let state = stored.state.clone();
             let suppressed = enrollment.is_some_and(|overlay| overlay.suppressed(stored.ordinal));
             let stored = served(enrollment, stored);

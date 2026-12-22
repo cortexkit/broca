@@ -529,6 +529,9 @@ pub(crate) async fn entries_from<B: SessionBackend>(
         let stored = crate::store_read::served_compaction_entries(session, from, limit)
             .await
             .map_err(|error| format!("{error:?}"))?;
+        let stored = broca_session_loop::entries::join_split_turns(session, stored)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         #[cfg(test)]
         {
             read_time += started.elapsed();
@@ -611,6 +614,9 @@ pub async fn entries_page<B: SessionBackend>(
         _ => Ok(Vec::new()),
     }
     .map_err(|error| format!("{error:?}"))?;
+    let stored = broca_session_loop::entries::join_split_turns(session, stored)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
     let entries = stored.iter().map(project).collect::<Result<Vec<_>, _>>()?;
     let head = entries_head(session, len, entries.last()).await?;
     Ok(broca_core::compaction_v2::views::page(

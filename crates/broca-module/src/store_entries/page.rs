@@ -29,6 +29,9 @@ pub(super) async fn after<B: SessionBackend>(
         let stored = crate::store_read::served_compaction_entries(session, from, count)
             .await
             .map_err(|error| format!("{error:?}"))?;
+        let stored = broca_session_loop::entries::join_split_turns(session, stored)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         let exhausted =
             stored.len() < count || stored.last().is_some_and(|last| last.ordinal >= len);
         for entry in &stored {
