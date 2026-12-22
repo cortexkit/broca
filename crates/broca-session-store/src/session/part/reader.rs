@@ -62,10 +62,8 @@ impl Pinned {
         part: &PartRef,
         (stored, head, key): (Vec<u8>, Head, DataKey),
     ) -> PartResult<Self> {
-        let known = |feature: &String| {
-            feature == broca_records::floor::SEALED_IMPORT_FEATURE
-                || broca_records::floor::KNOWN_FEATURES.contains(&feature.as_str())
-        };
+        let known =
+            |feature: &String| broca_records::floor::KNOWN_FEATURES.contains(&feature.as_str());
         if !head.features.iter().all(known) {
             return Err(PartError::Unsupported);
         }

@@ -248,12 +248,6 @@ pub(crate) fn check_message<T: Message + 'static>() {
 }
 
 fn check_floor(floor: &str) {
-    // The store opens an archive, but can't yet read every form one may hold, so the build
-    // doesn't advertise the feature.
-    if floor == SEALED_IMPORT_FEATURE {
-        assert!(!KNOWN_FEATURES.contains(&floor));
-        return;
-    }
     assert!(
         KNOWN_FEATURES.contains(&floor),
         "codec coverage names an unknown floor: {floor}",
@@ -271,6 +265,13 @@ fn session_adopted_floor_is_not_raised_on_open() {
     assert_eq!(V14, "record-fields/v14");
     check_floor(V14);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V14));
+}
+
+#[test]
+fn sealed_import_floor_is_not_raised_on_open() {
+    assert_eq!(SEALED_IMPORT_FEATURE, "sealed-import/v1");
+    check_floor(SEALED_IMPORT_FEATURE);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&SEALED_IMPORT_FEATURE));
 }
 
 #[test]

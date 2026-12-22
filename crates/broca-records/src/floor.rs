@@ -101,7 +101,11 @@ pub const ROUTING_ADMISSION_FEATURE: &str = "record-fields/v13";
 /// tell who is allowed to send or which plan a send must use without a run start.
 pub const SESSION_ADOPTED_FEATURE: &str = "record-fields/v14";
 
-/// Feature for sealed import archives. Not advertised until archives can be read in full.
+/// State roots that may hold an archive: a session made from another runner's messages. It can
+/// start at a later message than the first, answer a call on the row that made it, and carry
+/// display facts and part numbers of its own. An older reader would count its messages from 1
+/// and misread the rest. The store adds this name to the state root's floor before it writes an
+/// archive's first byte.
 pub const SEALED_IMPORT_FEATURE: &str = "sealed-import/v1";
 
 /// Feature names this build accepts from session logs, store cuts and session moves.
@@ -120,6 +124,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     TOOL_REMOVALS_FEATURE,
     ROUTING_ADMISSION_FEATURE,
     SESSION_ADOPTED_FEATURE,
+    SEALED_IMPORT_FEATURE,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];
