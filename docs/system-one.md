@@ -164,6 +164,9 @@ the selected provider before anything is sent to it. An approved hold runs on
 the selection it was held with, without selecting again. The result names the
 model actually used; repeating a recorded `call_key` returns that outcome
 without calling routing or the provider again.
+A call that ended before anything was sent because routing gave no answer, or because
+broca couldn't use its own records, is not recorded: a repeat of the key runs it, and an
+approved hold stays approved and is tried again on its retry schedule.
 
 Programs and flows call the model tools (`llm_classify`, `llm_extract` and
 `llm_complete`); a model can't call them directly. The catalog lists them for the modes
