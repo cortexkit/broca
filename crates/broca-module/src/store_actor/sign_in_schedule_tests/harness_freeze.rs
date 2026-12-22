@@ -75,3 +75,47 @@ async fn harness_freeze_suppresses_the_routed_sign_in_probe_on_cold_open() {
         }
     }
 }
+
+/// A sign-in is waited for 14 days, and the next look at the run then ends it. A freeze puts that
+/// off, however old the pause is: only a cancel or the thaw moves a paused run.
+#[tokio::test]
+async fn harness_freeze_keeps_a_sign_in_pause_past_its_limit() {
+    for frozen in [false, true] {
+        let mut fixture = Fixture::new(
+            &format!("old-sign-in-{frozen}"),
+            vec![RoutingReply::Hold(Some(2_000))],
+        )
+        .await;
+        fixture.check().await;
+        assert!(fixture.actor.idle_holds().contains(&"account_limit_pause"));
+        if frozen {
+            fixture
+                .actor
+                .append_own(Record::HarnessFrozen(HarnessFrozen {
+                    move_id: "move-one".into(),
+                    request_key: "freeze-one".into(),
+                }))
+                .await
+                .unwrap();
+            assert!(
+                fixture.actor.idle_holds().is_empty(),
+                "a timer that resumes nothing doesn't keep the chat open"
+            );
+        }
+        fixture.time(1_000 + broca_session_loop::run::SIGN_IN_WAIT_LIMIT_MS + 1);
+        let before = fixture.actor.session.next_seq();
+        fixture.wake().await;
+        let run = fixture.actor.session.operations().run.as_ref().unwrap();
+        if frozen {
+            assert_eq!(run.paused, Some(broca_protocol::PauseReason::AuthRequired));
+            assert_eq!(run.finished, None);
+            assert_eq!(fixture.actor.session.next_seq(), before);
+        } else {
+            assert_eq!(
+                run.finished,
+                Some(broca_protocol::RunFinishReason::Interrupted)
+            );
+        }
+        assert_eq!(fixture.executor.asks.load(Ordering::SeqCst), 1);
+    }
+}

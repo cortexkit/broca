@@ -213,3 +213,71 @@ async fn harness_freeze_held_interrupt_needs_a_recorded_cancel_to_end_the_pause(
     assert!(cancelled.registry.stop_and_seal().await);
     assert!(source.registry.stop_and_seal().await);
 }
+
+/// A late result in a call's slot wakes the run parked on that call. Under a freeze the wake is
+/// refused, so the provider keeps the result until it can be saved, and nothing is written.
+#[tokio::test]
+async fn harness_freeze_refuses_a_wake_for_a_held_call() {
+    let source = Side::new(
+        true,
+        Cipher::None,
+        vec![crate::store_actor::tests::read_step("m1")],
+    )
+    .await;
+    source.send().await;
+    source.idle().await;
+    let call_key = source.status().await["held_calls"][0]["call_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for frozen in [false, true] {
+        let side = source.restarted().await;
+        if frozen {
+            seed(&side, &[freeze()]).await;
+        }
+        side.registry.actor_for(&side.key).await.unwrap();
+        side.idle().await;
+        let story = || async {
+            let runtime = side.registry.store_runtime().unwrap();
+            let view = runtime.current_view(&side.key).await.unwrap().unwrap();
+            view.records_from(0).await.unwrap().len()
+        };
+        let before = story().await;
+        let call = ToolCallId("c1".into());
+        let _delivered = side.executor.slots.deposit(
+            &side.key,
+            &call,
+            &call_key,
+            ToolResult {
+                tool_call_id: call.clone(),
+                output: ToolOutput::Text {
+                    text: "the late answer".into(),
+                },
+                cut: None,
+                provider_error_code: None,
+                is_error: false,
+            },
+        );
+        let woken = side.registry.resume_held_run(&side.key).await;
+        if frozen {
+            let refused = woken.unwrap_err();
+            assert!(refused.starts_with("session_moving: "), "{refused}");
+            side.idle().await;
+            assert_eq!(story().await, before);
+            assert!(side.executor.provider.inner.calls().is_empty());
+        } else {
+            woken.unwrap();
+            broca_test_support::wait_until("the woken run ends", || async {
+                let status = side.status().await;
+                match status["state"].as_str() {
+                    Some("completed") => Ok(()),
+                    _ => Err(status.to_string()),
+                }
+            })
+            .await;
+            assert_eq!(side.executor.provider.inner.calls().len(), 1);
+        }
+        assert!(side.registry.stop_and_seal().await);
+    }
+    assert!(source.registry.stop_and_seal().await);
+}

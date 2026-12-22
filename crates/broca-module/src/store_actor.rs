@@ -1018,7 +1018,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let mut clock_changes = clock.subscribe();
         let mut saved_wake = held::SavedHeldWake::new(self.registry.as_ref());
         loop {
-            saved_wake.resume_if_ready(self).await;
+            if let Some(pending) = saved_wake.due(self) {
+                Box::pin(self.resume_saved_held()).await;
+                saved_wake.resumed(self, pending);
+            }
             if answered && self.run.is_none() && self.session.poisoned() {
                 return self.write_failed_exit().await;
             }
@@ -1156,7 +1159,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         active.writer_gone = true;
                     }
                 }
-                Event::Done(end) => saved_wake.finish_run(self, end).await,
+                Event::Done(end) => {
+                    let attempt = saved_wake.take_attempt();
+                    self.finish_run(end).await;
+                    saved_wake.run_ended(self, attempt);
+                }
                 Event::MediaBuilt(built) => self.media_built(built).await,
                 Event::SummaryBuilt(built) => self.take_summary(built),
                 Event::Warmed(result) => self.finish_warm(result).await,
@@ -1390,10 +1397,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             } => {
                 if harness_frozen {
                     let proposed = plan.as_ref().and_then(|plan| plan.manifest.as_deref());
-                    if let Err(outcome) = self
-                        .admit_frozen_send(&request, delivery, order.as_deref(), &key, proposed)
-                        .await
-                    {
+                    let admitted = Box::pin(self.admit_frozen_send(
+                        &request,
+                        delivery,
+                        order.as_deref(),
+                        &key,
+                        proposed,
+                    ));
+                    if let Err(outcome) = admitted.await {
                         let _ = reply.send(outcome);
                         return false;
                     }
@@ -2223,7 +2234,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 false
             }
             LineageCmd::AcceptHeldResult { entry, reply } => {
-                let _ = reply.send(self.accept_held_result(*entry).await);
+                let _ = reply.send(Box::pin(self.accept_held_result(*entry)).await);
                 false
             }
             #[cfg(test)]
@@ -4863,6 +4874,8 @@ mod collect_tests;
 mod differential;
 #[cfg(test)]
 mod entries_comparison;
+#[cfg(test)]
+mod harness_freeze_tests;
 #[cfg(test)]
 mod head_turn_tests;
 #[cfg(test)]

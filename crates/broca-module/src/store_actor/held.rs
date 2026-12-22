@@ -33,23 +33,24 @@ impl SavedHeldWake {
         }
     }
 
-    /// Thaw, fresh readiness or an expired retry delay can take the saved answer without a
-    /// provider wake. Before the first readiness signal, leave admission parked.
-    pub(super) async fn resume_if_ready<B: SessionBackend + Send + Sync + 'static>(
+    /// How many saved answers the parked run should be resumed for now. Thaw, fresh readiness or
+    /// an expired retry delay can take a saved answer without a provider wake. Before the first
+    /// readiness signal, admission stays parked.
+    pub(super) fn due<B: SessionBackend + Send + Sync + 'static>(
         &mut self,
-        actor: &mut StoreActor<B>,
-    ) {
+        actor: &StoreActor<B>,
+    ) -> Option<usize> {
         if actor.harness_frozen() {
             self.attempted = 0;
             self.clear_retry();
-            return;
+            return None;
         }
         if actor.run.is_some() {
-            return;
+            return None;
         }
         let Some(pending) = actor.ready_saved_held_count() else {
             self.clear_retry();
-            return;
+            return None;
         };
         let generation = self
             .readiness
@@ -57,11 +58,19 @@ impl SavedHeldWake {
             .map_or(1, |changes| *changes.borrow_and_update());
         let retry_due = self.retry_at.is_some_and(|at| Instant::now() >= at);
         if generation == 0 || (self.attempted == generation && !retry_due) {
-            return;
+            return None;
         }
         self.attempted = generation;
         self.retry_at = None;
-        actor.resume_saved_held().await;
+        Some(pending)
+    }
+
+    /// Notes what an attempt [`Self::due`] asked for came to: a run that now goes on, or a refusal.
+    pub(super) fn resumed<B: SessionBackend + Send + Sync + 'static>(
+        &mut self,
+        actor: &StoreActor<B>,
+        pending: usize,
+    ) {
         if actor.run.is_some() {
             self.in_flight = Some(pending);
         } else {
@@ -69,14 +78,18 @@ impl SavedHeldWake {
         }
     }
 
-    pub(super) async fn finish_run<B: SessionBackend + Send + Sync + 'static>(
+    /// The attempt whose run just ended, to be given to [`Self::run_ended`] once the actor has
+    /// recorded that end.
+    pub(super) fn take_attempt(&mut self) -> Option<usize> {
+        self.in_flight.take()
+    }
+
+    pub(super) fn run_ended<B: SessionBackend + Send + Sync + 'static>(
         &mut self,
-        actor: &mut StoreActor<B>,
-        end: Result<StoreRunEnd, tokio::task::JoinError>,
+        actor: &StoreActor<B>,
+        attempt: Option<usize>,
     ) {
-        let attempted = self.in_flight.take();
-        actor.finish_run(end).await;
-        if let Some(pending) = attempted {
+        if let Some(pending) = attempt {
             self.rearm_after_attempt(actor, pending);
         }
     }
@@ -310,7 +323,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         .then_some(pending)
     }
 
-    async fn resume_saved_held(&mut self) {
+    pub(super) async fn resume_saved_held(&mut self) {
         if !self.waiting_on_hold() {
             self.park_held().await;
             if self.session.poisoned() {

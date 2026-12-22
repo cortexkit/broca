@@ -38,11 +38,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if self.summary_build.is_some() {
             holds.push("compaction_view");
         }
-        if self.account_limit_timer.is_some() {
-            holds.push("account_limit_pause");
-        }
-        if self.spend_limit_timer.is_some() {
-            holds.push("spend_limit_pause");
+        // A timer armed before a freeze resumes nothing when it comes due.
+        if !self.harness_frozen() {
+            if self.account_limit_timer.is_some() {
+                holds.push("account_limit_pause");
+            }
+            if self.spend_limit_timer.is_some() {
+                holds.push("spend_limit_pause");
+            }
         }
         if self
             .fanout

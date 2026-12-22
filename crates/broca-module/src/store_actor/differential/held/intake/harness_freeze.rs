@@ -207,6 +207,23 @@ fn fail_sync_and_the_next_open(side: &Side) {
     });
 }
 
+/// Runs `cut` at the first sync after a late result was deposited. A chat may close while idle
+/// just before, and its next open syncs its log too.
+#[cfg(feature = "test-clock")]
+fn cut_after_the_deposit(
+    root: std::path::PathBuf,
+    slots: Arc<HeldSlots>,
+    cut: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) {
+    broca_session_store::backend::before_next_log_sync_for_test(root.clone(), move || {
+        if slots.is_empty() {
+            cut_after_the_deposit(root, slots, cut);
+            return Ok(());
+        }
+        cut()
+    });
+}
+
 #[cfg(feature = "test-clock")]
 async fn closed_confirmed_through(side: &Side) -> u64 {
     use broca_session_store::{backend::SessionAddr, session::StoredLedger};
@@ -457,20 +474,16 @@ async fn failed_cancel_terminal_sync_requires_writer_confirmation_for_noop() {
 #[cfg(feature = "test-clock")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unfrozen_waiter_takes_result_before_feed_ack_but_acks_only_after_terminal_sync() {
-    use broca_session_store::{
-        backend::before_next_log_sync_for_test, backend::LocalBackend, backend::SessionAddr,
-        session::Session,
-    };
+    use broca_session_store::{backend::LocalBackend, backend::SessionAddr, session::Session};
 
     let side = parked().await;
     let rig = Arc::new(Intake::new(&side).await);
     rig.feed.entries.lock().unwrap().truncate(1);
     let (at_sync, sync_reached) = tokio::sync::oneshot::channel();
     let (release, released) = std::sync::mpsc::channel();
-    let root = store_root(&side);
     // The resume record isn't a barrier; hold the terminal sync after the waiter took the
     // deposit and the outcome reached the WAL.
-    before_next_log_sync_for_test(root, move || {
+    cut_after_the_deposit(store_root(&side), side.executor.slots.clone(), move || {
         at_sync
             .send(())
             .map_err(|_| std::io::Error::other("test left the sync cut"))?;
