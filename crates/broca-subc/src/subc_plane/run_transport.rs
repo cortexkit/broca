@@ -71,11 +71,13 @@ impl Start {
     /// The start `entry` runs under. `None` when that can't be told: the module isn't running (one
     /// being restarted is still listed with its last start), or nothing the daemon launched.
     fn of(entry: &CatalogEntry) -> Option<Self> {
+        if !entry.is_running() {
+            return None;
+        }
         Some(Self {
             incarnation: entry.incarnation.clone()?,
             spawn: entry.spawn?,
         })
-        .filter(|_| entry.is_running())
     }
 
     fn listed(listed: &crate::provider_catalog::ProviderCatalog, provider: &str) -> Option<Self> {

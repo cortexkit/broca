@@ -425,27 +425,23 @@ async fn classify_tool_routing_outage_leaves_the_call_key_open() {
     assert_eq!(rig.provider.calls("sample"), 1);
 }
 
-/// Once an attempt has gone out the call may have cost something, so an outage while routing
-/// picks another account ends it: the same key gets the same refusal, and nothing more is sent.
+/// Once an attempt has gone out the call may have cost something. When it then breaks off with
+/// nothing recorded, the call ends: the same key gets the same refusal, which doesn't claim that
+/// nothing was spent, and nothing more is sent.
 #[tokio::test]
-async fn classify_tool_routing_outage_after_an_attempt_ends_the_call() {
+async fn classify_tool_failure_after_a_sent_attempt_ends_the_call() {
     let rig = ToolRig::new(Arc::new(Unmarked));
     let scope = stamp();
     rig.provider.script(
         "sample",
-        vec![Script::AccountError, Script::Answer(answered(Some(19)))],
+        vec![Script::Panic, Script::Answer(answered(Some(19)))],
     );
-    rig.router
-        .reselect_unreachable
-        .store(true, Ordering::SeqCst);
-    let bytes = rig.call(&scope, "outage", None).await.unwrap_err();
+    let bytes = rig.call(&scope, "broken", None).await.unwrap_err();
     let refused: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(refused["detail"]["class"], "transient", "{refused}");
     assert!(refused["detail"].get("no_spend").is_none(), "{refused}");
     assert_eq!(rig.provider.calls("sample"), 1);
-    rig.router
-        .reselect_unreachable
-        .store(false, Ordering::SeqCst);
-    assert_eq!(rig.call(&scope, "outage", None).await.unwrap_err(), bytes);
+    assert_eq!(rig.call(&scope, "broken", None).await.unwrap_err(), bytes);
     assert_eq!(rig.provider.calls("sample"), 1);
 }
 

@@ -769,7 +769,10 @@ async fn a_restart_asks_again_until_the_call_can_be_handed_back() {
                 stop.cancel();
                 for _ in 0..3 {
                     assert!(futures::poll!(&mut dispatch).is_pending());
-                    let asked = provider.next_request().await;
+                    // Not `next_request`, which waits forever for a call that isn't asked again.
+                    let asked = std::iter::from_fn(|| provider.try_frame())
+                        .find(|frame| frame.header.ty == subc_protocol::FrameType::Request)
+                        .expect("asked to hand the call back");
                     assert_eq!(reason(&asked), "runner_restart");
                     assert!(provider.reply(&asked, refusal.to_vec()));
                     assert!(futures::poll!(&mut dispatch).is_pending());
