@@ -35,7 +35,6 @@ use cortexkit_role_tool_provider::late_results::{Cursor, EntryKind, IntakeKey, L
 use crate::late_results_store::{
     Disposition, FeedPosition, LateResultsStore, RegistrationRow, RegistrationState,
 };
-use crate::registry::OpenError;
 
 mod stored;
 use stored::StoredLineage;
@@ -511,11 +510,7 @@ impl LateResultsIntake {
                     // ask for its residence, but only when one of its calls keeps a feed running.
                     Some(stored)
                         if keys.iter().any(|key| stored.needs_intake(key))
-                            && matches!(
-                                runtime.check_move(bind, false),
-                                Err(OpenError::SessionMoved { .. }
-                                    | OpenError::SessionArchived { .. })
-                            ) =>
+                            && runtime.has_left(bind) =>
                     {
                         Source::Left(stored)
                     }
