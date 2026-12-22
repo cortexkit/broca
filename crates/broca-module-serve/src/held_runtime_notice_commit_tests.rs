@@ -168,6 +168,8 @@ fn handed_back_records() -> Vec<Record> {
             batch_id: BATCH.into(),
             tool_call_id: id,
             yielded_by: Some(PROVIDER.into()),
+            display_fact: None,
+            activity_watermark_ms: None,
             unsent_intent_key: None,
             outcome: CallOutcome::Completed,
             result_digest: broca_session_store::codec::Digest([0; 32]),
