@@ -16,6 +16,8 @@ mod dropped_media_tests;
 #[path = "tests/call_yield_tests.rs"]
 mod call_yield_tests;
 
+mod program_only;
+
 struct Rig {
     identity: bool,
     declared_route: bool,

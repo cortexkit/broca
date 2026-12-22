@@ -553,19 +553,19 @@ fn convert_tool(part: &Value) -> (ToolCall, Option<ToolResult>) {
     let status = state.get("status").and_then(Value::as_str).unwrap_or("");
     let result = match status {
         "completed" => {
-            let output = state.get("output").cloned().unwrap_or(Value::Null);
-            let output = match output {
-                Value::String(text) => ToolOutput::Text { text: text.into() },
-                value => ToolOutput::Json {
-                    value: value.into(),
-                },
+            let (output, is_error) = match state.get("output").and_then(Value::as_str) {
+                Some(text) => (ToolOutput::Text { text: text.into() }, false),
+                None => (
+                    ToolOutput::error("Tool returned no model-facing content."),
+                    true,
+                ),
             };
             Some(ToolResult {
                 tool_call_id: ToolCallId(call_id.to_string()),
                 output,
                 cut: None,
                 provider_error_code: None,
-                is_error: false,
+                is_error,
             })
         }
         "error" | "failed" => Some(ToolResult {
@@ -863,6 +863,38 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn opencode1_tool_output_requires_literal_text() {
+        let literal = r#"{"structuredContent":"literal tool output"}"#;
+        let original = completed_tool_part("call-literal", "read", literal);
+        let result = super::convert_tool(&original).1.unwrap();
+        assert_eq!(result.output.model_text(), literal);
+        assert!(!result.is_error);
+
+        for output in [
+            Some(serde_json::json!({"structuredContent": "SYNTHETIC_OBJECT"})),
+            None,
+            Some(serde_json::json!(12)),
+            Some(
+                serde_json::json!({"content": [{"type": "text", "text": "SYNTHETIC_ENVELOPE"}],
+                                    "structuredContent": "X".repeat(60 * 1024)}),
+            ),
+        ] {
+            let mut part = original.clone();
+            if let Some(output) = output {
+                part["state"]["output"] = output;
+            } else {
+                part["state"].as_object_mut().unwrap().remove("output");
+            }
+            let result = super::convert_tool(&part).1.unwrap();
+            assert_eq!(
+                result.output.model_text(),
+                "Tool returned no model-facing content."
+            );
+            assert!(result.is_error);
+        }
     }
 
     #[test]

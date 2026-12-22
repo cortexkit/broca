@@ -136,10 +136,7 @@ impl RoutingTransport for ImageRouting {
         let now = now_ms() as u64;
         let result = match body["method"].as_str().unwrap() {
             "role.describe" => json!(RoleDescribe::new(
-                vec![ConsumerEntry {
-                    id: "broca.classifier".into(),
-                    priced_only: true,
-                }],
+                vec![ConsumerEntry::new("broca.classifier", true)],
                 false
             )),
             "route.select" => {

@@ -129,16 +129,11 @@ struct Router {
 
 impl Router {
     fn new(run_reports: bool, fields: bool) -> Arc<Self> {
-        let mut describe = RoleDescribe::new(
-            vec![ConsumerEntry {
-                id: "broca.classifier".into(),
-                priced_only: true,
-            }],
-            false,
-        )
-        .with_capability("report_outcomes")
-        .with_capability("observe_backoff")
-        .with_capability("observe_credential_refused");
+        let mut describe =
+            RoleDescribe::new(vec![ConsumerEntry::new("broca.classifier", true)], false)
+                .with_capability("report_outcomes")
+                .with_capability("observe_backoff")
+                .with_capability("observe_credential_refused");
         if run_reports {
             describe = describe.with_capability("report_usage_run_id");
         }

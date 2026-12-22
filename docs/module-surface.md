@@ -3287,6 +3287,18 @@ keys now preserve that recorded preparation key instead of incorrectly naming th
 dispatch intent. `run.tool_calls` already preserved it. Ordinary keys and all `run.status`
 bytes remain unchanged.
 
+With `tool_versions`, `session.subscribe` emits `tool_changed {provider, tool, expected, current}`
+for each dispatched call that its local provider refuses with `tool_major_changed` or
+`tool_schema_changed` and usable pin evidence. Each event rides the boundary of the assistant
+message that made the call and is replayed from the call's stored outcome. Repeated refusals of
+the same tool still emit one event per refused call. For a schema refusal, the runner verifies
+the tool and expected pin against what it sent and copies the refusal's expected and current
+values verbatim, whether bare schema digests or full pins. The refusal code is the signal, even
+if the digests are equal. Routed-target refusals, missing or malformed schema evidence,
+`tool_semantics_changed` refusals, and successful calls do not emit this event. The call's error
+result still reaches the model, subject to the usual post-tool hooks. The runner neither retries
+the call nor fetches a catalog in response to the refusal.
+
 Broca sends a top-level `step: {message_id, index, earlier, done}` on a model
 message's `tool.call` requests to providers. `message_id` identifies the recorded
 assistant message. Broca uses a stable digest if the id does not fit the

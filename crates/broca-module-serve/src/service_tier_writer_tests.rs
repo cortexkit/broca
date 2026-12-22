@@ -1115,7 +1115,7 @@ async fn service_tier_writer_admits_maps_refuses_and_describes_through_serve() {
         "an idle send with no tier starts at standard, not the preceding run's fast tier"
     );
     let before = http.requests.lock().unwrap().len();
-    for tier in ["future-tier", "priority", "flex"] {
+    for tier in ["future-tier", "priority", "flex", "spot"] {
         let refusal = rig.send(tier, Some(tier)).await;
         assert_eq!(refusal.header.ty, subc_protocol::FrameType::Error);
         let value = tier_reply(&refusal);

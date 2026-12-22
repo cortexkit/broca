@@ -484,7 +484,7 @@ fn tool(
             let text = error["message"]
                 .as_str()
                 .or_else(|| error.as_str())
-                .map_or_else(|| error.to_string(), str::to_owned);
+                .unwrap_or("Tool returned no model-facing content.");
             (ToolOutput::error(text), true)
         }
         _ => {

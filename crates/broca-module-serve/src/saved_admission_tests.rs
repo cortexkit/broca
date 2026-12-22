@@ -195,7 +195,7 @@ impl BudgetOwner for Owner {
     ) -> BudgetReply {
         let refuse = self.refuse_steps.load(SeqCst) && request.request_id.contains(":step-");
         self.verdicts.lock().unwrap().push(request);
-        BudgetReply::Answer(if refuse {
+        BudgetReply::answer(if refuse {
             Verdict::Refuse {
                 limit: SpendLimit::new(Scope::Overall, Period::Day, 2, 1, NOW + 60_000),
             }

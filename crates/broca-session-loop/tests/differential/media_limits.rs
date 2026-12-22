@@ -44,7 +44,7 @@ impl BudgetOwner for SpendRender {
     ) -> BudgetReply {
         assert!(self.failed.load(Ordering::SeqCst));
         self.requests.lock().unwrap().push(request);
-        BudgetReply::Answer(Verdict::allow_with_hold(MEDIA_HOLD, harness_now() + 60_000))
+        BudgetReply::answer(Verdict::allow_with_hold(MEDIA_HOLD, harness_now() + 60_000))
     }
 
     async fn release(&self, _: &str, _: String) -> bool {

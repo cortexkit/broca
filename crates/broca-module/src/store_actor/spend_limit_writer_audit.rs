@@ -1,13 +1,13 @@
 use super::*;
 
 fn held() -> BudgetReply {
-    answer(Verdict::allow_with_hold("example-hold", RESET + 600_000))
+    BudgetReply::answer(Verdict::allow_with_hold("example-hold", RESET + 600_000))
 }
 fn unlimited() -> BudgetReply {
-    answer(Verdict::allow())
+    BudgetReply::answer(Verdict::allow())
 }
 fn refused() -> BudgetReply {
-    answer(Verdict::Refuse { limit: limit(20) })
+    BudgetReply::answer(Verdict::Refuse { limit: limit(20) })
 }
 
 async fn cut_at(fixture: &mut Fixture, before: impl Fn(&Record) -> bool, tail: Vec<Record>) {

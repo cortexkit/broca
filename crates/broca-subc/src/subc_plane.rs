@@ -67,6 +67,7 @@ pub(crate) use scope_reading::followed_scope_selector;
 use scope_reading::{describe_either_owner, followable_later_epoch, read_describe, EPOCH_MOVED};
 mod scoped_management;
 pub use scoped_management::{ScopedManagementRoute, ScopedRouteOpenError};
+mod tool_refusals;
 mod tool_routes;
 
 #[cfg(all(feature = "test-route-close", not(debug_assertions)))]
@@ -714,22 +715,27 @@ enum SendAttempt {
 struct DispatchedReply {
     result: Result<serde_json::Value, ConnError>,
     signals: broca_core::tool_plane::DispatchSignals,
+    schema_pin: Option<Box<str>>,
 }
 
 impl SendAttempt {
     fn approved_reply(
         reply: Result<serde_json::Value, crate::connection::ApprovedCallError>,
         signals: broca_core::tool_plane::DispatchSignals,
+        schema_pin: Option<String>,
     ) -> Self {
+        let schema_pin = schema_pin.map(String::into_boxed_str);
         match reply {
             Ok(reply) => Self::Reply(DispatchedReply {
                 result: Ok(reply),
                 signals,
+                schema_pin,
             }),
             Err(crate::connection::ApprovedCallError::AfterPush(error)) => {
                 Self::Reply(DispatchedReply {
                     result: Err(error),
                     signals,
+                    schema_pin,
                 })
             }
             // Closed or replaced route handles keep the reopen-and-retry path:
@@ -742,6 +748,7 @@ impl SendAttempt {
             )) => Self::Reply(DispatchedReply {
                 result: Err(error),
                 signals,
+                schema_pin,
             }),
             Err(crate::connection::ApprovedCallError::BeforePush(error)) => Self::NotSent {
                 reason: error.to_string(),
@@ -1389,6 +1396,7 @@ impl SubcToolPlane {
                     )
                     .await,
                 args.signals,
+                schema_pin,
             )
         } else {
             // After every route-open, permit and stale-route wait: a run cancelled or stopped
@@ -1426,7 +1434,7 @@ impl SubcToolPlane {
                     reason: "dispatch_stopped_before_send".into(),
                 };
             }
-            SendAttempt::approved_reply(reply, signals)
+            SendAttempt::approved_reply(reply, signals, schema_pin)
         }
     }
 
@@ -2091,7 +2099,11 @@ impl SubcToolPlane {
         let routed_default = self.routed_default(ctx, &call.tool_call_id);
         let default = routed_default.as_deref().unwrap_or(module_id);
         match outcome.result {
-            Ok(raw) => {
+            Ok(mut raw) => {
+                // Only programs consume structuredContent. Remove it before sizing the model reply.
+                if let Some(fields) = raw.as_object_mut() {
+                    fields.remove("structuredContent");
+                }
                 let content_v1 = self.frozen_tool_is_content_v1(ctx, default, &call.tool_name);
                 let late_results = self.frozen_contract(ctx, default).late_results;
                 let negotiated = sent_on.reads_tool_result && content_v1;
@@ -2275,13 +2287,20 @@ impl SubcToolPlane {
                                 .map_err(|error| error.to_string())
                         })
                         .unwrap_or_else(|reason| {
-                            (
+                            let error = if raw
+                                .get("content")
+                                .and_then(serde_json::Value::as_array)
+                                .is_none_or(|a| a.is_empty())
+                                || decoded.as_ref().is_some_and(Result::is_err)
+                            {
+                                crate::content_v1::no_model_content(&call.tool_call_id)
+                            } else {
                                 broca_core::tool_results::live_outcome_unknown_result(
                                     &call.tool_call_id,
                                     &format!("malformed tool-result/v1 tool reply: {reason}"),
-                                ),
-                                None,
-                            )
+                                )
+                            };
+                            (error, None)
                         });
                     let captures = capture_input
                         .filter(|_| ctx.media_capture.is_some())
@@ -2290,17 +2309,8 @@ impl SubcToolPlane {
                             tool_capture::content_v1_captures(&mut result, input)
                         });
                     (result, captures)
-                } else if let Some(bounded) =
-                    crate::content_v1::cut_legacy_result(&call.tool_call_id, &raw)
-                {
-                    (bounded, Vec::new())
-                } else if ctx.media_capture.is_some() {
-                    map_call_tool_result(&call.tool_call_id, &raw)
                 } else {
-                    (
-                        map_legacy_call_tool_result(&call.tool_call_id, &raw),
-                        Vec::new(),
-                    )
+                    legacy::map(&call.tool_call_id, raw, ctx.media_capture.is_some())
                 };
                 let result = tool_capture::capture(ctx, result, captures).await;
                 crate::tool_result_diagnostics::observe_inline_result(
@@ -2433,26 +2443,14 @@ impl SubcToolPlane {
                     .lock()
                     .unwrap()
                     .insert(&ctx.batch_id, fence_key, result.clone());
-                // A new major is recorded by code and detail, so the call's outcome names the
-                // pin it carried and the provider's current one.
-                use cortexkit_role_tool_provider::errors::{
-                    TOOL_MAJOR_CHANGED, TOOL_SCHEMA_CHANGED,
-                };
-                if msg.code() == TOOL_MAJOR_CHANGED || (routed && msg.code() == TOOL_SCHEMA_CHANGED)
-                {
-                    let mut detail =
-                        broca_core::tool_plane::refusal_detail(module_id, msg.provider_detail());
-                    if routed {
-                        // Refreshing the default provider cannot repair a remote schema refusal.
-                        detail["routed_target"] = serde_json::Value::Bool(true);
-                    }
-                    return DispatchResult::Refused {
-                        result,
-                        code: msg.code().to_owned(),
-                        detail,
-                    };
-                }
-                DispatchResult::Completed(result)
+                tool_refusals::terminal(
+                    &msg,
+                    module_id,
+                    routed,
+                    &call.tool_name,
+                    outcome.schema_pin.as_deref(),
+                    result,
+                )
             }
             Err(ConnError::StaleRouteHandle(_)) => {
                 // This can only be the replacement route after the first stale-route retry.
@@ -4804,6 +4802,7 @@ fn warm_bind_backoff(attempt: u32) -> Duration {
     Duration::from_millis((BASE_MS << exp).min(CAP_MS))
 }
 
+mod legacy;
 mod tool_capture;
 
 /// Classify without storage I/O; dispatch captures the returned blobs before fencing.
@@ -4814,7 +4813,7 @@ fn map_call_tool_result(
     tool_capture::classify(id, raw)
 }
 
-// Keep non-media replies unchanged, including structuredContent and malformed replies.
+// The legacy adapter accepts an explicit empty array, but never substitutes program data.
 pub(crate) fn map_legacy_call_tool_result(id: &ToolCallId, raw: &serde_json::Value) -> ToolResult {
     map_text_call_tool_result(id, raw, legacy_non_text_tool_content_placeholder)
 }
@@ -4872,30 +4871,11 @@ fn map_text_call_tool_result(
         })
         .unwrap_or_default();
 
-    // A reply with none of the three CallToolResult fields is not a result at all (a live
-    // case was a tool answering `{"result": {...}}`). Mapping it to an empty success would
-    // tell the model the tool ran and returned nothing, so it could not tell a failed call
-    // from a legitimately empty one. Surface it as an error that quotes what came back.
-    // `content: []` is deliberately not caught here: a tool may legitimately return nothing.
-    if raw.get("content").is_none()
-        && raw.get("structuredContent").is_none()
-        && raw.get("isError").is_none()
-    {
-        return broca_core::tool_results::live_outcome_unknown_result(
-            id,
-            &malformed_tool_reply_message(raw),
-        );
+    if !crate::content_v1::legacy_content_valid(raw) {
+        return crate::content_v1::no_model_content(id);
     }
-
     let output = if is_error {
         ToolOutput::error(text)
-    } else if content.is_none_or(Vec::is_empty) {
-        match raw.get("structuredContent") {
-            Some(value) => ToolOutput::Json {
-                value: value.clone().into(),
-            },
-            None => ToolOutput::Text { text: text.into() },
-        }
     } else {
         ToolOutput::Text { text: text.into() }
     };
@@ -4906,33 +4886,6 @@ fn map_text_call_tool_result(
         provider_error_code: None,
         is_error,
     }
-}
-
-/// Upper bound, in bytes, on the raw reply quoted back to the model when a tool reply is not
-/// CallToolResult-shaped. Enough to show what the tool actually sent without letting one
-/// oversized malformed reply flood the prompt.
-const MALFORMED_TOOL_REPLY_QUOTE_MAX_BYTES: usize = 2048;
-
-fn malformed_tool_reply_message(raw: &serde_json::Value) -> String {
-    let compact = serde_json::to_string(raw).unwrap_or_default();
-    let quoted = if compact.len() > MALFORMED_TOOL_REPLY_QUOTE_MAX_BYTES {
-        // Cut on a char boundary so the quote stays valid UTF-8.
-        let mut end = MALFORMED_TOOL_REPLY_QUOTE_MAX_BYTES;
-        while !compact.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!(
-            "{}… [truncated: {} of {} bytes shown]",
-            &compact[..end],
-            end,
-            compact.len()
-        )
-    } else {
-        compact
-    };
-    format!(
-        "tool reply carried none of `content`, `structuredContent` or `isError`, so it is not a valid tool result; raw reply: {quoted}"
-    )
 }
 
 fn non_text_tool_content_placeholder(block: &serde_json::Value) -> String {

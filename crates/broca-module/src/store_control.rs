@@ -1032,8 +1032,8 @@ impl StoreControl {
         }
     }
 
-    /// A `tool_changed` event for a call its provider refused because it now serves another
-    /// major of the tool: the provider and both pins, as the outcome recorded them from the
+    /// A `tool_changed` event for a call its provider refused because its major or schema
+    /// changed: the provider and both pins, as the outcome recorded them from the
     /// refusal ([`broca_core::tool_plane::refusal_detail`]). It rides a boundary of the
     /// assistant message that made the call, as the call's lifecycle events do.
     fn tool_changed(
@@ -1042,9 +1042,9 @@ impl StoreControl {
         live: bool,
         units: &mut Units<'_>,
     ) {
-        if outcome.reason.as_deref()
-            != Some(cortexkit_role_tool_provider::errors::TOOL_MAJOR_CHANGED)
-        {
+        use cortexkit_role_tool_provider::errors::{TOOL_MAJOR_CHANGED, TOOL_SCHEMA_CHANGED};
+        let reason = outcome.reason.as_deref();
+        if !matches!(reason, Some(TOOL_MAJOR_CHANGED | TOOL_SCHEMA_CHANGED)) {
             return;
         }
         let detail = outcome.detail.as_ref().map(|detail| detail.parse());
@@ -1060,7 +1060,7 @@ impl StoreControl {
             Ok((mid, event)) => units.boundary(mid, event),
             // Log at publication, not when seeding or replaying the projection from history.
             // The dispatched provider comes from the intent, never the refusal detail.
-            Err(member) if live => tracing::warn!(
+            Err(member) if live && reason == Some(TOOL_MAJOR_CHANGED) => tracing::warn!(
                 target: "broca.store_control",
                 tool_call_id = %outcome.tool_call_id.0,
                 dispatched_provider = self.calls.get(&outcome.tool_call_id)

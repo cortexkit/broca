@@ -158,13 +158,13 @@ mod spending {
             if self.unavailable {
                 BudgetReply::Unavailable
             } else if refused {
-                BudgetReply::Answer(Verdict::Refuse {
+                BudgetReply::answer(Verdict::Refuse {
                     limit: SpendLimit::new(Scope::Overall, Period::Day, 2, 1, NOW + 60_000),
                 })
             } else if self.unlimited {
-                BudgetReply::Answer(Verdict::allow())
+                BudgetReply::answer(Verdict::allow())
             } else {
-                BudgetReply::Answer(Verdict::allow_with_hold(HOLD, NOW + 60_000))
+                BudgetReply::answer(Verdict::allow_with_hold(HOLD, NOW + 60_000))
             }
         }
 
@@ -2030,7 +2030,7 @@ async fn audit_attribution(
     owner.await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
     assert!(
-        matches!(answer, BudgetReply::Answer(Verdict::Allow { .. })),
+        matches!(answer, BudgetReply::Answer(verdict) if matches!(*verdict, Verdict::Allow { .. })),
         "the owner must still check overall/sign-in limits"
     );
     let requests = exchanges.lock().unwrap();

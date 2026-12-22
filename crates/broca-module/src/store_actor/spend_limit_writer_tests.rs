@@ -66,7 +66,7 @@ impl BudgetOwner for Budget {
                 .lock()
                 .unwrap()
                 .pop_front()
-                .unwrap_or_else(|| answer(Verdict::allow()));
+                .unwrap_or_else(|| BudgetReply::answer(Verdict::allow()));
         }
         let gate = self.verdict_gate.lock().unwrap().take();
         if let Some(gate) = gate {
@@ -569,13 +569,14 @@ impl Fixture {
     }
 }
 
-fn answer(verdict: Verdict) -> BudgetReply {
-    BudgetReply::Answer(verdict)
-}
-
 #[tokio::test]
 async fn spend_limit_writer_rechecks_on_interval_and_reset_without_changing_request_bytes() {
-    let mut baseline = Fixture::new("no-pause", Lane::Api, vec![answer(Verdict::allow())]).await;
+    let mut baseline = Fixture::new(
+        "no-pause",
+        Lane::Api,
+        vec![BudgetReply::answer(Verdict::allow())],
+    )
+    .await;
     baseline.start().await;
 
     let vectors: Value = serde_json::from_str(
@@ -592,15 +593,15 @@ async fn spend_limit_writer_rechecks_on_interval_and_reset_without_changing_requ
         "pending-card",
         Lane::Api,
         vec![
-            answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
-            answer(Verdict::Pending {
+            BudgetReply::answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
+            BudgetReply::answer(Verdict::Pending {
                 limit: first_detail.limit.clone(),
                 card_id: first_detail.card_id.clone().unwrap(),
             }),
-            answer(Verdict::Refuse {
+            BudgetReply::answer(Verdict::Refuse {
                 limit: changed_limit.clone(),
             }),
-            answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
+            BudgetReply::answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
         ],
     )
     .await;
@@ -690,8 +691,12 @@ async fn spend_limit_writer_rechecks_on_interval_and_reset_without_changing_requ
 
 #[tokio::test]
 async fn spend_limit_writer_admission_starts_without_an_account_and_refreezes_on_offer() {
-    let mut fixture =
-        Fixture::new("admission", Lane::Admission, vec![answer(Verdict::allow())]).await;
+    let mut fixture = Fixture::new(
+        "admission",
+        Lane::Admission,
+        vec![BudgetReply::answer(Verdict::allow())],
+    )
+    .await;
     fixture.start().await;
     assert_eq!(fixture.count_sends(), 0);
     let sample = fixture.sample("admission").await;
@@ -724,8 +729,8 @@ async fn spend_limit_writer_continuation_rebuilds_its_quota_question_after_reope
         "continuation",
         Lane::Continuation,
         vec![
-            answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
-            answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
+            BudgetReply::answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
+            BudgetReply::answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
         ],
     )
     .await;
@@ -737,7 +742,7 @@ async fn spend_limit_writer_continuation_rebuilds_its_quota_question_after_reope
         .release_lookups
         .lock()
         .unwrap()
-        .push_back(answer(Verdict::allow_with_hold(
+        .push_back(BudgetReply::answer(Verdict::allow_with_hold(
             "example-hold",
             RESET + 600_000,
         )));
@@ -782,8 +787,8 @@ async fn spend_limit_writer_outage_holds_a_definite_pause_but_removal_releases_i
         "removed",
         Lane::Api,
         vec![
-            answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
-            answer(Verdict::Refuse { limit: limit(20) }),
+            BudgetReply::answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
+            BudgetReply::answer(Verdict::Refuse { limit: limit(20) }),
             BudgetReply::Unavailable,
             BudgetReply::Unavailable,
             BudgetReply::Removed,
@@ -959,8 +964,8 @@ async fn spend_limit_writer_cancels_the_paused_run_without_another_verdict() {
         "cancel",
         Lane::Api,
         vec![
-            answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
-            answer(Verdict::Refuse { limit: limit(20) }),
+            BudgetReply::answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
+            BudgetReply::answer(Verdict::Refuse { limit: limit(20) }),
         ],
     )
     .await;

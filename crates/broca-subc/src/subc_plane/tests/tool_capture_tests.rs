@@ -326,10 +326,9 @@ async fn over_store_maximum_is_a_marker_and_publishes_nothing() {
     assert!(held(&ctx, &held_media).is_empty());
 }
 
-/// A legacy reply counts its whole JSON body, including media data, and is cut as text before
-/// media capture can restore anything from the original body.
+/// The text budget must not turn a large image into a serialized JSON fragment.
 #[tokio::test]
-async fn an_oversized_legacy_reply_is_cut_before_capture() {
+async fn legacy_media_does_not_consume_the_text_limit() {
     let (ctx, held_media) = capture_ctx("legacy-too-large");
     let mut bytes = png();
     bytes.resize(70_000, 0);
@@ -339,17 +338,8 @@ async fn an_oversized_legacy_reply_is_cut_before_capture() {
     )
     .await;
     assert!(!result.is_error);
-    let ToolOutput::Text { text } = &result.output else {
-        panic!("an oversized legacy reply must be cut as text: {result:?}")
-    };
-    let cut = result.cut.expect("the body exceeded the byte limit");
-    assert_eq!(cut.lines_omitted, 0);
-    let note = format!(
-        "\n{}",
-        cortexkit_role_llm_runner::tool_result_limit::cut_note(&cut)
-    );
-    let kept = text.strip_suffix(&note).unwrap();
-    assert_eq!(kept.len(), 51_200);
-    assert!(kept.starts_with(r#"{"content":[{"data":""#));
-    assert!(held(&ctx, &held_media).is_empty());
+    assert!(result.cut.is_none());
+    let media = reference(&parts(&result)[0]);
+    assert_eq!(held(&ctx, &held_media), vec![media.clone()]);
+    assert_round_trip(&result);
 }

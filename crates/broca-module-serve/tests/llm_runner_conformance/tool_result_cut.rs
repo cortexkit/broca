@@ -3,12 +3,18 @@
 use super::{Capability, CaseOutcome, Value};
 use cortexkit_role_llm_runner_conformance::ToolResultCutObservation;
 
-const CUT_CASES: [&str; 5] = [
+const CUT_CASES: [&str; 11] = [
     "tool_result_cut_over_bytes",
     "tool_result_cut_note_starts_its_line",
     "tool_result_cut_over_lines",
     "tool_result_cut_error_keeps_code",
     "tool_result_cut_refusal",
+    "tool_result_cut_program_data_short",
+    "tool_result_cut_program_data_bytes",
+    "tool_result_cut_program_data_lines",
+    "tool_result_cut_program_data_error",
+    "tool_result_cut_program_data_empty",
+    "tool_result_cut_program_data_invalid",
 ];
 
 /// The kit checks this case's note part as stored on its own. Model Runner stores a cut result
@@ -32,6 +38,7 @@ pub(super) fn cut_session(session: &str) -> bool {
 pub(super) fn legacy_reply(session: &str) -> bool {
     CUT_CASES[..3]
         .iter()
+        .chain(&CUT_CASES[5..])
         .any(|case| is_session_for(session, case))
 }
 

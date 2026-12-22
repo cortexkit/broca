@@ -4973,6 +4973,20 @@ impl LlmRunnerSubject for BrocaSubject {
         Ok(false)
     }
 
+    fn model_reports_tool_result_status(&self) -> bool {
+        // The scripted Chat endpoint receives text and a call ID, not an error flag.
+        false
+    }
+
+    fn stored_tool_result_is_error(&self, message: &Value, id: &str) -> Option<bool> {
+        let mut results = message["content"].as_array()?.iter().filter(|block| {
+            block["tool_call_id"].as_str() == Some(id) && block.get("output").is_some()
+        });
+        let status = results.next()?["is_error"].as_bool()?;
+        assert!(results.next().is_none(), "duplicate stored tool result");
+        Some(status)
+    }
+
     fn cut_tool_result(
         &self,
         message: &Value,
@@ -6077,7 +6091,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 165);
+    assert_eq!(cases.len(), 171);
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
         for outcome in [

@@ -705,15 +705,24 @@ async fn answered(
             yielded_by: Some(carrier),
             ..routed_result(plan, call, call_key, result).await
         },
-        // The refusal's code is the outcome's reason unless a post-tool hook gave one.
         DispatchResult::Refused {
             result,
             code,
             detail,
         } => {
-            let resolved = routed_result(plan, call, call_key, result).await;
+            let mut resolved = routed_result(plan, call, call_key, result).await;
+            // A validated local schema refusal is projected from the outcome's code, even when
+            // a required hook withholds its result. The hook's trace and result stay intact.
+            let local_schema_change = code
+                == cortexkit_role_tool_provider::errors::TOOL_SCHEMA_CHANGED
+                && detail["routed_target"] != true;
+            if resolved.reason.is_none()
+                || (local_schema_change
+                    && resolved.reason.as_deref() == Some("post_tool_unavailable"))
+            {
+                resolved.reason = Some(code);
+            }
             Resolved {
-                reason: resolved.reason.clone().or(Some(code)),
                 detail: Some(detail),
                 ..resolved
             }

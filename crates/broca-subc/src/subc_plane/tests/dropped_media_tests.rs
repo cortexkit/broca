@@ -316,11 +316,7 @@ async fn tool_result_v1_empty_content_is_a_named_terminal_error_once() {
         assert_eq!(code.as_deref(), Some("outcome_unknown"));
         assert!(message.contains("may have run"), "{message}");
         assert!(
-            message.contains("malformed tool-result/v1 tool reply"),
-            "{message}"
-        );
-        assert!(
-            message.contains("content: must contain at least one part"),
+            message.contains("Tool returned no model-facing content."),
             "{message}"
         );
     }

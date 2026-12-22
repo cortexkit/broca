@@ -479,6 +479,46 @@ fn opencode2_calls_keep_their_runner_keys_and_results_follow_as_a_tool_message()
 }
 
 #[test]
+fn opencode2_tool_errors_render_only_visible_strings() {
+    let literal = r#"{"structuredContent":"literal tool error"}"#;
+    let missing = "Tool returned no model-facing content.";
+    for (error, expected) in [
+        (Some(json!(literal)), literal),
+        (
+            Some(json!({"message": literal, "structuredContent": "X".repeat(60 * 1024)})),
+            literal,
+        ),
+        (
+            Some(json!({"message": 404, "structuredContent": "SYNTHETIC_BAD_MESSAGE"})),
+            missing,
+        ),
+        (None, missing),
+        (
+            Some(
+                json!({"content": [{"type": "text", "text": "SYNTHETIC_ENVELOPE"}],
+                      "structuredContent": "X".repeat(60 * 1024)}),
+            ),
+            missing,
+        ),
+    ] {
+        let mut state = json!({"status": "error", "input": {}});
+        if let Some(error) = error {
+            state["error"] = error;
+        }
+        let history = oc2(json!([
+            {"id": "a", "type": "assistant", "time": {"created": 1},
+             "content": [{"type": "tool", "id": "c", "name": "t", "state": state}]}
+        ]))
+        .unwrap();
+        let ContentBlock::ToolResult(result) = &history.messages[1].message.content[0] else {
+            panic!("a tool result");
+        };
+        assert_eq!(result.output.model_text(), expected);
+        assert!(result.is_error);
+    }
+}
+
+#[test]
 fn a_reused_call_id_is_made_unique_and_its_result_renamed_but_its_key_kept() {
     let history = opencode2::read(&fixture("opencode2/export.json"), &mut accept).unwrap();
     let again = &history.messages[6];

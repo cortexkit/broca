@@ -84,9 +84,7 @@ pub(crate) fn json_dump_output_text_bytes(
                 ToolOutputPart::Media { .. } => None,
             }),
         ),
-        // A legacy reply's structuredContent field renders as JSON when no content text exists.
-        // Its object/array value needs only a byte count, not a second parse. Negotiated
-        // tool-result/v1 normalization omits this program-only field.
+        // Already stored typed JSON results still need diagnostics on replay.
         ToolOutput::Json { value } if value.is_object() || value.is_array() => {
             let bytes = value.text().len();
             (bytes >= 200).then_some(bytes)
@@ -140,7 +138,9 @@ pub(crate) fn map_content_v1_intake(
             STANDARD.decode(&image.data).map_err(MapError::ImageData)?;
         }
     }
-    let mut bounded = reply.clone();
+    let mut bounded = result::ToolResult::new(tool_result_limit::project(reply).to_vec());
+    bounded.is_error = reply.is_error;
+    bounded.error_code = reply.error_code.clone();
     if let Some(cut) = tool_result_limit::cut(&mut bounded) {
         // Unknown parts count as canonical JSON and stay whole when they fit. Make them
         // text only after measuring and cutting, so media capture won't mistake their data
@@ -157,26 +157,34 @@ pub(crate) fn map_content_v1_intake(
         mapped.provider_error_code = bounded.error_code;
         return Ok((mapped, Some(raw)));
     }
-    let raw = serde_json::to_value(reply).expect("tool results serialize as JSON");
+    let raw = serde_json::to_value(&bounded).expect("tool results serialize as JSON");
     Ok((
         crate::subc_plane::map_legacy_call_tool_result(id, &raw),
         Some(raw),
     ))
 }
 
-/// Maps a cut legacy body as canonical JSON text (or the original string), not as a
-/// negotiated result inferred from the body's members.
-pub(crate) fn cut_legacy_result(id: &ToolCallId, raw: &Value) -> Option<ToolResult> {
-    let (mut reply, cut) = tool_result_limit::cut_legacy(raw)?;
-    reply.is_error = raw.get("isError").and_then(Value::as_bool);
-    let mut mapped = result_from_cut(id, &reply, cut);
-    if mapped.is_error {
-        mapped.provider_error_code = raw
-            .get("errorCode")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-    }
-    Some(mapped)
+pub(crate) fn no_model_content(id: &ToolCallId) -> ToolResult {
+    broca_core::tool_results::live_outcome_unknown_result(
+        id,
+        tool_result_limit::NO_MODEL_FACING_CONTENT.trim_end_matches('.'),
+    )
+}
+
+pub(crate) fn legacy_content_valid(raw: &Value) -> bool {
+    raw.get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks
+                .iter()
+                .all(|block| match block.get("type").and_then(Value::as_str) {
+                    Some("text") | None => {
+                        block.get("text").is_some_and(Value::is_string)
+                            || block.get("kind").is_some_and(Value::is_string)
+                    }
+                    Some(kind) => !kind.is_empty(),
+                })
+        })
 }
 
 fn result_from_cut(id: &ToolCallId, reply: &result::ToolResult, cut: ResultCut) -> ToolResult {
@@ -293,8 +301,12 @@ pub(crate) mod tests {
         assert_eq!(stored.provider_error_code.as_deref(), Some("script_failed"));
         assert_eq!(stored.cut, Some(ResultCut::new(2, 12)));
         let raw = capture_input.unwrap();
+        assert!(raw.get("structuredContent").is_none());
         assert_eq!(
-            raw["structuredContent"]["ignored"].as_str().unwrap().len(),
+            reply.structured_content.as_ref().unwrap()["ignored"]
+                .as_str()
+                .unwrap()
+                .len(),
             65_537
         );
         assert_eq!(raw["content"][1]["text"], r#"{"type":"future","value":1}"#);
@@ -419,7 +431,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn cut_legacy_measures_a_result_shaped_object_as_canonical_json() {
+    fn legacy_measures_only_visible_text() {
         let id = ToolCallId("cut".into());
         let raw = json!({"content":[{"type":"text","text":"ok"}],
             "structuredContent":{"long":"x".repeat(51_200)}});
@@ -429,11 +441,10 @@ pub(crate) mod tests {
                 .cut
                 .is_none()
         );
-        let stored = cut_legacy_result(&id, &raw).unwrap();
-        assert_eq!(stored.cut.unwrap().lines_omitted, 0);
-        assert!(stored.output.model_text().starts_with(
-            r#"{"content":[{"text":"ok","type":"text"}],"structuredContent":{"long":""#
-        ));
+        assert!(tool_result_limit::cut_legacy_envelope(&raw, None).is_none());
+        let visible = result::legacy_envelope_model_content(&raw);
+        assert_eq!((visible.bytes(), visible.lines()), (2, 1));
+        assert_eq!(visible.text_parts().unwrap().collect::<String>(), "ok");
     }
 
     #[test]
@@ -656,10 +667,8 @@ pub(crate) mod tests {
         );
         let legacy =
             crate::subc_plane::map_legacy_call_tool_result(&ToolCallId("legacy".into()), &raw);
-        assert_eq!(
-            json_dump_output_text_bytes("search", &legacy.output),
-            Some(211)
-        );
+        assert_eq!(json_dump_output_text_bytes("search", &legacy.output), None);
+        assert!(legacy.output.model_text().is_empty());
         assert_eq!(
             json_dump_output_text_bytes("read_json", &legacy.output),
             None

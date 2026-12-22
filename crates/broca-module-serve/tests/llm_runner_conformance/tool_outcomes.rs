@@ -40,6 +40,9 @@ pub(super) async fn answer(
     stop: &ModuleStopHandle,
 ) -> HandlerOutcome {
     match outcome {
+        ScriptedToolOutcome::LegacyErrorResult { body } => {
+            HandlerOutcome::Response(serde_json::to_vec(&body).unwrap())
+        }
         ScriptedToolOutcome::ProviderError { message } => HandlerOutcome::Error {
             code: PROVIDER_ERROR.into(),
             message,

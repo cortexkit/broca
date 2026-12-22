@@ -100,7 +100,7 @@ async fn approved_setup_failures_are_not_sent() {
             .await;
         assert!(
             matches!(
-                SendAttempt::approved_reply(result, Default::default()),
+                SendAttempt::approved_reply(result, Default::default(), None),
                 SendAttempt::NotSent { .. }
             ),
             "{setup} failed before enqueue and must be recorded not-sent"

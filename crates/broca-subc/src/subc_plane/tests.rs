@@ -1566,7 +1566,7 @@ fn mixed_tool_content_preserves_text_and_appends_media_notice() {
 }
 
 #[test]
-fn structured_content_only_maps_to_json() {
+fn structured_content_only_has_no_model_payload() {
     let structured = serde_json::json!({"temperature": 12, "unit": "C"});
     let raw = serde_json::json!({
         "structuredContent": structured.clone(),
@@ -1574,12 +1574,10 @@ fn structured_content_only_maps_to_json() {
     });
 
     let result = uncaptured_result(&ToolCallId("t1".into()), &raw);
-    assert!(!result.is_error);
+    assert!(result.is_error);
     assert_eq!(
-        result.output,
-        ToolOutput::Json {
-            value: structured.into()
-        }
+        result,
+        crate::content_v1::no_model_content(&ToolCallId("t1".into()))
     );
 }
 
@@ -1618,7 +1616,7 @@ fn error_with_non_text_content_keeps_error_and_media_notice() {
 }
 
 #[test]
-fn reply_without_content_structured_content_or_is_error_is_an_error_quoting_raw_reply() {
+fn malformed_tool_envelope_is_not_quoted() {
     let raw = serde_json::json!({
         "result": { "hits": ["a", "b"] }
     });
@@ -1629,15 +1627,8 @@ fn reply_without_content_structured_content_or_is_error_is_an_error_quoting_raw_
         panic!("expected an error output, got {:?}", result.output);
     };
     assert_eq!(code.as_deref(), Some("outcome_unknown"));
-    assert!(
-        message.contains("none of `content`, `structuredContent` or `isError`"),
-        "{message}"
-    );
-    assert!(
-        message
-            .ends_with(r#"raw reply: {"result":{"hits":["a","b"]}}. Check before trying again."#),
-        "{message}"
-    );
+    assert!(message.contains("Tool returned no model-facing content."));
+    assert!(!message.contains("hits"));
 }
 
 #[test]
@@ -1655,44 +1646,25 @@ fn empty_content_array_stays_an_empty_success() {
 }
 
 #[test]
-fn structured_content_alone_without_is_error_still_maps_to_json() {
+fn structured_content_alone_without_is_error_is_not_a_payload() {
     let structured = serde_json::json!({"answer": 42});
     let raw = serde_json::json!({ "structuredContent": structured.clone() });
 
     let result = uncaptured_result(&ToolCallId("t1".into()), &raw);
-    assert!(!result.is_error);
+    assert!(result.is_error);
     assert_eq!(
-        result.output,
-        ToolOutput::Json {
-            value: structured.into()
-        }
+        result,
+        crate::content_v1::no_model_content(&ToolCallId("t1".into()))
     );
 }
 
 #[test]
-fn malformed_reply_quote_is_truncated_to_the_bound() {
-    // Multi-byte characters make the byte bound land mid-character, so this also
-    // proves the cut backs off to a char boundary instead of panicking.
-    let raw =
-        serde_json::json!({ "result": "é".repeat(10 * MALFORMED_TOOL_REPLY_QUOTE_MAX_BYTES) });
-    let full_len = serde_json::to_string(&raw).unwrap().len();
-
-    let result = uncaptured_result(&ToolCallId("t1".into()), &raw);
-    assert!(result.is_error);
-    let ToolOutput::Error { message, .. } = result.output else {
-        panic!("expected an error output");
-    };
-    let quoted = message.split_once("raw reply: ").unwrap().1;
-    let (body, marker) = quoted.split_once('…').unwrap();
-    assert!(body.len() <= MALFORMED_TOOL_REPLY_QUOTE_MAX_BYTES);
-    assert!(body.len() > MALFORMED_TOOL_REPLY_QUOTE_MAX_BYTES - 4);
-    assert!(body.starts_with(r#"{"result":"éé"#));
+fn malformed_reply_size_does_not_change_the_error() {
+    let id = ToolCallId("t1".into());
+    let raw = serde_json::json!({"result":"é".repeat(60_000)});
     assert_eq!(
-        marker,
-        format!(
-            " [truncated: {} of {full_len} bytes shown]. Check before trying again.",
-            body.len()
-        )
+        uncaptured_result(&id, &raw),
+        crate::content_v1::no_model_content(&id)
     );
 }
 

@@ -200,7 +200,7 @@ async fn bounded_verdict(
     match tokio::time::timeout_at(deadline, call).await {
         Ok(Ok(answer)) => {
             outage(state, true, "");
-            BudgetReply::Answer(answer)
+            BudgetReply::answer(answer)
         }
         Ok(Err(Unanswered::Removed)) => {
             if question == Question::Dispatch {
@@ -435,7 +435,7 @@ mod tests {
             .await;
             assert!(matches!(
                 reply,
-                BudgetReply::Answer(wire::Verdict::Allow { .. })
+                BudgetReply::Answer(verdict) if matches!(*verdict, wire::Verdict::Allow { .. })
             ));
         }
         bounded_verdict(

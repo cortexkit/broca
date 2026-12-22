@@ -72,11 +72,8 @@ impl BudgetOwner for Owner {
             tokio::time::sleep(delay).await;
         }
         if matches!(
-            reply,
-            BudgetReply::Answer(Verdict::Allow {
-                hold_id: Some(_),
-                ..
-            })
+            &reply,
+            BudgetReply::Answer(verdict) if matches!(verdict.as_ref(), Verdict::Allow { hold_id: Some(_), .. })
         ) {
             self.reserved
                 .lock()
@@ -103,19 +100,19 @@ fn selection() -> AuthSelection {
 }
 
 fn held() -> BudgetReply {
-    BudgetReply::Answer(Verdict::allow_with_hold(HOLD, 60_000))
+    BudgetReply::answer(Verdict::allow_with_hold(HOLD, 60_000))
 }
 fn unlimited() -> BudgetReply {
-    BudgetReply::Answer(Verdict::allow())
+    BudgetReply::answer(Verdict::allow())
 }
 fn limit() -> SpendLimit {
     SpendLimit::new(Scope::Overall, Period::Day, 20, 20, 60_000)
 }
 fn refuse() -> BudgetReply {
-    BudgetReply::Answer(Verdict::Refuse { limit: limit() })
+    BudgetReply::answer(Verdict::Refuse { limit: limit() })
 }
 fn pending() -> BudgetReply {
-    BudgetReply::Answer(Verdict::Pending {
+    BudgetReply::answer(Verdict::Pending {
         limit: limit(),
         card_id: "example-card".into(),
     })
@@ -267,7 +264,7 @@ async fn spend_limit_unknown_scope_refusal_pauses_and_round_trips() {
     let wire = br#"{"decision":"refuse","limit":{"scope":"workspace","id":"example-workspace","period":"day","limit_nanos":20,"spent_nanos":19,"resets_at_ms":60000}}"#;
     let refusal: Verdict =
         serde_json::from_slice(wire).expect("an unfamiliar scope is still a budget answer");
-    let owner = Owner::new([held(), BudgetReply::Answer(refusal)]);
+    let owner = Owner::new([held(), BudgetReply::answer(refusal)]);
     let budget = RunBudget::new(owner, session());
     let evidence = budget
         .check(None, RUN, &selection(), 1, 21, None)

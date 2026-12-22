@@ -15,10 +15,16 @@ const CHECK_BOUND: Duration = Duration::from_millis(300);
 const RELEASE_WINDOW: Duration = Duration::from_secs(120);
 
 pub enum BudgetReply {
-    Answer(Verdict),
+    Answer(Box<Verdict>),
     /// A successful catalog read found no provider at all, even stopped.
     Removed,
     Unavailable,
+}
+
+impl BudgetReply {
+    pub fn answer(verdict: Verdict) -> Self {
+        Self::Answer(Box::new(verdict))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -219,18 +225,20 @@ impl RunBudget {
                 )
                 .await
             {
-                BudgetReply::Answer(Verdict::Allow {
-                    hold_id: Some(hold),
-                    ..
-                }) => {
-                    self.learn_hold(hold.clone());
-                    hold
-                }
-                BudgetReply::Answer(Verdict::Allow { .. }) => return true,
-                BudgetReply::Answer(_) => {
-                    tracing::warn!(target: "budget.release", %run_id, "budget owner refused or carded a zero-estimate hold lookup during release");
-                    return false;
-                }
+                BudgetReply::Answer(verdict) => match *verdict {
+                    Verdict::Allow {
+                        hold_id: Some(hold),
+                        ..
+                    } => {
+                        self.learn_hold(hold.clone());
+                        hold
+                    }
+                    Verdict::Allow { .. } => return true,
+                    _ => {
+                        tracing::warn!(target: "budget.release", %run_id, "budget owner refused or carded a zero-estimate hold lookup during release");
+                        return false;
+                    }
+                },
                 BudgetReply::Removed | BudgetReply::Unavailable => return false,
             }
         };
@@ -408,19 +416,21 @@ impl RunBudget {
                 open.hold_id = None;
                 open.est_cost_nanos = 0;
                 match self.ask(scope, open, question, deadline).await {
-                    BudgetReply::Answer(Verdict::Allow {
-                        hold_id: Some(hold),
-                        ..
-                    }) => {
-                        self.learn_hold(hold.clone());
-                        hold
-                    }
-                    BudgetReply::Answer(Verdict::Allow { .. }) => return Authorization::Ready,
-                    BudgetReply::Answer(verdict) => {
-                        tracing::warn!(target: "budget", %run_id, "budget owner refused or carded a zero-estimate hold lookup");
-                        quote.request.request_id = run_id.to_owned();
-                        return self.park(step, quote, verdict);
-                    }
+                    BudgetReply::Answer(verdict) => match *verdict {
+                        Verdict::Allow {
+                            hold_id: Some(hold),
+                            ..
+                        } => {
+                            self.learn_hold(hold.clone());
+                            hold
+                        }
+                        Verdict::Allow { .. } => return Authorization::Ready,
+                        verdict => {
+                            tracing::warn!(target: "budget", %run_id, "budget owner refused or carded a zero-estimate hold lookup");
+                            quote.request.request_id = run_id.to_owned();
+                            return self.park(step, quote, verdict);
+                        }
+                    },
                     other => return self.unanswered(other),
                 }
             }
@@ -431,15 +441,17 @@ impl RunBudget {
             .ask(scope, quote.request.clone(), question, deadline)
             .await
         {
-            BudgetReply::Answer(Verdict::Allow { hold_id, .. }) => {
-                if let Some(hold) = hold_id {
-                    self.learn_hold(hold);
-                } else {
-                    self.state.lock().unwrap().reopen = true;
+            BudgetReply::Answer(verdict) => match *verdict {
+                Verdict::Allow { hold_id, .. } => {
+                    if let Some(hold) = hold_id {
+                        self.learn_hold(hold);
+                    } else {
+                        self.state.lock().unwrap().reopen = true;
+                    }
+                    Authorization::Ready
                 }
-                Authorization::Ready
-            }
-            BudgetReply::Answer(verdict) => self.park(step, quote, verdict),
+                verdict => self.park(step, quote, verdict),
+            },
             other => self.unanswered(other),
         }
     }
@@ -571,6 +583,11 @@ mod audit;
 mod tests {
     use super::*;
 
+    #[test]
+    fn spend_limit_budget_reply_stays_pointer_sized_plus_tag() {
+        assert!(std::mem::size_of::<BudgetReply>() <= 2 * std::mem::size_of::<usize>());
+    }
+
     #[derive(Default)]
     struct Owner {
         requests: Mutex<Vec<VerdictRequest>>,
@@ -599,7 +616,7 @@ mod tests {
                 .entry(request.request_id.clone())
                 .or_insert(request.est_cost_nanos);
             self.requests.lock().unwrap().push(request);
-            BudgetReply::Answer(Verdict::allow_with_hold("run-hold", 60_000))
+            BudgetReply::answer(Verdict::allow_with_hold("run-hold", 60_000))
         }
         async fn release(&self, _: &str, _: String) -> bool {
             true

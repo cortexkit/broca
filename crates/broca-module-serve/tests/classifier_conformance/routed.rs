@@ -20,17 +20,11 @@ fn now() -> u64 {
 }
 
 fn describe() -> RoleDescribe {
-    let mut describe = RoleDescribe::new(
-        vec![ConsumerEntry {
-            id: "broca.classifier".into(),
-            priced_only: true,
-        }],
-        false,
-    )
-    .with_capability("report_outcomes")
-    .with_capability("report_usage_run_id")
-    .with_capability("observe_backoff")
-    .with_capability("observe_credential_refused");
+    let mut describe = RoleDescribe::new(vec![ConsumerEntry::new("broca.classifier", true)], false)
+        .with_capability("report_outcomes")
+        .with_capability("report_usage_run_id")
+        .with_capability("observe_backoff")
+        .with_capability("observe_credential_refused");
     describe.requirement_fields.extend([
         "questions".into(),
         "input_tokens".into(),

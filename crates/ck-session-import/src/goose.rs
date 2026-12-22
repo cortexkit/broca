@@ -371,47 +371,44 @@ fn convert_tool_request(part: &Value) -> Option<ToolCall> {
 fn convert_tool_response(part: &Value, omitted_images: &mut usize) -> Option<ToolResult> {
     let call_id = part.get("id").and_then(Value::as_str)?;
     let result = part.get("toolResult")?;
-    let status = result.get("status").and_then(Value::as_str).unwrap_or("");
-    let (output, is_error) = if status == "success" {
+    let (payload, failed) = if result.get("status").and_then(Value::as_str) == Some("success") {
         let value = result.get("value").unwrap_or(&Value::Null);
-        let is_error = value
-            .get("isError")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let mut content = if value.is_array() {
-            value.clone()
+        let payload = if value.is_array() {
+            Some(value)
         } else {
-            value.get("content").cloned().unwrap_or(Value::Null)
+            value.get("content")
         };
-        *omitted_images += omit_nested_tool_images(&mut content);
-        if is_error {
-            (ToolOutput::error(output_text(&content)), true)
-        } else if content_is_empty(&content) {
-            // An imported tool result is replayed to a model, so `content` is the field that
-            // matters: MCP defines it as the model-facing result and `structuredContent` as a
-            // machine-readable duplicate for programmatic callers. Preferring the structured
-            // form whenever it exists would discard the text the original model actually saw.
-            // Fall back to it only when there is no content to replay, and unwrap it -- the
-            // surrounding CallToolResult envelope is transport framing, not tool output.
-            match value.get("structuredContent") {
-                Some(structured_content) => (
-                    ToolOutput::Json {
-                        value: structured_content.clone().into(),
-                    },
-                    false,
-                ),
-                None => (content_output(content), false),
-            }
-        } else {
-            (content_output(content), false)
-        }
+        (
+            payload,
+            value.get("isError").and_then(Value::as_bool) == Some(true),
+        )
     } else {
-        let mut error = result
-            .get("error")
-            .cloned()
-            .unwrap_or_else(|| Value::String("Goose tool execution failed".into()));
-        *omitted_images += omit_nested_tool_images(&mut error);
-        (ToolOutput::error(value_text(&error)), true)
+        let payload = result.get("error").and_then(|error| {
+            if error.is_string() {
+                Some(error)
+            } else {
+                error.get("content")
+            }
+        });
+        (payload, true)
+    };
+    let (output, is_error) = match payload.and_then(model_tool_content) {
+        Some(mut content) => {
+            *omitted_images += omit_nested_tool_images(&mut content);
+            if failed {
+                let text = match content {
+                    Value::String(text) => text,
+                    array => content_output(array).model_text(),
+                };
+                (ToolOutput::error(text), true)
+            } else {
+                (content_output(content), false)
+            }
+        }
+        None => (
+            ToolOutput::error("Tool returned no model-facing content."),
+            true,
+        ),
     };
     Some(ToolResult {
         tool_call_id: ToolCallId(call_id.to_string()),
@@ -422,16 +419,106 @@ fn convert_tool_response(part: &Value, omitted_images: &mut usize) -> Option<Too
     })
 }
 
-/// Whether a `CallToolResult` carries no content blocks to replay to a model.
-///
-/// Absent and empty-array are both "nothing to replay": Goose omits the field entirely for
-/// structured-only results, while an MCP server that returns an explicit `[]` means the same
-/// thing. Treating only one of those as empty would route otherwise-identical results down
-/// different branches.
-fn content_is_empty(content: &Value) -> bool {
-    match content {
-        Value::Null => true,
-        Value::Array(parts) => parts.is_empty(),
+// Rebuild the model payload so an envelope or program-only fields can never reach a JSON
+// fallback. An explicit empty array is valid; missing content is not.
+fn model_tool_content(content: &Value) -> Option<Value> {
+    if content.is_string() {
+        return Some(content.clone());
+    }
+    let blocks = content
+        .as_array()?
+        .iter()
+        .map(model_tool_block)
+        .collect::<Option<Vec<_>>>()?;
+    Some(Value::Array(blocks))
+}
+
+fn model_tool_block(block: &Value) -> Option<Value> {
+    let kind = block.get("type")?.as_str()?;
+    let mut projected = match kind {
+        "text" => tool_string_fields(block, &["text"], &[])?,
+        // The importer emits a fixed placeholder for these images, not the source bytes.
+        "image" | "image_url" | "input_image" if tool_image_has_source(kind, block) => {
+            return Some(serde_json::json!({"type": kind}));
+        }
+        "audio" => tool_string_fields(block, &["data", "mimeType"], &[])?,
+        "resource" => {
+            let resource = block.get("resource")?;
+            let body = if resource.get("text").and_then(Value::as_str).is_some() {
+                "text"
+            } else {
+                "blob"
+            };
+            serde_json::json!({"resource": tool_string_fields(resource, &["uri", body], &["mimeType"])?})
+        }
+        "resource_link" => {
+            let mut link = tool_string_fields(
+                block,
+                &["uri", "name"],
+                &["description", "mimeType", "title"],
+            )?;
+            if let Some(size) = block.get("size").and_then(Value::as_u64) {
+                link["size"] = size.into();
+            }
+            link
+        }
+        _ => return None,
+    };
+    projected["type"] = kind.into();
+    if let Some(annotations) = block.get("annotations").filter(|value| value.is_object()) {
+        let mut model_annotations = tool_string_fields(annotations, &[], &["lastModified"])?;
+        if let Some(priority) = annotations
+            .get("priority")
+            .filter(|value| value.is_number())
+        {
+            model_annotations["priority"] = priority.clone();
+        }
+        if let Some(audience) = annotations.get("audience").and_then(Value::as_array) {
+            if audience
+                .iter()
+                .all(|role| matches!(role.as_str(), Some("user" | "assistant")))
+            {
+                model_annotations["audience"] = Value::Array(audience.clone());
+            }
+        }
+        projected["annotations"] = model_annotations;
+    }
+    Some(projected)
+}
+
+fn tool_string_fields(source: &Value, required: &[&str], optional: &[&str]) -> Option<Value> {
+    let mut map = serde_json::Map::new();
+    for &key in required {
+        map.insert(key.into(), source.get(key)?.as_str()?.into());
+    }
+    for &key in optional {
+        if let Some(text) = source.get(key).and_then(Value::as_str) {
+            map.insert(key.into(), text.into());
+        }
+    }
+    Some(Value::Object(map))
+}
+
+fn tool_image_has_source(kind: &str, block: &Value) -> bool {
+    let has_string = |value: &Value, key| value.get(key).is_some_and(Value::is_string);
+    match kind {
+        "image" => {
+            (has_string(block, "data") && has_string(block, "mimeType"))
+                || block.get("source").is_some_and(|source| {
+                    match source.get("type").and_then(Value::as_str) {
+                        Some("base64") => has_string(source, "data"),
+                        Some("url") => has_string(source, "url"),
+                        _ => false,
+                    }
+                })
+        }
+        "image_url" => {
+            has_string(block, "image_url")
+                || block
+                    .get("image_url")
+                    .is_some_and(|url| has_string(url, "url"))
+        }
+        "input_image" => has_string(block, "image_url") || has_string(block, "file_id"),
         _ => false,
     }
 }
@@ -458,27 +545,6 @@ fn content_output(content: Value) -> ToolOutput {
             value: content.into(),
         },
     }
-}
-
-fn output_text(content: &Value) -> String {
-    match content_output(content.clone()) {
-        // Media ingress requires owned captures; this text adapter never emits references.
-        ToolOutput::Parts { parts } => broca_protocol::content::media_parts_text(
-            &parts,
-            broca_protocol::MediaMarkerReason::NotRequested,
-        ),
-        ToolOutput::Text { text } => text.to_string(),
-        ToolOutput::Json { value } => value_text(&(value).parse()),
-        ToolOutput::Denied { reason } => reason,
-        ToolOutput::Error { message, .. } => message,
-    }
-}
-
-fn value_text(value: &Value) -> String {
-    value
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| value.to_string())
 }
 
 fn flush_message(
@@ -509,9 +575,10 @@ mod tests {
 
     use broca_module_serve::wire::{ImportOriginKind, ImportOriginParams, ImportParams};
     use broca_protocol::{ContentBlock, Role, ToolOutput};
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     use super::{convert_tool_response, GooseReader, HarnessReader, STRIPPED_CONTENT_KINDS};
+    use crate::{measure_serialized_messages, ImportedSession};
 
     fn fixture() -> GooseReader {
         GooseReader::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/goose.db"))
@@ -659,101 +726,181 @@ mod tests {
     }
 
     #[test]
-    fn structured_tool_response_imports_the_structured_value() {
-        let path = broca_test_support::scratch_root().join(format!(
-            "ck-goose-structured-tool-{}.db",
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&path);
-        let connection = rusqlite::Connection::open(&path).unwrap();
-        connection
-            .execute_batch(
-                "CREATE TABLE sessions (id TEXT PRIMARY KEY, provider_name TEXT, model_config_json TEXT);\n\
-                 CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content_json TEXT, metadata_json TEXT, created_timestamp INTEGER);",
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO sessions VALUES (?1, NULL, NULL)",
-                ["structured-tool"],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO messages VALUES (1, ?1, 'assistant', ?2, NULL, 1)",
-                rusqlite::params![
-                    "structured-tool",
-                    serde_json::json!([{
-                        "type": "toolRequest",
-                        "id": "call-structured",
-                        "toolCall": {
-                            "status": "success",
-                            "value": {"name": "weather", "arguments": {"city": "Paris"}}
-                        }
-                    }])
-                    .to_string()
-                ],
-            )
-            .unwrap();
-        let structured = serde_json::json!({"temperature": 12, "unit": "C"});
-        connection
-            .execute(
-                "INSERT INTO messages VALUES (2, ?1, 'user', ?2, NULL, 2)",
-                rusqlite::params![
-                    "structured-tool",
-                    serde_json::json!([{
-                        "type": "toolResponse",
-                        "id": "call-structured",
-                        "toolResult": {
-                            "status": "success",
-                            "value": {
-                                "content": [],
-                                "structuredContent": structured.clone(),
-                                "isError": false
-                            }
-                        }
-                    }])
-                    .to_string()
-                ],
-            )
-            .unwrap();
-        drop(connection);
-
-        let imported = GooseReader::new(&path).convert("structured-tool").unwrap();
-        let result = imported
-            .messages
-            .iter()
-            .flat_map(|message| &message.content)
-            .find_map(|block| match block {
-                ContentBlock::ToolResult(result) => Some(result),
-                _ => None,
-            })
-            .unwrap();
-        assert!(!result.is_error);
-        assert_eq!(
-            result.output,
-            ToolOutput::Json {
-                value: structured.into()
-            }
+    fn structured_content_does_not_change_imported_tool_history() {
+        let visible = json!([{"type": "text", "text": "Paris: 12C, clear."}]);
+        let media = json!([{
+            "type": "resource",
+            "resource": {"uri": "file:///forecast.txt", "text": "Clear skies."}
+        }]);
+        let mut media_with_program_data = media.clone();
+        media_with_program_data[0]["resource"]["structuredContent"] =
+            json!({"forecast": "SYNTHETIC_RESOURCE"});
+        let linked_audio = json!([
+            {"type": "audio", "mimeType": "audio/wav", "data": "AQI="},
+            {"type": "resource_link", "uri": "file:///forecast.wav", "name": "Forecast",
+             "size": 2, "annotations": {"audience": ["assistant"], "priority": 0.5}}
+        ]);
+        let cases = [
+            ("empty", json!({"content": []}), false, "".into()),
+            (
+                "text",
+                json!({"content": visible}),
+                false,
+                "Paris: 12C, clear.".into(),
+            ),
+            (
+                "media",
+                json!({"content": media_with_program_data}),
+                false,
+                media.to_string(),
+            ),
+            (
+                "audio-and-link",
+                json!({"content": linked_audio}),
+                false,
+                linked_audio.to_string(),
+            ),
+            (
+                "mcp-image",
+                json!({"content": [{"type": "image", "mimeType": "image/png", "data": "AQI="}]}),
+                false,
+                "[image omitted from imported tool output]".into(),
+            ),
+            (
+                "string",
+                json!({"content": "legacy string"}),
+                false,
+                "\"legacy string\"".into(),
+            ),
+            (
+                "model-error",
+                json!({"content": visible, "isError": true}),
+                true,
+                "Paris: 12C, clear.".into(),
+            ),
+            (
+                "empty-model-error",
+                json!({"content": [], "isError": true}),
+                true,
+                "".into(),
+            ),
+        ];
+        let (connection, reader) = synthetic_goose("structured-variants");
+        for (case, payload, is_error, text) in cases {
+            assert_structured_variants(
+                &connection,
+                &reader,
+                case,
+                "value",
+                payload,
+                is_error,
+                &text,
+            );
+        }
+        assert_structured_variants(
+            &connection,
+            &reader,
+            "failed-envelope",
+            "error",
+            json!({"content": [{"type": "text", "text": "Visible failure."}]}),
+            true,
+            "Visible failure.",
         );
-
-        let _ = fs::remove_file(path);
+        let changed = import_response(
+            &connection,
+            &reader,
+            "changed-visible",
+            &json!({"status": "success", "value": {"content": [
+                {"type": "text", "text": "Paris: 13C, clear."}
+            ]}}),
+        );
+        assert_model_output(&changed, "changed-visible", false, "Paris: 13C, clear.");
     }
 
-    /// Text a model was shown must survive import even when a structured duplicate exists.
-    ///
-    /// MCP servers may return both `content` and `structuredContent` for one call: the first is
-    /// what the model read, the second is the same result for programmatic callers. An importer
-    /// that prefers the structured form whenever it is present silently rewrites the transcript,
-    /// replacing the text the assistant reasoned over with a machine-readable object it never
-    /// saw. The imported conversation stays well-formed, so nothing downstream reports it.
     #[test]
-    fn structured_content_does_not_displace_text_the_model_saw() {
-        let path = broca_test_support::scratch_root().join(format!(
-            "ck-goose-structured-and-text-{}.db",
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&path);
+    fn malformed_tool_envelopes_use_fixed_model_error() {
+        let (connection, reader) = synthetic_goose("malformed-variants");
+        assert_model_output(
+            &import_response(
+                &connection,
+                &reader,
+                "missing-value",
+                &json!({"status": "success"}),
+            ),
+            "missing-value",
+            true,
+            "Tool returned no model-facing content.",
+        );
+        for (case, field, payload) in [
+            ("missing", "value", json!({})),
+            (
+                "null-error",
+                "value",
+                json!({"content": null, "isError": true}),
+            ),
+            (
+                "invalid-text",
+                "value",
+                json!({"content": [{"type": "text", "text": 5}]}),
+            ),
+            (
+                "object-payload",
+                "value",
+                json!({"content": {"secret": "SYNTHETIC_OBJECT"}}),
+            ),
+            ("failed-missing", "error", json!({})),
+            (
+                "failed-nested-envelope",
+                "error",
+                json!({"content": [{
+                    "content": [{"type": "text", "text": "SYNTHETIC_NESTED"}],
+                    "isError": false
+                }]}),
+            ),
+        ] {
+            assert_structured_variants(
+                &connection,
+                &reader,
+                case,
+                field,
+                payload,
+                true,
+                "Tool returned no model-facing content.",
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_tool_response_array_and_failure_string_are_preserved() {
+        let (connection, reader) = synthetic_goose("legacy-responses");
+        let responses = [
+            (
+                "raw-array",
+                json!({"status": "success", "value": [
+                    {"type": "text", "text": "First"}, {"type": "text", "text": "Second"}
+                ]}),
+                false,
+                "First\nSecond",
+            ),
+            (
+                "failure-string",
+                json!({"status": "error", "error": "Legacy failure."}),
+                true,
+                "Legacy failure.",
+            ),
+        ];
+        for (id, result, is_error, text) in responses {
+            assert_model_output(
+                &import_response(&connection, &reader, id, &result),
+                id,
+                is_error,
+                text,
+            );
+        }
+    }
+
+    fn synthetic_goose(name: &str) -> (rusqlite::Connection, GooseReader) {
+        let path = broca_test_support::scratch_root().join(format!("ck-goose-{name}.db"));
         let connection = rusqlite::Connection::open(&path).unwrap();
         connection
             .execute_batch(
@@ -761,55 +908,37 @@ mod tests {
                  CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content_json TEXT, metadata_json TEXT, created_timestamp INTEGER);",
             )
             .unwrap();
-        connection
-            .execute(
-                "INSERT INTO sessions VALUES (?1, NULL, NULL)",
-                ["structured-and-text"],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO messages VALUES (1, ?1, 'assistant', ?2, NULL, 1)",
-                rusqlite::params![
-                    "structured-and-text",
-                    serde_json::json!([{
-                        "type": "toolRequest",
-                        "id": "call-both",
-                        "toolCall": {
-                            "status": "success",
-                            "value": {"name": "weather", "arguments": {"city": "Paris"}}
-                        }
-                    }])
-                    .to_string()
-                ],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO messages VALUES (2, ?1, 'user', ?2, NULL, 2)",
-                rusqlite::params![
-                    "structured-and-text",
-                    serde_json::json!([{
-                        "type": "toolResponse",
-                        "id": "call-both",
-                        "toolResult": {
-                            "status": "success",
-                            "value": {
-                                "content": [{"type": "text", "text": "Paris: 12C, clear."}],
-                                "structuredContent": {"temperature": 12, "unit": "C"},
-                                "isError": false
-                            }
-                        }
-                    }])
-                    .to_string()
-                ],
-            )
-            .unwrap();
-        drop(connection);
+        (connection, GooseReader::new(path))
+    }
 
-        let imported = GooseReader::new(&path)
-            .convert("structured-and-text")
+    fn import_response(
+        connection: &rusqlite::Connection,
+        reader: &GooseReader,
+        id: &str,
+        result: &Value,
+    ) -> ImportedSession {
+        connection
+            .execute("INSERT INTO sessions VALUES (?1, NULL, NULL)", [id])
             .unwrap();
+        let request = json!([{
+            "type": "toolRequest",
+            "id": "weather-call",
+            "toolCall": {"status": "success", "value": {"name": "weather", "arguments": {}}}
+        }]);
+        let response =
+            json!([{"type": "toolResponse", "id": "weather-call", "toolResult": result}]);
+        for (time, role, content) in [(1, "assistant", request), (2, "user", response)] {
+            connection
+                .execute(
+                    "INSERT INTO messages VALUES (NULL, ?1, ?2, ?3, NULL, ?4)",
+                    rusqlite::params![id, role, content.to_string(), time],
+                )
+                .unwrap();
+        }
+        reader.convert(id).unwrap()
+    }
+
+    fn assert_model_output(imported: &ImportedSession, case: &str, is_error: bool, text: &str) {
         let result = imported
             .messages
             .iter()
@@ -819,17 +948,45 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(!result.is_error);
-        assert_eq!(
-            result.output,
-            ToolOutput::Text {
-                text: "Paris: 12C, clear.".to_string().into()
-            },
-            "content text must win over a structured duplicate, or import rewrites what the \
-             model was shown"
-        );
+        assert_eq!(result.output.model_text(), text, "model output for {case}");
+        assert_eq!(result.is_error, is_error, "error flag for {case}");
+        assert_eq!(matches!(result.output, ToolOutput::Error { .. }), is_error);
+    }
 
-        let _ = fs::remove_file(path);
+    fn assert_structured_variants(
+        connection: &rusqlite::Connection,
+        reader: &GooseReader,
+        case: &str,
+        field: &str,
+        payload: Value,
+        is_error: bool,
+        text: &str,
+    ) {
+        let status = if field == "error" { "error" } else { "success" };
+        let mut envelope = json!({"status": status, field: payload});
+        let absent = import_response(connection, reader, &format!("{case}-absent"), &envelope);
+        assert_model_output(&absent, case, is_error, text);
+        let metrics = measure_serialized_messages(&absent.messages).unwrap();
+        for (variant, program_data) in [
+            ("small", json!({"forecast": "SYNTHETIC_SMALL"})),
+            (
+                "changed",
+                json!({"forecast": "SYNTHETIC_CHANGED", "type": "image"}),
+            ),
+            ("large", json!({"forecast": "X".repeat(60 * 1024)})),
+        ] {
+            let id = format!("{case}-{variant}");
+            envelope[field]["structuredContent"] = program_data;
+            let imported = import_response(connection, reader, &id, &envelope);
+            assert_eq!(
+                measure_serialized_messages(&imported.messages).unwrap(),
+                metrics,
+                "import-size metrics for {id}"
+            );
+            assert_model_output(&imported, &id, is_error, text);
+            assert_eq!(imported.messages, absent.messages, "history for {id}");
+            assert_eq!(imported.warnings, absent.warnings, "warnings for {id}");
+        }
     }
 
     #[test]

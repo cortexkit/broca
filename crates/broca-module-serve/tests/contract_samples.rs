@@ -2,6 +2,10 @@
 #[path = "contract_samples/catalog_restart.rs"]
 mod catalog_restart;
 mod delivery_rig;
+#[path = "contract_samples/local_provider.rs"]
+mod local_provider;
+#[path = "contract_samples/schema_change.rs"]
+mod schema_change;
 
 use broca_session_store::record::Record;
 use delivery_rig::*;

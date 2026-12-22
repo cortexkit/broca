@@ -436,19 +436,16 @@ pub fn late_entry_tool_result(
         EntryKind::Result => Some(match &entry.result {
             None => unknown("its provider settled the call without a result"),
             Some(body) => {
-                match serde_json::from_value::<cortexkit_role_tool_provider::result::ToolResult>(
-                    body.clone(),
-                ) {
-                    Ok(reply) => crate::content_v1::map_content_v1_result(tool_call_id, &reply)
-                        .unwrap_or_else(|problem| {
-                            unknown(&format!(
-                                "its provider settled the call with an unreadable result: {problem}"
-                            ))
-                        }),
-                    Err(problem) => unknown(&format!(
-                        "its provider settled the call with an unreadable result: {problem}"
-                    )),
+                let mut raw = body.clone();
+                if let Some(fields) = raw.as_object_mut() {
+                    fields.remove("structuredContent");
                 }
+                serde_json::from_value(raw)
+                    .ok()
+                    .and_then(|reply| {
+                        crate::content_v1::map_content_v1_result(tool_call_id, &reply).ok()
+                    })
+                    .unwrap_or_else(|| crate::content_v1::no_model_content(tool_call_id))
             }
         }),
         EntryKind::NotStarted => Some(error(format!(
@@ -841,6 +838,39 @@ mod tests {
             "ev-1",
             1_761_220_000_000,
         )
+    }
+
+    #[test]
+    fn late_program_data_never_changes_saved_or_rendered_bytes() {
+        let id = broca_protocol::ToolCallId("late".into());
+        for raw in [
+            json!({}),
+            json!({"content":[]}),
+            json!({"content":"bad"}),
+            json!({"content":[{"type":"text","text":"ok"}]}),
+            json!({"isError":true,"errorCode":"not_found","content":[{"type":"text","text":"failed"}]}),
+        ] {
+            let check = |body: serde_json::Value| {
+                let result =
+                    late_entry_tool_result(&id, &settled(kinds::RESULT).with_result(body)).unwrap();
+                let saved = serde_json::to_vec(&result).unwrap();
+                let rendered = crate::content_v1::tests::render_model_request(
+                    serde_json::from_slice(&saved).unwrap(),
+                );
+                assert!(!rendered.is_empty());
+                (saved, rendered)
+            };
+            let expected = check(raw.clone());
+            for value in [
+                json!({"marker":"first"}),
+                json!({"marker":"different"}),
+                json!({"marker":"x".repeat(61_440)}),
+            ] {
+                let mut other = raw.clone();
+                other["structuredContent"] = value;
+                assert_eq!(expected, check(other));
+            }
+        }
     }
 
     #[test]

@@ -261,9 +261,17 @@ where
                 .await;
             }
             let mut send_params = req.params.clone();
-            let service_tier_level = match cortexkit_role_llm_runner::service_tier::parse_request(
-                req.params.get("service_tier"),
-            ) {
+            use cortexkit_role_llm_runner::service_tier::{parse_request, TierProblem};
+            // Priority, Flex and Spot cannot fall back to another level. This runner
+            // advertises none of them in role.describe, so reject them before queueing.
+            let requested = parse_request(req.params.get("service_tier")).and_then(|level| {
+                if level.is_some_and(|tier| tier.is_exact_only()) {
+                    Err(TierProblem::UnsupportedTier)
+                } else {
+                    Ok(level)
+                }
+            });
+            let service_tier_level = match requested {
                 Ok(level) => {
                     if let Some(object) = send_params.as_object_mut() {
                         object.remove("service_tier");

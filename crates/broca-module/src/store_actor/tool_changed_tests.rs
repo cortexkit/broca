@@ -193,10 +193,11 @@ async fn complete_major_change_refusal_raises_event_without_warn() {
 }
 
 #[tokio::test]
-async fn routed_schema_refusal_neither_emits_tool_changed_nor_warns() {
+async fn routed_schema_or_major_refusal_neither_emits_tool_changed_nor_warns() {
     use broca_session_store::record::Record;
+    use cortexkit_role_tool_provider::errors::{TOOL_MAJOR_CHANGED, TOOL_SCHEMA_CHANGED};
 
-    let call_id = "routed-major-change-no-refresh";
+    let call_id = "routed-change-no-refresh";
     let mut executor = executor(
         vec![major_change_step(call_id), text_step("a2", "done")],
         None,
@@ -212,9 +213,14 @@ async fn routed_schema_refusal_neither_emits_tool_changed_nor_warns() {
     drop(commands);
     let session = served.await.unwrap();
     let original = session.open_log_records().await.unwrap();
-    // A complete routed refusal must not emit an event. A routed refusal missing a pin
-    // must not warn, unlike a malformed refusal from the item's own provider.
-    for current in [None, Some("remote-pin")] {
+    // Neither code can signal a change to the default provider's tool definition from a routed call.
+    // A routed major refusal missing a pin also must not warn, unlike its local counterpart.
+    for (reason, current) in [
+        (TOOL_MAJOR_CHANGED, Some("remote-pin".into())),
+        (TOOL_MAJOR_CHANGED, None),
+        (TOOL_SCHEMA_CHANGED, Some("c".repeat(64))),
+        (TOOL_SCHEMA_CHANGED, None),
+    ] {
         let mut records = original.clone();
         let outcome = records
             .iter_mut()
@@ -223,11 +229,15 @@ async fn routed_schema_refusal_neither_emits_tool_changed_nor_warns() {
                 _ => None,
             })
             .expect("the provider refused the call");
-        assert_eq!(outcome.reason.as_deref(), Some("tool_major_changed"));
+        assert_eq!(outcome.reason.as_deref(), Some(TOOL_MAJOR_CHANGED));
+        outcome.reason = Some(reason.into());
         let mut detail = outcome.detail.as_ref().unwrap().parse();
         detail["provider"] = json!("fed:0123456789abcdef0123456789abcdef:aft");
         detail["routed_target"] = json!(true);
         let refusal = detail["refusal"].as_object_mut().unwrap();
+        if reason == TOOL_SCHEMA_CHANGED {
+            refusal.insert("expected".into(), json!("d".repeat(64)));
+        }
         if let Some(current) = current {
             refusal.insert("current".into(), json!(current));
         } else {

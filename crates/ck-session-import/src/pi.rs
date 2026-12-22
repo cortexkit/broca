@@ -663,41 +663,39 @@ fn convert_tool_result(
         ));
         return None;
     };
-    let blocks = message
-        .get("content")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut sanitized = Value::Array(blocks);
-    let omitted_images = omit_nested_tool_images(&mut sanitized);
-    if omitted_images > 0 {
-        warnings.push(format!(
-            "Omitted {omitted_images} unsupported Pi tool-result image block(s)"
-        ));
-    }
-    let blocks = sanitized.as_array().cloned().unwrap_or_default();
     let is_error = message
         .get("isError")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let output = if is_error {
-        ToolOutput::error(tool_result_text(&blocks))
-    } else if let [block] = blocks.as_slice() {
-        match (
-            block.get("type").and_then(Value::as_str),
-            block.get("text").and_then(Value::as_str),
-        ) {
-            (Some("text"), Some(text)) => ToolOutput::Text {
-                text: text.to_string().into(),
-            },
-            _ => ToolOutput::Json {
-                value: Value::Array(blocks).into(),
-            },
+    let (output, is_error) = match message.get("content").and_then(model_tool_blocks) {
+        Some(mut blocks) => {
+            let omitted_images: usize = blocks.iter_mut().map(omit_nested_tool_images).sum();
+            if omitted_images > 0 {
+                warnings.push(format!(
+                    "Omitted {omitted_images} unsupported Pi tool-result image block(s)"
+                ));
+            }
+            let output = match (is_error, blocks.as_slice()) {
+                (true, _) => ToolOutput::error(
+                    blocks
+                        .iter()
+                        .filter_map(|block| block.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                (false, [block]) => ToolOutput::Text {
+                    text: block["text"].as_str().unwrap_or_default().into(),
+                },
+                (false, _) => ToolOutput::Json {
+                    value: Value::Array(blocks).into(),
+                },
+            };
+            (output, is_error)
         }
-    } else {
-        ToolOutput::Json {
-            value: Value::Array(blocks).into(),
-        }
+        None => (
+            ToolOutput::error("Tool returned no model-facing content."),
+            true,
+        ),
     };
     Some(Message::new(
         Role::Tool,
@@ -711,18 +709,23 @@ fn convert_tool_result(
     ))
 }
 
-fn tool_result_text(blocks: &[Value]) -> String {
-    let text = blocks
+// Pi tool results carry only text and images for the model. Rebuild those blocks so even
+// the JSON representation of a multi-block result carries no program metadata.
+fn model_tool_blocks(content: &Value) -> Option<Vec<Value>> {
+    content
+        .as_array()?
         .iter()
-        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-        .filter_map(|block| block.get("text").and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if text.is_empty() {
-        serde_json::to_string(blocks).unwrap_or_else(|_| "Pi tool execution failed".to_string())
-    } else {
-        text
-    }
+        .map(|block| match block.get("type")?.as_str()? {
+            "text" => {
+                Some(serde_json::json!({"type": "text", "text": block.get("text")?.as_str()?}))
+            }
+            "image" if block.get("data").is_some_and(Value::is_string) => {
+                // The shared importer replaces an image with its omission marker by type.
+                Some(serde_json::json!({"type": "image"}))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn model_change(value: &Value) -> Option<ModelHandle> {
@@ -992,6 +995,75 @@ mod tests {
         assert!(encoded.contains("image omitted from imported tool output"));
         assert!(!encoded.contains("PRIVATE_BASE64"));
         assert!(warnings.iter().any(|warning| warning.contains("Omitted 1")));
+    }
+
+    #[test]
+    fn pi_tool_results_do_not_render_malformed_payloads() {
+        for content in [
+            Some(serde_json::json!([{"type": "text", "text": false,
+                                    "structuredContent": "SYNTHETIC_BAD_BLOCK"}])),
+            None,
+            Some(serde_json::json!({"structuredContent": "SYNTHETIC_OBJECT"})),
+            Some(
+                serde_json::json!([{"content": [{"type": "text", "text": "SYNTHETIC_ENVELOPE"}],
+                                    "structuredContent": "X".repeat(60 * 1024)}]),
+            ),
+        ] {
+            for failed in [true, false] {
+                let mut message = serde_json::json!({"toolCallId": "c", "isError": failed});
+                if let Some(content) = &content {
+                    message["content"] = content.clone();
+                }
+                let imported = pi_tool_message(&message);
+                let ContentBlock::ToolResult(result) = &imported.content[0] else {
+                    panic!("a tool result");
+                };
+                assert_eq!(
+                    result.output.model_text(),
+                    "Tool returned no model-facing content."
+                );
+                assert!(result.is_error);
+            }
+        }
+    }
+
+    #[test]
+    fn pi_tool_results_project_visible_blocks_and_literal_text() {
+        let literal = r#"{"structuredContent":"literal tool text"}"#;
+        for failed in [false, true] {
+            let message = serde_json::json!({
+                "toolCallId": "c",
+                "isError": failed,
+                "content": [{"type": "text", "text": literal}, {"type": "text", "text": "second"}]
+            });
+            let original = pi_tool_message(&message);
+            let mut augmented = message.clone();
+            augmented["content"][0]["structuredContent"] =
+                serde_json::json!({"entries": "X".repeat(60 * 1024)});
+            let actual = pi_tool_message(&augmented);
+            assert_eq!(actual, original);
+            let ContentBlock::ToolResult(result) = &actual.content[0] else {
+                panic!("a tool result");
+            };
+            let expected = if failed {
+                format!("{literal}\nsecond")
+            } else {
+                message["content"].to_string()
+            };
+            assert_eq!(result.output.model_text(), expected);
+            assert_eq!(result.is_error, failed);
+        }
+    }
+
+    fn pi_tool_message(message: &serde_json::Value) -> broca_protocol::Message {
+        let node = Node {
+            id: "pi-tool-projection".into(),
+            parent_id: None,
+            kind: "message".into(),
+            value: serde_json::Value::Null,
+            order: 0,
+        };
+        convert_tool_result(&node, message, &mut Vec::new()).unwrap()
     }
 
     #[test]
