@@ -3517,11 +3517,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 "store restart resume outcome");
             active.cancelling_pause = None;
         }
-        if self.restart_admitting
-            && self.session.operations().run.as_ref().is_some_and(|run| {
-                run.paused != Some(broca_protocol::PauseReason::Restart) || run.finished.is_some()
-            })
-        {
+        if self.restart_admitting && self.restart_wait_over() {
             tracing::info!(target: "lifecycle", session = %broca_core::session_addr(&self.key),
                 run_id = %active.run_id.0, outcome = "continued",
                 "store restart resume outcome");

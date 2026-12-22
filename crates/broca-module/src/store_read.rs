@@ -1275,7 +1275,9 @@ fn lineage_state<B: SessionBackend>(session: &Session<B>) -> SessionReadLineageS
             .clone()
             .and_then(|error| serde_json::from_value(error).ok())
     };
-    match (run.finished, run.paused) {
+    // A resumed run goes on before its next step clears the pause.
+    let paused = run.paused.filter(|_| !session.operations.run_going);
+    match (run.finished, paused) {
         (Some(reason), _) => SessionReadLineageState {
             last_run_id,
             state: broca_core::state_for_terminal(reason),
