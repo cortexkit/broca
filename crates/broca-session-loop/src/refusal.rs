@@ -165,15 +165,19 @@ impl Route {
 
     /// Applying a plan can clear notes the legacy fallback could not carry. That makes a
     /// refusal resend possible, but must not move the request that was tested before the apply.
-    /// Client-mode retries select their targets when the refusal arrives.
+    /// Client-mode retries select their targets when the refusal arrives. A fallback in `blocked`
+    /// stays out: it can't be sent, so a refusal must not start a round for it either.
     pub fn refresh_legacy_resend<W: Writer, P: Provider>(
         &mut self,
         writer: &W,
         provider: &P,
         allowed: bool,
+        blocked: &[ModelHandle],
     ) {
         if self.client.is_none() && self.route == StepRoute::Source {
-            self.fallback = provider.refusal_fallback_model().filter(|_| allowed);
+            self.fallback = provider
+                .refusal_fallback_model()
+                .filter(|model| allowed && !blocked.contains(model));
             self.fits = fits_legacy_fallback(
                 writer.operations(),
                 provider.refusal_fallback_context_limit(),

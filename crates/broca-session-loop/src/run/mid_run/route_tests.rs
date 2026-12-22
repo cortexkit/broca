@@ -79,7 +79,7 @@ async fn applying_the_plan_restores_a_fallback_blocked_by_its_notes() {
         route.fallback.is_none(),
         "the fallback could not carry the pending plan's notes"
     );
-    route.refresh_legacy_resend(&writer, &provider, true);
+    route.refresh_legacy_resend(&writer, &provider, true, &[]);
     let opts = CallOptions::new(vec![]);
     provider.step(StepId(2), &opts).await;
     assert_eq!(
@@ -99,4 +99,58 @@ async fn applying_the_plan_restores_a_fallback_blocked_by_its_notes() {
         *provider.sent.lock().unwrap(),
         [StepRoute::Source, StepRoute::Fallback]
     );
+}
+
+/// A fallback that can't be sent stays out after the plan is applied, too. The refusal of a step
+/// that called a tool then starts no round, as in a run without a fallback.
+#[tokio::test]
+async fn applying_the_plan_keeps_a_fallback_that_cannot_be_sent_out() {
+    use crate::refusal::CommitClock;
+    let writer = Session::create(
+        MemoryBackend::default(),
+        SessionAddr("0123456789abcdef".into()),
+        SessionTriple {
+            project_root: "/project".into(),
+            harness: "test".into(),
+            session: "s".into(),
+        },
+        &DeploymentKey::new(1, &[7; 32]),
+        true,
+    )
+    .await
+    .unwrap();
+    let fallback = ModelHandle::new("anthropic", "fallback");
+    let provider = ConfiguredFallback {
+        selected: std::sync::Mutex::new(StepRoute::Source),
+        sent: Default::default(),
+        client: None,
+        legacy: Some(fallback.clone()),
+    };
+    let primary = ModelHandle::new("anthropic", "primary");
+    let refused_after_a_call = AssistantMessage {
+        message_id: broca_protocol::MessageId("refused".into()),
+        content: vec![broca_protocol::ContentBlock::ToolCall(
+            serde_json::from_value(serde_json::json!({
+                "tool_call_id": "c1", "tool_name": "read", "input": {}
+            }))
+            .unwrap(),
+        )],
+    };
+    for (blocked, starts_a_round) in [(vec![], true), (vec![fallback], false)] {
+        let mut route =
+            Route::decide(&writer, &provider, 1, true, &blocked, &[], Default::default).unwrap();
+        route.refresh_legacy_resend(&writer, &provider, true, &blocked);
+        let committed = route
+            .committed(
+                &writer,
+                &primary,
+                &refused_after_a_call,
+                true,
+                None,
+                CommitClock::default(),
+            )
+            .unwrap();
+        assert_eq!(committed.after_tool_use, starts_a_round);
+        assert_eq!(committed.schedule.is_some(), starts_a_round);
+    }
 }
