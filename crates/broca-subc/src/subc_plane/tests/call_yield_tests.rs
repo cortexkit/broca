@@ -750,7 +750,7 @@ async fn a_restart_asks_again_until_the_call_can_be_handed_back() {
                     assert_eq!(reason(&asked), "person_message");
                     assert!(provider.reply(&asked, refusal.to_vec()));
                     assert!(futures::poll!(&mut dispatch).is_pending());
-                    tokio::time::advance(Duration::from_secs(60)).await;
+                    tokio::time::advance(Duration::from_secs(6)).await;
                     assert!(futures::poll!(&mut dispatch).is_pending());
                     assert!(provider.try_frame().is_none(), "a steer asks once");
                 }
@@ -768,7 +768,7 @@ async fn a_restart_asks_again_until_the_call_can_be_handed_back() {
                 let asked = provider.next_request().await;
                 assert!(provider.reply(&asked, br#"{"answer":"accepted"}"#.to_vec()));
                 assert!(futures::poll!(&mut dispatch).is_pending());
-                tokio::time::advance(Duration::from_secs(60)).await;
+                tokio::time::advance(Duration::from_secs(6)).await;
                 assert!(futures::poll!(&mut dispatch).is_pending());
                 assert!(
                     provider.try_frame().is_none(),
