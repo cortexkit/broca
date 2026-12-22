@@ -389,12 +389,12 @@ async fn kept_until(session: Session<&'static MemoryBackend>) -> (serde_json::Va
     (told, updated_at)
 }
 
-/// Two calls end at the time the session last changed, which moves the time its head shows two
-/// past it. However the session is kept, it is due for deletion when it would be had those ends
-/// left no mark, as an older build left none, and its head and a refused send say so; also once
-/// its records are sealed. The older session's head shows the newest time a record carries.
+/// Two calls end at the time the session last changed. However the session is kept, it is due for
+/// deletion when it would be had those ends left no mark, as an older build left none, and its
+/// head and a refused send say so; also once its records are sealed. The head shows the time the
+/// deadline is counted from: a caller adds the session's retention to it to know when it ends.
 #[tokio::test]
-async fn a_calls_end_moves_the_head_and_no_deadline() {
+async fn a_calls_end_keeps_the_heads_time_and_the_deadline_together() {
     use cortexkit_role_llm_runner::session_retention::{Keep, RetentionPolicy};
     const DAY: u64 = 86_400_000;
     for (keep, due) in [
@@ -470,7 +470,7 @@ async fn a_calls_end_moves_the_head_and_no_deadline() {
                 };
                 assert_eq!(marked["released"], told, "{case}");
                 assert_eq!(marked["refused"], refused, "{case}");
-                assert_eq!((*moved, *stayed), (202, 200), "{case}");
+                assert_eq!((*moved, *stayed), (200, 200), "{case}");
             }
         }
     }

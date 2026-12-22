@@ -120,7 +120,7 @@ async fn older_ends_read_as_they_did() {
     let stored = run.stops().await;
     let mut records = stored.records_from(0).await.unwrap();
     let (new, updated) = told(&run, &stored).await;
-    assert_eq!(updated, 31);
+    assert_eq!(updated, 30);
     assert!(
         new.iter().all(|call| call["outcome"].is_string()),
         "{new:?}"

@@ -6,9 +6,7 @@ cipher_tests!(
     recovery_stamps_two_closing_replies_and_keeps_a_surviving_terminal,
     recovery_stamps_unbatched_surviving_replies_and_replyless_outcomes,
     recovery_does_not_assign_a_surviving_repeat_reply_to_the_dispatched_copy,
-    recovery_watermark_overflow_leaves_the_store_untouched,
-    watermarks_advance_per_terminal_without_changing_real_activity,
-    watermark_batch_overflow_does_not_stamp_or_append,
+    watermarks_never_go_back_and_leave_the_real_activity,
 );
 
 fn repair(backend: &MemoryBackend, now: u64, cipher: Cipher) -> Result<Recovery, SessionError> {
@@ -154,7 +152,7 @@ fn recovery_stamps_two_closing_replies_and_keeps_a_surviving_terminal(cipher: Ci
     ))
     .unwrap();
     assert_eq!(session.open_log_activity_ms(), Some(1_000));
-    assert_eq!(session.operations.activity_watermark_ms, Some(2_002));
+    assert_eq!(session.operations.activity_watermark_ms, Some(2_000));
     let open = session
         .operations
         .run
@@ -190,7 +188,7 @@ fn recovery_stamps_two_closing_replies_and_keeps_a_surviving_terminal(cipher: Ci
         Record::ToolOutcome(outcome) => Some(outcome),
         _ => None,
     });
-    for (id, watermark) in [("a", 2_001), ("b", 2_002)] {
+    for (id, watermark) in [("a", 2_000), ("b", 2_000)] {
         check_repair(
             repaired.next().unwrap(),
             id,
@@ -303,7 +301,7 @@ fn recovery_stamps_unbatched_surviving_replies_and_replyless_outcomes(cipher: Ci
             0,
             Some(Unanswered::Interrupted),
         )),
-        Some(1_001),
+        Some(1_000),
     );
     check_repair(
         repaired["a"],
@@ -446,29 +444,9 @@ fn recovery_does_not_assign_a_surviving_repeat_reply_to_the_dispatched_copy(ciph
         "single",
         CallOutcome::Completed,
         Some(facts(63, "error", 12, Some(Unanswered::NotExecuted))),
-        Some(1_001),
+        Some(1_000),
     );
     assert!(repaired.next().is_none());
-}
-
-fn recovery_watermark_overflow_leaves_the_store_untouched(cipher: Cipher) {
-    let backend = MemoryBackend::default();
-    let (session, from, to) = block_on(history(&backend, cipher));
-    let (log, len) = session.open_log();
-    drop(session);
-    damage(&backend, from + 60, cipher);
-    damage(&backend, to - 20, cipher);
-    let before = block_on(backend.read_head(&addr())).unwrap();
-    let bytes = block_on(backend.read_log(&addr(), &log, 0..len)).unwrap();
-    assert!(matches!(repair(&backend, u64::MAX, cipher),
-        Err(SessionError::Fold(message)) if message == "tool outcome activity watermark overflow"));
-    assert_eq!(block_on(backend.read_head(&addr())).unwrap(), before);
-    assert_eq!(
-        block_on(backend.read_log(&addr(), &log, 0..len)).unwrap(),
-        bytes
-    );
-    assert_eq!(backend.log_names(&addr()), [log]);
-    assert!(backend.object_names(&addr()).is_empty());
 }
 
 fn new_terminal(id: &str, at: u64) -> Record {
@@ -479,7 +457,7 @@ fn new_terminal(id: &str, at: u64) -> Record {
     record
 }
 
-fn watermarks_advance_per_terminal_without_changing_real_activity(cipher: Cipher) {
+fn watermarks_never_go_back_and_leave_the_real_activity(cipher: Cipher) {
     for previous in [None, Some(100)] {
         let backend = MemoryBackend::default();
         block_on(async {
@@ -501,7 +479,8 @@ fn watermarks_advance_per_terminal_without_changing_real_activity(cipher: Cipher
             let mut batch = [new_terminal("a", 200), new_terminal("b", 200)];
             session.record_tool_outcome_watermarks(&mut batch).unwrap();
             let first = session.append(&batch, true).await.unwrap();
-            for (offset, watermark) in [201, 202].into_iter().enumerate() {
+            // Calls that end in one millisecond share one value.
+            for (offset, watermark) in [200, 200].into_iter().enumerate() {
                 let stored = session
                     .ledger_record(first + offset as u64)
                     .await
@@ -514,13 +493,13 @@ fn watermarks_advance_per_terminal_without_changing_real_activity(cipher: Cipher
                 );
                 assert_eq!(outcome(&stored).finished_at_ms, Some(200));
             }
-            assert_eq!(session.operations.activity_watermark_ms, Some(202));
+            assert_eq!(session.operations.activity_watermark_ms, Some(200));
             assert_eq!(session.open_log_activity_ms(), Some(200));
 
             let view = Session::view(&backend, addr(), &triple(), &deployment(cipher))
                 .await
                 .unwrap();
-            assert_eq!(view.operations.activity_watermark_ms, Some(202));
+            assert_eq!(view.operations.activity_watermark_ms, Some(200));
             assert_eq!(view.open_log_activity_ms(), Some(200));
             assert!(matches!(
                 session.cold(210, 10, &Carry::default()).await.unwrap(),
@@ -531,7 +510,7 @@ fn watermarks_advance_per_terminal_without_changing_real_activity(cipher: Cipher
             let mut session = Session::load(&backend, addr(), &triple(), &deployment(cipher))
                 .await
                 .unwrap();
-            assert_eq!(session.operations.activity_watermark_ms, Some(202));
+            assert_eq!(session.operations.activity_watermark_ms, Some(200));
             assert_eq!(session.open_log_activity_ms(), Some(200));
 
             let [_, legacy] = answered("r", "old");
@@ -543,7 +522,7 @@ fn watermarks_advance_per_terminal_without_changing_real_activity(cipher: Cipher
                 new_terminal("e", 400),
             ];
             session.record_tool_outcome_watermarks(&mut next).unwrap();
-            for (index, watermark) in [(0, Some(203)), (2, None), (3, Some(213)), (4, Some(400))] {
+            for (index, watermark) in [(0, Some(202)), (2, None), (3, Some(212)), (4, Some(400))] {
                 assert_eq!(outcome(&next[index]).activity_watermark_ms, watermark);
             }
             session.append(&next, true).await.unwrap();
@@ -551,29 +530,4 @@ fn watermarks_advance_per_terminal_without_changing_real_activity(cipher: Cipher
             assert_eq!(session.open_log_activity_ms(), Some(400));
         });
     }
-}
-
-fn watermark_batch_overflow_does_not_stamp_or_append(cipher: Cipher) {
-    let backend = MemoryBackend::default();
-    block_on(async {
-        let mut session = Session::create(&backend, addr(), triple(), &deployment(cipher), false)
-            .await
-            .unwrap();
-        session
-            .append(&[start("r"), timed_input("r", u64::MAX - 1)], true)
-            .await
-            .unwrap();
-        let open = session.open_log();
-        let mut batch = [new_terminal("a", 200), new_terminal("b", 200)];
-        let original = batch.clone();
-        assert!(matches!(session.record_tool_outcome_watermarks(&mut batch),
-            Err(SessionError::Fold(message)) if message == "tool outcome activity watermark overflow"));
-        assert_eq!(batch, original);
-        let view = Session::view(&backend, addr(), &triple(), &deployment(cipher))
-            .await
-            .unwrap();
-        assert_eq!(view.open_log(), open);
-        assert_eq!(view.operations.activity_watermark_ms, None);
-        assert_eq!(view.open_log_activity_ms(), Some(u64::MAX - 1));
-    });
 }

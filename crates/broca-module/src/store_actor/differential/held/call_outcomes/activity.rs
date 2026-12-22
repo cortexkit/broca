@@ -1,9 +1,10 @@
-//! When `session.head` says a session last changed: later at every call's end, even when many
-//! ends and other records share one millisecond, and never earlier again.
+//! When `session.head` says a session last changed: at a call's end, when that is later than
+//! what it showed before, and never earlier again. It never runs ahead of the clock, because a
+//! session's expiry is counted from the time it shows.
 //!
 //! The head shows the later of two stored times. The real one is the newest time any record
-//! carries. The other is a mark each call's end records, one past whatever the head showed
-//! before it, so it can run ahead of every clock.
+//! carries. The other is a mark each call's end records: the later of its finish time and
+//! whatever the head showed before it.
 
 use super::super::super::super::tests::{idle, text_step};
 use super::one_barrier::{step_count, Direct};
@@ -50,15 +51,14 @@ impl Side {
 }
 
 cipher_tests!(
-    two_ends_in_one_millisecond_each_move_the_head,
+    ends_in_one_millisecond_share_its_time,
     the_head_never_goes_back_between_ends,
 );
 
-/// The session last changed at 200, and two calls end at 200. The head shows 200 before them,
-/// then 201 and 202, whether an earlier end had left its mark at 100 or none had. Both ends are
-/// still told as of 200.
-async fn two_ends_in_one_millisecond_each_move_the_head(cipher: Cipher) {
-    for marked in [None, Some(100)] {
+/// The session last changed at 200, and two calls end at 200. The head shows 200 before, between
+/// and after them, whether an earlier end had left its mark at 99 or none had.
+async fn ends_in_one_millisecond_share_its_time(cipher: Cipher) {
+    for marked in [None, Some(99)] {
         let mut script = Script::new(
             &[
                 ("early", Answer::Text("first")),
@@ -85,7 +85,7 @@ async fn two_ends_in_one_millisecond_each_move_the_head(cipher: Cipher) {
             script.let_answer("early");
             live.ends(1).await;
             script.batch_full().await;
-            side.head_shows("the early call ended", 100, 99, marked)
+            side.head_shows("the early call ended", 99, 99, marked)
                 .await;
             script.at(200);
             script.close_batch();
@@ -99,16 +99,16 @@ async fn two_ends_in_one_millisecond_each_move_the_head(cipher: Cipher) {
         side.head_shows("both calls run", 200, 200, marked).await;
         script.let_answer("a");
         live.ends(earlier + 1).await;
-        side.head_shows("one call ended", 201, 200, Some(201)).await;
+        side.head_shows("one call ended", 200, 200, Some(200)).await;
         script.let_answer("b");
         live.ends(earlier + 2).await;
-        side.head_shows("both calls ended", 202, 200, Some(202))
+        side.head_shows("both calls ended", 200, 200, Some(200))
             .await;
 
         script.batch_full().await;
         script.close_batch();
         live.run_end().await;
-        side.head_shows("the run ended", 202, 200, Some(202)).await;
+        side.head_shows("the run ended", 200, 200, Some(200)).await;
         let told: Vec<_> = live.ends[earlier..]
             .iter()
             .map(|end| end.finished_at)
@@ -123,14 +123,14 @@ async fn two_ends_in_one_millisecond_each_move_the_head(cipher: Cipher) {
             .collect();
         assert_eq!(stored, [(Some(T + 200), Some(T + 200)); 2]);
         drop(live);
-        side.head_stays(202, 200).await;
+        side.head_stays(200, 200).await;
         assert!(side.registry.stop_and_seal().await);
     }
 }
 
-/// Several ends in one millisecond put the head ahead of the clock. Records written while the
-/// clock catches up don't pull it back, an end in the same millisecond as a step's message still
-/// moves it, and so does an end in a later run, after the records were sealed.
+/// The computer's clock is set back while a run goes on. Neither a step's message nor a call's
+/// end from before the head's time pulls it back, and once the clock has passed it again, each
+/// later end moves it, also in a later run after the records were sealed.
 async fn the_head_never_goes_back_between_ends(cipher: Cipher) {
     let ids = ["a", "b", "c", "d", "e", "f", "g"];
     let answers: Vec<_> = ids.iter().map(|id| (*id, Answer::Text("done"))).collect();
@@ -158,65 +158,65 @@ async fn the_head_never_goes_back_between_ends(cipher: Cipher) {
     for (index, id) in ["a", "b", "c"].into_iter().enumerate() {
         script.let_answer(id);
         live.ends(index + 1).await;
-        let updated = 201 + index as u64;
-        side.head_shows(id, updated, 200, Some(updated)).await;
+        side.head_shows(id, 200, 200, Some(200)).await;
     }
     script.at(202);
     script.let_answer("d");
     live.ends(4).await;
-    side.head_shows("an end behind the mark", 204, 202, Some(204))
-        .await;
+    side.head_shows("a later end", 202, 202, Some(202)).await;
 
     script.batch_full().await;
-    script.at(203);
+    script.at(190);
     script.close_batch();
     script.all_sent(&["e"]).await;
-    side.head_shows("a step's message behind the mark", 204, 203, Some(204))
+    side.head_shows("a step's message from before", 202, 202, Some(202))
         .await;
-    script.at(210);
+    script.at(195);
     script.let_answer("e");
     live.ends(5).await;
-    side.head_shows("the clock is ahead again", 211, 210, Some(211))
+    side.head_shows("an end from before", 202, 202, Some(202))
         .await;
 
     script.batch_full().await;
     script.at(220);
     script.close_batch();
     script.all_sent(&["f"]).await;
-    side.head_shows("a step's message", 220, 220, Some(211))
+    side.head_shows("the clock is ahead again", 220, 220, Some(202))
         .await;
+    script.at(221);
     script.let_answer("f");
     live.ends(6).await;
-    side.head_shows("an end in its millisecond", 221, 220, Some(221))
+    side.head_shows("an end moves it again", 221, 221, Some(221))
         .await;
     script.batch_full().await;
     script.close_batch();
     live.run_end().await;
     drop(live);
-    side.head_stays(221, 220).await;
+    side.head_stays(221, 221).await;
 
     side.runs_again().await;
     script.all_sent(&["g"]).await;
-    side.head_shows("the next run's call runs", 221, 220, Some(221))
+    side.head_shows("the next run's call runs", 221, 221, Some(221))
         .await;
+    script.at(230);
     script.let_answer("g");
     let mut live = Live::of(&side).await;
     live.ends(7).await;
-    side.head_shows("the next run's call ended", 222, 220, Some(222))
+    side.head_shows("the next run's call ended", 230, 230, Some(230))
         .await;
     script.batch_full().await;
     script.close_batch();
     side.idle().await;
     drop(live);
-    side.head_stays(222, 220).await;
+    side.head_stays(230, 230).await;
     assert!(side.registry.stop_and_seal().await);
 }
 
-/// A cancel ends two held calls in the write that ends their batch and the run. Each end moves
-/// the mark, and the head shows the last one: once the write is stored, from the open session,
-/// and after the session is opened again and sealed.
+/// A cancel ends two held calls in the write that ends their batch and the run. Both ends leave
+/// that write's time as their mark, and the head shows it: once the write is stored, from the
+/// open session, and after the session is opened again and sealed.
 #[tokio::test]
-async fn ends_in_one_write_each_move_the_mark_and_the_head_shows_the_last() {
+async fn ends_in_one_write_leave_its_time_in_the_head() {
     let mut run = Direct::run(
         Script::new(
             &[
@@ -234,19 +234,19 @@ async fn ends_in_one_write_each_move_the_mark_and_the_head_shows_the_last() {
     run.script().all_sent(&["fast", "one", "two"]).await;
     idle(&run.commands).await;
     let updated = |head: broca_wire::HeadResponse| head.updated_at.unwrap() - T;
-    assert_eq!(updated(run.head().await), 1);
+    assert_eq!(updated(run.head().await), 0);
     run.script().at(10);
     run.cancel().await;
     idle(&run.commands).await;
 
     let (ended, landed) = run.landed.lock().unwrap().pop().unwrap();
     assert_eq!(ended, ["one", "two"], "one write ended both");
-    assert_eq!(run.stored_in(&landed).await.1, 12, "the write is stored");
-    assert_eq!(updated(run.head().await), 12);
+    assert_eq!(run.stored_in(&landed).await.1, 10, "the write is stored");
+    assert_eq!(updated(run.head().await), 10);
 
     drop(run.stops().await);
     run.open_again(FromCursor::Start).await;
-    assert_eq!(updated(run.head().await), 12, "opened again");
+    assert_eq!(updated(run.head().await), 10, "opened again");
     let mut session = run.stops().await;
     let marks: Vec<_> = session
         .records_from(0)
@@ -265,12 +265,12 @@ async fn ends_in_one_write_each_move_the_mark_and_the_head_shows_the_last() {
     assert_eq!(
         marks,
         [
-            ("fast".to_owned(), 0, 1),
-            ("one".to_owned(), 10, 11),
-            ("two".to_owned(), 10, 12),
+            ("fast".to_owned(), 0, 0),
+            ("one".to_owned(), 10, 10),
+            ("two".to_owned(), 10, 10),
         ]
     );
     session.seal(None, 1).await.unwrap();
     session.close().await.unwrap();
-    assert_eq!(run.stored_in(run.backend).await.1, 12, "sealed");
+    assert_eq!(run.stored_in(run.backend).await.1, 10, "sealed");
 }

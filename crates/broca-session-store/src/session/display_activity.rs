@@ -66,16 +66,12 @@ impl DisplayActivity {
                 let finish = fact.finished_at_ms.ok_or_else(|| {
                     SessionError::Fold("new display fact lacks a finish time".into())
                 })?;
-                // Advance past the last update session.head would report, not just the last
-                // watermark. The head uses the run start only if no log time is known.
+                // Never before the last update session.head would report. The head uses the run
+                // start only if no log time is known. Calls that end in one millisecond share
+                // one value: a later one would leave the head ahead of the session's last
+                // activity, which a session's expiry is counted from.
                 let previous = self.real.or(self.run_start).max(self.watermark);
-                let next = match previous {
-                    Some(at) => at.checked_add(1).ok_or_else(|| {
-                        SessionError::Fold("tool outcome activity watermark overflow".into())
-                    })?,
-                    None => 0,
-                };
-                let watermark = next.max(finish);
+                let watermark = previous.unwrap_or(0).max(finish);
                 self.watermark = Some(watermark);
                 stamps.push((index, watermark));
             }
