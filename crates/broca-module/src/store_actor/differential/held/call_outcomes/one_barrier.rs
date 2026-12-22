@@ -18,25 +18,33 @@ use tokio::sync::oneshot;
 /// One write the session's writer made: the names of the records it appended, or none for a
 /// sync alone, and whether it was durable when it returned.
 #[derive(Debug, Clone, PartialEq)]
-struct Write {
-    records: Vec<&'static str>,
-    durable: bool,
+pub(super) struct Write {
+    pub(super) records: Vec<&'static str>,
+    pub(super) durable: bool,
 }
 
+/// What a power cut right after one durable write would leave, taken as the write returns and
+/// before the session tells its subscribers of it: the calls the write ended, and the storage.
+pub(super) type Landed = (Vec<String>, MemoryBackend);
+
 /// A store actor over a session in memory, which keeps every write the actor makes.
-struct Direct {
-    backend: &'static MemoryBackend,
+pub(super) struct Direct {
+    pub(super) backend: &'static MemoryBackend,
     parts: SharedParts,
-    commands: Commands,
+    pub(super) commands: Commands,
     executor: Arc<HeldExecutor>,
-    writes: Arc<Mutex<Vec<Write>>>,
-    deliveries: mpsc::Receiver<Delivery>,
+    pub(super) writes: Arc<Mutex<Vec<Write>>>,
+    /// What each write that ended a call left, in order.
+    pub(super) landed: Arc<Mutex<Vec<Landed>>>,
+    pub(super) deliveries: mpsc::Receiver<Delivery>,
+    /// The actor's session, once the actor stops.
+    pub(super) served: tokio::task::JoinHandle<Session<&'static MemoryBackend>>,
 }
 
 impl Direct {
     /// The actor, with the run `r1` sent to it, whose first step makes `calls`. `structured` is
     /// what the run's render config says of its structured output.
-    async fn run(
+    pub(super) async fn run(
         script: Script,
         calls: &[(&str, &str)],
         stop_when: Value,
@@ -59,15 +67,31 @@ impl Direct {
         .await
         .unwrap();
         let writes = Arc::new(Mutex::new(Vec::new()));
-        let kept = Arc::clone(&writes);
+        let landed = Arc::new(Mutex::new(Vec::new()));
+        let (kept, kept_landed) = (Arc::clone(&writes), Arc::clone(&landed));
         session.add_append_observer(Box::new(move |appended| {
             let write = match appended {
                 Appended::Records {
                     records, durable, ..
-                } => Write {
-                    records: records.iter().map(|record| record.name()).collect(),
-                    durable,
-                },
+                } => {
+                    let ended: Vec<_> = records
+                        .iter()
+                        .filter_map(|record| match record {
+                            Record::ToolOutcome(outcome) => Some(outcome.tool_call_id.0.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !ended.is_empty() {
+                        kept_landed
+                            .lock()
+                            .unwrap()
+                            .push((ended, backend.power_loss()));
+                    }
+                    Write {
+                        records: records.iter().map(|record| record.name()).collect(),
+                        durable,
+                    }
+                }
                 Appended::Synced => Write {
                     records: Vec::new(),
                     durable: true,
@@ -77,11 +101,7 @@ impl Direct {
             kept.lock().unwrap().push(write);
         }));
         let parts = SharedParts::new(Box::new(MemoryParts::default()));
-        let actor = StoreActor::new(bind(), session, executor.clone(), Box::new(parts.clone()))
-            .with_readers(Arc::new(move || backend));
-        let (commands, receiver) = mpsc::unbounded_channel();
-        let commands = Commands::over(commands, backend);
-        tokio::spawn(actor.serve(receiver));
+        let (commands, served) = Self::serve(session, backend, &executor, &parts);
         let deliveries = subscribe(&commands, FromCursor::Start, false).await;
         let plan = plan(false);
         let sent = send_planned(
@@ -99,11 +119,56 @@ impl Direct {
             commands,
             executor,
             writes,
+            landed,
             deliveries,
+            served,
         }
     }
 
-    fn script(&self) -> &Script {
+    fn serve(
+        session: Session<&'static MemoryBackend>,
+        backend: &'static MemoryBackend,
+        executor: &Arc<HeldExecutor>,
+        parts: &SharedParts,
+    ) -> (
+        Commands,
+        tokio::task::JoinHandle<Session<&'static MemoryBackend>>,
+    ) {
+        let actor = StoreActor::new(bind(), session, executor.clone(), Box::new(parts.clone()))
+            .with_readers(Arc::new(move || backend));
+        let (commands, receiver) = mpsc::unbounded_channel();
+        (
+            Commands::over(commands, backend),
+            tokio::spawn(actor.serve(receiver)),
+        )
+    }
+
+    /// Commands no actor serves. Taking them in place of an actor's own stops that actor.
+    pub(super) fn nobody(backend: &'static MemoryBackend) -> Commands {
+        Commands::over(mpsc::unbounded_channel().0, backend)
+    }
+
+    /// Opens the stored session again, as a new process does once this actor is gone, with a
+    /// subscriber from `from`.
+    pub(super) async fn open_again(&mut self, from: FromCursor) {
+        let session = Session::load(
+            self.backend,
+            SessionAddr(ADDR.into()),
+            &triple(),
+            &deployment(),
+        )
+        .await
+        .unwrap();
+        (self.commands, self.served) =
+            Self::serve(session, self.backend, &self.executor, &self.parts);
+        self.deliveries = subscribe(&self.commands, from, false).await;
+    }
+
+    pub(super) fn live(&mut self) -> Live {
+        Live::over(std::mem::replace(&mut self.deliveries, mpsc::channel(1).1))
+    }
+
+    pub(super) fn script(&self) -> &Script {
         self.executor.tools.4.get().unwrap()
     }
 
@@ -132,8 +197,8 @@ impl Direct {
         )
     }
 
-    /// Both reads as the open actor serves them.
-    async fn shown(&self) -> Shown {
+    /// A page as the open actor serves it.
+    pub(super) async fn page(&self) -> StoreReadOutcome {
         let request = opted_request(
             &BindIdentity::new("/project", "store-actor", "s1"),
             (None, None),
@@ -146,7 +211,12 @@ impl Direct {
                 reply,
             })
             .unwrap();
-        let StoreReadOutcome::Served(reply) = answer.await.unwrap() else {
+        answer.await.unwrap()
+    }
+
+    /// Both reads as the open actor serves them.
+    pub(super) async fn shown(&self) -> Shown {
+        let StoreReadOutcome::Served(reply) = self.page().await else {
             panic!("the open actor answers from memory");
         };
         let StoreReadReply::Page(Ok(page)) = *reply else {
@@ -157,14 +227,15 @@ impl Direct {
 
     /// Both reads of the session as a module opening it from storage finds it.
     async fn reopened(&self) -> Shown {
-        let view = Session::view(
-            self.backend,
-            SessionAddr(ADDR.into()),
-            &triple(),
-            &deployment(),
-        )
-        .await
-        .unwrap();
+        self.stored_in(self.backend).await.0
+    }
+
+    /// Both reads of the session `backend` holds, with how far past `T` its head says it last
+    /// changed.
+    pub(super) async fn stored_in(&self, backend: &MemoryBackend) -> (Shown, u64) {
+        let view = Session::view(backend, SessionAddr(ADDR.into()), &triple(), &deployment())
+            .await
+            .unwrap();
         let request = opted_request(
             &BindIdentity::new("/project", "store-actor", "s1"),
             (None, None),
@@ -173,7 +244,10 @@ impl Direct {
         let page = crate::store_read::serve_view(&view, &self.parts, &request)
             .await
             .unwrap();
-        Self::both(&page)
+        let head = crate::store_head::build(&view, &self.parts, true)
+            .await
+            .unwrap();
+        (Self::both(&page), head.reply.updated_at.unwrap() - T)
     }
 
     /// Checks that the last `calls.len()` ends of the step's calls were stored by one durable
@@ -216,16 +290,13 @@ impl Direct {
         assert_eq!(shown.calls, calls, "{case}");
         assert!(shown.grouped, "{case}");
         assert_eq!(self.reopened().await, shown, "{case}");
-        let mut live = Live {
-            deliveries: std::mem::replace(&mut self.deliveries, mpsc::channel(1).1),
-            ends: Vec::new(),
-        };
+        let mut live = self.live();
         live.run_end().await;
         live.told(calls, &shown);
     }
 }
 
-fn step_count(n: u64) -> Value {
+pub(super) fn step_count(n: u64) -> Value {
     json!([{"type": "step_count", "n": n}])
 }
 

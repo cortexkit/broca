@@ -146,6 +146,14 @@ impl ToolPlane for HoldingTools {
     fn dispatch_target(&self, _: &BatchCtx, _: &ToolCallId) -> Option<String> {
         Some("tools".into())
     }
+    fn dispatch_schema_pin(
+        &self,
+        _: &BatchCtx,
+        _: &ToolCallId,
+        _: &str,
+    ) -> Option<broca_records::record::DispatchSchemaPin> {
+        self.4.get().map(|script| script.schema_pin())
+    }
     async fn dispatch(&self, _: &BatchCtx, _: &broca_protocol::ToolCall) -> DispatchResult {
         panic!("held calls require their durable key")
     }
@@ -187,6 +195,7 @@ impl ToolPlane for HoldingTools {
         guard: &broca_core::tool_plane::ToolOpenGuard,
     ) -> DispatchResult {
         if let Some(script) = self.4.get() {
+            script.note_dispatch(call, key.as_ref().map(|key| key.call_key));
             if let Some(answer) = script.answer(ctx, call).await {
                 return answer;
             }

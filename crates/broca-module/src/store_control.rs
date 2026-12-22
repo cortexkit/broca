@@ -208,6 +208,9 @@ pub struct StoreControl {
     /// Ledger records at or below this seq are already folded into `operations`: a log's
     /// checkpoint can cover records its log still holds.
     covers_through: u64,
+    /// Whether a record past the checkpoint has arrived. All the transcript the checkpoint covers
+    /// is projected by then (see [`Self::restore_open_step`]).
+    reached_checkpoint: bool,
     /// The assistant message of the step that just ended, kept from its transcript record for
     /// the step's ledger end.
     step_message: Option<Arc<AssistantMessage>>,
@@ -345,7 +348,10 @@ impl StoreControl {
     ///
     /// The run's facts this projection keeps besides the folds are rebuilt from them: the held
     /// assistant message and its id, the open batch's calls, their keys and what is held. A
-    /// log starts between steps, so no step's start is waiting for its end.
+    /// log starts between steps, so no step's start is waiting for its end. The step's
+    /// assistant message is usually not in `conversation`: the log then starts with the
+    /// transcript records placed before its checkpoint, and what comes from that message is
+    /// rebuilt once they are projected (see [`Self::restore_open_step`]).
     pub fn at_checkpoint(
         conversation: &Conversation,
         operations: &Operations,
@@ -355,6 +361,7 @@ impl StoreControl {
             conversation: conversation.without_window(),
             operations: operations.clone(),
             covers_through,
+            reached_checkpoint: false,
             step_message: None,
             assistant_calls: Vec::new(),
             assistant_mid: None,
@@ -377,11 +384,6 @@ impl StoreControl {
             call_orders: HashMap::new(),
             ordered_runs: OrderedRuns::default(),
         };
-        if let Some((_, message, entry)) = conversation.open_entry() {
-            control.assistant_calls = calls_of(message);
-            control.call_orders = call_orders_of(&message.content);
-            control.assistant_mid = entry.facts.as_ref().map(|facts| facts.mid.clone());
-        }
         let Some(run) = operations.run.as_ref() else {
             return control;
         };
@@ -397,10 +399,6 @@ impl StoreControl {
             control.indeterminate.record_dispatch_terminal(call, true);
         }
         if let Some(batch) = &run.open_batch {
-            if conversation.open_tool_turn().is_some() {
-                control.results_mid.clone_from(&batch.results_mid);
-            }
-            control.held.step_finished(control.assistant_calls.iter());
             for call in &batch.calls {
                 if call.intent || call.terminal.is_some() {
                     control.started_tools.insert(call.id.clone());
@@ -411,38 +409,68 @@ impl StoreControl {
                 // Only the first copy can own a dispatch. An intentless repeat's finish
                 // takes its identity straight from its outcome, not from this checkpoint map.
                 if call.intent || call.key.is_some() {
-                    control.calls.entry(call.id.clone()).or_insert_with(|| {
-                        let schema_pin = call.schema_pin.as_ref().and_then(|pin| {
-                            let planned = control
-                                .assistant_calls
-                                .iter()
-                                .find(|planned| planned.tool_call_id == call.id)?;
-                            broca_session_loop::entries::served_schema_pin(
-                                &planned.tool_name,
-                                &pin.parse(),
-                            )
-                        });
-                        CallIdentity {
+                    control
+                        .calls
+                        .entry(call.id.clone())
+                        .or_insert_with(|| CallIdentity {
                             key: call.key.clone(),
-                            schema_pin,
-                            module_id: None,
-                        }
-                    });
+                            ..Default::default()
+                        });
                 }
                 if let Some(held) = call.held_reply.as_ref().filter(|_| call.terminal.is_none()) {
                     let _ = control.wait.record(&Record::ToolHeld(held.clone()));
-                    control.held.held(
-                        &BatchId(held.batch_id.clone()),
-                        &held.tool_call_id,
-                        &held.call_key,
-                        &held.module,
-                        &held.reason,
-                        held.held_at_ms,
-                    );
+                    note_held(&mut control.held, held);
                 }
             }
         }
+        control.restore_open_step();
         control
+    }
+
+    /// Rebuilds what a checkpoint taken inside a step owes to the step's assistant message: the
+    /// calls it made and their places, its id, the id of the open batch's results, the tools'
+    /// names of the held calls, and the schema pins of the dispatched ones. The message is either
+    /// in the checkpoint's conversation, or among the transcript records the log starts with, so
+    /// this runs again when the first record past the checkpoint arrives. The records that said
+    /// this when the step ran are ledger records, which were sealed with the checkpoint.
+    fn restore_open_step(&mut self) {
+        if !self.assistant_calls.is_empty() {
+            return;
+        }
+        let Some((_, message, entry)) = self.conversation.open_entry() else {
+            return;
+        };
+        self.assistant_calls = calls_of(message);
+        self.call_orders = call_orders_of(&message.content);
+        self.assistant_mid = entry.facts.as_ref().map(|facts| facts.mid.clone());
+        let Some(batch) = self
+            .operations
+            .run
+            .as_ref()
+            .and_then(|run| run.open_batch.as_ref())
+        else {
+            return;
+        };
+        self.results_mid.clone_from(&batch.results_mid);
+        self.held.step_finished(self.assistant_calls.iter());
+        for (at, call) in batch.calls.iter().enumerate() {
+            if let Some(held) = call.held_reply.as_ref().filter(|_| call.terminal.is_none()) {
+                note_held(&mut self.held, held);
+            }
+            // A repeated id's identity is its first copy's.
+            if batch.calls[..at].iter().any(|copy| copy.id == call.id) {
+                continue;
+            }
+            let (Some(pin), Some(planned), Some(identity)) = (
+                &call.schema_pin,
+                (self.assistant_calls.iter()).find(|planned| planned.tool_call_id == call.id),
+                self.calls.get_mut(&call.id),
+            ) else {
+                continue;
+            };
+            identity.schema_pin =
+                broca_session_loop::entries::served_schema_pin(&planned.tool_name, &pin.parse());
+        }
     }
 
     fn run_id(&self) -> Option<RunId> {
@@ -543,6 +571,10 @@ impl StoreControl {
         next: Option<&Record>,
         live: bool,
     ) -> Result<Vec<StoreUnit>, String> {
+        if seq > self.covers_through && !self.reached_checkpoint {
+            self.reached_checkpoint = true;
+            self.restore_open_step();
+        }
         self.wait.record(record)?;
         let mut out = Vec::new();
         let mut units = Units { seq, out: &mut out };
@@ -1372,6 +1404,17 @@ fn emit_step_end(mid: &str, step: &StepEndUnits, units: &mut Units<'_>) {
     if !step.already_started {
         units.boundary(mid, message_lifecycle_event(Some(mid.to_owned()), true));
     }
+}
+
+fn note_held(held: &mut HeldCallsProjection, reply: &broca_session_store::record::ToolHeld) {
+    let _ = held.held(
+        &BatchId(reply.batch_id.clone()),
+        &reply.tool_call_id,
+        &reply.call_key,
+        &reply.module,
+        &reply.reason,
+        reply.held_at_ms,
+    );
 }
 
 fn calls_of(message: &Message) -> Vec<ToolCall> {

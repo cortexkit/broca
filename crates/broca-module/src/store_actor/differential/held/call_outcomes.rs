@@ -10,18 +10,23 @@ use broca_protocol::content::{
     AssistantMessage, ContentBlock, FinishReason, ToolCall, ToolOutputPart,
 };
 use broca_protocol::{ApprovalResponse, MessageId, ProviderControl, Usage};
+use broca_session_store::record::{Record, ToolOutcome};
 use cortexkit_role_llm_runner::live::{LiveEvent, ToolFinished};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::Mutex;
 
+use super::super::super::subscribe_tests::{resume, resume_wire};
 use crate::actor::{CancelOutcome, SendPlan, SubscribeOutcome};
 use crate::fanout::{Delivery, FromCursor};
 use broca_protocol::caller::ControlUnit;
 
+mod durability;
 mod held_calls;
 mod one_barrier;
 mod outcomes;
+mod repeated_ids;
+mod replays;
 
 /// The script's clock starts far past the wall clock, so no time an actor stamps itself can be
 /// the newest one a session holds.
@@ -58,6 +63,8 @@ pub(crate) struct Script {
     /// Calls that wait, once sent, until the test lets them answer.
     gates: HashMap<&'static str, Notify>,
     sent: Mutex<HashSet<String>>,
+    /// The id and key of each call the provider was sent, in the order it was sent them.
+    dispatched: Mutex<Vec<(String, Option<String>)>>,
     /// Said when the provider hears that the batch's calls are all in, and waited for before the
     /// batch closes.
     close: Option<(Notify, Notify)>,
@@ -98,6 +105,32 @@ impl Script {
             }
         })
         .await;
+    }
+
+    /// The schema every scripted tool is dispatched against: a read shows it as
+    /// [`served_pin`] of the tool's name.
+    pub(super) fn schema_pin(&self) -> broca_records::record::DispatchSchemaPin {
+        broca_records::record::DispatchSchemaPin {
+            schema_digest: "b".repeat(64),
+            semantics: 1,
+            major: Some(3),
+        }
+    }
+
+    pub(super) fn note_dispatch(&self, call: &ToolCall, key: Option<&str>) {
+        self.dispatched
+            .lock()
+            .unwrap()
+            .push((call.tool_call_id.0.clone(), key.map(str::to_owned)));
+    }
+
+    /// The key the provider was sent the call `id` with. It is sent each id once at most.
+    fn sent_key(&self, id: &str) -> String {
+        let dispatched = self.dispatched.lock().unwrap();
+        let mut keys = dispatched.iter().filter(|(sent, _)| sent == id);
+        let (_, key) = keys.next().expect("the call was sent");
+        assert!(keys.next().is_none(), "`{id}` was sent twice");
+        key.clone().expect("a call is sent with its key")
     }
 
     pub(super) fn batch_started(&self) -> Result<(), ToolPlaneError> {
@@ -207,6 +240,11 @@ impl broca_core::HookPlane for Script {
             _ => Ok(HookAnswer::Pass),
         }
     }
+}
+
+/// [`Script::schema_pin`] as it is served for a call dispatched to `tool`.
+fn served_pin(tool: &str) -> String {
+    format!("tp2:{tool}:{}:3", "b".repeat(64))
 }
 
 /// The tools the scripted plan offers. A call to any other tool fails validation.
@@ -498,6 +536,70 @@ impl Side {
         shown
     }
 
+    /// The records the session holds, oldest first.
+    async fn records(&self) -> Vec<Record> {
+        self.registry
+            .store_runtime()
+            .unwrap()
+            .current_view(&self.key)
+            .await
+            .unwrap()
+            .unwrap()
+            .records_from(0)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect()
+    }
+
+    /// The outcomes the session holds, oldest first.
+    async fn outcomes(&self) -> Vec<ToolOutcome> {
+        self.records()
+            .await
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::ToolOutcome(outcome) => Some(outcome),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The provider's late answer `late` to the call `id` it holds under `key`.
+    async fn answers_held(&self, id: &str, key: &str) {
+        let synced = self.executor.slots.deposit(
+            &self.key,
+            &ToolCallId(id.into()),
+            key,
+            ToolResult {
+                tool_call_id: ToolCallId(id.into()),
+                output: ToolOutput::Text {
+                    text: "late".into(),
+                },
+                cut: None,
+                provider_error_code: None,
+                is_error: false,
+            },
+        );
+        self.registry
+            .resume_for_late_result(&self.key)
+            .await
+            .unwrap();
+        broca_test_support::wait_for("the late result is stored", synced, String::new)
+            .await
+            .unwrap();
+    }
+
+    /// Where a `session.read` made now says its reader resumes from.
+    async fn read_head(&self) -> FromCursor {
+        let read = self
+            .registry
+            .read(opted_request(&self.key, (None, None), (true, false, false)))
+            .await
+            .unwrap();
+        resume_wire(&read.head.expect("the session has events"))
+    }
+
     async fn closed(&self) {
         broca_test_support::wait_until("the session's actor closes", || async {
             match self.registry.slot_state(&self.key) {
@@ -549,20 +651,34 @@ impl Side {
 struct Live {
     deliveries: mpsc::Receiver<Delivery>,
     ends: Vec<ToolFinished>,
+    /// The cursor of each end.
+    cursors: Vec<broca_core::Cursor>,
+    /// Every unit delivered, with its cursor and its event.
+    units: Vec<Arc<crate::fanout::ControlEvent>>,
 }
 
 impl Live {
     async fn of(side: &Side) -> Self {
+        Self::from(side, FromCursor::Start).await
+    }
+
+    async fn from(side: &Side, from: FromCursor) -> Self {
         let (sink, deliveries) = mpsc::channel(4096);
         let attached = side
             .registry
-            .route_subscribe(&side.key, FromCursor::Start, sink)
+            .route_subscribe(&side.key, from, sink)
             .await
             .unwrap();
         assert_eq!(attached, SubscribeOutcome::Attached);
+        Self::over(deliveries)
+    }
+
+    fn over(deliveries: mpsc::Receiver<Delivery>) -> Self {
         Self {
             deliveries,
             ends: Vec::new(),
+            cursors: Vec::new(),
+            units: Vec::new(),
         }
     }
 
@@ -574,16 +690,47 @@ impl Live {
             })
             .await
             .expect("the stream stays open");
-            let Delivery::Control(control) = next else {
+            let Some(control) = self.keep(next) else {
                 continue;
             };
-            if let Some(LiveEvent::ToolFinished(end)) = &control.2 {
-                self.ends.push(end.clone());
-            }
             if done(self, control.1.as_ref()) {
                 return;
             }
         }
+    }
+
+    fn keep(&mut self, delivery: Delivery) -> Option<Arc<crate::fanout::ControlEvent>> {
+        let Delivery::Control(control) = delivery else {
+            return None;
+        };
+        if let Some(LiveEvent::ToolFinished(end)) = &control.2 {
+            self.ends.push(end.clone());
+            self.cursors.push(control.0);
+        }
+        self.units.push(Arc::clone(&control));
+        Some(control)
+    }
+
+    /// Keeps whatever still arrives until the stream has been quiet for a while.
+    async fn settled(&mut self) {
+        let quiet = std::time::Duration::from_millis(300);
+        while let Ok(Some(delivery)) = tokio::time::timeout(quiet, self.deliveries.recv()).await {
+            self.keep(delivery);
+        }
+    }
+
+    /// Where a subscriber that has every unit delivered so far resumes from.
+    fn last(&self) -> FromCursor {
+        resume(self.units.last().expect("a unit was delivered").0)
+    }
+
+    /// Each end with its cursor, both as a client receives them.
+    fn told_at(&self) -> Vec<(Value, Value)> {
+        self.cursors
+            .iter()
+            .map(|cursor| json!(broca_wire::CursorWire::from(*cursor)))
+            .zip(self.ends.iter().map(|end| json!(end)))
+            .collect()
     }
 
     /// Waits for `count` ends in all.

@@ -46,7 +46,8 @@ pub(super) fn resume(cursor: Cursor) -> FromCursor {
     resume_wire(&wire)
 }
 
-fn resume_wire(wire: &broca_wire::CursorWire) -> FromCursor {
+/// A resume from the cursor a read or a stream served.
+pub(super) fn resume_wire(wire: &broca_wire::CursorWire) -> FromCursor {
     FromCursor::Resume {
         cursor: Cursor::new(wire.wal_seq, wire.sub_index),
         proof: ResumeCursorProof::new(
