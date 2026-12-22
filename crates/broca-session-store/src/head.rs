@@ -18,7 +18,7 @@
 
 use broca_records::floor::SEALED_IMPORT_FEATURE;
 
-use crate::codec::{ByteBuf, DecodeError, Id128, Message as _};
+use crate::codec::{ByteBuf, DecodeError, DecodeErrorKind, Id128, Message as _};
 use crate::keys::{self, Cipher, DataKey, DeploymentKey, UnwrapError};
 
 /// The head format this build writes and reads. A head of any other format refuses by name.
@@ -153,6 +153,36 @@ crate::message! {
     }
 }
 
+/// The largest integer a JSON number carries exactly. Part numbers are served in JSON, so the
+/// numbering must leave room for one above `tag_before`.
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+impl SessionStart {
+    /// The highest ordinal a session may hold. Reads name a range by an exclusive upper bound,
+    /// so the ordinal after the last message must still fit in a `u64`.
+    pub const MAX_ORDINAL: u64 = u64::MAX - 1;
+
+    /// Refuses a start no session can have. Nothing comes before message 1, so a session that
+    /// starts there has no earlier part number.
+    pub(crate) fn check(&self) -> Result<(), DecodeError> {
+        let refused = if self.first_ordinal == 0 {
+            "first_ordinal is 0"
+        } else if self.first_ordinal > Self::MAX_ORDINAL {
+            "first_ordinal is above the highest ordinal"
+        } else if self.tag_before >= MAX_SAFE_INTEGER {
+            "tag_before leaves no part number above it"
+        } else if self.first_ordinal == 1 && self.tag_before != 0 {
+            "tag_before is set for a session that starts at message 1"
+        } else {
+            return Ok(());
+        };
+        Err(DecodeError::new(
+            "SessionStart",
+            DecodeErrorKind::BadValue(refused),
+        ))
+    }
+}
+
 crate::message! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Head {
@@ -203,6 +233,27 @@ impl Head {
     /// The session's cipher mode, as its head names it.
     pub fn cipher(&self) -> Cipher {
         self.cipher.unwrap_or(Cipher::XChaCha20Poly1305)
+    }
+
+    /// The ordinal of the session's first message: 1 unless the head names another.
+    pub(crate) fn first_ordinal(&self) -> u64 {
+        self.start.map_or(1, |start| start.first_ordinal)
+    }
+
+    /// The start and the feature are written together, so a head with only one of them wasn't
+    /// written by a session store. Opening it would count its messages from the wrong ordinal.
+    fn check_start(&self) -> Result<(), DecodeError> {
+        let featured = self
+            .features
+            .iter()
+            .any(|name| name == SEALED_IMPORT_FEATURE);
+        let refused = match (&self.start, featured) {
+            (None, false) => return Ok(()),
+            (Some(start), true) => return start.check(),
+            (Some(_), false) => "start without the feature sealed-import/v1",
+            (None, true) => "the feature sealed-import/v1 without start",
+        };
+        Err(DecodeError::new("Head", DecodeErrorKind::BadValue(refused)))
     }
 }
 
@@ -336,14 +387,7 @@ pub(crate) fn open_with_deployment_id(
             (key, Some(id))
         }
     };
-    if head.start.is_some()
-        || head
-            .features
-            .iter()
-            .any(|name| name == SEALED_IMPORT_FEATURE)
-    {
-        return Err(HeadError::UnsupportedFeature(SEALED_IMPORT_FEATURE));
-    }
+    head.check_start().map_err(HeadError::Decode)?;
     Ok((head, key, deployment_id))
 }
 

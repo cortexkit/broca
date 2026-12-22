@@ -248,7 +248,8 @@ pub(crate) fn check_message<T: Message + 'static>() {
 }
 
 fn check_floor(floor: &str) {
-    // Archive fields decode, but the store cannot yet open or write an archive.
+    // The store opens an archive, but can't yet read every form one may hold, so the build
+    // doesn't advertise the feature.
     if floor == SEALED_IMPORT_FEATURE {
         assert!(!KNOWN_FEATURES.contains(&floor));
         return;
