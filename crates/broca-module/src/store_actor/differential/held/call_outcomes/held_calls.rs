@@ -39,7 +39,13 @@ async fn a_held_call_ends_with_its_late_answer() {
     rig.tick().await;
     assert_eq!(rig.delivery.calls.load(Ordering::SeqCst), 1);
     live.run_end().await;
-    let held = ended("held", 60, "ok", 11, None);
+    let held = ended(
+        "held",
+        60,
+        "ok",
+        "late answer from event-1".len() as u64,
+        None,
+    );
     let calls = [held.clone(), fast.clone()];
     let shown = side.shows("the late answer came", &calls, true).await;
     live.told(&[fast, held], &shown);

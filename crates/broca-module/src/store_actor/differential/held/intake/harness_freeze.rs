@@ -192,6 +192,21 @@ fn fail_sync(side: &Side) {
     });
 }
 
+/// The write fails, and so does the sync of the next open. A chat whose write failed closes by
+/// itself, so the next entry of the same pull already opens it again.
+#[cfg(feature = "test-clock")]
+fn fail_sync_and_the_next_open(side: &Side) {
+    let root = store_root(side);
+    broca_session_store::backend::before_next_log_sync_for_test(root.clone(), move || {
+        broca_session_store::backend::before_next_log_sync_for_test(root, || {
+            Err(std::io::Error::other(
+                "synthetic WAL sync failure at the open",
+            ))
+        });
+        Err(std::io::Error::other("synthetic WAL sync failure"))
+    });
+}
+
 #[cfg(feature = "test-clock")]
 async fn closed_confirmed_through(side: &Side) -> u64 {
     use broca_session_store::{backend::SessionAddr, session::StoredLedger};
@@ -215,7 +230,7 @@ async fn failed_frozen_result_sync_pins_both_events_until_writer_reopen_confirms
     let original = parked().await;
     let frozen = frozen_from(&original).await;
     let rig = Intake::new(&frozen).await;
-    fail_sync(&frozen);
+    fail_sync_and_the_next_open(&frozen);
     rig.tick().await;
     assert_replay_receipts(&rig, &[None, None]);
     assert_unacked(&rig);
@@ -410,6 +425,9 @@ async fn failed_cancel_terminal_sync_requires_writer_confirmation_for_noop() {
         })
         .expect("the cancelled terminal reached the WAL");
     assert!(closed_confirmed_through(&frozen).await < seq);
+    // The chat closed by itself after the failed write. Its next open confirms nothing either
+    // while the storage still fails.
+    fail_sync(&frozen);
     rig.tick().await;
     assert_unacked(&rig);
     assert_replay_receipts(&rig, &[None]);

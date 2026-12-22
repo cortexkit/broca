@@ -93,6 +93,15 @@ async fn assert_parked(side: &Side) {
     assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 1);
 }
 
+/// The actor that was parked is the one that finished the run. It may have closed since, because
+/// nothing holds the finished chat open; an actor that a wake had opened would have another
+/// generation.
+fn assert_not_reopened(side: &Side, gen: u64) {
+    if let Some(actor) = side.registry.open_handle(&side.key) {
+        assert_eq!(actor.gen, gen);
+    }
+}
+
 async fn assert_completed(side: &Side) {
     broca_test_support::wait_until("saved result continues without a provider wake", || async {
         let status = side.status().await;
@@ -152,10 +161,7 @@ async fn saved_held_thaw_resumes_the_existing_parked_actor() {
     assert_eq!(attempts(&side), 0);
     thaw_parked(&side, &actor).await;
     assert_completed(&side).await;
-    assert_eq!(
-        side.registry.actor_for(&side.key).await.unwrap().gen,
-        actor.gen
-    );
+    assert_not_reopened(&side, actor.gen);
     side.registry.enable_restart_resumes();
     side.idle().await;
     assert_eq!(attempts(&side), 1);
@@ -181,10 +187,7 @@ async fn saved_held_cold_open_before_readiness_keeps_the_trigger() {
     assert_eq!(attempts(&side), 0);
     side.registry.enable_restart_resumes();
     assert_completed(&side).await;
-    assert_eq!(
-        side.registry.actor_for(&side.key).await.unwrap().gen,
-        actor.gen
-    );
+    assert_not_reopened(&side, actor.gen);
     assert_eq!(attempts(&side), 1);
     assert!(side.registry.stop_and_seal().await);
     assert!(source.registry.stop_and_seal().await);
@@ -221,10 +224,7 @@ async fn saved_held_retryable_and_unclassified_admission_wait_for_another_readin
         assert_eq!(view(&side).await.next_seq(), before);
         side.registry.enable_restart_resumes();
         assert_completed(&side).await;
-        assert_eq!(
-            side.registry.actor_for(&side.key).await.unwrap().gen,
-            actor.gen
-        );
+        assert_not_reopened(&side, actor.gen);
         side.registry.enable_restart_resumes();
         side.idle().await;
         assert_eq!(attempts(&side), 2);
@@ -294,10 +294,7 @@ async fn saved_held_retries_after_boot_readiness_without_a_second_signal() {
     .await;
     assert_completed(&side).await;
     assert_eq!(attempts(&side), 2);
-    assert_eq!(
-        side.registry.actor_for(&side.key).await.unwrap().gen,
-        actor.gen
-    );
+    assert_not_reopened(&side, actor.gen);
     assert!(side.registry.stop_and_seal().await);
     assert!(source.registry.stop_and_seal().await);
 }
@@ -802,10 +799,7 @@ async fn saved_held_partial_progress_retries_the_remaining_answer_on_the_same_ac
     )
     .await;
     side.idle().await;
-    assert_eq!(
-        side.registry.actor_for(&side.key).await.unwrap().gen,
-        actor.gen
-    );
+    assert_not_reopened(&side, actor.gen);
     assert_eq!(attempts(&side), 2);
     assert_eq!(hooks.calls.load(Ordering::SeqCst), 3);
     assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 2);

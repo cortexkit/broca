@@ -76,7 +76,7 @@ impl Round {
                         }
                         resolved_credential = credential;
                     }
-                    None if live && operations.run_going => return None,
+                    None if live && operations.run_goes_on() => return None,
                     None => {}
                 }
             }
@@ -97,7 +97,7 @@ impl Round {
             remaining,
             account: schedule.round_account,
             resolved_credential,
-            live: live && operations.run_going,
+            live: live && operations.run_goes_on(),
         })
     }
 
