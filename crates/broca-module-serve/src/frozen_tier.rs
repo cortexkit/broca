@@ -117,11 +117,23 @@ pub fn before_attempt(sending: &Sending<'_>) -> Option<Arc<dyn BeforeAttempt>> {
 }
 
 /// The same question once, for a request sent outside the run that froze `config`: a cache warm
-/// or a fork.
-pub fn check_run(config: &RunConfig) -> Result<(), String> {
+/// or a fork. With `used_fallback` the request goes to the run's single refusal fallback, so its
+/// own model, render and price are the ones that count.
+pub fn check_run(config: &RunConfig, used_fallback: bool) -> Result<(), String> {
     let provider = config.model.provider_module_id.as_str();
+    let fallback = config
+        .frozen_render_config
+        .get("refusal_fallback")
+        .filter(|fallback| used_fallback && !fallback.is_null());
+    let (render, model) = match fallback {
+        Some(fallback) => (
+            &fallback["frozen"],
+            fallback["model"]["model_id"].as_str().unwrap_or_default(),
+        ),
+        None => (&config.frozen_render_config, config.model.model_id.as_str()),
+    };
     FrozenTier::new(
-        &config.frozen_render_config,
+        render,
         config
             .account_route
             .as_ref()
@@ -131,9 +143,121 @@ pub fn check_run(config: &RunConfig) -> Result<(), String> {
             .as_ref()
             .and_then(|selection| selection.auth_method.as_deref()),
         config.served_provider.as_deref().unwrap_or(provider),
-        &config.model.model_id,
+        model,
     )
     .map_or(Ok(()), |tier| {
         tier.check_now().map_err(|error| error.message)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broca_catalog::{CatalogCache, CatalogSource};
+    use broca_protocol::LogicalServiceTier::Fast;
+    use serde_json::json;
+
+    const OWN: &str = "test-own";
+    const FALLBACK: &str = "test-fallback";
+
+    /// Makes Fast sold for each of `priced` and for no other model.
+    fn sell(priced: &[&str]) {
+        let usd = |units: u64| json!({"state": "priced", "currency": "USD", "exponent": 9, "units": units});
+        let mut models = json!({});
+        for model in [OWN, FALLBACK] {
+            let mut row = json!({
+                "existence": "present", "limit.context": 200_000, "limit.output": 4096,
+                "wire.npm": {"from": "provider", "value": "@ai-sdk/anthropic"},
+                "wire.api": {"from": "curated", "value": "https://api.anthropic.com/v1"},
+                "rate.input": usd(1), "rate.output": usd(2),
+            });
+            if priced.contains(&model) {
+                row["rate.input.mode.fast"] = usd(3);
+                row["rate.output.mode.fast"] = usd(4);
+            }
+            models[format!("anthropic/{model}")] = row;
+        }
+        let cache = Arc::new(CatalogCache::empty());
+        let response = serde_json::from_value(
+            json!({"source": "test", "resolved_at_ms": 0, "catalog_version": 1, "models": models}),
+        );
+        cache
+            .install_for_test(response.unwrap(), CatalogSource::Fusiform)
+            .unwrap();
+        broca_catalog::install_global_catalog_cache(cache);
+    }
+
+    fn fast(model: &str) -> FrozenRenderConfig {
+        let mut frozen = broca_provider::families::anthropic_apikey_frozen_config(model);
+        frozen.speed = Some("fast".into());
+        frozen.service_tier_requested = Some(Fast);
+        frozen.service_tier_applied = Some(Fast);
+        frozen
+    }
+
+    /// The catalog loads a moment after a start. Until then a run may not send, but nothing says
+    /// its level is gone, so the refusal must be one a waiting run survives.
+    #[test]
+    fn a_catalog_not_loaded_yet_refuses_only_for_now() {
+        let _gate = broca_catalog::runtime::test_catalog_lock().lock();
+        let render = serde_json::to_value(fast(OWN)).unwrap();
+        let tier = FrozenTier::new(&render, "anthropic", None, "anthropic", OWN).unwrap();
+        broca_catalog::install_global_catalog_cache(Arc::new(CatalogCache::empty()));
+        let error = tier.check_now().unwrap_err();
+        assert_eq!(error.class, ErrorClass::Transient);
+        assert_eq!(
+            error.provider_code.as_deref(),
+            Some(SERVICE_TIER_UNAVAILABLE)
+        );
+        sell(&[OWN]);
+        tier.check_now().unwrap();
+        sell(&[]);
+        assert_eq!(tier.check_now().unwrap_err().class, ErrorClass::Permanent);
+    }
+
+    /// A warm repeats a request the run already sent, so it needs the level of the model that
+    /// request went to: the run's own, or its fallback.
+    #[test]
+    fn a_warm_needs_the_level_of_the_model_it_goes_to() {
+        use broca_provider::wire::{
+            CacheClass, CachePolicy, CacheTtl, MarkerSyntax, RefusalFallbackConfig,
+        };
+        let _gate = broca_catalog::runtime::test_catalog_lock().lock();
+        let mut frozen = fast(OWN);
+        frozen.cache = Some(CachePolicy {
+            version: 1,
+            class: CacheClass::Markers {
+                syntax: MarkerSyntax::AnthropicCacheControl,
+                ttl: CacheTtl::FiveMinutes,
+                max_breakpoints: 4,
+                lookback_blocks: 20,
+                tail: None,
+                omit_ttl: false,
+            },
+        });
+        frozen.refusal_fallback = Some(Box::new(RefusalFallbackConfig {
+            model: broca_protocol::ModelHandle::new("anthropic", FALLBACK),
+            context_limit: None,
+            frozen: fast(FALLBACK),
+        }));
+        let config: RunConfig = serde_json::from_value(json!({
+            "model": {"provider_module_id": "anthropic", "model_id": OWN},
+            "tools": [], "tool_choice": {"type": "auto"}, "generation": {},
+            "response_format": {"type": "text"}, "context_epoch": 0,
+            "renderer_version": frozen.renderer_version,
+            "frozen_render_config": serde_json::to_value(&frozen).unwrap(),
+        }))
+        .unwrap();
+        for (sold, gone, used_fallback) in [(OWN, FALLBACK, false), (FALLBACK, OWN, true)] {
+            sell(&[sold]);
+            crate::cache_warm::warmable_config(&config, used_fallback).unwrap();
+            sell(&[gone]);
+            let Err(broca_module::WarmError::Unsupported(reason)) =
+                crate::cache_warm::warmable_config(&config, used_fallback)
+            else {
+                panic!("a warm of {sold} is refused");
+            };
+            assert!(reason.contains(&format!("anthropic/{sold}")), "{reason}");
+        }
+    }
 }
