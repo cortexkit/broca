@@ -4,8 +4,8 @@ use super::*;
 use broca_records::floor::{
     CHAT_ARRIVAL_ORDER_FEATURE, PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V5,
     RECORD_FIELDS_FEATURE_V6, RECORD_FIELDS_FEATURE_V7, ROUTED_CONTEXT_WINDOW_FEATURE,
-    ROUTING_ADMISSION_FEATURE, STOPPED_STEP_USAGE_FEATURE, TOOL_REMOVALS_FEATURE,
-    TOOL_ROUTES_FEATURE,
+    ROUTING_ADMISSION_FEATURE, SEALED_IMPORT_FEATURE, STOPPED_STEP_USAGE_FEATURE,
+    TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
 };
 
 pub(super) fn reject_imported_display(record: &Record) -> Result<(), SessionError> {
@@ -262,6 +262,7 @@ impl<B: SessionBackend> Session<B> {
             ROUTED_CONTEXT_WINDOW_FEATURE,
             CHAT_ARRIVAL_ORDER_FEATURE,
             ROUTING_ADMISSION_FEATURE,
+            SEALED_IMPORT_FEATURE,
         ] {
             if self.head.features.iter().any(|feature| feature == required) {
                 self.backend.require_features(&[required])?;

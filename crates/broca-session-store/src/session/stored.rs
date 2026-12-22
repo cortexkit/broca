@@ -707,12 +707,21 @@ pub(super) async fn read_block<B: SessionBackend>(
         .map_err(SessionError::Segment)
 }
 
+/// The conversation the session's first log starts from: no message, with the count of placed
+/// messages at the one before the session's first. That count only gives the first message its
+/// ordinal; for an archive that starts above 1 it names no message the session could read.
+pub(super) fn starting_conversation(head: &Head) -> Conversation {
+    let mut conversation = Conversation::new(head.appends_in_conversation.unwrap_or(false));
+    conversation.placed = head.first_ordinal() - 1;
+    conversation
+}
+
 /// The checkpoint the session's first log starts from: empty state.
 pub(super) fn first_log_checkpoint(head: &Head) -> Checkpoint {
     Checkpoint {
         covers_through: 0,
         next_seq: 1,
-        conversation: Conversation::new(head.appends_in_conversation.unwrap_or(false)),
+        conversation: starting_conversation(head),
         operational: Default::default(),
         transcript_base: None,
         ledger_base: None,
