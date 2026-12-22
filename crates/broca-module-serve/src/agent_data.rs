@@ -366,30 +366,30 @@ struct SessionInventory {
 /// the code, and each op may refuse only the codes its row of the agent-data table lists, so a
 /// door code maps to the first allowed code that carries its meaning, and to `unavailable` (a
 /// plain retry) when the op allows none:
-/// - a cut the door will serve once its import progresses (`cut_import_pending`, and
-///   `not_found` from a door older than hub moves) is `cut_not_ready`, retried within the step;
-/// - a cut the door will never serve here (`cut_not_published`, `cut_takeover_closed`,
+/// - a cut not yet published or imported here (also `not_found` on older doors) is
+///   `cut_not_ready`, retried only within the step;
+/// - a cut the door will never serve here (`cut_takeover_closed`,
 ///   `cut_range_not_local`, and `cut_item_missing`: the cut's verified manifest doesn't list
 ///   this session, and never will) aborts the move, as `cut_unknown` or `participant_failed`;
-/// - bytes that fail the door's own check (`verify_failed`) are `digest_mismatch`.
+/// - bytes that fail verification or disagree with the cut index are `digest_mismatch`.
 ///
 /// `diverged` allows none of the aborting codes. A cut that cannot be compared there makes the
 /// ref's divergence unknown, which blocks the move, so the failure carries that reason too.
 /// The door's code stays in the message, and in `detail.reason` of a `participant_failed`.
 fn door_failure(op: Op, error: SessionDoorError) -> CutReadFailure {
     let (wanted, unknown_cause): (&[&str], _) = match error.door_code.as_deref() {
-        Some("not_found" | "cut_import_pending") => (&["cut_not_ready"], None),
-        Some("verify_failed") => (
-            &["digest_mismatch", "participant_failed"],
-            Some("verify_failed"),
-        ),
-        Some("cut_not_published") => (&ABORTS, Some("cut_not_published")),
+        Some("not_found" | "cut_import_pending" | "cut_not_published") => {
+            (&["cut_not_ready"], None)
+        }
+        Some("verify_failed") => (MISMATCH, Some("verify_failed")),
+        Some("cut_digest_mismatch") => (MISMATCH, Some("cut_digest_mismatch")),
         Some("cut_takeover_closed") => (&ABORTS, Some("cut_takeover_closed")),
         Some("cut_range_not_local") => (&ABORTS, Some("cut_range_not_local")),
         Some("cut_item_missing") => (&ABORTS, Some("cut_item_missing")),
         _ => (&[], None),
     };
     const ABORTS: [&str; 2] = ["cut_unknown", "participant_failed"];
+    const MISMATCH: &[&str] = &["digest_mismatch", "participant_failed"];
     let detail = |code: &str| match (code, error.door_code.as_deref()) {
         ("participant_failed", Some(door)) => json!({ "reason": door }),
         _ => Value::Null,
@@ -840,8 +840,8 @@ mod door_failure_tests {
         )
     }
 
-    const STOPS: [&str; 4] = [
-        "cut_not_published",
+    const PENDING: [&str; 3] = ["not_found", "cut_import_pending", "cut_not_published"];
+    const STOPS: [&str; 3] = [
         "cut_takeover_closed",
         "cut_range_not_local",
         "cut_item_missing",
@@ -852,13 +852,13 @@ mod door_failure_tests {
     #[test]
     fn each_op_refuses_only_its_allowed_codes_with_the_door_codes_meaning() {
         let doors = [
-            Some("not_found"),
-            Some("cut_import_pending"),
             Some("verify_failed"),
+            Some("cut_digest_mismatch"),
             Some("lease_unavailable"),
             None,
         ]
         .into_iter()
+        .chain(PENDING.map(Some))
         .chain(STOPS.map(Some));
         for op in [Op::Prepare, Op::Diverged, Op::Import, Op::Activate] {
             for door in doors.clone() {
@@ -883,7 +883,7 @@ mod door_failure_tests {
 
     #[test]
     fn import_retries_a_pending_cut_and_names_the_door_code_when_it_aborts() {
-        for door in ["not_found", "cut_import_pending"] {
+        for door in PENDING {
             let body = failure(Op::Import, Some(door)).refusal;
             assert_eq!(body.code.as_str(), "cut_not_ready");
             assert_eq!(
@@ -896,13 +896,12 @@ mod door_failure_tests {
             assert_eq!(body.code.as_str(), "participant_failed");
             assert_eq!(body.detail, Some(json!({ "reason": door })));
         }
-        assert_eq!(
-            failure(Op::Import, Some("verify_failed"))
-                .refusal
-                .code
-                .as_str(),
-            "digest_mismatch"
-        );
+        for door in ["verify_failed", "cut_digest_mismatch"] {
+            let body = failure(Op::Import, Some(door)).refusal;
+            assert_eq!(body.code.as_str(), "digest_mismatch", "{door}");
+            assert!(!driver_action_for(Op::Import, &body.code).retryable());
+            assert_eq!(failure(Op::Diverged, Some(door)).unknown_cause, Some(door));
+        }
         assert_eq!(
             failure(Op::Activate, Some(STOPS[0])).refusal.code.as_str(),
             "cut_unknown"
@@ -916,9 +915,11 @@ mod door_failure_tests {
         for door in STOPS {
             assert_eq!(failure(Op::Diverged, Some(door)).unknown_cause, Some(door));
         }
-        let pending = failure(Op::Diverged, Some("cut_import_pending"));
-        assert_eq!(pending.unknown_cause, None);
-        assert_eq!(pending.refusal.code.as_str(), "cut_not_ready");
+        for door in PENDING {
+            let pending = failure(Op::Diverged, Some(door));
+            assert_eq!(pending.unknown_cause, None);
+            assert_eq!(pending.refusal.code.as_str(), "cut_not_ready");
+        }
     }
 }
 
