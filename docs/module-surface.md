@@ -149,7 +149,9 @@ builds broca from source in a clean environment meets it as an admission failure
 The catalog is served by `fusiform` and cached on disk at
 `$BROCA_STATE_ROOT/catalog/fusiform-lkg.json`. The LKG survives restarts and the
 poller refreshes it every 30 minutes. A new state root needs a catalog before it
-can serve models.
+can serve models. After such a start the poller reads again every 2 minutes for the
+first 10, because a newly installed `fusiform` serves its current models before the
+rows it derives from the price history.
 
 Either of these satisfies it:
 
