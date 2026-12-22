@@ -136,6 +136,10 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.cut_records().await
     }
 
+    async fn newest_answered_step(&self) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.writer.newest_answered_step().await
+    }
+
     async fn mid_run_applies(
         &self,
         run_id: &str,

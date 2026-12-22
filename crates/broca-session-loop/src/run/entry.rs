@@ -220,6 +220,10 @@ where
             }
         },
     };
+    if let Some(ctx) = &compaction {
+        let after_input = crate::repetition::after_input(&admission.render_config);
+        waiting_cut::seal(&mut placed, seams, ctx, after_input).await;
+    }
     // Every end a run writes is followed by a notice of the session's changes; a pause isn't
     // an end.
     if finished.paused.is_none() {

@@ -136,7 +136,8 @@ where
         start
     };
     let mut checkpoint = None;
-    // A compaction seal between StepStart and Attempt leaves only the attempt in the tail.
+    // Older sessions hold seals made between a step's start and its attempt, which left only the
+    // attempt in the tail.
     let open_step = attempt.filter(|(seq, step)| records.iter().any(|(at, record)| at < seq && matches!(record, Record::StepStart(start) if start.run_id == run_id && start.step_id == *step && start.mid.is_some())));
     if let Some((seq, _)) = open_step {
         if records.first().is_none_or(|(seq, _)| *seq != 1) {

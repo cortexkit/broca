@@ -973,6 +973,10 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         self.session.cut_records().await
     }
 
+    async fn newest_answered_step(&self) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.session.newest_answered_step().await
+    }
+
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,

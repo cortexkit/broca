@@ -108,7 +108,7 @@ async fn previous_cache_read<W: Writer>(
     else {
         return Ok(None);
     };
-    let records = writer.open_log_records().await?;
+    let records = writer.newest_answered_step().await?;
     let Some((at, end)) =
         records
             .iter()

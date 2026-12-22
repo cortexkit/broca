@@ -348,7 +348,8 @@ impl StoreControl {
     ///
     /// The run's facts this projection keeps besides the folds are rebuilt from them: the held
     /// assistant message and its id, the open batch's calls, their keys and what is held. A
-    /// log starts between steps, so no step's start is waiting for its end. The step's
+    /// log starts between steps, so no step's start is waiting for its end; one that an earlier
+    /// version sealed may start inside a step. The step's
     /// assistant message is usually not in `conversation`: the log then starts with the
     /// transcript records placed before its checkpoint, and what comes from that message is
     /// rebuilt once they are projected (see [`Self::restore_open_step`]).

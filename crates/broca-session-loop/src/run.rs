@@ -109,6 +109,7 @@ mod resolved;
 use resolved::{resolve, Resolved};
 mod stopped_usage;
 mod stops;
+mod waiting_cut;
 use stops::{
     append_end, closing_places, finish, finish_idle, hard_stop, name_resumed_from,
     pause_before_batch, stop_before_batch, stopped_batch, stopped_batch_in,
@@ -1107,6 +1108,10 @@ where
         }
         Resolution::Paused(_) => Err(LoopError::Unsupported("a paused run")),
     }?;
+    if let Some(ctx) = &compaction {
+        let after_input = crate::repetition::after_input(&admission.render_config);
+        waiting_cut::seal(writer, seams, ctx, after_input).await;
+    }
     if let Some(transport) = &mut moved_transport {
         transport.finished(&finished);
     }
@@ -2177,6 +2182,29 @@ where
                 .as_ref()
                 .is_some_and(|run| run.cancel.is_some());
         if let (Some(ctx), false) = (compaction, ending || replaying_boundary) {
+            // A cut an earlier step applied is sealed before this one starts (see `waiting_cut`).
+            let after_input = crate::repetition::after_input(&admission.render_config);
+            if waiting_cut::seal(writer, seams, ctx, after_input).await {
+                // The seal moved the runs wholly before the cut out of the window and kept only
+                // those whose settings still shape a request (see `Conversation::seal_window`).
+                // The run's list is read again from the sealed conversation, as a run starting now
+                // would read it, so later steps carry the bounded list rather than every run the
+                // history held when this run started. Every renderer gives the same bytes for both
+                // lists (`openai_responses_chatgpt::reduce_episodes`).
+                episodes = match render_history(
+                    writer,
+                    parts,
+                    tool_sets,
+                    admission.mid_run.signed_floor.as_ref(),
+                )
+                .await
+                {
+                    Ok(history) => Arc::new(history),
+                    Err(error) => {
+                        return signed_floor::finish_error(writer, seams, admission, error).await
+                    }
+                };
+            }
             if let Err(message) = crate::compaction::apply_boundary(
                 writer,
                 admission,
@@ -2484,47 +2512,6 @@ where
                     .await?;
             }
             shown_tags = broca_session_store::record::TagRange::of_sorted(&rendered.shown_tags());
-            // The session's cut lies above the window's start: the history before its first kept
-            // entry is sealed now, before the request goes out. The request is already built, so
-            // this changes none of its bytes. The cut may be this step's, from a view the provider
-            // pushed between steps (applied at the step's start) or one it returned while the
-            // request was prepared, or one applied before the history was ever sealed.
-            if let Some(ordinal) = crate::compaction::cut_to_seal(writer, ctx) {
-                let start = writer.conversation().window_start();
-                crate::compaction::seal_at_cut(
-                    writer,
-                    seams,
-                    ctx,
-                    ordinal,
-                    crate::repetition::after_input(&admission.render_config),
-                )
-                .await?;
-                let sealed_from = writer.conversation().window_start();
-                ctx.session.sealed_at(ordinal, sealed_from);
-                if sealed_from != start {
-                    // The seal moved the runs wholly before the cut out of the window and kept
-                    // only those whose settings still shape a request (see
-                    // `Conversation::seal_window`). The run's list is read again from the sealed
-                    // conversation, as a run starting now would read it, so later steps carry the
-                    // bounded list rather than every run the history held when this run started.
-                    // Every renderer gives the same bytes for both lists
-                    // (`openai_responses_chatgpt::reduce_episodes`).
-                    episodes = match render_history(
-                        writer,
-                        parts,
-                        tool_sets,
-                        admission.mid_run.signed_floor.as_ref(),
-                    )
-                    .await
-                    {
-                        Ok(history) => Arc::new(history),
-                        Err(error) => {
-                            return signed_floor::finish_error(writer, seams, admission, error)
-                                .await
-                        }
-                    };
-                }
-            }
         }
         let opts = with_plan_system(writer, admission, &durable_system, opts);
         let mut fallback_opts = plan_notes::for_fallback(writer, admission, seams.provider, &opts)?;

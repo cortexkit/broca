@@ -169,6 +169,13 @@ are sealed into a segment, an immutable object made of a readable header, indivi
 blocks, a sealed index and a footer. The new log starts from a checkpoint of the conversation at
 the cut. A cut must fall where an input or an assistant message starts, with no tool turn open.
 
+The seal waits for a boundary between two steps: the step that applies a cut runs to its end on the
+log it started in, and the history is sealed before the next step starts, or once the run has ended.
+A step's own records, its start above all, therefore stay in the open log for as long as the step
+can still be sent again, and a log starts between steps. A cut still waiting when broca stops is
+sealed before the session's next step. Sessions written by earlier versions may hold logs that
+start inside a step.
+
 Blocks aim at 16 KiB of encoded records and never split a record. Each input or assistant message
 starts a group, and the tool replies and facts that follow it stay in its group, so a tool call and
 its results are sealed together; a group larger than the target gets a block of its own. When a
