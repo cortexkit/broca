@@ -711,6 +711,26 @@ pub fn bound_module_unavailable_detail(detail: &str) -> String {
 }
 
 impl ToolOutput {
+    /// Output size for live and saved tool cards, after intake limits but before display
+    /// clipping. Count media by stored size and errors by message alone, without metadata.
+    pub fn display_bytes(&self) -> u64 {
+        match self {
+            Self::Text { text } => text.len() as u64,
+            Self::Json { value } => serde_json::to_vec(value)
+                .expect("JSON values serialize")
+                .len() as u64,
+            Self::Parts { parts } => parts
+                .iter()
+                .map(|part| match part {
+                    ToolOutputPart::Text { text } => text.len() as u64,
+                    ToolOutputPart::Media { media } => media.byte_size,
+                })
+                .sum(),
+            Self::Denied { reason } => reason.len() as u64,
+            Self::Error { message, .. } => message.len() as u64,
+        }
+    }
+
     /// A plain error result with no module attribution, as every existing site built it.
     pub fn error(message: impl Into<String>) -> Self {
         ToolOutput::Error {

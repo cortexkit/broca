@@ -222,6 +222,9 @@ impl Interner {
     }
 
     fn turn(&mut self, turn: &mut TurnFacts) {
+        // Decoding one call reserves room for four. The list is complete before we
+        // share it with the conversation, so no later append can use the spare slots.
+        turn.calls.shrink_to_fit();
         for call in &mut turn.calls {
             intern_opt(&mut self.text, &mut call.carrier);
             intern_opt(&mut self.text, &mut call.dispatched_to);

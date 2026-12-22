@@ -12,8 +12,10 @@ import zipfile
 
 
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+NOTICES = "THIRD-PARTY-NOTICES.md"
+# Each release ZIP and the one executable it ships beside its third-party notices.
 ARCHIVES = {
-    f"{binary}-{platform}.zip"
+    f"{binary}-{platform}.zip": binary + (".exe" if platform.startswith("windows-") else "")
     for binary in ("ck-broca", "broca-session")
     for platform in ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 }
@@ -21,7 +23,7 @@ ARCHIVES = {
 # can show the page that matches the installed version.
 MODULE_PAGE_SOURCE = Path("docs/module/broca.md")
 MODULE_PAGE = "module-broca.md"
-CHECKSUMMED = ARCHIVES | {MODULE_PAGE}
+CHECKSUMMED = {*ARCHIVES, MODULE_PAGE}
 ASSETS = CHECKSUMMED | {name + ".sha256" for name in CHECKSUMMED} | {"release-manifest.json"}
 
 
@@ -94,6 +96,20 @@ def check_sidecar(asset):
         raise ValueError(f"{asset.name} checksum mismatch")
 
 
+def check_archive(archive):
+    """Require a ZIP holding only its program's executable and notices, both at the root."""
+    if archive.name not in ARCHIVES:
+        raise ValueError(f"not a release archive: {archive.name}")
+    expected = sorted([ARCHIVES[archive.name], NOTICES])
+    with zipfile.ZipFile(archive) as bundle:
+        entries = bundle.infolist()
+    names = sorted(entry.filename for entry in entries)
+    if names != expected:
+        raise ValueError(f"{archive.name} must contain exactly {expected}, found {names}")
+    if empty := sorted(entry.filename for entry in entries if not entry.file_size):
+        raise ValueError(f"{archive.name} has empty files: {empty}")
+
+
 def module_page(source, directory):
     """Copy the module page into the asset directory with a sidecar in `sha256sum` format."""
     source, directory = Path(source), Path(directory)
@@ -131,6 +147,8 @@ def check_assets(directory):
     assert_names([entry.name for entry in directory.iterdir() if entry.is_file()])
     for name in sorted(CHECKSUMMED):
         check_sidecar(directory / name)
+    for name in sorted(ARCHIVES):
+        check_archive(directory / name)
 
 
 def inventory(tag, release):
@@ -156,6 +174,8 @@ def main():
         unpack_core(*args)
     elif command == "module-page":
         module_page(*args)
+    elif command == "check-archive":
+        check_archive(Path(args[0]))
     elif command == "check-assets":
         check_assets(Path(args[0]))
     elif command == "inventory":

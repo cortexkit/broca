@@ -22,7 +22,8 @@
 use std::collections::HashMap;
 
 use broca_protocol::{BindIdentity, RunId, Usage};
-use broca_records::record::RunConfig;
+use broca_records::record::{AttemptServiceTierEvidence, RunConfig};
+use cortexkit_role_llm_runner::service_tier::{check_applied, TierProblem};
 
 use super::input::{BillingEvent, BillingRecord};
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,14 @@ pub struct AttemptEvidence {
     pub estimated: Vec<String>,
     /// Attempt-owned usage, which may have a provider-reported partial lifetime breakdown.
     pub stopped_usage: Option<Usage>,
+    /// Logical tiers and independent provider observations owned by this attempt, if recorded.
+    pub service_tiers: Option<AttemptServiceTierEvidence>,
+}
+
+/// Producer-side check before sending. Standard may be explicit in a frozen request, even
+/// though the shared usage validator represents an applied Standard level by omission.
+pub fn check_frozen_attempt_service_tier(applied: Option<&str>) -> Result<(), TierProblem> {
+    check_applied(applied.filter(|level| *level != "standard"))
 }
 
 /// One model's share of an attempt's usage.
@@ -123,8 +132,15 @@ pub struct AttemptFact (legacy_overrides = false) {
     pub reasoning_included_in_output: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_policy_version: Option<u32>,
-    /// The service tier the run asked for: `standard`, `fast` or `ultrafast`.
-    pub requested_service_tier: String,
+    /// The wire-inferred level on a legacy run, not the original logical request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier_requested: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier_applied: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier_served: Option<String>,
     /// The speed the provider reported serving the request at, when it reported one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_speed: Option<String>,
@@ -232,8 +248,7 @@ pub fn compute_attempt_facts(
 }
 
 /// A durable run's attempt attribution, advanced once per billing record. The step's shares
-/// stay pending until its real end, which supplies the reported serving speed for every attempt,
-/// even one that was refused or cut off.
+/// stay pending until its end, but tier evidence is owned by each attempt.
 pub struct StepAttemptBilling {
     open: OpenRun,
     context: RunContext,
@@ -556,6 +571,9 @@ fn attempt_fact(
     attempt: &AttemptEvidence,
     shares: &[&ModelShare],
 ) -> AttemptFact {
+    let service_tiers = attempt.service_tiers.as_ref();
+    let legacy_tier = service_tiers.is_none()
+        && broca_protocol::frozen_applied_service_tier(&config.frozen_render_config).is_none();
     let selection = config.auth_selection.as_ref();
     let credential_id = selection.map(|selection| selection.credential_id.clone());
     let routed = context
@@ -578,7 +596,11 @@ fn attempt_fact(
                 provider: share.provider.clone(),
                 model: share.model.clone(),
                 usage: attempt.stopped_usage.unwrap_or(share.usage),
-                served_service_tier: share.served_service_tier.clone(),
+                served_service_tier: if legacy_tier {
+                    share.served_service_tier.clone()
+                } else {
+                    service_tiers.and_then(|evidence| evidence.raw_reported.clone())
+                },
                 segment_fact_id: share.segment_fact_id.clone(),
             })
             .collect()
@@ -611,9 +633,19 @@ fn attempt_fact(
         estimated: (!attempt.estimated.is_empty()).then(|| attempt.estimated.clone()),
         reasoning_included_in_output: true,
         usage_policy_version: usage_policy_version(&config.frozen_render_config),
-        requested_service_tier: broca_protocol::frozen_service_tier(&config.frozen_render_config)
-            .to_owned(),
-        served_speed: context.speed.get(&attempt.step_id).cloned(),
+        requested_service_tier: legacy_tier
+            .then(|| broca_protocol::frozen_service_tier(&config.frozen_render_config).to_owned()),
+        service_tier_requested: service_tiers.and_then(|evidence| evidence.tiers.requested.clone()),
+        service_tier_applied: service_tiers
+            .and_then(|evidence| evidence.tiers.applied.as_deref())
+            .filter(|level| *level != "standard")
+            .map(str::to_owned),
+        service_tier_served: service_tiers.and_then(|evidence| evidence.tiers.served.clone()),
+        served_speed: if legacy_tier {
+            context.speed.get(&attempt.step_id).cloned()
+        } else {
+            service_tiers.and_then(|evidence| evidence.speed.clone())
+        },
         content_received: attempt.content_received,
         response_bytes: attempt.response_bytes,
         auth_selection: credential_id,

@@ -28,7 +28,8 @@
 //! runs is pruned from sealed transcript records (see `prune`); the current run's isn't. Providers
 //! attach a signature or ciphertext to their reasoning (Anthropic thinking signatures, OpenAI
 //! encrypted reasoning) and some require it back on later requests of the same run, so resuming
-//! a run may need its own.
+//! a run may need its own. Sealing an import's end (see `import_end`) prunes nothing: an archive
+//! keeps every byte its import stored.
 
 use super::media::OpenLogIndex;
 use std::collections::BTreeSet;
@@ -116,6 +117,17 @@ pub(super) struct LedgerSealed {
     pub(super) forced_merges: u32,
 }
 
+/// What a seal does with the opaque reasoning (see `prune`) of the transcript records it writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pruning {
+    /// Prune finished runs' opaque reasoning from the records it seals. With `window`, also from
+    /// every record it copies into the new log; the caller asks for that only when no run is
+    /// unfinished.
+    Finished { window: bool },
+    /// Prune nothing: every record keeps the content it was stored with, sealed or copied.
+    Nothing,
+}
+
 /// What a seal starts the new open log with besides its checkpoint.
 #[derive(Debug, Default)]
 pub struct Carry<'a> {
@@ -188,7 +200,15 @@ impl<B: SessionBackend> Session<B> {
             ChangeKind::LedgerSeal
         };
         // Sealing owns several copies of folded state; keep that future off callers' stacks.
-        Box::pin(self.seal_read(kind, cut, false, carry, open, now_ms)).await
+        Box::pin(self.seal_read(
+            kind,
+            cut,
+            Pruning::Finished { window: false },
+            carry,
+            open,
+            now_ms,
+        ))
+        .await
     }
 
     /// [`Session::seal_carrying`] at or before the open-log entry with ordinal `ordinal`: the
@@ -268,14 +288,12 @@ impl<B: SessionBackend> Session<B> {
         }
     }
 
-    /// Runs a seal over an open log already read. `prune_window` also prunes finished runs'
-    /// opaque reasoning from the transcript records it copies into the new log; the caller
-    /// passes it only when no run is unfinished.
+    /// Runs a seal over an open log already read, pruning opaque reasoning as `pruning` says.
     pub(super) async fn seal_read(
         &mut self,
         kind: ChangeKind,
         cut: Option<u64>,
-        prune_window: bool,
+        pruning: Pruning,
         carry: &Carry<'_>,
         open: OpenLogRead,
         now_ms: u64,
@@ -297,7 +315,7 @@ impl<B: SessionBackend> Session<B> {
             .create_objects(
                 change,
                 cut,
-                prune_window,
+                pruning,
                 carry,
                 intent_seq,
                 &records,
@@ -385,7 +403,7 @@ impl<B: SessionBackend> Session<B> {
         &mut self,
         change: Id128,
         cut: Option<u64>,
-        prune_window: bool,
+        pruning: Pruning,
         carry: &Carry<'_>,
         intent_seq: u64,
         records: &[(u64, Record)],
@@ -400,7 +418,10 @@ impl<B: SessionBackend> Session<B> {
             record.stream() == Stream::Transcript && seq < sealed_before
         };
 
-        // The transcript records below the cut, with finished runs' opaque reasoning pruned.
+        // The transcript records below the cut, with finished runs' opaque reasoning pruned
+        // unless `pruning` keeps everything.
+        let prune_sealed = matches!(pruning, Pruning::Finished { .. });
+        let prune_window = pruning == Pruning::Finished { window: true };
         let unfinished = self
             .operations
             .run
@@ -413,7 +434,9 @@ impl<B: SessionBackend> Session<B> {
             .filter(|(seq, record)| below(*seq, record))
             .map(|(seq, record)| {
                 let mut record = record.clone();
-                if record_run(&record).is_some_and(|run| Some(run) != unfinished.as_deref()) {
+                if prune_sealed
+                    && record_run(&record).is_some_and(|run| Some(run) != unfinished.as_deref())
+                {
                     crate::prune::prune_record(&mut record, &prune_key);
                 }
                 (*seq, record)
@@ -1017,6 +1040,8 @@ fn entry(
         last_ordinal: ordinals.map(|(_, last)| last),
     }
 }
+
+mod import_end;
 
 #[cfg(test)]
 mod tests;

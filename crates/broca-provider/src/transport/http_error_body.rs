@@ -3,7 +3,7 @@ use broca_protocol::error::ProviderError;
 use serde_json::Value;
 
 use crate::chatgpt_error::{strong_session_error, STRONG_SESSION_REQUIRED};
-use crate::service_tier::ServiceTierRequest;
+use crate::service_tier::{ServiceTierRequest, TierRefusalTarget};
 use crate::spec::WireFamilyId;
 use crate::wire::ResponseHeaders;
 
@@ -16,6 +16,25 @@ pub(super) fn classify_http_error_in_family(
     headers: Option<&ResponseHeaders>,
 ) -> ProviderError {
     let family = family.or(service_tier.map(|(family, _)| family));
+    let target = service_tier.and_then(|(family, tier)| TierRefusalTarget::legacy(family, tier));
+    classify_http_error_for_target(
+        status,
+        body,
+        retry_after_secs,
+        target.as_ref(),
+        family,
+        headers,
+    )
+}
+
+pub(super) fn classify_http_error_for_target(
+    status: u16,
+    body: &str,
+    retry_after_secs: Option<f64>,
+    tier: Option<&TierRefusalTarget>,
+    family: Option<WireFamilyId>,
+    headers: Option<&ResponseHeaders>,
+) -> ProviderError {
     // This 403 is about the session's sign-in strength, not entitlement to a tier.
     if matches!(family, None | Some(WireFamilyId::OpenAiResponsesChatgpt)) {
         if let Some(error) = chatgpt_strong_session_refusal(
@@ -37,10 +56,8 @@ pub(super) fn classify_http_error_in_family(
     if error.provider_code.as_deref() == Some(crate::GOOGLE_TOS_VIOLATION) {
         return error;
     }
-    match service_tier {
-        Some((family, tier)) => {
-            crate::service_tier::classify_tier_refusal(family, Some(tier), status, body, error)
-        }
+    match tier {
+        Some(tier) => tier.classify(status, body, error),
         None => error,
     }
 }

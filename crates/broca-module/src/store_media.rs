@@ -1066,6 +1066,12 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         self.session.open_log_records().await
     }
 
+    async fn open_call_records(
+        &self,
+    ) -> Result<broca_session_store::session::OpenCallRecords, SessionError> {
+        self.session.open_call_records().await
+    }
+
     async fn open_run_tail(
         &self,
         run_id: &str,

@@ -245,30 +245,12 @@ pub fn tool_finished_event_at(
     result: &broca_protocol::ToolResult,
     observed_at: Option<u64>,
 ) -> cortexkit_role_llm_runner::live::LiveEvent {
-    use broca_protocol::ToolOutput;
     use cortexkit_role_llm_runner::live::{LiveEvent, ToolFinished};
-    let bytes = match &result.output {
-        ToolOutput::Text { text } => text.len(),
-        ToolOutput::Json { value } => serde_json::to_vec(value)
-            .expect("JSON values serialize")
-            .len(),
-        // A multi-part result counts its text and the stored size of each media object, so a
-        // screenshot reads as the bytes the tool returned rather than its short marker text.
-        ToolOutput::Parts { parts } => parts
-            .iter()
-            .map(|part| match part {
-                broca_protocol::ToolOutputPart::Text { text } => text.len(),
-                broca_protocol::ToolOutputPart::Media { media } => media.byte_size as usize,
-            })
-            .sum(),
-        ToolOutput::Denied { reason } => reason.len(),
-        ToolOutput::Error { message, .. } => message.len(),
-    };
     LiveEvent::ToolFinished(ToolFinished::new(
         mid,
         call_id.0.clone(),
         outcome,
-        bytes as u64,
+        result.output.display_bytes(),
         observed_at,
     ))
 }

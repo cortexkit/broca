@@ -36,6 +36,7 @@ include!("../recorded_resume_tests.rs");
 mod anthropic_restart;
 mod google_selection;
 mod media_admission;
+mod recorded_tier_reader;
 mod route_limits_rollback;
 include!("../workers_ai_chat_tests.rs");
 include!("../store_run_tests.rs");

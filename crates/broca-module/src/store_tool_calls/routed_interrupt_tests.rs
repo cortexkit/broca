@@ -93,6 +93,8 @@ fn tool_routes_unsent_interrupted_call_keeps_result_bytes_and_clears_target() {
             call_key: None,
             yielded_by: None,
             unsent_intent_key: Some(key.into()),
+            display_fact: None,
+            activity_watermark_ms: None,
         }),
         Record::BatchEnd(BatchEnd {
             run_id: "run".into(),

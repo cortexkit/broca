@@ -185,7 +185,10 @@ fn catalog_provider(admission: &Admission) -> &str {
         .unwrap_or(&admission.model.provider_module_id)
 }
 
-fn accelerated_tier(render: &Value) -> Option<&'static str> {
+fn accelerated_tier(render: &Value) -> Option<&str> {
+    if let Some(level) = broca_protocol::frozen_applied_service_tier(render) {
+        return (level != "standard").then_some(level);
+    }
     if render.get("wire_mode").and_then(Value::as_str) == Some("ultrafast") {
         return Some("ultrafast");
     }

@@ -41,6 +41,9 @@ use tokio_util::sync::CancellationToken;
 
 include!("../transport_quota_tests.rs");
 
+#[path = "../transport_service_level_tests.rs"]
+mod service_level_tests;
+
 use super::{
     build_provider_http_client, classify_account_limit_exhausted, classify_http_error,
     classify_http_error_in_family, collect_error_body, drive_attempt, drive_body_stream,
@@ -1458,8 +1461,8 @@ fn retry_test_provider_with_behaviors(
     )
 }
 
-async fn collect_step_events(
-    provider: &LiveProvider<RetryTestFamily>,
+async fn collect_step_events<F: WireFamily + 'static>(
+    provider: &LiveProvider<F>,
     cancel: CancellationToken,
     deadline: Option<Instant>,
 ) -> Vec<NormalizedEvent> {

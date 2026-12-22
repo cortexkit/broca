@@ -1,5 +1,5 @@
 // Adapted from OpenAI Codex, revision a6baf8867cb4c9726213c0884a5c8b11f0cfd8bf (Apache-2.0).
-// Copyright 2025 OpenAI. See THIRD-PARTY-NOTICES.md and LICENSES/Apache-2.0.txt.
+// Copyright 2025 OpenAI. See THIRD-PARTY-NOTICES.md and licenses/Apache-2.0.txt.
 // broca integrates session-owned sockets with its shared Responses normalizer and HTTPS fallback.
 
 //! Responses sockets. The pump answers pings even between model steps and runs; it never

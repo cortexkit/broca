@@ -104,6 +104,33 @@ fn take_evidence_envelope(trace: &mut AttemptTrace) -> broca_records::record::At
     envelope
 }
 
+#[test]
+fn logical_twin_evidence_requires_the_exact_returned_model_on_each_attempt() {
+    use broca_protocol::LogicalServiceTier::{Fast, Flex, Spot, Ultrafast};
+    let (_, renderer) = evidence_family("openai_chat");
+    for level in [Fast, Flex, Spot, Ultrafast] {
+        let mut frozen = families::frozen_config_for_family(WireFamilyId::OpenAiChat, "exact-twin-id");
+        frozen.service_tier_applied = Some(level);
+        frozen.wire_mode = Some(level.as_str().into());
+
+        let failed = Arc::new(Mutex::new(crate::normalize::ResponseEvidence::default()));
+        let mut normalizer = renderer.normalizer(&frozen, StepId(1));
+        normalizer.set_response_evidence(Arc::clone(&failed));
+        normalizer.observe_error_response(&json!({"model": "exact-twin-id", "service_tier": "odd-raw-tier"}));
+
+        let retried = Arc::new(Mutex::new(crate::normalize::ResponseEvidence::default()));
+        let mut normalizer = renderer.normalizer(&frozen, StepId(1));
+        normalizer.set_response_evidence(Arc::clone(&retried));
+        normalizer.push(b"data: {\"model\":\"exact-twin-id-next\",\"speed\":\"fast\",\"choices\":[]}\n\n").unwrap();
+        let failed = failed.lock().unwrap();
+        let retried = retried.lock().unwrap();
+        assert_eq!(failed.service_tier_used.as_deref(), Some("odd-raw-tier"));
+        assert_eq!(failed.speed_used.as_deref(), Some(level.as_str()));
+        assert_eq!(retried.service_tier_used, None);
+        assert_eq!(retried.speed_used, None);
+    }
+}
+
 #[tokio::test]
 async fn synthetic_response_evidence_family_usage_goldens_preserve_legacy_events() {
     let vectors: Vec<Value> =

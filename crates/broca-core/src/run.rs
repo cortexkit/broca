@@ -353,6 +353,9 @@ pub enum RunError {
     /// durable was written, so callers may retry the same send through their standard
     /// transient-error policy.
     Transient(String),
+    /// The daemon refused to forward a scoped vault credential request, then did the same on
+    /// the one retry after reopening the vault route. Callers receive a transient refusal.
+    VaultReloadRefused(String),
     /// A client reused a deterministic send-id-derived run id for a DIFFERENT logical send.
     /// Retries must resend the same input and frozen per-run config; a new logical send needs a
     /// new send id.
@@ -509,6 +512,7 @@ impl RunError {
             | Self::Log(_)
             | Self::Panicked
             | Self::Transient(_)
+            | Self::VaultReloadRefused(_)
             | Self::RoutingUnavailable(_) => ErrorClass::Transient,
             Self::AccountSelectionRefused(refusal) => refusal.class,
             Self::ReasoningModeRefused(refusal) => refusal.class(),
@@ -534,7 +538,9 @@ impl std::fmt::Display for RunError {
             RunError::MediaUnsupported(s) => write!(f, "{s}"),
             RunError::MediaTooLarge(_) => write!(f, "committed image exceeds a reported image limit"),
             RunError::Upload(error) => write!(f, "{error}"),
-            RunError::Transient(s) => write!(f, "run admission temporarily unavailable: {s}"),
+            RunError::Transient(s) | RunError::VaultReloadRefused(s) => {
+                write!(f, "run admission temporarily unavailable: {s}")
+            }
             RunError::SendIdReuse { differing } => write!(
                 f,
                 "run_id/send_id was already used by a send with different {differing}; retries must be byte-identical and a new send needs a new send_id"
@@ -664,5 +670,19 @@ fn attempt_hook_error(detail: impl std::fmt::Display) -> ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ErrorClass, RunError};
+
+    #[test]
+    fn vault_reload_refusal_has_transient_class_and_display() {
+        let text = "vault credential lookup failed";
+        let transient = RunError::Transient(text.into());
+        let reload = RunError::VaultReloadRefused(text.into());
+        assert_eq!(reload.admission_error_class(), ErrorClass::Transient);
+        assert_eq!(reload.to_string(), transient.to_string());
     }
 }

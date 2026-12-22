@@ -189,7 +189,7 @@ impl WireFamily for OpenAiChat {
                 .with_reasoning_echo(frozen.reasoning_echo)
                 // The body renders the token-limit field from this same value.
                 .with_max_output_tokens(frozen.max_output_tokens)
-                .with_wire_mode(&frozen.wire_model_id, frozen.wire_mode.as_deref()),
+                .with_frozen_wire_mode(frozen),
         )
     }
 }
@@ -874,6 +874,7 @@ pub struct OpenAiChatNormalizer {
     service_tier_used: Option<String>,
     /// The model a route serves the fast mode at, when the request went to it.
     mode_model: Option<String>,
+    logical_twin_level: Option<broca_protocol::LogicalServiceTier>,
     /// `fast` once a chunk names [`Self::mode_model`] as the model that served the step.
     speed_used: Option<String>,
 }
@@ -906,6 +907,7 @@ impl OpenAiChatNormalizer {
             emitted_final: false,
             service_tier_used: None,
             mode_model: None,
+            logical_twin_level: None,
             speed_used: None,
         }
     }
@@ -920,6 +922,34 @@ impl OpenAiChatNormalizer {
             .filter(|tier| *tier == crate::service_tier::ServiceTier::Priority)
             .map(|_| wire_model_id.to_owned());
         self
+    }
+
+    fn with_frozen_wire_mode(mut self, frozen: &FrozenRenderConfig) -> Self {
+        if frozen.service_tier_applied.is_none() {
+            return self.with_wire_mode(&frozen.wire_model_id, frozen.wire_mode.as_deref());
+        }
+        self.logical_twin_level = crate::service_tier::levels::frozen_twin_level(frozen);
+        if self.logical_twin_level.is_some() {
+            self.mode_model = Some(frozen.wire_model_id.clone());
+        }
+        self
+    }
+
+    fn observe_twin(&mut self, response: &Value) {
+        let Some(level) = self.logical_twin_level else {
+            return;
+        };
+        if let Some(model) = response.get("model").and_then(Value::as_str) {
+            self.speed_used =
+                (Some(model) == self.mode_model.as_deref()).then(|| level.as_str().into());
+        }
+        if let Some(evidence) = &self.response_evidence {
+            evidence
+                .lock()
+                .unwrap()
+                .speed_used
+                .clone_from(&self.speed_used);
+        }
     }
 
     /// Record the rendered output cap so an output-ceiling error can name it.
@@ -984,16 +1014,19 @@ impl OpenAiChatNormalizer {
         if let Some(tier) = v.get("service_tier").and_then(Value::as_str) {
             self.service_tier_used = Some(tier.to_owned());
         }
-        if let (Some(mode_model), Some(served)) =
-            (&self.mode_model, v.get("model").and_then(Value::as_str))
-        {
-            self.speed_used = (served == mode_model).then(|| "fast".to_owned());
+        if self.logical_twin_level.is_none() {
+            if let (Some(mode_model), Some(served)) =
+                (&self.mode_model, v.get("model").and_then(Value::as_str))
+            {
+                self.speed_used = (served == mode_model).then(|| "fast".to_owned());
+            }
         }
 
         // A trailing usage-only chunk has `choices: []` + a `usage` object.
         if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
             self.merge_usage(u);
         }
+        self.observe_twin(v);
 
         let choice = match v
             .get("choices")
@@ -1421,6 +1454,7 @@ impl StreamNormalizer for OpenAiChatNormalizer {
         if let Some(evidence) = &self.response_evidence {
             evidence.lock().unwrap().observe_response(response);
         }
+        self.observe_twin(response);
     }
     fn set_response_evidence(&mut self, evidence: crate::normalize::SharedResponseEvidence) {
         self.response_evidence = Some(evidence);

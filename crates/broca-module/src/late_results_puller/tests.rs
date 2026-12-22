@@ -265,6 +265,8 @@ fn held(batch: &str, id: &str, call_key: &str, module: &str) -> Record {
 fn outcome(run: &str, batch: &str, id: &str, outcome: CallOutcome) -> Record {
     Record::ToolOutcome(ToolOutcome {
         yielded_by: None,
+        display_fact: None,
+        activity_watermark_ms: None,
         unsent_intent_key: None,
         run_id: run.into(),
         batch_id: batch.into(),

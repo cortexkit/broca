@@ -21,6 +21,8 @@ use serde_json::Value;
 use crate::spec::WireFamilyId;
 use crate::wire::FrozenRenderConfig;
 
+pub mod levels;
+
 /// The stable error code a provider's refusal of a requested tier is reported under, so routing
 /// can stop asking for that tier on that account instead of retrying it.
 pub const SERVICE_TIER_UNAVAILABLE: &str = "service_tier_unavailable";
@@ -244,53 +246,117 @@ pub fn classify_tier_refusal(
     body: &str,
     error: ProviderError,
 ) -> ProviderError {
-    let Some(request) = request else {
+    let Some(target) = request.and_then(|request| TierRefusalTarget::legacy(family, request))
+    else {
         return error;
     };
-    let Ok(parsed) = serde_json::from_str::<Value>(body) else {
-        return error;
-    };
-    let mapped = mapping(&request.provider, family);
-    // The one refusal that arrives as a 429, and the only one captured live so far. Checked
-    // before the status filter below, which otherwise leaves every 429 as capacity.
-    let captured_429 = status == 429
-        && matches!(mapped, Some(TierMapping::Anthropic))
-        && anthropic_fast_mode_needs_credits(&parsed).is_some();
-    if !captured_429 && !matches!(status, 400 | 403 | 404 | 422) {
-        return error;
+    target.classify(status, body, error)
+}
+
+/// The tier actually sent by one request, used to recognize its provider's refusal.
+#[derive(Clone)]
+pub(crate) struct TierRefusalTarget {
+    provider: String,
+    level: &'static str,
+    matcher: TierRefusalMatcher,
+}
+
+#[derive(Clone)]
+enum TierRefusalMatcher {
+    Body(TierMapping),
+    Twin(String),
+}
+
+impl TierRefusalTarget {
+    pub(crate) fn legacy(family: WireFamilyId, request: &ServiceTierRequest) -> Option<Self> {
+        Some(Self {
+            provider: request.provider.clone(),
+            level: request.tier.as_str(),
+            matcher: TierRefusalMatcher::Body(mapping(&request.provider, family)?),
+        })
     }
-    let refused = match mapped {
-        Some(TierMapping::Anthropic) if captured_429 => anthropic_fast_mode_needs_credits(&parsed),
-        Some(TierMapping::OpenAi) => openai_tier_refusal(&parsed),
-        Some(TierMapping::Anthropic) => anthropic_tier_refusal(&parsed),
-        Some(TierMapping::Gemini) => gemini_tier_refusal(&parsed),
-        Some(TierMapping::Xai) => xai_tier_refusal(&parsed),
-        None => None,
-    };
-    let Some(provider_message) = refused else {
-        return error;
-    };
-    ProviderError {
-        provider_details: None,
-        cause: None,
-        provider_subcode: None,
-        refusal: None,
-        class: ErrorClass::Permanent,
-        message: format!(
+
+    pub(crate) fn from_frozen(frozen: &FrozenRenderConfig) -> Option<Self> {
+        use levels::{frozen_body_level, frozen_twin_level, TierRoute};
+        use WireFamilyId::*;
+
+        if frozen.service_tier_applied.is_none() {
+            return Self::legacy(frozen.family_id, frozen.service_tier_request.as_ref()?);
+        }
+        if let Some(level) = frozen_twin_level(frozen) {
+            return Some(Self {
+                provider: "fireworks-ai".into(),
+                level: level.as_str(),
+                matcher: TierRefusalMatcher::Twin(frozen.wire_model_id.clone()),
+            });
+        }
+        let provider = match frozen.family_id {
+            OpenAiChat | OpenAiResponses => "openai-platform",
+            OpenAiResponsesChatgpt => "openai",
+            AnthropicMessages => "anthropic",
+            Gemini => "google",
+            _ => return None,
+        };
+        let route = TierRoute::new(provider, None, frozen.family_id, true);
+        let level = frozen_body_level(frozen, route)?;
+        Some(Self {
+            provider: provider.into(),
+            level: level.as_str(),
+            matcher: TierRefusalMatcher::Body(mapping(route.catalog_vendor(), frozen.family_id)?),
+        })
+    }
+
+    pub(crate) fn classify(&self, status: u16, body: &str, error: ProviderError) -> ProviderError {
+        let Ok(parsed) = serde_json::from_str::<Value>(body) else {
+            return error;
+        };
+        // Check Anthropic's explicit lack-of-credits refusal first. Other 429s stay retryable.
+        let captured_429 = status == 429
+            && matches!(
+                self.matcher,
+                TierRefusalMatcher::Body(TierMapping::Anthropic)
+            )
+            && anthropic_fast_mode_needs_credits(&parsed).is_some();
+        if !captured_429 && !matches!(status, 400 | 403 | 404 | 422) {
+            return error;
+        }
+        let refused = match &self.matcher {
+            TierRefusalMatcher::Body(TierMapping::Anthropic) if captured_429 => {
+                anthropic_fast_mode_needs_credits(&parsed)
+            }
+            TierRefusalMatcher::Body(TierMapping::OpenAi) => {
+                openai_tier_refusal(&parsed, self.level == "ultrafast")
+            }
+            TierRefusalMatcher::Body(TierMapping::Anthropic) => anthropic_tier_refusal(&parsed),
+            TierRefusalMatcher::Body(TierMapping::Gemini) => gemini_tier_refusal(&parsed),
+            TierRefusalMatcher::Body(TierMapping::Xai) => xai_tier_refusal(&parsed),
+            TierRefusalMatcher::Twin(id) => twin_tier_refusal(&parsed, id),
+        };
+        let Some(provider_message) = refused else {
+            return error;
+        };
+        ProviderError {
+            provider_details: None,
+            cause: None,
+            provider_subcode: None,
+            refusal: None,
+            class: ErrorClass::Permanent,
+            message: format!(
         "{status}: provider '{}' refused service_tier \"{}\" for this account: {provider_message}",
-        request.provider, request.tier
+        self.provider, self.level
     ),
-        status: Some(status),
-        retry_after_secs: error.retry_after_secs,
-        provider_code: Some(SERVICE_TIER_UNAVAILABLE.to_string()),
-        resets_at_ms: None,
-        resets_at_source: None,
-        limit_window: None,
-        account_ref: None,
-        credential_id: None,
-        affordable_max_tokens: None,
-        account_continue: None,
-        media_failure: None,
+            status: Some(status),
+            retry_after_secs: error.retry_after_secs,
+            provider_code: Some(SERVICE_TIER_UNAVAILABLE.to_string()),
+            resets_at_ms: None,
+            resets_at_source: None,
+            limit_window: None,
+            account_ref: None,
+            credential_id: None,
+            affordable_max_tokens: None,
+            account_continue: None,
+            media_failure: None,
+        }
     }
 }
 
@@ -313,7 +379,7 @@ fn mentions_any(text: &str, needles: &[&str]) -> bool {
 /// `service_tier` parameter at https://developers.openai.com/api/docs/guides/fast-mode). A
 /// refusal of the tier names `param: "service_tier"`, or says so in its message. The ChatGPT
 /// codex backend also answers with a bare `{"detail": "..."}`, matched on its message.
-fn openai_tier_refusal(body: &Value) -> Option<String> {
+fn openai_tier_refusal(body: &Value, ultrafast: bool) -> Option<String> {
     const NEEDLES: &[&str] = &[
         "service_tier",
         "service tier",
@@ -321,15 +387,32 @@ fn openai_tier_refusal(body: &Value) -> Option<String> {
         "fast mode",
         "flex processing",
     ];
+    let names_tier = |message| {
+        mentions_any(message, NEEDLES)
+            || (ultrafast && mentions_any(message, &["ultrafast mode", "ultrafast processing"]))
+    };
     if let Some(error) = error_object(body) {
         let message = str_field(error, "message").unwrap_or_default();
-        if str_field(error, "param") == Some("service_tier") || mentions_any(message, NEEDLES) {
+        if str_field(error, "param") == Some("service_tier") || names_tier(message) {
             return Some(message.to_string());
         }
         return None;
     }
     let detail = body.get("detail").and_then(Value::as_str)?;
-    mentions_any(detail, NEEDLES).then(|| detail.to_string())
+    names_tier(detail).then(|| detail.to_string())
+}
+
+// For a twin the choice is sent as the model, not as a service_tier parameter. Require the
+// error to name the dispatched twin and to identify the model parameter or model-not-found code.
+fn twin_tier_refusal(body: &Value, id: &str) -> Option<String> {
+    let error = error_object(body)?;
+    let message = str_field(error, "message")?;
+    (message
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '/' | '-' | '_' | '.'))
+        .any(|token| token == id)
+        && (str_field(error, "param") == Some("model")
+            || str_field(error, "code") == Some("model_not_found")))
+    .then(|| message.to_owned())
 }
 
 /// Anthropic fast mode. The documented error shape is `{"type": "error", "error": {"type",
@@ -393,7 +476,7 @@ fn gemini_tier_refusal(body: &Value) -> Option<String> {
 /// refused `service_tier` could be found (docs.x.ai was checked on 2026-09-25), so this uses the
 /// same parameter-or-message match as OpenAI, restricted to wording about the tier.
 fn xai_tier_refusal(body: &Value) -> Option<String> {
-    openai_tier_refusal(body)
+    openai_tier_refusal(body, false)
 }
 
 #[cfg(test)]

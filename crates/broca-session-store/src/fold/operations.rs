@@ -19,7 +19,9 @@ use broca_protocol::ids::ToolCallId;
 use broca_protocol::usage::Usage;
 
 use crate::fold::Bound;
-use crate::record::{BudgetFiring, CallOutcome, CancelPoint, Record, Stream};
+use crate::record::{
+    BudgetFiring, CallOutcome, CancelPoint, OutcomeDisplayFact, Record, Stream, ToolOutcome,
+};
 use broca_protocol::session_change::{
     model_key, Applying, Pending as PendingTransition, ToolRemoval, Transitions,
 };
@@ -80,6 +82,15 @@ crate::message! {
         9 opt [must] wake_at_ms: u64,
         /// When the sleep started: its intent's dispatch time.
         10 opt [must] slept_from_ms: u64,
+        11 opt display_fact: OutcomeDisplayFact,
+        /// The terminal's own key, even if a repeated ID inherited the intent's key in `key`.
+        12 opt outcome_call_key: String,
+        /// Identifies the exact tool schema at dispatch, so replay can show the same version
+        /// as the live event. Kept in the dispatch intent's recorded form.
+        13 opt schema_pin: broca_protocol::json::Json,
+        /// Whether this copy owns an outcome without a display fact. Absent while the
+        /// scheduler's terminal marker alone identifies the copy that received the answer.
+        14 opt legacy_answered: bool,
     }
 }
 
@@ -137,6 +148,69 @@ impl OpenBatch {
         !self.calls[..position]
             .iter()
             .any(|call| call.id == self.calls[position].id)
+    }
+
+    /// Correlates display facts without changing which copy the scheduler considers closed.
+    fn record_display_outcome(&mut self, same_run: bool, outcome: &ToolOutcome) {
+        let id = &outcome.tool_call_id;
+        let fact = outcome.display_fact.as_ref();
+        if fact.is_some() {
+            // The scheduler can now close a different copy. Remember which copies already
+            // had an answer, even if this fact cannot be placed in this batch.
+            for call in self.calls.iter_mut().filter(|call| &call.id == id) {
+                call.legacy_answered.get_or_insert(call.terminal.is_some());
+            }
+        } else if !self
+            .calls
+            .iter()
+            .any(|call| &call.id == id && call.legacy_answered.is_some())
+        {
+            return;
+        }
+
+        let keyless = outcome.unsent_intent_key.is_none() && outcome.call_key.is_none();
+        if !(same_run
+            && (outcome.batch_id == self.batch_id || keyless && outcome.batch_id.is_empty()))
+        {
+            return;
+        }
+        // An unrouted intent marks every copy as dispatched for scheduling purposes,
+        // but only the first copy owns the dispatch.
+        let dispatched = self
+            .calls
+            .iter()
+            .position(|call| &call.id == id)
+            .filter(|&at| self.calls[at].intent);
+        let position = if let Some(key) = &outcome.unsent_intent_key {
+            dispatched.filter(|&at| self.calls[at].key.as_ref() == Some(key))
+        } else if let Some(key) = &outcome.call_key {
+            if self
+                .calls
+                .iter()
+                .any(|call| &call.id == id && call.outcome_call_key.as_ref() == Some(key))
+            {
+                return;
+            }
+            self.calls.iter().enumerate().position(|(at, call)| {
+                &call.id == id && Some(at) != dispatched && !call.display_answered()
+            })
+        } else {
+            dispatched
+        };
+
+        if let Some(call) = position.map(|at| &mut self.calls[at]) {
+            if call.display_answered() {
+                return;
+            }
+            if let Some(fact) = fact {
+                call.display_fact = Some(fact.clone());
+                if outcome.unsent_intent_key.is_none() {
+                    call.outcome_call_key.clone_from(&outcome.call_key);
+                }
+            } else {
+                call.legacy_answered = Some(true);
+            }
+        }
     }
 
     /// The id of the planned call at `position`.
@@ -227,6 +301,14 @@ impl OpenBatch {
         } else {
             RunFinishReason::Completed
         })
+    }
+}
+
+impl Call {
+    pub fn display_answered(&self) -> bool {
+        self.display_fact.is_some()
+            || self.outcome_call_key.is_some()
+            || self.legacy_answered.unwrap_or(self.terminal.is_some())
     }
 }
 
@@ -1066,6 +1148,12 @@ state! {
         35 opt pub refusal_round_started_at_ms: u64 => {
             owner: "refusal fallback",
             reset: "the round ends",
+            bound: Bound::Fixed,
+        },
+        /// The latest display-only activity carried by a terminal, separate from log activity.
+        36 opt pub activity_watermark_ms: u64 => {
+            owner: "tool outcomes",
+            reset: "never",
             bound: Bound::Fixed,
         },
     }
@@ -2221,6 +2309,11 @@ impl Operations {
                 }
             }
             Record::Moved(moved) => self.source_lineage.clone_from(&moved.source_lineage),
+            Record::ToolOutcome(outcome) => {
+                self.activity_watermark_ms = self
+                    .activity_watermark_ms
+                    .max(outcome.activity_watermark_ms);
+            }
             // Admission writes at most one of each; were a second written, the first stands, as
             // it was the one in force when the second was.
             Record::Retention(fact) => match fact.event {
@@ -2531,19 +2624,29 @@ impl Operations {
                             terminal: None,
                             wake_at_ms: None,
                             slept_from_ms: None,
+                            display_fact: None,
+                            outcome_call_key: None,
+                            schema_pin: None,
+                            legacy_answered: None,
                         })
                         .collect(),
                 });
             }
             Record::ToolIntent(intent) => {
                 if let Some(batch) = run.open_batch.as_mut() {
-                    for call in batch
+                    let same_batch =
+                        run.run_id == intent.run_id && batch.batch_id == intent.batch_id;
+                    for (copy, call) in batch
                         .calls
                         .iter_mut()
                         .filter(|c| c.id == intent.tool_call_id)
+                        .enumerate()
                     {
                         call.intent = true;
                         call.key = intent.call_key.clone();
+                        if copy == 0 && same_batch {
+                            call.schema_pin.clone_from(&intent.schema_pin);
+                        }
                         call.args = intent.args.clone();
                         call.wake_at_ms = intent.wake_at_ms;
                         call.slept_from_ms = intent.wake_at_ms.and(intent.dispatched_at_ms);
@@ -2566,15 +2669,14 @@ impl Operations {
                 }
             }
             Record::ToolOutcome(outcome) => {
-                if let Some(call) = run
-                    .open_batch
-                    .as_mut()
-                    .and_then(|batch| batch.first_open(&outcome.tool_call_id))
-                {
-                    call.terminal = Some(outcome.outcome);
-                    // A call answered without a dispatch intent has its key on its outcome.
-                    if call.key.is_none() {
-                        call.key.clone_from(&outcome.call_key);
+                if let Some(batch) = run.open_batch.as_mut() {
+                    batch.record_display_outcome(run.run_id == outcome.run_id, outcome);
+                    if let Some(call) = batch.first_open(&outcome.tool_call_id) {
+                        call.terminal = Some(outcome.outcome);
+                        // A call answered without a dispatch intent has its key on its outcome.
+                        if call.key.is_none() {
+                            call.key.clone_from(&outcome.call_key);
+                        }
                     }
                 }
                 // A live outcome_unknown result settled the call. Unlike a stop or crash

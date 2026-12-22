@@ -872,6 +872,16 @@ impl CatalogSnapshot {
             .unwrap_or_default()
     }
 
+    /// Modes with usable per-token quotes. A rate marked `priced` but missing its amount
+    /// cannot authorize a new abstract service level.
+    pub(crate) fn quoted_modes(&self, provider_id: &str, model_id: &str) -> Vec<String> {
+        self.0
+            .catalog
+            .provider_and_model(provider_id, model_id)
+            .map(|(_, model)| model.spend_mode_costs.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// The model ids this model's route serves its modes at (`route.mode_wire_ids`), by mode
     /// name. Empty when the row names none, or the catalog does not list the model.
     pub fn mode_wire_ids(&self, provider_id: &str, model_id: &str) -> BTreeMap<String, String> {
@@ -899,6 +909,11 @@ impl CatalogSnapshot {
         mode: &str,
         context: u64,
     ) -> Option<CostSchedule> {
+        // Only accelerated reservations use their mode schedule. Flex and Spot need usable
+        // quotes for eligibility, but reserve at the base schedule instead.
+        if !matches!(mode, "fast" | "priority" | "ultrafast") {
+            return None;
+        }
         let (_, model) = self.0.catalog.provider_and_model(provider_id, model_id)?;
         Some(
             model

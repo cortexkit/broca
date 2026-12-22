@@ -227,6 +227,9 @@ pub(crate) fn accelerated_rates(
     context: u64,
 ) -> Option<CostSchedule> {
     let rates = |mode| catalog.spend_mode_rates(provider, model, mode, context);
+    if let Some(level) = broca_protocol::frozen_applied_service_tier(render) {
+        return rates(level);
+    }
     if let Some(mode) = render.get("wire_mode").and_then(Value::as_str) {
         return rates(mode);
     }
