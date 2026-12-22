@@ -527,23 +527,30 @@ struct CatalogPage {
     next_page_token: Option<String>,
 }
 
-fn decode_tool_response(mut value: serde_json::Value) -> Result<CatalogPage, ReadError> {
-    // Decode both routed tool envelopes and direct replies through the same catalog parser.
-    let mut is_error = false;
-    if value.get("content").is_some() {
-        let result: ToolResult = serde_json::from_value(value).map_err(|error| {
-            PollError::Protocol(format!("decode tool result envelope: {error}"))
-        })?;
-        is_error = result.is_error;
-        let text = result
-            .content
-            .iter()
-            .find(|content| content.kind == "text")
-            .map(|content| content.text.as_str())
-            .ok_or_else(|| PollError::Protocol("catalog.get returned no text content".into()))?;
-        value = serde_json::from_str(text)
-            .map_err(|error| PollError::Protocol(format!("decode catalog.get text: {error}")))?;
+// Both catalog reads accept a routed tool result or a direct reply. Keep the error bit
+// separate from the body so callers cannot mistake an error envelope for a successful read.
+pub(crate) fn unwrap_tool_response(
+    value: serde_json::Value,
+    tool: &str,
+) -> Result<(serde_json::Value, bool), PollError> {
+    if value.get("content").is_none() {
+        return Ok((value, false));
     }
+    let result: ToolResult = serde_json::from_value(value)
+        .map_err(|error| PollError::Protocol(format!("decode tool result envelope: {error}")))?;
+    let text = result
+        .content
+        .iter()
+        .find(|content| content.kind == "text")
+        .map(|content| content.text.as_str())
+        .ok_or_else(|| PollError::Protocol(format!("{tool} returned no text content")))?;
+    let body = serde_json::from_str(text)
+        .map_err(|error| PollError::Protocol(format!("decode {tool} text: {error}")))?;
+    Ok((body, result.is_error))
+}
+
+fn decode_tool_response(value: serde_json::Value) -> Result<CatalogPage, ReadError> {
+    let (mut value, is_error) = unwrap_tool_response(value, FUSIFORM_CATALOG_TOOL)?;
     if let Some(code) = value.get("code").and_then(|code| code.as_str()) {
         let message = value
             .get("message")

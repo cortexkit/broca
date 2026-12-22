@@ -21,6 +21,11 @@ pub mod bus_events_nats;
 pub mod cache_routing;
 pub mod cache_warm;
 pub mod catalog_refresh;
+#[expect(
+    dead_code,
+    reason = "the trust source is not consulted until the reader is wired"
+)]
+mod catalog_trust;
 #[cfg(test)]
 mod catalog_trust_contract_tests;
 pub mod chatgpt_identity;
