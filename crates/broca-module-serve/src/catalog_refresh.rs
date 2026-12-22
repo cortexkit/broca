@@ -142,11 +142,15 @@ pub struct CatalogPoller {
     chatgpt_plane_failed: AtomicBool,
     trust: Option<Arc<CatalogTrustReader>>,
     flight: Mutex<Option<(RefreshKey, RefreshReceiver)>>,
+    #[cfg(test)]
+    before_refresh_key: Mutex<Option<BeforeRefreshKey>>,
 }
 
 /// Work that needs a loaded catalog and cannot run at boot because none is loaded yet.
 type FirstRefreshHook = Box<dyn FnOnce(&CatalogSnapshot) + Send>;
 type RefreshReceiver = watch::Receiver<Option<Result<(), PollError>>>;
+#[cfg(test)]
+type BeforeRefreshKey = Box<dyn FnOnce(&CatalogTrustReader) + Send>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RefreshKey {
@@ -219,6 +223,8 @@ impl CatalogPoller {
             chatgpt_plane_failed: AtomicBool::new(false),
             trust,
             flight: Mutex::new(None),
+            #[cfg(test)]
+            before_refresh_key: Mutex::new(None),
         }
     }
 
@@ -314,6 +320,11 @@ impl CatalogPoller {
             return Ok(None);
         };
         let check = trust.check().await;
+        // Let tests publish a newer observation in the gap between the check and its use.
+        #[cfg(test)]
+        if let Some(before_key) = self.before_refresh_key.lock().unwrap().take() {
+            before_key(trust);
+        }
         if check.decision == TrustDecision::Withdrawn {
             return Err(PollError::Withdrawn);
         }

@@ -73,6 +73,54 @@ fn args_at_page_one() -> Value {
 }
 
 #[tokio::test]
+async fn a_superseded_check_cannot_start_a_catalog_refresh() {
+    let dir = test_dir();
+    let cache = test_pass_cache(&dir);
+    let record = verified(5);
+    let page = serde_json::to_value(marked_response(7, 10, &record)).unwrap();
+    let route = scripted_route(vec![Ok(page), Ok(wrapped_refusal("no_coverage"))]);
+    let poller = trusted_poller(&dir, route.clone(), cache.clone(), move || {
+        TrustObservation::Record(record.clone())
+    });
+    *poller.before_refresh_key.lock().unwrap() =
+        Some(Box::new(CatalogTrustReader::note_withdrawal));
+
+    let result = poller.poll().await;
+    assert_eq!(
+        route.opens.load(Ordering::Relaxed),
+        0,
+        "an overtaken check opened a catalog route"
+    );
+    assert!(route.arguments.lock().unwrap().is_empty());
+    assert!(
+        matches!(result, Err(PollError::Refused { code: None, .. })),
+        "{result:?}"
+    );
+    assert!(cache.snapshot().is_err());
+    assert!(!dir.join("lkg.json").exists());
+}
+
+#[tokio::test]
+async fn withdrawn_trust_refuses_the_poll_without_a_catalog_call() {
+    let dir = test_dir();
+    let cache = test_pass_cache(&dir);
+    let record: CatalogTrust = serde_json::from_str(include_str!(
+        "../tests/fixtures/catalog-trust/withdrawn-file.json"
+    ))
+    .unwrap();
+    let route = scripted_route(vec![]);
+    let poller = trusted_poller(&dir, route.clone(), cache.clone(), move || {
+        TrustObservation::Record(record.clone())
+    });
+
+    assert_eq!(poller.poll().await, Err(PollError::Withdrawn));
+    assert_eq!(route.opens.load(Ordering::Relaxed), 0);
+    assert!(route.arguments.lock().unwrap().is_empty());
+    assert!(cache.snapshot().is_err());
+    assert!(!dir.join("lkg.json").exists());
+}
+
+#[tokio::test]
 async fn live_legacy_cannot_install_a_marked_pass() {
     let dir = test_dir();
     let cache = test_pass_cache(&dir);
