@@ -84,3 +84,59 @@ impl KeptHeldCalls {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broca_session_store::codec::Id128;
+
+    fn at(len: u64) -> Position {
+        Position {
+            version: 1,
+            log: Id128([7; 16]),
+            len,
+        }
+    }
+
+    fn held(bytes: usize) -> Arc<HeldCallRecords> {
+        Arc::new(HeldCallRecords::of_foreign(vec!["x".repeat(bytes)]))
+    }
+
+    /// The same session at the same position gives another answer for other calls.
+    #[test]
+    fn an_answer_serves_only_the_calls_and_the_position_it_was_read_for() {
+        let kept = KeptHeldCalls::default();
+        let (one, two) = (["a".to_owned()], ["a".to_owned(), "b".to_owned()]);
+        kept.keep("s".into(), at(1), &one, &held(1));
+        assert!(kept.get("s", at(1), &one).is_some());
+        assert!(kept.get("s", at(1), &two).is_none());
+        assert!(kept.get("s", at(2), &one).is_none());
+        assert!(kept.get("t", at(1), &one).is_none());
+    }
+
+    /// The answer asked for least recently goes first, and one that alone is too large isn't kept.
+    #[test]
+    fn kept_answers_stay_within_their_number_and_bytes() {
+        let kept = KeptHeldCalls::default();
+        let calls = ["a".to_owned()];
+        for session in 0..SESSIONS {
+            kept.keep(session.to_string(), at(1), &calls, &held(1));
+        }
+        assert!(kept.get("0", at(1), &calls).is_some());
+        kept.keep("one more".into(), at(1), &calls, &held(1));
+        assert!(kept.get("0", at(1), &calls).is_some());
+        assert!(kept.get("1", at(1), &calls).is_none());
+        assert_eq!(kept.lock().len(), SESSIONS);
+
+        for session in ["large", "larger"] {
+            kept.keep(session.into(), at(1), &calls, &held(MAX_BYTES * 3 / 5));
+        }
+        assert!(kept.get("large", at(1), &calls).is_none());
+        assert!(kept.get("larger", at(1), &calls).is_some());
+        assert!(kept.lock().iter().map(|kept| kept.bytes).sum::<usize>() <= MAX_BYTES);
+
+        kept.keep("larger".into(), at(2), &calls, &held(MAX_BYTES + 1));
+        assert!(kept.get("larger", at(1), &calls).is_none());
+        assert!(kept.get("larger", at(2), &calls).is_none());
+    }
+}
