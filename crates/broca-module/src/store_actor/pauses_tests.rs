@@ -16,8 +16,8 @@ use broca_session_store::session::Session;
 use tokio::sync::{mpsc, Notify};
 
 use super::tests::{
-    actor_with, auth_failure, bind, deployment, executor, idle, reopen, request, send_with,
-    text_step, triple, Commands, LoopExecutor, ADDR,
+    actor_with, auth_failure, bind, deployment, executor, idle, read_step, reopen, request,
+    send_with, text_step, triple, Commands, LoopExecutor, ADDR,
 };
 use super::{turn_receipt, StoreActor};
 use crate::actor::{SendKey, SendOutcome};
@@ -259,4 +259,61 @@ async fn a_retry_of_a_run_whose_executor_failed_reads_its_recorded_end() {
     assert_eq!(run.finished, Some(broca_protocol::RunFinishReason::Error));
     assert!(run.paused.is_none());
     assert_eq!(run_story(&session).await, ["start r-k1", "end r-k1 Error"]);
+}
+
+/// A chat whose run paused opens with as many reads for a long run as for a short one: what the
+/// open needs of the pause is in the run's last record. A long run's earlier steps are sealed, so
+/// each of them read again is fetched from storage, tool output included, while everything the
+/// chat is asked waits.
+#[tokio::test]
+async fn a_paused_run_reopens_without_reading_its_earlier_steps() {
+    let mut reads = Vec::new();
+    for turns in [2, 12] {
+        let parts = SharedParts::new(Box::new(MemoryParts::default()));
+        let mut steps: Vec<_> = (0..turns).map(|n| read_step(&format!("a{n}"))).collect();
+        steps.push(auth_failure());
+        let (commands, served, _) = actor_with(executor(steps, None), parts.clone()).await;
+        let mut long = request("read it all");
+        long.stop_when =
+            serde_json::from_value(serde_json::json!([{"type": "step_count", "n": 50}])).unwrap();
+        let sent = send_with(&commands, "r1", long, SendKey::Minted).await;
+        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+        idle(&commands).await;
+        drop(commands);
+        let written = served.await.unwrap().records_from(1).await.unwrap();
+
+        // The same run, its log sealed after every step.
+        let backend: &'static MemoryBackend = Box::leak(Box::default());
+        let addr = SessionAddr(ADDR.into());
+        let mut session = Session::create(backend, addr, triple(), &deployment(), false)
+            .await
+            .unwrap();
+        let written: Vec<Record> = written.into_iter().map(|(_, record)| record).collect();
+        // Sealed now, so what the seals leave to delete isn't due when the chat opens.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let mut seals = 0;
+        for step in written.split_inclusive(|record| matches!(record, Record::BatchEnd(_))) {
+            session.append(step, true).await.unwrap();
+            if matches!(step.last(), Some(Record::BatchEnd(_))) {
+                session.seal(None, now_ms).await.unwrap();
+                seals += 1;
+            }
+        }
+        assert_eq!(seals, turns);
+        let run = session.operations().run.as_ref().unwrap();
+        assert_eq!(run.paused, Some(PauseReason::AuthRequired));
+        session.close().await.unwrap();
+
+        let before = backend.object_reads();
+        let opened = Arc::new(executor(Vec::new(), None));
+        let (commands, served) = reopen(backend, opened, &parts).await;
+        idle(&commands).await;
+        reads.push(backend.object_reads() - before);
+        drop(commands);
+        served.await.unwrap();
+    }
+    assert_eq!(reads[0], reads[1], "a longer run costs its open more");
 }
