@@ -938,3 +938,79 @@ async fn a_new_session_whose_first_write_failed_serves_the_next_send() {
     assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
     side.until_state("r2", "completed").await;
 }
+
+/// A run ends, but the disk is full and its end isn't written, and then the process is
+/// replaced. The log still shows the run unfinished, so the next process must find the session
+/// by itself and carry the run on, though the actor that closed held the run as ended in memory.
+/// Only a registered session is found: a boot reads no other session of this storage class.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn a_run_whose_end_was_not_written_is_recovered_at_the_next_start() {
+    use broca_records::session_storage::StorageClass;
+    use broca_session_store::record::Record;
+    let executor = |script, fails| {
+        Arc::new(FailingExecutor {
+            script: Arc::new(StubProvider::new(script)),
+            fails_next: AtomicBool::new(fails),
+            fail: Notify::new(),
+            temporarily_refuse_resume: AtomicBool::new(false),
+            routing_unreachable_next: AtomicBool::new(false),
+            close_gate: None,
+        })
+    };
+    let failing = executor(Vec::new(), true);
+    let side = Side::new(Arc::clone(&failing)).await;
+    // As an earlier boot leaves it: without the mark that the registrations are complete, a boot
+    // looks at every session.
+    let root = StorageClass::Ordinary.store_root(&side.dir);
+    crate::store_open::recovery_index::prepare_complete_for_test(&root).unwrap();
+
+    let sent = side.send("r1", "first").await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    let runtime = side.registry.store_runtime().unwrap();
+    broca_test_support::wait_until("the run waits for its model", || async {
+        let view = runtime.current_view(&side.key).await.unwrap().unwrap();
+        let records = view.open_log_records().await.unwrap();
+        match records.last() {
+            Some((_, Record::StepStart(_))) => Ok(()),
+            other => Err(format!("{other:?}")),
+        }
+    })
+    .await;
+    // The step's start is written without waiting for the disk, and a session with such records
+    // stays registered whatever failed. A message queued and withdrawn forces everything so far
+    // to disk, so that only the failed write is left to keep the registration.
+    let SendOutcome::Pending { submission_id, .. } = side.send("r2", "second").await else {
+        panic!("a send behind a running run queues")
+    };
+    let withdrawn = side.registry.route_retract(&side.key, submission_id).await;
+    assert_eq!(withdrawn.unwrap(), crate::actor::RetractOutcome::Retracted);
+    // The run's end is the next record its actor writes.
+    broca_session_store::backend::fill_disk_for_next_append_for_test();
+    failing.fail.notify_one();
+    broca_test_support::wait_until("the actor closes", || async {
+        match side.registry.slot_state(&side.key) {
+            None => Ok(()),
+            state => Err(format!("{state:?}")),
+        }
+    })
+    .await;
+
+    let next = executor(vec![text_step("a1", "answer")], false);
+    let restarted = Side::at(side.dir.clone(), side.key.clone(), Arc::clone(&next)).await;
+    restarted.registry.enable_restart_resumes();
+    let sweep = restarted
+        .registry
+        .recover_store_crash_orphans()
+        .await
+        .unwrap();
+    assert_eq!(sweep.recovered, 1, "{sweep:?}");
+    broca_test_support::wait_until("the run asks its model again", || async {
+        match next.script.calls().len() {
+            1 => Ok(()),
+            calls => Err(format!("{calls} calls")),
+        }
+    })
+    .await;
+    restarted.until_state("r1", "completed").await;
+}
