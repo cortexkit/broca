@@ -163,6 +163,7 @@ impl<B: SessionBackend> Session<B> {
                 sealed_before - 1,
                 &[Stream::Ledger],
                 Some(is_attempt),
+                false,
                 |seq, record| {
                     if let Record::Attempt(attempt) = &record {
                         reports.extend(InputReport::of(seq, attempt));
