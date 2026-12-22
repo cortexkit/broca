@@ -38,6 +38,15 @@ pub(super) struct Place<'a, B> {
     pub(super) kept: Option<&'a Kept>,
 }
 
+/// A place is only references, so it is copied like one.
+impl<B> Clone for Place<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B> Copy for Place<'_, B> {}
+
 /// What a [`StoredRecords`] keeps between its reads, so a reader that pages through a session,
 /// as a subscriber's catch-up does, reads the open log whole once and each sealed segment's
 /// layout once, not once per page.
@@ -393,7 +402,7 @@ impl<B: SessionBackend> Place<'_, B> {
 
     /// The layout of sealed segment `object` (see [`read_layout`]), from those the place keeps
     /// when it keeps one. A missing segment is damage: the directory names it.
-    async fn layout(
+    pub(super) async fn layout(
         &self,
         object: &str,
         key: &FrameKey,

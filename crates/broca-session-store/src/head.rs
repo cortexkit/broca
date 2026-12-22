@@ -313,6 +313,12 @@ pub fn stored_triple(bytes: &[u8]) -> Result<SessionTriple, HeadError> {
     Ok(Head::decode(body).map_err(HeadError::Decode)?.triple)
 }
 
+/// The incarnation a stored head names, read without checking the head. Only for refusing it.
+pub(crate) fn stored_incarnation(bytes: &[u8]) -> Result<Id128, HeadError> {
+    let body = bytes.get(TAG_LEN..).ok_or(HeadError::Malformed)?;
+    Ok(Head::decode(body).map_err(HeadError::Decode)?.incarnation)
+}
+
 /// What a stored head is waiting to delete (see [`PendingDeletion`]), read without checking the
 /// head. Only for deciding whether a collection is due; the collection then opens the head and
 /// checks it.
@@ -335,6 +341,38 @@ pub fn open(bytes: &[u8], deployment: &DeploymentKey) -> Result<(Head, DataKey),
     open_with_deployment_id(bytes, deployment).map(|(head, key, _)| (head, key))
 }
 
+/// Opens a later head of a session whose data key is already unwrapped. The data key never
+/// changes, so a head that fails under it was not written by the session's writer. Which
+/// deployment key wraps it now doesn't matter here.
+pub(crate) fn open_with_data_key(bytes: &[u8], key: &DataKey) -> Result<Head, HeadError> {
+    let (tag, body) = bytes
+        .split_at_checked(TAG_LEN)
+        .ok_or(HeadError::Malformed)?;
+    let head = Head::decode(body).map_err(HeadError::Decode)?;
+    if head.format != HEAD_FORMAT {
+        return Err(HeadError::Format(head.format));
+    }
+    let authentic = head.cipher() == key.cipher()
+        && match key.cipher() {
+            Cipher::None => plain_head_checks(&head, tag, body),
+            Cipher::XChaCha20Poly1305 => keys::verify(key, HEAD_CONTEXT, body, tag),
+        };
+    if !authentic {
+        return Err(HeadError::Authentication);
+    }
+    head.check_start().map_err(HeadError::Decode)?;
+    Ok(head)
+}
+
+/// Whether a plain head passes its unkeyed check. A plain session has no data key, so its head
+/// wraps none.
+fn plain_head_checks(head: &Head, tag: &[u8], body: &[u8]) -> bool {
+    let (pad, check) = tag.split_at(PLAIN_PAD);
+    pad.iter().all(|byte| *byte == 0)
+        && check == crate::frame::plain_check(HEAD_CONTEXT, body)
+        && head.keys.is_empty()
+}
+
 pub(crate) fn open_with_deployment_id(
     bytes: &[u8],
     deployment: &DeploymentKey,
@@ -349,11 +387,7 @@ pub(crate) fn open_with_deployment_id(
     }
     let (key, deployment_id) = match head.cipher() {
         Cipher::None => {
-            let (pad, check) = tag.split_at(PLAIN_PAD);
-            let checks = pad.iter().all(|byte| *byte == 0)
-                && check == crate::frame::plain_check(HEAD_CONTEXT, body);
-            // A plain session has no data key, so its head wraps none.
-            if !checks || !head.keys.is_empty() {
+            if !plain_head_checks(&head, tag, body) {
                 return Err(HeadError::Authentication);
             }
             (DataKey::plain(), None)

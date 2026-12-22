@@ -445,7 +445,7 @@ impl<B: SessionBackend> Session<B> {
         }
         .encode();
         let ledger_sealed = self
-            .seal_ledger(&name, &ledger, &settled, &checkpoint_body, now_ms)
+            .seal_ledger(&name, &ledger, &[], &settled, &checkpoint_body, now_ms)
             .await?;
         let mut replaced = ledger_sealed.replaced;
         replaced.extend(media_replaced);

@@ -1,4 +1,5 @@
-//! Range reads shared by a folded session and a parked page's pinned storage reader.
+//! Range reads shared by a folded session, a parked page's pinned storage reader and the reader of
+//! a sealed part.
 
 use super::*;
 use crate::directory::PageMemo;
@@ -15,13 +16,13 @@ type BlockFacts = Arc<[(u64, Arc<EntryFacts>)]>;
 /// candidates in the same block (including announcements just before it) share the decode.
 /// Other records can be dropped as soon as the block is decoded.
 #[derive(Default)]
-pub(super) struct FactsLookup {
-    pub(super) pages: PageMemo,
+pub(in crate::session) struct FactsLookup {
+    pub(in crate::session) pages: PageMemo,
     recent: std::collections::VecDeque<(String, usize, BlockFacts)>,
 }
 
 impl FactsLookup {
-    pub(super) fn with_pages(pages: PageMemo) -> Self {
+    pub(in crate::session) fn with_pages(pages: PageMemo) -> Self {
         Self {
             pages,
             recent: Default::default(),
@@ -29,11 +30,25 @@ impl FactsLookup {
     }
 }
 
-pub(super) struct SealedRange<'a, B: SessionBackend> {
+pub(in crate::session) struct SealedRange<'a, B: SessionBackend> {
     place: Place<'a, B>,
     rules: SealedConversation,
     window: u64,
     session: Option<&'a Session<B>>,
+    /// Nothing at or after `window` may be read: the range belongs to a sealed part, whose
+    /// segments and open log can hold later messages.
+    ends: bool,
+}
+
+/// One sealed block, folded.
+pub(in crate::session) struct FoldedBlock {
+    /// The first and last ordinals the block places.
+    pub(in crate::session) first: u64,
+    pub(in crate::session) last: u64,
+    /// The block's messages, each knowing the seqs of the records it came from.
+    pub(in crate::session) conversation: Conversation,
+    /// The block's records the branch keeps, in seq order.
+    pub(in crate::session) records: Vec<(u64, Record)>,
 }
 
 impl<'a, B: SessionBackend> SealedRange<'a, B> {
@@ -43,6 +58,7 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
             rules: session.sealed_conversation(),
             window: session.conversation.window_start(),
             session: Some(session),
+            ends: false,
         }
     }
 
@@ -52,6 +68,23 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
             rules,
             window,
             session: None,
+            ends: false,
+        }
+    }
+
+    /// The messages before `window` as all there is to read. Segment layouts are kept with the
+    /// place.
+    pub(in crate::session) fn ending(
+        place: Place<'a, B>,
+        rules: SealedConversation,
+        window: u64,
+    ) -> Self {
+        Self {
+            place,
+            rules,
+            window,
+            session: None,
+            ends: true,
         }
     }
 
@@ -62,13 +95,16 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
     ) -> Result<Option<Arc<SegmentLayout>>, SessionError> {
         match self.session {
             Some(session) => session.sealed_layout(object, key).await,
+            None if self.ends => self.place.layout(object, key).await.map(Some),
             None => read_layout(self.place.backend, self.place.addr, object, key)
                 .await
                 .map(|layout| layout.map(Arc::new)),
         }
     }
 
-    pub(super) async fn scan(
+    /// The entries from ordinal `from` on, at most `limit` and all before the window, and the
+    /// ordinal after the last one looked at.
+    pub(in crate::session) async fn scan(
         &self,
         from: u64,
         limit: usize,
@@ -78,6 +114,8 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
         if next >= self.window || limit == 0 {
             return Ok((Vec::new(), next));
         }
+        // A block can place messages at or after the window; those aren't this range's to give.
+        let limit = limit.min(usize::try_from(self.window - next).unwrap_or(usize::MAX));
         // Reading a sealed block retains its conversation state across awaits. Keep that state
         // out of callers' futures, and allocate it only when the read reaches sealed history.
         Box::pin(self.scan_blocks(next, limit, memo)).await
@@ -154,9 +192,7 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
                     .await?
                 };
                 for (_, record) in records.into_iter().filter(|(seq, _)| entry.keeps(*seq)) {
-                    conversation
-                        .apply(&record)
-                        .map_err(|e| SessionError::Fold(format!("conversation: {e:?}")))?;
+                    conversation.apply(&record).map_err(not_folded)?;
                 }
                 let read =
                     window_entries(&conversation, next, limit - out.len()).map_err(not_held)?;
@@ -175,7 +211,7 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
         Ok((out, next))
     }
 
-    pub(super) async fn facts_ordinal(
+    pub(in crate::session) async fn facts_ordinal(
         &self,
         seq: u64,
         mid: &str,
@@ -275,7 +311,7 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
     /// An imported row of an archive session needs no such look: its result rows are sealed in
     /// its own block, so a tool row after it is already its `next`, and without one its calls
     /// were answered on the row itself or by a user row, or have a stored reason.
-    pub(super) async fn join_split_turns(
+    pub(in crate::session) async fn join_split_turns(
         &self,
         mut entries: Vec<StoredEntry>,
     ) -> Result<Vec<StoredEntry>, SessionError> {
@@ -302,6 +338,7 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
                         None if ordinal < self.window => {
                             self.scan(ordinal, 1, &mut PageMemo::default()).await?.0
                         }
+                        None if self.ends => continue,
                         None => {
                             return Err(SessionError::Fold(
                                 "split tool turn needs the open window".into(),
@@ -318,6 +355,271 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
                 next.filter(|next| next.role == broca_protocol::content::Role::Tool);
         }
         Ok(entries)
+    }
+
+    /// The last sealed entry before the window whose numbering base, as `base` reads it, is below
+    /// `tag` (see [`Session::tagged_entry`]). Directory pages are read through `memo`.
+    pub(in crate::session) async fn search_numbering(
+        &self,
+        tag: u64,
+        base: impl Fn(&StoredEntry) -> Option<u64>,
+        memo: &mut PageMemo,
+    ) -> Result<Option<StoredEntry>, SessionError> {
+        let below = |entry: &StoredEntry| base(entry).is_some_and(|base| base < tag);
+        let key = self.place.key.frame_key();
+        let pages = self.pages(&key);
+        let start = self.place.head.first_ordinal();
+        let (mut low, mut high) = (start, self.window.saturating_sub(1));
+        // The last entry below `tag` in the sealed segments searched so far, all before `low`.
+        let mut found = None;
+        while low <= high {
+            if let Some(session) = self.session {
+                session.storage_read()?;
+            }
+            let middle = low + (high - low) / 2;
+            let damaged =
+                || SessionError::Fold(format!("no sealed segment places message {middle}"));
+            let segment = pages
+                .find_ordinal_in(self.place.head.transcript_dir.as_ref(), middle, memo)
+                .await
+                .map_err(SessionError::Directory)?
+                .ok_or_else(damaged)?;
+            let (first, last, entries) = self.block_entries_at(&segment, middle, &key).await?;
+            let numbered: Vec<&StoredEntry> = entries
+                .iter()
+                .filter(|entry| entry.ordinal < self.window && base(entry).is_some())
+                .collect();
+            match (numbered.first(), numbered.last()) {
+                // The segment's first base is already at or past `tag`: look before it.
+                (Some(earliest), _) if !below(earliest) => {
+                    if first <= start {
+                        break;
+                    }
+                    high = first - 1;
+                }
+                // Its last base is below `tag`: the entry is its last, or one after it.
+                (_, Some(latest)) if below(latest) => {
+                    found = Some((*latest).clone());
+                    low = last + 1;
+                }
+                // The segment holds the change from below `tag` to past it.
+                (Some(_), Some(_)) => {
+                    return Ok(numbered
+                        .into_iter()
+                        .rev()
+                        .find(|entry| below(entry))
+                        .cloned());
+                }
+                // A segment whose entries have no facts numbers nothing.
+                _ => low = last + 1,
+            }
+        }
+        Ok(found)
+    }
+
+    /// The entries the one block of sealed transcript segment `segment` that places ordinal
+    /// `ordinal` puts on the session's branch, with the first and last ordinals that block
+    /// places. Only that block is fetched, so a search probe costs one block, not a segment.
+    /// A segment none of whose blocks places a message gives no entries over the segment's own
+    /// ordinals.
+    async fn block_entries_at(
+        &self,
+        segment: &crate::directory::DirEntry,
+        ordinal: u64,
+        key: &crate::frame::FrameKey,
+    ) -> Result<(u64, u64, Vec<StoredEntry>), SessionError> {
+        let Some(block) = self.block_placing(segment, ordinal, key).await? else {
+            return Ok((
+                segment.first_ordinal.unwrap_or(ordinal),
+                segment.last_ordinal.unwrap_or(ordinal),
+                Vec::new(),
+            ));
+        };
+        let entries =
+            window_entries(&block.conversation, block.first, usize::MAX).map_err(not_held)?;
+        Ok((block.first, block.last, entries))
+    }
+
+    /// The one block of sealed transcript segment `segment` that places ordinal `ordinal`,
+    /// folded, or `None` when none of the segment's blocks places a message.
+    async fn block_placing(
+        &self,
+        segment: &crate::directory::DirEntry,
+        ordinal: u64,
+        key: &crate::frame::FrameKey,
+    ) -> Result<Option<FoldedBlock>, SessionError> {
+        let layout = self.present_layout(segment, key).await?;
+        // The last block whose first message is at or before `ordinal`; a block places the
+        // ordinals from its first up to the next block's first.
+        let mut placing = layout
+            .index
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| block.first_ordinal.is_some())
+            .map(|(position, _)| position);
+        let Some(first) = placing.next() else {
+            return Ok(None);
+        };
+        let position = placing
+            .take_while(|position| {
+                layout.index.blocks[*position]
+                    .first_ordinal
+                    .is_some_and(|first| first <= ordinal)
+            })
+            .last()
+            .unwrap_or(first);
+        self.fold_block(segment, &layout, position, key)
+            .await
+            .map(Some)
+    }
+
+    async fn present_layout(
+        &self,
+        segment: &crate::directory::DirEntry,
+        key: &crate::frame::FrameKey,
+    ) -> Result<Arc<SegmentLayout>, SessionError> {
+        self.layout(&segment.object, key).await?.ok_or_else(|| {
+            SessionError::Fold(format!("sealed segment {} is missing", segment.object))
+        })
+    }
+
+    /// Block `position` of `segment`, which places a message, read and folded on its own.
+    async fn fold_block(
+        &self,
+        segment: &crate::directory::DirEntry,
+        layout: &SegmentLayout,
+        position: usize,
+        key: &crate::frame::FrameKey,
+    ) -> Result<FoldedBlock, SessionError> {
+        let blocks = &layout.index.blocks;
+        let first = blocks[position].first_ordinal.ok_or_else(|| {
+            SessionError::Fold(format!(
+                "a block of sealed segment {} names no first message",
+                segment.object
+            ))
+        })?;
+        let last = blocks[position + 1..]
+            .iter()
+            .find_map(|block| block.first_ordinal)
+            .or_else(|| segment.last_ordinal.map(|last| last.saturating_add(1)))
+            .map_or(first, |next| next.saturating_sub(1));
+        let mut conversation = self.rules.empty();
+        conversation.placed = first.saturating_sub(1);
+        let mut records = read_block(
+            self.place.backend,
+            self.place.addr,
+            &segment.object,
+            layout,
+            position,
+            key,
+        )
+        .await?;
+        records.retain(|(seq, _)| segment.keeps(*seq));
+        for (seq, record) in &records {
+            conversation
+                .apply_at(Some(*seq), record)
+                .map_err(not_folded)?;
+        }
+        Ok(FoldedBlock {
+            first,
+            last,
+            conversation,
+            records,
+        })
+    }
+
+    /// The block that places message `ordinal`, folded. The transcript directory places every
+    /// message before the window, so a miss is damage.
+    pub(in crate::session) async fn block_of(
+        &self,
+        ordinal: u64,
+        memo: &mut PageMemo,
+    ) -> Result<FoldedBlock, SessionError> {
+        let damaged = || SessionError::Fold(format!("no sealed segment places message {ordinal}"));
+        let key = self.place.key.frame_key();
+        let segment = self
+            .pages(&key)
+            .find_ordinal_in(self.place.head.transcript_dir.as_ref(), ordinal, memo)
+            .await
+            .map_err(SessionError::Directory)?
+            .ok_or_else(damaged)?;
+        self.block_placing(&segment, ordinal, &key)
+            .await?
+            .filter(|block| block.conversation.window_message(ordinal).is_some())
+            .ok_or_else(damaged)
+    }
+
+    /// The block holding the branch's transcript record at `seq`, folded, or `None` when the
+    /// branch no longer keeps that record: a revert ended the branch before it.
+    pub(in crate::session) async fn block_at(
+        &self,
+        seq: u64,
+        memo: &mut PageMemo,
+    ) -> Result<Option<FoldedBlock>, SessionError> {
+        let key = self.place.key.frame_key();
+        let Some(segment) = self
+            .pages(&key)
+            .find_in(self.place.head.transcript_dir.as_ref(), seq, memo)
+            .await
+            .map_err(SessionError::Directory)?
+        else {
+            return Ok(None);
+        };
+        self.block_reaching(&segment, seq, &key).await.map(Some)
+    }
+
+    /// The block holding the branch's last transcript record before `seq`, folded, or `None`
+    /// when no sealed transcript record comes before it.
+    pub(in crate::session) async fn block_before(
+        &self,
+        seq: u64,
+    ) -> Result<Option<FoldedBlock>, SessionError> {
+        let key = self.place.key.frame_key();
+        let Some(segment) = self
+            .pages(&key)
+            .find_before(self.place.head.transcript_dir.as_ref(), seq)
+            .await
+            .map_err(SessionError::Directory)?
+        else {
+            return Ok(None);
+        };
+        let last = segment.last_seq.min(seq.saturating_sub(1));
+        self.block_reaching(&segment, last, &key).await.map(Some)
+    }
+
+    async fn block_reaching(
+        &self,
+        segment: &crate::directory::DirEntry,
+        seq: u64,
+        key: &crate::frame::FrameKey,
+    ) -> Result<FoldedBlock, SessionError> {
+        let layout = self.present_layout(segment, key).await?;
+        let position = layout.block_for_seq(seq).ok_or_else(|| {
+            SessionError::Fold(format!("no block holds sealed transcript record {seq}"))
+        })?;
+        self.fold_block(segment, &layout, position, key).await
+    }
+
+    fn pages<'k>(&'k self, key: &'k crate::frame::FrameKey) -> Pages<'k, B> {
+        Pages {
+            backend: self.place.backend,
+            addr: self.place.addr,
+            session: self.place.head.session_id,
+            key,
+            fanout: crate::directory::FANOUT,
+        }
+    }
+}
+
+/// The session error for a sealed record that doesn't fold. Display facts this build can't read
+/// are named apart: they come from a newer writer, not from damage.
+fn not_folded(error: crate::fold::conversation::FoldError) -> SessionError {
+    match error {
+        crate::fold::conversation::FoldError::UnsupportedImportedDisplay => {
+            SessionError::UnsupportedImportedDisplay
+        }
+        error => SessionError::Fold(format!("conversation: {error:?}")),
     }
 }
 

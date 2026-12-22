@@ -34,7 +34,7 @@ use super::{EnrollmentOverlay, Session, SessionError};
 
 mod range;
 mod visit;
-use range::{FactsLookup, SealedRange};
+pub(super) use range::{FactsLookup, FoldedBlock, SealedRange};
 
 /// One message as `session.entries` reads it. A window entry shares its message and facts with
 /// the conversation, so serving it copies no content.
@@ -70,7 +70,7 @@ pub(super) fn minted_seq(mid: &str) -> Option<u64> {
 
 /// A candidate's facts must carry the exact id. Only converted `m<position>` ids may name an
 /// entry without facts, using the position the id already supplied to the lookup.
-fn entry_matches_mid(entry: &StoredEntry, mid: &str) -> bool {
+pub(super) fn entry_matches_mid(entry: &StoredEntry, mid: &str) -> bool {
     match &entry.state.facts {
         Some(facts) => facts.mid == mid,
         None => mid.strip_prefix('m').and_then(canonical_u64).is_some(),
@@ -321,6 +321,15 @@ pub struct SealedConversation {
 }
 
 impl SealedConversation {
+    /// The rules of a session created with `appends` (see `Conversation::new`) that enrolled in
+    /// the current compaction contract after message `enrolled_through`, if it did.
+    pub(super) fn new(appends: bool, enrolled_through: Option<u64>) -> Self {
+        Self {
+            appends,
+            enrolled_through,
+        }
+    }
+
     fn empty(self) -> Conversation {
         let mut conversation = Conversation::new(self.appends);
         conversation.enrolled(self.enrolled_through);
@@ -676,141 +685,19 @@ impl<B: SessionBackend> Session<B> {
                 return Ok(self.window_entries_whole(ordinal, 1).await?.pop());
             }
         }
-        let key = self.key.frame_key();
-        let pages = Pages {
-            backend: &self.backend,
-            addr: &self.addr,
-            session: self.head.session_id,
-            key: &key,
-            fanout: crate::directory::FANOUT,
-        };
         let mut memo = self.take_pages();
-        let searched = self
-            .search_numbering(tag, base, &pages, &mut memo, window)
+        let searched = SealedRange::folded(self)
+            .search_numbering(
+                tag,
+                |entry| entry.state.facts.as_ref().and_then(|facts| base(facts)),
+                &mut memo,
+            )
             .await;
         self.keep_pages(memo);
         match searched? {
             Some(found) => Ok(self.join_split_turns(vec![found]).await?.pop()),
             None => Ok(None),
         }
-    }
-
-    /// The sealed part of [`Self::entry_numbering`]'s search, over ordinals before `window`,
-    /// reading directory pages through `memo`.
-    async fn search_numbering(
-        &self,
-        tag: u64,
-        base: fn(&crate::record::EntryFacts) -> Option<u64>,
-        pages: &Pages<'_, B>,
-        memo: &mut crate::directory::PageMemo,
-        window: u64,
-    ) -> Result<Option<StoredEntry>, SessionError> {
-        let base = |entry: &StoredEntry| entry.state.facts.as_ref().and_then(|facts| base(facts));
-        let below = |entry: &StoredEntry| base(entry).is_some_and(|base| base < tag);
-        let key = self.key.frame_key();
-        let start = self.head.first_ordinal();
-        let (mut low, mut high) = (start, window.saturating_sub(1));
-        // The last entry below `tag` in the sealed segments searched so far, all before `low`.
-        let mut found = None;
-        while low <= high {
-            self.storage_read()?;
-            let middle = low + (high - low) / 2;
-            let damaged =
-                || SessionError::Fold(format!("no sealed segment places message {middle}"));
-            let segment = pages
-                .find_ordinal_in(self.head.transcript_dir.as_ref(), middle, memo)
-                .await
-                .map_err(SessionError::Directory)?
-                .ok_or_else(damaged)?;
-            let (first, last, entries) = self.block_entries_at(&segment, middle, &key).await?;
-            let numbered: Vec<&StoredEntry> = entries
-                .iter()
-                .filter(|entry| base(entry).is_some())
-                .collect();
-            match (numbered.first(), numbered.last()) {
-                // The segment's first base is already at or past `tag`: look before it.
-                (Some(earliest), _) if !below(earliest) => {
-                    if first <= start {
-                        break;
-                    }
-                    high = first - 1;
-                }
-                // Its last base is below `tag`: the entry is its last, or one after it.
-                (_, Some(latest)) if below(latest) => {
-                    found = Some((*latest).clone());
-                    low = last + 1;
-                }
-                // The segment holds the change from below `tag` to past it.
-                (Some(_), Some(_)) => {
-                    return Ok(numbered
-                        .into_iter()
-                        .rev()
-                        .find(|entry| below(entry))
-                        .cloned());
-                }
-                // A segment whose entries have no facts numbers nothing.
-                _ => low = last + 1,
-            }
-        }
-        Ok(found)
-    }
-
-    /// The entries the one block of sealed transcript segment `segment` that places ordinal
-    /// `ordinal` puts on the session's branch, with the first and last ordinals that block
-    /// places. Only that block is fetched, so a search probe costs one block, not a segment.
-    /// A segment none of whose blocks places a message gives no entries over the segment's own
-    /// ordinals.
-    async fn block_entries_at(
-        &self,
-        segment: &crate::directory::DirEntry,
-        ordinal: u64,
-        key: &crate::frame::FrameKey,
-    ) -> Result<(u64, u64, Vec<StoredEntry>), SessionError> {
-        let damaged =
-            || SessionError::Fold(format!("sealed segment {} is missing", segment.object));
-        let layout = self
-            .sealed_layout(&segment.object, key)
-            .await?
-            .ok_or_else(damaged)?;
-        let starts: Vec<(usize, u64)> = layout
-            .index
-            .blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(position, block)| block.first_ordinal.map(|first| (position, first)))
-            .collect();
-        let segment_first = segment.first_ordinal.unwrap_or(ordinal);
-        let segment_last = segment.last_ordinal.unwrap_or(ordinal);
-        if starts.is_empty() {
-            return Ok((segment_first, segment_last, Vec::new()));
-        }
-        // The last block whose first message is at or before `ordinal`; a block places the
-        // ordinals from its first up to the next block's first.
-        let at = starts
-            .iter()
-            .rposition(|(_, first)| *first <= ordinal)
-            .unwrap_or(0);
-        let (position, first) = starts[at];
-        let last = starts
-            .get(at + 1)
-            .map_or(segment_last, |(_, next)| next.saturating_sub(1));
-        let mut conversation = self.block_conversation();
-        conversation.placed = first - 1;
-        for (_, record) in self
-            .sealed_block(&segment.object, &layout, position, key)
-            .await?
-            .into_iter()
-            .filter(|(seq, _)| segment.keeps(*seq))
-        {
-            conversation
-                .apply(&record)
-                .map_err(|e| SessionError::Fold(format!("conversation: {e:?}")))?;
-        }
-        Ok((
-            first,
-            last,
-            window_entries(&conversation, first, usize::MAX).map_err(not_held)?,
-        ))
     }
 
     /// The ordinal of the message with id `mid`, if it's on the current branch. The id tells

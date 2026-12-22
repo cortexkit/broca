@@ -69,7 +69,8 @@ pub struct Sealed {
     pub kept_records: usize,
     pub transcript_bytes: u64,
     pub ledger_bytes: u64,
-    /// Ids the sealed ledger records named, filed at level 0 of the id index.
+    /// Ids the sealed ledger records named, and in an archive the sealed calls' keys, filed at
+    /// level 0 of the id index.
     pub index_entries: usize,
     /// Entries the id index's merges wrote in this change.
     pub merged_entries: u64,
@@ -578,7 +579,14 @@ impl<B: SessionBackend> Session<B> {
         }
         .encode();
         let ledger_sealed = self
-            .seal_ledger(&name, &ledger, &settled, &checkpoint_body, now_ms)
+            .seal_ledger(
+                &name,
+                &ledger,
+                &transcript,
+                &settled,
+                &checkpoint_body,
+                now_ms,
+            )
             .await?;
         sealed.ledger_bytes = ledger_sealed.bytes;
         sealed.index_entries = ledger_sealed.index_entries;
@@ -687,11 +695,14 @@ impl<B: SessionBackend> Session<B> {
     }
 
     /// Seals a change's ledger records into one ledger segment, with `settled` (the operational
-    /// state once the change commits) as its trailer, and files their ids in the id index.
+    /// state once the change commits) as its trailer, and files their ids in the id index. In an
+    /// archive session it also files the call keys of `transcript`, the transcript records the
+    /// change seals, which no ledger record names.
     pub(super) async fn seal_ledger(
         &self,
         name: &str,
         ledger: &[(u64, Record)],
+        transcript: &[(u64, Record)],
         settled: &Operations,
         log_start: &[u8],
         now_ms: u64,
@@ -745,7 +756,11 @@ impl<B: SessionBackend> Session<B> {
             Some(name) => index.read(name).await.map_err(SessionError::Index)?,
             None => IndexRoot::default(),
         };
-        let entries = idindex::entries_for(&idindex::hash_key(&self.key), ledger);
+        let hash_key = idindex::hash_key(&self.key);
+        let mut entries = idindex::entries_for(&hash_key, ledger);
+        if self.head.start.is_some() {
+            entries.extend(idindex::archived_call_entries(&hash_key, transcript));
+        }
         let index_entries = entries.len();
         let updated = index
             .update(root, entries, name, self.version)

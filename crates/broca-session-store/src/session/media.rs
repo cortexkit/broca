@@ -453,7 +453,7 @@ pub(crate) fn object_name(
 
 /// The bytes of the object named `name`, opened under the session key and checked against
 /// `reference`.
-async fn read_object<B: SessionBackend>(
+pub(super) async fn read_object<B: SessionBackend>(
     backend: &B,
     addr: &crate::backend::SessionAddr,
     key: &crate::keys::DataKey,

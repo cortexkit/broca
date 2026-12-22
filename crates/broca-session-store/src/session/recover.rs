@@ -668,7 +668,7 @@ impl<B: SessionBackend> Session<B> {
         .encode();
         let created = async {
             let ledger_sealed = session
-                .seal_ledger(&name, &ledger, &settled, &checkpoint_body, now_ms)
+                .seal_ledger(&name, &ledger, &[], &settled, &checkpoint_body, now_ms)
                 .await?;
             session
                 .backend()

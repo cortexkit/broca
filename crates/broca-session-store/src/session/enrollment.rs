@@ -18,8 +18,10 @@
 use std::sync::Arc;
 
 use super::{Session, SessionError, StoredEntry};
-use crate::backend::SessionBackend;
+use crate::backend::{SessionAddr, SessionBackend};
 use crate::codec::{hex, Message as _};
+use crate::fold::operations::Enrollment;
+use crate::frame::FrameKey;
 use crate::record::{EnrolledEntries, EnrolledEntry, EnrollmentOverlayRef};
 
 /// A session's enrollment decisions, once read and checked, with the object they were read from.
@@ -142,6 +144,44 @@ pub(crate) fn enrollment_name(overlay: &EnrollmentOverlayRef) -> String {
     )
 }
 
+/// The decisions stored in the object `named` points at. One that is missing or doesn't read is
+/// damage.
+pub(super) async fn read_overlay<B: SessionBackend>(
+    backend: &B,
+    addr: &SessionAddr,
+    key: &FrameKey,
+    named: &EnrollmentOverlayRef,
+) -> Result<EnrollmentOverlay, SessionError> {
+    let name = enrollment_name(named);
+    let damaged = |reason: &str| SessionError::EnrollmentDamaged(format!("{name}: {reason}"));
+    let sealed = backend
+        .get_object(addr, &name)
+        .await?
+        .ok_or_else(|| damaged("missing"))?;
+    let bytes = key
+        .open_unit(name.as_bytes(), &sealed)
+        .ok_or_else(|| damaged("doesn't open under the session key"))?;
+    let entries = EnrolledEntries::decode(&bytes)
+        .map_err(|error| damaged(&format!("doesn't decode: {error}")))?;
+    EnrollmentOverlay::new(Arc::new(entries)).map_err(|error| damaged(&error))
+}
+
+/// Refuses decisions that don't cover exactly the messages placed before the session enrolled.
+pub(super) fn covers(
+    overlay: &EnrollmentOverlay,
+    enrolled: &Enrollment,
+) -> Result<(), SessionError> {
+    if overlay.through_ordinal() == enrolled.through_ordinal {
+        return Ok(());
+    }
+    Err(SessionError::EnrollmentDamaged(format!(
+        "{}: it holds {} entries, but the session enrolled after message {}",
+        enrollment_name(&enrolled.overlay),
+        overlay.through_ordinal(),
+        enrolled.through_ordinal
+    )))
+}
+
 impl<B: SessionBackend> Session<B> {
     /// The name of the enrollment object `overlay` points at.
     fn enrollment_name(&self, overlay: &EnrollmentOverlayRef) -> String {
@@ -197,42 +237,23 @@ impl<B: SessionBackend> Session<B> {
             .as_ref()
             .filter(|(overlay, _)| *overlay == enrolled.overlay)
             .map(|(_, overlay)| overlay.clone());
-        let name = || self.enrollment_name(&enrolled.overlay);
         let overlay = match cached {
             Some(overlay) => overlay,
             None => {
                 self.storage_read()?;
-                let name = name();
-                let damaged =
-                    |reason: &str| SessionError::EnrollmentDamaged(format!("{name}: {reason}"));
-                let sealed = self
-                    .backend
-                    .get_object(&self.addr, &name)
-                    .await?
-                    .ok_or_else(|| damaged("missing"))?;
-                let bytes = self
-                    .key
-                    .frame_key()
-                    .open_unit(name.as_bytes(), &sealed)
-                    .ok_or_else(|| damaged("doesn't open under the session key"))?;
-                let entries = Arc::new(
-                    EnrolledEntries::decode(&bytes)
-                        .map_err(|error| damaged(&format!("doesn't decode: {error}")))?,
-                );
-                let overlay = EnrollmentOverlay::new(entries).map_err(|error| damaged(&error))?;
+                let overlay = read_overlay(
+                    &self.backend,
+                    &self.addr,
+                    &self.key.frame_key(),
+                    &enrolled.overlay,
+                )
+                .await?;
                 *self.enrollment.lock().expect("enrollment cache") =
                     Some((enrolled.overlay.clone(), overlay.clone()));
                 overlay
             }
         };
-        if overlay.through_ordinal() != enrolled.through_ordinal {
-            return Err(SessionError::EnrollmentDamaged(format!(
-                "{}: it holds {} entries, but the session enrolled after message {}",
-                name(),
-                overlay.through_ordinal(),
-                enrolled.through_ordinal
-            )));
-        }
+        covers(&overlay, enrolled)?;
         Ok(Some(overlay))
     }
 

@@ -1624,6 +1624,11 @@ pub use read::{
 mod stored;
 pub use stored::{replay_start, LogFrom, StoredRecords};
 pub use tail::{LedgerTail, ProjectedLedger, ReplayedLedger, StoredLedger};
+mod part;
+pub use part::{
+    CallLookup, NoPartRef, NumberedBlock, PageDirection, PartError, PartMedia, PartRef,
+    PartThrough, SealedPart,
+};
 mod cold;
 pub use cold::Cold;
 mod recover;
