@@ -14,7 +14,7 @@ table|batch|batch|CREATE TABLE batch (
                  state TEXT NOT NULL CHECK (state IN ('idle', 'running')),
                  owner TEXT,
                  started_at_ms INTEGER,
-                 admitted_at_ms INTEGER NOT NULL, scope_json TEXT, routing_choice TEXT, routing_runs TEXT, routing_pending INTEGER,
+                 admitted_at_ms INTEGER NOT NULL, scope_json TEXT, routing_choice TEXT, routing_runs TEXT, routing_pending INTEGER, trust_id TEXT,
                  PRIMARY KEY (role, batch_id)
              )
 table|item_outcome|item_outcome|CREATE TABLE item_outcome (

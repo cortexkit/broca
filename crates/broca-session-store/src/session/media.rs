@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, HashMap};
 use broca_protocol::content::{MediaRef, ToolOutput, ToolOutputPart, ToolResult};
 use sha2::{Digest as _, Sha256};
 
+use super::cut_tail::CutTail;
+use super::input_reports::OpenReports;
 use super::{AttemptPosition, SavedIndex, Session, SessionError};
 use crate::backend::SessionBackend;
 use crate::codec::hex;
@@ -70,6 +72,10 @@ pub(crate) struct OpenLogIndex {
     pub facts: BTreeMap<u64, u64>,
     /// The object each media digest the open log names is stored as.
     pub media: BTreeMap<String, MediaObject>,
+    /// The attempts whose provider reported changing the request's input (see `input_reports`).
+    pub(super) reports: OpenReports,
+    /// What a starting run reads its signed floor from (see `cut_tail`).
+    pub(super) cuts: CutTail,
     /// The checkpoint's activity advanced by the open log's fresh records
     /// ([`Record::activity_ms`]), which `session.head` serves as the session's last update.
     pub newest_activity_ms: Option<u64>,
@@ -91,6 +97,7 @@ impl OpenLogIndex {
     /// Takes in one record of the open log.
     pub fn note(&mut self, seq: u64, record: &Record) {
         self.attempts.note(seq, record);
+        self.cuts.note(seq, record);
         if seq >= self.activity_from_seq {
             self.newest_activity_ms = real_activity_after(self.newest_activity_ms, record);
         }
@@ -101,6 +108,7 @@ impl OpenLogIndex {
                     self.facts.entry(announced).or_insert(facts.ordinal);
                 }
             }
+            Record::Attempt(attempt) => self.reports.note(seq, attempt),
             _ => {
                 for (sha256, object) in record_objects(record) {
                     self.media.entry(sha256).or_insert(object);
@@ -1048,7 +1056,10 @@ impl<B: SessionBackend> Session<B> {
 
 impl crate::held::HeldBytes for OpenLogIndex {
     fn heap_bytes(&self) -> usize {
-        self.facts.heap_bytes() + self.media.heap_bytes()
+        self.facts.heap_bytes()
+            + self.media.heap_bytes()
+            + self.reports.heap_bytes()
+            + self.cuts.heap_bytes()
     }
 }
 

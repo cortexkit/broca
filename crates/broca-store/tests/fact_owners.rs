@@ -51,6 +51,7 @@ fn run_config() -> RunConfig {
         context_management: None,
         render_tags: false,
         computed_tags: None,
+        trust_id: None,
     }
 }
 

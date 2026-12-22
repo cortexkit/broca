@@ -13,6 +13,7 @@ mod gated {
 
     fn catalog(version: i64, output_limit: u64) -> FusiformCatalogResponse {
         FusiformCatalogResponse {
+            trust_id: None,
             source: "models.dev".into(),
             resolved_at_ms: version,
             catalog_version: version,

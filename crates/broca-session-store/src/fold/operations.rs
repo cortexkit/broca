@@ -890,6 +890,36 @@ impl Pending {
 }
 
 state! {
+    /// A run that ended before it started, because its queued send ended undelivered.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Undelivered {
+        1 req pub run_id: String => {
+            owner: "queue", reset: "run_start or run_end", bound: Bound::Fixed,
+        },
+        /// The run's error, as its record's `failure` holds it.
+        2 req pub error: serde_json::Value => {
+            owner: "queue", reset: "run_start or run_end", bound: Bound::Fixed,
+        },
+        3 req pub at_ms: u64 => {
+            owner: "queue", reset: "run_start or run_end", bound: Bound::Fixed,
+        },
+    }
+}
+
+impl Undelivered {
+    /// The run `retraction` ended, if the record says its send ended undelivered.
+    fn of(retraction: &crate::record::Retraction) -> Option<Self> {
+        let ended = retraction.ended.as_ref()?;
+        let failure = retraction.failure.as_ref()?;
+        Some(Self {
+            run_id: failure.get("run_id")?.as_str()?.to_owned(),
+            error: failure.get("error")?.clone(),
+            at_ms: ended.at_ms,
+        })
+    }
+}
+
+state! {
     /// The operational state rebuilt so far.
     #[derive(Debug, Clone, Default)]
     pub struct Operations {
@@ -1155,6 +1185,15 @@ state! {
             owner: "tool outcomes",
             reset: "never",
             bound: Bound::Fixed,
+        },
+        /// The run of the latest queued send that ended undelivered, while no later run has
+        /// started or ended. That run never started, so `run` still holds the one before it.
+        /// Readers of the latest run's state show this one unless `run` is going or paused. Boxed,
+        /// because every open session holds this state and almost none holds such a run.
+        37 opt pub undelivered: Box<Undelivered> => {
+            owner: "queue",
+            reset: "run_start or run_end",
+            bound: Bound::Declared,
         },
     }
     runtime {
@@ -2313,6 +2352,10 @@ impl Operations {
                 self.activity_watermark_ms = self
                     .activity_watermark_ms
                     .max(outcome.activity_watermark_ms);
+            }
+            Record::RunStart(_) | Record::RunEnd(_) => self.undelivered = None,
+            Record::Retraction(retraction) if retraction.ended.is_some() => {
+                self.undelivered = Undelivered::of(retraction).map(Box::new);
             }
             // Admission writes at most one of each; were a second written, the first stands, as
             // it was the one in force when the second was.

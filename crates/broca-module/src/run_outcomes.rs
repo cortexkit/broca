@@ -300,7 +300,7 @@ fn observe_into<B: SessionBackend>(
 
 /// The outcome to report for `session`'s latest run when the session opens: its pause, when it
 /// is paused for sign-in or an account limit, dated by its pause record. A pause from before
-/// this process started is otherwise never reported. Reads the run's records from its start.
+/// this process started is otherwise never reported.
 pub async fn paused_at_open<B: SessionBackend>(
     session: &Session<B>,
 ) -> Result<Option<RunOutcome>, String> {
@@ -315,21 +315,12 @@ pub async fn paused_at_open<B: SessionBackend>(
     let Some(start) = run.start.as_ref() else {
         return Ok(None);
     };
-    let first = session
-        .find_id(broca_session_store::idindex::IdKind::RunId, &run.run_id)
+    let Some((_, pause)) = session
+        .newest_pause(&run.run_id)
         .await
         .map_err(|error| format!("{error:?}"))?
-        .into_iter()
-        .find_map(|(seq, record)| matches!(record, Record::RunStart(_)).then_some(seq))
-        .ok_or("the paused run has no run start")?;
-    let records = session
-        .records_from(first)
-        .await
-        .map_err(|error| format!("{error:?}"))?;
-    let Some(pause) = records.iter().rev().find_map(|(_, record)| match record {
-        Record::Pause(pause) if pause.run_id == run.run_id && reported(pause.reason) => Some(pause),
-        _ => None,
-    }) else {
+        .filter(|(_, pause)| reported(pause.reason))
+    else {
         return Err("the paused run has no pause record".into());
     };
     let mut open = OpenRun::started(start);

@@ -57,6 +57,7 @@ impl SystemOneStore {
 
     /// Freeze a choice before dispatch. Replacing it is legal only while no item has been
     /// answered; progress on the same choice does not change the model or frozen prices.
+    /// The new prices carry no trust id: the id of the prices they replace is not theirs.
     pub fn freeze_routing(
         &self,
         role: &str,
@@ -69,7 +70,7 @@ impl SystemOneStore {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "UPDATE batch SET model=?4, frozen_row=?5, routing_choice=?6,
+            "UPDATE batch SET model=?4, frozen_row=?5, trust_id=NULL, routing_choice=?6,
                               routing_runs=?7, routing_pending=?8
              WHERE role=?1 AND batch_id=?2 AND owner=?3 AND state='running'
                AND NOT EXISTS (SELECT 1 FROM item_outcome WHERE role=?1 AND batch_id=?2 AND kind='answered')",
@@ -147,7 +148,7 @@ impl SystemOneStore {
         )?;
         // Keep a content-free running row even with no debt. The owner's release deletes
         // that empty tombstone atomically, without a stale release touching a new batch.
-        tx.execute("UPDATE batch SET model='', identity='{}', body_digest='', frozen_row='{}', scope_json=NULL, ceiling_nanos=NULL, spent_nanos=0, routing_choice='null', routing_runs=?3, routing_pending=?4 WHERE role=?1 AND batch_id=?2", rusqlite::params![role,batch_id,archive.unwrap_or(EMPTY_EXPIRED_JOURNAL), i64::from(archive.is_some())])?;
+        tx.execute("UPDATE batch SET model='', identity='{}', body_digest='', frozen_row='{}', trust_id=NULL, scope_json=NULL, ceiling_nanos=NULL, spent_nanos=0, routing_choice='null', routing_runs=?3, routing_pending=?4 WHERE role=?1 AND batch_id=?2", rusqlite::params![role,batch_id,archive.unwrap_or(EMPTY_EXPIRED_JOURNAL), i64::from(archive.is_some())])?;
         tx.commit()?;
         Ok(())
     }
@@ -404,10 +405,15 @@ mod tests {
             .unwrap()
             .collect::<std::result::Result<Vec<_>, _>>()
             .unwrap();
-        for name in ["routing_choice", "routing_runs", "routing_pending"] {
+        for name in [
+            "routing_choice",
+            "routing_runs",
+            "routing_pending",
+            "trust_id",
+        ] {
             assert!(columns.contains(&(name.into(), 0, None)), "{columns:?}");
         }
-        assert!(connection.query_row("SELECT routing_choice IS NULL AND routing_runs IS NULL AND routing_pending IS NULL AND spent_nanos=42 FROM batch", [], |row| row.get::<_, bool>(0)).unwrap());
+        assert!(connection.query_row("SELECT routing_choice IS NULL AND routing_runs IS NULL AND routing_pending IS NULL AND trust_id IS NULL AND spent_nanos=42 FROM batch", [], |row| row.get::<_, bool>(0)).unwrap());
         assert_eq!(indexes(&connection), original_indexes);
     }
 

@@ -177,3 +177,147 @@ async fn step_liveness_reported_idle_deadline_fails_the_attempt() {
         .idle_deadline_ms
         .is_none());
 }
+
+/// What a stream cut after `records` costs. It must not matter how the network split them.
+async fn stopped_usage(
+    family: WireFamilyId,
+    records: &[serde_json::Value],
+) -> broca_protocol::provider::StoppedAttemptUsage {
+    let frames: Vec<_> = records.iter().map(|r| sse(&r.to_string())).collect();
+    let mut stopped = Vec::new();
+    for reads in [frames.clone(), vec![frames.concat()]] {
+        let normalizer = crate::registry::wire_family(family).unwrap().normalizer(
+            &crate::families::frozen_config_for_family(family, "m"),
+            StepId(1),
+        );
+        let mut trace = AttemptTrace {
+            stopped_model: Some("m".into()),
+            ..AttemptTrace::default()
+        };
+        let stream = futures::stream::iter(reads.into_iter().map(Ok::<_, std::io::Error>));
+        let (tx, _rx) = mpsc::channel(64);
+        let failure =
+            drive_body_stream_traced(stream, normalizer, &tx, MAX_STREAM_BYTES, &mut trace)
+                .await
+                .unwrap_err();
+        stopped.push(
+            *trace
+                .stopped_usage(&failure.outcome)
+                .expect("the stream began"),
+        );
+    }
+    assert_eq!(
+        stopped[0], stopped[1],
+        "one record per read, all in one read"
+    );
+    stopped.remove(0)
+}
+
+fn output(stopped: &broca_protocol::provider::StoppedAttemptUsage) -> (Option<u64>, Vec<&str>) {
+    (
+        stopped.usage.output_tokens,
+        stopped.estimated.iter().map(String::as_str).collect(),
+    )
+}
+
+/// The synthetic model has no tokenizer, so its estimates are one token per four bytes.
+#[tokio::test]
+async fn a_stopped_anthropic_stream_estimates_what_no_message_delta_counted() {
+    let text = |text: &str| {
+        serde_json::json!({"type":"content_block_delta","index":0,
+            "delta":{"type":"text_delta","text":text}})
+    };
+    let mut records = vec![
+        serde_json::json!({"type":"message_start","message":{"id":"m","model":"m",
+            "usage":{"input_tokens":31,"cache_read_input_tokens":9,"output_tokens":2}}}),
+        serde_json::json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"text","text":""}}),
+    ];
+    let began = stopped_usage(WireFamilyId::AnthropicMessages, &records).await;
+    assert_eq!(output(&began), (None, vec![]));
+
+    records.push(text(&"word ".repeat(80)));
+    let stopped = stopped_usage(WireFamilyId::AnthropicMessages, &records).await;
+    assert_eq!(output(&stopped), (Some(100), vec!["output_tokens"]));
+    assert_eq!(stopped.usage.input_tokens, Some(31));
+    assert_eq!(stopped.usage.cached_input_tokens, Some(9));
+
+    records.push(serde_json::json!({"type":"message_delta","delta":{},
+        "usage":{"output_tokens":120}}));
+    let counted = stopped_usage(WireFamilyId::AnthropicMessages, &records).await;
+    assert_eq!(output(&counted), (Some(120), vec![]));
+
+    records.push(text("12345678"));
+    let beyond = stopped_usage(WireFamilyId::AnthropicMessages, &records).await;
+    assert_eq!(output(&beyond), (Some(122), vec!["output_tokens"]));
+}
+
+#[tokio::test]
+async fn a_stopped_chat_stream_adds_what_its_running_count_has_not_reached() {
+    let chunk = |delta: serde_json::Value, usage: serde_json::Value| serde_json::json!({"id":"m","choices":[{"index":0,"delta":delta}],"usage":usage});
+    let usage = |output: u64| serde_json::json!({"prompt_tokens":31,"completion_tokens":output});
+    let null = serde_json::Value::Null;
+    let mut records = vec![chunk(serde_json::json!({"role":"assistant"}), usage(0))];
+    let began = stopped_usage(WireFamilyId::OpenAiChat, &records).await;
+    assert_eq!(output(&began), (None, vec![]));
+    assert_eq!(began.usage.input_tokens, Some(31));
+
+    records.push(chunk(
+        serde_json::json!({"content":"12345678"}),
+        null.clone(),
+    ));
+    let early = stopped_usage(WireFamilyId::OpenAiChat, &records).await;
+    assert_eq!(output(&early), (Some(2), vec!["output_tokens"]));
+
+    // A count includes the text of its own chunk.
+    records.push(chunk(serde_json::json!({"content":"counted"}), usage(7)));
+    let counted = stopped_usage(WireFamilyId::OpenAiChat, &records).await;
+    assert_eq!(output(&counted), (Some(7), vec![]));
+
+    records.push(chunk(serde_json::json!({"content":"12345678"}), null));
+    let beyond = stopped_usage(WireFamilyId::OpenAiChat, &records).await;
+    assert_eq!(output(&beyond), (Some(9), vec!["output_tokens"]));
+}
+
+#[tokio::test]
+async fn a_stopped_google_stream_estimates_the_thinking_its_count_leaves_out() {
+    let chunk = |thought: bool, usage: serde_json::Value| {
+        serde_json::json!({"usageMetadata":usage,"candidates":[{"content":{"role":"model",
+            "parts":[{"text":"12345678","thought":thought}]}}]})
+    };
+    let mut records = vec![
+        chunk(true, serde_json::json!({"promptTokenCount":31})),
+        chunk(
+            false,
+            serde_json::json!({"promptTokenCount":31,"candidatesTokenCount":3}),
+        ),
+    ];
+    for (reported, estimated, reasoning) in [
+        (
+            (Some(5), Some(2)),
+            vec!["output_tokens", "reasoning_tokens"],
+            false,
+        ),
+        ((Some(9), Some(6)), vec![], true),
+    ] {
+        if reasoning {
+            records.push(chunk(
+                true,
+                serde_json::json!({"promptTokenCount":31,"candidatesTokenCount":3,
+                    "thoughtsTokenCount":6}),
+            ));
+        }
+        let stopped = stopped_usage(WireFamilyId::Gemini, &records).await;
+        let enveloped: Vec<_> = records
+            .iter()
+            .map(|record| serde_json::json!({"response":record}))
+            .collect();
+        let codeassist = stopped_usage(WireFamilyId::GoogleCodeAssist, &enveloped).await;
+        assert_eq!(stopped, codeassist);
+        assert_eq!(
+            (stopped.usage.output_tokens, stopped.usage.reasoning_tokens),
+            reported
+        );
+        assert_eq!(stopped.estimated, estimated);
+    }
+}

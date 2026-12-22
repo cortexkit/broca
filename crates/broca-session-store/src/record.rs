@@ -2116,6 +2116,16 @@ values! {
 }
 
 message! {
+    /// When and why a queued send ended undelivered.
+    #[derive(Debug, Clone, PartialEq, Serialize)]
+    pub struct QueueEnd {
+        /// Owned by the queue: why it ended, as `SendEnded.reason` stores it.
+        1 req reason: serde_json::Value,
+        2 req at_ms: u64,
+    }
+}
+
+message! {
     /// A queued send withdrawn before it was placed: by its sender, or because admitting it as
     /// a run failed.
     #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -2123,6 +2133,11 @@ message! {
         1 req submission_id: String,
         /// Owned by admission: why admitting the send failed, when it did.
         2 opt failure: serde_json::Value,
+        /// Present when the send ended undelivered instead of being retracted: `failure` is then
+        /// the error its run ended with, and no `SendEnded` is written. One record holds both, so
+        /// a restart finds both or neither. A reader that skipped it would report the send as
+        /// retracted, so it is must-understand.
+        3 opt [must] ended: QueueEnd,
     }
 }
 

@@ -58,6 +58,7 @@ getrandom = "0.3"
 # real-deployment deps, not just the wire adapter's.
 broca-subc = { path = "../broca-subc" }
 broca-catalog = { path = "../broca-catalog" }
+fusiform-protocol.workspace = true
 broca-store = { path = "../broca-store" }
 cortexkit-bus-naming.workspace = true
 cortexkit-bus-trait.workspace = true

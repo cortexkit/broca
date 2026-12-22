@@ -14,6 +14,9 @@
 #[cfg(test)]
 #[path = "entries/message_ids_tests.rs"]
 mod message_ids_tests;
+#[path = "entries/split_turns.rs"]
+mod split_turns;
+pub use split_turns::{join_read_turns, join_split_turns, join_window_turns};
 #[cfg(test)]
 #[path = "entries/reader_turn_tests.rs"]
 mod reader_turn_tests;
@@ -451,10 +454,11 @@ impl<W: Writer> Writer for Placed<'_, W> {
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<crate::responses_reasoning::ResponsesReasoningRemovals, SessionError> {
         self.inner
-            .responses_reasoning_removals(run_id, before_seq)
+            .responses_reasoning_removals(run_id, from_ordinal, before_seq)
             .await
     }
 
@@ -625,6 +629,22 @@ impl<W: Writer> Writer for Placed<'_, W> {
 
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError> {
         self.inner.open_log_records().await
+    }
+
+    async fn open_run_tail(
+        &self,
+        run_id: &str,
+        first: u64,
+    ) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.inner.open_run_tail(run_id, first).await
+    }
+
+    async fn newest_pause(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(u64, std::sync::Arc<broca_session_store::record::Pause>)>, SessionError>
+    {
+        self.inner.newest_pause(run_id).await
     }
 
     async fn enrollment(

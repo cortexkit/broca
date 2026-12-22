@@ -11,6 +11,46 @@ pub(super) const PARK_AFTER: Duration = Duration::from_secs(5 * 60);
 const CATCH_UP: Duration = Duration::from_millis(500);
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    /// Work that keeps this session open past its idle deadline: a run, an owed sign-in
+    /// probe, a warm, a view whose check reads sealed history, an account-limit timer, or a
+    /// subscriber.
+    /// A subscriber holds the actor until the stream can be parked without losing any controls.
+    pub(super) fn idle_holds(&mut self) -> Vec<&'static str> {
+        let mut holds = Vec::new();
+        if self.sign_in_open_owed
+            && self
+                .sign_in_open_deadline
+                .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
+        {
+            // Waiting for readiness may hold an idle actor for at most two minutes.
+            // Shutdown still exits independently of idle holds.
+            holds.push("sign_in_probe");
+        }
+        if self.run.is_some() {
+            holds.push("active_run");
+        }
+        if self.warm.is_some() {
+            holds.push("manual_warm");
+        }
+        if self.summary_build.is_some() {
+            holds.push("compaction_view");
+        }
+        if self.account_limit_timer.is_some() {
+            holds.push("account_limit_pause");
+        }
+        if self.spend_limit_timer.is_some() {
+            holds.push("spend_limit_pause");
+        }
+        if self
+            .fanout
+            .as_mut()
+            .is_some_and(crate::store_fanout::StoreFanout::has_live_subscribers)
+        {
+            holds.push("live_subscriber");
+        }
+        holds
+    }
+
     /// Attach the waiting subscribers to the live ring before recovery or the first command
     /// can write or announce an admission change. No records were added while closed because
     /// only the actor writes them.

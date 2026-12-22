@@ -282,7 +282,7 @@ fn say_finish() -> (String, u64, String, u64, u64) {
         1_800_000_000_000,
         "ok".into(),
         4,
-        1_800_000_000_001,
+        1_800_000_000_000,
     )
 }
 
@@ -309,7 +309,7 @@ async fn the_next_request_lists_the_results_in_the_calls_order() {
                 1_800_000_000_000,
                 "ok".into(),
                 5,
-                1_800_000_000_002
+                1_800_000_000_000
             )
         ],
         "written as they answered"

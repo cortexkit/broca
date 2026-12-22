@@ -81,26 +81,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 "account-limit pause does not match the frozen credential selection".into(),
             );
         }
-        let start_seq = self
+        let (pause_seq, recorded) = self
             .session
-            .find_id(IdKind::RunId, &run.run_id)
+            .newest_pause(&run.run_id)
             .await
             .map_err(|error| format!("{error:?}"))?
-            .into_iter()
-            .find_map(|(seq, record)| matches!(record, Record::RunStart(_)).then_some(seq))
-            .ok_or("account-limit pause has no run start")?;
-        let records = self
-            .session
-            .records_from(start_seq)
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        let (pause_seq, recorded) = records
-            .iter()
-            .rev()
-            .find_map(|(seq, record)| match record {
-                Record::Pause(recorded) if recorded.run_id == run.run_id => Some((*seq, recorded)),
-                _ => None,
-            })
             .ok_or("account-limit pause has no recorded sequence")?;
         let error: Option<ProviderError> = recorded
             .error
@@ -148,8 +133,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 "routing pause does not carry its classified quota error and bounded wake".into(),
             );
         }
-        let matched_attempt = records.iter().any(|(seq, record)| {
-            if *seq != pause.failed_attempt_seq || *seq >= pause_seq {
+        let failed = pause.failed_attempt_seq;
+        // The failed attempt is one of the run's last records, so a run that paused in this
+        // process still has it in memory.
+        let attempts = match self.session.kept_from(failed) {
+            Some(records) => records,
+            None => self
+                .session
+                .records_between(failed, failed)
+                .await
+                .map_err(|error| format!("{error:?}"))?,
+        };
+        let matched_attempt = attempts.iter().any(|(seq, record)| {
+            if *seq != failed || *seq >= pause_seq {
                 return false;
             }
             let Record::Attempt(attempt) = record else {
@@ -304,33 +300,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }) else {
             return Ok(None);
         };
-        let indexed = self
+        let pause = self
             .session
-            .find_id(IdKind::RunId, &run.run_id)
+            .newest_pause(&run.run_id)
             .await
             .map_err(|error| format!("{error:?}"))?;
-        let start = indexed
-            .iter()
-            .find_map(|(seq, record)| matches!(record, Record::RunStart(_)).then_some(*seq))
-            .ok_or("sign-in pause has no run start")?;
-        let records = self
-            .session
-            .records_from(start)
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        Ok(records.iter().rev().find_map(|(seq, record)| match record {
-            Record::Pause(pause)
-                if pause.run_id == run.run_id && pause.reason == PauseReason::AuthRequired =>
-            {
-                Some(TimedPause {
-                    run_id: RunId(run.run_id.clone()),
-                    pause_seq: *seq,
-                    resume_not_before_ms: 0,
-                    sign_in: true,
-                })
-            }
-            _ => None,
-        }))
+        Ok(pause
+            .filter(|(_, pause)| pause.reason == PauseReason::AuthRequired)
+            .map(|(pause_seq, _)| TimedPause {
+                run_id: RunId(run.run_id.clone()),
+                pause_seq,
+                resume_not_before_ms: 0,
+                sign_in: true,
+            }))
     }
 
     pub(super) async fn sign_in_recheck_mode(&mut self) -> StoreRunMode {

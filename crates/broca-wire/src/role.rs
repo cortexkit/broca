@@ -764,11 +764,24 @@ fn service_tiers() -> cortexkit_role_llm_runner::service_tier::ServiceTiers {
 
 /// A dropped ordered send is a terminal send state, not a request refusal: retries must
 /// report the durable outcome without inviting the sender to submit the text again.
+///
+/// A `reason` comes with a send that ended `not_delivered` when its run was due. That run has a
+/// status of its own, so the reply names it too: a queued submission is `sub-<run id>`.
 pub fn ordered_send_ended_reply(
     submission_id: &str,
     outcome: &str,
+    reason: Option<&str>,
 ) -> cortexkit_role_llm_runner::send::SendReply {
-    cortexkit_role_llm_runner::send::SendReply::new(outcome).with_submission_id(submission_id)
+    let reply =
+        cortexkit_role_llm_runner::send::SendReply::new(outcome).with_submission_id(submission_id);
+    let Some(reason) = reason else {
+        return reply;
+    };
+    let reply = reply.with_reason(reason);
+    match submission_id.strip_prefix("sub-") {
+        Some(run_id) => reply.with_run_id(run_id),
+        None => reply,
+    }
 }
 
 /// `session.baseline` params: none. Strict.
@@ -1366,8 +1379,9 @@ mod pinned_reply_bytes {
             if role.run_id.is_some() && role.submission_id.is_some() {
                 continue;
             }
-            // Broca never answers `not_delivered` either: a send it can't deliver, a routing
-            // refusal included, is refused with an error, and broca hands nothing to a host.
+            // `not_delivered` is not a `SendResult`: `ordered_send_ended_reply` answers it for a
+            // queued send whose run was due, and its own test checks the vectors for it. A send
+            // refused before it was queued gets an error, and broca hands nothing to a host.
             if role.state == cortexkit_role_llm_runner::send::states::NOT_DELIVERED {
                 continue;
             }
@@ -1412,6 +1426,38 @@ mod pinned_reply_bytes {
                     .iter()
                     .any(|d: &Delivered| d.r#as == kind && d.r#ref.is_some()),
                 "no {kind} vector with a ref"
+            );
+        }
+    }
+
+    /// A queued send that was not delivered answers the contract's recorded reply. Without a
+    /// reason, the reply holds only the outcome and the submission, byte for byte.
+    #[test]
+    fn an_ended_queued_sends_reply_names_its_reason_only_when_it_has_one() {
+        let vectors = role_vectors("catalog-withdrawn.json");
+        let mut seen = 0;
+        for case in vectors["runs"].as_array().unwrap() {
+            let Some(expected) = case.get("send_status") else {
+                continue;
+            };
+            seen += 1;
+            // Broca names a queued submission after its run; the contract leaves both ids opaque.
+            let mut expected = expected.clone();
+            let submission = format!("sub-{}", expected["run_id"].as_str().unwrap());
+            expected["submission_id"] = submission.as_str().into();
+            let reply = crate::ordered_send_ended_reply(
+                &submission,
+                expected["state"].as_str().unwrap(),
+                expected["reason"].as_str(),
+            );
+            assert_eq!(serde_json::to_value(&reply).unwrap(), expected);
+        }
+        assert_eq!(seen, 2);
+        for outcome in ["superseded", "expired"] {
+            assert_eq!(
+                serde_json::to_string(&crate::ordered_send_ended_reply("sub-r1", outcome, None))
+                    .unwrap(),
+                format!(r#"{{"state":"{outcome}","submission_id":"sub-r1"}}"#)
             );
         }
     }

@@ -46,7 +46,7 @@ async fn an_end_is_stored_before_it_is_told() {
         panic!("one write ended one call, not {}", landed.len());
     };
     assert_eq!(ended_calls, &["fast"]);
-    assert_eq!(run.stored_in(left).await, (shown, 21));
+    assert_eq!(run.stored_in(left).await, (shown, 20));
     let write = run.writes.lock().unwrap().last().cloned().unwrap();
     assert!(write.durable);
     assert!(write.records.contains(&"ToolReply"), "{write:?}");
@@ -68,7 +68,7 @@ async fn an_end_is_stored_before_it_is_told() {
             ended("fast", 20, "ok", 5, None)
         ]
     );
-    assert_eq!(updated, 41);
+    assert_eq!(updated, 40);
     live.told(&[left.calls[1].clone(), left.calls[0].clone()], &left);
 }
 
@@ -79,7 +79,7 @@ async fn an_end_is_stored_before_it_is_told() {
 #[tokio::test]
 async fn an_end_whose_write_failed_is_never_told_or_served() {
     let (mut run, mut live, before) = one_call_answered().await;
-    assert_eq!(run.stored_in(run.backend).await, (before.clone(), 21));
+    assert_eq!(run.stored_in(run.backend).await, (before.clone(), 20));
     let resume_from = live.last();
     let writes = run.writes.lock().unwrap().len();
 
@@ -93,7 +93,7 @@ async fn an_end_whose_write_failed_is_never_told_or_served() {
         writes,
         "storage works again, and still nothing was written after the failure"
     );
-    assert_eq!(run.stored_in(run.backend).await, (before.clone(), 21));
+    assert_eq!(run.stored_in(run.backend).await, (before.clone(), 20));
     live.settled().await;
     live.told(&before.calls[1..], &before);
 
@@ -113,7 +113,7 @@ async fn an_end_whose_write_failed_is_never_told_or_served() {
         Err(SessionError::Poisoned)
     ));
     drop(session);
-    assert_eq!(run.stored_in(run.backend).await, (before.clone(), 21));
+    assert_eq!(run.stored_in(run.backend).await, (before.clone(), 20));
 
     run.commands = Direct::nobody(run.backend);
     run.script().at(90);

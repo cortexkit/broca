@@ -130,6 +130,7 @@ fn receipt(id: &str, module: &str) -> [Record; 2] {
         Record::Retraction(Retraction {
             submission_id,
             failure: None,
+            ended: None,
         }),
     ]
 }

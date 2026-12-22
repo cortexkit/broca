@@ -60,6 +60,7 @@ mod fork_request_render;
 mod graceful_stop_real_daemon;
 mod head_import_serve;
 mod input_token_cap;
+mod kimi_hour_cache_render;
 mod known_features;
 mod launch_nonce_e2e;
 mod llm_runner_role;

@@ -360,23 +360,32 @@ async fn base_request<W: Writer>(
         whole.as_ref(),
     )?;
     drop(whole);
-    if crate::responses_reasoning::ResponsesReasoningRemovals::applies(&admission.render_config) {
-        let removals_step = match route {
-            RoutePreview::History(previous) => previous.step_id + 1,
-            _ => step_id,
-        };
-        writer
-            .responses_reasoning_removals(&admission.run_id, None)
-            .await?
-            .apply(&mut opts, removals_step);
-    }
+    let removals_step = match route {
+        RoutePreview::History(previous) => previous.step_id + 1,
+        _ => step_id,
+    };
+    let mut removals = if crate::responses_reasoning::ResponsesReasoningRemovals::applies(
+        &admission.render_config,
+    ) {
+        let mut removals = writer
+            .responses_reasoning_removals(
+                &admission.run_id,
+                writer.conversation().window_start(),
+                None,
+            )
+            .await?;
+        removals.apply(&mut opts, removals_step);
+        Some(removals)
+    } else {
+        None
+    };
     crate::budget::finalize_tool_choice(writer.operations(), &mut opts);
     if !compacted {
         let durable_system: Vec<Message> = opts.prompt.first().cloned().into_iter().collect();
         let opts = with_plan_system(writer, &admission, &durable_system, opts);
         return Ok((opts, admission));
     }
-    let opts = crate::compaction::offline_prompt_with_view(
+    let mut opts = crate::compaction::offline_prompt_with_view(
         writer,
         &admission,
         bind,
@@ -385,5 +394,10 @@ async fn base_request<W: Writer>(
         prospective_view,
     )
     .await?;
+    if let Some(removals) = &mut removals {
+        removals
+            .cover(writer, &admission.run_id, &mut opts, removals_step)
+            .await?;
+    }
     Ok((opts, admission))
 }

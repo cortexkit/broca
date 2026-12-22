@@ -245,6 +245,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 fn response(resolved_at_ms: i64) -> FusiformCatalogResponse {
     FusiformCatalogResponse {
+        trust_id: None,
         source: "models.dev".into(),
         resolved_at_ms,
         catalog_version: 9,
@@ -2197,6 +2198,7 @@ fn model_batch_rows_are_read_without_a_chat_wire_family() {
 
 fn curated_response(catalog_version: i64) -> FusiformCatalogResponse {
     FusiformCatalogResponse {
+        trust_id: None,
         source: "models.dev".into(),
         resolved_at_ms: 1,
         catalog_version,
@@ -3640,6 +3642,58 @@ fn lkg_survives_a_new_cache_after_memory_is_dropped() {
     assert!(snapshot
         .model_for_serving("anthropic", "claude-sonnet-4-5")
         .is_some());
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+const TRUST_ID: &str = "b5c5d3e41310b47d2bf2e7e3663c8c4f";
+
+/// Saves `response(100)` at `path`, with a trust id a later broca would have written.
+fn save_copy_with_trust_id(path: &Path) {
+    CatalogCache::open(path).refresh(response(100)).unwrap();
+    let mut saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    saved["trust_id"] = TRUST_ID.into();
+    fs::write(path, saved.to_string()).unwrap();
+}
+
+#[test]
+fn a_saved_copy_loads_with_and_without_a_trust_id() {
+    let path = temp_lkg("trust-id");
+    CatalogCache::open(&path).refresh(response(100)).unwrap();
+    let old = CatalogCache::open(&path);
+    save_copy_with_trust_id(&path);
+    let marked = CatalogCache::open(&path);
+    for (cache, trust_id) in [(old, None), (marked, Some(TRUST_ID))] {
+        assert_eq!(cache.lkg_load_error(), None);
+        let snapshot = cache.snapshot().unwrap();
+        assert_eq!(snapshot.trust_id(), trust_id);
+        assert_eq!(snapshot.source(), CatalogSource::LastKnownGood);
+        assert_eq!(snapshot.resolved_at_ms(), 100);
+        assert!(snapshot
+            .model_for_serving("anthropic", "claude-sonnet-4-5")
+            .is_some());
+    }
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// The reply repeats the saved copy's version and facts, so the served index is reused. The
+/// copy's id must not be reused with it.
+#[test]
+fn a_refresh_neither_saves_the_replys_trust_id_nor_keeps_the_old_one() {
+    let path = temp_lkg("trust-id-refresh");
+    save_copy_with_trust_id(&path);
+    let cache = CatalogCache::open(&path);
+    let before = cache.snapshot().unwrap();
+    let mut reply = response(200);
+    reply.trust_id = Some("0123456789abcdef0123456789abcdef".into());
+    cache.refresh(reply).unwrap();
+    let after = cache.snapshot().unwrap();
+    assert!(after.shares_index_with(&before));
+    assert_eq!(after.trust_id(), None);
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        serde_json::to_vec(&response(200)).unwrap(),
+        "the saved copy keeps the bytes it had before trust ids"
+    );
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 

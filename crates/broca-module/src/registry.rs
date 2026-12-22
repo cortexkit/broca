@@ -1339,6 +1339,7 @@ impl LineageRegistry {
                 idle_warm_stops: Mutex::new(HashSet::new()),
                 batches_in_flight: Arc::new(AtomicUsize::new(0)),
                 retention: std::sync::OnceLock::new(),
+                late_results: std::sync::OnceLock::new(),
                 forks: std::sync::OnceLock::new(),
                 owners: Mutex::new(HashMap::new()),
                 restore_fences: Default::default(),
@@ -3457,6 +3458,19 @@ impl Drop for CloseToken {
 }
 
 impl LineageRegistry {
+    pub(crate) fn set_late_results(
+        &self,
+        intake: std::sync::Weak<crate::late_results_puller::LateResultsIntake>,
+    ) {
+        let _ = self.inner.late_results.set(intake);
+    }
+
+    pub(crate) fn late_results(
+        &self,
+    ) -> Option<Arc<crate::late_results_puller::LateResultsIntake>> {
+        self.inner.late_results.get()?.upgrade()
+    }
+
     /// Install before actors or requests can read retained sessions, so every reader and writer
     /// uses the same expiry clock.
     pub fn set_retention_service(&self, service: Arc<crate::retention::RetentionService>) {
@@ -3681,6 +3695,9 @@ struct Inner {
     /// Serialize refresh fetches without blocking sends or the actor's running episode.
     change_gates: Mutex<HashMap<LineageKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     retention: std::sync::OnceLock<Arc<crate::retention::RetentionService>>,
+    /// The late-results intake, which reads sessions through this registry and so is held weakly.
+    late_results:
+        std::sync::OnceLock<std::sync::Weak<crate::late_results_puller::LateResultsIntake>>,
     /// Serves the fork operations of the heads kept in the session store, made on the first one.
     forks: std::sync::OnceLock<Arc<crate::fork_answer::ForkManager>>,
     /// Who owns each session whose ownership was read lately, for the reader census, which

@@ -273,6 +273,46 @@ async fn stopped_usage_cancel_mid_text_records_cost_without_a_message() {
     rig.stop().await;
 }
 
+/// Anthropic's `message_start` always carries an output count, a placeholder of a few tokens sent
+/// before any output exists; the real count comes with the final `message_delta`. A stream
+/// stopped in between streamed far more than the placeholder says, so what it streamed is
+/// counted and marked as an estimate.
+#[tokio::test]
+async fn stopped_usage_counts_a_claude_reply_beyond_the_message_start_placeholder() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let rig = rig(&url, scratch_dir()).await;
+    send(&rig).await;
+    let mut events = text();
+    events[0] = begin(Some(json!({"input_tokens":31,"output_tokens":2})));
+    events[2]["delta"]["text"] = json!("hello world ".repeat(500));
+    let _socket = stream(&listener, &events).await;
+    observed(&rig, "last_content_at_ms").await;
+    rig.registry
+        .route_cancel(&rig.key, RunId("r1".into()))
+        .await
+        .unwrap();
+    rig.ended().await;
+    let rows = attempts(&rig).await;
+    let [(_, attempt)] = rows.as_slice() else {
+        panic!("expected one attempt: {rows:?}");
+    };
+    let usage = attempt.stopped_usage.expect("the stream began");
+    assert_eq!(usage.input_tokens, Some(31), "message_start measures input");
+    assert!(
+        usage.output_tokens.is_some_and(|tokens| tokens >= 500),
+        "1000 words were streamed, but the stop records {:?} output tokens, estimated: {:?}",
+        usage.output_tokens,
+        attempt.estimated
+    );
+    assert!(attempt.estimated.contains(&"output_tokens".to_owned()));
+    assert_eq!(
+        attempt_facts(&rig)[0].usage_by_model.as_ref().unwrap()[0].usage,
+        usage
+    );
+    rig.stop().await;
+}
+
 #[tokio::test]
 async fn stopped_usage_cancel_mid_tool_arguments_records_output_cost() {
     let (rig, _) = cancel_after("cancel-arguments", arguments()).await;
@@ -384,6 +424,7 @@ fn completed_reply() -> Vec<Value> {
 async fn tool_arguments_usage(
     reported: Option<Value>,
     runner_cut: bool,
+    counted_midway: Option<Value>,
 ) -> (Rig, AttemptFact, StepFinished, u64) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (rig, mut hints) = rig_with_events(
@@ -395,11 +436,15 @@ async fn tool_arguments_usage(
         let mut reply = arguments();
         reply[0] = begin(reported);
         if runner_cut {
-            for _ in 0..2 {
-                reply.push(json!({"type":"content_block_delta","index":0,"delta":{
-                    "type":"input_json_delta","partial_json":"a".repeat(130_000)
-                }}));
-            }
+            let half = json!({"type":"content_block_delta","index":0,"delta":{
+                "type":"input_json_delta","partial_json":"a".repeat(130_000)
+            }});
+            reply.push(half.clone());
+            reply.extend(
+                counted_midway
+                    .map(|usage| json!({"type":"message_delta","delta":{},"usage":usage})),
+            );
+            reply.push(half);
         } else {
             reply.extend(done("max_tokens"));
         }
@@ -466,7 +511,7 @@ async fn assert_tool_arguments_totals(rig: &Rig, usage: Usage, stopped: bool, es
 
 #[tokio::test]
 async fn oversized_tool_arguments_record_estimated_usage() {
-    let (rig, fact, hint, request_bytes) = tool_arguments_usage(None, true).await;
+    let (rig, fact, hint, request_bytes) = tool_arguments_usage(None, true, None).await;
     let usage = fact.usage_by_model.unwrap()[0].usage;
     assert_eq!(usage.input_tokens, Some(request_bytes.div_ceil(4)));
     assert!(usage.output_tokens.is_some_and(|tokens| tokens > 30_000));
@@ -480,21 +525,24 @@ async fn oversized_tool_arguments_record_estimated_usage() {
 }
 
 #[tokio::test]
-async fn oversized_tool_arguments_keep_reported_usage() {
+async fn oversized_tool_arguments_keep_reported_input_and_count_their_output() {
     let (rig, fact, hint, _) = tool_arguments_usage(
         Some(json!({"input_tokens":31,"cache_read_input_tokens":9,"output_tokens":17})),
         true,
+        None,
     )
     .await;
     let usage = fact.usage_by_model.unwrap()[0].usage;
     assert_eq!(usage.input_tokens, Some(31));
     assert_eq!(usage.cached_input_tokens, Some(9));
-    assert_eq!(usage.output_tokens, Some(17));
-    assert_eq!(fact.estimated, None);
+    // `message_start` was sent before the arguments, so its output count can't include them.
+    assert!(usage.output_tokens.is_some_and(|tokens| tokens > 30_000));
+    let estimated = ["output_tokens"];
+    assert_eq!(fact.estimated.as_deref().unwrap(), estimated);
     assert_eq!(hint.input_tokens, Some(31));
-    assert_eq!(hint.output_tokens, Some(17));
-    assert_eq!(hint.estimated, None);
-    assert_tool_arguments_totals(&rig, usage, true, &[]).await;
+    assert_eq!(hint.output_tokens, usage.output_tokens);
+    assert_eq!(hint.estimated.as_deref().unwrap(), estimated);
+    assert_tool_arguments_totals(&rig, usage, true, &estimated).await;
     rig.stop().await;
 }
 
@@ -507,21 +555,27 @@ async fn oversized_tool_arguments_keep_total_reported_iteration_usage() {
             {"model": FALLBACK, "input_tokens": 11, "output_tokens": 5}
         ]
     });
-    let (rig, fact, hint, _) = tool_arguments_usage(Some(reported), true).await;
+    // Anthropic reports iterations in `message_delta`, never in `message_start`.
+    let (rig, fact, hint, _) = tool_arguments_usage(None, true, Some(reported)).await;
     let usage = fact.usage_by_model.unwrap()[0].usage;
     assert_eq!(usage.input_tokens, Some(34));
-    assert_eq!(usage.output_tokens, Some(18));
-    assert_eq!(fact.estimated, None);
+    // The 18 tokens both iterations report, and the half of the arguments that followed them.
+    // Both halves together would be estimated at over 80,000.
+    let uncounted = usage.output_tokens.unwrap() - 18;
+    assert!((30_000..50_000).contains(&uncounted), "{uncounted}");
+    let estimated = ["output_tokens"];
+    assert_eq!(fact.estimated.as_deref().unwrap(), estimated);
     assert_eq!(hint.input_tokens, Some(34));
-    assert_eq!(hint.output_tokens, Some(18));
-    assert_eq!(hint.estimated, None);
-    assert_tool_arguments_totals(&rig, usage, true, &[]).await;
+    assert_eq!(hint.output_tokens, usage.output_tokens);
+    assert_eq!(hint.estimated.as_deref().unwrap(), estimated);
+    assert_tool_arguments_totals(&rig, usage, true, &estimated).await;
     rig.stop().await;
 }
 
 #[tokio::test]
 async fn provider_tool_arguments_ceiling_keeps_completed_step_usage() {
-    let (rig, fact, _, _) = tool_arguments_usage(Some(json!({"input_tokens":31})), false).await;
+    let (rig, fact, _, _) =
+        tool_arguments_usage(Some(json!({"input_tokens":31})), false, None).await;
     let usage = fact.usage_by_model.unwrap()[0].usage;
     assert_eq!(usage.input_tokens, Some(31));
     assert_eq!(usage.output_tokens, Some(3));

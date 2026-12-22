@@ -54,7 +54,7 @@ async fn a_restarted_store_session_loads_hold_cap_evidence_before_admission() {
             "credential_id": "oauth:test:acct-a", "account_ref": "acct-a"
         })).unwrap()),
         tools_were_omitted: false, budget: None, context_limit: None, work_class: None,
-        variant: None, service_tier: None, stop_when: vec![], context_management: None,
+        variant: None, service_tier: None, stop_when: vec![], context_management: None, trust_id: None,
     };
     let hold = || broca_module_serve::account_routing::account_hold_cap(
         broca_core::SameAccountWait::Max, Some(&config), 1_000_000,

@@ -48,7 +48,7 @@ pub(super) async fn sign_in_at_start<W: Writer, P: Provider, T: ToolPlane>(
             let moved_seams = seams.moved_to(&moved.provider, moved.selection.clone());
             let mut transport = crate::transport::Guard::bind(&moved.provider, &seams.bind);
             let moved_compaction = if compaction.is_none() {
-                compaction_ctx(writer, parts, &admission, &moved_seams, false).await?
+                compaction_ctx(writer, parts, &admission, &moved_seams, false, None).await?
             } else {
                 None
             };

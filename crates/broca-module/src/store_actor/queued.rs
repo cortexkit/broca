@@ -549,6 +549,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let record = Record::Retraction(Retraction {
             submission_id: submission_id.0,
             failure: None,
+            ended: None,
         });
         match Writer::append(&mut self.durable(), std::slice::from_ref(&record), true).await {
             Ok(seq) => {

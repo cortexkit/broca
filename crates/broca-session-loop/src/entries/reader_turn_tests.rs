@@ -297,7 +297,7 @@ async fn writer_turn_closure_with_and_without_a_seal() {
                 assert_eq!(sent.display_fact, None);
                 assert_eq!(repeat.display_fact, None);
             }
-            let watermark = if with_fact { 1001 } else { 52 };
+            let watermark = if with_fact { 1000 } else { 51 };
             assert_eq!(session.operations.activity_watermark_ms, Some(watermark));
             let end = Record::RunEnd(RunEnd {
                 run_id: "r".into(),

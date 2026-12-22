@@ -832,6 +832,7 @@ mod tests {
         let cache_policy = crate::cache_routing::resolve_cache_policy(
             broca_catalog::live::WireFamilyId::AnthropicMessages,
             "anthropic",
+            false,
             request.request.cache.as_ref(),
             &crate::cache_routing::CacheTtlTable::shipped_defaults(),
             &request.session,

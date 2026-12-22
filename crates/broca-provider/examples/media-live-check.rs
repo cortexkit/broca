@@ -855,6 +855,7 @@ mod tests {
         let production = broca_module_serve::resolve_cache_policy(
             WireFamilyId::AnthropicMessages,
             "anthropic",
+            false,
             None,
             &broca_module_serve::CacheTtlTable::shipped_defaults(),
             &probe_identity().unwrap(),

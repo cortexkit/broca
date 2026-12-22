@@ -1395,6 +1395,9 @@ where
             if management_permissions
                 || matches!(bind.role, RouteRole::ToolProvider | RouteRole::Permissions)
             {
+                if management_permissions {
+                    count_management_operation(&request_operation(&frame.body));
+                }
                 let service = routes.llm_tools.clone();
                 let in_flight =
                     (bind.role == RouteRole::ToolProvider).then(|| routes.drain.sessionless_call());
@@ -4023,8 +4026,9 @@ async fn send_serve_error(
         ServeError::SendEnded {
             submission_id,
             outcome,
+            reason,
         } => {
-            let reply = broca_wire::ordered_send_ended_reply(submission_id, outcome);
+            let reply = broca_wire::ordered_send_ended_reply(submission_id, outcome, *reason);
             return send_json_response(writer, ver, channel, epoch, corr, &reply).await;
         }
         ServeError::TemplatePartGone { slot } => {

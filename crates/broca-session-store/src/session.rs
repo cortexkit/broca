@@ -1528,6 +1528,10 @@ impl<B: SessionBackend> Session<B> {
     }
 }
 
+mod cut_tail;
+pub use cut_tail::{is_cut_boundary, is_floor_anchor};
+mod input_reports;
+pub use input_reports::InputReport;
 mod kept;
 mod model_fallback;
 mod request_history;

@@ -1077,7 +1077,7 @@ where
     if let Some(error) = seams.pause_for_auth_at_start.clone() {
         return sign_in_at_start(writer, parts, seams, &admission, None, error).await;
     }
-    let compaction = compaction_ctx(writer, parts, &admission, seams, false).await?;
+    let compaction = compaction_ctx(writer, parts, &admission, seams, false, None).await?;
     let finished = match resolution {
         Resolution::Idle(reason) => finish_idle(writer, seams, &admission, reason).await,
         Resolution::Interrupted(_) => close_interrupted(writer, seams, &admission, None).await,
@@ -1915,7 +1915,11 @@ where
     ) {
         Some(
             writer
-                .responses_reasoning_removals(&admission.run_id, None)
+                .responses_reasoning_removals(
+                    &admission.run_id,
+                    writer.conversation().window_start(),
+                    None,
+                )
                 .await?,
         )
     } else {
@@ -2469,6 +2473,11 @@ where
                 std::ops::ControlFlow::Continue(ready) => opts = *ready,
                 std::ops::ControlFlow::Break(closed) => return Ok(closed),
             }
+            if let Some(removals) = &mut responses_removals {
+                removals
+                    .cover(writer, &admission.run_id, &mut opts, step_id)
+                    .await?;
+            }
             shown_tags = broca_session_store::record::TagRange::of_sorted(&rendered.shown_tags());
             // The session's cut lies above the window's start: the history before its first kept
             // entry is sealed now, before the request goes out. The request is already built, so
@@ -2590,10 +2599,15 @@ where
                     &mut media_step,
                 ))
                 .await?;
-                let rebuilt = match rebuilt {
+                let mut rebuilt = match rebuilt {
                     std::ops::ControlFlow::Continue(ready) => *ready,
                     std::ops::ControlFlow::Break(closed) => return Ok(closed),
                 };
+                if let Some(removals) = &mut responses_removals {
+                    removals
+                        .cover(writer, &admission.run_id, &mut rebuilt, step_id)
+                        .await?;
+                }
                 let rebuilt = with_plan_system(writer, &next, &durable_system, rebuilt);
                 opts = mid_run::prepare_applied_step(
                     writer,
@@ -4000,15 +4014,15 @@ fn call_options<W: Writer>(
     // This render copies the stored prompt rather than rendering through a view's plan, so the
     // placeholders the prompt holds for the global system messages an enrollment suppressed
     // (`compaction::prompt::contract_prompt`) come out of it.
-    let entries = broca_session_store::session::EnrollmentOverlay::serve(
-        enrollment,
-        broca_session_store::session::window_entries(conversation, 1, usize::MAX)
-            .map_err(crate::compaction::not_held)?,
-    )
-    .iter()
-    .map(crate::entries::project)
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(LoopError::Parts)?;
+    let mut window = broca_session_store::session::window_entries(conversation, 1, usize::MAX)
+        .map_err(crate::compaction::not_held)?;
+    crate::entries::join_window_turns(conversation, &mut window, |_| None)
+        .map_err(crate::compaction::not_held)?;
+    let entries = broca_session_store::session::EnrollmentOverlay::serve(enrollment, window)
+        .iter()
+        .map(crate::entries::project)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(LoopError::Parts)?;
     let mut rides = crate::entries::ride_envelopes(conversation);
     rides.set_after_results(rides_after_results(admission));
     let mut prompt = broca_core::compaction_v2::render::deliveries_only_with_rides(

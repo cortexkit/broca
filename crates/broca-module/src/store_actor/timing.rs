@@ -87,6 +87,7 @@ impl Event {
             Self::Command(None)
             | Self::Request(None)
             | Self::MediaBuilt(_)
+            | Self::SummaryBuilt(_)
             | Self::Warmed(_)
             | Self::IdleDeadline
             | Self::Collect

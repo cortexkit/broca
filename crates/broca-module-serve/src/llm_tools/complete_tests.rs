@@ -97,6 +97,8 @@ pub(crate) struct FakeSessions {
     /// When a send queues, the result of withdrawing its submission.
     queue_retraction: Option<RetractResponse>,
     retracted: Mutex<Vec<SubmissionId>>,
+    /// The next sends are refused with these, in order.
+    refusals: Mutex<std::collections::VecDeque<ServeError>>,
 }
 
 impl FakeSessions {
@@ -119,6 +121,9 @@ impl Sessions for FakeSessions {
             gate.notified().await;
         }
         assert!(request.run_id.is_none());
+        if let Some(refusal) = self.refusals.lock().unwrap().pop_front() {
+            return Err(refusal);
+        }
         let run_id = format!("run-{}", request.session.session);
         let mut sent = self.sent.lock().unwrap();
         if !sent.iter().any(|send| send.session == request.session) {
@@ -195,6 +200,21 @@ impl Sessions for FakeSessions {
     async fn cancel(&self, _session: &LineageKey, run_id: RunId) -> Result<(), ServeError> {
         self.cancelled.lock().unwrap().push(run_id.0);
         Ok(())
+    }
+
+    async fn send_status(
+        &self,
+        session: &LineageKey,
+        _send_id: &str,
+        _principal: Option<&BindPrincipal>,
+    ) -> Result<broca_wire::SendResult, ServeError> {
+        let sent = self.sent.lock().unwrap();
+        if !sent.iter().any(|send| &send.session == session) {
+            return Err(ServeError::UnknownSend);
+        }
+        Ok(broca_wire::SendResult::Active {
+            run_id: format!("run-{}", session.session),
+        })
     }
 }
 
@@ -1308,5 +1328,103 @@ async fn route_replies_for_the_callers() {
                 std::fs::write(folder.join(format!("{name}.{kind}.json")), bytes).unwrap();
             }
         }
+    }
+}
+
+/// Refusals that say nothing about the call itself: a moment later the same send is taken.
+fn passing_refusals() -> Vec<ServeError> {
+    use broca_protocol::ErrorClass;
+    vec![
+        ServeError::Open(
+            "key_unavailable: not loaded".into(),
+            Some(ErrorClass::Transient),
+        ),
+        ServeError::ModuleStopping(broca_module::serve::StoppingAt::Open),
+        ServeError::SessionHeld("elsewhere".into()),
+        ServeError::SessionMoving { cut_id: "c".into() },
+        ServeError::CredentialsUnavailable,
+        ServeError::RoutingUnavailable(broca_core::RoutingUnavailable::unreachable()),
+        ServeError::HistoryRewriting,
+        ServeError::Transient("try again".into()),
+        ServeError::Open("disk".into(), None),
+    ]
+}
+
+/// A send refused for something that passes records no outcome: the refusal is not the key's
+/// answer, and the repeat runs the call. Only a store error that doesn't say what it left behind
+/// leaves the spend open.
+#[tokio::test]
+async fn a_passing_refusal_leaves_the_key_open() {
+    for error in passing_refusals() {
+        let unclassed = matches!(error, ServeError::Open(_, None));
+        let named = error.to_string();
+        let rig = rig(
+            FakeSelect::answering(Ok(route("anthropic", "claude-sonnet", Some(metered())))),
+            FakeSessions::ending(vec![completed("Teal.", Some(1_000), Some(500))]),
+        );
+        rig.sessions.refusals.lock().unwrap().push_back(error);
+        let refused = refusal(&rig.call(text_call(), Some("k1")).await.unwrap_err());
+        assert_eq!(refused["code"], "provider_error", "{named}");
+        assert_eq!(refused["detail"]["class"], "transient", "{named}");
+        let mark = if unclassed {
+            "cost_unknown"
+        } else {
+            "no_spend"
+        };
+        assert_eq!(refused["detail"][mark], true, "{named}: {refused}");
+        assert!(!rig.complete.recorded(&key_of("k1")).await, "{named}");
+        let answer = rig.call(text_call(), Some("k1")).await.unwrap();
+        assert!(answer.get().contains("Teal."), "{named}");
+        assert_eq!(rig.sessions.sent().len(), 1, "{named}");
+    }
+}
+
+/// A repeat whose send is refused still gets the answer of the run an earlier try started,
+/// whatever the refusal: the session's records name that run.
+#[tokio::test]
+async fn a_refused_repeat_answers_the_run_an_earlier_try_started() {
+    let mut refusals = passing_refusals();
+    refusals.push(ServeError::SendIdReuse {
+        differing: "prompt".into(),
+    });
+    for error in refusals {
+        let named = error.to_string();
+        let sessions = FakeSessions::ending(vec![completed("Teal.", Some(1_000), Some(500))]);
+        *sessions.read_errors.lock().unwrap() = 1;
+        let rig = rig(
+            FakeSelect::answering(Ok(route("anthropic", "claude-sonnet", Some(metered())))),
+            sessions,
+        );
+        rig.call(text_call(), Some("k1")).await.unwrap_err();
+        rig.sessions.refusals.lock().unwrap().push_back(error);
+        let answer = rig.call(text_call(), Some("k1")).await.unwrap();
+        assert!(answer.get().contains("Teal."), "{named}");
+        assert_eq!(rig.sessions.sent().len(), 1, "{named}");
+    }
+}
+
+/// A send refused for what it asks started nothing and never will: the refusal is the key's
+/// answer, also when an earlier try under the key was turned away for something that passed.
+#[tokio::test]
+async fn a_refusal_of_the_call_itself_is_final() {
+    for earlier in [None, Some(ServeError::HistoryRewriting)] {
+        let rig = rig(
+            FakeSelect::answering(Ok(route("anthropic", "claude-sonnet", Some(metered())))),
+            FakeSessions::ending(vec![completed("Teal.", Some(1_000), Some(500))]),
+        );
+        for error in earlier.into_iter().chain([ServeError::InvalidParams {
+            field: "prompt".into(),
+            message: "no".into(),
+        }]) {
+            rig.sessions.refusals.lock().unwrap().push_back(error);
+        }
+        if rig.sessions.refusals.lock().unwrap().len() == 2 {
+            rig.call(text_call(), Some("k1")).await.unwrap_err();
+        }
+        let first = rig.call(text_call(), Some("k1")).await.unwrap_err();
+        assert_eq!(refusal(&first)["detail"]["no_spend"], true);
+        assert!(rig.complete.recorded(&key_of("k1")).await);
+        assert_eq!(rig.call(text_call(), Some("k1")).await.unwrap_err(), first);
+        assert!(rig.sessions.sent().is_empty());
     }
 }

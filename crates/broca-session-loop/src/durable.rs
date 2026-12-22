@@ -146,10 +146,11 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<crate::responses_reasoning::ResponsesReasoningRemovals, SessionError> {
         self.writer
-            .responses_reasoning_removals(run_id, before_seq)
+            .responses_reasoning_removals(run_id, from_ordinal, before_seq)
             .await
     }
 
@@ -276,6 +277,14 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         first: u64,
     ) -> Result<Vec<(u64, Record)>, SessionError> {
         self.writer.open_run_tail(run_id, first).await
+    }
+
+    async fn newest_pause(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(u64, std::sync::Arc<broca_session_store::record::Pause>)>, SessionError>
+    {
+        self.writer.newest_pause(run_id).await
     }
 
     async fn enrollment(

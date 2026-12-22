@@ -125,6 +125,7 @@ fn frozen_config(token: &str, model: &str, bind: &BindIdentity) -> FrozenRenderC
     let cache_policy = broca_module_serve::resolve_cache_policy(
         WireFamilyId::AnthropicMessages,
         "anthropic",
+        false,
         Some(&{
             let mut cache = cortexkit_role_llm_runner::cache::Cache::default();
             cache.ttl = Some(cortexkit_role_llm_runner::cache::Ttl::Short);

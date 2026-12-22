@@ -143,6 +143,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .is_some_and(|registry| registry.restart_resume_ready())
     }
 
+    /// Whether the run stopped by the restart goes on or has ended, so callers no longer wait for
+    /// it. It goes on once its `Resumed` record is written. Its next step, which clears the
+    /// pause, can be an hour away: tool calls the restart kept from being sent go out first.
+    pub(super) fn restart_wait_over(&self) -> bool {
+        self.restart_continued
+            || self.session.operations().run.as_ref().is_some_and(|run| {
+                run.paused != Some(broca_protocol::PauseReason::Restart) || run.finished.is_some()
+            })
+    }
+
     pub(super) fn is_accepting_drain(&self) -> bool {
         self.registry
             .as_ref()
@@ -262,31 +272,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// When the session's unfinished run `run_id` paused for a restart, read from its pause
     /// record. `None` when that record carries no time.
     async fn restart_paused_at_ms(&self, run_id: &str) -> Result<Option<u64>, String> {
-        let start_seq = self
-            .session
-            .find_id(IdKind::RunId, run_id)
+        self.session
+            .newest_pause(run_id)
             .await
             .map_err(|error| format!("{error:?}"))?
-            .into_iter()
-            .find_map(|(seq, record)| matches!(record, Record::RunStart(_)).then_some(seq))
-            .ok_or("restart pause has no run start")?;
-        let records = self
-            .session
-            .records_from(start_seq)
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        records
-            .iter()
-            .rev()
-            .find_map(|(_, record)| match record {
-                Record::Pause(pause)
-                    if pause.run_id == run_id
-                        && pause.reason == broca_protocol::PauseReason::Restart =>
-                {
-                    Some(pause.ts_ms)
-                }
-                _ => None,
-            })
+            .filter(|(_, pause)| pause.reason == broca_protocol::PauseReason::Restart)
+            .map(|(_, pause)| pause.ts_ms)
             .ok_or_else(|| "restart pause has no pause record".to_owned())
     }
 

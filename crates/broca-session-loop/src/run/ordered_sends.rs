@@ -189,6 +189,7 @@ async fn end_unreadable_sends<W: Writer>(
                 failure: Some(
                     serde_json::to_value(failure).map_err(|e| LoopError::Parts(e.to_string()))?,
                 ),
+                ended: None,
             },
         ));
     }

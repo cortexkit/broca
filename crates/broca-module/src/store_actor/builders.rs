@@ -146,6 +146,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self
     }
 
+    /// Holds each build of the sealed summary until `gate` is notified, so a test can act while a
+    /// view waits for it.
+    #[cfg(test)]
+    pub(crate) fn with_summary_build_gate(mut self, gate: Arc<tokio::sync::Notify>) -> Self {
+        self.summary_build_gate = Some(gate);
+        self
+    }
+
     /// [`StoreActor::with_readers`], with each seeding of the live projection held until `gate`
     /// is notified.
     #[cfg(test)]

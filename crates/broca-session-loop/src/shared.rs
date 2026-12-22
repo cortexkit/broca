@@ -93,6 +93,7 @@ pub enum Request {
     },
     ResponsesReasoningRemovals {
         run_id: String,
+        from_ordinal: u64,
         before_seq: Option<u64>,
         reply: Reply<crate::responses_reasoning::ResponsesReasoningRemovals>,
     },
@@ -119,6 +120,10 @@ pub enum Request {
         run_id: String,
         first: u64,
         reply: Reply<Vec<(u64, Record)>>,
+    },
+    NewestPause {
+        run_id: String,
+        reply: Reply<Option<(u64, Arc<broca_session_store::record::Pause>)>>,
     },
     AcceptedSend {
         account: String,
@@ -462,10 +467,12 @@ impl Writer for ActorWriter {
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<crate::responses_reasoning::ResponsesReasoningRemovals, SessionError> {
         self.ask(|reply| Request::ResponsesReasoningRemovals {
             run_id: run_id.into(),
+            from_ordinal,
             before_seq,
             reply,
         })
@@ -642,6 +649,17 @@ impl Writer for ActorWriter {
         self.ask(|reply| Request::OpenRunTail {
             run_id: run_id.to_owned(),
             first,
+            reply,
+        })
+        .await
+    }
+
+    async fn newest_pause(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(u64, Arc<broca_session_store::record::Pause>)>, SessionError> {
+        self.ask(|reply| Request::NewestPause {
+            run_id: run_id.to_owned(),
             reply,
         })
         .await
@@ -902,12 +920,13 @@ impl RunLink {
             }
             Request::ResponsesReasoningRemovals {
                 run_id,
+                from_ordinal,
                 before_seq,
                 reply,
             } => {
                 let _ = reply.send(
                     session
-                        .responses_reasoning_removals(&run_id, before_seq)
+                        .responses_reasoning_removals(&run_id, from_ordinal, before_seq)
                         .await,
                 );
             }
@@ -940,6 +959,9 @@ impl RunLink {
                 reply,
             } => {
                 let _ = reply.send(session.open_run_tail(&run_id, first).await);
+            }
+            Request::NewestPause { run_id, reply } => {
+                let _ = reply.send(session.newest_pause(&run_id).await);
             }
             Request::AcceptedSend {
                 account,

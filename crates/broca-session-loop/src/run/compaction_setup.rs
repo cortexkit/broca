@@ -76,13 +76,15 @@ pub(super) async fn compaction_unavailable<W: Writer, P, T>(
 
 /// Recover a run's compaction state when its admission names both a compaction contract version
 /// and a provider. The session keeps the state after the first read of its open log; a fresh
-/// run starts its step history again.
+/// run starts its step history again. `previous` is the run before a fresh one, read before
+/// this run's start was written.
 pub(super) async fn compaction_ctx<W: Writer, P, T>(
     writer: &W,
     parts: &dyn Parts,
     admission: &Admission,
     seams: &Seams<'_, P, T>,
     fresh: bool,
+    previous: Option<&crate::compaction::EndedOn>,
 ) -> Result<Option<crate::compaction::Ctx>, LoopError> {
     if admission.compaction_plan_version.is_none() {
         return Ok(None);
@@ -112,7 +114,7 @@ pub(super) async fn compaction_ctx<W: Writer, P, T>(
     let window = crate::compaction::WindowTranscript::default();
     writer.share_window(window.downgrade());
     Ok(Some(crate::compaction::Ctx {
-        earlier: crate::compaction::earlier_context(writer, admission, parts).await?,
+        earlier: crate::compaction::earlier_context(writer, admission, parts, previous).await?,
         session,
         provider,
         preset,

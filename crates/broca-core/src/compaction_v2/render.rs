@@ -1,10 +1,11 @@
 //! Apply the shared render plan to native blocks. Neutral parts are descriptors,
 //! not replacements for provider-owned signatures, continuation state or item ids.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use broca_protocol::{
-    ContentBlock, MediaRef, Message, Role as HostRole, ToolOutput, ToolOutputPart,
+    tool_turn, ContentBlock, MediaRef, Message, Role as HostRole, ToolCall, ToolOutput,
+    ToolOutputPart, ToolResult,
 };
 use cortexkit_compaction_view::{
     clean,
@@ -15,7 +16,7 @@ use cortexkit_role_compaction::{
     part::{PartBody, ToolPart, ToolStatus},
     read::{Entry, Role},
     rules::ProviderRules,
-    view::{Edit, EditOp, InsertAt, InsertedImage, View},
+    view::{Edit, EditOp, InsertAt, InsertedImage, View, ViewRefusal},
 };
 
 mod release;
@@ -73,17 +74,26 @@ pub fn plan_for_render(
             .map_err(|error| format!("compaction render plan refused: {error:?}"))?;
         return Ok((edits, plan));
     };
+    let refused = |error| format!("compaction render plan refused: {error:?}");
+    let edits = render::edits_for_transcript(entries, &view.edits);
+    // Planning checks the checksum of the view it is given, a hash over all its edits. A step
+    // whose transcript holds every edit's target plans the view itself, for that one hash.
+    if edits.len() == view.edits.len() {
+        let plan =
+            super::views::plan_view(entries, view, rules, floor, plan_version).map_err(refused)?;
+        return Ok((edits, plan));
+    }
     if !view.verify() {
-        return Err("compaction render plan refused: BadChecksum".into());
+        return Err(refused(ViewRefusal::BadChecksum));
     }
     let filtered = View::seal_with_policy(
         view.version,
-        render::edits_for_transcript(entries, &view.edits),
+        edits,
         view.built_through.clone(),
         view.new_signed.clone(),
     );
-    let plan = super::views::plan_view(entries, &filtered, rules, floor, plan_version)
-        .map_err(|error| format!("compaction render plan refused: {error:?}"))?;
+    let plan =
+        super::views::plan_view(entries, &filtered, rules, floor, plan_version).map_err(refused)?;
     Ok((filtered.edits, plan))
 }
 
@@ -120,18 +130,24 @@ struct RenderedEntry {
     digest: String,
     parts: Vec<PlanPart>,
     original: Message,
-    next: Option<Message>,
+    /// The rows holding the results of the entry's calls ([`result_rows`]).
+    next: Vec<Message>,
     rides: Vec<Option<Vec<Option<broca_records::record::RideMetadata>>>>,
     message: Message,
-    results: Vec<(usize, ContentBlock)>,
-    held: Vec<(usize, String)>,
+    results: Vec<(usize, usize, ContentBlock)>,
+    held: Vec<(usize, usize, String)>,
     after_results: bool,
 }
 
-/// One entry's rendered message, the tool-message blocks that answer its kept calls (each with
-/// its index in that message), and the ride texts the render held out of those results (each
-/// with the index of the result that carries it; empty unless the rides render after results).
-type RenderedParts = (Message, Vec<(usize, ContentBlock)>, Vec<(usize, String)>);
+/// One entry's rendered message, the result-row blocks that answer its kept calls (each with
+/// its row among [`result_rows`] and its index in that row), and the ride texts the render held
+/// out of those results (each with the row and index of the result that carries it; empty
+/// unless the rides render after results).
+type RenderedParts = (
+    Message,
+    Vec<(usize, usize, ContentBlock)>,
+    Vec<(usize, usize, String)>,
+);
 
 /// The ride texts a tool message holds out of its results, in the order the request shows them:
 /// by the carrying result's place in the message, and each result's rides in delivery order.
@@ -142,8 +158,31 @@ fn held_in_order(mut held: Vec<(usize, String)>) -> Vec<String> {
     held.into_iter().map(|(_, text)| text).collect()
 }
 
-/// The inputs entry `position` renders from beyond itself: the tool message after its stored
-/// message, and the ride envelopes of each of its parts.
+/// The rows after the stored message at `position` that hold its calls' results, as
+/// `broca_protocol::tool_turn` resolves them: the tool message after it, and for a turn whose
+/// results an import stored one per row, the rows after that one that answer its other calls.
+fn result_rows(stored: &[Message], position: usize) -> &[Message] {
+    let following = stored.get(position + 1..).unwrap_or_default();
+    &following[..tool_turn::result_rows(&stored[position], following)]
+}
+
+/// Whether `tool`, the projected part of `call`, was projected from `result`, a result for it in
+/// a row after its turn's first: only an entry whose projection read the turn's later rows
+/// (an imported turn, see `broca_session_loop::entries::join_split_turns`) holds that call's
+/// result, with the status its output gives. A part with no result, an unknown status or
+/// another call's id has none from that row, and the render leaves that row out, as a render
+/// of the first row alone always did.
+fn projected_from(tool: &ToolPart, call: &ToolCall, result: &ToolResult) -> bool {
+    let status = match result.output {
+        ToolOutput::Error { .. } => ToolStatus::Error,
+        ToolOutput::Denied { .. } => ToolStatus::Denied,
+        _ => ToolStatus::Completed,
+    };
+    tool.call_id == call.tool_call_id.0 && tool.output.is_some() && tool.status == status
+}
+
+/// The inputs entry `position` renders from beyond itself: the rows holding its calls' results
+/// ([`result_rows`]), and the ride envelopes of each of its parts.
 #[allow(clippy::type_complexity)]
 fn entry_inputs<'a>(
     stored: &'a [Message],
@@ -151,12 +190,10 @@ fn entry_inputs<'a>(
     rides: &'a super::entries::RideEnvelopes,
     position: usize,
 ) -> (
-    Option<&'a Message>,
+    &'a [Message],
     Vec<Option<&'a Vec<Option<broca_records::record::RideMetadata>>>>,
 ) {
-    let next = stored
-        .get(position + 1)
-        .filter(|next| next.role == HostRole::Tool);
+    let next = result_rows(stored, position);
     let rides = entry
         .parts
         .iter()
@@ -278,14 +315,17 @@ fn render_planned(
                 let Some(kept) = kept else {
                     let (message, results, held) =
                         render_entry(stored, entries, rides, position, &mid, &parts)?;
-                    if !results.is_empty() {
+                    for (row, index, block) in results {
                         result_blocks
-                            .entry(position + 1)
+                            .entry(position + 1 + row)
                             .or_default()
-                            .extend(results);
+                            .push((index, block));
                     }
-                    if !held.is_empty() {
-                        held_rides.entry(position + 1).or_default().extend(held);
+                    for (row, index, text) in held {
+                        held_rides
+                            .entry(position + 1 + row)
+                            .or_default()
+                            .push((index, text));
                     }
                     output.push((position, 1, order, message));
                     continue;
@@ -300,7 +340,7 @@ fn render_planned(
                             && was.parts == parts
                             && was.after_results == rides.after_results()
                             && was.original == stored[position]
-                            && was.next.as_ref() == next
+                            && was.next.as_slice() == next
                             && was.rides.len() == entry_rides.len()
                             && was
                                 .rides
@@ -330,7 +370,7 @@ fn render_planned(
                             digest: entry.digest.to_string(),
                             parts,
                             original: stored[position].clone(),
-                            next: next.cloned(),
+                            next: next.to_vec(),
                             rides: entry_rides
                                 .into_iter()
                                 .map(|rides| rides.cloned())
@@ -342,17 +382,17 @@ fn render_planned(
                         }
                     }
                 };
-                if !entry_now.results.is_empty() {
+                for (row, index, block) in &entry_now.results {
                     result_blocks
-                        .entry(position + 1)
+                        .entry(position + 1 + row)
                         .or_default()
-                        .extend(entry_now.results.iter().cloned());
+                        .push((*index, block.clone()));
                 }
-                if !entry_now.held.is_empty() {
+                for (row, index, text) in &entry_now.held {
                     held_rides
-                        .entry(position + 1)
+                        .entry(position + 1 + row)
                         .or_default()
-                        .extend(entry_now.held.iter().cloned());
+                        .push((*index, text.clone()));
                 }
                 output.push((position, 1, order, entry_now.message.clone()));
                 kept_now.insert(ordinal, entry_now);
@@ -385,7 +425,8 @@ fn render_planned(
 }
 
 /// Entry `position`'s message as the plan keeps it, with the parts `parts`, and the blocks of
-/// the tool message after it that answer its kept calls, each with its index in that message.
+/// its result rows ([`result_rows`]) that answer its kept calls, each with its row and its index
+/// in that row.
 fn render_entry(
     stored: &[Message],
     entries: &[Entry],
@@ -398,31 +439,12 @@ fn render_entry(
     let mut held = Vec::new();
     let original = &stored[position];
     let entry = &entries[position];
-    let mut result_queues: HashMap<&str, VecDeque<usize>> = HashMap::new();
-    if let Some(next) = stored
-        .get(position + 1)
-        .filter(|next| next.role == HostRole::Tool)
-    {
-        for (index, block) in next.content.iter().enumerate() {
-            if let ContentBlock::ToolResult(result) = block {
-                result_queues
-                    .entry(&result.tool_call_id.0)
-                    .or_default()
-                    .push_back(index);
-            }
-        }
-    }
-    let mut result_positions = HashMap::new();
-    for (index, block) in original.content.iter().enumerate() {
-        if let ContentBlock::ToolCall(call) = block {
-            if let Some(result) = result_queues
-                .get_mut(call.tool_call_id.0.as_str())
-                .and_then(VecDeque::pop_front)
-            {
-                result_positions.insert(index, result);
-            }
-        }
-    }
+    let rows = result_rows(stored, position);
+    let result_positions: HashMap<usize, (usize, usize)> =
+        tool_turn::paired_results(original, rows)
+            .into_iter()
+            .map(|pair| (pair.call, (pair.row, pair.block)))
+            .collect();
     let mut message = original.clone();
     message.ordinal = Some(entry.ordinal - 1);
     message.tags = Default::default();
@@ -483,25 +505,28 @@ fn render_entry(
                 if let Some(input) = input {
                     call.input = input.into();
                 }
-                if let Some(&result_index) = result_positions.get(&index) {
-                    let result_position = position + 1;
+                if let Some(&(row, result_index)) = result_positions.get(&index) {
                     let ContentBlock::ToolResult(mut result) =
-                        stored[result_position].content[result_index].clone()
+                        rows[row].content[result_index].clone()
                     else {
                         unreachable!()
                     };
-                    let output_replaced = part.replace.iter().any(|field| field.field == "output");
-                    if result.output.holds_released() && !output_replaced {
-                        return Err(RELEASED_READ.into());
+                    // The first row is the turn's as it always was; a later row's result only
+                    // when the entry was projected from it.
+                    if row == 0 || projected_from(tool, call, &result) {
+                        let output_replaced =
+                            part.replace.iter().any(|field| field.field == "output");
+                        if result.output.holds_released() && !output_replaced {
+                            return Err(RELEASED_READ.into());
+                        }
+                        for text in render_result(&mut result.output, tool, &part, mid, rides) {
+                            held.push((row, result_index, text));
+                        }
+                        if matches!(tool.status, ToolStatus::Error | ToolStatus::Denied) {
+                            result.is_error = true;
+                        }
+                        results.push((row, result_index, ContentBlock::ToolResult(result)));
                     }
-                    for text in render_result(&mut result.output, tool, &part, mid, rides) {
-                        held.push((result_index, text));
-                    }
-                    if matches!(tool.status, ToolStatus::Error | ToolStatus::Denied) {
-                        result.is_error = true;
-                    }
-                    debug_assert_eq!(result_position, position + 1);
-                    results.push((result_index, ContentBlock::ToolResult(result)));
                 }
             }
             (ContentBlock::Media(_), PartBody::File(_)) => {
@@ -546,20 +571,12 @@ pub fn deliveries_only_with_rides(
     let mut prompt = stored.to_vec();
     let mut held_rides: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
     for (position, entry) in entries.iter().enumerate() {
-        let mut results: HashMap<&str, VecDeque<usize>> = HashMap::new();
-        if let Some(next) = stored
-            .get(position + 1)
-            .filter(|message| message.role == HostRole::Tool)
-        {
-            for (index, block) in next.content.iter().enumerate() {
-                if let ContentBlock::ToolResult(result) = block {
-                    results
-                        .entry(&result.tool_call_id.0)
-                        .or_default()
-                        .push_back(index);
-                }
-            }
-        }
+        let rows = result_rows(stored, position);
+        let results: HashMap<usize, (usize, usize)> =
+            tool_turn::paired_results(&stored[position], rows)
+                .into_iter()
+                .map(|pair| (pair.call, (pair.row, pair.block)))
+                .collect();
         for part in &entry.parts {
             let PartBody::Tool(tool) = &part.body else {
                 continue;
@@ -571,14 +588,20 @@ pub fn deliveries_only_with_rides(
             let Some(ContentBlock::ToolCall(call)) = stored[position].content.get(block) else {
                 return Err("compaction tool part does not name a native call".into());
             };
-            let result = results
-                .get_mut(call.tool_call_id.0.as_str())
-                .and_then(VecDeque::pop_front);
+            // As a render pairs them: a later row's result only when the entry was projected
+            // from it.
+            let result = results.get(&block).copied().filter(|&(row, index)| {
+                row == 0
+                    || matches!(&rows[row].content[index],
+                        ContentBlock::ToolResult(result) if projected_from(tool, call, result))
+            });
             let Some(delivered) = tool.delivered() else {
                 continue;
             };
-            let result_index = result.ok_or("compaction delivery has no native tool result")?;
-            let ContentBlock::ToolResult(result) = &mut prompt[position + 1].content[result_index]
+            let (row, result_index) =
+                result.ok_or("compaction delivery has no native tool result")?;
+            let ContentBlock::ToolResult(result) =
+                &mut prompt[position + 1 + row].content[result_index]
             else {
                 unreachable!()
             };
@@ -593,7 +616,7 @@ pub fn deliveries_only_with_rides(
             }
             if !held.is_empty() {
                 held_rides
-                    .entry(position + 1)
+                    .entry(position + 1 + row)
                     .or_default()
                     .extend(held.into_iter().map(|text| (result_index, text)));
             }

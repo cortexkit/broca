@@ -1757,6 +1757,7 @@ fn the_output_reserve_falls_back_to_the_models_output_cap() {
         service_tier: None,
         stop_when: Vec::new(),
         context_management: None,
+        trust_id: None,
     };
     let reserve = |config: RunConfig| {
         super::host::conditions(&config, &[], false, None, None)
@@ -2075,4 +2076,90 @@ async fn compaction_v2_catalog_deadline_does_not_learn_false_attribution() {
     let runtime = runtime::Runtime::default();
     assert!(runtime.setup(&plane, &setup()).await);
     assert_eq!(runtime.entry_speaks_for(), None);
+}
+
+/// A view is planned for a render as it was when every render checked it, sealed its edits again
+/// and planned that copy: the same edits and plan, or the same refusal, whether or not the
+/// transcript holds what the edits name.
+#[test]
+fn a_view_is_planned_as_its_filtered_copy_is() {
+    use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
+
+    let sealed_again = |entries: &[_], view: &View, rules: &ProviderRules| {
+        if !view.verify() {
+            return Err("compaction render plan refused: BadChecksum".to_owned());
+        }
+        let filtered = View::seal_with_policy(
+            view.version,
+            cortexkit_compaction_view::render::edits_for_transcript(entries, &view.edits),
+            view.built_through.clone(),
+            view.new_signed.clone(),
+        );
+        views::plan_view(entries, &filtered, rules, Floor::none(), recorded())
+            .map(|plan| format!("{:?} {plan:?}", filtered.edits))
+            .map_err(|error| format!("compaction render plan refused: {error:?}"))
+    };
+    let mut messages = vec![text(Role::User, "question")];
+    for _ in 0..12 {
+        messages.extend([
+            call(),
+            result(ToolOutput::Text {
+                text: "contents".into(),
+            }),
+            text(Role::User, "next"),
+        ]);
+    }
+    let entries = project(&messages, &facts(messages.len()), &Deliveries::new(), true);
+    let mut state = 7u64;
+    let mut pick = |bound: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % bound
+    };
+    let (mut planned, mut refused, mut filtered) = (0, 0, 0);
+    for _ in 0..2_000 {
+        let mut edits = Vec::new();
+        for _ in 0..pick(5) {
+            let entry = &entries[pick(entries.len() - 3)];
+            let mid = match pick(6) {
+                0 => "m12345678.900".into(),
+                _ => entry.mid.clone(),
+            };
+            let op = match pick(4) {
+                0 => EditOp::Cut { through: mid },
+                1 => EditOp::Drop {
+                    mid,
+                    part: entry.parts.first().map(|part| part.id.clone()),
+                },
+                _ => EditOp::Drop { mid, part: None },
+            };
+            edits.push(Edit::new(pick(3) as u64, op));
+        }
+        let mut view = View::seal_with_policy(
+            2,
+            edits,
+            (pick(2) == 0).then(|| entries[pick(entries.len())].mid.clone()),
+            (pick(2) == 0).then(|| "strip".into()),
+        );
+        if pick(10) == 0 {
+            view.version = 3;
+        }
+        let signed = [SignedParts::None, SignedParts::Bound][pick(2)].clone();
+        let rules = ProviderRules::new(signed, EditCost::Suffix);
+        let now = render::plan_for_render(&entries, Some(&view), &rules, Floor::none(), recorded())
+            .map(|(edits, plan)| {
+                filtered += usize::from(edits.len() < view.edits.len());
+                format!("{edits:?} {plan:?}")
+            });
+        assert_eq!(now, sealed_again(&entries, &view, &rules), "{view:?}");
+        match now {
+            Ok(_) => planned += 1,
+            Err(_) => refused += 1,
+        }
+    }
+    assert!(
+        planned > 300 && refused > 300 && filtered > 50,
+        "{planned} planned, {refused} refused, {filtered} filtered"
+    );
 }

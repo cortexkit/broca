@@ -162,6 +162,10 @@ fn suppressed_placeholder(position: u64) -> Message {
 thread_local! {
     /// How many window messages this thread copied into a stored prompt on the contract.
     pub(crate) static TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Has this thread's runs derive their stored prompt whole at every step, so a test can compare
+    /// the requests of a kept prompt with those of a prompt derived whole.
+    pub(crate) static DERIVED_AT_EVERY_STEP: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// Counts `count` window messages copied into a stored prompt, for the tests that check how
@@ -226,6 +230,10 @@ impl KeptPrompt {
     }
 
     fn keeps(&self, key: &Key, conversation: &Conversation) -> bool {
+        #[cfg(test)]
+        if DERIVED_AT_EVERY_STEP.with(std::cell::Cell::get) {
+            return false;
+        }
         self.0.as_ref().is_some_and(|kept| {
             kept.key == *key
                 && kept.taken <= conversation.messages.len()
@@ -246,6 +254,10 @@ impl KeptPrompt {
         let conversation = writer.conversation();
         let key = Self::key(writer, conversation, episodes, enrollment, after_input);
         let keeps = self.keeps(&key, conversation);
+        // Where the writer's own record of changes stands. A copy that holds everything keeps a
+        // record of its own, whose marks the next step's comparison would read as "everything
+        // changed", so that every later step derived the prompt again.
+        let seen = conversation.changes.mark();
         let whole;
         let conversation = if !keeps && !conversation.released_ordinals().is_empty() {
             whole = crate::writer::whole_conversation(writer).await?;
@@ -267,7 +279,7 @@ impl KeptPrompt {
             });
         }
         let kept = self.0.as_mut().expect("set above");
-        kept.seen = conversation.changes.mark();
+        kept.seen = seen;
         let first = conversation.window_start() - 1;
         let from = kept.taken;
         let corrected_starts = after_input.then(|| {

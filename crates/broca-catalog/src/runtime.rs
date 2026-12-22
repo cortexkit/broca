@@ -127,6 +127,10 @@ const MODEL_CANONICAL_ID_FACT: &str = "model.canonical_id";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FusiformCatalogResponse {
     pub source: String,
+    /// The trust period the producer read these facts under. `None` from a producer that serves
+    /// no trust record, and from a copy saved before the id was read. It never means trusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_id: Option<String>,
     pub resolved_at_ms: i64,
     pub catalog_version: i64,
     pub models: BTreeMap<String, BTreeMap<String, Value>>,
@@ -168,6 +172,7 @@ struct LoadedCatalog {
     resolved_at_ms: i64,
     catalog_version: i64,
     source: CatalogSource,
+    trust_id: Option<String>,
     /// Present rows this catalog left out or kept from the catalog it replaced, because their
     /// facts could not be used. Shared with an equal-version republish, which reuses the index
     /// these describe.
@@ -719,6 +724,12 @@ impl CatalogSnapshot {
         self.0.catalog_version
     }
 
+    /// The trust id recorded in the saved copy this catalog was loaded from. `None` means no id
+    /// is known, never that the catalog is trusted.
+    pub fn trust_id(&self) -> Option<&str> {
+        self.0.trust_id.as_deref()
+    }
+
     pub fn source(&self) -> CatalogSource {
         self.0.source
     }
@@ -766,6 +777,24 @@ impl CatalogSnapshot {
     /// Resolve the family selected for one model without materializing its full serving pair.
     pub fn wire_family(&self, provider_id: &str, model_id: &str) -> Option<WireFamilyId> {
         self.0.catalog.wire_family(provider_id, model_id)
+    }
+
+    /// Whether Moonshot's paid API serves this model's route. Of the APIs that serve Kimi, only
+    /// that one is documented to keep a cache for a requested lifetime. Applies the renderer's own
+    /// rule to the quirk and the base URL a run on the route freezes, so a choice made from this
+    /// answer and the frozen config agree. `false` for a model the catalog doesn't serve.
+    pub fn is_moonshot_paid_api(&self, provider_id: &str, model_id: &str) -> bool {
+        let route = self.catalog_route(provider_id, model_id).ok().or_else(|| {
+            let (provider, _) = self.model_for_serving(provider_id, model_id)?;
+            Some((provider.wire_family, provider.base_url))
+        });
+        route.is_some_and(|(family, base_url)| {
+            let quirks = crate::provider_quirks(provider_id, family, &base_url);
+            broca_provider::wire::is_moonshot_paid_api(
+                quirks.moonshot_schema_types,
+                Some(&base_url),
+            )
+        })
     }
 
     /// Read the prompt-pressure limit retained for one model.
@@ -2447,6 +2476,11 @@ impl CatalogCache {
         mut response: FusiformCatalogResponse,
         overlay_updates: AuthMethodContextLimits,
     ) -> Result<(), CatalogRefreshError> {
+        // A refresh can keep names, rows and overlays of the catalog it replaces, so the result
+        // may mix two trust periods. Neither the served catalog nor the saved copy takes the
+        // reply's id.
+        response.trust_id = None;
+
         // A backward clock step can re-arm withheld or uncertain facts. Refuse them even on
         // equal versions: a poll must not write a file that boot would reject.
         if !response.withheld.is_empty() || !response.uncertain.is_empty() {
@@ -2572,6 +2606,7 @@ impl CatalogCache {
             resolved_at_ms,
             catalog_version: 0,
             source,
+            trust_id: None,
             excluded_rows: Arc::from([]),
         });
         *self.current.write().expect("catalog cache lock poisoned") = Some(next);
@@ -2637,6 +2672,7 @@ fn loaded(
         return Ok(LoadedCatalog {
             resolved_at_ms: response.resolved_at_ms,
             source,
+            trust_id: response.trust_id.clone(),
             ..previous.clone()
         });
     }
@@ -2654,6 +2690,7 @@ fn loaded(
         resolved_at_ms: response.resolved_at_ms,
         catalog_version: response.catalog_version,
         source,
+        trust_id: response.trust_id.clone(),
         excluded_rows: assembled.excluded_rows.into(),
     })
 }
@@ -2950,6 +2987,7 @@ mod windows_acl_tests {
         let fixture = BroadParent::new("catalog-read");
         let path = fixture.path.join("catalog/lkg.json");
         let response = FusiformCatalogResponse {
+            trust_id: None,
             source: "fixture".into(),
             resolved_at_ms: 1,
             catalog_version: 1,
@@ -2978,6 +3016,7 @@ mod windows_acl_tests {
         let fixture = BroadParent::new("catalog");
         let path = fixture.path.join("catalog/lkg.json");
         let response = FusiformCatalogResponse {
+            trust_id: None,
             source: "fixture".into(),
             resolved_at_ms: 1,
             catalog_version: 1,

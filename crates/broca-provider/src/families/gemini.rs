@@ -1132,7 +1132,9 @@ impl GeminiNormalizer {
         out: &mut Vec<NormalizedEvent>,
     ) -> Result<(), NormalizeError> {
         if let Some(evidence) = &self.response_evidence {
-            evidence.lock().unwrap().observe_response(v);
+            let mut evidence = evidence.lock().unwrap();
+            evidence.record_starts(out.len());
+            evidence.observe_response(v);
         }
         if let Some(error) = v.get("error").filter(|error| error.is_object()) {
             self.observe_error_response(v);

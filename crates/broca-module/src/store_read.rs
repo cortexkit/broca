@@ -1231,9 +1231,35 @@ pub fn session_usage(
     Some(usage)
 }
 
+/// The run that ended undelivered, when it is the session's latest: no started run is going or
+/// paused.
+pub(crate) fn latest_undelivered(
+    operations: &broca_session_store::fold::operations::Operations,
+) -> Option<&broca_session_store::fold::operations::Undelivered> {
+    let open = operations
+        .run
+        .as_ref()
+        .is_some_and(|run| run.finished.is_none());
+    operations.undelivered.as_deref().filter(|_| !open)
+}
+
 /// The session's lifecycle beside a page: its latest run's state, and for an ended or paused
 /// run the error and usage its end or pause recorded, which the operational fold keeps.
+///
+/// A queued send that ended undelivered ended a run too, though that run never started. It is the
+/// latest one unless a started run is going or paused.
 fn lineage_state<B: SessionBackend>(session: &Session<B>) -> SessionReadLineageState {
+    if let Some(run) = latest_undelivered(&session.operations) {
+        return SessionReadLineageState {
+            last_run_id: Some(broca_protocol::RunId(run.run_id.clone())),
+            state: SessionReadStateKind::Error,
+            reason: Some(SessionReadReason::Terminal(
+                broca_protocol::RunFinishReason::Error,
+            )),
+            error: serde_json::from_value(run.error.clone()).ok(),
+            usage: None,
+        };
+    }
     let Some(run) = session.operations.run.as_ref() else {
         return SessionReadLineageState {
             last_run_id: None,
@@ -1249,7 +1275,9 @@ fn lineage_state<B: SessionBackend>(session: &Session<B>) -> SessionReadLineageS
             .clone()
             .and_then(|error| serde_json::from_value(error).ok())
     };
-    match (run.finished, run.paused) {
+    // A resumed run goes on before its next step clears the pause.
+    let paused = run.paused.filter(|_| !session.operations.run_going);
+    match (run.finished, paused) {
         (Some(reason), _) => SessionReadLineageState {
             last_run_id,
             state: broca_core::state_for_terminal(reason),

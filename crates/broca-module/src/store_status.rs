@@ -1375,9 +1375,18 @@ async fn run_facts_from<B: SessionBackend>(
     let mut wait = crate::store_awaits::RunWait::default();
     for (seq, record) in &records {
         walk.record(*seq, record)?;
-        wait.record(record).map_err(damaged)?;
+        // An undelivered send's record ends a run that never started, so in a started run's
+        // records it speaks of another run and says nothing of this one's wait.
+        let other_run = first.is_some()
+            && matches!(record, Record::Retraction(retraction) if retraction.ended.is_some());
+        if !other_run {
+            wait.record(record).map_err(damaged)?;
+        }
     }
-    let unfinished = latest.filter(|run| run.finished.is_none() && run.paused.is_none());
+    // A resumed run goes on before its next step clears the pause, for as long as the tool calls
+    // it still has to send take.
+    let going = live && source.operations().run_going;
+    let unfinished = latest.filter(|run| run.finished.is_none() && (run.paused.is_none() || going));
     let mut predicted = false;
     if let Some(run) = unfinished.filter(|_| !live) {
         if let Some(end) = match source.full() {
@@ -1996,6 +2005,11 @@ impl Reader<'_> {
                         QueuedSendState::Superseded
                     }
                     broca_records::record::SendEndReason::Expired => QueuedSendState::Expired,
+                    // The run's error is in the same record and answered above, so only a record
+                    // that lost it gets here.
+                    broca_records::record::SendEndReason::CatalogWithdrawn => {
+                        QueuedSendState::Unknown
+                    }
                 }),
                 Some(QueuedSendFate::Retracted) => RunStatusReply::Send(QueuedSendState::Retracted),
                 // Delivered into a run that was already going: the send is part of that run now,
@@ -2241,7 +2255,12 @@ async fn queued_send_fate_from<B: SessionBackend>(
                 )?)
             }
             Record::Retraction(retraction) if retraction.submission_id == submission => {
-                QueuedSendFate::Retracted
+                match &retraction.ended {
+                    Some(ended) => {
+                        QueuedSendFate::Ended(decode(&ended.reason, "why a queued send ended")?)
+                    }
+                    None => QueuedSendFate::Retracted,
+                }
             }
             _ => continue,
         };
@@ -3045,7 +3064,10 @@ impl Reader<'_> {
                 Record::QueuedSend(send) if send.submission_id == submission_id.0 => {
                     queued = Some(send);
                 }
-                Record::Retraction(retraction) => {
+                // One that names how the send ended is answered from the send's fate below: its
+                // sender hears that the send was never delivered, and the run's own status holds
+                // the error.
+                Record::Retraction(retraction) if retraction.ended.is_none() => {
                     if let Some(failure) = retraction.failure.as_ref() {
                         let failure: broca_records::record::QueuedAdmissionFailure =
                             decode(failure, "a queued send's admission failure")?;

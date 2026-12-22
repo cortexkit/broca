@@ -87,6 +87,10 @@ pub struct HeldCall {
     pub args_digest: String,
     /// Catalog and pricing facts from admission, not a later catalog lookup.
     pub frozen_row: String,
+    /// The trust id of the catalog `frozen_row` was taken from. `None` means no id is known,
+    /// never that the row is trusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_id: Option<String>,
     pub dedup_key: String,
     pub state: HeldState,
     pub admitted_at_ms: i64,
@@ -411,6 +415,7 @@ impl GrantsStore {
                 request: Some(request.request),
                 args_digest: request.args_digest,
                 frozen_row: request.frozen_row,
+                trust_id: None,
                 dedup_key: request.dedup_key,
                 state: HeldState::Filing,
                 admitted_at_ms: request.admitted_at_ms,
@@ -1228,6 +1233,92 @@ mod bootstrap_tests {
         );
         drop(conn);
         GrantsStore::open(&path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod trust_id_tests {
+    use super::*;
+
+    /// The id a later broca writes beside a held call's prices is read, and survives every
+    /// rewrite of the row until the call settles. A row without one keeps its bytes.
+    #[test]
+    fn a_held_call_reads_with_and_without_a_trust_id() {
+        const TRUST_ID: &str = "b5c5d3e41310b47d2bf2e7e3663c8c4f";
+        let store = GrantsStore::open_in_memory().unwrap();
+        let scope = ScopeIdentity {
+            owner: "direct".into(),
+            scope_ref: "run".into(),
+            scope_epoch: 1,
+        };
+        for batch_id in ["old", "marked"] {
+            store
+                .hold(HoldRequest {
+                    batch_id: batch_id.into(),
+                    project_id: None,
+                    scope: scope.clone(),
+                    batch_scope: crate::system_one::BatchScope::Flow {
+                        flow_id: "flow".into(),
+                    },
+                    principal: "reserved:caller".into(),
+                    call_key: batch_id.into(),
+                    agent_id: "agent".into(),
+                    provider: "provider".into(),
+                    model: "provider/model".into(),
+                    request: "{}".into(),
+                    args_digest: "digest".into(),
+                    frozen_row: "42".into(),
+                    dedup_key: "card".into(),
+                    admitted_at_ms: 1000,
+                })
+                .unwrap();
+        }
+        let body = |batch_id: &str| -> serde_json::Value {
+            let body: String = store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT body FROM held_calls WHERE batch_id=?1",
+                    [batch_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&body).unwrap()
+        };
+        let mut marked = body("marked");
+        assert!(marked.get("trust_id").is_none());
+        marked["trust_id"] = TRUST_ID.into();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE held_calls SET body=?1 WHERE batch_id='marked'",
+                [marked.to_string()],
+            )
+            .unwrap();
+
+        // Filing the consent card rewrites both rows.
+        store
+            .put_card(&Card {
+                project_id: None,
+                dedup_key: "card".into(),
+                scope,
+                agent_id: "agent".into(),
+                provider: "provider".into(),
+                content: "{}".into(),
+                card_id: Some("filed".into()),
+                state: CardState::Pending,
+            })
+            .unwrap();
+        for (batch_id, trust_id) in [("old", None), ("marked", Some(TRUST_ID))] {
+            let call = store.lookup(batch_id, 1001).unwrap().unwrap();
+            assert_eq!(call.state, HeldState::Held);
+            assert_eq!(call.frozen_row, "42");
+            assert_eq!(call.trust_id.as_deref(), trust_id);
+        }
+        assert!(body("old").get("trust_id").is_none());
     }
 }
 

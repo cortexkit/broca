@@ -175,6 +175,7 @@ pub(crate) fn run_request_kind(request: &broca_session_loop::shared::Request) ->
         RunHasAttempt { .. } => "RunRequest::RunHasAttempt",
         SigningConfig { .. } => "RunRequest::SigningConfig",
         OpenRunTail { .. } => "RunRequest::OpenRunTail",
+        NewestPause { .. } => "RunRequest::NewestPause",
         LogBefore { .. } => "RunRequest::LogBefore",
         AcceptedSend { .. } => "RunRequest::AcceptedSend",
         RidingRefresh { .. } => "RunRequest::RidingRefresh",

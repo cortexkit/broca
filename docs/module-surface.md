@@ -1404,6 +1404,18 @@ submissions, and is ignored on resume because the prior frozen render config is 
 `prompt_cache_retention: "24h"`; the ChatGPT/Codex backend rejects that field with HTTP 400, so
 there, and on every other provider, the send is refused at admission.
 
+A cache policy with `ttl: "long"` asks each route for the longest lifetime it offers. On
+Moonshot's paid API, which serves Kimi, that is 1 hour. The request carries `prompt_cache_options:
+{"mode": "implicit", "ttl": "1h"}` and a `prompt_cache_key`. This holds for every provider whose
+base URL is on `api.moonshot.ai` or `api.moonshot.cn`. With `short`, or with no lifetime, the
+request has neither member and the API's default of 5 minutes applies. A cached beginning keeps the
+lifetime it was first written with, and each hit renews it. Beginnings cached for 5 minutes and
+for 1 hour are separate, so a chat that changes its policy writes its beginning again. These rules
+follow Kimi's documentation and haven't been tested live on the paid API. The Kimi coding plan
+(`api.kimi.ai/coding` and `api.kimi.com/coding`) accepts the setting but ignores it (measured 22
+December 2026), so Model Runner doesn't send it there and `long` changes nothing. Model Runner
+doesn't keep a Kimi cache warm.
+
 `session.send.context_management` is OPTIONAL and picks how the session stays inside the model's
 context window (design and rationale: `docs/context-management-design.md`):
 
@@ -2034,7 +2046,11 @@ keep their existing behavior and omit this diagnostic.
   - started its own run (`idle_start`, or the plain queue): that run's status, with no
     `delivered` (`run_status.provisional_started.json`);
   - ended undelivered: `{state: "superseded"}`, `{state: "expired"}` or
-    `{state: "retracted"}`, for good.
+    `{state: "retracted"}`, for good;
+  - not delivered when its run was due, with the reason in its record: the run's own status,
+    `{state: "error", error, awaits}`, where `awaits.since_ms` is when it ended. The send itself
+    answers `{state: "not_delivered", run_id, submission_id, reason}`. This build reads such a
+    record but does not write one.
   An identical re-send, `send.status`, and `session.send_status` report the queued send's fate
   (§9 of the llm-runner role contract). Once delivered into X, they answer X's state with `run_id: X` and
   `delivered: {as: "step", ref: X}`. Once a send starts its own run Y, whether immediately or
@@ -2595,7 +2611,9 @@ route, with `reason: "runner_restart"`. Admission freezes `yield_tools` in each 
 declarations only when its catalog snapshot declares `call-yield/v1` and its tool catalog
 declares `late_results`; the set contains only canonical tool names tagged `call.yield/v1`
 using `tool-result/v1`. Dispatch also requires a call key and a route declaring `call-yield/v1`.
-Older manifests without the set never yield. The yield answer does not settle the call: its
+Older manifests without the set never yield. A provider that answers `not_yieldable` is asked
+again every five seconds until it agrees or the call ends, because one call that stays holds the
+restart up for its whole drain. The yield answer does not settle the call: its
 original terminal frame does. A result is recorded normally; a held final frame follows the
 same durable hold and recovery path below. Refusals and accepted yields without a final frame
 within grace keep the existing abort, CANCEL and unknown-outcome seal. An accepted yield
@@ -2676,6 +2694,13 @@ also retires old inline-terminal registrations as it encounters them. A maintena
 checks at most 64 registrations every 3 s, starting after recovery, even for modules without
 a running puller. It lazily retires stale terminal rows without scanning every log at startup;
 held calls that still owe a batch commit keep their registrations for recovery.
+A session that is owed the result of a handed-back call answers `busy` (`background_job`) to
+an agent-data move until that result is stored as a notice, the session refuses the notice for
+good, or the registration is retired, and for at most 24 hours after the call was handed back,
+since broca can't tell that a provider is gone for good. A stored notice that only waits for the next run doesn't
+hold the move. An entry for a session that has moved away or was archived is acked without
+delivery, and its registration is retired as `session_moved`, so it can't hold back the ack of
+the provider's later entries.
 The intake reads the durable intent, held and terminal records and the operational run state. Delivery uses the same slots and the store actor's `ResumeHeld`
 continuation; a cancelling or ended run cannot take an answer, nor can a later run take an
 earlier run's key. Deferred entries and retired registrations log their session address,
