@@ -17,24 +17,19 @@ fn row(
 
 use RowNumbers::{Explicit, Implicit, Unknown};
 
-/// Places `rows` after `tag_before`, each once with the marks kept and once with the marks read
-/// from the rows placed so far, as a later import starts. Both must give the same answer.
+/// Places `rows` after `tag_before`, and folds each placed one as a session's conversation does.
+/// The next import must start where the check of this one ended.
 fn place_all(tag_before: u64, rows: &[NumberedRow<'_>]) -> Result<(), NumberError> {
     let mut kept = HighMarks::before_the_first_row(tag_before);
-    for (at, next) in rows.iter().enumerate() {
-        if let Some(last) = at.checked_sub(1).map(|last| &rows[last]) {
-            let checkpointed = rows[..at].iter().rev().find(|row| {
-                row.runner_tag_base.is_some()
-                    || matches!(row.numbers, Explicit(numbers) if numbers.iter().any(Option::is_some))
-            });
-            let read = HighMarks::after(tag_before, last, checkpointed);
-            assert_eq!(read, kept, "before row {}", next.ordinal);
-        }
+    let mut folded = kept;
+    for next in rows {
         let before = kept;
         if let Err(error) = kept.place(next) {
             assert_eq!(kept, before, "a refusal keeps the marks");
             return Err(error);
         }
+        folded = folded.after_row(next);
+        assert_eq!(folded, kept, "after row {}", next.ordinal);
     }
     Ok(())
 }

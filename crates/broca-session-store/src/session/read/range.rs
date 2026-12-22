@@ -358,8 +358,8 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
     }
 
     /// The last sealed entry before ordinal `end`, which is no higher than the window's first,
-    /// whose numbering base, as `base` reads it, is below `tag`, or that has a base at all when
-    /// `tag` is `None` (see [`Session::tagged_entry`]). Directory pages are read through `memo`.
+    /// whose numbering base, as `base` reads it, is below `tag` (see [`Session::tagged_entry`]).
+    /// Directory pages are read through `memo`.
     ///
     /// In an archive session any entry may lack a base of the runner's, so a block may hold
     /// none. Such a block doesn't tell on which side the entry is. The search then reads the
@@ -368,13 +368,12 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
     /// entries have no such base at all it reads half of the blocks or more.
     pub(in crate::session) async fn search_numbering(
         &self,
-        tag: Option<u64>,
+        tag: u64,
         base: impl Fn(&StoredEntry) -> Option<u64>,
         memo: &mut PageMemo,
         end: u64,
     ) -> Result<Option<StoredEntry>, SessionError> {
-        let below =
-            |entry: &StoredEntry| base(entry).is_some_and(|base| tag.is_none_or(|tag| base < tag));
+        let below = |entry: &StoredEntry| base(entry).is_some_and(|base| base < tag);
         let key = self.place.key.frame_key();
         let pages = self.pages(&key);
         let start = self.place.head.first_ordinal();

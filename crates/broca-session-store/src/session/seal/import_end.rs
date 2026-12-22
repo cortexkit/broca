@@ -70,7 +70,7 @@ impl<B: SessionBackend> Session<B> {
             let closed = if self.head.start.is_some() {
                 let ids = checkpoint.operational.imported_ids.as_ref();
                 let (run_id, placed) = self
-                    .check_archive_log(placed, ids, records, refused)
+                    .check_archive_log(&checkpoint.conversation, ids, records, refused)
                     .await?;
                 ClosedImports { run_id, placed }
             } else {

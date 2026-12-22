@@ -1451,6 +1451,7 @@ mod operations {
         retention_policy,
         released_at_ms,
         refusal_round_started_at_ms,
+        native_run,
     } runtime {
         pending_refusal_time,
     });

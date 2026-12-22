@@ -434,7 +434,7 @@ impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
         let mut memo = self.take_pages();
         let found = range
             .search_numbering(
-                Some(number),
+                number,
                 |entry| {
                     let decided = overlay
                         .as_ref()

@@ -145,10 +145,11 @@ impl<B: SessionBackend> Session<B> {
         // A cut holds the open log and several copies of folded state; keep that future off
         // callers' stacks.
         Box::pin(async move {
-            let open = self.check_cut_import(keep_through, floor).await?;
+            self.check_cut_import(keep_through, floor)?;
             if keep_through == self.conversation.placed {
                 return Ok(());
             }
+            let open = self.read_imported_log().await?;
             let plan = self.plan_cut(keep_through, &open).await?;
             let change = random_id();
             let intent = Record::ChangeIntent(ChangeIntent {
@@ -178,13 +179,8 @@ impl<B: SessionBackend> Session<B> {
         .await
     }
 
-    /// Refuses a session or a message no cut can start from. Returns the open log, which it
-    /// had to read.
-    async fn check_cut_import(
-        &self,
-        keep_through: u64,
-        floor: u64,
-    ) -> Result<OpenLogRead, SessionError> {
+    /// Refuses a session or a message no cut can start from, from what the session has in memory.
+    fn check_cut_import(&self, keep_through: u64, floor: u64) -> Result<(), SessionError> {
         if self.poisoned {
             return Err(SessionError::Poisoned);
         }
@@ -206,36 +202,13 @@ impl<B: SessionBackend> Session<B> {
         if keep_through < floor {
             return refused(CutRefusal::BelowFloor);
         }
-        let open = self.read_imported_log().await?;
-        if self.holds_native_run(&open.0).await? {
+        if self.operations.native_run != Some(false) {
             return refused(CutRefusal::NativeRun);
         }
         if self.work_waits() {
             return refused(CutRefusal::WorkWaiting);
         }
-        self.check_views_carried(&Carry::default())?;
-        Ok(open)
-    }
-
-    /// Whether the session ever started a run that wasn't an import: it reads every ledger
-    /// segment. The folded state only knows the latest run, and an import can follow a run.
-    async fn holds_native_run(&self, open: &[(u64, Record)]) -> Result<bool, SessionError> {
-        let native = |(_, record): &(u64, Record)| matches!(record, Record::RunStart(start) if start.seeded != Some(true));
-        if self.operations.enrolled.is_some() || open.iter().any(native) {
-            return Ok(true);
-        }
-        let key = self.key.frame_key();
-        let pages = self.directory_pages(&key);
-        let sealed = pages
-            .entries_from(self.head.ledger_dir.as_ref(), 0)
-            .await
-            .map_err(SessionError::Directory)?;
-        for entry in sealed {
-            if self.segment_records(&entry).await?.1.iter().any(native) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.check_views_carried(&Carry::default())
     }
 
     fn directory_pages<'a>(&'a self, key: &'a crate::frame::FrameKey) -> Pages<'a, B> {
@@ -308,7 +281,7 @@ impl<B: SessionBackend> Session<B> {
             // They leave the open log here, so they are checked as the seal of an archive checks
             // the rows it takes.
             self.check_archive_log(
-                sealed_through,
+                &checkpoint.conversation,
                 checkpoint.operational.imported_ids.as_ref(),
                 records,
                 |reason| SessionError::Fold(format!("the archive can't be cut: {reason}")),
