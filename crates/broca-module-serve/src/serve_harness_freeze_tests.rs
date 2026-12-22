@@ -13,8 +13,20 @@ struct NoModel;
 #[async_trait::async_trait]
 impl broca_module::executor::RunExecutor for NoModel {}
 
-#[tokio::test]
-async fn harness_freeze_on_closed_chat_returns_retryable_wire_code_without_detail() {
+#[test]
+fn harness_freeze_on_closed_chat_returns_retryable_wire_code_without_detail() {
+    // Opening a chat behind the whole serve loop takes more stack in a debug build than a test
+    // thread has.
+    let chat = std::thread::Builder::new().stack_size(8 * 1024 * 1024);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ran = chat.spawn(move || runtime.block_on(closed_chat_refuses_a_send()));
+    ran.unwrap().join().unwrap();
+}
+
+async fn closed_chat_refuses_a_send() {
     let root = broca_test_support::scratch_root()
         .join(format!("harness-freeze-wire-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();

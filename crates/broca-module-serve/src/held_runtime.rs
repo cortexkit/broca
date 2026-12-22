@@ -691,6 +691,7 @@ fn notice_retryable(error: &broca_module::ServeError) -> bool {
             | ServeError::ModuleStopping(_)
             | ServeError::SessionHeld(_)
             | ServeError::SessionMoving { .. }
+            | ServeError::HarnessFrozen
             | ServeError::CredentialsUnavailable
     )
 }
@@ -747,6 +748,14 @@ mod tests {
             );
             assert_eq!(send.request.scope, broca_protocol::SendScope::Internal);
         }
+    }
+
+    /// A notice refused for good retires its call, so its result would be lost. A chat frozen for
+    /// a move refuses only for as long as the freeze lasts.
+    #[test]
+    fn a_notice_refused_by_a_freeze_is_sent_again() {
+        assert!(notice_retryable(&broca_module::ServeError::HarnessFrozen));
+        assert!(!notice_retryable(&broca_module::ServeError::UnknownSession));
     }
 
     #[test]
