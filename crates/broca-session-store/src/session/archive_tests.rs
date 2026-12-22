@@ -13,8 +13,12 @@ use crate::head::{self, Head, HeadError, Residence, SessionStart, SessionTriple}
 use crate::keys::{Cipher, DeploymentKey};
 use crate::record::{Assistant, EntryFacts, Input, Placement, Record, ToolReply};
 
+mod batches;
 mod calls;
+mod displays;
+mod id_maps;
 mod imports;
+mod sealing;
 
 cipher_tests!(
     a_start_is_stored_and_reads_back_cold,

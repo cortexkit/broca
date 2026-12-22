@@ -16,19 +16,33 @@
 //!   (`find_message`), and an imported id doesn't, so reads resolve an imported id through the map;
 //! - the receipt: what the import answered, so a retry is answered the same after the source
 //!   it read is gone.
+//!
+//! An archive (a session from [`Session::create_at_ordinal`]) takes every import this way too,
+//! not only its first, and its seal ([`Session::seal_import_end`]): the archive is written in a
+//! private place nothing else reads until it is whole. An import that stopped between batches
+//! can't be continued, taken back or sealed, and reads don't hide the rows it wrote, so its
+//! private copy is thrown away. In return an archive checks each import whole before it stores
+//! any of it (see `archive`), and appends only what it checked. Each import's id map names every
+//! id so far; the next seal lets go of those a later import replaced, and they are deleted with
+//! the log it replaces, after the grace period.
 
 use std::sync::Arc;
 
+use broca_protocol::json::Json;
+
 use super::media::MediaError;
-use super::{Appended, Session, SessionError};
+use super::{AppendSource, Appended, Session, SessionError};
 use crate::backend::{SessionBackend, Version};
 use crate::codec::{hex, Message as _};
-use crate::head::{Head, PendingDeletion, Residence, SessionStart};
+use crate::head::{Head, PendingDeletion, Residence};
 use crate::keys::random_id;
-use crate::record::{ImportReceipt, ImportedId, ImportedIdMap, ImportedIds, Record, SealedMove};
+use crate::record::{
+    ImportReceipt, ImportedId, ImportedIdMap, ImportedIds, Placement, Record, SealedMove,
+};
 
 mod archive;
 pub(super) mod calls;
+pub(super) mod numbers;
 
 /// The most records one log batch holds: a frame's header counts its batch's records in 16 bits.
 pub const MAX_BATCH_RECORDS: usize = u16::MAX as usize;
@@ -77,6 +91,26 @@ pub(crate) fn id_map_name(ids: &ImportedIds) -> String {
     )
 }
 
+/// The id maps of an archive that a later import replaced: those named by the state its open log
+/// started from (`before`) and by the imports in the log's `records`, but for `current`, the
+/// session's only map now. Once a seal takes the records out of the open log, no check compares
+/// one map with the next again, so nothing reads these any more.
+pub(super) fn replaced_id_maps<'a>(
+    before: Option<&'a ImportedIds>,
+    records: &'a [(u64, Record)],
+    current: Option<&'a ImportedIds>,
+) -> impl Iterator<Item = String> + 'a {
+    let imports = records.iter().filter_map(|(_, record)| match record {
+        Record::RunStart(start) => start.imported_ids.as_ref(),
+        _ => None,
+    });
+    before
+        .into_iter()
+        .chain(imports)
+        .filter(move |ids| Some(*ids) != current)
+        .map(id_map_name)
+}
+
 /// The name of the receipt object beside the id map `ids` points at.
 pub(crate) fn receipt_name(ids: &ImportedIds) -> String {
     format!(
@@ -101,6 +135,33 @@ pub struct PreparedImport {
     /// The import's records as they are appended.
     pub records: Vec<Record>,
     map: Arc<ImportedIdMap>,
+    /// In an archive, the same records as they were checked. The session that checked them
+    /// holds them too (see [`Checked`]), and appends no others.
+    checked: Option<Arc<[Record]>>,
+}
+
+/// The import an archive checked last, and how much of it is appended.
+pub(super) struct Checked {
+    records: Arc<[Record]>,
+    /// The seq its first record takes.
+    first: u64,
+    written: usize,
+}
+
+/// Why an archive refuses an import, or a batch of one. Nothing was written.
+fn refused(reason: impl std::fmt::Display) -> SessionError {
+    SessionError::Fold(format!(
+        "the import can't be added to this archive: {reason}"
+    ))
+}
+
+/// Whether `move_list` is the sealed move list `receipt` describes, or both have none.
+fn move_list_matches(receipt: &ImportReceipt, move_list: Option<&[u8]>) -> bool {
+    match (&receipt.sealed_move, move_list) {
+        (None, None) => true,
+        (Some(meta), Some(bytes)) => meta.bytes == bytes.len() as u64 && !bytes.is_empty(),
+        _ => false,
+    }
 }
 
 impl<B: SessionBackend> Session<B> {
@@ -142,8 +203,9 @@ impl<B: SessionBackend> Session<B> {
     /// for [`Session::append_import_batch`] to append in order from the session's next seq.
     ///
     /// `ids` replaces the session's id map, so it names the messages of every import so far. For
-    /// a session from [`Session::create_at_ordinal`] that is checked with the import's own rows
-    /// before anything is stored, and an import that breaks a rule is refused (see `archive`).
+    /// a session from [`Session::create_at_ordinal`] everything about the import is checked
+    /// before anything is stored, its media and calls included, and an import that breaks a rule
+    /// is refused (see `archive`). Such a session appends only the import it prepared last.
     pub async fn prepare_import(
         &mut self,
         records: &[Record],
@@ -155,11 +217,38 @@ impl<B: SessionBackend> Session<B> {
         if self.poisoned {
             return Err(SessionError::Poisoned);
         }
-        if let Some(start) = self.head.start {
-            self.check_archive_import(start, records, &ids).await?;
-        }
         let first = self.next_seq();
         let mut records = records.to_vec();
+        let pointer = ImportedIds {
+            log: self.log,
+            generation: self.head.generation,
+            seq: first,
+        };
+        let mut ids: Vec<ImportedId> = ids
+            .into_iter()
+            .map(|(mid, ordinal)| ImportedId { mid, ordinal })
+            .collect();
+        let archive = self.head.start.is_some();
+        if archive {
+            if let Some(Record::RunStart(start)) = records.first_mut() {
+                start.imported_ids = Some(pointer.clone());
+            }
+            if !self.head.takes_imported_displays() {
+                super::store_features::reject_imported_displays(&records)?;
+            }
+            for (at, display) in self.check_archive_import(&records, &ids).await? {
+                if let Record::EntryFacts(facts) = &mut records[at] {
+                    Arc::make_mut(facts).imported_display = Some(Box::new(display));
+                }
+            }
+            super::media::check_input_media(&records, &media)?;
+            if !move_list_matches(receipt, move_list) {
+                return Err(refused("the sealed move list doesn't match its receipt"));
+            }
+            // This import's id map takes the name an import prepared before it and not appended
+            // gave its own, so that one can't be appended any more, even if storing this fails.
+            self.checked_import = None;
+        }
         // An import's media are its messages' only; the objects are synced with the id map's
         // and receipt's below.
         if let Some(new) = media
@@ -171,39 +260,32 @@ impl<B: SessionBackend> Session<B> {
                 part: new.block as usize,
             }));
         }
+        if !archive {
+            super::store_features::reject_imported_displays(&records)?;
+        }
         self.store_input_media(&mut records, first, media).await?;
         let Some(Record::RunStart(start)) = records.first_mut() else {
             return Err(SessionError::Fold(
                 "an import's batch starts with its seeded run start".into(),
             ));
         };
-        let pointer = ImportedIds {
-            log: self.log,
-            generation: self.head.generation,
-            seq: first,
-        };
-        let mut ids: Vec<ImportedId> = ids
-            .into_iter()
-            .map(|(mid, ordinal)| ImportedId { mid, ordinal })
-            .collect();
         ids.sort_by(|a, b| a.mid.cmp(&b.mid));
         if ids.windows(2).any(|pair| pair[0].mid == pair[1].mid) {
             return Err(SessionError::Fold("an imported message id repeats".into()));
         }
         let map = ImportedIdMap { ids };
-        match (&receipt.sealed_move, move_list) {
-            (None, None) => {}
-            (Some(meta), Some(bytes)) if meta.bytes == bytes.len() as u64 && !bytes.is_empty() => {
-                for (index, chunk) in bytes.chunks(MOVE_LIST_CHUNK_BYTES).enumerate() {
-                    self.put_import_object(&move_list_name(&pointer, index as u64), chunk)
-                        .await?;
-                }
-            }
-            _ => {
-                return Err(SessionError::Fold(
-                    "the sealed move list does not match the import receipt".into(),
-                ))
-            }
+        if !move_list_matches(receipt, move_list) {
+            return Err(SessionError::Fold(
+                "the sealed move list does not match the import receipt".into(),
+            ));
+        }
+        for (index, chunk) in move_list
+            .unwrap_or_default()
+            .chunks(MOVE_LIST_CHUNK_BYTES)
+            .enumerate()
+        {
+            self.put_import_object(&move_list_name(&pointer, index as u64), chunk)
+                .await?;
         }
         for (name, body) in [
             (self.id_map_name(&pointer), map.encode()),
@@ -215,37 +297,119 @@ impl<B: SessionBackend> Session<B> {
         self.backend
             .sync_objects(&self.addr, &self.log, self.version)
             .await?;
+        let checked: Option<Arc<[Record]>> = archive.then(|| records.as_slice().into());
+        self.checked_import = checked.clone().map(|records| Checked {
+            records,
+            first,
+            written: 0,
+        });
         Ok(PreparedImport {
             first,
             records,
             map: Arc::new(map),
+            checked,
         })
     }
 
-    /// Checks an import into an archive session against its rows and its current id map (see
-    /// `archive`), before anything of the import is stored.
+    /// Checks an import into an archive session, whose run start already names its id map,
+    /// before anything of it is stored (see `archive`). Returns the display facts to store, each
+    /// with the position of the record that carries them.
     async fn check_archive_import(
         &self,
-        start: SessionStart,
         records: &[Record],
-        ids: &[(String, u64)],
-    ) -> Result<(), SessionError> {
-        let refused = |reason: &str| {
-            SessionError::Fold(format!(
-                "the import can't be added to this archive: {reason}"
-            ))
-        };
+        ids: &[ImportedId],
+    ) -> Result<Vec<(usize, Json)>, SessionError> {
+        if self.operations.open_change.is_some() {
+            return Err(SessionError::ChangeOpen);
+        }
         // The open turn's assistant message holds the next ordinal but isn't placed yet.
         if self.conversation.open_tool_turn().is_some() {
             return Err(refused("a tool turn is open"));
         }
+        let run = self.operations.run.as_ref();
+        if run.is_some_and(|run| run.finished.is_none()) {
+            return Err(refused("an earlier run isn't finished"));
+        }
+        if !matches!(records.first(), Some(Record::RunStart(start)) if start.seeded == Some(true)) {
+            return Err(refused("it doesn't start with its seeded run start"));
+        }
         let previous = self.imported_map().await?;
-        let target = archive::Target {
-            start,
-            placed: self.conversation.placed,
-            previous: previous.as_deref(),
+        let marks = self.placed_high_marks().await?;
+        let numbered = (self.next_seq()..).zip(records);
+        let mut groups =
+            archive::groups(self.conversation.placed, marks, numbered).map_err(refused)?;
+        let ([group], Some(Record::RunEnd(_))) = (groups.as_mut_slice(), records.last()) else {
+            return Err(refused("it isn't one imported group"));
         };
-        archive::check(&target, records, ids).map_err(|reason| refused(&reason))
+        let first_ordinal = self.head.first_ordinal();
+        archive::check_ids(first_ordinal, previous.as_deref(), group, ids).map_err(refused)?;
+        Ok(std::mem::take(&mut group.displays))
+    }
+
+    /// Checks an archive's open log again by the rules its imports were checked by, with the
+    /// id maps they stored: `records` after a checkpoint that had placed `placed` messages and
+    /// named the id map `ids`. Returns the last imported group's run and last ordinal, or the
+    /// error `refused` makes of what is wrong.
+    pub(super) async fn check_archive_log(
+        &self,
+        placed: u64,
+        ids: Option<&ImportedIds>,
+        records: &[(u64, Record)],
+        refused: impl Fn(String) -> SessionError,
+    ) -> Result<(String, u64), SessionError> {
+        let numbered = records.iter().map(|(seq, record)| (*seq, record));
+        let marks = self.high_marks_before(placed + 1).await?;
+        let groups = archive::groups(placed, marks, numbered).map_err(&refused)?;
+        let Some(last) = groups.last() else {
+            return Err(refused("the open log holds no imported group".into()));
+        };
+        let mut previous = match ids {
+            Some(ids) => Some(self.read_id_map(ids).await?),
+            None => None,
+        };
+        for group in &groups {
+            let map = self.read_id_map(group.ids).await?;
+            let first_ordinal = self.head.first_ordinal();
+            archive::check_ids(first_ordinal, previous.as_ref(), group, &map.ids)
+                .map_err(&refused)?;
+            previous = Some(map);
+        }
+        Ok((last.run_id.to_owned(), last.last()))
+    }
+
+    /// Whether the session holds the start of an import but not its end. In an archive nothing
+    /// but the rest of that import may follow.
+    pub(super) fn import_unfinished(&self) -> bool {
+        let run = self.operations.run.as_ref();
+        run.is_some_and(|run| run.seeded && run.finished.is_none())
+    }
+
+    /// Refuses records an archive takes only from [`Session::append_import_batch`], before
+    /// anything of them is written.
+    pub(super) fn check_archive_append(&self, records: &[Record]) -> Result<(), SessionError> {
+        if self.head.start.is_none() {
+            return Ok(());
+        }
+        let imported = |record: &Record| match record {
+            Record::Input(input) => input.placement == Placement::Imported,
+            Record::RunStart(start) => start.seeded == Some(true),
+            _ => false,
+        };
+        // Opening the writer again and undoing a change say nothing about the import.
+        let writer =
+            |record: &Record| matches!(record, Record::WriterOpened(_) | Record::ChangeAborted(_));
+        let refused = |reason: &str| {
+            SessionError::Fold(format!(
+                "the records can't be added to this archive: {reason}"
+            ))
+        };
+        if records.iter().any(imported) {
+            return Err(refused("only a prepared import appends imported records"));
+        }
+        if self.import_unfinished() && !records.iter().all(writer) {
+            return Err(refused("an import isn't finished"));
+        }
+        Ok(())
     }
 
     async fn put_import_object(&self, name: &str, body: &[u8]) -> Result<(), SessionError> {
@@ -257,14 +421,55 @@ impl<B: SessionBackend> Session<B> {
     }
 
     /// Appends `batch`, synced: the next records of `prepared` (`prepared.records` in order, at
-    /// most [`MAX_BATCH_RECORDS`] at a time). Returns the seq of its first record.
+    /// most [`MAX_BATCH_RECORDS`] at a time). Returns the seq of its first record. An archive
+    /// refuses, with nothing written, any other batch, a change to a prepared record, and an
+    /// import it didn't prepare itself since it was opened.
     pub async fn append_import_batch(
         &mut self,
         prepared: &PreparedImport,
         batch: &[Record],
     ) -> Result<u64, SessionError> {
-        let at = self.append(batch, true).await?;
+        let at = if self.head.start.is_some() {
+            self.append_checked_batch(prepared, batch).await?
+        } else {
+            self.append(batch, true).await?
+        };
         *self.imported.lock().expect("id map cache") = Some(Arc::clone(&prepared.map));
+        Ok(at)
+    }
+
+    /// [`Session::append_import_batch`] in an archive.
+    async fn append_checked_batch(
+        &mut self,
+        prepared: &PreparedImport,
+        batch: &[Record],
+    ) -> Result<u64, SessionError> {
+        if self.poisoned {
+            return Err(SessionError::Poisoned);
+        }
+        let Some(import) = self.checked_import.as_ref().filter(|import| {
+            prepared
+                .checked
+                .as_ref()
+                .is_some_and(|checked| Arc::ptr_eq(checked, &import.records))
+        }) else {
+            return Err(refused("this session didn't prepare it last"));
+        };
+        let from = import.written;
+        let to = from + batch.len();
+        if batch.is_empty()
+            || self.next_seq() != import.first + from as u64
+            || import.records.get(from..to) != Some(batch)
+        {
+            return Err(refused("the batch isn't its next records"));
+        }
+        let records = Arc::clone(&import.records);
+        let at = self
+            .append_from(AppendSource::Import, &records[from..to], true)
+            .await?;
+        if let Some(import) = self.checked_import.as_mut() {
+            import.written = to;
+        }
         Ok(at)
     }
 
@@ -432,7 +637,14 @@ impl<B: SessionBackend> Session<B> {
             return Ok(cached);
         }
         self.storage_read()?;
-        let name = self.id_map_name(&pointer);
+        let map = Arc::new(self.read_id_map(&pointer).await?);
+        *self.imported.lock().expect("id map cache") = Some(map.clone());
+        Ok(Some(map))
+    }
+
+    /// The id map `ids` points at, read from its object.
+    async fn read_id_map(&self, ids: &ImportedIds) -> Result<ImportedIdMap, SessionError> {
+        let name = self.id_map_name(ids);
         let damaged = |reason: &str| SessionError::ImportedIdsDamaged(format!("{name}: {reason}"));
         let bytes = self.read_import_object(&name).await?;
         let map = ImportedIdMap::decode(&bytes)
@@ -440,9 +652,7 @@ impl<B: SessionBackend> Session<B> {
         if map.ids.windows(2).any(|pair| pair[0].mid >= pair[1].mid) {
             return Err(damaged("not sorted by id"));
         }
-        let map = Arc::new(map);
-        *self.imported.lock().expect("id map cache") = Some(map.clone());
-        Ok(Some(map))
+        Ok(map)
     }
 
     /// On a session an import moved in, the entry the move's first view cuts through

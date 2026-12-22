@@ -428,7 +428,7 @@ impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
         let mut memo = self.take_pages();
         let found = range
             .search_numbering(
-                number,
+                Some(number),
                 |entry| {
                     let decided = overlay
                         .as_ref()
@@ -439,6 +439,7 @@ impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
                     }
                 },
                 &mut memo,
+                self.part.through.ordinal.saturating_add(1),
             )
             .await?;
         self.keep_pages(memo);

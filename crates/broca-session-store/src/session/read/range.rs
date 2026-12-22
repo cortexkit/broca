@@ -357,26 +357,38 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
         Ok(entries)
     }
 
-    /// The last sealed entry before the window whose numbering base, as `base` reads it, is below
-    /// `tag` (see [`Session::tagged_entry`]). Directory pages are read through `memo`.
+    /// The last sealed entry before ordinal `end`, which is no higher than the window's first,
+    /// whose numbering base, as `base` reads it, is below `tag`, or that has a base at all when
+    /// `tag` is `None` (see [`Session::tagged_entry`]). Directory pages are read through `memo`.
+    ///
+    /// In an archive session any entry may lack a base of the runner's, so a block may hold
+    /// none. Such a block doesn't tell on which side the entry is. The search then reads the
+    /// blocks after it one by one, up to one that holds a base; if there is none, the entry is
+    /// before the first of these blocks. It never reads a block twice, but in an archive whose
+    /// entries have no such base at all it reads half of the blocks or more.
     pub(in crate::session) async fn search_numbering(
         &self,
-        tag: u64,
+        tag: Option<u64>,
         base: impl Fn(&StoredEntry) -> Option<u64>,
         memo: &mut PageMemo,
+        end: u64,
     ) -> Result<Option<StoredEntry>, SessionError> {
-        let below = |entry: &StoredEntry| base(entry).is_some_and(|base| base < tag);
+        let below =
+            |entry: &StoredEntry| base(entry).is_some_and(|base| tag.is_none_or(|tag| base < tag));
         let key = self.place.key.frame_key();
         let pages = self.pages(&key);
         let start = self.place.head.first_ordinal();
-        let (mut low, mut high) = (start, self.window.saturating_sub(1));
+        let (mut low, mut high) = (start, end.saturating_sub(1));
         // The last entry below `tag` in the sealed segments searched so far, all before `low`.
         let mut found = None;
+        // While the search passes over blocks without a base: the first ordinal of the first
+        // of them, and the ordinal after the last one read.
+        let mut blank: Option<(u64, u64)> = None;
         while low <= high {
             if let Some(session) = self.session {
                 session.storage_read()?;
             }
-            let middle = low + (high - low) / 2;
+            let middle = blank.map_or(low + (high - low) / 2, |(_, next)| next);
             let damaged =
                 || SessionError::Fold(format!("no sealed segment places message {middle}"));
             let segment = pages
@@ -387,15 +399,18 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
             let (first, last, entries) = self.block_entries_at(&segment, middle, &key).await?;
             let numbered: Vec<&StoredEntry> = entries
                 .iter()
-                .filter(|entry| entry.ordinal < self.window && base(entry).is_some())
+                .filter(|entry| entry.ordinal < end && base(entry).is_some())
                 .collect();
+            let passed = blank.take();
+            let first_blank = passed.map_or(first, |(from, _)| from);
             match (numbered.first(), numbered.last()) {
-                // The segment's first base is already at or past `tag`: look before it.
+                // The segment's first base is already at or past `tag`: look before it, and
+                // before the blocks without a base that led here.
                 (Some(earliest), _) if !below(earliest) => {
-                    if first <= start {
+                    if first_blank <= start {
                         break;
                     }
-                    high = first - 1;
+                    high = first_blank - 1;
                 }
                 // Its last base is below `tag`: the entry is its last, or one after it.
                 (_, Some(latest)) if below(latest) => {
@@ -410,8 +425,17 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
                         .find(|entry| below(entry))
                         .cloned());
                 }
-                // A segment whose entries have no facts numbers nothing.
-                _ => low = last + 1,
+                // Outside an archive the entries without a base are the oldest ones, imported or
+                // written before the field, so every entry that has one is after them.
+                _ if self.place.head.start.is_none() => low = last + 1,
+                // No block up to `high` holds a base: only those before can.
+                _ if last >= high => {
+                    if first_blank <= start {
+                        break;
+                    }
+                    high = first_blank - 1;
+                }
+                _ => blank = Some((first_blank, last + 1)),
             }
         }
         Ok(found)

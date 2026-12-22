@@ -77,9 +77,10 @@ crate::message! {
 }
 
 crate::message! {
-    /// What a committed change stopped naming: the log it replaced and the directory pages it
-    /// rewrote. They're deleted once `unreferenced_at_ms` is a grace period old, so a reader that
-    /// read the head just before the commit can finish reading them first.
+    /// What a committed change stopped naming: the log it replaced, the directory pages it
+    /// rewrote, and in an archive the id maps later imports replaced. They're deleted once
+    /// `unreferenced_at_ms` is a grace period old, so a reader that read the head just before the
+    /// commit can finish reading them first.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct PendingDeletion {
         1 req change: Id128,
@@ -238,6 +239,16 @@ impl Head {
     /// The ordinal of the session's first message: 1 unless the head names another.
     pub(crate) fn first_ordinal(&self) -> u64 {
         self.start.map_or(1, |start| start.first_ordinal)
+    }
+
+    /// Whether the rows an import writes into the session may carry `EntryFacts::imported_display`:
+    /// only an archive's may, whose head has both the start and the feature.
+    pub(crate) fn takes_imported_displays(&self) -> bool {
+        self.start.is_some()
+            && self
+                .features
+                .iter()
+                .any(|name| name == SEALED_IMPORT_FEATURE)
     }
 
     /// The start and the feature are written together, so a head with only one of them wasn't

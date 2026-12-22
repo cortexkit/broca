@@ -331,7 +331,8 @@ pub(super) fn start(run: &str, seeded: bool) -> Record {
         context_limit: None,
         service_tier: None,
         route_decision_id: None,
-        compaction_plan_version: None,
+        // An archive takes no import without one.
+        compaction_plan_version: seeded.then_some(5),
         auth_selection: None,
         run_choices: None,
         origin: None,

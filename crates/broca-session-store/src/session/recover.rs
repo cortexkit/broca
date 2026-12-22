@@ -57,7 +57,7 @@ use crate::head::{self, PendingDeletion, Residence, SessionTriple};
 use crate::idindex::{self, OpenIds};
 use crate::keys::{random_id, DeploymentKey};
 use crate::log::{ChainBase, LogEncoder};
-use crate::placement::{entry_facts, lifetime_tag_high, runner_notice};
+use crate::placement::{entry_facts, lifetime_tag_high, raise_tag_high, runner_notice};
 use crate::record::{
     CallOutcome, ChangeAborted, ChangeIntent, ChangeKind, Input, Placement, Record, RecoveryCut,
     RunEnd, SendEnded, Stream, ToolOutcome, ToolReply, WriterOpened,
@@ -300,7 +300,8 @@ impl<B: SessionBackend> Session<B> {
                 }
             }
         };
-        let checkpoint = Checkpoint::decode(&body).map_err(SessionError::Checkpoint)?;
+        let checkpoint =
+            super::stored::decode_checkpoint(&head, &body).map_err(SessionError::Checkpoint)?;
         let first_damage = debris.at();
         // The media fold continues from the damaged log's checkpoint over the records the
         // recovery keeps, as a load would; the recovery's cut leaves no saved index.
@@ -642,6 +643,7 @@ impl<B: SessionBackend> Session<B> {
             open_ids: OpenIds::new(idindex::hash_key(&key)),
             window: OpenLogIndex::from_checkpoint(activity_ms, intent_seq + 1),
             imported: Default::default(),
+            checked_import: None,
             enrollment: Default::default(),
             sealed_entries: Default::default(),
             observer: None,
@@ -694,6 +696,7 @@ impl<B: SessionBackend> Session<B> {
                 .checkpoint(&checkpoint_body)?
                 .into_written(&mut encoder);
             let mut conversation = checkpoint.conversation.clone();
+            let mut numbered = settled.clone();
             let mut window = OpenLogIndex::from_checkpoint(activity_ms, intent_seq + 1);
             let mut batch_start = 0;
             while batch_start < transcript.len() {
@@ -710,6 +713,7 @@ impl<B: SessionBackend> Session<B> {
                     conversation
                         .apply_at(Some(*seq), record)
                         .map_err(fold_error)?;
+                    raise_tag_high(&conversation, &mut numbered, record);
                     window.note(*seq, record);
                 }
                 out.extend(encoder.copy_batch(&kept)?.into_written(&mut encoder));
@@ -721,8 +725,8 @@ impl<B: SessionBackend> Session<B> {
             let first = encoder.next_seq();
             let prefix = session.message_id_prefix();
             let on_contract = settled.on_contract();
-            let tag_base = if loss_aware && on_contract {
-                lifetime_tag_high(&conversation, &settled).map_err(SessionError::Fold)?
+            let tag_base = if conversation.session.archive || (loss_aware && on_contract) {
+                lifetime_tag_high(&conversation, &numbered).map_err(SessionError::Fold)?
             } else {
                 0
             };

@@ -19,11 +19,10 @@ cipher_tests!(
     the_last_ordinal_is_accepted_and_the_one_after_it_refused,
     an_import_that_breaks_a_rule_is_refused_with_nothing_written,
     an_import_waits_for_an_open_tool_turn,
-    an_import_with_a_display_stays_refused,
     a_session_from_another_constructor_takes_what_an_archive_refuses,
 );
 
-fn start(run: &str) -> Record {
+pub(super) fn start(run: &str) -> Record {
     Record::RunStart(Box::new(RunStart {
         named_speaker: None,
         kept_notice: None,
@@ -45,7 +44,7 @@ fn start(run: &str) -> Record {
         context_limit: None,
         service_tier: None,
         route_decision_id: None,
-        compaction_plan_version: None,
+        compaction_plan_version: Some(5),
         auth_selection: None,
         run_choices: None,
         origin: None,
@@ -62,7 +61,7 @@ fn start(run: &str) -> Record {
     }))
 }
 
-fn end(run: &str) -> Record {
+pub(super) fn end(run: &str) -> Record {
     Record::RunEnd(RunEnd {
         run_id: run.into(),
         reason: RunFinishReason::Completed,
@@ -74,7 +73,7 @@ fn end(run: &str) -> Record {
     })
 }
 
-fn receipt() -> ImportReceipt {
+pub(super) fn receipt() -> ImportReceipt {
     ImportReceipt {
         import_id: "archive-import".into(),
         digest: "d".into(),
@@ -86,7 +85,7 @@ fn receipt() -> ImportReceipt {
     }
 }
 
-fn result(id: &str, output: &str) -> ContentBlock {
+pub(super) fn result(id: &str, output: &str) -> ContentBlock {
     serde_json::from_value(serde_json::json!({
         "type": "tool_result", "tool_call_id": id,
         "output": {"kind": "text", "text": output}, "is_error": false
@@ -103,19 +102,24 @@ fn image(bytes: &[u8]) -> MediaRef {
 }
 
 /// How many rows one import holds.
-const ROWS: u64 = 4;
+pub(super) const ROWS: u64 = 4;
+
+/// The last part number before the row at `ordinal`: ten a row, more than any row here takes.
+pub(super) fn tag_base(ordinal: u64) -> u64 {
+    100 + 10 * ((ordinal - 1) % 900)
+}
 
 /// One import: a picture, a tool call, its large result, and an answer. `messages` and `ids`
 /// are what a read has to give back, kept from the source, never read from the store.
 #[derive(Clone)]
-struct Import {
-    records: Vec<Record>,
-    media: Vec<NewInputMedia>,
-    ids: Vec<(String, u64)>,
-    messages: Vec<Message>,
+pub(super) struct Import {
+    pub(super) records: Vec<Record>,
+    pub(super) media: Vec<NewInputMedia>,
+    pub(super) ids: Vec<(String, u64)>,
+    pub(super) messages: Vec<Message>,
 }
 
-fn import(label: &str, first: u64) -> Import {
+pub(super) fn import(label: &str, first: u64) -> Import {
     let picture = format!("{label} picture").into_bytes();
     let messages = vec![
         Message::new(
@@ -143,7 +147,8 @@ fn import(label: &str, first: u64) -> Import {
             pruned: Vec::new(),
             media: Vec::new(),
         }));
-        let Record::EntryFacts(mut facts) = facts(ordinal, mid.clone(), 100, None) else {
+        let facts = facts(ordinal, mid.clone(), tag_base(ordinal), None);
+        let Record::EntryFacts(mut facts) = facts else {
             unreachable!()
         };
         std::sync::Arc::make_mut(&mut facts).native = false;
@@ -176,7 +181,7 @@ impl Import {
 }
 
 /// Appends `import` with `ids` as the session's id map.
-async fn write(
+pub(super) async fn write(
     session: &mut Session<&MemoryBackend>,
     import: &Import,
     ids: Vec<(String, u64)>,
@@ -187,7 +192,7 @@ async fn write(
         .map(|_| ())
 }
 
-fn ids(imports: &[&Import]) -> Vec<(String, u64)> {
+pub(super) fn ids(imports: &[&Import]) -> Vec<(String, u64)> {
     imports
         .iter()
         .flat_map(|import| import.ids.iter().cloned())
@@ -196,7 +201,7 @@ fn ids(imports: &[&Import]) -> Vec<(String, u64)> {
 
 /// The session holds exactly the rows of `imports`, by number, by id, and in the pinned sealed
 /// reader as far as they are sealed.
-async fn reads(session: &Session<&MemoryBackend>, cipher: Cipher, imports: &[&Import]) {
+pub(super) async fn reads(session: &Session<&MemoryBackend>, cipher: Cipher, imports: &[&Import]) {
     let expected: Vec<(&(String, u64), &Message)> = imports
         .iter()
         .flat_map(|import| import.ids.iter().zip(&import.messages))
@@ -272,7 +277,7 @@ fn imports_continue_the_count_and_keep_every_id_across_seals(cipher: Cipher) {
 }
 
 /// `write` refuses with `reason`, and the store and the writer are as they were.
-async fn refused(
+pub(super) async fn refused(
     session: &mut Session<&MemoryBackend>,
     import: &Import,
     ids: Vec<(String, u64)>,
@@ -352,7 +357,7 @@ fn named<'a>(ids: &'a mut [(String, u64)], mid: &str) -> &'a mut (String, u64) {
 }
 
 /// The first import holds 901 to 904 and the second 905 to 908.
-const REFUSALS: [Refusal; 17] = [
+const REFUSALS: [Refusal; 21] = [
     (
         "a source id shaped like a position, on its row and in the map",
         |two, ids| {
@@ -444,6 +449,34 @@ const REFUSALS: [Refusal; 17] = [
         "facts for message 1 don't follow its row",
     ),
     (
+        "a first row below the numbers of the import before it",
+        |two, _| two.facts(0).tag_base = 130,
+        "message 905: tag_base 130 is below 131, a part number given before it",
+    ),
+    (
+        "a later row below the numbers of the row before it",
+        |two, _| two.facts(1).tag_base = 140,
+        "message 906: tag_base 140 is below 141, a part number given before it",
+    ),
+    (
+        "a row that starts over in the runner's numbering",
+        |two, _| {
+            two.facts(0).runner_tag_base = Some(7);
+            two.facts(2).runner_tag_base = Some(6);
+        },
+        "message 907: its runner checkpoint 6 is below 7, reached before it",
+    ),
+    (
+        "a run start without a compaction plan version",
+        |two, _| {
+            let Record::RunStart(start) = &mut two.records[0] else {
+                panic!("an import begins with its run start");
+            };
+            start.compaction_plan_version = None;
+        },
+        "names no compaction plan version",
+    ),
+    (
         "a row without facts",
         |two, _| {
             two.records.remove(4);
@@ -503,26 +536,6 @@ fn an_import_waits_for_an_open_tool_turn(cipher: Cipher) {
         session.append(&turn, true).await.unwrap();
         let one = import("one", 901);
         refused(&mut session, &one, ids(&[&one]), "a tool turn is open").await;
-    });
-}
-
-fn an_import_with_a_display_stays_refused(cipher: Cipher) {
-    block_on(async {
-        let backend = MemoryBackend::default();
-        let mut session = try_create(&backend, cipher, super::START).await.unwrap();
-        let mut one = import("one", 901);
-        let display = broca_protocol::json::Json::from_text(r#"{"completed_at":1}"#).unwrap();
-        one.facts(0).imported_display = Some(Box::new(display));
-        let before = snapshot(&backend).await;
-        assert!(matches!(
-            write(&mut session, &one, ids(&[&one])).await,
-            Err(SessionError::UnsupportedImportedDisplay)
-        ));
-        assert!(matches!(
-            session.append(&one.records, true).await,
-            Err(SessionError::UnsupportedImportedDisplay)
-        ));
-        assert_eq!(snapshot(&backend).await, before);
     });
 }
 

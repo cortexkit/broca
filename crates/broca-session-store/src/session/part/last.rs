@@ -13,11 +13,12 @@ use super::{NoPartRef, PartThrough};
 use crate::backend::SessionBackend;
 use crate::codec::Message as _;
 use crate::directory::{PageMemo, Pages};
+use crate::fold::conversation::SessionFacts;
 use crate::fold::operations::{Enrollment, Operations};
 use crate::record::{ImportedIds, Record};
 use crate::session::enrollment::{covers, read_overlay};
 use crate::session::read::{window_entries, FoldedBlock, SealedConversation, SealedRange};
-use crate::session::stored::Place;
+use crate::session::stored::{session_facts, Place};
 use crate::session::{EnrollmentOverlay, SessionError, StoredEntry};
 
 /// What the session's sealed ledger says about reading its messages.
@@ -29,6 +30,8 @@ pub(super) struct SealedState {
     pub(super) enrolled: Option<Enrollment>,
     /// Where the map of imported message ids is.
     pub(super) imported_ids: Option<ImportedIds>,
+    /// What a fold of the session's records has to know of it.
+    session: SessionFacts,
 }
 
 impl SealedState {
@@ -54,9 +57,12 @@ impl SealedState {
             .as_ref()
             .ok_or(SessionError::CheckpointLost)?;
         let state = Operations::decode(&state.0).map_err(SessionError::Checkpoint)?;
+        // Something was sealed, so the session placed a message.
+        let session = session_facts(place.head, true, &state);
         Ok(Self {
             enrolled: state.enrolled,
             imported_ids: state.imported_ids,
+            session,
         })
     }
 
@@ -66,6 +72,7 @@ impl SealedState {
             self.enrolled
                 .as_ref()
                 .map(|enrolled| enrolled.through_ordinal),
+            self.session,
         )
     }
 

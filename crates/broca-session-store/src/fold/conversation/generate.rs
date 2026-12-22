@@ -75,7 +75,7 @@ fields!(Conversation {
     changes,
     open_sources,
     tool_repetition,
-});
+} runtime { session });
 
 fields!(PersistentDeadline {
     ordinal,

@@ -51,7 +51,8 @@ pub enum FoldError {
     RepetitionCheckpoint(String),
     /// Entry facts for an ordinal the conversation hasn't placed or reserved.
     FactsWithoutEntry(u64),
-    /// Entry facts carry imported display metadata this fold cannot serve.
+    /// Entry facts carry imported display metadata, in a session that isn't an archive or on a
+    /// row a run wrote.
     UnsupportedImportedDisplay,
     /// A seal would keep more runs past the window than their declared cap.
     Bound(&'static str),
@@ -317,6 +318,36 @@ state! {
             reset: "a run starts or ends, or a cut",
             bound: Bound::Capped(broca_protocol::tool_repetition::WINDOW_CAP),
         },
+        /// What the fold knows of its session (see [`SessionFacts`]).
+        pub session: SessionFacts => {
+            owner: "session",
+            reset: "a read from storage",
+            bound: Bound::Fixed,
+        },
+    }
+}
+
+/// What a fold has to know of its session before the first record it folds, and no checkpoint
+/// stores: the head and the checkpoint decide it together. The session store sets both members
+/// at once (`session::stored::session_facts`), and a fold nobody told anything is of a session
+/// that is no archive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionFacts {
+    /// Whether the session is an archive: created at a chosen message number, or holding an
+    /// import whose end was sealed (see `Session::seal_import_end`). An archive keeps the
+    /// highest part number of every message in `Operations::tag_high_water`, folded from
+    /// each message's facts, because a chat goes on after messages whose numbers no window
+    /// and no compaction marker holds.
+    pub archive: bool,
+    /// Whether imported rows may carry `EntryFacts::imported_display`, as the session's head
+    /// says (`Head::takes_imported_displays`). False for a session that only sealed an import's
+    /// end, which is an archive too.
+    pub(crate) imported_displays: bool,
+}
+
+impl crate::held::HeldBytes for SessionFacts {
+    fn heap_bytes(&self) -> usize {
+        0
     }
 }
 
@@ -608,6 +639,7 @@ impl Conversation {
             changes: WindowChanges::default(),
             open_sources: OpenSources::default(),
             tool_repetition: ToolRepetitionState::default(),
+            session: SessionFacts::default(),
         }
     }
 
@@ -665,6 +697,7 @@ impl Conversation {
             changes: WindowChanges::default(),
             open_sources: self.open_sources.clone(),
             tool_repetition: ToolRepetitionState::default(),
+            session: self.session,
         }
     }
 
@@ -1119,7 +1152,9 @@ impl Conversation {
                 }
             }
             Record::EntryFacts(facts) => {
-                if facts.imported_display.is_some() {
+                if facts.imported_display.is_some()
+                    && (!self.session.imported_displays || facts.native || facts.run_id.is_some())
+                {
                     return Err(FoldError::UnsupportedImportedDisplay);
                 }
                 let start = self.window_start();
@@ -1253,6 +1288,7 @@ impl Conversation {
         };
         let mut scratch = Conversation::new(self.appends_in_conversation);
         scratch.joined_through = self.joined_through;
+        scratch.session = self.session;
         scratch.placed = first - 1;
         for record in records {
             scratch.apply(record).map_err(ReadBackError::Fold)?;

@@ -53,7 +53,8 @@ pub enum SessionError {
     InvalidToolRemovalFacts(DecodeError),
     /// Saved admission evidence was attached to the wrong pause. Nothing was published.
     InvalidRoutingAdmission(crate::record::InvalidRoutingAdmission),
-    /// The records carry imported display metadata this store does not support.
+    /// The records carry imported display metadata, which only the prepared import of an archive
+    /// may write.
     UnsupportedImportedDisplay,
     /// The open log is damaged, or acknowledged bytes are missing from it. Nothing was changed.
     Damaged(LogEnd),
@@ -232,7 +233,7 @@ impl Folds {
     }
 }
 
-/// Reads an open log from its `bytes` batch by batch and folds each batch as it is read, so a load
+/// Reads the open log of `head`'s session from its `bytes` batch by batch and folds each batch as it is read, so a load
 /// never holds the whole decoded log: each batch is folded and then dropped, but for what the
 /// session keeps. Returns the log as read, and the folds. A clean log, or one ending in a torn
 /// tail (a write cut short, or zero-filled blocks), opens; debris needs a recovery first, and
@@ -242,6 +243,7 @@ impl Folds {
 /// room in that read's future or its stack frame.
 #[inline(never)]
 fn fold_log(
+    head: &Head,
     bytes: Vec<u8>,
     frame_key: &crate::frame::FrameKey,
     bind: &[u8],
@@ -259,7 +261,7 @@ fn fold_log(
             continue;
         }
         if folds.is_none() {
-            match Checkpoint::decode(reader.checkpoint()) {
+            match stored::decode_checkpoint(head, reader.checkpoint()) {
                 Ok(checkpoint) => folds = Some(Folds::start(checkpoint, hash_key, per_run)),
                 Err(error) => {
                     failed = Some(SessionError::Checkpoint(error));
@@ -296,7 +298,7 @@ fn fold_log(
     let mut folds = match folds {
         Some(folds) => folds,
         None => Folds::start(
-            Checkpoint::decode(&read.checkpoint).map_err(SessionError::Checkpoint)?,
+            stored::decode_checkpoint(head, &read.checkpoint).map_err(SessionError::Checkpoint)?,
             hash_key,
             per_run,
         ),
@@ -330,7 +332,9 @@ pub fn apply(
             conversation.enrolled(operations.enrolled_through());
             conversation
                 .apply_at(Some(seq), record)
-                .map_err(|e| format!("conversation: {e:?}"))
+                .map_err(|e| format!("conversation: {e:?}"))?;
+            crate::placement::raise_tag_high(conversation, operations, record);
+            Ok(())
         }
         Stream::Ledger => {
             operations
@@ -460,6 +464,8 @@ pub struct Session<B: SessionBackend> {
     window: OpenLogIndex,
     /// The import's id map, once read (see `import`).
     imported: import::IdMapCache,
+    /// The import an archive session prepared last (see `import`).
+    checked_import: Option<import::Checked>,
     /// The enrollment's decisions, once read or written (see `enrollment`).
     enrollment: enrollment::OverlayCache,
     /// What the session keeps of its sealed history while it's open (see `entry_by_mid` and
@@ -511,6 +517,15 @@ pub enum Appended<'a> {
     /// A revert replaced the session's history after a cut: records told before may be gone
     /// from the branch the session now holds.
     Replaced,
+}
+
+/// Where an append's records come from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppendSource {
+    /// A caller, or the session's own bookkeeping.
+    Caller,
+    /// The prepared import of an archive, whose records were checked together.
+    Import,
 }
 
 /// The observer of a session's appends: it runs on the writer's task, right after each append
@@ -725,7 +740,7 @@ impl<B: SessionBackend> Session<B> {
         let conversation = stored::starting_conversation(&head);
         let operations = Operations {
             history_version: head.history_version,
-            ..Operations::default()
+            ..stored::starting_operations(&head)
         };
         let checkpoint = Checkpoint {
             covers_through: 0,
@@ -761,6 +776,7 @@ impl<B: SessionBackend> Session<B> {
             open_ids: OpenIds::new(idindex::hash_key(key)),
             window: OpenLogIndex::from_checkpoint(None, next_seq),
             imported: Default::default(),
+            checked_import: None,
             enrollment: Default::default(),
             sealed_entries: Default::default(),
             observer: None,
@@ -971,6 +987,7 @@ impl<B: SessionBackend> Session<B> {
         let bind = log_bind(&head.session_id, &open.change);
         let frame_key = key.frame_key();
         let (read, folds) = fold_log(
+            &head,
             bytes,
             &frame_key,
             &bind,
@@ -1008,6 +1025,7 @@ impl<B: SessionBackend> Session<B> {
             open_ids,
             window,
             imported: Default::default(),
+            checked_import: None,
             enrollment: Default::default(),
             sealed_entries: Default::default(),
             observer: None,
@@ -1113,7 +1131,18 @@ impl<B: SessionBackend> Session<B> {
     /// Folds `records` into the state, then appends them as one batch, synced if `barrier`.
     /// Returns the seq of the first record.
     pub async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
-        let (first, media) = self.append_folding(records, barrier).await?;
+        self.append_from(AppendSource::Caller, records, barrier)
+            .await
+    }
+
+    /// [`Session::append`], for records from `source`.
+    async fn append_from(
+        &mut self,
+        source: AppendSource,
+        records: &[Record],
+        barrier: bool,
+    ) -> Result<u64, SessionError> {
+        let (first, media) = self.append_folding(source, records, barrier).await?;
         self.media.handed(media);
         Ok(first)
     }
@@ -1127,6 +1156,7 @@ impl<B: SessionBackend> Session<B> {
     /// [`Session::append`], returning what the batch's records handed over to the image engine.
     async fn append_folding(
         &mut self,
+        source: AppendSource,
         records: &[Record],
         barrier: bool,
     ) -> Result<(u64, MediaFeed), SessionError> {
@@ -1139,9 +1169,14 @@ impl<B: SessionBackend> Session<B> {
         {
             return Err(SessionError::ChangeOpen);
         }
-        records
-            .iter()
-            .try_for_each(store_features::reject_imported_display)?;
+        if source == AppendSource::Caller {
+            store_features::reject_imported_displays(records)?;
+            self.check_archive_append(records)?;
+        } else {
+            // The head already needs the feature; a store copied to another state root can lack
+            // it there.
+            self.require_record_feature(SEALED_IMPORT_FEATURE).await?;
+        }
         self.fence_routing_admission_records(records).await?;
         if records
             .iter()
@@ -1351,7 +1386,7 @@ impl<B: SessionBackend> Session<B> {
             Ok(crate::frame::FrameRead::Frame { header, body, .. })
                 if header.frame_index == 0 && header.stream == crate::frame::FrameStream::None =>
             {
-                Checkpoint::decode(&body).map_err(SessionError::Checkpoint)
+                stored::decode_checkpoint(&self.head, &body).map_err(SessionError::Checkpoint)
             }
             Ok(_) => Err(SessionError::Fold(
                 "the open log's first frame no longer reads back as its checkpoint".into(),
@@ -1599,6 +1634,8 @@ pub use media::{
     NamedMediaIndex, NamedMedium, NewMedia,
 };
 mod import;
+pub(crate) use import::numbers::highest_after;
+pub use import::numbers::{numbered_part, NumberedPart};
 pub use import::{is_broca_id_form, NewInputMedia, PreparedImport, MAX_BATCH_RECORDS};
 mod media_index;
 pub use crate::fold::media::{
@@ -1645,6 +1682,8 @@ pub mod restore;
 mod archive_tests;
 #[cfg(test)]
 mod budget_tests;
+#[cfg(test)]
+mod part_number_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

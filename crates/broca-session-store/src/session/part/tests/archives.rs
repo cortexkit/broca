@@ -28,6 +28,14 @@ async fn sealed_archive(backend: &MemoryBackend, cipher: Cipher, imports: u64) -
     session.sealed_part().await.unwrap().unwrap()
 }
 
+/// Appends imported rows without the checks an archive makes of an import.
+async fn append_unchecked(session: &mut Session<&MemoryBackend>, records: &[Record]) {
+    session
+        .append_from(crate::session::AppendSource::Import, records, true)
+        .await
+        .unwrap();
+}
+
 /// Seals everything the session holds as `seal_import_end` does, without its checks of what an
 /// import may hold.
 async fn seal_unchecked(session: &mut Session<&MemoryBackend>) {
@@ -246,7 +254,7 @@ fn a_key_on_two_calls_is_never_answered_with_one_of_them(cipher: Cipher) {
                     false,
                 ),
             ];
-            session.append(&records, true).await.unwrap();
+            append_unchecked(&mut session, &records).await;
         }
         seal_unchecked(&mut session).await;
         assert_eq!(filed(&session, "twice", Some(CARRIER)).await.len(), 2);
@@ -288,12 +296,9 @@ fn calls_settled_on_their_own_message_are_a_border(cipher: Cipher) {
             facts(FIRST, source_id(FIRST), TAG_BEFORE, false),
             turn_with(None),
         ];
-        session.append(&records, true).await.unwrap();
+        append_unchecked(&mut session, &records).await;
         let open_call = backend.snapshot();
-        session
-            .append(&[turn_with(Some(Unanswered::NotExecuted))], true)
-            .await
-            .unwrap();
+        append_unchecked(&mut session, &[turn_with(Some(Unanswered::NotExecuted))]).await;
         seal_unchecked(&mut session).await;
         let part = session.sealed_part().await.unwrap().unwrap();
         assert_eq!(part.through.tag_checkpoint, TAG_BEFORE + 2);

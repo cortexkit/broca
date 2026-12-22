@@ -22,14 +22,18 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use broca_protocol::content::Message;
+use broca_protocol::tags::compaction::numbered_parts;
 
 use crate::backend::SessionBackend;
 use crate::directory::Pages;
-use crate::fold::conversation::{Conversation, EntryState, NotHeld};
+use crate::fold::conversation::{Conversation, EntryState, NotHeld, SessionFacts};
 use crate::idindex::{self, IdKind, IndexPages, IndexRoot};
-use crate::record::{Record, Stream};
+use crate::record::{EntryFacts, Record, Stream};
 use crate::segment::SegmentLayout;
 
+use super::import::numbers::{
+    numbered_part, part_numbers, runner_checkpoint, HighMarks, NumberedPart, NumberedRow,
+};
 use super::{EnrollmentOverlay, Session, SessionError};
 
 mod range;
@@ -318,21 +322,25 @@ const READ_TOGETHER: u64 = 64;
 pub struct SealedConversation {
     appends: bool,
     enrolled_through: Option<u64>,
+    session: SessionFacts,
 }
 
 impl SealedConversation {
     /// The rules of a session created with `appends` (see `Conversation::new`) that enrolled in
-    /// the current compaction contract after message `enrolled_through`, if it did.
-    pub(super) fn new(appends: bool, enrolled_through: Option<u64>) -> Self {
+    /// the current compaction contract after message `enrolled_through`, if it did. `session`
+    /// says what a fold has to know of the session besides.
+    pub(super) fn new(appends: bool, enrolled_through: Option<u64>, session: SessionFacts) -> Self {
         Self {
             appends,
             enrolled_through,
+            session,
         }
     }
 
     fn empty(self) -> Conversation {
         let mut conversation = Conversation::new(self.appends);
         conversation.enrolled(self.enrolled_through);
+        conversation.session = self.session;
         conversation
     }
 }
@@ -348,6 +356,7 @@ impl<B: SessionBackend> Session<B> {
         SealedConversation {
             appends: self.conversation.appends_in_conversation,
             enrolled_through: self.operations.enrolled_through(),
+            session: self.conversation.session,
         }
     }
 
@@ -626,16 +635,24 @@ impl<B: SessionBackend> Session<B> {
     /// the rules its run numbered under, which the caller checks. An entry without a base (one
     /// no computed numbering placed, or converted from a session that predates the field) is
     /// taken to number nothing.
+    ///
+    /// An imported entry of an archive session may list its parts' numbers instead. Such an
+    /// entry is given only when it lists `tag`, and [`numbered_part`] then names the block. When
+    /// it doesn't, or says its numbers are unknown, there is no entry for `tag`: every number
+    /// before that entry is at or below its base. An entry that lists a number but has no base
+    /// of the runner's starts at its `EntryFacts::tag_base` here.
+    ///
+    /// [`numbered_part`]: super::numbered_part
     pub async fn tagged_entry(&self, tag: u64) -> Result<Option<StoredEntry>, SessionError> {
-        self.entry_numbering(tag, |facts| facts.runner_tag_base)
-            .await
+        self.entry_numbering(tag, runner_checkpoint).await
     }
 
     /// [`Self::tagged_entry`] under the numbering `session.entries` serves
     /// (`EntryFacts::tag_base`): the entry that numbers `tag` there, if any, is the last one
     /// whose base is below it, found by the same search. Whether its parts reach `tag` is the
-    /// caller's to check, by projecting the entry. A number a message before the session's first
-    /// took is on no entry here, whatever base the first entry was stored with.
+    /// caller's to check, by projecting the entry, unless the entry lists its numbers. A number
+    /// that a message before the session's first took is on no entry here, whatever base the
+    /// first entry was stored with.
     pub async fn compaction_tagged_entry(
         &self,
         tag: u64,
@@ -647,20 +664,76 @@ impl<B: SessionBackend> Session<B> {
             .await
     }
 
-    /// The last entry whose numbering base, as `base` reads it from the entry's facts, is below
-    /// `tag` (see [`Self::tagged_entry`]).
+    /// The entry that may hold part number `tag` under the numbering whose bases `base` reads
+    /// (see [`Self::tagged_entry`]).
     async fn entry_numbering(
         &self,
         tag: u64,
-        base: fn(&crate::record::EntryFacts) -> Option<u64>,
+        base: fn(&EntryFacts) -> Option<u64>,
     ) -> Result<Option<StoredEntry>, SessionError> {
+        let selected = self.last_entry_from(base, Some(tag), u64::MAX).await?;
+        Ok(selected.filter(|entry| {
+            entry
+                .state
+                .facts
+                .as_ref()
+                .is_some_and(|facts| numbered_part(facts, tag) != NumberedPart::Nothing)
+        }))
+    }
+
+    /// How far the part numbers of the rows already placed, sealed or open, have come: what the
+    /// first row of a later import continues from.
+    pub(super) async fn placed_high_marks(&self) -> Result<HighMarks, SessionError> {
+        let open = u64::from(self.conversation.open_entry().is_some());
+        let next = self.conversation.placed + open + 1;
+        self.high_marks_before(next).await
+    }
+
+    /// How far the part numbers of the rows before the message with ordinal `before` have come.
+    /// Reads the last of them, and the last one the runner's numbering places.
+    pub(super) async fn high_marks_before(&self, before: u64) -> Result<HighMarks, SessionError> {
+        let tag_before = self.head.start.map_or(0, |start| start.tag_before);
+        let last = before - 1;
+        let entries = self.entries(last, 1).await?;
+        let last = entries.into_iter().find(|entry| entry.ordinal == last);
+        let last = last.and_then(|entry| Some((entry.state.facts?, entry.message)));
+        let Some((facts, message)) = last else {
+            return Ok(HighMarks::before_the_first_row(tag_before));
+        };
+        let checkpointed = self
+            .last_entry_from(runner_checkpoint, None, before)
+            .await?;
+        let checkpointed = checkpointed.and_then(|entry| Some((entry.state.facts?, entry.message)));
+        let numbers = part_numbers(&facts);
+        let last = NumberedRow::new(&facts, &numbers, || numbered_parts(&message));
+        let numbers = checkpointed.as_ref().map(|(facts, _)| part_numbers(facts));
+        let checkpointed =
+            checkpointed
+                .as_ref()
+                .zip(numbers.as_ref())
+                .map(|((facts, message), numbers)| {
+                    NumberedRow::new(facts, numbers, || numbered_parts(message))
+                });
+        Ok(HighMarks::after(tag_before, &last, checkpointed.as_ref()))
+    }
+
+    /// The last entry whose numbering base, as `base` reads it from the entry's facts, is below
+    /// `tag`, or the last one with a base at all when `tag` is `None` (see
+    /// [`Self::tagged_entry`]). Only entries before the ordinal `before`, at least 1, count.
+    async fn last_entry_from(
+        &self,
+        base: fn(&EntryFacts) -> Option<u64>,
+        tag: Option<u64>,
+        before: u64,
+    ) -> Result<Option<StoredEntry>, SessionError> {
+        let is_below = |base: u64| tag.is_none_or(|tag| base < tag);
         let below = |entry: &StoredEntry| {
             entry
                 .state
                 .facts
                 .as_ref()
                 .and_then(|facts| base(facts))
-                .is_some_and(|base| base < tag)
+                .is_some_and(is_below)
         };
         if let Some((ordinal, message, state)) = self.conversation.open_entry() {
             let held = StoredEntry {
@@ -670,27 +743,29 @@ impl<B: SessionBackend> Session<B> {
                 state: state.clone(),
                 open: true,
             };
-            if below(&held) {
+            if ordinal < before && below(&held) {
                 return Ok(Some(held));
             }
         }
         let window = self.conversation.window_start();
-        for ordinal in (window..=self.conversation.placed).rev() {
+        for ordinal in (window..=self.conversation.placed.min(before - 1)).rev() {
             let base = self
                 .conversation
                 .window_entry(ordinal)
                 .and_then(|(_, state)| state.facts.as_ref())
                 .and_then(|facts| base(facts));
-            if base.is_some_and(|base| base < tag) {
+            if base.is_some_and(is_below) {
                 return Ok(self.window_entries_whole(ordinal, 1).await?.pop());
             }
         }
         let mut memo = self.take_pages();
+        let sealed = window.min(before);
         let searched = SealedRange::folded(self)
             .search_numbering(
                 tag,
                 |entry| entry.state.facts.as_ref().and_then(|facts| base(facts)),
                 &mut memo,
+                sealed,
             )
             .await;
         self.keep_pages(memo);

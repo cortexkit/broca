@@ -312,7 +312,8 @@ impl<B: SessionBackend> Session<B> {
         let segment =
             Segment::open(&bytes, &key, entry.object.as_bytes()).map_err(SessionError::Segment)?;
         let leading = segment.index.leading.as_ref().ok_or_else(damaged)?;
-        let before = Conversation::decode(&leading.0).map_err(SessionError::Checkpoint)?;
+        let mut before = Conversation::decode(&leading.0).map_err(SessionError::Checkpoint)?;
+        before.session = self.conversation.session;
         let mut records = Vec::new();
         for position in 0..segment.index.blocks.len() {
             records.extend(
