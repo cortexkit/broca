@@ -582,9 +582,9 @@ fn an_undelivered_run_is_kept_until_a_later_run_starts_or_ends() {
         error: error.clone(),
         at_ms: 7,
     };
-    assert_eq!(undelivered.undelivered.as_ref(), Some(&expected));
+    assert_eq!(undelivered.undelivered.as_deref(), Some(&expected));
     let decoded = Operations::decode(&undelivered.encode()).unwrap();
-    assert_eq!(decoded.undelivered, Some(expected));
+    assert_eq!(decoded.undelivered.as_deref(), Some(&expected));
 
     let refused = fold(&[start(), ended("r"), retraction(false)]).unwrap();
     assert_eq!(refused.undelivered, None);
