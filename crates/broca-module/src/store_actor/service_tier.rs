@@ -86,11 +86,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if let Some(config) = &latest {
             crate::actor::inherit_frozen_parameters(&mut effective, config);
         }
-        let fixed = latest.as_ref().filter(|_| joining).and_then(|config| {
-            ServiceTier::parse(broca_protocol::frozen_service_tier(
-                &config.frozen_render_config,
-            ))
-        });
+        let fixed = latest
+            .as_ref()
+            .filter(|_| joining)
+            .map(|config| {
+                ServiceTier::parse(broca_protocol::frozen_service_tier(
+                    &config.frozen_render_config,
+                ))
+                .ok_or_else(|| SendOutcome::Error(super::READ_RUN_FAILED.into()))
+            })
+            .transpose()?;
         let model = head_selection::PlanModel::new(
             &effective.model.provider_module_id,
             &effective.model.model_id,

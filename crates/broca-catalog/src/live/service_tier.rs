@@ -132,6 +132,8 @@ fn apply_queued_service_tier(
 /// own needs `base_wire_model_id`, the model id it would send without that mode; with none the
 /// level cannot be reproduced and this refuses rather than guessing the id. A refusal-fallback
 /// config is stepped down the same way, so no request of the run keeps the faster bytes.
+/// A render with an explicit logical applied level can only confirm that same known level here:
+/// changing it would require updating its stored applied level along with its provider bytes.
 /// Returns whether anything changed.
 pub fn apply_approved_service_tier(
     frozen: &mut FrozenRenderConfig,
@@ -140,13 +142,23 @@ pub fn apply_approved_service_tier(
     provider_id: &str,
     model_id: &str,
 ) -> Result<bool, String> {
+    if let Some(recognized) = frozen.service_tier_applied {
+        let stored = recognized.as_str();
+        return if broca_protocol::LogicalServiceTier::parse(level) == Some(recognized) {
+            Ok(false)
+        } else {
+            Err(format!(
+                "the approved service level {level:?} does not match the run's frozen level {stored:?}"
+            ))
+        };
+    }
+    let applied = serde_json::to_value(&*frozen).map_err(|error| error.to_string())?;
     let rank = |level: &str| match level {
         "standard" => Some(0),
         "fast" => Some(1),
         "ultrafast" => Some(2),
         _ => None,
     };
-    let applied = serde_json::to_value(&*frozen).map_err(|error| error.to_string())?;
     let (Some(approved), Some(frozen_rank)) = (
         rank(level),
         rank(broca_protocol::frozen_service_tier(&applied)),

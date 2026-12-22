@@ -1934,7 +1934,10 @@ fn frozen_render_config(
     serde_json::from_value(config.frozen_render_config.clone()).ok()
 }
 
-fn frozen_abstract_routing_tier(config: &broca_records::record::RunConfig) -> Option<&'static str> {
+fn frozen_abstract_routing_tier(config: &broca_records::record::RunConfig) -> Option<&str> {
+    if let Some(level) = broca_protocol::frozen_applied_service_tier(&config.frozen_render_config) {
+        return Some(level);
+    }
     // Legacy runs were admitted without an abstract routing tier; keep that request tierless.
     if config.service_tier.is_some() {
         return None;

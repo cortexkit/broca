@@ -101,6 +101,10 @@ pub const ROUTING_ADMISSION_FEATURE: &str = "record-fields/v13";
 /// tell who is allowed to send or which plan a send must use without a run start.
 pub const SESSION_ADOPTED_FEATURE: &str = "record-fields/v14";
 
+/// A frozen render can distinguish its original service level from the applied level.
+/// An older reader can mistake either for a different level when inferring it from wire bytes.
+pub const LOGICAL_SERVICE_TIER_FEATURE: &str = "record-fields/v15";
+
 /// Feature names this build accepts from session logs, store cuts and session moves.
 pub const KNOWN_FEATURES: &[&str] = &[
     RECORD_FIELDS_FEATURE_V1,
@@ -117,6 +121,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     TOOL_REMOVALS_FEATURE,
     ROUTING_ADMISSION_FEATURE,
     SESSION_ADOPTED_FEATURE,
+    LOGICAL_SERVICE_TIER_FEATURE,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];

@@ -69,7 +69,7 @@ fn module_or_broca(principal: Option<&broca_protocol::BindPrincipal>) -> String 
 /// and decoded once while it waits rather than at every boundary; one whose entry changes is read
 /// again, and one that leaves the queue is forgotten.
 pub(super) struct OrderedSendsRead {
-    tier: &'static str,
+    tier: Box<str>,
     entries: std::collections::HashMap<
         String,
         (
@@ -82,7 +82,7 @@ pub(super) struct OrderedSendsRead {
 impl OrderedSendsRead {
     pub(super) fn for_run(admission: &Admission) -> Self {
         Self {
-            tier: broca_protocol::frozen_service_tier(&admission.render_config),
+            tier: broca_protocol::frozen_service_tier(&admission.render_config).into(),
             entries: Default::default(),
         }
     }
@@ -119,7 +119,7 @@ pub(super) async fn ordered_sends<W: Writer>(
             continue;
         }
         let records = writer.send_records(&id).await?;
-        match ordered_send(&id, &records, read.tier)? {
+        match ordered_send(&id, &records, &read.tier)? {
             Ok(send) => {
                 let send = Arc::new(send);
                 read.entries

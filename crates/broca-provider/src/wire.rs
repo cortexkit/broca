@@ -289,8 +289,15 @@ pub struct FrozenRenderConfig {
     /// and reported as a refusal of this tier. `None` (no tier requested) is omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     // Keep this closed legacy decoder until recorded flex/default/priority bundles no longer
-    // need to resume. Abstract levels are retained separately as open frozen request bytes.
+    // need to resume. The logical levels below are independent of provider spellings.
     pub service_tier_request: Option<crate::service_tier::ServiceTierRequest>,
+    /// Original selection before account routing. A change of account never rewrites it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier_requested: Option<broca_protocol::LogicalServiceTier>,
+    /// The level approved for this request. A provider's `priority` can mean either Fast
+    /// or Priority, so the provider bytes alone cannot recover this value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier_applied: Option<broca_protocol::LogicalServiceTier>,
     /// Legacy DeepSeek flag, retained only to reproduce pre-policy frozen blobs on resume.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reasoning_content_required: bool,
