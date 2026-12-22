@@ -1,6 +1,7 @@
 //! Completed-step usage, generation timing and normalized provider finish reasons.
 
 use broca_protocol::Usage;
+use broca_records::record::AttemptServiceTierEvidence;
 
 pub use generation::StepServed;
 
@@ -17,6 +18,8 @@ pub struct RunUsageSteps {
     tier_usage: cortexkit_role_llm_runner::service_tier::RunServiceTierUsage,
     tier_reported: bool,
     final_tier_report: Option<String>,
+    logical_tiers: bool,
+    tier_responses: [Option<(generation::AttemptTiming, AttemptServiceTierEvidence)>; 2],
 }
 
 impl RunUsageSteps {
@@ -26,8 +29,12 @@ impl RunUsageSteps {
         usage: &mut broca_protocol::usage::RunUsage,
         frozen_render_config: &serde_json::Value,
     ) {
-        let level = broca_protocol::frozen_service_tier(frozen_render_config);
-        usage.service_tier_applied = (level != "standard").then(|| level.to_owned());
+        self.logical_tiers =
+            broca_protocol::frozen_applied_service_tier(frozen_render_config).is_some();
+        if !self.logical_tiers {
+            let level = broca_protocol::frozen_service_tier(frozen_render_config);
+            usage.service_tier_applied = (level != "standard").then(|| level.to_owned());
+        }
         self.tier_reported = matches!(
             frozen_render_config
                 .get("family_id")
@@ -47,6 +54,7 @@ impl RunUsageSteps {
     pub fn boundary(&mut self) {
         self.final_attempt = None;
         self.final_tier_report = None;
+        self.tier_responses = [None, None];
     }
 
     /// One of the run's HTTP attempts finished: its step, its send and content stamps, and the
@@ -68,11 +76,33 @@ impl RunUsageSteps {
             first: first_content_at_ms,
             last: last_content_at_ms,
         });
-        self.final_tier_report = if self.tier_reported {
+        self.final_tier_report = if !self.logical_tiers && self.tier_reported {
             served_tier.map(abstract_served_tier)
         } else {
             None
         };
+    }
+
+    /// Record the tier evidence of the attempt just supplied to `attempt`. Only a reply-producing
+    /// attempt can contribute a report to the step, but any actual send can establish applied.
+    pub fn logical_attempt(
+        &mut self,
+        usage: &mut broca_protocol::usage::RunUsage,
+        evidence: AttemptServiceTierEvidence,
+        fallback: bool,
+        produced_reply: bool,
+    ) {
+        if !self.logical_tiers {
+            return;
+        }
+        if let Some(applied) = &evidence.tiers.applied {
+            usage.service_tier_applied = (applied != "standard").then(|| applied.clone());
+        }
+        if produced_reply {
+            if let Some(timing) = self.final_attempt.clone() {
+                self.tier_responses[usize::from(fallback)] = Some((timing, evidence));
+            }
+        }
     }
 
     /// One of the run's steps ended: finished (`served`) or refused (`None`). `by_model` is its
@@ -85,9 +115,20 @@ impl RunUsageSteps {
         by_model: Option<&[ModelShare<'_>]>,
     ) {
         let mut step = cortexkit_role_llm_runner::service_tier::ServiceTierUsage::default();
-        step.service_tier_applied
-            .clone_from(&usage.service_tier_applied);
-        if self.tier_reported {
+        let response = if self.logical_tiers {
+            served.and_then(|step| {
+                self.tier_responses[usize::from(step.refusal_fallback)]
+                    .take()
+                    .filter(|(timing, _)| timing.step_id == step.step_id)
+            })
+        } else {
+            None
+        };
+        if self.logical_tiers {
+            step.service_tier_served = response
+                .as_ref()
+                .and_then(|(_, evidence)| evidence.tiers.served.clone());
+        } else if self.tier_reported {
             if let Some(served) = served {
                 step.service_tier_served = served
                     .speed_used
@@ -99,19 +140,29 @@ impl RunUsageSteps {
                 step.service_tier_served = self.final_tier_report.take();
             }
         }
+        // The shared accumulator folds only served observations here. Applied is a separate,
+        // open record string: a reader must not reject an unfamiliar value or turn it into Standard.
         self.tier_usage
             .record_step(&step)
-            .expect("applied tier is a known non-standard level or absent");
+            .expect("a served-only observation has no applied tier to validate");
         usage.service_tier_served = self.tier_usage.usage().service_tier_served;
         self.final_tier_report = None;
+        self.tier_responses = [None, None];
         // A refused call was billed, so it counts as a call of the model that refused.
         if let Some(by_model) = by_model {
-            generation::record(
-                &mut usage.generation,
-                self.final_attempt.take(),
-                served,
-                by_model,
-            );
+            let timing = self.final_attempt.take();
+            if self.logical_tiers {
+                if let Some((timing, evidence)) = response {
+                    let served = served.map(|step| StepServed {
+                        service_tier_used: evidence.raw_reported.as_deref(),
+                        speed_used: evidence.speed.as_deref(),
+                        ..step
+                    });
+                    generation::record(&mut usage.generation, Some(timing), served, by_model);
+                }
+            } else {
+                generation::record(&mut usage.generation, timing, served, by_model);
+            }
             for (provider, model, variant, step) in by_model {
                 let run_split = extend_cache_write_split(
                     usage
@@ -276,6 +327,9 @@ fn abstract_served_tier(tier: &str) -> String {
 
 mod generation;
 pub use generation::content_timing_intervals;
+
+#[cfg(test)]
+mod logical_tier_tests;
 
 pub fn reported_step_usage(usage: &Usage) -> cortexkit_role_llm_runner::usage::StepUsage {
     let mut step = cortexkit_role_llm_runner::usage::StepUsage::unreported();

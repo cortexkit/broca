@@ -5,6 +5,7 @@
 use broca_protocol::request::SubmissionRequest;
 use broca_session_loop::writer::Writer as _;
 use broca_session_store::backend::SessionBackend;
+use cortexkit_role_llm_runner::service_tier::{ServiceTier, TierProblem};
 
 use super::StoreActor;
 use crate::actor::SendOutcome;
@@ -17,7 +18,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         manifest: Option<&broca_records::record::PlanManifest>,
         may_join: bool,
     ) -> Result<Option<String>, SendOutcome> {
-        use cortexkit_role_llm_runner::{head_selection, service_tier::ServiceTier};
+        use cortexkit_role_llm_runner::head_selection;
         let operations = self.session.operations();
         // The session's choice of next-run model, as the send's model inheritance reads it: a
         // first send's from the plan it fetched, a later one's from the session.
@@ -82,15 +83,40 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } else {
             None
         };
+        if let Some(running) = latest.as_ref().filter(|_| joining).and_then(|config| {
+            broca_protocol::frozen_applied_service_tier(&config.frozen_render_config)
+        }) {
+            // A join does not admit a new model call. An already admitted tier does not
+            // require a new capability or quote check to accept another message.
+            let requested = request
+                .service_tier_level
+                .as_deref()
+                .and_then(ServiceTier::parse);
+            return check_logical_join(requested, running)
+                .map(|tier| Some(tier.as_str().to_owned()))
+                .map_err(|problem| SendOutcome::ServiceTierInvalid {
+                    reason: problem.reason(),
+                    message: if problem == TierProblem::RunTierFixed {
+                        format!("The running model call has a fixed {running} service tier. Omit the service tier to join it.")
+                    } else {
+                        "broca does not recognize the running service tier. Start a new run to choose a supported tier.".into()
+                    },
+                });
+        }
         let mut effective = request.clone();
         if let Some(config) = &latest {
             crate::actor::inherit_frozen_parameters(&mut effective, config);
         }
-        let fixed = latest.as_ref().filter(|_| joining).and_then(|config| {
-            ServiceTier::parse(broca_protocol::frozen_service_tier(
-                &config.frozen_render_config,
-            ))
-        });
+        let fixed = latest
+            .as_ref()
+            .filter(|_| joining)
+            .map(|config| {
+                ServiceTier::parse(broca_protocol::frozen_service_tier(
+                    &config.frozen_render_config,
+                ))
+                .ok_or_else(|| SendOutcome::Error(super::READ_RUN_FAILED.into()))
+            })
+            .transpose()?;
         let model = head_selection::PlanModel::new(
             &effective.model.provider_module_id,
             &effective.model.model_id,
@@ -141,3 +167,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Ok(())
     }
 }
+
+fn check_logical_join(
+    requested: Option<ServiceTier>,
+    running: &str,
+) -> Result<ServiceTier, TierProblem> {
+    let running = ServiceTier::parse(running).ok_or(TierProblem::UnsupportedTier)?;
+    if requested.is_some_and(|requested| requested != running) {
+        return Err(TierProblem::RunTierFixed);
+    }
+    Ok(running)
+}
+
+#[cfg(test)]
+mod tests;

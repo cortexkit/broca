@@ -4762,10 +4762,23 @@ fn media_preflight_error(error: broca_core::RunError) -> ServeError {
             code: "media_unsupported",
             message,
         },
-        broca_core::RunError::Transient(message) => ServeError::Transient(message),
+        broca_core::RunError::Transient(message)
+        | broca_core::RunError::VaultReloadRefused(message) => ServeError::Transient(message),
         error => ServeError::InvalidParams {
             field: "content".into(),
             message: error.to_string(),
         },
     }
+}
+
+#[cfg(test)]
+#[test]
+fn vault_reload_refusal_matches_transient_for_media_preflight() {
+    use broca_core::RunError;
+
+    let text = "vault credential lookup failed";
+    let transient = media_preflight_error(RunError::Transient(text.into()));
+    let reload = media_preflight_error(RunError::VaultReloadRefused(text.into()));
+    assert!(matches!(&reload, ServeError::Transient(message) if message == text));
+    assert_eq!(reload.to_string(), transient.to_string());
 }

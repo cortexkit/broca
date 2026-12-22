@@ -135,6 +135,7 @@ fn finished(seq: u64) -> BillingRecord {
 
 fn attempt(seq: u64, outcome: &str, answered: bool) -> AttemptEvidence {
     AttemptEvidence {
+        service_tiers: None,
         seq,
         step_id: 1,
         attempt: 1,

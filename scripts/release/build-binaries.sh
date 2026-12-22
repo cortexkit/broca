@@ -4,6 +4,25 @@
 # that only tests turn on, and a shipped binary must build without them.
 set -euo pipefail
 : "${TARGET:?missing TARGET}"
+case "$TARGET" in
+    x86_64-pc-windows-msvc|aarch64-pc-windows-msvc)
+        # Ship without requiring the MSVC runtime to be installed separately.
+        # Cargo gives the global overrides priority even when empty. With --target,
+        # Cargo passes these flags to the target, not to host build scripts or proc macros.
+        static_crt=-Ctarget-feature=+crt-static
+        if [[ ${CARGO_ENCODED_RUSTFLAGS+x} ]]; then
+            separator=$'\x1f'
+            export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$separator}$static_crt"
+        elif [[ ${RUSTFLAGS+x} ]]; then
+            export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$static_crt"
+        else
+            target_key=$(printf '%s' "${TARGET//-/_}" | LC_ALL=C tr '[:lower:]' '[:upper:]')
+            target_flags="CARGO_TARGET_${target_key}_RUSTFLAGS"
+            flags=${!target_flags-}
+            export "$target_flags=${flags:+$flags }$static_crt"
+        fi
+        ;;
+esac
 cargo check --locked -p broca-module-serve --bin ck-broca --target "$TARGET"
 cargo check --locked -p broca-module-serve --bin broca-session --target "$TARGET"
 build=(build --target "$TARGET")

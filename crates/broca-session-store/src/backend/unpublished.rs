@@ -209,11 +209,13 @@ impl SessionBackend for UnpublishedBackend<'_> {
             .read(true)
             .write(true)
             .open(self.local.log_path(s, log))?;
-        self.local
-            .open_logs
-            .lock()
-            .unwrap()
-            .insert((s.clone(), *log), file);
+        self.local.open_logs.lock().unwrap().insert(
+            (s.clone(), *log),
+            super::OpenLog {
+                file,
+                writable: true,
+            },
+        );
         self.step(Step::LogCreated)
     }
 
@@ -255,7 +257,7 @@ impl SessionBackend for UnpublishedBackend<'_> {
         at: Version,
     ) -> Result<(), BackendError> {
         self.local.fence(s, at)?;
-        self.local.with_log(s, log, |file| {
+        self.local.access_log(s, log, true, |file| {
             if file.metadata()?.len() != expected_end || to > expected_end {
                 return Err(BackendError::Fenced);
             }

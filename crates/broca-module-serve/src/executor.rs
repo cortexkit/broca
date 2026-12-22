@@ -1934,7 +1934,10 @@ fn frozen_render_config(
     serde_json::from_value(config.frozen_render_config.clone()).ok()
 }
 
-fn frozen_abstract_routing_tier(config: &broca_records::record::RunConfig) -> Option<&'static str> {
+fn frozen_abstract_routing_tier(config: &broca_records::record::RunConfig) -> Option<&str> {
+    if let Some(level) = broca_protocol::frozen_applied_service_tier(&config.frozen_render_config) {
+        return Some(level);
+    }
     // Legacy runs were admitted without an abstract routing tier; keep that request tierless.
     if config.service_tier.is_some() {
         return None;
@@ -4343,12 +4346,13 @@ impl LiveLoopExecutor {
             force_refresh: None,
             op: Some(broca_core::VaultReadOp::GetScoped),
         };
-        let (recorded_request, outcome) = if matches!(account, AccountChoice::AuthRequired(_)) {
+        let auth_required = matches!(account, AccountChoice::AuthRequired(_));
+        let (recorded_request, outcome, reload_refused) = if auth_required {
             // Routing found every remaining candidate needing a fresh login. The run is
             // admitted (RunStarted is written) and paused for re-authentication, the same
             // outcome as the vault itself answering `needs_reauth`; no credential is read,
             // so no vault request is recorded.
-            (None, Err(VaultError::NeedsReauth))
+            (None, Err(VaultError::NeedsReauth), false)
         } else {
             let got = vault
                 .client
@@ -4369,6 +4373,7 @@ impl LiveLoopExecutor {
                     validate_routed_account(token, &vault_id, account, credential_method)?;
                 }
             }
+            let refused_twice = got.reload_refused_twice();
             let outcome = resolve_vault_outcome(
                 &vault.cache,
                 vault.gauge.as_ref(),
@@ -4377,7 +4382,8 @@ impl LiveLoopExecutor {
                 epoch_millis(),
                 VAULT_MIN_TTL_MS,
             );
-            (recorded_request, outcome)
+            let reload_refused = refused_twice && matches!(&outcome, Err(VaultError::Transport(_)));
+            (recorded_request, outcome, reload_refused)
         };
         if let Some((routed_vault_id, routed_account, decision, view_digest, _)) = &routed {
             match &outcome {
@@ -4563,6 +4569,9 @@ impl LiveLoopExecutor {
                 credential_hosts,
             }),
             AuthDecision::FailAdmission(msg) => Err(RunError::Config(msg)),
+            AuthDecision::FailAdmissionTransient(msg) if fresh_episode && reload_refused => {
+                Err(RunError::VaultReloadRefused(msg))
+            }
             AuthDecision::FailAdmissionTransient(msg) => Err(RunError::Transient(msg)),
         }
     }

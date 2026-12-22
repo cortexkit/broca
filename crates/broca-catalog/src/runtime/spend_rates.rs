@@ -21,7 +21,6 @@ pub(super) struct ModeCost {
 pub(super) fn mode_costs(facts: &BTreeMap<String, Value>, priced_modes: &[String]) -> ModeCosts {
     priced_modes
         .iter()
-        .filter(|mode| matches!(mode.as_str(), "fast" | "priority" | "ultrafast"))
         .filter_map(|mode| Some((mode.clone(), ModeCost::read(facts, mode)?)))
         .collect()
 }

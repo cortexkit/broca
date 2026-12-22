@@ -71,7 +71,14 @@ impl<B: SessionBackend> Session<B> {
             .is_none_or(|run| matches!(run.resolution(), Resolution::Idle(_)));
         let pruned = run_idle && self.conversation.open_tool_turn().is_none();
         let sealed = self
-            .seal_read(ChangeKind::Cold, None, pruned, carry, open, now_ms)
+            .seal_read(
+                ChangeKind::Cold,
+                None,
+                super::seal::Pruning::Finished { window: pruned },
+                carry,
+                open,
+                now_ms,
+            )
             .await?;
         Ok(Cold::Applied { sealed, pruned })
     }

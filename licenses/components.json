@@ -1,0 +1,30 @@
+[
+  {
+    "name": "OpenAI Codex (adapted transport and refusal handling)",
+    "version": "a6baf8867cb4c9726213c0884a5c8b11f0cfd8bf",
+    "license": "Apache-2.0",
+    "source": "https://github.com/openai/codex/tree/a6baf8867cb4c9726213c0884a5c8b11f0cfd8bf",
+    "text_file": "codex.txt"
+  },
+  {
+    "name": "OpenAI Codex (adapted retry rules)",
+    "version": "af91f6ef2cd66ead278ebe7d5751973eef430aee",
+    "license": "Apache-2.0",
+    "source": "https://github.com/openai/codex/tree/af91f6ef2cd66ead278ebe7d5751973eef430aee",
+    "text_file": "codex.txt"
+  },
+  {
+    "name": "OpenAI Codex (persistent mode instructions)",
+    "version": "0.177.4",
+    "license": "Apache-2.0",
+    "source": "https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/prompts/templates/persistent_mode.md",
+    "text_file": "codex.txt"
+  },
+  {
+    "name": "OpenCode (adapted reasoning variants and ChatGPT headers)",
+    "version": "5716f8ba60e79ec60ec485b6e5291c0b0bc1f252",
+    "license": "MIT",
+    "source": "https://github.com/anomalyco/opencode/tree/5716f8ba60e79ec60ec485b6e5291c0b0bc1f252",
+    "text_file": "opencode.txt"
+  }
+]

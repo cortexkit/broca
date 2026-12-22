@@ -365,6 +365,8 @@ pub(crate) fn reply(run: &str, step: u64, id: &str, images: &[&str]) -> Record {
 
 pub(crate) fn outcome(run: &str, step: u64, id: &str) -> Record {
     Record::ToolOutcome(ToolOutcome {
+        display_fact: None,
+        activity_watermark_ms: None,
         yielded_by: None,
         unsent_intent_key: None,
         run_id: run.into(),

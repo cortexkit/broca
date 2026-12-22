@@ -396,6 +396,9 @@ pub struct AttemptEnvelope {
     pub speed_used: Option<String>,
 }
 
+mod attempt_service_tiers;
+pub use attempt_service_tiers::{AttemptServiceTierEvidence, AttemptServiceTiers};
+
 impl<'de> Deserialize<'de> for AttemptEnvelope {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]

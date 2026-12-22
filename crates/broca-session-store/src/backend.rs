@@ -859,7 +859,7 @@ pub struct LocalBackend {
     root: PathBuf,
     feature_floor: Option<PathBuf>,
     fences: Mutex<HashMap<SessionAddr, Version>>,
-    open_logs: Mutex<HashMap<(SessionAddr, Id128), File>>,
+    open_logs: Mutex<HashMap<(SessionAddr, Id128), OpenLog>>,
     /// Directory names whose parent barriers have completed in this backend. A new writer
     /// does not assume the previous one finished those barriers.
     durable_dirs: Mutex<HashSet<PathBuf>>,
@@ -876,6 +876,11 @@ pub struct LocalBackend {
     /// Counts of whole objects read through [`SessionBackend::get_object`], for tests.
     #[cfg(feature = "fs-override")]
     object_reads: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+struct OpenLog {
+    file: File,
+    writable: bool,
 }
 
 const VERSION_LEN: usize = 8;
@@ -1216,21 +1221,36 @@ impl LocalBackend {
         log: &Id128,
         act: impl FnOnce(&mut File) -> Result<T, BackendError>,
     ) -> Result<T, BackendError> {
+        self.access_log(s, log, false, act)
+    }
+
+    fn access_log<T>(
+        &self,
+        s: &SessionAddr,
+        log: &Id128,
+        writable: bool,
+        act: impl FnOnce(&mut File) -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
         let probe = crate::metrics::OpenProbe::new(&s.0, None);
         let mut open_logs = probe.time("open_logs_lock", || self.open_logs.lock().unwrap());
         let key = (s.clone(), *log);
-        if !open_logs.contains_key(&key) {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(self.log_path(s, log))
-                .map_err(|error| match error.kind() {
-                    io::ErrorKind::NotFound => BackendError::NoSuchLog,
-                    _ => BackendError::Io(error),
-                })?;
-            open_logs.insert(key.clone(), file);
+        // A cold reader may have only read permission. A later fenced writer
+        // replaces its handle under the same lock, only if the reopen succeeds.
+        if let Some(open) = open_logs.get_mut(&key) {
+            if !writable || open.writable {
+                return act(&mut open.file);
+            }
         }
-        act(open_logs.get_mut(&key).expect("inserted above"))
+        let file = OpenOptions::new()
+            .read(true)
+            .write(writable)
+            .open(self.log_path(s, log))
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => BackendError::NoSuchLog,
+                _ => BackendError::Io(error),
+            })?;
+        open_logs.insert(key.clone(), OpenLog { file, writable });
+        act(&mut open_logs.get_mut(&key).expect("inserted above").file)
     }
 }
 
@@ -1612,10 +1632,13 @@ impl SessionBackend for LocalBackend {
         // syncs this same file, including its creation/truncation, before any head opens the log.
         probe.time("log_directory_sync", || sync_dir(&dir))?;
         probe.time("open_logs_insert", || {
-            self.open_logs
-                .lock()
-                .unwrap()
-                .insert((s.clone(), *log), file)
+            self.open_logs.lock().unwrap().insert(
+                (s.clone(), *log),
+                OpenLog {
+                    file,
+                    writable: true,
+                },
+            )
         });
         Ok(())
     }
@@ -1665,7 +1688,7 @@ impl SessionBackend for LocalBackend {
         } else {
             "log_append"
         });
-        self.with_log(s, log, |file| {
+        self.access_log(s, log, true, |file| {
             if file.metadata()?.len() != expected_end {
                 return Err(BackendError::Fenced);
             }
@@ -1702,7 +1725,7 @@ impl SessionBackend for LocalBackend {
         at: Version,
     ) -> Result<(), BackendError> {
         self.fence(s, at)?;
-        self.with_log(s, log, |file| {
+        self.access_log(s, log, true, |file| {
             if file.metadata()?.len() != expected_end || to > expected_end {
                 return Err(BackendError::Fenced);
             }

@@ -11,6 +11,8 @@ use crate::record::{
 };
 use broca_protocol::Usage;
 
+mod display_outcomes;
+
 fn start() -> Record {
     Record::RunStart(Box::new(RunStart {
         named_speaker: None,
@@ -115,6 +117,8 @@ fn intent(id: &str) -> Record {
 
 fn outcome(id: &str, outcome: CallOutcome) -> Record {
     Record::ToolOutcome(ToolOutcome {
+        display_fact: None,
+        activity_watermark_ms: None,
         yielded_by: None,
         unsent_intent_key: None,
         run_id: "r".into(),

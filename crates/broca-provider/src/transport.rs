@@ -1,6 +1,6 @@
 // The 300-second idle limit is adapted from OpenAI Codex,
 // revision a6baf8867cb4c9726213c0884a5c8b11f0cfd8bf (Apache-2.0). Copyright 2025 OpenAI.
-// See THIRD-PARTY-NOTICES.md and LICENSES/Apache-2.0.txt. The ChatGPT usage-limit
+// See THIRD-PARTY-NOTICES.md and licenses/Apache-2.0.txt. The ChatGPT usage-limit
 // classifier, also adapted from Codex, is in the cortexkit-chatgpt-policy crate.
 // broca applies these policies to its shared HTTP/WebSocket transport and account-limit errors.
 
@@ -453,12 +453,8 @@ struct PreparedHttpRequest {
     /// `None` only for a request built outside a render job (tests). Read only on error.
     family: Option<crate::spec::WireFamilyId>,
     subscription_auth: bool,
-    /// The wire family and the caller's service tier, when one was requested, so a non-2xx
-    /// answer can be recognised as the provider refusing that tier. Read only on error.
-    service_tier: Option<(
-        crate::spec::WireFamilyId,
-        crate::service_tier::ServiceTierRequest,
-    )>,
+    /// The actual dispatch target for recognizing tier-specific non-2xx responses.
+    service_tier: Option<crate::service_tier::TierRefusalTarget>,
     session_address: Option<String>,
     run_id: Option<String>,
     credential_id: Option<String>,
@@ -4133,14 +4129,11 @@ async fn drive_http_attempt(
             }
         }
         log_opencode_go_refusal(&request.headers, code, &headers, &text);
-        let error = classify_http_error_in_family(
+        let error = http_error_body::classify_http_error_for_target(
             code,
             &text,
             retry_after_secs,
-            request
-                .service_tier
-                .as_ref()
-                .map(|(family, tier)| (*family, tier)),
+            request.service_tier.as_ref(),
             request.family,
             Some(&headers),
         );

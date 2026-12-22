@@ -230,11 +230,7 @@ impl<F: WireFamily + 'static> RenderJob<F> {
         }
         request.family = Some(self.frozen.family_id);
         request.subscription_auth = self.subscription_auth;
-        request.service_tier = self
-            .frozen
-            .service_tier_request
-            .clone()
-            .map(|tier| (self.frozen.family_id, tier));
+        request.service_tier = crate::service_tier::TierRefusalTarget::from_frozen(&self.frozen);
         if let Some(context) = &self.opts.step_context {
             request.session_address = context.session_address.clone();
             request.run_id = Some(context.run_id.clone());

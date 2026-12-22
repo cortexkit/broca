@@ -461,6 +461,8 @@ impl Writer {
                 media: Vec::new(),
             }));
             answers.push(Record::ToolOutcome(ToolOutcome {
+                display_fact: None,
+                activity_watermark_ms: None,
                 yielded_by: None,
                 unsent_intent_key: None,
                 run_id: run_id.to_owned(),
@@ -476,6 +478,7 @@ impl Writer {
                 call_key: None,
             }));
             call_facts.push(CallFacts {
+                display_fact: None,
                 tool_call_id: id.clone(),
                 call_key: key,
                 schema_pin: Some(Self::schema_pin(name).into()),

@@ -273,7 +273,10 @@ fn fork_is_routed(config: &broca_records::record::RunConfig) -> bool {
         .is_some_and(|decision| decision.path == broca_records::record::ACCOUNT_DECISION_ROUTED)
 }
 
-fn fork_service_tier(config: &broca_records::record::RunConfig) -> Option<&'static str> {
+fn fork_service_tier(config: &broca_records::record::RunConfig) -> Option<&str> {
+    if let Some(level) = broca_protocol::frozen_applied_service_tier(&config.frozen_render_config) {
+        return Some(level);
+    }
     // Older runs recorded flex, default or priority directly; preserve their routing spelling.
     config
         .service_tier

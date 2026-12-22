@@ -13,6 +13,23 @@ use broca_provider::wire::{
     WireFamily,
 };
 
+#[test]
+fn logical_levels_survive_typed_replay_without_changing_legacy_bytes() {
+    let legacy = serde_json::to_value(frozen()).unwrap();
+    for field in ["service_tier_requested", "service_tier_applied"] {
+        assert!(legacy.get(field).is_none());
+    }
+    for level in ["standard", "fast", "ultrafast", "priority", "flex", "spot"] {
+        let mut stored = legacy.clone();
+        stored["service_tier_requested"] = level.into();
+        stored["service_tier_applied"] = if level == "ultrafast" { "fast" } else { level }.into();
+        let typed: FrozenRenderConfig = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(serde_json::to_value(typed).unwrap(), stored);
+        stored["service_tier_applied"] = "future-level".into();
+        assert!(serde_json::from_value::<FrozenRenderConfig>(stored).is_err());
+    }
+}
+
 fn frozen() -> FrozenRenderConfig {
     FrozenRenderConfig {
         tool_name_aliases: Default::default(),
@@ -40,6 +57,8 @@ fn frozen() -> FrozenRenderConfig {
         service_tier: None,
         wire_mode: None,
         service_tier_request: None,
+        service_tier_requested: None,
+        service_tier_applied: None,
         speed: None,
         server_side_fallback: false,
         reasoning_echo: None,

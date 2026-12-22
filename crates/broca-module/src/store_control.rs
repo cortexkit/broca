@@ -26,10 +26,15 @@
 //! **State.** What a record needs from earlier records is the two folds' state (kept here as
 //! copies, the conversation without its window) plus a few facts of the current run, step
 //! and batch, which [`StoreControl::at_checkpoint`] rebuilds from the folds at a log's start.
+
 //!
 //! **Notices.** Text a send delivered with a tool result is a notice under the send id and
 //! sender its `ResultAppend` carries. One whose record names no send id is never shown: its
 //! unit exists, so a cursor naming it still resumes, but it is marked not visible.
+
+#[cfg(test)]
+#[path = "store_control/reader_outcomes_tests.rs"]
+mod reader_outcomes_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -375,16 +380,26 @@ impl StoreControl {
                 if call.intent && call.terminal.is_none() {
                     control.indeterminate.record_dispatch_intent(&call.id);
                 }
-                // A call's key is its intent's, or its outcome's when it had no intent.
+                // Only the first copy can own a dispatch. An intentless repeat's finish
+                // takes its identity straight from its outcome, not from this checkpoint map.
                 if call.intent || call.key.is_some() {
-                    control.calls.insert(
-                        call.id.clone(),
+                    control.calls.entry(call.id.clone()).or_insert_with(|| {
+                        let schema_pin = call.schema_pin.as_ref().and_then(|pin| {
+                            let planned = control
+                                .assistant_calls
+                                .iter()
+                                .find(|planned| planned.tool_call_id == call.id)?;
+                            broca_session_loop::entries::served_schema_pin(
+                                &planned.tool_name,
+                                &pin.parse(),
+                            )
+                        });
                         CallIdentity {
                             key: call.key.clone(),
-                            schema_pin: None,
+                            schema_pin,
                             module_id: None,
-                        },
-                    );
+                        }
+                    });
                 }
                 if let Some(held) = call.held_reply.as_ref().filter(|_| call.terminal.is_none()) {
                     let _ = control.wait.record(&Record::ToolHeld(held.clone()));

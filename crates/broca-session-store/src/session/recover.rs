@@ -40,27 +40,27 @@
 //! owed for provider-held calls, the crash-loop limit, and showing the damage notice at system
 //! authority and keeping it in view until a model step has seen it (the run loop's part).
 
-use super::media::OpenLogIndex;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use super::{display_activity::DisplayActivity, media::OpenLogIndex};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use broca_protocol::caller::RunFinishReason;
 use broca_protocol::content::{ContentBlock, Message, Role, ToolOutput, ToolResult};
 use broca_protocol::ids::ToolCallId;
 use sha2::{Digest as _, Sha256};
 
-use crate::backend::{SessionAddr, SessionBackend};
+use crate::backend::{SessionAddr, SessionBackend, Version};
 use crate::checkpoint::Checkpoint;
 use crate::codec::{hex, Digest, Id128, Message as _};
 use crate::damage::{self, Lost, Verdict};
 use crate::fold::conversation::{BlockKind, Conversation, WindowMessage};
-use crate::head::{self, PendingDeletion, Residence, SessionTriple};
+use crate::head::{self, Head, PendingDeletion, Residence, SessionTriple};
 use crate::idindex::{self, OpenIds};
-use crate::keys::{random_id, DeploymentKey};
+use crate::keys::{random_id, DataKey, DeploymentKey};
 use crate::log::{ChainBase, LogEncoder};
 use crate::placement::{entry_facts, lifetime_tag_high, runner_notice};
 use crate::record::{
-    CallOutcome, ChangeAborted, ChangeIntent, ChangeKind, Input, Placement, Record, RecoveryCut,
-    RunEnd, SendEnded, Stream, ToolOutcome, ToolReply, WriterOpened,
+    CallOutcome, ChangeAborted, ChangeIntent, ChangeKind, Input, OutcomeDisplayFact, Placement,
+    Record, RecoveryCut, RunEnd, SendEnded, Stream, ToolOutcome, ToolReply, WriterOpened,
 };
 
 use super::seal::{Created, Sealed, GRACE_MS};
@@ -126,7 +126,8 @@ struct Call<'a> {
     tool_name: Option<&'a str>,
     call_key: Option<&'a str>,
     on_transcript: bool,
-    reply: Option<&'a ToolResult>,
+    reply: Option<&'a ToolReply>,
+    repeated: bool,
     /// Its ledger intent was kept.
     intent: bool,
     /// Its ledger outcome was kept.
@@ -142,6 +143,7 @@ struct Call<'a> {
 struct Calls<'a> {
     indices: HashMap<CallKey<'a>, usize>,
     entries: Vec<(CallKey<'a>, Call<'a>)>,
+    check_repeats: bool,
 }
 
 impl<'a> Calls<'a> {
@@ -159,6 +161,22 @@ impl<'a> Calls<'a> {
         let call = &mut self.entries[at].1;
         call.batch_id = call.batch_id.or(batch);
         call
+    }
+
+    fn plan<T>(
+        &mut self,
+        turn: Turn<'a>,
+        batch: Option<&'a str>,
+        calls: impl IntoIterator<Item = (&'a ToolCallId, T)>,
+        mut note: impl FnMut(&mut Call<'a>, T),
+    ) {
+        let mut seen = HashSet::new();
+        for (id, evidence) in calls {
+            let repeats = self.check_repeats && !seen.insert(id);
+            let call = self.slot(turn, id, batch);
+            call.repeated |= repeats;
+            note(call, evidence);
+        }
     }
 }
 
@@ -212,6 +230,33 @@ fn kept_record((seq, _, record): &(u64, u64, Record)) -> (u64, &Record) {
     (*seq, record)
 }
 
+async fn begin_repair<B: SessionBackend>(
+    backend: &B,
+    addr: &SessionAddr,
+    head: &mut Head,
+    key: &DataKey,
+    version: Version,
+    change: Id128,
+) -> Result<Version, SessionError> {
+    // The intent fences the damaged log from further writes.
+    head.residence = Residence::Recovering(change);
+    head.generation = random_id();
+    Ok(backend
+        .write_head(addr, &head::seal(head, key), Some(version), version + 1)
+        .await?)
+}
+
+async fn discard_repair<B: SessionBackend>(
+    backend: &B,
+    addr: &SessionAddr,
+    change: &Id128,
+    version: Version,
+) -> Result<(), SessionError> {
+    backend.delete_change(addr, change, version).await?;
+    backend.delete_log(addr, change, version).await?;
+    Ok(())
+}
+
 impl<B: SessionBackend> Session<B> {
     /// Repairs the session at `addr` if its open log holds debris, or finishes a recovery a
     /// crash interrupted. Afterwards, load the session as usual.
@@ -221,6 +266,29 @@ impl<B: SessionBackend> Session<B> {
         triple: &SessionTriple,
         deployment: &DeploymentKey,
         now_ms: u64,
+    ) -> Result<Recovery, SessionError> {
+        Self::repair(backend, addr, triple, deployment, now_ms, false).await
+    }
+
+    /// Repairs the session as in [`Session::recover`], recording display facts and activity
+    /// watermarks on newly repaired outcomes that can be matched to a single planned call.
+    pub async fn recover_with_display_facts(
+        backend: B,
+        addr: SessionAddr,
+        triple: &SessionTriple,
+        deployment: &DeploymentKey,
+        now_ms: u64,
+    ) -> Result<Recovery, SessionError> {
+        Self::repair(backend, addr, triple, deployment, now_ms, true).await
+    }
+
+    async fn repair(
+        backend: B,
+        addr: SessionAddr,
+        triple: &SessionTriple,
+        deployment: &DeploymentKey,
+        now_ms: u64,
+        display_facts: bool,
     ) -> Result<Recovery, SessionError> {
         let (stored, mut version) = backend
             .read_head(&addr)
@@ -233,11 +301,12 @@ impl<B: SessionBackend> Session<B> {
         let resuming = match head.residence {
             Residence::Recovering(change) => {
                 // That recovery never committed: what it created is unreferenced.
-                backend.delete_change(&addr, &change, version).await?;
-                backend.delete_log(&addr, &change, version).await?;
-                true
+                if !display_facts {
+                    discard_repair(&backend, &addr, &change, version).await?;
+                }
+                Some(change)
             }
-            Residence::Local(()) => false,
+            Residence::Local(()) => None,
             // Loading finishes a creation, which has no records to recover.
             Residence::Creating(_) => return Ok(Recovery::NotNeeded),
             Residence::Moving(cut_id) => return Err(SessionError::SessionMoving { cut_id }),
@@ -264,7 +333,10 @@ impl<B: SessionBackend> Session<B> {
         let debris = match verdict {
             Verdict::Debris(debris) => debris,
             Verdict::Opens(_) => {
-                if resuming {
+                if let Some(change) = resuming {
+                    if display_facts {
+                        discard_repair(&backend, &addr, &change, version).await?;
+                    }
                     head.residence = Residence::Local(());
                     backend
                         .write_head(&addr, &head::seal(&head, &key), Some(version), version + 1)
@@ -310,13 +382,10 @@ impl<B: SessionBackend> Session<B> {
                 None => (None, 0, None),
             };
 
-        // The intent, in the head: nothing writes to the damaged log again.
         let change = random_id();
-        head.residence = Residence::Recovering(change);
-        head.generation = random_id();
-        version = backend
-            .write_head(&addr, &head::seal(&head, &key), Some(version), version + 1)
-            .await?;
+        if !display_facts {
+            version = begin_repair(&backend, &addr, &mut head, &key, version, change).await?;
+        }
 
         // Keep every ledger record, and the transcript up to the first record that doesn't
         // chain to the last one kept.
@@ -418,8 +487,9 @@ impl<B: SessionBackend> Session<B> {
         // still this one.
         let mut final_batch = Vec::new();
         if let Some(crashed) = operations.open_change {
-            backend.delete_change(&addr, &crashed, version).await?;
-            backend.delete_log(&addr, &crashed, version).await?;
+            if !display_facts {
+                discard_repair(&backend, &addr, &crashed, version).await?;
+            }
             final_batch.push(Record::ChangeAborted(ChangeAborted { change: crashed }));
         }
 
@@ -455,33 +525,39 @@ impl<B: SessionBackend> Session<B> {
                 &ledger,
                 &transcript,
                 checkpoint.covers_through,
+                display_facts,
             );
             let latest_run = operations.run.as_ref().map(|run| run.run_id.clone());
             let mut lost_parts = Vec::new();
             for ((turn, id), call) in calls.entries {
                 let run_id = turn.run_id();
+                let closing_reply =
+                    (open_turn == Some(turn) && call.on_transcript && call.reply.is_none())
+                        .then(|| repair_reply(run_id, id, &call, now_ms));
                 if !call.outcome && (call.reply.is_none() || call.in_log) {
-                    let (outcome, result_digest, is_error, reason) =
-                        if let Some(result) = call.reply {
-                            // Only its transcript result was kept: its outcome comes from that.
-                            recovered.derived_outcomes.push(id.clone());
-                            let bytes = serde_json::to_vec(result).expect("results serialize");
-                            (
-                                CallOutcome::Completed,
-                                digest(&bytes),
-                                result.is_error,
-                                None,
-                            )
-                        } else {
-                            recovered.unknown_calls.push(id.clone());
-                            (
-                                CallOutcome::Unknown,
-                                digest(UNKNOWN_TEXT.as_bytes()),
-                                true,
-                                Some("storage_damage".to_string()),
-                            )
-                        };
-                    closing_ledger.push(Record::ToolOutcome(ToolOutcome {
+                    let (outcome, result_digest, is_error, reason) = if let Some(reply) = call.reply
+                    {
+                        // Only its transcript result was kept: its outcome comes from that.
+                        recovered.derived_outcomes.push(id.clone());
+                        let bytes = serde_json::to_vec(&reply.result).expect("results serialize");
+                        (
+                            CallOutcome::Completed,
+                            digest(&bytes),
+                            reply.result.is_error,
+                            None,
+                        )
+                    } else {
+                        recovered.unknown_calls.push(id.clone());
+                        (
+                            CallOutcome::Unknown,
+                            digest(UNKNOWN_TEXT.as_bytes()),
+                            true,
+                            Some("storage_damage".to_string()),
+                        )
+                    };
+                    let mut outcome = ToolOutcome {
+                        display_fact: None,
+                        activity_watermark_ms: None,
                         yielded_by: None,
                         unsent_intent_key: None,
                         run_id: run_id.to_owned(),
@@ -495,28 +571,21 @@ impl<B: SessionBackend> Session<B> {
                         detail: None,
                         hooks: None,
                         call_key: None,
-                    }));
-                }
-                if open_turn == Some(turn) && call.on_transcript && call.reply.is_none() {
-                    let text = if call.outcome {
-                        LOST_OUTPUT_TEXT
-                    } else {
-                        UNKNOWN_TEXT
                     };
-                    closing_transcript.push(Record::ToolReply(ToolReply {
-                        run_id: run_id.to_owned(),
-                        batch_id: call.batch_id.map(str::to_owned),
-                        result: ToolResult {
-                            tool_call_id: id.clone(),
-                            output: ToolOutput::error(text),
-                            cut: None,
-                            provider_error_code: None,
-                            is_error: true,
-                        },
-                        finished_at_ms: Some(now_ms),
-                        tags_v1: None,
-                        media: Vec::new(),
-                    }));
+                    // A repaired outcome has no call key, so it cannot distinguish copies of
+                    // a repeated ID. A surviving reply alone does not identify its copy either.
+                    if display_facts && !call.repeated {
+                        outcome.display_fact = Some(OutcomeDisplayFact::for_terminal(
+                            &outcome,
+                            call.reply.or(closing_reply.as_ref()),
+                            now_ms,
+                            false,
+                        ));
+                    }
+                    closing_ledger.push(Record::ToolOutcome(outcome));
+                }
+                if let Some(reply) = closing_reply {
+                    closing_transcript.push(Record::ToolReply(reply));
                 } else if call.intent && !call.on_transcript {
                     lost_parts.push(lost_part_line(id, &call));
                 }
@@ -560,6 +629,25 @@ impl<B: SessionBackend> Session<B> {
                 receipt_seq: None,
                 pruned: Vec::new(),
             }));
+        }
+
+        if display_facts {
+            let mut display = DisplayActivity::new(activity.newest_activity_ms, &operations);
+            // These transcript records precede every repaired outcome. Their EntryFacts, if
+            // written, carry the same time as the corresponding reply or notice.
+            for record in closing_transcript.iter().chain(&notice) {
+                display.note(record);
+            }
+            display.stamp(&mut closing_ledger)?;
+
+            // Validate watermarks before touching the durable repair state.
+            if let Some(previous) = resuming {
+                discard_repair(&backend, &addr, &previous, version).await?;
+            }
+            version = begin_repair(&backend, &addr, &mut head, &key, version, change).await?;
+            if let Some(crashed) = operations.open_change {
+                discard_repair(&backend, &addr, &crashed, version).await?;
+            }
         }
 
         // Seqs above every seq the removed bytes could hold: no frame is smaller than the
@@ -895,6 +983,28 @@ const UNKNOWN_TEXT: &str = "outcome_unknown: storage damage removed this tool ca
 /// The closing result of a call whose outcome was kept but whose result was lost.
 const LOST_OUTPUT_TEXT: &str = "This tool call finished, but storage damage removed its output.";
 
+fn repair_reply(run_id: &str, id: &ToolCallId, call: &Call<'_>, now_ms: u64) -> ToolReply {
+    let text = if call.outcome {
+        LOST_OUTPUT_TEXT
+    } else {
+        UNKNOWN_TEXT
+    };
+    ToolReply {
+        run_id: run_id.to_owned(),
+        batch_id: call.batch_id.map(str::to_owned),
+        result: ToolResult {
+            tool_call_id: id.clone(),
+            output: ToolOutput::error(text),
+            cut: None,
+            provider_error_code: None,
+            is_error: true,
+        },
+        finished_at_ms: Some(now_ms),
+        tags_v1: None,
+        media: Vec::new(),
+    }
+}
+
 fn notice_text(lost_parts: &[String]) -> String {
     let mut text = String::from(
         "Storage damage removed records at the end of this session's history. Actions after the \
@@ -1023,6 +1133,7 @@ fn known_calls<'a>(
     ledger: &'a [(u64, Record)],
     transcript: &'a [(u64, u64, Record)],
     covers_through: u64,
+    check_repeats: bool,
 ) -> (Calls<'a>, Option<Turn<'a>>) {
     let open_batch = operations
         .run
@@ -1055,27 +1166,37 @@ fn known_calls<'a>(
             .map_or(Turn::Batch(run, batch), |step| Turn::Step(run, *step))
     };
 
-    let mut calls = Calls::default();
+    let mut calls = Calls {
+        check_repeats,
+        ..Calls::default()
+    };
     let mut batch_owners = BTreeMap::new();
     if let Some((run, batch)) = open_batch {
         let batch_id = batch.batch_id.as_str();
         batch_owners.insert(batch_id, run);
-        for call in &batch.calls {
-            let known = calls.slot(Turn::Step(run, batch.step_id), &call.id, Some(batch_id));
-            known.intent |= call.intent;
-            known.outcome |= call.terminal.is_some();
-            known.call_key = call.key.as_deref().or(known.call_key);
-            known.in_log = true;
-        }
+        calls.plan(
+            Turn::Step(run, batch.step_id),
+            Some(batch_id),
+            batch.calls.iter().map(|call| (&call.id, call)),
+            |known, call| {
+                known.intent |= call.intent;
+                known.outcome |= call.terminal.is_some();
+                known.call_key = call.key.as_deref().or(known.call_key);
+                known.in_log = true;
+            },
+        );
     }
     for (_, record) in ledger {
         match record {
             Record::BatchStart(start) => {
                 let (run, batch) = (start.run_id.as_str(), start.batch_id.as_str());
                 batch_owners.insert(batch, run);
-                for id in &start.planned {
-                    calls.slot(by_batch(run, batch), id, Some(batch)).in_log = true;
-                }
+                calls.plan(
+                    by_batch(run, batch),
+                    Some(batch),
+                    start.planned.iter().map(|id| (id, ())),
+                    |call, ()| call.in_log = true,
+                );
             }
             Record::ToolIntent(intent) => {
                 let (run, batch) = (intent.run_id.as_str(), intent.batch_id.as_str());
@@ -1111,17 +1232,21 @@ fn known_calls<'a>(
         match record {
             Record::Assistant(assistant) => {
                 last_turn = Some(turn);
-                for block in &assistant.message.content {
+                let planned = assistant.message.content.iter().filter_map(|block| {
                     if let ContentBlock::ToolCall(tool) = block {
-                        let call = calls.slot(turn, &tool.tool_call_id, None);
-                        call.on_transcript = true;
-                        call.in_log |= seq > covers_through;
+                        Some((&tool.tool_call_id, ()))
+                    } else {
+                        None
                     }
-                }
+                });
+                calls.plan(turn, None, planned, |call, ()| {
+                    call.on_transcript = true;
+                    call.in_log |= seq > covers_through;
+                });
             }
             Record::ToolReply(reply) => {
                 let call = calls.slot(turn, &reply.result.tool_call_id, reply.batch_id.as_deref());
-                call.reply = Some(&reply.result);
+                call.reply = Some(reply);
             }
             _ => {}
         }

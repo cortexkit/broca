@@ -1,5 +1,5 @@
 // Retry rules reproduced from OpenAI Codex, revision af91f6ef2c (Apache-2.0).
-// Copyright 2025 OpenAI. See THIRD-PARTY-NOTICES.md and LICENSES/Apache-2.0.txt.
+// Copyright 2025 OpenAI. See THIRD-PARTY-NOTICES.md and licenses/Apache-2.0.txt.
 
 //! The retry decision for the two OpenAI Responses families, `openai_responses` (API key) and
 //! `openai_responses_chatgpt` (the ChatGPT/Codex backend). Codex runs both through one retry

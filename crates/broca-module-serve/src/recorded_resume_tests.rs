@@ -117,7 +117,7 @@ async fn borrowed_rows_run_with(
     // The send names the API-key method, as a pool route's caller does.
     let auth = broca_protocol::AuthRequest { method: "apikey".into(), account: None, pool: None,
         credential_id: None };
-    let end = serve_store_run_with_control(&executor, &mut session, &parts, req,
+    let end = serve_store_run_with_control(&executor, &mut session, &parts, req.clone(),
         broca_module::executor::StoreRunMode::Fresh, Default::default(), Some(auth)).await;
     vault.assert_healthy();
     match end.result {
@@ -127,6 +127,9 @@ async fn borrowed_rows_run_with(
     let (writer, _link) = broca_session_loop::shared::ActorWriter::new(&session, None);
     let config = store_history(&writer, &parts).await.unwrap().prior_run
         .expect("the run started").config;
+    if provider == "anthropic-platform" && variant.is_none() {
+        Box::pin(recorded_tier_reader::assert_recovery(&executor, &session, &parts, req, &server)).await;
+    }
     let request = server.requests.lock().unwrap().pop().expect("one model call");
     drop(executor);
     let _ = std::fs::remove_dir_all(root);
@@ -272,7 +275,7 @@ async fn openai_platform_account_route_uses_openai_wire_and_rates() {
         let parts = broca_session_loop::parts::SharedParts::new(Box::new(
             broca_session_loop::parts::MemoryParts::default(),
         ));
-        let end = serve_store_run_with_control(&executor, &mut session, &parts, req,
+        let end = serve_store_run_with_control(&executor, &mut session, &parts, req.clone(),
             broca_module::executor::StoreRunMode::Fresh, Default::default(), Some(broca_protocol::AuthRequest {
                 method: "apikey".into(), account: None, pool: None, credential_id: None,
             })).await;
@@ -286,6 +289,9 @@ async fn openai_platform_account_route_uses_openai_wire_and_rates() {
         let prices = broca_catalog::catalog().unwrap()
             .warm_cost_schedule(&spend.provider, &spend.model).unwrap();
         assert_eq!((prices.input, prices.output), (Some(1.0), Some(2.0)));
+        if provider == OPENAI_ALIAS {
+            Box::pin(recorded_tier_reader::assert_recovery(&executor, &session, &parts, req, &http)).await;
+        }
     }
 
     let requests = routing.requests.lock().unwrap();

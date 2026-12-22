@@ -52,6 +52,7 @@ suites=(
     scripts/tests/test-release-clients.py
     scripts/test-release.py
     scripts/tests/test-public-release.py
+    scripts/tests/test-windows-imports.py
     scripts/test-prune-staging.py
     # Stubs codesign, file, stat, ps and lsof, so the placement gate's macOS-only signing
     # checks also run on a Linux runner.

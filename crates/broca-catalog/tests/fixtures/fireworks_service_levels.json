@@ -1,0 +1,47 @@
+{
+  "catalog_version": 0,
+  "resolved_at_ms": -1,
+  "source": "models.dev",
+  "models": {
+    "fireworks-ai/accounts/fireworks/models/deepseek-v4p1-flash-1214": {
+      "existence": "present",
+      "model.canonical_id": "deepseek/deepseek-v4.1-flash-1214",
+      "limit.context": 1048576,
+      "limit.output": 384000,
+      "rate.input": {"state": "priced", "currency": "USD", "exponent": 9, "units": 150000000},
+      "rate.output": {"state": "priced", "currency": "USD", "exponent": 9, "units": 600000000},
+      "rate.cache_read.mode.flex": {"state": "stated_zero"},
+      "rate.input.mode.flex": {"state": "priced", "currency": "USD", "exponent": 9, "units": 75000000},
+      "rate.output.mode.flex": {"state": "priced", "currency": "USD", "exponent": 9, "units": 600000000},
+      "rate.input.mode.priority": {"state": "priced", "currency": "USD", "exponent": 9, "units": 187500000},
+      "rate.output.mode.priority": {"state": "priced", "currency": "USD", "exponent": 9, "units": 750000000},
+      "rate.input.mode.spot": {"state": "priced", "currency": "USD", "exponent": 9, "units": 75000000},
+      "rate.output.mode.spot": {"state": "priced", "currency": "USD", "exponent": 9, "units": 300000000},
+      "rate.input.mode.ultrafast": {"state": "priced", "currency": "USD", "exponent": 9, "units": 375000000},
+      "rate.output.mode.ultrafast": {"state": "priced", "currency": "USD", "exponent": 9, "units": 1500000000},
+      "route.mode_wire_ids": {
+        "flex": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex",
+        "spot": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-spot",
+        "ultrafast": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+      },
+      "wire.api": {"from": "model", "value": "https://api.fireworks.ai/inference/v1"},
+      "wire.family": "openai.chat_completions",
+      "wire.npm": {"from": "model", "value": "@ai-sdk/openai-compatible"}
+    },
+    "fireworks-ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-spot": {
+      "existence": "present",
+      "model.canonical_id": "deepseek/deepseek-v4.1-flash-1214",
+      "model.variant_of": {
+        "mode": "spot",
+        "model_id": "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+      },
+      "limit.context": 1048576,
+      "limit.output": 384000,
+      "rate.input": {"state": "priced", "currency": "USD", "exponent": 9, "units": 75000000},
+      "rate.output": {"state": "priced", "currency": "USD", "exponent": 9, "units": 300000000},
+      "wire.api": {"from": "model", "value": "https://api.fireworks.ai/inference/v1"},
+      "wire.family": "openai.chat_completions",
+      "wire.npm": {"from": "model", "value": "@ai-sdk/openai-compatible"}
+    }
+  }
+}

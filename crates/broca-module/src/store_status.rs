@@ -762,9 +762,9 @@ impl<'a> Walk<'a> {
                     .accumulate(&end.total_usage.or(end.usage).unwrap_or_default());
                 self.total_retries_used = self.total_retries_used.saturating_add(end.retries_used);
                 self.last_step_finish_reason = end.finish_reason;
+                let fallback = end.fallback.as_ref().map(broca_protocol::json::Json::parse);
+                let fallback = fallback.as_ref();
                 if ours {
-                    let fallback = end.fallback.as_ref().map(broca_protocol::json::Json::parse);
-                    let fallback = fallback.as_ref();
                     let refusal_fallback = fallback
                         .and_then(|fallback| fallback.get("refusal_fallback"))
                         .is_some_and(|value| !value.is_null());
@@ -789,6 +789,8 @@ impl<'a> Walk<'a> {
                             step_id: broca_protocol::StepId(end.step_id),
                             service_tier_used: end.service_tier_used.as_deref(),
                             speed_used: end.speed_used.as_deref(),
+                            refusal_fallback: fallback
+                                .is_some_and(|facts| facts["route"].is_object()),
                         }),
                         Some(&shares),
                     );
@@ -811,6 +813,10 @@ impl<'a> Walk<'a> {
                 }
             }
             Record::Attempt(attempt) if self.usage_active => {
+                let logical = broca_records::record::AttemptServiceTierEvidence::from_record(
+                    attempt.telemetry.as_ref(),
+                    attempt.billing.as_ref(),
+                );
                 if attempt.stopped_after_start == Some(true) {
                     if let Some((model, variant)) = &self.usage_model {
                         let routed = attempt
@@ -837,6 +843,7 @@ impl<'a> Walk<'a> {
                 let billing = attempt
                     .billing
                     .as_ref()
+                    .filter(|_| logical.is_none())
                     .map(broca_protocol::json::Json::parse);
                 let envelope = billing.as_ref().and_then(|billing| billing.get("envelope"));
                 let served = envelope.and_then(|envelope| {
@@ -852,6 +859,22 @@ impl<'a> Walk<'a> {
                     attempt.last_content_at_ms,
                     served,
                 );
+                if let Some(evidence) = logical {
+                    let fallback = attempt
+                        .telemetry
+                        .as_ref()
+                        .and_then(broca_session_loop::billing::routed_model)
+                        .is_some();
+                    self.steps.logical_attempt(
+                        &mut self.usage,
+                        evidence,
+                        fallback,
+                        matches!(
+                            attempt.outcome.as_str(),
+                            "complete" | "tool_args_trailing_garbage"
+                        ),
+                    );
+                }
             }
             Record::StepStart(_) => {
                 self.active_zero_step_seed = false;

@@ -101,6 +101,11 @@ pub const ROUTING_ADMISSION_FEATURE: &str = "record-fields/v13";
 /// tell who is allowed to send or which plan a send must use without a run start.
 pub const SESSION_ADOPTED_FEATURE: &str = "record-fields/v14";
 
+/// A session can freeze a queue or plan selection, record a render's logical service levels,
+/// or record per-attempt tier evidence. An older reader can infer the wrong level from the
+/// provider's wire bytes, or lose the selection before admission.
+pub const LOGICAL_SERVICE_TIER_FEATURE: &str = "record-fields/v15";
+
 /// Feature names this build accepts from session logs, store cuts and session moves.
 pub const KNOWN_FEATURES: &[&str] = &[
     RECORD_FIELDS_FEATURE_V1,
@@ -117,6 +122,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     TOOL_REMOVALS_FEATURE,
     ROUTING_ADMISSION_FEATURE,
     SESSION_ADOPTED_FEATURE,
+    LOGICAL_SERVICE_TIER_FEATURE,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];

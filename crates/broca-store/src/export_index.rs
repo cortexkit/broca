@@ -1108,6 +1108,7 @@ pub(crate) mod tests {
             .filter_map(|framed| match &framed.event {
                 BillingEvent::StepFinished { step_id, .. } => {
                     Some(broca_core::billing::attempt::AttemptEvidence {
+                        service_tiers: None,
                         seq: framed.seq - 1,
                         step_id: step_id.0,
                         attempt: 1,

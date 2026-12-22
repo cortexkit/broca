@@ -314,6 +314,10 @@ pub fn attempt_evidence(records: &[(u64, Record)], run_id: &str) -> Vec<AttemptE
 pub fn attempt_at(seq: u64, record: &Record, run_id: &str) -> Option<AttemptEvidence> {
     match record {
         Record::Attempt(attempt) if attempt.run_id == run_id => Some(AttemptEvidence {
+            service_tiers: broca_records::record::AttemptServiceTierEvidence::from_record(
+                attempt.telemetry.as_ref(),
+                attempt.billing.as_ref(),
+            ),
             seq,
             step_id: attempt.step_id,
             attempt: attempt.attempt,

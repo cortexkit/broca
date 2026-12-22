@@ -147,10 +147,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // Only a steer that can join this run may release its held call. Read the
         // frozen tier once, and only if a waiting person named a tier explicitly.
         let tier = std::cell::LazyCell::new(|| {
-            self.latest_run_config()
-                .ok()
-                .flatten()
-                .map(|config| broca_protocol::frozen_service_tier(&config.frozen_render_config))
+            self.latest_run_config().ok().flatten().map(|config| {
+                broca_protocol::frozen_service_tier(&config.frozen_render_config).to_owned()
+            })
         });
         for send in self
             .session
@@ -166,7 +165,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     && queued
                         .service_tier_level
                         .as_deref()
-                        .is_none_or(|level| *tier == Some(level))
+                        .is_none_or(|level| tier.as_deref() == Some(level))
                 {
                     return true;
                 }

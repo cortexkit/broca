@@ -25,6 +25,8 @@ mod delivery_rig;
 mod native_head_cut;
 #[path = "common/send_reply.rs"]
 mod send_reply;
+#[path = "llm_runner_conformance/service_tier_reader.rs"]
+mod service_tier_reader;
 mod step_transform_rig;
 #[path = "common/stored_log.rs"]
 mod stored_log;

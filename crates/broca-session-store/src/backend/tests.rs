@@ -19,6 +19,54 @@ fn addr() -> SessionAddr {
     SessionAddr("0123456789abcdef".into())
 }
 
+#[test]
+fn cold_log_reads_need_no_write_access_and_do_not_block_later_writes() {
+    use std::io::Write;
+    let root = root();
+    let s = addr();
+    let log = crate::keys::random_id();
+    block_on(async {
+        let writer = LocalBackend::new(&root);
+        writer.write_head(&s, b"head", None, 1).await.unwrap();
+        writer.create_log(&s, &log, 1).await.unwrap();
+        writer
+            .append_log(&s, &log, b"abc", 0, 1, true)
+            .await
+            .unwrap();
+        drop(writer);
+
+        for inspect_length_first in [true, false] {
+            let backend = LocalBackend::new(&root);
+            if inspect_length_first {
+                assert_eq!(backend.log_end(&s, &log).await.unwrap(), 3);
+            }
+            assert_eq!(backend.read_log(&s, &log, 0..3).await.unwrap(), b"abc");
+            // Check the actual descriptor even when the test runs as the file owner or root.
+            backend
+                .with_log(&s, &log, |file| {
+                    assert!(file.write_all(b"unexpected").is_err());
+                    Ok(())
+                })
+                .unwrap();
+            if inspect_length_first {
+                backend
+                    .append_log(&s, &log, b"d", 3, 1, true)
+                    .await
+                    .unwrap();
+                backend.truncate_log(&s, &log, 3, 4, 1).await.unwrap();
+            } else {
+                backend.truncate_log(&s, &log, 2, 3, 1).await.unwrap();
+                backend
+                    .append_log(&s, &log, b"c", 2, 1, true)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(backend.read_log(&s, &log, 0..3).await.unwrap(), b"abc");
+        }
+    });
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn versions_dir(root: &std::path::Path) -> PathBuf {
     root.join("heads").join(&addr().0).join("v")
 }
