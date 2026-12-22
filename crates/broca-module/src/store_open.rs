@@ -155,6 +155,8 @@ pub struct StoreRuntime {
     pub(crate) object_reads: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     held_reopen_projection: Option<(Arc<tokio::sync::Notify>, PathBuf)>,
+    #[cfg(test)]
+    summary_build_gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// One class root's setup parts.
@@ -407,7 +409,17 @@ impl StoreRuntime {
             object_reads: Arc::default(),
             #[cfg(test)]
             held_reopen_projection: None,
+            #[cfg(test)]
+            summary_build_gate: None,
         })
+    }
+
+    /// Holds each summary of sealed history an opened session builds until `gate` is notified
+    /// (see `StoreActor::with_summary_build_gate`).
+    #[cfg(test)]
+    pub(crate) fn with_summary_build_gate(mut self, gate: Arc<tokio::sync::Notify>) -> Self {
+        self.summary_build_gate = Some(gate);
+        self
     }
 
     /// Holds background seeding on reopened actors and lets the test choose where their
@@ -1820,6 +1832,10 @@ impl StoreRuntime {
             }
             _ => actor.with_readers(readers),
         };
+        #[cfg(test)]
+        if let Some(gate) = &self.summary_build_gate {
+            actor = actor.with_summary_build_gate(Arc::clone(gate));
+        }
         if let Some(billing) = &self.billing {
             actor = actor.with_billing(billing.clone());
         }
