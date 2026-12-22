@@ -1299,6 +1299,8 @@ mod activation;
 mod archive;
 #[path = "agent_data/door_prefix.rs"]
 mod door_prefix;
+#[path = "agent_data/late_notice.rs"]
+mod late_notice;
 #[path = "agent_data/store_moves.rs"]
 mod store_moves;
 
