@@ -236,13 +236,11 @@ fn chatgpt_models_share_brocas_output_cap_harness() {
 
     let manifest = broca_module_serve::manifest::manifest("broca");
     let slot = &manifest.role_declarations[cortexkit_role_routing::ROLE_DECLARATIONS_KEY];
-    let runner = parse_consumer_declarations_serving(
-        &Value::Object(slot.clone()),
-        &[cortexkit_role_routing::capabilities::SELECT_WORKLOAD],
-    )
-    .unwrap()
-    .runner
-    .unwrap();
+    let runner =
+        parse_consumer_declarations_serving(&Value::Object(slot.clone()), &super::ROUTER_GROUPS)
+            .unwrap()
+            .runner
+            .unwrap();
     let limits = runner.typed_harness_limits().unwrap().unwrap();
     assert!(limits["broca"]
         .capabilities

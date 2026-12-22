@@ -187,6 +187,11 @@ fn row(grant: &Grant) -> Value {
     if let Some(expiry) = grant.expires_at_ms {
         row["expires_at_ms"] = json!(expiry);
     }
+    // Without a time of its own the page would say that the permission lasts until it is revoked,
+    // but it ends with the program run it was given for.
+    if grant.kind == GrantKind::Run {
+        row["ends_with_holder"] = json!(true);
+    }
     row
 }
 
