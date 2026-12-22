@@ -41,7 +41,7 @@ where
     }
 }
 
-fn source(
+pub(super) fn source(
     path: Option<PathBuf>,
     read: impl Fn(&Path) -> io::Result<CatalogTrust> + Send + Sync + 'static,
     status: impl StatusRequest + 'static,

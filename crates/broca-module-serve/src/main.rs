@@ -231,6 +231,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // settings arrive, so it takes the lock first.
     lock_state_root(&state_root)?;
     startup.finished("state_root_lock");
+    let catalog_trust = broca_module_serve::CatalogTrustReader::open_locked(&state_root).await;
     // A profiling build answers heap snapshot requests from a folder in its state root, so it
     // starts only once this process holds the root.
     #[cfg(feature = "heap-profile")]
@@ -459,6 +460,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         "broca",
         "catalog-refresh",
     );
+    catalog_trust.attach_status(catalog_conn.clone(), catalog_identity.clone());
     // Overrides the catalog does not serve are named once, against a loaded catalog: now when
     // a last-known-good copy is loaded, otherwise after the first successful refresh.
     let catalog_poller = provider_overrides.report_unserved(

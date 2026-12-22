@@ -28,12 +28,13 @@ type FileRead = dyn Fn(&Path) -> io::Result<CatalogTrust> + Send + Sync;
 static FILE_SLOT: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 /// A raw observation. Only a genuine status with no trust field can confirm legacy use.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TrustObservation {
     Record(CatalogTrust),
     Legacy,
     InvalidStatus,
     NoAnswer,
+    WithdrawalRefusal,
 }
 
 #[async_trait::async_trait]
@@ -137,15 +138,13 @@ impl CatalogTrustSource {
             let read = Arc::clone(&self.file_read);
             let path = path.clone();
             // An uninterruptible file read must not keep Tokio's blocking pool alive at shutdown.
-            std::thread::Builder::new()
-                .name("catalog-trust-read".into())
-                .spawn(move || {
-                    let result = read(&path);
-                    drop(slot);
-                    // A check that timed out has dropped its receiver. The late result is discarded.
-                    let _ = send.send(result);
-                })
-                .ok()?;
+            broca_owner_only::thread::spawn_named("catalog-trust-read", move || {
+                let result = read(&path);
+                drop(slot);
+                // A check that timed out has dropped its receiver. The late result is discarded.
+                let _ = send.send(result);
+            })
+            .ok()?;
             let result = timeout_at(deadline, receive).await.ok()?.ok()?;
             let now = Instant::now();
             if now >= deadline {
@@ -195,5 +194,9 @@ fn decode_status(value: Value) -> TrustObservation {
     }
 }
 
+mod reader;
+mod store;
 #[cfg(test)]
 mod tests;
+
+pub use reader::CatalogTrustReader;

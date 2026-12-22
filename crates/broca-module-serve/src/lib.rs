@@ -23,9 +23,11 @@ pub mod cache_warm;
 pub mod catalog_refresh;
 #[expect(
     dead_code,
-    reason = "the trust source is not consulted until the reader is wired"
+    reason = "the serving process opens the trust reader before it uses decisions for admission"
 )]
 mod catalog_trust;
+#[doc(hidden)]
+pub use catalog_trust::CatalogTrustReader;
 #[cfg(test)]
 mod catalog_trust_contract_tests;
 pub mod chatgpt_identity;

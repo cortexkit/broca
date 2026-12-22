@@ -1,0 +1,672 @@
+use super::*;
+
+use std::future::{ready, Future};
+use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
+
+use broca_test_support::{wait_for, wait_until, EVENT_HANG_GUARD};
+use futures::poll;
+use tokio::sync::Notify;
+
+const ID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ID_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const WITHDRAWN_FILE: &str =
+    include_str!("../../../tests/fixtures/catalog-trust/withdrawn-file.json");
+const WITHDRAWN_STATUS: &str =
+    include_str!("../../../tests/fixtures/catalog-trust/withdrawn-status.json");
+
+fn record(state: CatalogTrustState, id: &str) -> CatalogTrust {
+    CatalogTrust {
+        format: fusiform_protocol::CatalogTrustFormat::V1,
+        state,
+        id: id.into(),
+        since_ms: 0,
+        key_list_seq: 0,
+        reason: String::new(),
+    }
+}
+
+fn root(name: &str) -> PathBuf {
+    let root = broca_test_support::scratch_root().join(name);
+    broca_owner_only::create_dir(&root).unwrap();
+    root
+}
+
+#[derive(Clone)]
+struct Clock {
+    origin: Instant,
+    ms: Arc<AtomicU64>,
+}
+
+impl Clock {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            ms: Default::default(),
+        }
+    }
+
+    fn now(&self) -> Instant {
+        self.origin + Duration::from_millis(self.ms.load(Ordering::Relaxed))
+    }
+
+    fn advance(&self, ms: u64) {
+        self.ms.fetch_add(ms, Ordering::Relaxed);
+    }
+}
+
+#[async_trait::async_trait]
+impl<F, Fut> Observe for F
+where
+    F: Fn(Instant) -> Fut + Send + Sync,
+    Fut: Future<Output = TrustObservation> + Send,
+{
+    async fn observe(&self, started_at: Instant) -> TrustObservation {
+        self(started_at).await
+    }
+}
+
+fn reader(
+    disk: DiskStore,
+    clock: &Clock,
+    source: impl Observe + 'static,
+) -> Arc<CatalogTrustReader> {
+    let loaded = disk.load();
+    let clock = clock.clone();
+    let reader = CatalogTrustReader::new(Arc::new(disk), loaded, move || clock.now());
+    reader.install_source(source);
+    reader
+}
+
+fn fixed(root: &Path, clock: &Clock, observation: TrustObservation) -> Arc<CatalogTrustReader> {
+    reader(DiskStore::new(root.to_owned()), clock, move |_| {
+        ready(observation.clone())
+    })
+}
+
+type SetObservation = Arc<Mutex<TrustObservation>>;
+
+fn scripted(
+    disk: DiskStore,
+    clock: &Clock,
+    initial: TrustObservation,
+) -> (Arc<CatalogTrustReader>, SetObservation) {
+    let next = Arc::new(Mutex::new(initial));
+    let source = next.clone();
+    (
+        reader(disk, clock, move |_| ready(source.lock().unwrap().clone())),
+        next,
+    )
+}
+
+async fn saved(reader: &CatalogTrustReader) {
+    let revision = reader.state.lock().unwrap().save_revision;
+    assert_ne!(revision, 0, "the observation must request a save");
+    let mut completions = reader.writer.completions();
+    wait_for(
+        "catalog trust state to be durable",
+        completions.wait_for(|saved| *saved >= revision),
+        || {
+            format!(
+                "expected revision {revision}, durable {}",
+                reader.writer.durable_revision()
+            )
+        },
+    )
+    .await
+    .unwrap();
+}
+
+fn held_on_disk(root: &Path) -> bool {
+    DiskStore::new(root.to_owned())
+        .load()
+        .unwrap()
+        .remembered_withdrawal
+}
+
+async fn wait_for_staged_files_to_be_removed(root: &Path) {
+    wait_until("staged trust files to be removed", || {
+        ready({
+            let leftovers = std::fs::read_dir(root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+                .collect::<Vec<_>>();
+            if leftovers.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("{leftovers:?}"))
+            }
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn shared_check_expires_from_first_read_and_a_failure_cannot_extend_it() {
+    let clock = Clock::new();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let a = record(CatalogTrustState::Verified, ID_A);
+    let r = reader(DiskStore::new(root("trust-single-flight")), &clock, {
+        let (entered, release, calls, a) =
+            (entered.clone(), release.clone(), calls.clone(), a.clone());
+        move |_| {
+            let (entered, release, a) = (entered.clone(), release.clone(), a.clone());
+            let call = calls.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if call != 0 {
+                    return TrustObservation::NoAnswer;
+                }
+                entered.notify_one();
+                release.notified().await;
+                TrustObservation::Record(a)
+            }
+        }
+    });
+    let mut one = Box::pin(r.check());
+    let mut two = Box::pin(r.check());
+    assert!(poll!(one.as_mut()).is_pending());
+    wait_for("first catalog trust read", entered.notified(), String::new).await;
+    assert!(poll!(two.as_mut()).is_pending());
+    clock.advance(700);
+    release.notify_one();
+    let (one, two) = tokio::join!(one, two);
+    assert_eq!(one.decision, TrustDecision::Verified(a.clone()));
+    assert_eq!(two.decision, one.decision);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    clock.advance(299);
+    assert!(r.is_current(&one));
+    assert_eq!(r.check().await.decision, TrustDecision::Verified(a));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    clock.advance(1);
+    assert!(!r.is_current(&one));
+    let failed = r.check().await;
+    assert_eq!(failed.decision, TrustDecision::Unreadable);
+    assert!(r.is_current(&failed));
+    assert!(!r.is_current(&one));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn expired_first_result_cannot_permit_or_save() {
+    let clock = Clock::new();
+    let disk_root = root("trust-slow-first-read");
+    let r = reader(DiskStore::new(disk_root.clone()), &clock, {
+        let clock = clock.clone();
+        move |_| {
+            clock.advance(1_000);
+            ready(TrustObservation::Record(record(
+                CatalogTrustState::Verified,
+                ID_A,
+            )))
+        }
+    });
+    let result = r.check().await;
+    assert_eq!(result.decision, TrustDecision::Unreadable);
+    assert!(!r.is_current(&result));
+    assert_eq!(r.state.lock().unwrap().save_revision, 0);
+    assert!(!disk_root.join(store::FILE).exists());
+}
+
+#[tokio::test]
+async fn refusal_fences_an_older_inflight_read_and_later_verified_read_clears_the_hold() {
+    let clock = Clock::new();
+    let disk_root = root("trust-old-read-refusal");
+    let (entered, release, finished) = (
+        Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let r = reader(DiskStore::new(disk_root.clone()), &clock, {
+        let (entered, release, finished) = (entered.clone(), release.clone(), finished.clone());
+        move |_| {
+            let call = calls.fetch_add(1, Ordering::Relaxed);
+            let (entered, release, finished) = (entered.clone(), release.clone(), finished.clone());
+            async move {
+                if call == 0 {
+                    entered.notify_one();
+                    release.notified().await;
+                    finished.notify_one();
+                    TrustObservation::Record(record(CatalogTrustState::Verified, ID_A))
+                } else {
+                    TrustObservation::Legacy
+                }
+            }
+        }
+    });
+    let mut first = Box::pin(r.check());
+    assert!(poll!(first.as_mut()).is_pending());
+    wait_for("verified read A to start", entered.notified(), String::new).await;
+    r.note_withdrawal();
+    assert_eq!(r.check().await.decision, TrustDecision::Withdrawn);
+    assert!(held_on_disk(&disk_root));
+    clock.advance(1_000);
+    assert_eq!(r.check().await.decision, TrustDecision::Withdrawn);
+    release.notify_one();
+    wait_for("older read to complete", finished.notified(), String::new).await;
+    assert_eq!(first.await.decision, TrustDecision::Withdrawn);
+    drop(r);
+    let legacy = fixed(&disk_root, &clock, TrustObservation::Legacy);
+    assert_eq!(legacy.check().await.decision, TrustDecision::Withdrawn);
+    drop(legacy);
+    let b = record(CatalogTrustState::Verified, ID_B);
+    let verified = fixed(&disk_root, &clock, TrustObservation::Record(b.clone()));
+    assert_eq!(verified.check().await.decision, TrustDecision::Verified(b));
+    assert!(!held_on_disk(&disk_root));
+}
+
+#[tokio::test]
+async fn withdrawal_from_file_and_status_is_durable_before_the_check_returns() {
+    for (name, from_file) in [
+        ("trust-withdrawn-file", true),
+        ("trust-withdrawn-status", false),
+    ] {
+        let disk_root = root(name);
+        let lock = crate::state_root_lock::acquire(&disk_root).unwrap();
+        let r = CatalogTrustReader::open_locked(&disk_root).await;
+        r.install_source(super::super::tests::source(
+            from_file.then(|| disk_root.join("injected-file")),
+            |_| Ok(serde_json::from_str(WITHDRAWN_FILE).unwrap()),
+            move |_| {
+                assert!(!from_file, "a valid file must not call status");
+                let mut status: Value = serde_json::from_str(WITHDRAWN_STATUS).unwrap();
+                // The trust file's size limit does not apply to a record from status.
+                status["trust"]["reason"] = "r".repeat(600 * 1024).into();
+                ready(Some(status))
+            },
+        ));
+        assert_eq!(r.check().await.decision, TrustDecision::Withdrawn);
+        assert!(held_on_disk(&disk_root));
+        let original = DiskStore::new(disk_root.clone()).load().unwrap();
+        assert!(original.ever_observed);
+        drop(r);
+        drop(lock);
+        let _lock = crate::state_root_lock::acquire(&disk_root).unwrap();
+        let clock = Clock::new();
+        let (r, next) = scripted(
+            DiskStore::new(disk_root.clone()),
+            &clock,
+            TrustObservation::NoAnswer,
+        );
+        assert_eq!(r.check().await.decision, TrustDecision::Unreadable);
+        *next.lock().unwrap() =
+            TrustObservation::Record(record(CatalogTrustState::FirstReleasePending, ID_B));
+        clock.advance(1_000);
+        assert_eq!(r.check().await.decision, TrustDecision::Pending);
+        saved(&r).await;
+        drop(r);
+        let downgraded = fixed(&disk_root, &clock, TrustObservation::Legacy);
+        assert_eq!(downgraded.check().await.decision, TrustDecision::Withdrawn);
+        assert!(held_on_disk(&disk_root));
+    }
+}
+
+#[tokio::test]
+async fn missing_store_allows_legacy_but_unreadable_store_requires_verified() {
+    let clock = Clock::new();
+    let missing = root("trust-missing-store");
+    let no_answer = fixed(&missing, &clock, TrustObservation::NoAnswer);
+    assert_eq!(no_answer.check().await.decision, TrustDecision::Unreadable);
+    assert!(!missing.join(store::FILE).exists());
+    drop(no_answer);
+    let legacy = fixed(&missing, &clock, TrustObservation::Legacy);
+    assert_eq!(legacy.check().await.decision, TrustDecision::Legacy);
+    saved(&legacy).await;
+
+    let mut unknown = serde_json::to_value(SavedTrust::default()).unwrap();
+    unknown["format"] = "broca-catalog-trust-state/v2".into();
+    for (name, bytes) in [
+        ("corrupt", b"not JSON".to_vec()),
+        (
+            "truncated",
+            b"{\"format\":\"broca-catalog-trust-state/v1\"".to_vec(),
+        ),
+        ("unknown", serde_json::to_vec(&unknown).unwrap()),
+    ] {
+        let disk_root = root(&format!("trust-{name}-store"));
+        let path = disk_root.join(store::FILE);
+        broca_owner_only::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&bytes)
+            .unwrap();
+        let (r, next) = scripted(
+            DiskStore::new(disk_root.clone()),
+            &clock,
+            TrustObservation::Legacy,
+        );
+        assert_eq!(
+            r.check().await.decision,
+            TrustDecision::Unreadable,
+            "{name}"
+        );
+        *next.lock().unwrap() = TrustObservation::NoAnswer;
+        clock.advance(1_000);
+        assert_eq!(
+            r.check().await.decision,
+            TrustDecision::Unreadable,
+            "{name}"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        let b = record(CatalogTrustState::Verified, ID_B);
+        *next.lock().unwrap() = TrustObservation::Record(b.clone());
+        clock.advance(1_000);
+        assert_eq!(r.check().await.decision, TrustDecision::Verified(b.clone()));
+        saved(&r).await;
+        assert_eq!(
+            DiskStore::new(disk_root.clone()).load().unwrap().last_trust,
+            LastTrust::Record(b)
+        );
+        drop(r);
+        let legacy = fixed(&disk_root, &clock, TrustObservation::Legacy);
+        assert_eq!(
+            legacy.check().await.decision,
+            TrustDecision::Legacy,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reader_leaves_no_open_marker_and_restart_preserves_lawful_legacy_confirmation() {
+    let clock = Clock::new();
+    let disk_root = root("trust-reader-no-marker");
+    let r = fixed(&disk_root, &clock, TrustObservation::Legacy);
+    assert_eq!(r.check().await.decision, TrustDecision::Legacy);
+    saved(&r).await;
+    // Drop without any shutdown write, as when the process exits without recording a clean stop.
+    drop(r);
+    let stored: Value =
+        serde_json::from_slice(&std::fs::read(disk_root.join(store::FILE)).unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        serde_json::json!({
+            "format": "broca-catalog-trust-state/v1",
+            "last_trust": "unobserved",
+            "legacy_confirmed": true,
+            "ever_observed": false,
+            "remembered_withdrawal": false,
+        })
+    );
+    let (r, next) = scripted(
+        DiskStore::new(disk_root.clone()),
+        &clock,
+        TrustObservation::NoAnswer,
+    );
+    assert_eq!(r.check().await.decision, TrustDecision::Legacy);
+    *next.lock().unwrap() = TrustObservation::InvalidStatus;
+    clock.advance(1_000);
+    assert_eq!(r.check().await.decision, TrustDecision::Unreadable);
+    *next.lock().unwrap() = TrustObservation::NoAnswer;
+    clock.advance(1_000);
+    assert_eq!(r.check().await.decision, TrustDecision::Legacy);
+    *next.lock().unwrap() =
+        TrustObservation::Record(record(CatalogTrustState::FirstReleasePending, ID_B));
+    clock.advance(1_000);
+    assert_eq!(r.check().await.decision, TrustDecision::Pending);
+    saved(&r).await;
+    drop(r);
+    let offline = fixed(&disk_root, &clock, TrustObservation::NoAnswer);
+    assert_eq!(offline.check().await.decision, TrustDecision::Unreadable);
+}
+
+fn stall() -> (impl Fn() -> io::Result<()>, Arc<Notify>, mpsc::Sender<()>) {
+    let (release, blocked) = mpsc::channel();
+    let (started, wait) = (Arc::new(Notify::new()), Mutex::new(blocked));
+    let signal = started.clone();
+    let gate = move || {
+        signal.notify_one();
+        wait.lock()
+            .unwrap()
+            .recv_timeout(EVENT_HANG_GUARD)
+            .map_err(io::Error::other)
+    };
+    (gate, started, release)
+}
+
+#[tokio::test]
+async fn delayed_verified_write_cannot_replace_a_newer_saved_withdrawal() {
+    let disk_root = root("trust-old-write-refusal");
+    let clock = Clock::new();
+    let mut disk = DiskStore::new(disk_root.clone());
+    let (stall_a, a_staged, release_a) = stall();
+    disk.before_publish = Box::new(move |save| {
+        if matches!(&save.last_trust, LastTrust::Record(a) if a.id == ID_A) {
+            stall_a()?;
+        }
+        Ok(())
+    });
+    let r = reader(disk, &clock, |_| {
+        ready(TrustObservation::Record(record(
+            CatalogTrustState::Verified,
+            ID_A,
+        )))
+    });
+    let a = r.check().await;
+    assert!(matches!(a.decision, TrustDecision::Verified(_)));
+    wait_for(
+        "verified write A to stage",
+        a_staged.notified(),
+        String::new,
+    )
+    .await;
+    r.note_withdrawal();
+    assert!(!r.is_current(&a));
+    assert_eq!(r.check().await.decision, TrustDecision::Withdrawn);
+    assert!(held_on_disk(&disk_root));
+    release_a.send(()).unwrap();
+    wait_for_staged_files_to_be_removed(&disk_root).await;
+    drop(r);
+    let legacy = fixed(&disk_root, &clock, TrustObservation::Legacy);
+    assert_eq!(legacy.check().await.decision, TrustDecision::Withdrawn);
+    assert!(held_on_disk(&disk_root));
+}
+
+#[tokio::test]
+async fn verified_b_must_land_to_clear_the_hold_and_fences_a_stalled_withdrawal_write() {
+    let disk_root = root("trust-stalled-withdrawal");
+    let clock = Clock::new();
+    let mut disk = DiskStore::new(disk_root.clone());
+    let (stall_withdrawal, withdrawal_staged, release_withdrawal) = stall();
+    let (stall_b, b_staged, release_b) = stall();
+    disk.before_publish = Box::new(move |save| {
+        if save.remembered_withdrawal {
+            stall_withdrawal()?;
+        }
+        if matches!(&save.last_trust, LastTrust::Record(b) if b.id == ID_B) {
+            stall_b()?;
+        }
+        Ok(())
+    });
+    let (r, next) = scripted(
+        disk,
+        &clock,
+        TrustObservation::Record(record(CatalogTrustState::Verified, ID_A)),
+    );
+    let a = r.check().await;
+    saved(&r).await;
+    r.note_withdrawal();
+    assert!(!r.is_current(&a));
+    wait_for(
+        "withdrawal write to stall",
+        withdrawal_staged.notified(),
+        String::new,
+    )
+    .await;
+    let mut blocked = Box::pin(r.check());
+    assert!(poll!(blocked.as_mut()).is_pending());
+    let b = record(CatalogTrustState::Verified, ID_B);
+    *next.lock().unwrap() = TrustObservation::Record(b.clone());
+    clock.advance(1_000);
+    let mut check_b = Box::pin(r.check());
+    assert!(poll!(check_b.as_mut()).is_pending());
+    wait_for(
+        "verified B to stage while withdrawal is stalled",
+        b_staged.notified(),
+        String::new,
+    )
+    .await;
+    assert!(poll!(check_b.as_mut()).is_pending());
+    {
+        let state = r.state.lock().unwrap();
+        let (_, observation) = state.recent.as_ref().unwrap();
+        assert_eq!(
+            state.decide(observation, r.writer.durable_revision()),
+            TrustDecision::Withdrawn
+        );
+    }
+    release_b.send(()).unwrap();
+    assert_eq!(check_b.await.decision, TrustDecision::Verified(b.clone()));
+    assert_eq!(blocked.await.decision, TrustDecision::Verified(b.clone()));
+    release_withdrawal.send(()).unwrap();
+    wait_for_staged_files_to_be_removed(&disk_root).await;
+    assert_eq!(r.check().await.decision, TrustDecision::Verified(b.clone()));
+    drop(r);
+    let reopened = DiskStore::new(disk_root).load().unwrap();
+    assert_eq!(reopened.last_trust, LastTrust::Record(b));
+    assert!(!reopened.remembered_withdrawal);
+}
+
+#[tokio::test]
+async fn failed_withdrawal_keeps_its_hold_and_retry_when_pending_or_legacy_is_observed() {
+    let disk_root = root("trust-failed-withdrawal");
+    let clock = Clock::new();
+    let mut disk = DiskStore::new(disk_root.clone());
+    let fail = Arc::new(AtomicBool::new(true));
+    let failed = Arc::new(AtomicUsize::new(0));
+    disk.before_publish = Box::new({
+        let (fail, failed) = (fail.clone(), failed.clone());
+        move |save| {
+            if save.remembered_withdrawal && fail.load(Ordering::Relaxed) {
+                failed.fetch_add(1, Ordering::Relaxed);
+                return Err(io::Error::other("injected withdrawal write failure"));
+            }
+            Ok(())
+        }
+    });
+    let (r, next) = scripted(disk, &clock, TrustObservation::Legacy);
+    let legacy = r.check().await;
+    saved(&r).await;
+    r.note_withdrawal();
+    assert!(!r.is_current(&legacy));
+    let mut original = Box::pin(r.check());
+    assert!(poll!(original.as_mut()).is_pending());
+    wait_until("withdrawal to fail and retry", || {
+        ready(match failed.load(Ordering::Relaxed) {
+            count if count >= 2 => Ok(()),
+            count => Err(format!("{count} failed attempts")),
+        })
+    })
+    .await;
+    assert!(!held_on_disk(&disk_root));
+    clock.advance(1_000);
+    let mut concurrent = Box::pin(r.check());
+    assert!(poll!(concurrent.as_mut()).is_pending());
+    wait_until("live legacy observation with unsaved withdrawal", || {
+        ready({
+            let state = r.state.lock().unwrap();
+            match state.recent.as_ref() {
+                Some((_, TrustObservation::Legacy)) => Ok(()),
+                _ => Err("no legacy observation yet".into()),
+            }
+        })
+    })
+    .await;
+    assert!(poll!(concurrent.as_mut()).is_pending());
+    clock.advance(3_000);
+    r.changed.send_replace(());
+    assert_eq!(concurrent.await.decision, TrustDecision::Withdrawn);
+    assert_eq!(original.await.decision, TrustDecision::Withdrawn);
+    *next.lock().unwrap() = TrustObservation::NoAnswer;
+    assert_eq!(r.check().await.decision, TrustDecision::Unreadable);
+    clock.advance(1_000);
+    *next.lock().unwrap() =
+        TrustObservation::Record(record(CatalogTrustState::FirstReleasePending, ID_B));
+    assert_eq!(r.check().await.decision, TrustDecision::Pending);
+    assert!(r
+        .state
+        .lock()
+        .unwrap()
+        .withdrawal_held(r.writer.durable_revision()));
+    fail.store(false, Ordering::Relaxed);
+    saved(&r).await;
+    let persisted = DiskStore::new(disk_root.clone()).load().unwrap();
+    assert!(persisted.remembered_withdrawal);
+    assert_eq!(persisted.last_trust, LastTrust::WithdrawalRefusal);
+    drop(r);
+    let legacy = fixed(&disk_root, &clock, TrustObservation::Legacy);
+    assert_eq!(legacy.check().await.decision, TrustDecision::Withdrawn);
+}
+
+#[tokio::test]
+async fn failed_verified_b_preserves_the_saved_withdrawal_until_a_retry_lands() {
+    let disk_root = root("trust-failed-verified");
+    let clock = Clock::new();
+    let withdrawal = fixed(
+        &disk_root,
+        &clock,
+        TrustObservation::Record(record(CatalogTrustState::Withdrawn, ID_A)),
+    );
+    assert_eq!(withdrawal.check().await.decision, TrustDecision::Withdrawn);
+    drop(withdrawal);
+    let b = record(CatalogTrustState::Verified, ID_B);
+    let mut disk = DiskStore::new(disk_root.clone());
+    let failed = Arc::new(AtomicUsize::new(0));
+    let allow_b = Arc::new(AtomicBool::new(false));
+    disk.before_publish = Box::new({
+        let (failed, allow_b) = (failed.clone(), allow_b.clone());
+        move |_| {
+            if allow_b.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            failed.fetch_add(1, Ordering::Relaxed);
+            Err(io::Error::other("injected verified write failure"))
+        }
+    });
+    let (r, _) = scripted(disk, &clock, TrustObservation::Record(b.clone()));
+    let mut check = Box::pin(r.check());
+    assert!(poll!(check.as_mut()).is_pending());
+    wait_until("verified B to fail and retry", || {
+        ready(match failed.load(Ordering::Relaxed) {
+            count if count >= 2 => Ok(()),
+            count => Err(format!("{count} failed attempts")),
+        })
+    })
+    .await;
+    clock.advance(3_000);
+    r.changed.send_replace(());
+    assert_eq!(check.await.decision, TrustDecision::Withdrawn);
+    assert!(held_on_disk(&disk_root));
+    drop(r);
+    let restarted = fixed(&disk_root, &clock, TrustObservation::Legacy);
+    assert_eq!(restarted.check().await.decision, TrustDecision::Withdrawn);
+    drop(restarted);
+
+    let mut disk = DiskStore::new(disk_root.clone());
+    disk.before_publish = Box::new(move |_| {
+        if allow_b.swap(true, Ordering::Relaxed) {
+            Ok(())
+        } else {
+            Err(io::Error::other("fail the first save after restart"))
+        }
+    });
+    let r = reader(disk, &clock, move |_| {
+        ready(TrustObservation::Record(record(
+            CatalogTrustState::Verified,
+            ID_B,
+        )))
+    });
+    assert_eq!(r.check().await.decision, TrustDecision::Verified(b.clone()));
+    drop(r);
+    let persisted = DiskStore::new(disk_root.clone()).load().unwrap();
+    assert_eq!(persisted.last_trust, LastTrust::Record(b));
+    assert!(!persisted.remembered_withdrawal);
+    let legacy = fixed(&disk_root, &clock, TrustObservation::Legacy);
+    assert_eq!(legacy.check().await.decision, TrustDecision::Legacy);
+}
