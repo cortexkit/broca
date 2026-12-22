@@ -254,6 +254,10 @@ the same `call_key` within 7 days answers the recorded result and is never bille
 A recorded refusal is final too, a transient one included: the repeat answers it with the
 same spend mark (`cost_usd`, `cost_unmeasured`, `cost_unknown` or `no_spend`) and runs
 nothing. A caller that wants another try sends a new `call_key`.
+A try the session runtime could not take at that moment (after a start, before the store's
+key has loaded; while broca stops; while routing doesn't answer) is not recorded: the repeat
+gets the answer of a run an earlier try started, or starts it. Such a refusal says
+`cost_unknown` when an earlier try may have started a run.
 A repeat after the 7 days is a new call: until the hourly sweep removes the old record it is
 refused as a transient `provider_error` that spent nothing, and once removed it runs in new
 sessions, since the admission time in the session name differs.
