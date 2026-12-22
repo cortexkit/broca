@@ -50,6 +50,7 @@ mod authorization;
 mod expiry;
 mod parked_status;
 pub use crate::closed_view_load::view as load_stored_view;
+mod held_calls;
 mod plan_reads;
 pub(crate) use expiry::ExpiryRead;
 
@@ -83,6 +84,15 @@ type RecoveryHeadReadHook = Box<dyn Fn(&SessionAddr) + Send + Sync>;
 #[cfg(all(test, feature = "test-clock"))]
 type RecoveryInventoryReadHook = Box<dyn Fn(StorageClass) -> std::io::Result<()> + Send + Sync>;
 
+/// How long a session stays at the position a view of it is loaded at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stay {
+    /// Until something is sent to it: no run is going on.
+    UntilWritten,
+    /// Only until the next append of the run that goes on in it.
+    Passing,
+}
+
 /// What the module needs to serve sessions kept in the session store. Keys are installed into
 /// the shared runtime as they arrive, so already-open sessions see new setup name spaces too.
 pub struct StoreRuntime {
@@ -113,6 +123,7 @@ pub struct StoreRuntime {
     heads: crate::store_head::KeptHeads,
     authorization: crate::store_authorization::AuthorizationCache,
     plan_reads: plan_reads::PlanReads,
+    held_calls: held_calls::KeptHeldCalls,
     parked_pages: crate::store_read::parked_page::ParkedPages,
     parked_status: parked_status::ParkedStatus,
     startup_shapes: recovery::StartupShapes,
@@ -373,6 +384,7 @@ impl StoreRuntime {
             heads: Default::default(),
             authorization: Default::default(),
             plan_reads: Default::default(),
+            held_calls: Default::default(),
             parked_pages: Default::default(),
             parked_status: Default::default(),
             startup_shapes: Default::default(),
@@ -888,7 +900,7 @@ impl StoreRuntime {
         reason: &'static str,
     ) -> Result<Arc<crate::store_read::StoredView<LocalBackend>>, SessionError> {
         let addr = broca_core::session_addr(key);
-        let load = self.load_view(key, class, position, None);
+        let load = self.load_view(key, class, position, None, Stay::UntilWritten);
         self.views.view(&addr, position, reason, load).await
     }
 
@@ -900,6 +912,7 @@ impl StoreRuntime {
         class: StorageClass,
         position: Position,
         stream_head: Option<Option<broca_core::Cursor>>,
+        stay: Stay,
     ) -> Result<crate::store_read::StoredView<LocalBackend>, SessionError> {
         let view = Session::view_at(
             self.backend(class),
@@ -919,8 +932,12 @@ impl StoreRuntime {
                 self.parts_for(class, view.head().cipher()),
                 None,
             );
-            Box::pin(self.learn_plan_reads(key, class, &view, false)).await;
-            Box::pin(self.learn_parked_status(key, class, &view, None)).await;
+            // What a later read at this position is answered from. A running session has left the
+            // position before one comes.
+            if stay == Stay::UntilWritten {
+                Box::pin(self.learn_plan_reads(key, class, &view, false)).await;
+                Box::pin(self.learn_parked_status(key, class, &view, None)).await;
+            }
         }
         Ok(crate::store_read::StoredView::lazy(
             view,
@@ -1379,6 +1396,8 @@ impl StoreRuntime {
         ))
     }
 
+    /// The held calls `call_keys` as the session `key` stands at `position`, or now when no actor
+    /// names one. Read once for as long as the session stays there (see `held_calls`).
     async fn read_held_calls(
         &self,
         key: &BindIdentity,
@@ -1386,6 +1405,19 @@ impl StoreRuntime {
         call_keys: &[String],
         position: Option<Position>,
     ) -> Result<Option<crate::store_reads::StoreReadReply>, SessionError> {
+        use crate::store_reads::StoreReadReply;
+        let addr = SessionAddr(broca_core::session_addr(key));
+        // A position that can't be told, as of a session being moved, is the read's to report.
+        let at = match position {
+            Some(at) => Some(at),
+            None => Session::stored_position(&self.backend(class), &addr, self.deployment())
+                .await
+                .ok()
+                .flatten(),
+        };
+        if let Some(held) = at.and_then(|at| self.held_calls.get(&addr.0, at, call_keys)) {
+            return Ok(Some(StoreReadReply::HeldCalls(Ok(held))));
+        }
         let Some(ledger) = broca_session_store::session::StoredLedger::replay_at(
             self.backend(class),
             SessionAddr(broca_core::session_addr(key)),
@@ -1397,10 +1429,15 @@ impl StoreRuntime {
         else {
             return Ok(None);
         };
+        let at = ledger.position();
         let held = crate::late_results_puller::held_call_records_replayed(ledger, call_keys)
             .await
+            .map(Arc::new)
             .map_err(|error| format!("{error:?}"));
-        Ok(Some(crate::store_reads::StoreReadReply::HeldCalls(held)))
+        if let Ok(held) = &held {
+            self.held_calls.keep(addr.0, at, call_keys, held);
+        }
+        Ok(Some(StoreReadReply::HeldCalls(held)))
     }
 
     /// Asks the store actor of the session `key`, kept in the root of `class`, to serve
@@ -1491,7 +1528,8 @@ impl StoreRuntime {
                         // No run is running, so the session stays at this position until its
                         // next write, and the view serves the reads that follow, as a closed
                         // session's view does.
-                        let load = self.load_view(key, class, position, stream_head);
+                        let stay = Stay::UntilWritten;
+                        let load = self.load_view(key, class, position, stream_head, stay);
                         self.views.view(&addr, position, reason, load).await
                     } else {
                         // A running session moves past this position with its next append, so
@@ -1503,7 +1541,7 @@ impl StoreRuntime {
                             None => closed_view_load::load(
                                 &addr,
                                 reason,
-                                self.load_view(key, class, position, stream_head),
+                                self.load_view(key, class, position, stream_head, Stay::Passing),
                             )
                             .await
                             .map(|view| {

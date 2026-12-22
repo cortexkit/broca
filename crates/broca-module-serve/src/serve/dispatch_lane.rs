@@ -63,6 +63,9 @@ pub(super) async fn run_in_turn<F: std::future::Future>(
     method: &str,
     request: F,
 ) -> F::Output {
+    // On the heap: it holds the state of every operation, and each layer that takes it by value
+    // would keep room for it again.
+    let request = Box::pin(request);
     match turn {
         Some(turn) if reads_as_it_stands(method) => {
             let lane = Arc::clone(&turn.lane);

@@ -26,6 +26,12 @@ use broca_session_store::codec::Id128;
 
 use super::{RunWalk, SettledKey};
 
+#[cfg(test)]
+thread_local! {
+    /// How many records this thread's status reads walked.
+    pub(super) static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The walks of unfinished runs, by session address.
 #[derive(Default)]
 pub(crate) struct KeptWalks(Mutex<Kept>);

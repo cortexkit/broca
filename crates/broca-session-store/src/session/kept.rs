@@ -381,8 +381,9 @@ impl<B: SessionBackend> Session<B> {
     /// them sent the whole read to a load of the whole session: a lookup of an id in the sealed
     /// id index that names only a few records (see `Session::sealed_found`), one record read back
     /// from the open log (`Session::open_record`), a message id's ordinal from sealed facts
-    /// (`Session::facts_ordinal`), one sealed message (`Session::message`) and a page of a few
-    /// sealed messages (`Session::unjoined_entries`).
+    /// (`Session::facts_ordinal`), one sealed message (`Session::message`), a page of a few
+    /// sealed messages (`Session::unjoined_entries`), and the start of the run a ledger record was
+    /// written in when it stands close before it (`Session::run_start_before`).
     pub fn in_memory(&self) -> InMemory<'_> {
         *self.memory_refused.lock() = None;
         self.memory_only.store(true, Ordering::SeqCst);

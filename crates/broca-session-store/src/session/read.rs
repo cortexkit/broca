@@ -341,7 +341,7 @@ impl<B: SessionBackend> Session<B> {
     /// The layout of sealed segment `object`: its header and index, read by ranges (the leading
     /// bytes, the footer, then the index), never its blocks. Kept while the session is open, so
     /// later reads of the segment fetch only their blocks. `None` when no such object is stored.
-    async fn sealed_layout(
+    pub(super) async fn sealed_layout(
         &self,
         object: &str,
         key: &crate::frame::FrameKey,
@@ -375,7 +375,7 @@ impl<B: SessionBackend> Session<B> {
 
     /// The records of block `position` of sealed segment `object`, whose layout is `layout`:
     /// fetches that block's bytes alone.
-    async fn sealed_block(
+    pub(super) async fn sealed_block(
         &self,
         object: &str,
         layout: &SegmentLayout,

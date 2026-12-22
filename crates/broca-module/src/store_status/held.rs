@@ -15,7 +15,8 @@ pub(super) struct Calls {
     named: Vec<(ToolCallId, String)>,
     /// The names intents recorded since that message, each with its batch.
     intended: Vec<(String, ToolCallId, String)>,
-    /// Every call the run's providers held, with its batch, in held order.
+    /// The calls the run's providers held since its latest batch started, each with its batch, in
+    /// held order. Only an open batch's calls are waited for, and that is the latest one.
     held: Vec<(String, ToolCallId)>,
 }
 
@@ -45,6 +46,7 @@ impl Calls {
                     ));
                 }
             }
+            Record::BatchStart(_) => self.held.clear(),
             Record::ToolHeld(held) => {
                 self.held
                     .push((held.batch_id.clone(), held.tool_call_id.clone()));

@@ -158,10 +158,12 @@ impl<'a, B: SessionBackend> StatusSource<'a, B> {
         }
     }
 
-    /// Whether a walk of a run may go on from an earlier read's. A read that records its lookups
-    /// for a memo reads the whole run, so the memo holds every record its own reads ask for.
-    pub(super) fn walks_on(&self) -> bool {
-        self.full().is_some() && self.recording.lock().expect("status lookups").is_none()
+    /// The full session, for a read that may take a shorter way than the lookups a memo records:
+    /// `None` while this source records them, so that the memo holds every record its own reads
+    /// will ask for.
+    pub(super) fn unrecorded(&self) -> Option<&Session<B>> {
+        self.full()
+            .filter(|_| self.recording.lock().expect("status lookups").is_none())
     }
 
     pub(super) fn kept_run_start(&self, run_id: &str) -> Option<u64> {
