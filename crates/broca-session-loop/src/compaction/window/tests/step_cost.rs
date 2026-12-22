@@ -174,3 +174,50 @@ async fn what_preparing_each_more_step_costs() {
         );
     }
 }
+
+/// What a starting run asks its session for, on windows of messages of the sizes real chats have.
+#[tokio::test]
+#[ignore = "writes windows of up to ten thousand large messages to time what a run's start reads"]
+async fn what_a_runs_start_reads_of_its_window() {
+    use broca_session_store::synthetic::Shape;
+
+    for messages in [1_000, 3_000, 10_000] {
+        let backend = MemoryBackend::default();
+        let mut parts = MemoryParts::default();
+        let mut session = edited_window(&backend, &mut parts, 10).await;
+        let long = Long {
+            window: messages * 2,
+            shape: Shape::production(messages),
+            ..Long::new(messages)
+        };
+        write_long(&mut session, &long, |_| {}).await.unwrap();
+        let mut start = session
+            .operations
+            .run
+            .as_ref()
+            .and_then(|run| run.start.clone())
+            .unwrap();
+        start.run_id = "next".into();
+        session
+            .append(&[Record::RunStart(Box::new(start))], true)
+            .await
+            .unwrap();
+        let log = backend.log_bytes_read();
+        let started = std::time::Instant::now();
+        let walked = session
+            .ledger_tail_until(broca_session_store::session::is_floor_anchor)
+            .await
+            .unwrap();
+        let (walk, read) = (started.elapsed(), backend.log_bytes_read() - log);
+        let started = std::time::Instant::now();
+        let held = Writer::cut_records(&session).await.unwrap();
+        eprintln!(
+            "{messages} messages: a walk to the newest attempt {:.2} ms and {read} log bytes for \
+             {} records, the cut records {:.3} ms for {}",
+            walk.as_secs_f64() * 1e3,
+            walked.len(),
+            started.elapsed().as_secs_f64() * 1e3,
+            held.len(),
+        );
+    }
+}

@@ -16,7 +16,9 @@ use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::fold::operations::Operations;
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::Record;
-use broca_session_store::session::{MediaError, NewInputMedia, Session, SessionError};
+use broca_session_store::session::{
+    is_cut_boundary, is_floor_anchor, MediaError, NewInputMedia, Session, SessionError,
+};
 
 /// A run appends one model attempt at a time. Its live observer takes the matching request
 /// facts during the append, without writing them to the session log.
@@ -548,12 +550,21 @@ impl<B: SessionBackend> Writer for Session<B> {
     }
 
     async fn cut_records(&self) -> Result<Vec<Record>, SessionError> {
-        let records = self
-            .ledger_tail_until(|record| {
-                is_floor_anchor(record)
-                    || matches!(record, Record::RunStart(start) if start.renderer_version < 4 && self.operations.run.as_ref().is_none_or(|run| run.run_id != start.run_id))
-            })
-            .await?;
+        let stops = |record: &Record| {
+            is_floor_anchor(record)
+                || matches!(record, Record::RunStart(start) if start.renderer_version < 4 && self.operations.run.as_ref().is_none_or(|run| run.run_id != start.run_id))
+        };
+        if let Some(tail) = self.cut_tail() {
+            let from = tail
+                .iter()
+                .rposition(|(_, record)| stops(record))
+                .unwrap_or_default();
+            return Ok(tail[from..]
+                .iter()
+                .map(|(_, record)| record.clone())
+                .collect());
+        }
+        let records = self.ledger_tail_until(stops).await?;
         Ok(records
             .into_iter()
             .rev()
@@ -987,20 +998,9 @@ pub fn is_cut_attempt(record: &Record) -> bool {
     matches!(record, Record::Attempt(attempt) if attempt.is_cut())
 }
 
-// A restart's sealed_in_flight attempt records spend, not the request's signed floor
-// (see cut_attempt_record). Its missing floor is not evidence that no floor applied.
-// Keep walking across it so replay also sees any intervening configuration changes.
-fn is_floor_anchor(record: &Record) -> bool {
-    matches!(record, Record::Attempt(a) if a.is_cut() && a.outcome != "sealed_in_flight")
+fn is_cut_record(record: &Record) -> bool {
+    is_floor_anchor(record) || is_cut_boundary(record)
 }
 
-fn is_cut_record(record: &Record) -> bool {
-    is_floor_anchor(record)
-        || matches!(
-            record,
-            Record::RunStart(_)
-                | Record::ConfigRefrozen(_)
-                | Record::RefreshApplied(_)
-                | Record::TranscriptReverted(_)
-        )
-}
+#[cfg(test)]
+mod cut_tests;
