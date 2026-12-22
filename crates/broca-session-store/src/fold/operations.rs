@@ -1101,7 +1101,8 @@ state! {
         /// The run of the latest queued send that ended undelivered, while no later run has
         /// started or ended. That run never started, so `run` still holds the one before it.
         /// Readers of the latest run's state show this one unless `run` is going or paused.
-        36 opt pub undelivered: Undelivered => {
+        // 36 is `activity_watermark_ms` in the release that reads each call's outcome.
+        37 opt pub undelivered: Undelivered => {
             owner: "queue",
             reset: "run_start or run_end",
             bound: Bound::Declared,

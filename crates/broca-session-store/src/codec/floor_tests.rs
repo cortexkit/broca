@@ -274,7 +274,7 @@ fn catalog_trust_floor_is_not_raised_on_open() {
     check_floor(V16);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V16));
     assert!(!KNOWN_FEATURES.contains(&"record-fields/v15"));
-    assert!(Operations::FIELDS.contains(&(36, "undelivered", false)));
+    assert!(Operations::FIELDS.contains(&(37, "undelivered", false)));
 }
 
 /// A retraction that says how its send ended is refused by a build that only knows retracted

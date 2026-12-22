@@ -103,8 +103,8 @@ pub const SESSION_ADOPTED_FEATURE: &str = "record-fields/v14";
 
 /// Folders of stored sessions that may hold a run frozen with the trust id of the model list it
 /// used (`RunConfig.trust_id`), or a queued send that ended undelivered in the same record as its
-/// run's error (`Retraction.ended`). A reader that drops the id can continue a run whose list is no longer trusted, and one that
-/// skips the end reports the send as retracted.
+/// run's error (`Retraction.ended`). A reader that drops the id can continue a run whose list is no
+/// longer trusted, and one that skips the end reports the send as retracted.
 pub const CATALOG_TRUST_FEATURE: &str = "record-fields/v16";
 
 /// Feature names this build accepts from session logs, store cuts and session moves.

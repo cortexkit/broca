@@ -591,7 +591,7 @@ fn an_undelivered_run_is_kept_until_a_later_run_starts_or_ends() {
         .map(|field| field.unwrap().number)
         .filter(|number| *number > 35)
         .collect();
-    assert_eq!(added, [36]);
+    assert_eq!(added, [37]);
 
     for later in [start(), ended("r")] {
         let mut next = undelivered.clone();
