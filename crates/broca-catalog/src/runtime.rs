@@ -901,7 +901,8 @@ impl CatalogSnapshot {
             .map(|(_, model)| model.cost.clone())
     }
 
-    /// Rates for a single accelerated mode at this prompt size, with no fallback to another mode.
+    /// Rates for a single mode at this prompt size, with no fallback to another mode. Which
+    /// level reserves at them is decided by [`crate::live::reserved_rates`].
     pub fn spend_mode_rates(
         &self,
         provider_id: &str,

@@ -46,7 +46,7 @@ use reasoning_mode::apply_reasoning_mode;
 pub use reasoning_mode::ReasoningModeAdmission;
 pub use service_tier::{
     apply_approved_service_tier, check_route_service_tier, check_service_tier_level,
-    recheck_frozen_service_tier, TierQuote,
+    recheck_frozen_service_tier, reserved_rates, TierQuote,
 };
 use service_tier::{apply_service_tier, freeze_route_service_tier, TierChoice, TierModes};
 use token_limits::catalog_context_limit;

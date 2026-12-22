@@ -3,6 +3,14 @@ fn install_queued_ultrafast_catalog() -> TestCatalog {
 }
 
 fn install_tier_catalog(second_provider: bool) -> TestCatalog {
+    install_catalog(tier_catalog(second_provider, |_| {}))
+}
+
+/// The tier test catalog, with its model rows as `edit` leaves them.
+fn tier_catalog(
+    second_provider: bool,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> Arc<broca_catalog::CatalogCache> {
     let rate = |units: u64| {
         serde_json::json!({
             "currency": "USD", "exponent": 9, "state": "priced", "units": units
@@ -45,11 +53,12 @@ fn install_tier_catalog(second_provider: bool) -> TestCatalog {
             "wire.api":{"value":"https://api.anthropic.com/v1","from":"curated"},
         });
     }
+    edit(&mut value["models"]);
     let response = serde_json::from_value(value).unwrap();
     let cache = Arc::new(broca_catalog::CatalogCache::empty());
     cache
         .install_for_test(response, broca_catalog::CatalogSource::Fusiform)
         .unwrap();
-    install_catalog(cache)
+    cache
 }
 

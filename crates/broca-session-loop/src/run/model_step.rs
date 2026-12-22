@@ -76,6 +76,12 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
             .map(|seal| seal.with_request_facts(Arc::clone(&context.request.sent))),
         progress: seams.step_progress.clone(),
         first_attempt,
+        before_attempt: fallback_send::before_attempt(
+            seams,
+            admission,
+            selection,
+            routing.routed_model,
+        ),
         attempt_hook: None,
     };
     // A cancel drops the call while it hasn't returned its stream, so a call slow to answer

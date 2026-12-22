@@ -69,6 +69,8 @@ async fn routing_answers_decide_the_level_through_first_dispatch() {
         (Some("ultrafast"), false, json!("standard"), "standard", Some("default"), (1, 2)),
         (Some("fast"), false, json!("standard"), "standard", Some("default"), (1, 2)),
         (Some("ultrafast"), true, json!("ultrafast"), "ultrafast", Some("ultrafast"), (3, 4)),
+        // Flex is cheaper, but reserves at the Standard price.
+        (Some("flex"), false, json!("flex"), "flex", Some("flex"), (1, 2)),
     ];
     let budget = budget_request_samples::AdmissionBudget::start(&root, taken.len()).await;
     let rows = vec![openai_alias_row(OPENAI_ALIAS, &["openai"])];

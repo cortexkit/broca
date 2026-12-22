@@ -22,6 +22,7 @@ pub mod cache_routing;
 pub mod cache_warm;
 pub mod catalog_refresh;
 pub mod chatgpt_identity;
+pub mod frozen_tier;
 pub mod grant_revokes;
 // Moved into broca-module so the session converter, which the daemon now depends on, can use it
 // without depending on this crate. Kept at this path for every existing caller.

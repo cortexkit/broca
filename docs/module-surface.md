@@ -981,8 +981,14 @@ covered by a plan. A missing, unknown, invalidated or older-than-60-second answe
 metered, as does a plan answer whose `charge_basis_until_ms` has passed. Prices still come
 from the catalog.
 Resuming a run keeps the recorded speed. If its required prices are no longer available,
-broca stops before sending with `service_tier_unavailable`. A run already paused on the
-Spending Tracker's verdict stays paused if broca cannot rebuild its estimate.
+broca stops before sending with `service_tier_unavailable`, also between two attempts of one
+request. A run already paused on the Spending Tracker's verdict ends that way too once its level
+is gone, and stays paused while broca cannot rebuild its estimate for any other reason.
+Flex reserves at the Standard price, though it needs its own.
+
+A refusal fallback is a second paid request: before broca sends one, it needs a price for its own
+model and a reservation of its own (`<run id>:step-<n>:fallback-<k>`, on the run's hold, asked for
+with `card: "never"`). Without either, the fallback is not sent and the model's refusal stands.
 
 Tier-bearing queued sends retain the open `service_tier_level` string and require a reader
 supporting `service-tier-queue/v1`, available since broca 0.3.298. The legacy closed

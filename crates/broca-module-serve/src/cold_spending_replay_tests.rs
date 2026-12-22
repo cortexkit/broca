@@ -522,3 +522,87 @@ fn run_status(serve: &TierServeRig, run: &str) -> impl std::future::Future<Outpu
         serde_json::to_value(status).unwrap()
     }
 }
+
+/// The catalog drops the run's frozen level while the run waits on its spending pause. The
+/// person's approval then ends the run with that reason: nothing is sent, and it doesn't go on
+/// waiting for a level that is gone.
+#[tokio::test]
+async fn an_approval_after_the_level_lost_its_price_ends_the_run_unsent() {
+    if !run_catalog_drift_child(
+        "cold_spending_replay::an_approval_after_the_level_lost_its_price_ends_the_run_unsent",
+    ) {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("cold-spending-unpriced");
+    let http = resume_http_fixture().await;
+    let router = Arc::new(ColdRouter::default());
+    set_clock(&root, START_MS);
+    router.answers.lock().unwrap().extend([
+        Answer::Refuse {
+            spent_nanos: 9,
+            reset_in_ms: 3_600_000,
+        },
+        Answer::Approve,
+    ]);
+    let mut first = ColdRuntime::open(&root, &router, &http.url).await;
+    let model =
+        json!({"provider": OPENAI_ALIAS, "model": "test-ultrafast", "service_tier": "ultrafast"});
+    let send = first
+        .serve
+        .call(
+            "session.send",
+            json!({"send_id": "cold-spend", "prompt": PROMPT, "plan": selection_plan(Some(model)),
+                "generation": {"max_output_tokens": 100}}),
+        )
+        .await;
+    let run = tier_run(&send);
+    let (_, paused) = first.serve.ended(&run).await;
+    assert_eq!(tier_reply(&paused)["result"]["state"], "paused");
+    drop(first.close().await);
+
+    broca_catalog::install_global_catalog_cache(tier_catalog(false, |models| {
+        let row = models["openai/test-ultrafast"].as_object_mut().unwrap();
+        row.retain(|key, _| !key.ends_with(".mode.ultrafast"));
+    }));
+    let second = ColdRuntime::open(&root, &router, &http.url).await;
+    let session = second.serve.session.clone();
+    second
+        .serve
+        .registry
+        .open_registered_sessions(vec![session], 1)
+        .await;
+    broca_test_support::wait_until("the approved run ends", || {
+        let status = run_status(&second.serve, &run);
+        async move {
+            let status = status.await;
+            if status["state"] == "error" {
+                Ok(())
+            } else {
+                Err(status.to_string())
+            }
+        }
+    })
+    .await;
+    assert_eq!(router.asked().len(), 2);
+    assert!(http.requests.lock().unwrap().is_empty(), "nothing was sent");
+    let records = second.serve.records().await;
+    assert_eq!(count(&records, |r| matches!(r, Record::Attempt(_))), 0);
+    let error = records
+        .iter()
+        .find_map(|record| match record {
+            Record::RunEnd(end) => end.error.as_ref().map(|error| error.parse().clone()),
+            _ => None,
+        })
+        .expect("the run's end names the refusal");
+    assert_eq!(error["provider_code"], "service_tier_unavailable");
+    assert_eq!(error["class"], "permanent");
+    // Ending the run looks up its hold, with no amount, to release it.
+    let verdicts = second.budget.verdicts();
+    assert!(
+        verdicts.iter().all(|asked| asked.est_cost_nanos == 0),
+        "nothing was reserved for it: {verdicts:?}"
+    );
+    drop(second.close().await);
+    std::fs::remove_dir_all(root).unwrap();
+}

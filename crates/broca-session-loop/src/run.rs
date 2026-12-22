@@ -85,6 +85,7 @@ mod call_plan;
 use call_plan::{hook_plan, plan_calls, CallPlan};
 mod dispatch;
 mod dispatch_records;
+mod fallback_send;
 use dispatch_records::{terminal, terminal_with_reason};
 mod client_fallback;
 mod live_step;
@@ -2539,6 +2540,7 @@ where
             &seams.bind,
             seams.provider,
             mid_run::FirstRoute {
+                blocked: &fallback_send::blocked(seams, admission).await,
                 cut_step: durable_media_step
                     .filter(|_| (next_boundary || replaying_spend_limit) && call_ready),
                 step: step_id,
@@ -2669,7 +2671,11 @@ where
             .is_some_and(|client| client.probe_for_reasoning);
         let outcome = loop {
             if std::mem::take(&mut check_spend) {
-                match Box::pin(spend_limit::check(writer, seams, admission, step_id, &opts)).await {
+                match Box::pin(spend_limit::check(
+                    writer, seams, admission, step_id, &route, &opts,
+                ))
+                .await
+                {
                     Ok(Some(limit)) => {
                         return spend_limit::park(writer, seams, admission, limit, None).await
                     }
@@ -2754,12 +2760,17 @@ where
             // it arms are durable before the same step is re-sent to the fallback model. The
             // refused answer is not kept. A resume after that barrier sends the step there.
             if let Ok(step) = &outcome {
-                if let Some(fallback) = route
-                    .resend_to(
-                        &step.message,
-                        step.finish_reason == FinishReason::ContentFilter,
-                    )
-                    .cloned()
+                let refused = step.finish_reason == FinishReason::ContentFilter;
+                let target = route.resend_to(&step.message, refused).cloned();
+                if let Some(fallback) = fallback_send::allowed_resend(
+                    target,
+                    writer,
+                    seams,
+                    admission,
+                    (step_id, step),
+                    &opts,
+                )
+                .await
                 {
                     let now = Some((seams.now_ms)()).filter(|at| *at != 0);
                     let schedule = broca_core::refusal_fallback::on_source_refusal(

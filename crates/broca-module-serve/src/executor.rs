@@ -27,6 +27,7 @@ mod account_persona;
 pub use account_listing::refresh_listing;
 use account_listing::{latest_listing, vault_login_is_missing};
 use account_persona::{persona_for_resumed_account, refreeze_persona};
+mod continuation_refusal;
 mod move_setup;
 mod persistent_admission;
 mod plan_selection;
@@ -1587,7 +1588,7 @@ impl<'a> AccountMoves<'a> {
                     limit_window = wall.limit_window,
                     "routing refused the run's account-continuation request"
                 );
-                Err(Answer::Stay(Some(continuation_refusal_answer(refusal))))
+                Err(Answer::Stay(Some(continuation_refusal::answer(refusal))))
             }
             other => {
                 tracing::warn!(
@@ -1656,21 +1657,6 @@ impl<'a> AccountMoves<'a> {
         }
         Ok(config)
     }
-}
-
-fn continuation_refusal_answer(
-    refusal: cortexkit_role_routing::account_continue::ContinueRefusal,
-) -> broca_protocol::error::AccountContinueAnswer {
-    let mut answer = broca_protocol::error::AccountContinueAnswer {
-        routing_code: refusal.routing_code,
-        until_ms: None,
-        reason: refusal.detail["reason"].as_str().map(str::to_owned),
-        spend_limit: None,
-    };
-    if answer.is_concurrency_refusal() {
-        answer.until_ms = refusal.detail["reset_at_ms"].as_u64();
-    }
-    answer
 }
 
 #[async_trait]
@@ -1905,6 +1891,12 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
     }
     fn spend_budget(&self) -> Option<&broca_session_loop::spend_limit::RunBudget> {
         self.spend_budget
+    }
+    fn before_attempt(
+        &self,
+        sending: &broca_session_loop::account_move::Sending<'_>,
+    ) -> Option<Arc<dyn broca_core::provider::BeforeAttempt>> {
+        broca_module_serve::frozen_tier::before_attempt(sending)
     }
     fn spend_at_admission(&self) -> Option<&broca_session_store::record::SpendLimitPause> {
         self.spend_at_admission.as_deref()

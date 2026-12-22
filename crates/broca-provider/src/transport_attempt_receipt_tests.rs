@@ -31,6 +31,7 @@ async fn attempt_reserved_before_every_send() {
             seal: None,
             progress: None,
             first_attempt: 0,
+            before_attempt: None,
             attempt_hook: Some(hook.clone()),
         },
     )
@@ -78,6 +79,7 @@ async fn failed_attempt_receipt_precedes_billing_and_is_not_serialized() {
             seal: None,
             progress: None,
             first_attempt: 0,
+            before_attempt: None,
             attempt_hook: Some(hook.clone()),
         },
     )
@@ -130,6 +132,7 @@ async fn attempt_hook_failure_aborts_http_before_network_write() {
             seal: None,
             progress: None,
             first_attempt: 0,
+            before_attempt: None,
             attempt_hook: Some(hook),
         },
     )
@@ -262,6 +265,7 @@ async fn attempt_hook_reserves_websocket_retries_and_https_fallback() {
             seal: None,
             progress: None,
             first_attempt: 0,
+            before_attempt: None,
             attempt_hook: Some(hook.clone()),
         },
     )

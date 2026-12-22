@@ -1,9 +1,25 @@
 use super::{
-    response_envelope, AttemptOutcome, AttemptTrace, BillingAttemptOutcome, RequestDigest,
+    response_envelope, AttemptFailure, AttemptOutcome, AttemptTrace, BillingAttemptOutcome,
+    PreparedHttpRequest, RequestDigest,
 };
 use broca_protocol::{AttemptTierObservation, ProviderError};
 
 impl AttemptTrace {
+    /// Ask the caller whether this attempt may still be sent, right before it is. A refusal is
+    /// the caller's own error and passes through unread.
+    pub(super) async fn ask_before_attempt(
+        &mut self,
+        request: &PreparedHttpRequest,
+    ) -> Result<(), AttemptFailure> {
+        if let Some(before) = &request.before_attempt {
+            before.check().await.map_err(|error| {
+                self.withheld = true;
+                AttemptFailure::transport_without_reissue(error, AttemptOutcome::ProviderError)
+            })?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn settle_send(
         &mut self,
         digest: &RequestDigest,

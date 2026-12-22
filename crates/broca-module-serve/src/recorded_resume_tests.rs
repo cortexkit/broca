@@ -224,7 +224,7 @@ impl broca_module_serve::account_routing::RoutingTransport for OpenAiPlatformRou
             json!({"provider":"openai", "account_id":"acct-chatgpt",
                 "credential_id":"chatgpt:openai", "method":"chatgpt"})
         } else {
-            json!({"provider":OPENAI_ALIAS, "account_id":OPENAI_ALIAS_KEY,
+            json!({"provider":params["provider"], "account_id":OPENAI_ALIAS_KEY,
                 "credential_id":OPENAI_ALIAS_KEY, "method":"apikey"})
         };
         let mut result = json!({"account":account});
@@ -389,7 +389,7 @@ impl AliasTierRig {
         budget: Option<&budget_request_samples::AdmissionBudget>,
         enable_routing: bool,
     ) -> Self {
-        use broca_module_serve::account_routing::{ListingCache, RoutingClient};
+        use broca_module_serve::account_routing::ListingCache;
         use serde_json::json;
 
         let chatgpt = rows.iter().any(|row| row["id"] == "chatgpt:openai");
@@ -409,12 +409,26 @@ impl AliasTierRig {
             headers.lines().next().unwrap().contains("/responses ")
                 .then(|| (200, CHATGPT_TIER_REPLY.to_owned()))
         }).await;
+        Self::start_on(root, listing, vault, http, budget, enable_routing).await
+    }
+
+    async fn start_on(
+        root: &std::path::Path,
+        listing: Arc<broca_module_serve::account_routing::ListingCache>,
+        vault: CapturingVaultDaemon,
+        http: ResumeHttpFixture,
+        budget: Option<&budget_request_samples::AdmissionBudget>,
+        enable_routing: bool,
+    ) -> Self {
+        use broca_module_serve::account_routing::RoutingClient;
+        use serde_json::json;
+
         let routing = Arc::new(OpenAiPlatformRouting::default());
         let mut executor = executor_with_vault_addressing(
             root, &vault, Duration::from_secs(2), listing.clone(), supervised_broca_identity(),
         ).await
             .with_provider_overrides(broca_module_serve::provider_overrides::ProviderOverrides::parse(
-                &json!({"providers":{"openai":{"base_url":http.url}}}).to_string(),
+                &json!({"providers":{"openai":{"base_url":http.url}, "fireworks-ai":{"base_url":http.url}}}).to_string(),
             ).unwrap());
         if enable_routing {
             executor = executor.with_routing(Arc::new(RoutingClient::new(routing.clone(), Default::default())));

@@ -24,18 +24,13 @@ impl TierContext {
     pub(in crate::run) fn of(admission: &Admission, target: Option<&ModelHandle>) -> Option<Self> {
         // Legacy renders named provider parameters or model IDs without declaring a logical
         // level. The same parameter or model ID need not mean the same level on a new run.
-        broca_protocol::frozen_applied_service_tier(&admission.render_config)?;
-        let frozen = FrozenRenderConfig::deserialize(admission.render_config.as_ref()).ok()?;
-        let selected = match target {
-            Some(model) => {
-                &frozen
-                    .refusal_fallback
-                    .as_ref()
-                    .filter(|target| &target.model == model)?
-                    .frozen
-            }
-            None => &frozen,
+        let render = match target {
+            Some(model) => crate::refusal::frozen_fallbacks(&admission.render_config)
+                .find_map(|(fallback, render)| (fallback == *model).then_some(render))?,
+            None => &admission.render_config,
         };
+        broca_protocol::frozen_applied_service_tier(render)?;
+        let selected = FrozenRenderConfig::deserialize(render).ok()?;
         let account_provider = admission.account_route.as_ref().map_or_else(
             || admission.model.provider_module_id.as_str(),
             |route| route.provider.as_str(),

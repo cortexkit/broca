@@ -189,6 +189,9 @@ impl LiveLoopExecutor {
                     )))
                 }
             };
+        if let Err(error) = broca_module_serve::frozen_tier::check_run(config) {
+            return ForkCallOutcome::Refused(ForkCallRefusal::Unsupported(error));
+        }
         if provider_id == "opencode-go" {
             frozen.opencode_go_session_id = Some(
                 broca_module_serve::opencode_go_identity::for_session(&job.head),

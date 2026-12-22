@@ -149,7 +149,8 @@ use retry_after::parse_retry_after_value;
 #[path = "transport/retry_wait.rs"]
 mod retry_wait;
 use completion::{
-    is_step_completion_event, step_closed, tool_args_cut, validate_attempt_completion,
+    is_step_completion_event, publish_completion, step_closed, tool_args_cut,
+    validate_attempt_completion,
 };
 use content_deadline::content_timeout_error;
 pub(crate) use content_deadline::STREAM_CONTENT_TIMEOUT;
@@ -441,6 +442,7 @@ struct PreparedHttpRequest {
     cache_model: Option<String>,
     cache_provenance: Option<Arc<broca_protocol::render_provenance::RenderProvenance>>,
     attempt_hook: Option<Arc<dyn broca_core::run::AttemptHook>>,
+    before_attempt: Option<Arc<dyn broca_core::provider::BeforeAttempt>>,
     /// Local diagnostic policy, never part of the rendered request or its digest.
     ephemeral_session: bool,
     negotiated_media: bool,
@@ -480,6 +482,7 @@ impl From<HttpRequest> for PreparedHttpRequest {
         Self {
             quota_observer: None,
             attempt_hook: None,
+            before_attempt: None,
             cache_session: None,
             cache_model: None,
             cache_provenance: None,
@@ -580,6 +583,8 @@ struct AttemptTrace {
     socket_since_last_completed: Option<Duration>,
     output_seen: bool,
     model_request_may_be_written: bool,
+    /// The caller's check held this attempt back, so it was never sent and isn't recorded.
+    withheld: bool,
     defer_failure_warning: bool,
     chunk_warning: Option<ChunkWarning>,
     served_account_ref: Option<String>,
@@ -1099,14 +1104,15 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
         first_attempt: u32,
         attempt_hook: Option<Arc<dyn broca_core::run::AttemptHook>>,
     ) -> mpsc::Receiver<NormalizedEvent> {
-        let runtime = (
+        let runtime = broca_core::provider::StepRuntime {
             cancel,
             deadline,
             seal,
             progress,
             first_attempt,
             attempt_hook,
-        );
+            before_attempt: None,
+        };
         self.start_step_with(step_id, opts, runtime, None)
     }
 
@@ -1115,10 +1121,9 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
         &self,
         step_id: StepId,
         opts: Arc<CallOptions>,
-        runtime: credited_retry::Runtime,
+        runtime: broca_core::provider::StepRuntime,
         retry: Option<credited_retry::Retry>,
     ) -> mpsc::Receiver<NormalizedEvent> {
-        let (cancel, deadline, seal, progress, first_attempt, attempt_hook) = runtime;
         self.auth
             .write()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -1197,13 +1202,11 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
             served.account_ref,
             recovery,
             step_id,
-            first_attempt,
+            broca_core::provider::StepRuntime {
+                seal: (runtime.seal).map(|seal| seal.with_routed_model(routed_model)),
+                ..runtime
+            },
             tx,
-            cancel,
-            deadline,
-            seal.map(|seal| seal.with_routed_model(routed_model)),
-            progress,
-            attempt_hook,
             retry_clock,
             Arc::clone(&self.websocket),
             #[cfg(test)]
@@ -1371,16 +1374,7 @@ impl<F: WireFamily + 'static> Provider for LiveProvider<F> {
         opts: Arc<CallOptions>,
         runtime: broca_core::provider::StepRuntime,
     ) -> mpsc::Receiver<NormalizedEvent> {
-        self.start_step_under_seal(
-            step_id,
-            opts,
-            runtime.cancel,
-            runtime.deadline,
-            runtime.seal,
-            runtime.progress,
-            runtime.first_attempt,
-            runtime.attempt_hook,
-        )
+        self.start_step_with(step_id, opts, runtime, None)
     }
     fn close_run_transport(&self) {
         self.websocket.close();
@@ -2771,17 +2765,21 @@ fn spawn_transport_task<F: WireFamily + 'static>(
     served_account_ref: Option<String>,
     recovery: Option<AuthRecovery>,
     step_id: StepId,
-    first_attempt: u32,
+    runtime: broca_core::provider::StepRuntime,
     tx: mpsc::Sender<NormalizedEvent>,
-    cancel: CancellationToken,
-    deadline: Option<Instant>,
-    seal: Option<ShutdownSeal>,
-    progress: Option<broca_core::provider::LiveStepProgress>,
-    attempt_hook: Option<Arc<dyn broca_core::run::AttemptHook>>,
     retry_clock: RetryClock,
     websocket: Arc<responses_websocket::Session>,
     #[cfg(test)] escape_client_builds: std::sync::Arc<AtomicUsize>,
 ) -> JoinHandle<()> {
+    let broca_core::provider::StepRuntime {
+        cancel,
+        deadline,
+        seal,
+        progress,
+        first_attempt,
+        attempt_hook,
+        before_attempt,
+    } = runtime;
     // The credential this step's request is rendered with, kept so a 401 can be compared
     // against whatever the refresher serves next.
     let sent_auth = Arc::clone(&render_job.auth);
@@ -2901,6 +2899,7 @@ fn spawn_transport_task<F: WireFamily + 'static>(
             rendered.request.speed_requested = frozen.speed.clone();
         }
         rendered.request.attempt_hook = attempt_hook;
+        rendered.request.before_attempt = before_attempt;
 
         let mut attempt = first_attempt;
         let normalizer_factory = || {
@@ -3223,6 +3222,14 @@ where
                 STREAM_IDLE_TIMEOUT,
                 &mut trace,
             ) => AttemptStop::Ended(Box::new(result)),
+        };
+        let stop = match stop {
+            AttemptStop::Ended(result) if trace.withheld => {
+                step_seal.end_attempt();
+                let failure = result.expect_err("a withheld attempt fails");
+                return Err((failure.error, attempt_index.saturating_sub(1) as u32));
+            }
+            stop => stop,
         };
         // Date the failure before cache finalization and billing settlement can await.
         // ModelAttempt::ts_ms is assigned later, when the terminal record is constructed.
@@ -3869,47 +3876,6 @@ async fn publish_attempt(tx: &mpsc::Sender<NormalizedEvent>, attempt: ModelAttem
         .await;
 }
 
-async fn publish_completion(
-    completion: Vec<NormalizedEvent>,
-    retries_used: u32,
-    tx: &mpsc::Sender<NormalizedEvent>,
-    cancel: &CancellationToken,
-) {
-    if completion.is_empty() {
-        return;
-    }
-
-    let completion = completion
-        .into_iter()
-        .map(|event| match event {
-            NormalizedEvent::Control(ProviderControl::Finished {
-                usage,
-                finish_reason,
-                ..
-            }) => NormalizedEvent::Control(ProviderControl::Finished {
-                usage,
-                finish_reason,
-                retries_used,
-            }),
-            event => event,
-        })
-        .collect::<Vec<_>>();
-
-    // Reserve the assembled message and final Finished control as one batch. Cancellation while
-    // waiting publishes nothing; after reservation, callers always receive both controls.
-    let permits = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return,
-        permits = tx.reserve_many(completion.len()) => match permits {
-            Ok(permits) => permits,
-            Err(_) => return,
-        },
-    };
-    for (permit, event) in permits.zip(completion) {
-        permit.send(event);
-    }
-}
-
 #[cfg(test)]
 async fn drive_stream(
     client: &ProviderHttpClient,
@@ -4000,6 +3966,7 @@ async fn drive_http_attempt(
     // settles each physical send, preserving the compressed refusal before resetting the trace.
     let unsent_trace = gzip.is_some().then(|| trace.clone());
     let limits = (header_timeout, normalizer.content_deadline());
+    trace.ask_before_attempt(request).await?;
     let (mut resp, mut deadlines) =
         send_attempt(client, request, anthropic_api_host, gzip, limits, trace).await?;
     // A 400 from Anthropic to a compressed request has its body read to tell a JSON parse

@@ -156,3 +156,55 @@ fn recorded_standard_refuses_nonstandard_bytes_without_consulting_the_catalog() 
         assert_eq!(resumed.provider.render_config_blob()[field], value);
     }
 }
+
+/// A step-down reaches every fallback the run froze. One that can't be sent at the approved
+/// level is dropped from the plan and its routes, and the run itself still steps down.
+#[test]
+fn an_approved_step_down_moves_or_drops_every_planned_fallback() {
+    use broca_protocol::{request::ModelHandle, LogicalServiceTier::Fast};
+    use broca_provider::wire::{RefusalFallbackConfig, RefusalFallbackPlan, RefusalFallbackRoute};
+    let fast = |model: &str, family| {
+        let mut frozen = frozen_config_for_family(family, model);
+        frozen.speed = Some("fast".into());
+        frozen.service_tier_requested = Some(Fast);
+        frozen.service_tier_applied = Some(Fast);
+        frozen
+    };
+    let target = |model: &str, wire_mode: Option<&str>| {
+        let mut frozen = fast(model, WireFamilyId::AnthropicMessages);
+        // Its Standard model id is unknown, so this target can't be stepped down.
+        frozen.wire_mode = wire_mode.map(str::to_owned);
+        RefusalFallbackConfig {
+            model: ModelHandle::new("anthropic", model),
+            context_limit: None,
+            frozen,
+        }
+    };
+    let mut frozen = fast("source", WireFamilyId::AnthropicMessages);
+    frozen.refusal_fallback_plan = Some(Box::new(RefusalFallbackPlan {
+        routes: vec![
+            RefusalFallbackRoute {
+                category: "both".into(),
+                targets: vec!["stuck".into(), "steps".into()],
+            },
+            RefusalFallbackRoute {
+                category: "stuck-only".into(),
+                targets: vec!["stuck".into()],
+            },
+        ],
+        targets: vec![target("stuck", Some("fast")), target("steps", None)],
+    }));
+    let route = TierRoute::new("anthropic", None, WireFamilyId::AnthropicMessages, true);
+    assert_eq!(
+        apply_approved_service_tier(&mut frozen, "standard", None, route, "anthropic", "source"),
+        Ok(true)
+    );
+    assert_eq!(frozen.service_tier_applied, Some(Standard));
+    let plan = frozen.refusal_fallback_plan.as_ref().unwrap();
+    assert_eq!(plan.targets.len(), 1);
+    assert_eq!(plan.targets[0].frozen.speed, None);
+    assert_eq!(plan.targets[0].frozen.service_tier_applied, Some(Standard));
+    assert_eq!(plan.targets[0].frozen.service_tier_requested, Some(Fast));
+    assert_eq!(plan.routes.len(), 1);
+    assert_eq!(plan.routes[0].targets, ["steps"]);
+}

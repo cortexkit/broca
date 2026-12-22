@@ -8,6 +8,7 @@ use broca_provider::service_tier::{
 
 use super::{FrozenRenderConfig, ServiceTier, WireFamilyId};
 use crate::CatalogSnapshot;
+use broca_provider::spec::CostSchedule;
 
 /// Quote provenance and reservation can differ: Flex and Spot require a priced mode but
 /// reserve the Standard schedule.
@@ -115,6 +116,55 @@ pub fn recheck_frozen_service_tier(
         return Err(format!("The frozen {} service tier for {provider_id}/{model_id} no longer matches the catalog route.", level.as_str()));
     }
     Ok(Some(plan.into()))
+}
+
+/// What a step sent with the recorded `render` reserves on a sign-in that pays per token, at `context` prompt
+/// tokens. `None` means the current catalog no longer prices the level as `render` sends it, so
+/// nothing may be sent. `vendor` is the catalog provider whose rows price the run.
+///
+/// A render without a logical level keeps the rates it was always reserved at.
+pub fn reserved_rates(
+    catalog: &CatalogSnapshot,
+    vendor: &str,
+    model_id: &str,
+    render: &serde_json::Value,
+    context: u64,
+) -> Option<CostSchedule> {
+    let mode_rates = |mode| catalog.spend_mode_rates(vendor, model_id, mode, context);
+    let fast_rates = || mode_rates("fast").or_else(|| mode_rates("priority"));
+    if broca_protocol::frozen_applied_service_tier(render).is_none() {
+        if let Some(mode) = render.get("wire_mode").and_then(serde_json::Value::as_str) {
+            return mode_rates(mode);
+        }
+        return match broca_protocol::frozen_service_tier(render) {
+            "fast" => fast_rates(),
+            "ultrafast" => mode_rates("ultrafast"),
+            _ => None,
+        };
+    }
+    // A level this build can't read is one it can't price either.
+    let frozen: FrozenRenderConfig = serde::Deserialize::deserialize(render).ok()?;
+    let level = frozen.service_tier_applied?;
+    // Only a direct account route can have frozen a nonstandard level, and each wire of a
+    // vendor has one kind of account that serves it.
+    let account_provider = match (vendor, frozen.family_id) {
+        ("openai", WireFamilyId::OpenAiChat | WireFamilyId::OpenAiResponses) => "openai-platform",
+        _ => vendor,
+    };
+    let route = TierRoute::new(account_provider, None, frozen.family_id, true);
+    let quote = recheck_frozen_service_tier(catalog, route, vendor, model_id, &frozen).ok()??;
+    match quote.reservation {
+        TierReservation::Mode(mode) => mode_rates(mode),
+        // The estimate picks the context band of this schedule. Without both prices it would
+        // reserve nothing for a request that costs money.
+        TierReservation::Standard => catalog
+            .warm_cost_schedule(vendor, model_id)
+            .filter(|rates| rates.input.is_some() && rates.output.is_some()),
+        // The plan covers the level itself. These rates only bound a sign-in whose billing is
+        // not known to be covered.
+        TierReservation::Subscription if level == LogicalServiceTier::Fast => fast_rates(),
+        TierReservation::Subscription => mode_rates(level.as_str()),
+    }
 }
 
 /// A Standard request can keep the provider's explicit `default` value, but not any
@@ -408,7 +458,7 @@ pub fn apply_approved_service_tier(
                 wire_ids: &wire_ids,
             },
         )?;
-        step_down_fallback(&mut stepped, level, route)?;
+        step_down_recorded_fallbacks(&mut stepped, level, route);
         *frozen = stepped;
         return Ok(true);
     }
@@ -473,6 +523,43 @@ fn without_service_tier(
     cleared.service_tier = None;
     cleared.service_tier_request = None;
     Ok(cleared)
+}
+
+/// Step every frozen fallback down with the run. One that can't be sent at the approved level is
+/// dropped, never kept at the faster one; the run's own model does not depend on it.
+fn step_down_recorded_fallbacks(
+    stepped: &mut FrozenRenderConfig,
+    level: &str,
+    route: TierRoute<'_>,
+) {
+    let step = |fallback: &mut broca_provider::wire::RefusalFallbackConfig| {
+        let family = fallback.frozen.family_id;
+        apply_approved_service_tier(
+            &mut fallback.frozen,
+            level,
+            None,
+            TierRoute::new(route.account_provider, None, family, route.direct),
+            fallback.model.provider_module_id.as_str(),
+            fallback.model.model_id.as_str(),
+        )
+        .is_ok()
+    };
+    if (stepped.refusal_fallback.as_deref_mut()).is_some_and(|fallback| !step(fallback)) {
+        stepped.refusal_fallback = None;
+    }
+    let Some(plan) = stepped.refusal_fallback_plan.as_mut() else {
+        return;
+    };
+    plan.targets.retain_mut(step);
+    let targets = &plan.targets;
+    for route in &mut plan.routes {
+        (route.targets).retain(|model| targets.iter().any(|t| t.model.model_id == *model));
+    }
+    plan.routes.retain(|route| !route.targets.is_empty());
+    if plan.routes.is_empty() {
+        stepped.refusal_fallback_plan = None;
+        stepped.refusal_fallback_mode = None;
+    }
 }
 
 fn step_down_fallback(

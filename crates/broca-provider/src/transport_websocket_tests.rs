@@ -2363,6 +2363,7 @@ async fn websocket_socket_silent_retries_on_a_fresh_socket() {
                 seal: None,
                 progress: None,
                 first_attempt: 0,
+                before_attempt: None,
                 attempt_hook: Some(hook.clone()),
             },
         )
@@ -4104,4 +4105,39 @@ async fn codex_cancel_during_a_long_retry_after_wait_ends_the_run_cancelled() {
 }
 mod generated_streams {
     include!("transport_websocket_generated_tests.rs");
+}
+
+/// A socket that failed is reopened for a retry. The new connection may be made, but no
+/// `response.create` is written on it once the caller's check says no.
+#[tokio::test]
+async fn a_check_that_turns_during_backoff_stops_the_retry_after_a_reconnect() {
+    use super::tests::before_attempt_tests::{assert_held_back, runtime, UntilBackoff};
+    let mock = Mock::start(vec![vec![], text_events()], true, false).await;
+    let mut provider = provider(&mock);
+    let waits = Arc::new(Mutex::new(Vec::new()));
+    provider.retry_clock.virtual_waits = Some(Arc::clone(&waits));
+    let check = Arc::new(UntilBackoff {
+        waits,
+        asked: Default::default(),
+    });
+    let mut stream = provider
+        .step_with_runtime(
+            StepId(1),
+            Arc::new(opts()),
+            runtime(Some(Arc::clone(&check) as _)),
+        )
+        .await;
+    let mut events = Vec::new();
+    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+        while let Some(event) = stream.recv().await {
+            events.push(event);
+        }
+    })
+    .await
+    .expect("the held-back step ends");
+    assert_eq!(check.asked.load(Ordering::SeqCst), 2);
+    assert_held_back(&events);
+    let seen = mock.observed.lock().unwrap();
+    assert_eq!(seen.requests.len(), 1, "one response.create was written");
+    assert!(seen.http_bodies.is_empty());
 }

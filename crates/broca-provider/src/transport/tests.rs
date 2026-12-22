@@ -41,6 +41,8 @@ use tokio_util::sync::CancellationToken;
 
 include!("../transport_quota_tests.rs");
 
+#[path = "../transport_before_attempt_tests.rs"]
+pub(super) mod before_attempt_tests;
 #[path = "../transport_service_level_tests.rs"]
 mod service_level_tests;
 
@@ -1120,6 +1122,7 @@ async fn journaled_render_attaches_speed_metadata_before_send() {
             seal: None,
             progress: None,
             first_attempt: 0,
+            before_attempt: None,
             attempt_hook: Some(hook.clone()),
         },
     )
@@ -1191,6 +1194,7 @@ async fn settlement_wait_is_excluded_from_retry_wall_budget() {
             seal: None,
             progress: None,
             first_attempt: 0,
+            before_attempt: None,
             attempt_hook: Some(hook),
         },
     )
@@ -1262,6 +1266,7 @@ async fn legacy_entry_points_match_wall_boundary_expectations() {
                         seal: None,
                         progress: None,
                         first_attempt: 0,
+                        before_attempt: None,
                         attempt_hook: None,
                     },
                 )

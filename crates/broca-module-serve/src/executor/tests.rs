@@ -49,6 +49,7 @@ include!("../store_run_cancel_tests.rs");
 include!("../queued_service_tier_tests.rs");
 include!("../service_tier_writer_tests.rs");
 include!("../service_tier_answer_tests.rs");
+include!("../service_tier_spending_tests.rs");
 include!("../default_effort_head_tests.rs");
 include!("../auth_hint_writer_tests.rs");
 include!("../vault_request_tests.rs");
@@ -1728,7 +1729,7 @@ fn continuation_refusal_keeps_reason_but_only_concurrency_no_route_has_a_deadlin
             code,
             serde_json::json!({"reason":reason, "reset_at_ms":70_000}),
         );
-        let answer = super::continuation_refusal_answer(refusal);
+        let answer = super::continuation_refusal::answer(refusal);
         assert_eq!(answer.routing_code, code);
         assert_eq!(answer.reason.as_deref(), Some(reason));
         assert_eq!(answer.until_ms, deadline);
