@@ -639,3 +639,27 @@ fn responses_reasoning_summary_is_read_as_the_stored_blocks_only() {
         ])
     );
 }
+
+/// The descriptor budget includes the read row around the message, including its identities.
+/// This provider-item size fills the budget exactly; one more envelope byte leaves only
+/// non-payload structure over the limit.
+#[test]
+fn descriptor_budget_counts_the_wire_envelope() {
+    use cortexkit_role_llm_runner::read::descriptors::DESCRIPTOR_MESSAGE_MAX;
+
+    let content = vec![ContentBlock::ProviderItem {
+        data: "x".repeat(3_145_384).into(),
+        provider_format: broca_protocol::EncryptedReasoningFormat::OpenAiResponses,
+    }];
+    let mut fits = read_message(content.clone());
+    fits.describe().unwrap();
+    assert!(fits.described.is_none());
+    assert_eq!(
+        serde_json::to_vec(&fits).unwrap().len(),
+        DESCRIPTOR_MESSAGE_MAX
+    );
+
+    let mut one_byte_more = read_message(content);
+    one_byte_more.mid.push('x');
+    assert_eq!(one_byte_more.describe(), Err(4));
+}

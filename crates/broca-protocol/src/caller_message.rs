@@ -4,6 +4,9 @@ use crate::{ContentBlock, Message};
 use serde::Serialize;
 use serde_json::Value;
 
+mod served;
+pub use served::{identify_content, served, ReadMessageRef, Served, ServedMedia};
+
 /// A message's caller-facing content before read-time media markers or payload references.
 pub struct MessageContentIdentity {
     pub inline: Value,
