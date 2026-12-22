@@ -3,15 +3,22 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use broca_protocol::content::{ContentBlock, Message};
 use broca_protocol::request::RenderHistory;
 use broca_protocol::{CallOptions, InputTransformation};
 use broca_session_store::record::Record;
+use broca_session_store::session::{InputReport, SessionError};
+
+use crate::writer::Writer;
 
 /// A session's removed Responses reasoning IDs, projected from existing attempt telemetry.
 /// The first reporting step is relative to the current run: `None` means an earlier run.
 #[derive(Default)]
 pub struct ResponsesReasoningRemovals {
     known: HashMap<String, Option<u64>>,
+    /// The ordinal of the first message whose removed items are all known. An item of an earlier
+    /// message may be missing; `0` when none is.
+    from: u64,
     rendered: Option<RenderedHistory>,
 }
 
@@ -28,18 +35,34 @@ impl ResponsesReasoningRemovals {
         )
     }
 
+    /// What `reports` say was removed from the message with ordinal `from` and the later ones, as
+    /// run `run_id` sees it.
+    pub(crate) fn from_reports(run_id: &str, from: u64, reports: &[InputReport]) -> Self {
+        let mut removals = Self {
+            from,
+            ..Self::default()
+        };
+        for report in reports {
+            let step = (report.run_id == run_id).then_some(report.step_id);
+            removals.observe(step, &report.telemetry);
+        }
+        removals
+    }
+
     pub(crate) fn observe_record(&mut self, run_id: &str, record: &Record) {
         let Record::Attempt(attempt) = record else {
             return;
         };
-        let Some(entries) = attempt
-            .telemetry
-            .as_ref()
-            .and_then(crate::billing::reported_input_transformations)
-        else {
+        if let Some(telemetry) = &attempt.telemetry {
+            let step = (attempt.run_id == run_id).then_some(attempt.step_id);
+            self.observe(step, telemetry);
+        }
+    }
+
+    fn observe(&mut self, step: Option<u64>, telemetry: &broca_protocol::json::Json) {
+        let Some(entries) = crate::billing::reported_input_transformations(telemetry) else {
             return;
         };
-        let step = (attempt.run_id == run_id).then_some(attempt.step_id);
         for id in entries.iter().filter_map(removed_id) {
             self.known
                 .entry(id.to_owned())
@@ -59,6 +82,56 @@ impl ResponsesReasoningRemovals {
         }
         self.known.insert(id.to_owned(), Some(step));
         true
+    }
+
+    /// [`Self::apply`] for a request whose prompt is rendered, which may show messages from
+    /// before the ones the removals were read for. They are read from the window's start on,
+    /// because a view's cut usually hides everything older. A later view may have no cut, though,
+    /// and then the prompt holds the sealed messages its edits name. The removals of those are
+    /// read here, so the request is the one all the session's reports give.
+    pub(crate) async fn cover<W: Writer>(
+        &mut self,
+        writer: &W,
+        run_id: &str,
+        opts: &mut CallOptions,
+        step: u64,
+    ) -> Result<(), SessionError> {
+        let Some(ordinal) = self.first_missing(&opts.prompt) else {
+            return Ok(());
+        };
+        let earlier = writer
+            .responses_reasoning_removals(run_id, ordinal, None)
+            .await?;
+        for (id, step) in earlier.known {
+            self.known
+                .entry(id)
+                .and_modify(|first| *first = (*first).min(step))
+                .or_insert(step);
+        }
+        self.from = earlier.from;
+        self.apply(opts, step);
+        Ok(())
+    }
+
+    /// The ordinal of the first message of `prompt` that holds a reasoning item whose removal
+    /// wasn't looked for. The messages of a prompt are in session order, each stamped with its
+    /// position; a message a view inserted has none, and no reasoning.
+    fn first_missing(&self, prompt: &[Message]) -> Option<u64> {
+        prompt
+            .iter()
+            .take_while(|message| {
+                message
+                    .ordinal
+                    .is_none_or(|position| position + 1 < self.from)
+            })
+            .filter(|message| {
+                message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::RedactedReasoning { .. }))
+            })
+            .find_map(|message| message.ordinal)
+            .map(|position| position + 1)
     }
 
     pub(crate) fn apply(&mut self, opts: &mut CallOptions, step: u64) {
@@ -106,3 +179,6 @@ fn removed_id(entry: &InputTransformation) -> Option<&str> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests;

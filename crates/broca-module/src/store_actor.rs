@@ -4895,6 +4895,8 @@ mod entries_comparison;
 #[cfg(test)]
 mod head_turn_tests;
 #[cfg(test)]
+mod hold_cost;
+#[cfg(test)]
 mod import_tests;
 #[cfg(test)]
 mod key_tests;

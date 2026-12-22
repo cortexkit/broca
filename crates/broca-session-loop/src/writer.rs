@@ -206,12 +206,14 @@ pub trait Writer {
         Err(SessionError::NotInMemory)
     }
 
-    /// Derive the session's Responses reasoning removals before `before_seq` (exclusive), or
-    /// through the current head when it is absent. A live session also reads attempts that a seal
-    /// moved from the open log into older, immutable ledger segments.
+    /// Derive the Responses reasoning removals of the message with ordinal `from_ordinal` and the
+    /// later ones, as reported before `before_seq` (exclusive), or through the current head when
+    /// it is absent. A live session also reads attempts that a seal moved from the open log into
+    /// older, immutable ledger segments, but none from before that message, which can't name it.
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        _from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<crate::responses_reasoning::ResponsesReasoningRemovals, SessionError> {
         let mut removals = crate::responses_reasoning::ResponsesReasoningRemovals::default();
@@ -617,15 +619,19 @@ impl<B: SessionBackend> Writer for Session<B> {
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<crate::responses_reasoning::ResponsesReasoningRemovals, SessionError> {
-        let mut removals = crate::responses_reasoning::ResponsesReasoningRemovals::default();
-        for (seq, record) in self.ledger_tail_until(|_| false).await? {
-            if before_seq.is_none_or(|before| seq < before) {
-                removals.observe_record(run_id, &record);
-            }
-        }
-        Ok(removals)
+        let reports = self
+            .input_reports(from_ordinal, before_seq.unwrap_or(u64::MAX))
+            .await?;
+        Ok(
+            crate::responses_reasoning::ResponsesReasoningRemovals::from_reports(
+                run_id,
+                from_ordinal,
+                &reports,
+            ),
+        )
     }
 
     async fn accepted_send(

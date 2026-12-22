@@ -1528,6 +1528,8 @@ impl<B: SessionBackend> Session<B> {
     }
 }
 
+mod input_reports;
+pub use input_reports::InputReport;
 mod kept;
 mod model_fallback;
 mod request_history;

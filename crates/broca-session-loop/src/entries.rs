@@ -447,10 +447,11 @@ impl<W: Writer> Writer for Placed<'_, W> {
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<crate::responses_reasoning::ResponsesReasoningRemovals, SessionError> {
         self.inner
-            .responses_reasoning_removals(run_id, before_seq)
+            .responses_reasoning_removals(run_id, from_ordinal, before_seq)
             .await
     }
 

@@ -146,6 +146,17 @@ async fn compacted_run(
     run_id: &str,
     steps: Vec<Vec<NormalizedEvent>>,
 ) -> Vec<broca_protocol::request::CallOptions> {
+    compacted_run_as(session, parts, run_id, steps, None).await
+}
+
+/// [`compacted_run`] with the frozen render config `render_config` in place of the stub's own.
+async fn compacted_run_as(
+    session: &mut Session<&MemoryBackend>,
+    parts: &mut MemoryParts,
+    run_id: &str,
+    steps: Vec<Vec<NormalizedEvent>>,
+    render_config: Option<&Value>,
+) -> Vec<broca_protocol::request::CallOptions> {
     let provider = StubProvider::new(steps);
     let request: SubmissionRequest = serde_json::from_value(json!({
         "model": {"provider_module_id": "stub", "model_id": "m"},
@@ -170,7 +181,7 @@ async fn compacted_run(
         ..Default::default()
     };
     let now = || 1_000;
-    let admission = crate::admit::admission(
+    let mut admission = crate::admit::admission(
         &mut request,
         &control,
         &provider,
@@ -178,6 +189,9 @@ async fn compacted_run(
         Some(now()),
     )
     .unwrap();
+    if let Some(config) = render_config {
+        admission.render_config = Arc::new(config.clone());
+    }
     let tools = StubToolPlane::new().with_canned_text("read", "fn main() {}");
     let seams = Seams {
         ordered: None,
@@ -417,5 +431,169 @@ fn a_kept_transcripts_estimate_matches_the_allocator_and_its_handle_keeps_nothin
     assert!(
         freed * 100 >= measured * 95,
         "dropping the transcript freed {freed} of its {measured} bytes while a handle remained"
+    );
+}
+
+/// The provider removed a reasoning item of a message that a cut inside the run then moved out of
+/// the window, which keeps the item stored. A view with no cut that names the message shows it to
+/// the next run again, and still without the item.
+#[tokio::test]
+async fn a_view_that_shows_a_sealed_message_again_hides_its_removed_reasoning() {
+    use crate::compaction::view_record;
+    use broca_core::compaction_v2::protocol::part::PartBody;
+    use broca_core::compaction_v2::protocol::view::{Edit, EditOp, View};
+    use broca_core::compaction_v2::received::ReceivedView;
+    use broca_provider::families::{openai_responses_frozen_config, OpenAiResponses};
+    use broca_provider::wire::WireFamily;
+    use broca_session_store::record::{Marker, Record, ViewApplied};
+    use broca_session_store::synthetic::{reasoning_id, with_reasoning, write_long, Long};
+
+    let config = openai_responses_frozen_config("gpt-5");
+    let render_config = serde_json::to_value(&config).unwrap();
+    let backend = MemoryBackend::default();
+    let mut session = Session::create(
+        &backend,
+        SessionAddr("0123456789abcdef".into()),
+        SessionTriple {
+            project_root: "/project".into(),
+            harness: "window".into(),
+            session: "s1".into(),
+        },
+        &DeploymentKey::new(1, &[7; 32]),
+        false,
+    )
+    .await
+    .unwrap();
+    let mut parts = MemoryParts::default();
+    compacted_run_as(
+        &mut session,
+        &mut parts,
+        "first",
+        vec![answer_step("a0")],
+        Some(&render_config),
+    )
+    .await;
+    let frozen = session
+        .operations
+        .run
+        .as_ref()
+        .and_then(|run| run.start.clone())
+        .unwrap();
+    let long = Long {
+        run_messages: 100,
+        window: 20,
+        seal_in_run: true,
+        ..Long::new(100)
+    };
+    write_long(&mut session, &long, |batch| {
+        with_reasoning(batch);
+        for record in batch {
+            match record {
+                Record::RunStart(start) => {
+                    let run_id = std::mem::take(&mut start.run_id);
+                    **start = frozen.clone();
+                    start.run_id = run_id;
+                }
+                Record::Assistant(assistant) => {
+                    Arc::make_mut(&mut assistant.message).origin =
+                        Some(broca_protocol::ModelHandle::new("stub", "m"));
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    // The cut the seals were made at, applied, as a run on sealed history needs one.
+    let start = session.conversation.window_start();
+    let mid = |entry: &broca_session_store::session::StoredEntry| {
+        entry.state.facts.as_ref().unwrap().mid.clone()
+    };
+    let around = session.entries(start - 1, 2).await.unwrap();
+    let cut = ReceivedView::from(View::seal(
+        1,
+        vec![Edit::new(
+            1,
+            EditOp::Cut {
+                through: mid(&around[0]),
+            },
+        )],
+    ));
+    session
+        .append(
+            &[
+                view_record(None, &cut, None).unwrap(),
+                Record::ViewApplied(ViewApplied {
+                    step_id: 1,
+                    version: 1,
+                    checksum: cut.view().checksum.to_string(),
+                    head_kept: Some(true),
+                }),
+                Record::Marker(Marker {
+                    view_version: 1,
+                    first_kept_mid: mid(&around[1]),
+                    first_kept_ordinal: start,
+                    checkpoint: 0,
+                    harness: Some("window".into()),
+                    session: Some("s1".into()),
+                }),
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+    // The provider removed step 9's item, as step 10's attempt reports, and none of step 11's.
+    let (removed, kept) = (reasoning_id("run-0000", 9), reasoning_id("run-0000", 11));
+    let mut edits = Vec::new();
+    for stored in session.entries(1, usize::MAX).await.unwrap() {
+        let holds = |id: &str| {
+            stored.message.content.iter().any(|block| {
+                matches!(block, ContentBlock::RedactedReasoning { data, .. }
+                    if data.contains(&format!("\"{id}\"")))
+            })
+        };
+        if !holds(&removed) && !holds(&kept) {
+            continue;
+        }
+        assert!(
+            stored.ordinal < session.conversation.window_start(),
+            "the message is sealed"
+        );
+        let entry = crate::entries::project(&stored).unwrap();
+        let text = entry
+            .parts
+            .iter()
+            .find(|part| matches!(part.body, PartBody::Text { .. }))
+            .unwrap();
+        edits.push(Edit::new(
+            2,
+            EditOp::Drop {
+                mid: entry.mid.clone(),
+                part: Some(text.id.clone()),
+            },
+        ));
+    }
+    assert_eq!(edits.len(), 2);
+    let view = ReceivedView::from(View::seal(2, edits));
+    session
+        .append(&[view_record(Some(&cut), &view, None).unwrap()], true)
+        .await
+        .unwrap();
+    let sent = compacted_run_as(
+        &mut session,
+        &mut parts,
+        "next",
+        vec![answer_step("a1")],
+        Some(&render_config),
+    )
+    .await;
+    let body = String::from_utf8(OpenAiResponses.render(&config, &sent[0])).unwrap();
+    assert!(
+        body.contains(&format!(":{kept}\"")),
+        "a sealed item no report names is sent"
+    );
+    assert!(
+        !body.contains(&format!(":{removed}\"")),
+        "the removed item is not"
     );
 }
