@@ -23,9 +23,11 @@ use super::media::MediaError;
 use super::{Appended, Session, SessionError};
 use crate::backend::{SessionBackend, Version};
 use crate::codec::{hex, Message as _};
-use crate::head::{Head, PendingDeletion, Residence};
+use crate::head::{Head, PendingDeletion, Residence, SessionStart};
 use crate::keys::random_id;
 use crate::record::{ImportReceipt, ImportedId, ImportedIdMap, ImportedIds, Record, SealedMove};
+
+mod archive;
 
 /// The most records one log batch holds: a frame's header counts its batch's records in 16 bits.
 pub const MAX_BATCH_RECORDS: usize = u16::MAX as usize;
@@ -137,6 +139,10 @@ impl<B: SessionBackend> Session<B> {
     /// import's `receipt` and optional sealed move list. Appends nothing: the records come back with the first, the seeded run
     /// start, naming where the id map and receipt are, and each input naming its stored media,
     /// for [`Session::append_import_batch`] to append in order from the session's next seq.
+    ///
+    /// `ids` replaces the session's id map, so it names the messages of every import so far. For
+    /// a session from [`Session::create_at_ordinal`] that is checked with the import's own rows
+    /// before anything is stored, and an import that breaks a rule is refused (see `archive`).
     pub async fn prepare_import(
         &mut self,
         records: &[Record],
@@ -147,6 +153,9 @@ impl<B: SessionBackend> Session<B> {
     ) -> Result<PreparedImport, SessionError> {
         if self.poisoned {
             return Err(SessionError::Poisoned);
+        }
+        if let Some(start) = self.head.start {
+            self.check_archive_import(start, records, &ids).await?;
         }
         let first = self.next_seq();
         let mut records = records.to_vec();
@@ -210,6 +219,32 @@ impl<B: SessionBackend> Session<B> {
             records,
             map: Arc::new(map),
         })
+    }
+
+    /// Checks an import into an archive session against its rows and its current id map (see
+    /// `archive`), before anything of the import is stored.
+    async fn check_archive_import(
+        &self,
+        start: SessionStart,
+        records: &[Record],
+        ids: &[(String, u64)],
+    ) -> Result<(), SessionError> {
+        let refused = |reason: &str| {
+            SessionError::Fold(format!(
+                "the import can't be added to this archive: {reason}"
+            ))
+        };
+        // The open turn's assistant message holds the next ordinal but isn't placed yet.
+        if self.conversation.open_tool_turn().is_some() {
+            return Err(refused("a tool turn is open"));
+        }
+        let previous = self.imported_map().await?;
+        let target = archive::Target {
+            start,
+            placed: self.conversation.placed,
+            previous: previous.as_deref(),
+        };
+        archive::check(&target, records, ids).map_err(|reason| refused(&reason))
     }
 
     async fn put_import_object(&self, name: &str, body: &[u8]) -> Result<(), SessionError> {
@@ -377,33 +412,36 @@ impl<B: SessionBackend> Session<B> {
     /// the session imported nothing or no imported message had that id. A map the session names
     /// but can't read is damage.
     pub(super) async fn imported_ordinal(&self, mid: &str) -> Result<Option<u64>, SessionError> {
+        Ok(self.imported_map().await?.and_then(|map| {
+            map.ids
+                .binary_search_by(|id| id.mid.as_str().cmp(mid))
+                .ok()
+                .map(|at| map.ids[at].ordinal)
+        }))
+    }
+
+    /// The id map the session's newest import stored, read once and then kept, or `None` for a
+    /// session that imported nothing. A map the session names but can't read is damage.
+    async fn imported_map(&self) -> Result<Option<Arc<ImportedIdMap>>, SessionError> {
         let Some(pointer) = self.operations.imported_ids.clone() else {
             return Ok(None);
         };
         let cached = self.imported.lock().expect("id map cache").clone();
-        let map = match cached {
-            Some(map) => map,
-            None => {
-                self.storage_read()?;
-                let name = self.id_map_name(&pointer);
-                let damaged =
-                    |reason: &str| SessionError::ImportedIdsDamaged(format!("{name}: {reason}"));
-                let bytes = self.read_import_object(&name).await?;
-                let map = ImportedIdMap::decode(&bytes)
-                    .map_err(|error| damaged(&format!("doesn't decode: {error}")))?;
-                if map.ids.windows(2).any(|pair| pair[0].mid >= pair[1].mid) {
-                    return Err(damaged("not sorted by id"));
-                }
-                let map = Arc::new(map);
-                *self.imported.lock().expect("id map cache") = Some(map.clone());
-                map
-            }
-        };
-        Ok(map
-            .ids
-            .binary_search_by(|id| id.mid.as_str().cmp(mid))
-            .ok()
-            .map(|at| map.ids[at].ordinal))
+        if cached.is_some() {
+            return Ok(cached);
+        }
+        self.storage_read()?;
+        let name = self.id_map_name(&pointer);
+        let damaged = |reason: &str| SessionError::ImportedIdsDamaged(format!("{name}: {reason}"));
+        let bytes = self.read_import_object(&name).await?;
+        let map = ImportedIdMap::decode(&bytes)
+            .map_err(|error| damaged(&format!("doesn't decode: {error}")))?;
+        if map.ids.windows(2).any(|pair| pair[0].mid >= pair[1].mid) {
+            return Err(damaged("not sorted by id"));
+        }
+        let map = Arc::new(map);
+        *self.imported.lock().expect("id map cache") = Some(map.clone());
+        Ok(Some(map))
     }
 
     /// On a session an import moved in, the entry the move's first view cuts through
