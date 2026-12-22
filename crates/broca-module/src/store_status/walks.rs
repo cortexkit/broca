@@ -134,9 +134,4 @@ impl KeptWalks {
             .map(|walk| std::mem::size_of::<KeptWalk>() + walk.bytes)
             .sum()
     }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.lock().walks.len()
-    }
 }
