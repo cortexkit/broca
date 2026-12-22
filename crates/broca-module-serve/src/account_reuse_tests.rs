@@ -359,7 +359,6 @@ async fn routing_silence_reuses_the_only_listed_account() {
 /// A run that started on one account and was moved off it at that account's usage limit ended
 /// on the account routing moved it to. When routing gives no answer for the next send, "the
 /// previous account" is the one the run was moved to: the one it started on is still full.
-#[ignore = "with routing silent, the next send goes back to the full account the previous run was moved off"]
 #[tokio::test]
 async fn routing_silence_reuses_the_account_the_previous_run_was_moved_to() {
     let mut rig = ReuseRig::new("reuse-after-a-move", true).await;

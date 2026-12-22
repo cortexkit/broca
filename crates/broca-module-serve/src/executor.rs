@@ -969,7 +969,7 @@ struct EpisodeJob<'a> {
 struct EpisodeHistory<'a> {
     /// The session's latest run, unless the job appends a new episode.
     prior_run: Option<PriorRunView>,
-    /// The latest run's original account decision and terminal, without any log read.
+    /// The latest run's start, its latest account and its terminal, without any log read.
     prior_folded_run: Option<&'a broca_session_store::fold::operations::Run>,
     /// The latest run's config, for an appended episode too.
     last_config: Option<&'a broca_records::record::RunConfig>,
@@ -1135,27 +1135,6 @@ struct StoreHistory {
     head_seq: u64,
 }
 
-/// The config a store session's latest run is read with for the next admission.
-///
-/// An unfinished run is resumed under what it froze, refreezes included: in particular a
-/// run that moved to another account at a quota wall resumes on the account it moved to,
-/// with that account's render config. A resume never asks routing (only a fresh run does,
-/// see `choose_account_for_episode`), and routing would today answer a moved run's admission
-/// with its original decision, the account at its wall; so the recorded selection is the
-/// one to resume on. A finished run is read from its start, as before, because a fresh
-/// run inherits from it.
-fn store_prior_config(
-    run: &broca_session_store::fold::operations::Run,
-    start: &broca_session_store::record::RunStart,
-    parts: &dyn broca_session_loop::parts::Parts,
-) -> Result<broca_records::record::RunConfig, broca_session_loop::LoopError> {
-    if run.finished.is_none() {
-        broca_session_loop::run::run_config_of_run(run, parts)
-    } else {
-        broca_session_loop::run::run_config_of_start(start, parts)
-    }
-}
-
 /// Whether a resumed run asks routing for its account again. A run that never moved resumes
 /// on the account it froze without asking, as every resume does. A run that moved to another
 /// account at a quota wall asks only when routing serves continuation: then routing answers a
@@ -1237,7 +1216,10 @@ async fn store_history(
                     run.run_id
                 ))
             })?;
-            let config = store_prior_config(run, start, parts)?;
+            // Read as the run ended, refreezes included. A run that moved to another account
+            // resumes there, and a next run that asks which account was used last (whose cache is
+            // warm, whose limits hold) means the one it moved to, not the full one it started on.
+            let config = broca_session_loop::run::run_config_of_run(run, parts)?;
             // The session's record of a schema refusal outlives the process memo of refusals.
             broca_provider::structured_output::remember_session_refusal(
                 &config.frozen_render_config,

@@ -325,6 +325,27 @@ async fn a_store_session_runs_through_the_production_executor() {
         "admission must not reread the open log"
     );
 
+    // Once that run has ended, the next run's admission reads the same account as the last used:
+    // its cache is the warm one, and the account the run started on is the full one.
+    let end = broca_session_store::record::RunEnd {
+        run_id: "moved-at-wall".into(),
+        reason: RunFinishReason::Completed,
+        usage: None,
+        ts_ms: None,
+        retries_used: 0,
+        interrupt_reason: None,
+        error: None,
+    };
+    session.append(&[Record::RunEnd(end)], true).await.unwrap();
+    let (writer, _link) = broca_session_loop::shared::ActorWriter::new(&session, None);
+    let prior = store_history(&writer, &parts).await.unwrap();
+    let prior = prior.prior_run.unwrap();
+    assert!(prior.idle && !prior.moved);
+    assert_eq!(
+        prior.config.auth_selection.unwrap().credential_id,
+        "apikey:deepseek:other"
+    );
+
     drop(executor);
     drop(daemon);
     let _ = std::fs::remove_dir_all(&root);

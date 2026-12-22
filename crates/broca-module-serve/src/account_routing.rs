@@ -2391,9 +2391,13 @@ impl AccountReuse<'_> {
         if inputs.decision_id.is_some() {
             return Err(ReuseDecline::DecisionId);
         }
-        let selection = start
-            .auth_selection
+        // The account the run ended on: a run moved off a full account, or resumed on another
+        // one, recorded that after its start.
+        let selection = self
+            .previous
+            .refrozen_auth
             .as_ref()
+            .or(start.auth_selection.as_ref())
             .and_then(|selection| AuthSelection::deserialize(selection).ok())
             .ok_or(ReuseDecline::NoAuthSelection)?;
         let path = selection
