@@ -438,6 +438,7 @@ pub(super) fn turn(ordinal: u64, calls: &[(&str, &str, Option<&str>)]) -> Record
             finished_at_ms: Some(20),
             unanswered: None,
             tool_route: None,
+            display_fact: None,
         })
         .collect();
     Record::TurnFacts(Arc::new(TurnFacts { ordinal, calls }))
@@ -500,6 +501,8 @@ fn answered(run: &str, id: &str, output: &str, picture: Option<&[u8]>) -> [Recor
             detail: None,
             hooks: None,
             call_key: None,
+            display_fact: None,
+            activity_watermark_ms: None,
         }),
     ]
 }
