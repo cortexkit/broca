@@ -325,17 +325,13 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
     else {
         return Ok(Wake::Waiting);
     };
-    let records = writer.open_log_records().await?;
-    let (pause_seq, pause) = records
-        .iter()
-        .rev()
-        .find_map(|(seq, record)| match record {
-            Record::Pause(pause) if pause.run_id == admission.run_id => Some((*seq, pause)),
-            _ => None,
-        })
-        .ok_or(LoopError::Unsupported(
-            "spend-limit pause with no recorded boundary",
-        ))?;
+    let (pause_seq, pause) =
+        writer
+            .newest_pause(&admission.run_id)
+            .await?
+            .ok_or(LoopError::Unsupported(
+                "spend-limit pause with no recorded boundary",
+            ))?;
     // A saved admission must not fall through to a different spending question or an older pause.
     let wire_mode_present = admission
         .render_config
@@ -441,6 +437,11 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                 error.parse()["continuation_wall"].clone(),
             )
             .map_err(|error| LoopError::Parts(format!("spend-limit continuation wall: {error}")))?;
+            let mut records = writer.open_run_tail(&admission.run_id, 0).await?;
+            if records.is_empty() {
+                // The run's start may be behind a seal; its newest step is in the open log.
+                records = writer.open_log_records().await?;
+            }
             if wall.attempt_seq != wall_attempt_seq || wall_attempt_seq >= pause_seq || !records.iter().any(|(seq, record)| {
                 *seq == wall_attempt_seq && matches!(record, Record::Attempt(attempt) if attempt.run_id == admission.run_id && attempt.step_id == step)
             }) {

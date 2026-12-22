@@ -146,6 +146,7 @@ fn request_kind(request: &broca_session_loop::shared::Request) -> &'static str {
         Request::RunHasAttempt { .. } => "run has attempt",
         Request::SigningConfig { .. } => "signing config",
         Request::OpenRunTail { .. } => "open run tail",
+        Request::NewestPause { .. } => "newest pause",
         Request::LogBefore { .. } => "read log before a boundary",
         Request::AcceptedSend { .. } => "accepted send",
         Request::ResponsesReasoningRemovals { .. } => "responses reasoning removals",

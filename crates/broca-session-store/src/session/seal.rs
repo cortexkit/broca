@@ -820,7 +820,7 @@ impl<B: SessionBackend> Session<B> {
         }
         // The new log's records up to here were copied or carried, not appended, so none is kept;
         // a read asking for them reads the log.
-        self.kept = super::kept::KeptRecords::from_next(self.encoder.next_seq(), false);
+        self.kept = self.kept.after_seal(self.encoder.next_seq());
         self.poisoned = false;
         Ok(created.sealed)
     }
