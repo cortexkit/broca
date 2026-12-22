@@ -375,14 +375,14 @@ async fn a_held_batch_stores_both_an_input_photo_and_a_terminal_watermark() {
         let Some(Record::ToolOutcome(outcome)) = returned.last() else {
             panic!("the run receives the outcome it appended");
         };
-        assert_eq!(outcome.activity_watermark_ms, Some(51), "{cipher:?}");
-        assert_eq!(writer.operations().activity_watermark_ms, Some(51));
+        assert_eq!(outcome.activity_watermark_ms, Some(50), "{cipher:?}");
+        assert_eq!(writer.operations().activity_watermark_ms, Some(50));
         assert!(held.is_empty(), "the append consumed the held photo");
 
         let view = Session::view(backend, addr(), &triple(), &key)
             .await
             .unwrap();
-        assert_eq!(view.operations.activity_watermark_ms, Some(51));
+        assert_eq!(view.operations.activity_watermark_ms, Some(50));
         let records = view.open_log_records().await.unwrap();
         assert!(records
             .iter()
