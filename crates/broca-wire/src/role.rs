@@ -347,6 +347,21 @@ pub struct RoleDescribeResponse {
     pub session_class: SessionClassCapability,
 }
 
+impl RoleDescribeResponse {
+    /// Add exact account routes when the writer is enabled. Keep the legacy speed-only
+    /// declaration for consumers that do not yet read account-provider support.
+    pub fn with_account_service_tiers(
+        mut self,
+        tiers: std::collections::BTreeMap<
+            String,
+            cortexkit_role_llm_runner::service_tier::ServiceTiers,
+        >,
+    ) -> Self {
+        self.role.service_tiers_by_provider = Some(tiers);
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionClassCapability {
     pub backup_classes: Vec<String>,

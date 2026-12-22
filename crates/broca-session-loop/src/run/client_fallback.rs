@@ -325,6 +325,7 @@ impl<W: Writer, P: Provider, T> AfterRefusal<'_, '_, '_, W, P, T> {
                         removed: &[],
                         routed_model: Some(&target),
                     },
+                    self.admission,
                 )
                 .await?;
                 // A retry that doesn't serve the step is discarded, and so is anything it

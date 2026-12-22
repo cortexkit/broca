@@ -168,6 +168,7 @@ where
             &run_id,
             cut,
             crate::refusal::has_configured_fallback(seams.provider),
+            &admission,
         )?;
         stopped_usage::attach(writer, &mut record, evidence, cache.as_deref()).await?;
         if let Some(request) = request {

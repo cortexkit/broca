@@ -2706,6 +2706,7 @@ where
                 tool_sets.through(),
                 None,
                 route.routing(),
+                admission,
             )
             .await?;
             // A failed call may be retried on a downgraded grammar or another account.

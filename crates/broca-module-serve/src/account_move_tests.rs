@@ -797,7 +797,7 @@ async fn admit_chatgpt_resume_capturing_requests(
             human_prompts: 0,
         },
     };
-    let mut queued_service_tier = None;
+    let queued_service_tier = None;
     let admitted = executor
         .admit_episode(
             EpisodeJob {
@@ -805,7 +805,7 @@ async fn admit_chatgpt_resume_capturing_requests(
                 kind: RunKind::FreshOrResume,
                 auth: &None,
                 conversation_key: &None,
-                queued_service_tier: &mut queued_service_tier,
+                queued_service_tier: &queued_service_tier,
                 media_profile: &None,
                 compaction_media_limits: false,
                 clock: None,
@@ -1492,7 +1492,7 @@ async fn a_fresh_run_after_chatgpt_a(label: &str, moved_here: bool) -> serde_jso
             human_prompts: 0,
         },
     };
-    let mut queued_service_tier = None;
+    let queued_service_tier = None;
     executor
         .admit_episode(
             EpisodeJob {
@@ -1500,7 +1500,7 @@ async fn a_fresh_run_after_chatgpt_a(label: &str, moved_here: bool) -> serde_jso
                 kind: RunKind::FreshOrResume,
                 auth: &None,
                 conversation_key: &None,
-                queued_service_tier: &mut queued_service_tier,
+                queued_service_tier: &queued_service_tier,
                 media_profile: &None,
                 compaction_media_limits: false,
                 clock: None,

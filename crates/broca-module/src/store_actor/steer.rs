@@ -51,6 +51,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             );
             return SendOutcome::Transient("This run is still starting. Try again shortly.".into());
         };
+        if let Err(outcome) = send_phase!(
+            phases,
+            FrozenSettings,
+            self.check_join_service_tier(&start.request)
+        ) {
+            return outcome;
+        }
         // The settings a steer must match are the run's start's, except the account: a running
         // run's `AuthRefrozen` (a move to another account at a quota wall, or a resume on the
         // account routing gave it) replaces the start's, so a steer's auth pin is checked against
@@ -179,11 +186,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .is_some_and(|run| run.finished.is_some())
         {
             phases.details.branch = Some("steer_to_queue");
+            let selected_tier = match send_phase!(
+                phases,
+                FrozenSettings,
+                self.fresh_service_tier(&start.request, start.manifest.as_deref())
+            ) {
+                Ok(tier) => tier,
+                Err(outcome) => return outcome,
+            };
             return self
                 .queue_transformed(
                     start,
                     broca_protocol::Delivery::Steer,
                     prepared,
+                    selected_tier.as_deref(),
                     &staged,
                     phases,
                 )

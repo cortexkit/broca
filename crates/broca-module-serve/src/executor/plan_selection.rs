@@ -7,7 +7,8 @@ use broca_module::executor::{CreatingPlanSelection, CreatingPlanSelectionError};
 use broca_module_serve::auth_routing::{
     catalog_provider, default_method, family_for_method, CatalogProvider,
 };
-use broca_protocol::{request::SubmissionRequest, AuthRequest};
+use broca_protocol::{request::SubmissionRequest, AuthRequest, LogicalServiceTier};
+use broca_provider::service_tier::levels::{routing_wire_api, TierRoute};
 use broca_subc::vault::ScopedList;
 use cortexkit_role_llm_runner::head_selection::{self, PlanModel, PlanModelProblem};
 
@@ -64,27 +65,26 @@ struct CatalogModelSelection<'a> {
 
 impl CatalogModelSelection<'_> {
     fn wire(&self) -> String {
-        match self.family {
-            WireFamilyId::OpenAiChat => "openai.chat_completions",
-            WireFamilyId::OpenAiResponses => "openai.responses",
-            WireFamilyId::OpenAiResponsesChatgpt => "openai.chatgpt_responses",
-            WireFamilyId::AnthropicMessages => "anthropic.messages",
-            WireFamilyId::Gemini => "google.generate_content",
-            WireFamilyId::GoogleCodeAssist => "google.code_assist",
-            WireFamilyId::BedrockConverse => "aws.bedrock_converse",
-        }
-        .into()
+        routing_wire_api(self.family).into()
     }
 
-    fn check_tier(&self, level: &str) -> Result<(), String> {
-        broca_catalog::live::check_service_tier_level(
+    fn check_tier(&self, account_provider: &str, level: LogicalServiceTier) -> Result<(), String> {
+        broca_catalog::live::refuse_non_chat_model(self.catalog, &self.provider, self.model)
+            .map_err(|error| error.to_string())?;
+        let route = TierRoute::new(
+            account_provider,
+            None,
             self.family,
-            level,
+            self.method != Some(AuthMethod::Gateway),
+        );
+        broca_catalog::live::check_route_service_tier(
+            self.catalog,
+            route,
             &self.provider,
-            &format!("{}/{}", self.provider, self.model),
-            &self.catalog.priced_modes(&self.provider, self.model),
-            &self.catalog.mode_wire_ids(&self.provider, self.model),
+            self.model,
+            level,
         )
+        .map(|_| ())
     }
 }
 
@@ -193,20 +193,37 @@ impl LiveLoopExecutor {
         &self,
         request: &SubmissionRequest,
     ) -> Result<(), String> {
-        let Some(level) = request
-            .service_tier_level
-            .as_deref()
-            .filter(|level| *level != "standard")
-        else {
+        let Some(raw_level) = request.service_tier_level.as_deref() else {
             return Ok(());
         };
+        if request.service_tier.is_some() {
+            return Err("service_tier_level conflicts with the legacy service_tier member".into());
+        }
+        let level = LogicalServiceTier::parse(raw_level)
+            .ok_or_else(|| format!("service_tier {raw_level:?} is not a service level"))?;
+        if level == LogicalServiceTier::Standard {
+            return Ok(());
+        }
         let catalog = broca_catalog::catalog()
-            .map_err(|error| format!("service_tier {level:?}: catalog unavailable: {error}"))?;
-        let model = PlanModel::new(&request.model.provider_module_id, &request.model.model_id);
+            .map_err(|error| format!("service_tier {raw_level:?}: catalog unavailable: {error}"))?;
+        let mut model = PlanModel::new(&request.model.provider_module_id, &request.model.model_id);
+        model.variant.clone_from(&request.variant);
+        let account_provider = request
+            .account_route
+            .as_ref()
+            .map_or(request.model.provider_module_id.as_str(), |route| {
+                route.provider.as_str()
+            });
         let listing = self.cached_selection_listing();
-        self.resolve_model_selection(&catalog, &model, listing.as_deref(), request.auth.as_ref())
-            .map_err(|error| format!("service_tier {level:?}: {error}"))?
-            .check_tier(level)
+        let selected = self
+            .resolve_model_selection(&catalog, &model, listing.as_deref(), request.auth.as_ref())
+            .map_err(|error| format!("service_tier {raw_level:?}: {error}"))?;
+        if selected.family == WireFamilyId::OpenAiResponsesChatgpt && self.routing.is_none() {
+            return Err(format!(
+                "The {raw_level} service tier needs routing to check the ChatGPT plan."
+            ));
+        }
+        selected.check_tier(account_provider, level)
     }
 
     pub(super) fn plan_selection_vault(&self, plan: &serde_json::Value) -> Option<&Arc<VaultAuth>> {
@@ -251,55 +268,63 @@ impl LiveLoopExecutor {
         listing: Option<&ScopedList>,
     ) -> Result<Option<PlanModel>, PlanModelProblem> {
         let catalog = broca_catalog::catalog().ok();
-        let selection = head_selection::check_plan(
-            plan,
-            &broca_wire::broca_role_describe(env!("CARGO_PKG_VERSION")).role,
-            |model| {
-                let selected = self
-                    .resolve_model_selection(catalog.as_ref()?, model, listing, None)
-                    .ok()?;
-                if self.provider_base_url.is_none() {
-                    let vault = self.vault.as_ref()?;
-                    let listing = listing?;
-                    let key = broca_module_serve::auth_routing::resolve_credential_id(
-                        &model.provider,
-                        Some(selected.method?),
-                        None,
-                        &vault.methods,
-                        FALLBACK_METHOD,
-                    );
-                    let resolved = vault.addressing.vault_id_for(&key);
-                    // Every run asks routing for its account, so any active row routing could
-                    // pick serves the plan. A subscription row needs its account id; an API
-                    // key is offered by its credential id when it has none.
-                    let routed = self.routing.is_some()
-                        && listing.credentials.iter().any(|row| {
-                            row.state == "active"
-                                && row.operations.iter().any(|op| op == "read")
-                                && (matches!(key.method, AuthMethod::ApiKey | AuthMethod::Gateway)
-                                    || row.account_id.is_some())
-                                && row.provider_ids.contains(&model.provider)
-                                && row.auth_method.as_deref() == Some(key.method.as_token())
-                        });
-                    let available = routed
-                        || resolved.ok().flatten().is_some_and(|id| {
-                            listing.credentials.iter().any(|row| {
-                                row.id == id && row.operations.iter().any(|op| op == "read")
-                            })
-                        });
-                    if !available {
-                        return None;
-                    }
+        let describe = broca_module_serve::serves::with_account_service_tiers(
+            broca_wire::broca_role_describe(env!("CARGO_PKG_VERSION")),
+        );
+        let selection = head_selection::check_plan(plan, &describe.role, |model| {
+            let selected = self
+                .resolve_model_selection(catalog.as_ref()?, model, listing, None)
+                .ok()?;
+            if self.provider_base_url.is_none() {
+                let vault = self.vault.as_ref()?;
+                let listing = listing?;
+                let key = broca_module_serve::auth_routing::resolve_credential_id(
+                    &model.provider,
+                    Some(selected.method?),
+                    None,
+                    &vault.methods,
+                    FALLBACK_METHOD,
+                );
+                let resolved = vault.addressing.vault_id_for(&key);
+                // Every run asks routing for its account, so any active row routing could
+                // pick serves the plan. A subscription row needs its account id; an API
+                // key is offered by its credential id when it has none.
+                let routed = self.routing.is_some()
+                    && listing.credentials.iter().any(|row| {
+                        row.state == "active"
+                            && row.operations.iter().any(|op| op == "read")
+                            && (matches!(key.method, AuthMethod::ApiKey | AuthMethod::Gateway)
+                                || row.account_id.is_some())
+                            && row.provider_ids.contains(&model.provider)
+                            && row.auth_method.as_deref() == Some(key.method.as_token())
+                    });
+                let available = routed
+                    || resolved.ok().flatten().is_some_and(|id| {
+                        listing
+                            .credentials
+                            .iter()
+                            .any(|row| row.id == id && row.operations.iter().any(|op| op == "read"))
+                    });
+                if !available {
+                    return None;
                 }
-                Some(selected.wire())
-            },
-        )?;
+            }
+            Some(selected.wire())
+        })?;
         if let Some(model) = &selection {
             if let Some(tier) = model.service_tier.filter(|tier| !tier.is_standard()) {
                 let catalog = catalog.as_ref().ok_or(PlanModelProblem::UnsupportedModel)?;
-                self.resolve_model_selection(catalog, model, listing, None)
-                    .map_err(|_| PlanModelProblem::UnsupportedModel)?
-                    .check_tier(tier.as_str())
+                let selected = self
+                    .resolve_model_selection(catalog, model, listing, None)
+                    .map_err(|_| PlanModelProblem::UnsupportedModel)?;
+                if selected.family == WireFamilyId::OpenAiResponsesChatgpt && self.routing.is_none()
+                {
+                    return Err(PlanModelProblem::UnsupportedTier);
+                }
+                let level = LogicalServiceTier::parse(tier.as_str())
+                    .ok_or(PlanModelProblem::UnsupportedTier)?;
+                selected
+                    .check_tier(&model.provider, level)
                     .map_err(|_| PlanModelProblem::UnsupportedTier)?;
             }
         }

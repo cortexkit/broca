@@ -8,7 +8,7 @@ use broca_provider::service_tier::levels::TierRoute;
 use serde_json::json;
 
 #[test]
-fn logical_service_tier_approval_only_confirms_the_frozen_level() {
+fn recorded_service_tier_approval_steps_down_only_the_speeds() {
     for (family, provider, mode, body_tier, level) in [
         (
             WireFamilyId::OpenAiChat,
@@ -59,19 +59,29 @@ fn logical_service_tier_approval_only_confirms_the_frozen_level() {
         saved["service_tier_applied"] = json!(level);
         let mut frozen: FrozenRenderConfig = serde_json::from_value(saved.clone()).unwrap();
 
+        let route = TierRoute::new(provider, None, family, true);
+        let vendor = route.catalog_vendor();
         assert_eq!(
-            apply_approved_service_tier(&mut frozen, level, Some("model"), provider, "model"),
+            apply_approved_service_tier(&mut frozen, level, Some("model"), route, vendor, "model"),
             Ok(false),
             "{provider}: {level}"
         );
-        assert!(apply_approved_service_tier(
+        let stepped = apply_approved_service_tier(
             &mut frozen,
             "standard",
             Some("model"),
-            provider,
+            route,
+            vendor,
             "model",
-        )
-        .is_err());
+        );
+        if level == "ultrafast" {
+            // Standard needs no catalog price, so it applies with no catalog installed.
+            assert_eq!(stepped, Ok(true));
+            assert_eq!(frozen.wire_model_id, "model");
+            assert_eq!(frozen.service_tier_applied, Some(Standard));
+            continue;
+        }
+        assert!(stepped.is_err(), "{provider}: {level}");
         assert_eq!(serde_json::to_value(frozen).unwrap(), saved);
     }
 }
@@ -95,6 +105,7 @@ fn recorded_standard_refuses_nonstandard_bytes_without_consulting_the_catalog() 
                 ..Default::default()
             },
             TierAdmission {
+                chatgpt_pause_only: false,
                 route: TierRoute::new("openai-platform", None, family, true),
                 approved: None,
                 base_url: None,
