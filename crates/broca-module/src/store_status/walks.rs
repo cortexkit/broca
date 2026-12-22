@@ -54,6 +54,11 @@ struct KeptWalk {
 }
 
 impl KeptWalks {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.lock().expect("kept walks").walks.len()
+    }
+
     /// How many sessions' walks are kept, the least recently used forgotten first: the sessions
     /// with a run going on that callers ask about.
     pub(crate) const CAPACITY: usize = 256;

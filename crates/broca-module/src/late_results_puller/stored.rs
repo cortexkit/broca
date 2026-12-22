@@ -285,11 +285,11 @@ pub async fn owes_result<B: SessionBackend>(
                     _ => None,
                 })
                 .collect();
-            let lineage = StoredLineage::Readable {
+            let lineage = StoredLineage::from(HeldCallRecords {
                 records,
                 run: None,
                 foreign: Vec::new(),
-            };
+            });
             (keys, lineage)
         }
     };
