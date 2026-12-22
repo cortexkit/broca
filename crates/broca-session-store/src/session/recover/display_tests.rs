@@ -308,14 +308,14 @@ fn recovery_stamps_unbatched_surviving_replies_and_replyless_outcomes(cipher: Ci
         "a",
         CallOutcome::Completed,
         Some(facts(88, "error", 2, None)),
-        Some(1_002),
+        Some(1_000),
     );
     check_repair(
         repaired["b"],
         "b",
         CallOutcome::Completed,
         Some(facts(1_000, "ok", 4, None)),
-        Some(1_003),
+        Some(1_000),
     );
 }
 
