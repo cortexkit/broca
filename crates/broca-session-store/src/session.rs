@@ -20,12 +20,16 @@
 //! it's a barrier. A writer whose fold or write fails is poisoned: it accepts nothing more, and
 //! its caller loads the session again, so it never appends on top of an end it isn't sure of.
 
+use broca_records::floor::SEALED_IMPORT_FEATURE;
+
 use crate::backend::{BackendError, SessionAddr, SessionBackend, Version};
 use crate::checkpoint::Checkpoint;
 use crate::codec::{ByteBuf, DecodeError, Id128, Message as _};
 use crate::fold::conversation::Conversation;
 use crate::fold::operations::Operations;
-use crate::head::{self, Head, HeadError, OpenLog, Residence, SessionTriple, WrappedKey};
+use crate::head::{
+    self, Head, HeadError, OpenLog, Residence, SessionStart, SessionTriple, WrappedKey,
+};
 use crate::idindex::{self, OpenIds};
 use crate::keys::{self, random_id, Cipher, DataKey, DeploymentKey};
 use crate::log::{ChainBase, FramePlace, LogEncoder, LogEnd, LogError, ReadLog};
@@ -575,6 +579,65 @@ impl<B: SessionBackend> Session<B> {
         appends_in_conversation: bool,
         history_version: u64,
     ) -> Result<Self, SessionError> {
+        Self::create_starting(
+            backend,
+            addr,
+            triple,
+            deployment,
+            appends_in_conversation,
+            history_version,
+            None,
+        )
+        .await
+    }
+
+    /// Creates a session for an imported archive whose first message has ordinal
+    /// `first_ordinal` in the original conversation, as [`Session::create`] creates one that
+    /// starts at 1. `tag_before` is the highest part number of any message before that one, in
+    /// the numbering `EntryFacts::tag_base` checkpoints, or 0 when there is none; it is stored
+    /// as given. Both are kept in the head, also for a first ordinal of 1, so a build that can't
+    /// read an archive refuses to open it.
+    ///
+    /// Only a session created here follows the rules for archives. Refuses, with nothing
+    /// written, a first ordinal of 0 or above [`SessionStart::MAX_ORDINAL`], a `tag_before` no
+    /// part number can follow, and one other than 0 for a session that starts at 1.
+    pub async fn create_at_ordinal(
+        backend: B,
+        addr: SessionAddr,
+        triple: SessionTriple,
+        deployment: &DeploymentKey,
+        appends_in_conversation: bool,
+        first_ordinal: u64,
+        tag_before: u64,
+    ) -> Result<Self, SessionError> {
+        let start = SessionStart {
+            first_ordinal,
+            tag_before,
+        };
+        start
+            .check()
+            .map_err(|error| SessionError::Head(HeadError::Decode(error)))?;
+        Self::create_starting(
+            backend,
+            addr,
+            triple,
+            deployment,
+            appends_in_conversation,
+            0,
+            Some(start),
+        )
+        .await
+    }
+
+    async fn create_starting(
+        backend: B,
+        addr: SessionAddr,
+        triple: SessionTriple,
+        deployment: &DeploymentKey,
+        appends_in_conversation: bool,
+        history_version: u64,
+        start: Option<SessionStart>,
+    ) -> Result<Self, SessionError> {
         let key_timing = crate::metrics::OpenProbe::new(&addr.0, None).start("session_key");
         let session_id = random_id();
         let (key, wrapped, cipher) = match deployment.new_sessions() {
@@ -601,7 +664,10 @@ impl<B: SessionBackend> Session<B> {
             incarnation: random_id(),
             history_version,
             residence: Residence::Creating(log),
-            features: Vec::new(),
+            features: start
+                .iter()
+                .map(|_| SEALED_IMPORT_FEATURE.to_owned())
+                .collect(),
             keys: wrapped,
             generation: random_id(),
             next_seq: 1,
@@ -614,7 +680,7 @@ impl<B: SessionBackend> Session<B> {
             cold_since_ms: None,
             appends_in_conversation: appends_in_conversation.then_some(true),
             cipher,
-            start: None,
+            start,
         };
         Self::create_from_head(backend, addr, head, &key, log).await
     }
@@ -628,20 +694,15 @@ impl<B: SessionBackend> Session<B> {
         key: &DataKey,
         log: Id128,
     ) -> Result<Self, SessionError> {
-        let appends_in_conversation = head.appends_in_conversation.unwrap_or(false);
+        // The state root names the feature before any head that needs it exists, so a rollback
+        // can't place a build that would refuse the session.
+        if head.start.is_some() {
+            backend.require_features(&[SEALED_IMPORT_FEATURE])?;
+        }
         let version = backend
             .write_head(&addr, &head::seal(&head, key), None, 1)
             .await?;
-        Self::finish_creation(
-            backend,
-            addr,
-            head,
-            version,
-            key,
-            log,
-            appends_in_conversation,
-        )
-        .await
+        Self::finish_creation(backend, addr, head, version, key, log).await
     }
 
     /// Syncs the checkpoint and writer announcement before publishing the local head.
@@ -653,7 +714,6 @@ impl<B: SessionBackend> Session<B> {
         version: Version,
         key: &DataKey,
         log: Id128,
-        appends_in_conversation: bool,
     ) -> Result<Self, SessionError> {
         backend.create_log(&addr, &log, version).await?;
         let mut encoder = LogEncoder::new(
@@ -662,7 +722,7 @@ impl<B: SessionBackend> Session<B> {
             head.next_seq,
             ChainBase::default(),
         );
-        let conversation = Conversation::new(appends_in_conversation);
+        let conversation = stored::starting_conversation(&head);
         let operations = Operations {
             history_version: head.history_version,
             ..Operations::default()
@@ -753,8 +813,7 @@ impl<B: SessionBackend> Session<B> {
                 log,
             } => {
                 // Creation crashed before its commit, so the session has no records yet.
-                let appends = head.appends_in_conversation.unwrap_or(false);
-                Self::finish_creation(backend, addr, *head, version, &key, log, appends).await
+                Self::finish_creation(backend, addr, *head, version, &key, log).await
             }
             Loaded::Open {
                 mut session,
@@ -1360,6 +1419,13 @@ impl<B: SessionBackend> Session<B> {
         &self.head
     }
 
+    /// Where an archive starts in the original conversation, as [`Session::create_at_ordinal`]
+    /// stored it: its first message's ordinal and the highest part number before it. `None` for
+    /// a session from any other constructor, which starts at message 1 with no earlier part.
+    pub fn session_start(&self) -> Option<SessionStart> {
+        self.head.start
+    }
+
     /// The hashed storage address, suitable for diagnostics without exposing the project root,
     /// harness name or session name it was computed from.
     pub fn address(&self) -> &SessionAddr {
@@ -1570,6 +1636,8 @@ mod collect;
 pub use collect::{collect_stored, stored_due};
 pub mod restore;
 
+#[cfg(test)]
+mod archive_tests;
 #[cfg(test)]
 mod budget_tests;
 #[cfg(test)]

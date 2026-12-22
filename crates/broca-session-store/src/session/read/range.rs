@@ -74,7 +74,7 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
         limit: usize,
         memo: &mut PageMemo,
     ) -> Result<(Vec<StoredEntry>, u64), SessionError> {
-        let next = from.max(1);
+        let next = from.max(self.place.head.first_ordinal());
         if next >= self.window || limit == 0 {
             return Ok((Vec::new(), next));
         }
@@ -316,6 +316,12 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
 }
 
 impl<B: SessionBackend> StoredLedger<B> {
+    /// Where the pinned session starts in the original conversation, as
+    /// [`Session::session_start`] returns it.
+    pub fn session_start(&self) -> Option<crate::head::SessionStart> {
+        self.place().head.start
+    }
+
     /// Only a committed local position can reuse the closing actor's page facts.
     pub fn local_head(&self) -> Option<&crate::head::Head> {
         let head = self.place().head;
@@ -365,7 +371,8 @@ impl<B: SessionBackend> StoredLedger<B> {
         } else {
             None
         };
-        let Some(ordinal) = ordinal.filter(|ordinal| *ordinal < window) else {
+        let first = self.place().head.first_ordinal();
+        let Some(ordinal) = ordinal.filter(|ordinal| (first..window).contains(ordinal)) else {
             return Ok(None);
         };
         let (entries, _) = range.scan(ordinal, 1, &mut PageMemo::default()).await?;

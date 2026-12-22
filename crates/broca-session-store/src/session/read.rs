@@ -468,10 +468,11 @@ impl<B: SessionBackend> Session<B> {
         mids.sort_unstable();
         mids.dedup();
         let mut lookup = FactsLookup::with_pages(self.take_pages());
+        let first = self.head.first_ordinal();
         let latest = self.conversation.placed + u64::from(self.conversation.open_entry().is_some());
         for (_, mid) in mids {
             if let Some(ordinal) = self.message_candidate(mid, &mut lookup).await? {
-                if (1..=latest).contains(&ordinal) {
+                if (first..=latest).contains(&ordinal) {
                     candidates.entry(ordinal).or_default().push(mid);
                 }
             }
@@ -541,9 +542,9 @@ impl<B: SessionBackend> Session<B> {
         Ok(remaining.min(SEALED_ENTRIES_IN_MEMORY))
     }
 
-    /// Up to `limit` entries from ordinal `from` on (counting from 1), in order, over the whole
-    /// conversation: sealed history a block at a time, then the window, then the held assistant
-    /// message, if any.
+    /// Up to `limit` entries from ordinal `from` on, in order, over the whole conversation:
+    /// sealed history a block at a time, then the window, then the held assistant message, if
+    /// any. A `from` before the session's first message starts at that message.
     pub async fn entries(&self, from: u64, limit: usize) -> Result<Vec<StoredEntry>, SessionError> {
         let entries = self.unjoined_entries(from, limit).await?;
         self.join_split_turns(entries).await
@@ -571,7 +572,7 @@ impl<B: SessionBackend> Session<B> {
         // Directory pages come from those the session keeps, so a page of entries after the first
         // reads only its blocks. A read that fails hands none back; the next starts with none.
         let mut memo = self.take_pages();
-        if from.max(1) < window && limit > SEALED_ENTRIES_IN_MEMORY {
+        if from.max(self.head.first_ordinal()) < window && limit > SEALED_ENTRIES_IN_MEMORY {
             self.storage_read()?;
         }
         let (mut out, next) = SealedRange::folded(self)
@@ -620,11 +621,15 @@ impl<B: SessionBackend> Session<B> {
     /// [`Self::tagged_entry`] under the numbering `session.entries` serves
     /// (`EntryFacts::tag_base`): the entry that numbers `tag` there, if any, is the last one
     /// whose base is below it, found by the same search. Whether its parts reach `tag` is the
-    /// caller's to check, by projecting the entry.
+    /// caller's to check, by projecting the entry. A number a message before the session's first
+    /// took is on no entry here, whatever base the first entry was stored with.
     pub async fn compaction_tagged_entry(
         &self,
         tag: u64,
     ) -> Result<Option<StoredEntry>, SessionError> {
+        if self.head.start.is_some_and(|start| tag <= start.tag_before) {
+            return Ok(None);
+        }
         self.entry_numbering(tag, |facts| Some(facts.tag_base))
             .await
     }
@@ -699,7 +704,8 @@ impl<B: SessionBackend> Session<B> {
         let base = |entry: &StoredEntry| entry.state.facts.as_ref().and_then(|facts| base(facts));
         let below = |entry: &StoredEntry| base(entry).is_some_and(|base| base < tag);
         let key = self.key.frame_key();
-        let (mut low, mut high) = (1, window.saturating_sub(1));
+        let start = self.head.first_ordinal();
+        let (mut low, mut high) = (start, window.saturating_sub(1));
         // The last entry below `tag` in the sealed segments searched so far, all before `low`.
         let mut found = None;
         while low <= high {
@@ -720,7 +726,7 @@ impl<B: SessionBackend> Session<B> {
             match (numbered.first(), numbered.last()) {
                 // The segment's first base is already at or past `tag`: look before it.
                 (Some(earliest), _) if !below(earliest) => {
-                    if first <= 1 {
+                    if first <= start {
                         break;
                     }
                     high = first - 1;
@@ -869,10 +875,11 @@ impl<B: SessionBackend> Session<B> {
             .await
     }
 
-    /// The message with `ordinal` (counting from 1 over the whole conversation), or `None` when
-    /// the conversation has placed no such message. A window message is shared, not copied.
+    /// The message with `ordinal` (counted over the whole conversation), or `None` when the
+    /// session holds no such message: it isn't placed yet, or comes before the session's first.
+    /// A window message is shared, not copied.
     pub async fn message(&self, ordinal: u64) -> Result<Option<Arc<Message>>, SessionError> {
-        if ordinal == 0 || ordinal > self.conversation.placed {
+        if !(self.head.first_ordinal()..=self.conversation.placed).contains(&ordinal) {
             return Ok(None);
         }
         if ordinal >= self.conversation.window_start() {
