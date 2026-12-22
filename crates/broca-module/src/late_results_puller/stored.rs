@@ -292,6 +292,7 @@ pub async fn owes_result<B: SessionBackend>(
                 records,
                 run: None,
                 foreign: Vec::new(),
+                confirmed_through: u64::MAX,
             };
             (keys, lineage)
         }

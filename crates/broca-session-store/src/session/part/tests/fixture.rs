@@ -469,7 +469,6 @@ fn dispatched(run: &str, id: &str, key: &str) -> [Record; 2] {
             hooks: None,
             key_derived: None,
             tool_route: None,
-            display_fact: None,
             wake_at_ms: None,
         }),
     ]
