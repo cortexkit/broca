@@ -174,6 +174,17 @@ pub fn reasoning_fact(frozen_render_config: &serde_json::Value) -> Option<bool> 
         .map(|_| crate::signed_floor::drops_reasoning_before_change(frozen_render_config))
 }
 
+/// Whether a compaction view on `model` treats signed reasoning as bound to the history before
+/// it, for a run that froze `frozen_render_config`. A model the view library doesn't list as
+/// bound starts binding when the catalog starts stating its preserved-reasoning fact, though
+/// broca's own cut (`crate::signed_floor::drops_reasoning_before_change`) applies both before
+/// and after.
+pub fn binds_reasoning(model: &str, frozen_render_config: &serde_json::Value) -> bool {
+    cortexkit_compaction_view::rules::for_model(model, reasoning_fact(frozen_render_config))
+        .signed_parts
+        != cortexkit_role_compaction::rules::SignedParts::None
+}
+
 /// The plan version broca records on each new contract run: the view library's `PLAN_VERSION`.
 /// Runs recorded at 2, 3 or 4 keep checking and planning their views at 4, through the view
 /// library's `_at(4, ...)` forms (see [`ViewPlanVersion`]), so their requests keep their bytes.

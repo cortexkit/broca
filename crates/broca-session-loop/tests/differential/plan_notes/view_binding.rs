@@ -120,7 +120,7 @@ async fn replayed(source: &Source, family: &dyn WireFamily, config: &FrozenRende
 }
 
 /// `body` under the compacted scope every test here runs in, on `route`.
-async fn compacted<T>(
+pub(super) async fn compacted<T>(
     route: (ModelHandle, FrozenRenderConfig),
     body: impl std::future::Future<Output = T>,
 ) -> T {
