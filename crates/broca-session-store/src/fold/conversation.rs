@@ -51,6 +51,8 @@ pub enum FoldError {
     RepetitionCheckpoint(String),
     /// Entry facts for an ordinal the conversation hasn't placed or reserved.
     FactsWithoutEntry(u64),
+    /// Entry facts carry imported display metadata this fold cannot serve.
+    UnsupportedImportedDisplay,
     /// A seal would keep more runs past the window than their declared cap.
     Bound(&'static str),
     /// Delivered text would join a result whose content isn't held in memory: it must be read
@@ -92,7 +94,21 @@ crate::message! {
         /// comes before it in the same turn. Skippable: a reader that drops it, or a state
         /// written without it, leaves no block out, as before the field existed.
         4 rep fallback_reasoning: u32,
+    } => validate_entry_state
+}
+
+fn validate_entry_state(entry: &EntryState) -> Result<(), crate::codec::DecodeError> {
+    if entry
+        .facts
+        .as_ref()
+        .is_some_and(|facts| facts.imported_display.is_some())
+    {
+        return Err(crate::codec::DecodeError::new(
+            "EntryState",
+            crate::codec::DecodeErrorKind::BadValue("imported_display is not supported"),
+        ));
     }
+    Ok(())
 }
 
 crate::message! {
@@ -1103,6 +1119,9 @@ impl Conversation {
                 }
             }
             Record::EntryFacts(facts) => {
+                if facts.imported_display.is_some() {
+                    return Err(FoldError::UnsupportedImportedDisplay);
+                }
                 let start = self.window_start();
                 if self.open.is_some() && facts.ordinal == self.placed + 1 {
                     self.open_entry

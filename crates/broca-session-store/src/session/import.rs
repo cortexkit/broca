@@ -27,6 +27,8 @@ use crate::head::{Head, PendingDeletion, Residence};
 use crate::keys::random_id;
 use crate::record::{ImportReceipt, ImportedId, ImportedIdMap, ImportedIds, Record, SealedMove};
 
+pub(super) mod calls;
+
 /// The most records one log batch holds: a frame's header counts its batch's records in 16 bits.
 pub const MAX_BATCH_RECORDS: usize = u16::MAX as usize;
 
@@ -288,6 +290,7 @@ impl<B: SessionBackend> Session<B> {
             cold_since_ms: None,
             appends_in_conversation: head.appends_in_conversation,
             cipher: head.cipher,
+            start: head.start,
         };
         Session::create_from_head(staging, self.addr.clone(), replacement, &self.key, log).await
     }

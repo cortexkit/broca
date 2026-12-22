@@ -1156,7 +1156,7 @@ pub fn with_facts_and_messages(
                 // named as delivered that way.
                 let (delivery_mode, delivery_tool_call_id) = match (&record, &riding) {
                     (Record::ToolReply(_), Some(call)) => {
-                        (Some("tool_result".to_owned()), Some(call.0.clone()))
+                        (Some("tool_result".to_owned()), Some(call.0.as_str().into()))
                     }
                     (Record::Input(input), _)
                         if run_idle_start && input.placement == Placement::RunInput =>
@@ -2346,6 +2346,7 @@ mod lifetime_tag_high_tests {
                     reasoning_summaries: Vec::new(),
                     rich_ui: None,
                     reply_method: None,
+                    imported_display: None,
                     runner_tag_base: None,
                     legacy_view_seq: None,
                     notices: Vec::new(),

@@ -16,6 +16,8 @@
 //! mode only: a head failing its check in the mode it names is damage, never read in the other
 //! mode.
 
+use broca_records::floor::SEALED_IMPORT_FEATURE;
+
 use crate::codec::{ByteBuf, DecodeError, Id128, Message as _};
 use crate::keys::{self, Cipher, DataKey, DeploymentKey, UnwrapError};
 
@@ -142,6 +144,16 @@ crate::message! {
 }
 
 crate::message! {
+    /// Where an imported archive starts in the original conversation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SessionStart {
+        1 req first_ordinal: u64,
+        /// The highest part number before the archive's first message, or zero if none.
+        2 req tag_before: u64,
+    }
+}
+
+crate::message! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Head {
         1 req format: u32,
@@ -182,6 +194,8 @@ crate::message! {
         /// encrypted: only a plain head writes it, so an encrypted head's bytes are as before
         /// plain mode existed, and a build that doesn't know plain mode refuses a plain head.
         19 opt [must] cipher: Cipher,
+        /// Present even for archives starting at ordinal 1, so older readers refuse them.
+        20 opt [must] start: SessionStart,
     }
 }
 
@@ -199,6 +213,8 @@ pub enum HeadError {
     Decode(DecodeError),
     /// A head written by a newer format.
     Format(u32),
+    /// A head needs a session feature this reader doesn't support.
+    UnsupportedFeature(&'static str),
     /// The head names no data key wrapped under the deployment key given.
     NoKey,
     /// The head is encrypted and the deployment key hasn't loaded.
@@ -280,7 +296,7 @@ pub(crate) fn open_with_deployment_id(
     if head.format != HEAD_FORMAT {
         return Err(HeadError::Format(head.format));
     }
-    match head.cipher() {
+    let (key, deployment_id) = match head.cipher() {
         Cipher::None => {
             let (pad, check) = tag.split_at(PLAIN_PAD);
             let checks = pad.iter().all(|byte| *byte == 0)
@@ -289,7 +305,7 @@ pub(crate) fn open_with_deployment_id(
             if !checks || !head.keys.is_empty() {
                 return Err(HeadError::Authentication);
             }
-            Ok((head, DataKey::plain(), None))
+            (DataKey::plain(), None)
         }
         Cipher::XChaCha20Poly1305 => {
             // Every encrypted head wraps its data key; one that wraps none was never written so.
@@ -317,9 +333,18 @@ pub(crate) fn open_with_deployment_id(
             if !keys::verify(&key, HEAD_CONTEXT, body, tag) {
                 return Err(HeadError::Authentication);
             }
-            Ok((head, key, Some(id)))
+            (key, Some(id))
         }
+    };
+    if head.start.is_some()
+        || head
+            .features
+            .iter()
+            .any(|name| name == SEALED_IMPORT_FEATURE)
+    {
+        return Err(HeadError::UnsupportedFeature(SEALED_IMPORT_FEATURE));
     }
+    Ok((head, key, deployment_id))
 }
 
 #[cfg(test)]

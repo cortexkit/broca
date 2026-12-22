@@ -10,7 +10,7 @@ use broca_records::floor::{
     RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3,
     RECORD_FIELDS_FEATURE_V4 as V4, RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6,
     RECORD_FIELDS_FEATURE_V7 as V7, ROUTED_CONTEXT_WINDOW_FEATURE as V11,
-    ROUTING_ADMISSION_FEATURE as V13, SESSION_ADOPTED_FEATURE as V14,
+    ROUTING_ADMISSION_FEATURE as V13, SEALED_IMPORT_FEATURE, SESSION_ADOPTED_FEATURE as V14,
     STOPPED_STEP_USAGE_FEATURE as V9, TOOL_REMOVALS_FEATURE as V12, TOOL_ROUTES_FEATURE,
     WRITTEN_RECORD_FIELDS_FEATURES,
 };
@@ -42,7 +42,11 @@ const MESSAGES: &[MessageCoverage] = &[
     message::<record::ResultAppend>(&[(6, "send_id", V1), (7, "ride", V1)]),
     message::<record::RideEnvelope>(&[(5, "speaks_for", V1), (6, "named_speaker", V1)]),
     message::<record::RideNotice>(&[(6, "speaks_for", V1), (7, "named_speaker", V1)]),
-    message::<record::EntryFacts>(&[(24, "named_speaker", V1), (26, "kept_notice", V1)]),
+    message::<record::EntryFacts>(&[
+        (24, "named_speaker", V1),
+        (26, "kept_notice", V1),
+        (28, "imported_display", SEALED_IMPORT_FEATURE),
+    ]),
     message::<record::RunStart>(&[
         (28, "imported_ids", V1),
         (29, "message_marks", V1),
@@ -91,7 +95,7 @@ const MESSAGES: &[MessageCoverage] = &[
     ]),
     message::<record::StepRefused>(&[(9, "by_model", V1), (11, "credited", V3)]),
     message::<record::TranscriptReverted>(&[(6, "tag_high", V1)]),
-    message::<Head>(&[(19, "cipher", V1)]),
+    message::<Head>(&[(19, "cipher", V1), (20, "start", SEALED_IMPORT_FEATURE)]),
     message::<PendingInput>(&[
         (9, "media", V1),
         (10, "message_marks", V1),
@@ -244,6 +248,11 @@ pub(crate) fn check_message<T: Message + 'static>() {
 }
 
 fn check_floor(floor: &str) {
+    // Archive fields decode, but the store cannot yet open or write an archive.
+    if floor == SEALED_IMPORT_FEATURE {
+        assert!(!KNOWN_FEATURES.contains(&floor));
+        return;
+    }
     assert!(
         KNOWN_FEATURES.contains(&floor),
         "codec coverage names an unknown floor: {floor}",

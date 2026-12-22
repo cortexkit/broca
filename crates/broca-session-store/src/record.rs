@@ -413,7 +413,7 @@ message! {
         /// on. A steer that wasn't queued, and every other message, has none.
         13 opt delivery_mode: Interned<str>,
         /// For a send that rode on a tool result: the call whose result carried it.
-        14 opt delivery_tool_call_id: String,
+        14 opt delivery_tool_call_id: Interned<str>,
         /// The `client_message_id` of the send that placed the message, as `session.read`
         /// serves it in the message's display facts.
         15 opt client_message_id: String,
@@ -473,6 +473,9 @@ message! {
         /// own source stamp. A reader that predates reply methods can omit it safely.
         #[serde(skip_serializing_if = "Option::is_none")]
         27 opt reply_method: Interned<str>,
+        /// Display metadata from the archive's source that is not stored in other fields.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        28 opt [must] imported_display: Box<broca_protocol::json::Json>,
     }
 }
 

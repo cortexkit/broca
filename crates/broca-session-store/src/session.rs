@@ -49,6 +49,8 @@ pub enum SessionError {
     InvalidToolRemovalFacts(DecodeError),
     /// Saved admission evidence was attached to the wrong pause. Nothing was published.
     InvalidRoutingAdmission(crate::record::InvalidRoutingAdmission),
+    /// The records carry imported display metadata this store does not support.
+    UnsupportedImportedDisplay,
     /// The open log is damaged, or acknowledged bytes are missing from it. Nothing was changed.
     Damaged(LogEnd),
     /// The records don't fold. The writer is poisoned.
@@ -612,6 +614,7 @@ impl<B: SessionBackend> Session<B> {
             cold_since_ms: None,
             appends_in_conversation: appends_in_conversation.then_some(true),
             cipher,
+            start: None,
         };
         Self::create_from_head(backend, addr, head, &key, log).await
     }
@@ -1077,6 +1080,9 @@ impl<B: SessionBackend> Session<B> {
         {
             return Err(SessionError::ChangeOpen);
         }
+        records
+            .iter()
+            .try_for_each(store_features::reject_imported_display)?;
         self.fence_routing_admission_records(records).await?;
         if records
             .iter()

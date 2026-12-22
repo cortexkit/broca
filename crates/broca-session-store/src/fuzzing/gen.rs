@@ -729,7 +729,7 @@ mod records {
         legacy_view_seq,
         named_speaker,
         kept_notice,
-    });
+    } runtime { imported_display });
     crate::fuzzing::gen::fields!(RideNotice {
         part,
         send_id,
@@ -1627,7 +1627,7 @@ mod stored {
         cold_since_ms,
         appends_in_conversation,
         cipher,
-    });
+    } runtime { start });
     variants!(
         crate::keys::Cipher: crate::keys::Cipher::XChaCha20Poly1305,
         crate::keys::Cipher::None,
