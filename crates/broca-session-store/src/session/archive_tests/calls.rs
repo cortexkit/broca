@@ -194,7 +194,7 @@ fn run_start(run: &str) -> Record {
         context_limit: None,
         service_tier: None,
         route_decision_id: None,
-        compaction_plan_version: None,
+        compaction_plan_version: Some(5),
         auth_selection: None,
         run_choices: None,
         origin: None,

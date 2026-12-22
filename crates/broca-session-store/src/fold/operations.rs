@@ -995,7 +995,7 @@ state! {
         },
         /// The highest part number the projection's numbering is known to have given, from the
         /// records that set or lower it: an enrollment, and a revert that dropped messages.
-        /// An archive session (`Conversation::archive`) also raises it with every message it
+        /// An archive session (`SessionFacts::archive`) also raises it with every message it
         /// places, by the message's number in the runner's numbering too, and starts it at the
         /// number the messages before its first one took.
         /// Never decreases. The highest part number any message ever took is the larger of this

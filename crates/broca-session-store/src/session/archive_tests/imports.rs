@@ -44,7 +44,7 @@ pub(super) fn start(run: &str) -> Record {
         context_limit: None,
         service_tier: None,
         route_decision_id: None,
-        compaction_plan_version: None,
+        compaction_plan_version: Some(5),
         auth_selection: None,
         run_choices: None,
         origin: None,
@@ -104,6 +104,11 @@ fn image(bytes: &[u8]) -> MediaRef {
 /// How many rows one import holds.
 pub(super) const ROWS: u64 = 4;
 
+/// The last part number before the row at `ordinal`: ten a row, more than any row here takes.
+pub(super) fn tag_base(ordinal: u64) -> u64 {
+    100 + 10 * ((ordinal - 1) % 900)
+}
+
 /// One import: a picture, a tool call, its large result, and an answer. `messages` and `ids`
 /// are what a read has to give back, kept from the source, never read from the store.
 #[derive(Clone)]
@@ -142,7 +147,8 @@ pub(super) fn import(label: &str, first: u64) -> Import {
             pruned: Vec::new(),
             media: Vec::new(),
         }));
-        let Record::EntryFacts(mut facts) = facts(ordinal, mid.clone(), 100, None) else {
+        let facts = facts(ordinal, mid.clone(), tag_base(ordinal), None);
+        let Record::EntryFacts(mut facts) = facts else {
             unreachable!()
         };
         std::sync::Arc::make_mut(&mut facts).native = false;
@@ -351,7 +357,7 @@ fn named<'a>(ids: &'a mut [(String, u64)], mid: &str) -> &'a mut (String, u64) {
 }
 
 /// The first import holds 901 to 904 and the second 905 to 908.
-const REFUSALS: [Refusal; 17] = [
+const REFUSALS: [Refusal; 21] = [
     (
         "a source id shaped like a position, on its row and in the map",
         |two, ids| {
@@ -441,6 +447,34 @@ const REFUSALS: [Refusal; 17] = [
         "facts for another message",
         |two, _| two.facts(0).ordinal = 1,
         "facts for message 1 don't follow its row",
+    ),
+    (
+        "a first row below the numbers of the import before it",
+        |two, _| two.facts(0).tag_base = 130,
+        "message 905: tag_base 130 is below 131, a part number given before it",
+    ),
+    (
+        "a later row below the numbers of the row before it",
+        |two, _| two.facts(1).tag_base = 140,
+        "message 906: tag_base 140 is below 141, a part number given before it",
+    ),
+    (
+        "a row that starts over in the runner's numbering",
+        |two, _| {
+            two.facts(0).runner_tag_base = Some(7);
+            two.facts(2).runner_tag_base = Some(6);
+        },
+        "message 907: its runner checkpoint 6 is below 7, reached before it",
+    ),
+    (
+        "a run start without a compaction plan version",
+        |two, _| {
+            let Record::RunStart(start) = &mut two.records[0] else {
+                panic!("an import begins with its run start");
+            };
+            start.compaction_plan_version = None;
+        },
+        "names no compaction plan version",
     ),
     (
         "a row without facts",

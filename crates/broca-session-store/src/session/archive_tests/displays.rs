@@ -10,7 +10,7 @@ use broca_protocol::json::Json;
 use futures::executor::block_on;
 use serde_json::{json, Value};
 
-use super::imports::{end, ids, import, receipt, refused, result, start, write, Import};
+use super::imports::{end, ids, import, receipt, refused, result, start, tag_base, write, Import};
 use super::{addr, call, deployment, input, load, pin, snapshot, text, triple, try_create, START};
 use crate::backend::{MemoryBackend, SessionBackend as _};
 use crate::imported_display::{Member, MAX_BYTES};
@@ -89,7 +89,7 @@ fn displayed(label: &str, first: u64) -> (Import, Vec<Value>) {
         json!({
             "completed_at": 1_700_000_000_000u64,
             "part_keys": ["0", "1"],
-            "part_numbers": [101, null],
+            "part_numbers": [tag_base(first) + 1, null],
             "host_frames": [{"part": 0, "code": "mid_turn", "head_bytes": 3, "tail_bytes": 4}],
             "file_names": [{"part": 1, "name": "é picture.png"}],
         }),
@@ -273,7 +273,7 @@ fn a_log_with_displays_is_replayed_and_recovered(cipher: Cipher) {
 /// What the check of the value itself refuses is refused before anything is stored, with the
 /// row's number and the check's own words, which quote nothing of the value.
 fn a_display_is_checked_with_its_own_rows_facts(cipher: Cipher) {
-    let cases: [(Change, &str); 6] = [
+    let cases: [(Change, &str); 7] = [
         (
             |one| row_facts(one, 0).imported_display = json(json!({"private words": 1})),
             "message 901: imported_display: a member isn't in the list",
@@ -304,6 +304,11 @@ fn a_display_is_checked_with_its_own_rows_facts(cipher: Cipher) {
                 }
             },
             "message 902: imported_display.tools.indeterminate at block 3: contradicts another",
+        ),
+        (
+            // The number the row before this one ends with.
+            |one| row_facts(one, 2).imported_display = json(json!({"part_numbers": [120, null]})),
+            "message 903, block 0: part number 120 is not above the message's base 120",
         ),
         (
             |one| row_facts(one, 3).imported_display = json(json!({"numbers_unknown": "words"})),

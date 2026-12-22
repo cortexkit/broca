@@ -12,7 +12,7 @@ use crate::backend::{MemoryBackend, SessionBackend as _};
 use crate::codec::Message as _;
 use crate::keys::Cipher;
 use crate::record::{
-    CallFacts, ImportedIdMap, Placement, Record, SealedMove, TurnFacts, Unanswered,
+    CallFacts, EntryFacts, ImportedIdMap, Placement, Record, SealedMove, TurnFacts, Unanswered,
 };
 use crate::session::import::id_map_name;
 use crate::session::{AppendSource, Carry, NewInputMedia, PreparedImport, Session, SessionError};
@@ -444,7 +444,7 @@ fn a_second_import_stopped_between_batches_leaves_the_sealed_one_readable(cipher
 fn the_seal_checks_the_open_log_again(cipher: Cipher) {
     /// Changes the import of two groups' second one before it is written.
     type Planted = (fn(&mut Vec<Record>), &'static str);
-    const PLANTED: [Planted; 5] = [
+    const PLANTED: [Planted; 8] = [
         (
             // The rows after the call, up to the end.
             |records| drop(records.drain(5..9)),
@@ -456,12 +456,7 @@ fn the_seal_checks_the_open_log_again(cipher: Cipher) {
             "the id map gives two-3 message 908, which no row holds",
         ),
         (
-            |records| {
-                let Record::EntryFacts(facts) = &mut records[4] else {
-                    panic!("the second row's facts follow it");
-                };
-                Arc::make_mut(facts).mid = "another-id".into();
-            },
+            |records| facts_at(records, 4).mid = "another-id".into(),
             "the id map doesn't give another-id its message 906",
         ),
         (
@@ -474,10 +469,35 @@ fn the_seal_checks_the_open_log_again(cipher: Cipher) {
             "isn't the group's imported row",
         ),
         (
+            // Below the last number of the import before it, which is sealed.
+            |records| facts_at(records, 2).tag_base = 130,
+            "message 905: tag_base 130 is below 131",
+        ),
+        (
+            |records| facts_at(records, 8).tag_base = 141,
+            "message 908: tag_base 141 is below 16",
+        ),
+        (
+            |records| {
+                let Record::RunStart(start) = &mut records[0] else {
+                    panic!("an import begins with its run start");
+                };
+                start.compaction_plan_version = None;
+            },
+            "names no compaction plan version",
+        ),
+        (
             |records| drop(records.remove(2)),
             "message 905 has no entry facts",
         ),
     ];
+
+    fn facts_at(records: &mut [Record], at: usize) -> &mut EntryFacts {
+        match &mut records[at] {
+            Record::EntryFacts(facts) => Arc::make_mut(facts),
+            other => panic!("expected facts, not {other:?}"),
+        }
+    }
 
     async fn seal_refused(session: &mut Archive<'_>, reason: &str) {
         let before = snapshot(session.backend()).await;

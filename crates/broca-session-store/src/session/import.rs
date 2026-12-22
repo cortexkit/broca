@@ -42,7 +42,6 @@ use crate::record::{
 
 mod archive;
 mod calls;
-
 pub(super) mod numbers;
 
 /// The most records one log batch holds: a frame's header counts its batch's records in 16 bits.
@@ -335,8 +334,10 @@ impl<B: SessionBackend> Session<B> {
             return Err(refused("it doesn't start with its seeded run start"));
         }
         let previous = self.imported_map().await?;
+        let marks = self.placed_high_marks().await?;
         let numbered = (self.next_seq()..).zip(records);
-        let mut groups = archive::groups(self.conversation.placed, numbered).map_err(refused)?;
+        let mut groups =
+            archive::groups(self.conversation.placed, marks, numbered).map_err(refused)?;
         let ([group], Some(Record::RunEnd(_))) = (groups.as_mut_slice(), records.last()) else {
             return Err(refused("it isn't one imported group"));
         };
@@ -357,7 +358,8 @@ impl<B: SessionBackend> Session<B> {
         refused: impl Fn(String) -> SessionError,
     ) -> Result<(String, u64), SessionError> {
         let numbered = records.iter().map(|(seq, record)| (*seq, record));
-        let groups = archive::groups(placed, numbered).map_err(&refused)?;
+        let marks = self.high_marks_before(placed + 1).await?;
+        let groups = archive::groups(placed, marks, numbered).map_err(&refused)?;
         let Some(last) = groups.last() else {
             return Err(refused("the open log holds no imported group".into()));
         };

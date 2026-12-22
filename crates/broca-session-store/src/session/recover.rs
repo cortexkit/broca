@@ -696,7 +696,6 @@ impl<B: SessionBackend> Session<B> {
                 .checkpoint(&checkpoint_body)?
                 .into_written(&mut encoder);
             let mut conversation = checkpoint.conversation.clone();
-            conversation.archive = super::stored::is_archive(&session.head, &checkpoint);
             let mut numbered = settled.clone();
             let mut window = OpenLogIndex::from_checkpoint(activity_ms, intent_seq + 1);
             let mut batch_start = 0;
@@ -726,7 +725,7 @@ impl<B: SessionBackend> Session<B> {
             let first = encoder.next_seq();
             let prefix = session.message_id_prefix();
             let on_contract = settled.on_contract();
-            let tag_base = if conversation.archive || (loss_aware && on_contract) {
+            let tag_base = if conversation.session.archive || (loss_aware && on_contract) {
                 lifetime_tag_high(&conversation, &numbered).map_err(SessionError::Fold)?
             } else {
                 0

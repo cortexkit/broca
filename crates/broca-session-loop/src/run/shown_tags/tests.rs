@@ -80,8 +80,18 @@ async fn reopen(
 type Row = (usize, u64, Option<u64>);
 
 /// Imports `rows` as one seeded run that shows no numbers, on the compaction contract if
-/// `contract`.
+/// `contract`, as every import of an archive has to be.
 async fn import(session: &mut Session<&MemoryBackend>, rows: &[Row], contract: bool) {
+    import_with(session, rows, contract, None).await;
+}
+
+/// [`import`], with `display` as the display facts of every row.
+async fn import_with(
+    session: &mut Session<&MemoryBackend>,
+    rows: &[Row],
+    contract: bool,
+    display: Option<&str>,
+) {
     let first = session.conversation.placed + 1;
     let run = format!("import-{first}");
     let config = broca_core::import::import_marker_config("digest", 0);
@@ -139,6 +149,7 @@ async fn import(session: &mut Session<&MemoryBackend>, rows: &[Row], contract: b
         let mid = format!("source-{ordinal}");
         let mut facts = entry_facts(&input, ordinal, mid, Some(ordinal), *tag_base, false);
         facts.runner_tag_base = *runner_tag_base;
+        facts.imported_display = display.map(|text| Box::new(Json::from_text(text).unwrap()));
         records.extend([input, Record::EntryFacts(Arc::new(facts))]);
     }
     records.push(Record::RunEnd(RunEnd {
@@ -346,8 +357,10 @@ async fn numbers_rows(session: &Session<&MemoryBackend>, first: u64, given: u64)
     }
 }
 
-/// Whatever the archive's first message and whether its import is sealed, reopened or on the
-/// compaction contract, a first run starts and numbers on from the highest imported number.
+/// Whatever the archive's first message, whether its import is sealed or reopened, and whether
+/// the run's plan names a compaction provider, a first run starts and numbers on from the highest
+/// imported number. A later run can add the provider, though the window never held the messages
+/// before the archive's first.
 #[tokio::test]
 async fn a_first_run_in_an_archive_starts_above_every_imported_number() {
     for cipher in [Cipher::None, Cipher::XChaCha20Poly1305] {
@@ -358,7 +371,7 @@ async fn a_first_run_in_an_archive_starts_above_every_imported_number() {
                     let backend: &'static MemoryBackend = Box::leak(Default::default());
                     let mut session = archive(backend, cipher, first, tag_before).await;
                     let rows = [(2, tag_before, None), (3, tag_before + 10, None)];
-                    import(&mut session, &rows, contract).await;
+                    import(&mut session, &rows, true).await;
                     let given = tag_before + 13;
                     if stage != "open" {
                         session.seal_import_end(1_000).await.unwrap();
@@ -386,11 +399,11 @@ async fn a_first_run_in_an_archive_starts_above_every_imported_number() {
                         let [compaction, _] = holder(&session, tag_before + tag).await;
                         assert_eq!(compaction, Some(first + row), "{case}, number {tag}");
                     }
-                    // So does a second run, after a reopen.
+                    // So does a second run, after a reopen, whose plan names a provider.
                     session = reopen(session, backend, cipher).await;
                     let given =
                         lifetime_tag_high(&session.conversation, &session.operations).unwrap();
-                    try_run(&mut session, &mut parts, "native-2", contract)
+                    try_run(&mut session, &mut parts, "native-2", true)
                         .await
                         .unwrap_or_else(|error| panic!("{case}: {error:?}"));
                     numbers_rows(&session, first + 4, given).await;
@@ -408,12 +421,8 @@ async fn a_first_run_after_listed_numbers_repeats_none_of_them() {
         for contract in [false, true] {
             let backend = MemoryBackend::default();
             let mut session = archive(&backend, Cipher::None, first, 0).await;
-            import(&mut session, &[(3, 10, None)], contract).await;
-            // The store refuses to write the list for now, so the open row gets it here.
-            let facts = session.conversation.entries[0].facts.as_mut().unwrap();
-            let display = Json::from_text(r#"{"part_numbers":[12,null,17]}"#).unwrap();
-            Arc::make_mut(facts).imported_display = Some(Box::new(display));
-
+            let listed = r#"{"part_numbers":[12,null,17]}"#;
+            import_with(&mut session, &[(3, 10, None)], true, Some(listed)).await;
             try_run(
                 &mut session,
                 &mut MemoryParts::default(),
@@ -438,7 +447,7 @@ async fn a_first_run_starts_above_the_runners_numbers_of_an_imported_row() {
     for sealed in [false, true] {
         let backend = MemoryBackend::default();
         let mut session = archive(&backend, Cipher::None, 1, 0).await;
-        import(&mut session, &[(2, 0, Some(5))], false).await;
+        import(&mut session, &[(2, 0, Some(5))], true).await;
         if sealed {
             session.seal_import_end(1_000).await.unwrap();
         }

@@ -313,7 +313,7 @@ impl<B: SessionBackend> Session<B> {
             Segment::open(&bytes, &key, entry.object.as_bytes()).map_err(SessionError::Segment)?;
         let leading = segment.index.leading.as_ref().ok_or_else(damaged)?;
         let mut before = Conversation::decode(&leading.0).map_err(SessionError::Checkpoint)?;
-        before.imported_displays = self.head.takes_imported_displays();
+        before.session = self.conversation.session;
         let mut records = Vec::new();
         for position in 0..segment.index.blocks.len() {
             records.extend(
@@ -433,7 +433,6 @@ impl<B: SessionBackend> Session<B> {
                 checkpoint.transcript_base,
             )
         };
-        conversation.archive = self.conversation.archive;
         self.fence_checkpoint(&settled)?;
         let checkpoint_body = Checkpoint {
             covers_through: reverted_seq,

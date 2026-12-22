@@ -60,7 +60,7 @@ fn rich(label: &str, first: u64) -> Import {
                 facts.created_at_ms = Some(30_000 + at);
                 facts.client_message_id = Some(format!("{label}-client-{at}"));
                 facts.sender = Some("someone".into());
-                facts.runner_tag_base = Some(at);
+                facts.runner_tag_base = Some(facts.tag_base);
             }
             _ => {}
         }

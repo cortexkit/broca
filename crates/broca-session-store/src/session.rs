@@ -176,13 +176,7 @@ struct Folds {
 impl Folds {
     /// Folds starting from `checkpoint`, filing ids under `hash_key`, keeping records as a writer
     /// (`per_run`) or as a view does.
-    fn start(
-        mut checkpoint: Checkpoint,
-        head: &Head,
-        hash_key: [u8; 32],
-        per_run: bool,
-    ) -> Box<Self> {
-        checkpoint.conversation.archive = stored::is_archive(head, &checkpoint);
+    fn start(checkpoint: Checkpoint, hash_key: [u8; 32], per_run: bool) -> Box<Self> {
         Box::new(Self {
             reply_fallbacks: model_fallback::ReplyFallbacks::from_operations(
                 &checkpoint.operational,
@@ -268,7 +262,7 @@ fn fold_log(
         }
         if folds.is_none() {
             match stored::decode_checkpoint(head, reader.checkpoint()) {
-                Ok(checkpoint) => folds = Some(Folds::start(checkpoint, head, hash_key, per_run)),
+                Ok(checkpoint) => folds = Some(Folds::start(checkpoint, hash_key, per_run)),
                 Err(error) => {
                     failed = Some(SessionError::Checkpoint(error));
                     continue;
@@ -305,7 +299,6 @@ fn fold_log(
         Some(folds) => folds,
         None => Folds::start(
             stored::decode_checkpoint(head, &read.checkpoint).map_err(SessionError::Checkpoint)?,
-            head,
             hash_key,
             per_run,
         ),

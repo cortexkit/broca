@@ -860,7 +860,7 @@ pub fn with_facts_and_messages(
     // An archive session holds messages that already have numbers, and a chat goes on in it with
     // or without a compaction provider. A message without a base there would hide them all: a
     // lookup selects the last message that starts below a number.
-    let numbered = entries || at.conversation.archive;
+    let numbered = entries || at.conversation.session.archive;
     let mut high = match (numbered, enrolling) {
         (false, _) => 0,
         (true, Some(tag_high)) => tag_high.max(at.operations.tag_high_water),

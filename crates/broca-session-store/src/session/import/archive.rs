@@ -2,9 +2,14 @@
 //!
 //! The id map an import stores replaces the one before it as the session's only map, and
 //! neither a stored map nor a stored row is ever rewritten. A map that lost an earlier id, a row
-//! that no id resolves to, or a call without an outcome would stay that way. So the whole import
-//! is checked before any of it is stored, and the seal of the archive checks what the open log
-//! holds again, by the same rules.
+//! that no id resolves to, a call without an outcome, or a part number that names an earlier part
+//! too would stay that way. So the whole import is checked before any of it is stored, and the
+//! seal of the archive checks what the open log holds again, by the same rules.
+//!
+//! An import's run start also has to name a compaction plan version, as one of broca's own
+//! imports does. A session whose first run names none can only take a compaction provider while
+//! its window holds every message from message 1 on, and numbers its parts anew then. An archive
+//! that starts later could never take one, and any other would lose the numbers it was given.
 //!
 //! A session from the other constructors isn't checked here: what it accepted before archives
 //! existed, it still accepts.
@@ -13,9 +18,11 @@ use std::collections::HashMap;
 
 use broca_protocol::caller::RunFinishReason;
 use broca_protocol::json::Json;
+use broca_protocol::tags::compaction::numbered_parts;
 
 use super::calls::{CallCheck, ImportedRow};
 use super::is_broca_id_form;
+use super::numbers::{part_numbers, HighMarks, NumberedRow};
 use crate::head::SessionStart;
 use crate::imported_display;
 use crate::record::{
@@ -43,13 +50,15 @@ impl Group<'_> {
 }
 
 /// Reads `records`, each with its seq, as imported groups whose first row takes the ordinal
-/// after `placed`, and checks each group. Between groups only ledger records may come. An error
-/// says what is wrong.
+/// after `placed` and the part numbers after `marks`, and checks each group. Between groups only
+/// ledger records may come. An error says what is wrong.
 pub(in crate::session) fn groups<'a>(
     placed: u64,
+    marks: HighMarks,
     records: impl Iterator<Item = (u64, &'a Record)>,
 ) -> Result<Vec<Group<'a>>, String> {
     let mut placed = placed;
+    let mut marks = marks;
     let mut groups = Vec::new();
     let mut open: Option<OpenGroup<'a>> = None;
     for (position, (seq, record)) in records.enumerate() {
@@ -65,6 +74,9 @@ pub(in crate::session) fn groups<'a>(
                 else {
                     return Err(format!("run start {seq} doesn't start an imported group"));
                 };
+                if start.compaction_plan_version.is_none() {
+                    return Err(format!("run start {seq} names no compaction plan version"));
+                }
                 open = Some(OpenGroup {
                     group: Group {
                         run_id: &start.run_id,
@@ -84,13 +96,13 @@ pub(in crate::session) fn groups<'a>(
                     return Err(format!("run end {seq} didn't complete its import"));
                 }
                 let group = open.take().expect("matched above");
-                groups.push(group.close(seq)?);
+                groups.push(group.close(seq, &mut marks)?);
             }
             (Record::Input(input), Some(group)) => {
                 if input.placement != Placement::Imported || input.run_id != group.group.run_id {
                     return Err(format!("input {seq} isn't the group's imported row"));
                 }
-                group.close_row()?;
+                group.close_row(&mut marks)?;
                 if placed >= SessionStart::MAX_ORDINAL {
                     return Err(format!(
                         "it places a message past {}, the highest ordinal",
@@ -163,8 +175,8 @@ impl<'a> OpenGroup<'a> {
             .ok_or_else(|| format!("facts for message {ordinal} don't follow its row"))
     }
 
-    /// Checks the last row, which no more facts can follow.
-    fn close_row(&mut self) -> Result<(), String> {
+    /// Checks the last row, which no more facts can follow, and moves `marks` past it.
+    fn close_row(&mut self, marks: &mut HighMarks) -> Result<(), String> {
         let Some(row) = self.row.take() else {
             return Ok(());
         };
@@ -189,13 +201,16 @@ impl<'a> OpenGroup<'a> {
             .map_err(|error| format!("message {}: {error}", row.ordinal))?;
             self.group.displays.push((position, checked));
         }
+        let numbers = part_numbers(facts);
+        let numbered = NumberedRow::new(facts, &numbers, || numbered_parts(&row.input.message));
+        marks.place(&numbered).map_err(|error| error.to_string())?;
         self.group.rows.push((row.ordinal, &facts.mid));
         Ok(())
     }
 
     /// Ends the group at the run end at `seq`.
-    fn close(mut self, seq: u64) -> Result<Group<'a>, String> {
-        self.close_row()?;
+    fn close(mut self, seq: u64, marks: &mut HighMarks) -> Result<Group<'a>, String> {
+        self.close_row(marks)?;
         self.calls.finish().map_err(|error| error.to_string())?;
         if self.group.rows.is_empty() {
             return Err(format!("the group ending at {seq} placed nothing"));

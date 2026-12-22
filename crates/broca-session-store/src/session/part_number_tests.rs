@@ -1,9 +1,8 @@
 //! Lookups of a part number in an archive session, and the marks a later import continues from:
 //! while the rows are open, after they are sealed and after a cold reopen.
 //!
-//! The store still refuses to write a row whose display lists numbers. Those rows are imported
-//! here without the display, which the test then sets on the open conversation. The cases that
-//! need such a row stored are written out and ignored until an import accepts it.
+//! Some tests import their rows without displays and set those on the open conversation
+//! afterwards; the others import them with their displays.
 
 use std::sync::Arc;
 
@@ -124,7 +123,7 @@ fn start(run: &str) -> Record {
         context_limit: None,
         service_tier: None,
         route_decision_id: None,
-        compaction_plan_version: None,
+        compaction_plan_version: Some(5),
         auth_selection: None,
         run_choices: None,
         origin: None,
@@ -428,8 +427,7 @@ fn listed_numbers_answer_both_lookups_in_the_window(cipher: Cipher) {
     block_on(async {
         let backend = MemoryBackend::default();
         let mut session = archive(&backend, cipher, 10).await;
-        import(&mut session, &mixed_rows()).await;
-        show_displays(&mut session, &mixed_rows());
+        try_import(&mut session, &mixed_rows(), true).await.unwrap();
         answers_mixed_rows(&session).await;
 
         // The rows are ones the order check accepts, and it continues from the last listed
@@ -561,7 +559,7 @@ fn the_next_number_is_known_after_an_imports_end_is_sealed(cipher: Cipher) {
                     .await
                     .unwrap()
             };
-            assert_eq!(session.conversation.archive, is_archive);
+            assert_eq!(session.conversation.session.archive, is_archive);
             assert_eq!(high(&session), if is_archive { 40 } else { 0 });
             import(&mut session, &[row(40, None, 1), row(45, None, 2)]).await;
             assert_eq!(high(&session), 47);
@@ -569,7 +567,7 @@ fn the_next_number_is_known_after_an_imports_end_is_sealed(cipher: Cipher) {
                 // An import alone doesn't make an archive, and keeps no mark.
                 session.close().await.unwrap();
                 session = load(&backend, cipher).await;
-                assert!(!session.conversation.archive);
+                assert!(!session.conversation.session.archive);
                 assert_eq!(session.operations.tag_high_water, 0);
             }
             session.seal_import_end(1_000).await.unwrap();
@@ -578,7 +576,7 @@ fn the_next_number_is_known_after_an_imports_end_is_sealed(cipher: Cipher) {
                     session.close().await.unwrap();
                     session = load(&backend, cipher).await;
                 }
-                assert!(session.conversation.archive);
+                assert!(session.conversation.session.archive);
                 assert_eq!(high(&session), 47);
             }
         }
@@ -763,7 +761,6 @@ async fn snapshot(backend: &MemoryBackend) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "prepare_import doesn't call the part number check yet"]
 fn an_import_whose_first_row_starts_below_the_archive_is_refused_with_nothing_written() {
     for cipher in CIPHERS {
         block_on(async {
@@ -781,7 +778,6 @@ fn an_import_whose_first_row_starts_below_the_archive_is_refused_with_nothing_wr
 }
 
 #[test]
-#[ignore = "prepare_import doesn't call the part number check yet"]
 fn a_later_import_that_starts_over_is_refused_and_earlier_lookups_stay() {
     for (cipher, sealed) in CIPHERS.into_iter().flat_map(|c| [(c, false), (c, true)]) {
         block_on(async {
@@ -807,7 +803,6 @@ fn a_later_import_that_starts_over_is_refused_and_earlier_lookups_stay() {
 }
 
 #[test]
-#[ignore = "every write of a display that lists numbers is refused"]
 fn imported_listed_numbers_answer_both_lookups_open_sealed_and_reopened() {
     for cipher in CIPHERS {
         block_on(async {
@@ -834,7 +829,6 @@ fn imported_listed_numbers_answer_both_lookups_open_sealed_and_reopened() {
 }
 
 #[test]
-#[ignore = "every write of a display that lists numbers is refused"]
 fn a_second_import_below_an_earlier_listed_number_is_refused_after_a_seal() {
     for cipher in CIPHERS {
         block_on(async {

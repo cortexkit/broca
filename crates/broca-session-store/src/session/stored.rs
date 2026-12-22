@@ -14,7 +14,7 @@ use crate::backend::{BackendError, SessionAddr, SessionBackend};
 use crate::checkpoint::Checkpoint;
 use crate::codec::{DecodeError, Id128, Message as _};
 use crate::directory::Pages;
-use crate::fold::conversation::Conversation;
+use crate::fold::conversation::{Conversation, SessionFacts};
 use crate::fold::operations::Operations;
 use crate::frame::{FrameHeader, FrameKey, FrameRead, FrameStream};
 use crate::head::Head;
@@ -717,17 +717,17 @@ pub(super) async fn read_block<B: SessionBackend>(
 pub(super) fn starting_conversation(head: &Head) -> Conversation {
     let mut conversation = Conversation::new(head.appends_in_conversation.unwrap_or(false));
     conversation.placed = head.first_ordinal() - 1;
-    conversation.imported_displays = head.takes_imported_displays();
-    conversation.archive = head.start.is_some();
+    conversation.session = session_facts(head, &conversation, &starting_operations(head));
     conversation
 }
 
-/// The checkpoint in `body` of a log of `head`'s session, ready to fold the log's records from.
-/// A checkpoint doesn't store what the head decides about its conversation, so a fold that starts
-/// from one decoded alone refuses an archive's display facts.
+/// The checkpoint in `body` of a log of `head`'s session, ready to fold the log's records from:
+/// every fold of a stored log starts from one read here, so none misses what the checkpoint
+/// itself doesn't say of the session.
 pub(super) fn decode_checkpoint(head: &Head, body: &[u8]) -> Result<Checkpoint, DecodeError> {
     let mut checkpoint = Checkpoint::decode(body)?;
-    checkpoint.conversation.imported_displays = head.takes_imported_displays();
+    checkpoint.conversation.session =
+        session_facts(head, &checkpoint.conversation, &checkpoint.operational);
     Ok(checkpoint)
 }
 
@@ -740,19 +740,27 @@ pub(super) fn starting_operations(head: &Head) -> Operations {
     }
 }
 
-/// Whether the session whose open log starts from `checkpoint` is an archive (see
-/// `Conversation::archive`). One that wasn't created as an archive is one after it sealed an
-/// import's end, which always leaves a part number mark. Otherwise only an enrollment or a
-/// revert sets that mark, and both are told apart here: an enrollment is kept, and a revert
-/// moves the history version. So an archive of this second kind stops being one at a revert.
-pub(super) fn is_archive(head: &Head, checkpoint: &Checkpoint) -> bool {
-    let operations = &checkpoint.operational;
-    head.start.is_some()
-        || (checkpoint.conversation.placed > 0
-            && operations.imported_ids.is_some()
-            && operations.tag_high_water > 0
-            && operations.enrolled.is_none()
-            && head.history_version.max(operations.history_version) == 0)
+/// What a fold of `head`'s session has to know of it, when its log starts from `conversation` and
+/// `operations`.
+///
+/// A session that wasn't created as an archive is one after it sealed an import's end, which
+/// always leaves a part number mark. Otherwise only an enrollment or a revert sets that mark, and
+/// both are told apart here: an enrollment is kept, and a revert moves the history version. So an
+/// archive of this second kind stops being one at a revert.
+fn session_facts(
+    head: &Head,
+    conversation: &Conversation,
+    operations: &Operations,
+) -> SessionFacts {
+    let sealed_an_import = conversation.placed > 0
+        && operations.imported_ids.is_some()
+        && operations.tag_high_water > 0
+        && operations.enrolled.is_none()
+        && head.history_version.max(operations.history_version) == 0;
+    SessionFacts {
+        archive: head.start.is_some() || sealed_an_import,
+        imported_displays: head.takes_imported_displays(),
+    }
 }
 
 /// The checkpoint the session's first log starts from: empty state.

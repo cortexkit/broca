@@ -26,7 +26,7 @@ use broca_protocol::tags::compaction::numbered_parts;
 
 use crate::backend::SessionBackend;
 use crate::directory::Pages;
-use crate::fold::conversation::{Conversation, EntryState, NotHeld};
+use crate::fold::conversation::{Conversation, EntryState, NotHeld, SessionFacts};
 use crate::idindex::{self, IdKind, IndexPages, IndexRoot};
 use crate::record::{EntryFacts, Record, Stream};
 use crate::segment::SegmentLayout;
@@ -322,14 +322,14 @@ const READ_TOGETHER: u64 = 64;
 pub struct SealedConversation {
     appends: bool,
     enrolled_through: Option<u64>,
-    imported_displays: bool,
+    session: SessionFacts,
 }
 
 impl SealedConversation {
     fn empty(self) -> Conversation {
         let mut conversation = Conversation::new(self.appends);
         conversation.enrolled(self.enrolled_through);
-        conversation.imported_displays = self.imported_displays;
+        conversation.session = self.session;
         conversation
     }
 }
@@ -345,7 +345,7 @@ impl<B: SessionBackend> Session<B> {
         SealedConversation {
             appends: self.conversation.appends_in_conversation,
             enrolled_through: self.operations.enrolled_through(),
-            imported_displays: self.head.takes_imported_displays(),
+            session: self.conversation.session,
         }
     }
 
@@ -660,7 +660,7 @@ impl<B: SessionBackend> Session<B> {
         tag: u64,
         base: fn(&EntryFacts) -> Option<u64>,
     ) -> Result<Option<StoredEntry>, SessionError> {
-        let selected = self.last_entry_from(base, Some(tag)).await?;
+        let selected = self.last_entry_from(base, Some(tag), u64::MAX).await?;
         Ok(selected.filter(|entry| {
             entry
                 .state
@@ -670,28 +670,28 @@ impl<B: SessionBackend> Session<B> {
         }))
     }
 
-    /// The last message placed, or the assistant message still waiting for its tool results.
-    async fn last_placed(&self) -> Result<Option<StoredEntry>, SessionError> {
-        let last = self.conversation.placed + u64::from(self.conversation.open_entry().is_some());
-        let entries = self.entries(last, 1).await?;
-        Ok(entries.into_iter().find(|entry| entry.ordinal == last))
+    /// How far the part numbers of the rows already placed, sealed or open, have come: what the
+    /// first row of a later import continues from.
+    pub(super) async fn placed_high_marks(&self) -> Result<HighMarks, SessionError> {
+        let open = u64::from(self.conversation.open_entry().is_some());
+        let next = self.conversation.placed + open + 1;
+        self.high_marks_before(next).await
     }
 
-    /// How far the part numbers of the rows already placed, sealed or open, have come: what the
-    /// first row of a later import continues from. Reads the last row, and the last one the
-    /// runner's numbering places.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no import path calls the order check yet")
-    )]
-    pub(super) async fn placed_high_marks(&self) -> Result<HighMarks, SessionError> {
+    /// How far the part numbers of the rows before the message with ordinal `before` have come.
+    /// Reads the last of them, and the last one the runner's numbering places.
+    pub(super) async fn high_marks_before(&self, before: u64) -> Result<HighMarks, SessionError> {
         let tag_before = self.head.start.map_or(0, |start| start.tag_before);
-        let last = self.last_placed().await?;
+        let last = before - 1;
+        let entries = self.entries(last, 1).await?;
+        let last = entries.into_iter().find(|entry| entry.ordinal == last);
         let last = last.and_then(|entry| Some((entry.state.facts?, entry.message)));
         let Some((facts, message)) = last else {
             return Ok(HighMarks::before_the_first_row(tag_before));
         };
-        let checkpointed = self.last_entry_from(runner_checkpoint, None).await?;
+        let checkpointed = self
+            .last_entry_from(runner_checkpoint, None, before)
+            .await?;
         let checkpointed = checkpointed.and_then(|entry| Some((entry.state.facts?, entry.message)));
         let numbers = part_numbers(&facts);
         let last = NumberedRow::new(&facts, &numbers, || numbered_parts(&message));
@@ -708,11 +708,12 @@ impl<B: SessionBackend> Session<B> {
 
     /// The last entry whose numbering base, as `base` reads it from the entry's facts, is below
     /// `tag`, or the last one with a base at all when `tag` is `None` (see
-    /// [`Self::tagged_entry`]).
+    /// [`Self::tagged_entry`]). Only entries before the ordinal `before`, at least 1, count.
     async fn last_entry_from(
         &self,
         base: fn(&EntryFacts) -> Option<u64>,
         tag: Option<u64>,
+        before: u64,
     ) -> Result<Option<StoredEntry>, SessionError> {
         let is_below = |base: u64| tag.is_none_or(|tag| base < tag);
         let below = |entry: &StoredEntry| {
@@ -731,12 +732,12 @@ impl<B: SessionBackend> Session<B> {
                 state: state.clone(),
                 open: true,
             };
-            if below(&held) {
+            if ordinal < before && below(&held) {
                 return Ok(Some(held));
             }
         }
         let window = self.conversation.window_start();
-        for ordinal in (window..=self.conversation.placed).rev() {
+        for ordinal in (window..=self.conversation.placed.min(before - 1)).rev() {
             let base = self
                 .conversation
                 .window_entry(ordinal)
@@ -755,8 +756,9 @@ impl<B: SessionBackend> Session<B> {
             fanout: crate::directory::FANOUT,
         };
         let mut memo = self.take_pages();
+        let sealed = window.min(before);
         let searched = self
-            .search_numbering(base, tag, &pages, &mut memo, window)
+            .search_numbering(base, tag, &pages, &mut memo, sealed)
             .await;
         self.keep_pages(memo);
         match searched? {
@@ -765,8 +767,8 @@ impl<B: SessionBackend> Session<B> {
         }
     }
 
-    /// The sealed part of [`Self::last_entry_from`]'s search, over ordinals before `window`,
-    /// reading directory pages through `memo`.
+    /// The sealed part of [`Self::last_entry_from`]'s search, over ordinals before `end`, which
+    /// is no higher than the window's first, reading directory pages through `memo`.
     ///
     /// In an archive session any entry may lack a base of the runner's, so a block may hold
     /// none. Such a block doesn't tell on which side the entry is. The search then reads the
@@ -779,14 +781,14 @@ impl<B: SessionBackend> Session<B> {
         tag: Option<u64>,
         pages: &Pages<'_, B>,
         memo: &mut crate::directory::PageMemo,
-        window: u64,
+        end: u64,
     ) -> Result<Option<StoredEntry>, SessionError> {
         let base = |entry: &StoredEntry| entry.state.facts.as_ref().and_then(|facts| base(facts));
         let below =
             |entry: &StoredEntry| base(entry).is_some_and(|base| tag.is_none_or(|tag| base < tag));
         let key = self.key.frame_key();
         let start = self.head.first_ordinal();
-        let (mut low, mut high) = (start, window.saturating_sub(1));
+        let (mut low, mut high) = (start, end.saturating_sub(1));
         // The last entry below `tag` in the sealed segments searched so far, all before `low`.
         let mut found = None;
         // While the search passes over blocks without a base: the first ordinal of the first

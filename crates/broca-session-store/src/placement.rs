@@ -123,14 +123,14 @@ fn highest_shown(conversation: &Conversation, facts: &EntryFacts) -> u64 {
 }
 
 /// Folds `record`, which `conversation` has just folded, into the highest part number an archive
-/// session has given (see `Conversation::archive`). Every other session keeps the mark as its
+/// session has given (see `SessionFacts::archive`). Every other session keeps the mark as its
 /// enrollment and its reverts set it.
 pub(crate) fn raise_tag_high(
     conversation: &Conversation,
     operations: &mut Operations,
     record: &Record,
 ) {
-    if let (true, Record::EntryFacts(facts)) = (conversation.archive, record) {
+    if let (true, Record::EntryFacts(facts)) = (conversation.session.archive, record) {
         let shown = highest_shown(conversation, facts);
         operations.tag_high_water = operations.tag_high_water.max(shown);
     }

@@ -506,12 +506,12 @@ impl<B: SessionBackend> Session<B> {
         let mut settled = Operations::clone(&self.operations);
         settled.open_change = None;
         // Only the seal of an import's end keeps everything, and it makes any session an archive
-        // (see `Conversation::archive`). The next part number must not depend on the rows it
+        // (see `SessionFacts::archive`). The next part number must not depend on the rows it
         // seals, so their highest is kept from here on. It is never 0, by which a load
         // recognises such a session.
-        at_cut.archive = self.conversation.archive;
+        at_cut.session = self.conversation.session;
         if pruning == Pruning::Nothing {
-            at_cut.archive = true;
+            at_cut.session.archive = true;
             let sealed = crate::placement::window_tag_high(&self.conversation);
             settled.tag_high_water = settled.tag_high_water.max(sealed).max(1);
         }

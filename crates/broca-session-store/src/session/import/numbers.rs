@@ -321,10 +321,6 @@ impl HighMarks {
 
     /// Checks that `row` may follow the rows so far, and moves the marks past it. A refused row
     /// leaves them as they were.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no import path calls the order check yet")
-    )]
     pub fn place(&mut self, row: &NumberedRow<'_>) -> Result<(), NumberError> {
         let ordinal = row.ordinal;
         if row.tag_base < self.number {
