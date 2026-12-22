@@ -699,6 +699,16 @@ async fn spend_limit_writer_admission_starts_without_an_account_and_refreezes_on
     .await;
     fixture.start().await;
     assert_eq!(fixture.count_sends(), 0);
+    assert!(
+        fixture
+            .actor
+            .session
+            .head()
+            .features
+            .iter()
+            .any(|feature| { feature == broca_records::floor::LOGICAL_SERVICE_TIER_FEATURE }),
+        "a fresh Standard run has the feature floor even while spending is paused"
+    );
     let sample = fixture.sample("admission").await;
     assert_eq!(sample.result["reason"], "spend_limit");
     assert!(sample.result.get("auth_selection").is_none());

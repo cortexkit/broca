@@ -22,6 +22,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     through: Option<&Option<String>>,
     retry: Option<broca_core::provider::CreditedRetry>,
     routing: crate::refusal::StepRouting<'_>,
+    admission: &Admission,
 ) -> Result<Result<Step, StepFailure>, LoopError> {
     let mut limited: Option<Box<FailedAccountLimitAttempt>> = None;
     let mut request_body = None;
@@ -39,6 +40,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
         account_limit_pause,
         request,
         routed_model: routing.routed_model.cloned(),
+        service_tier: attempt::TierContext::of(admission, routing.routed_model),
         sent_on_primary: routing.routed_model.is_none()
             && crate::refusal::has_configured_fallback(seams.provider),
     };

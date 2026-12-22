@@ -2,7 +2,9 @@ use broca_protocol::request::SubmissionRequest;
 use broca_protocol::BindPrincipal;
 
 use super::{
-    queued_manifest, queued_send, receipt_field, receipt_manifest, request_of, Queued, Receipt,
+    freeze_idle_tier, freeze_queued_tier, has_frozen_tier, queued_manifest, queued_send,
+    receipt_field, receipt_manifest, request_of, request_of_for_idle, service_tier_level, Queued,
+    Receipt,
 };
 use crate::parts::MemoryParts;
 
@@ -66,6 +68,85 @@ fn a_queued_send_rebuilds_its_request() {
     assert_eq!(
         serde_json::to_value(request_of(&send, &parts).unwrap()).unwrap(),
         serde_json::to_value(request()).unwrap()
+    );
+}
+
+#[test]
+fn a_frozen_queued_tier_keeps_omission_distinct_from_explicit_standard() {
+    use broca_session_store::record::Record;
+
+    let mut parts = MemoryParts::default();
+    let send = queued_send(
+        "sub-r1",
+        None,
+        &request(),
+        &Receipt::default(),
+        Queued::default(),
+        None,
+        &mut parts,
+    )
+    .unwrap();
+    assert!(!has_frozen_tier(&send));
+    for level in [None, Some("standard"), Some("flex")] {
+        let mut send = send.clone();
+        freeze_queued_tier(&mut send, level).unwrap();
+        let record = Record::QueuedSend(send);
+        let Record::QueuedSend(reopened) =
+            Record::decode(record.kind(), &record.encode_body()).unwrap()
+        else {
+            panic!("the queue record changed kind");
+        };
+        assert!(has_frozen_tier(&reopened));
+        assert_eq!(service_tier_level(&reopened).unwrap().as_deref(), level);
+        assert_eq!(
+            request_of_for_idle(&reopened, &parts)
+                .unwrap()
+                .service_tier_level
+                .as_deref(),
+            level
+        );
+        let stored = reopened.request.as_ref().unwrap().parse();
+        assert_eq!(
+            stored.get("service_tier_level"),
+            Some(&serde_json::json!(level))
+        );
+        assert!(stored.get("wire_model_id").is_none());
+    }
+}
+
+#[test]
+fn a_mixed_delivery_freezes_its_idle_tier_without_constraining_joins() {
+    let mut parts = MemoryParts::default();
+    let mut send = queued_send(
+        "sub-r1",
+        None,
+        &request(),
+        &Receipt::default(),
+        Queued::default(),
+        None,
+        &mut parts,
+    )
+    .unwrap();
+    freeze_idle_tier(&mut send, Some("flex")).unwrap();
+    assert!(has_frozen_tier(&send));
+    assert_eq!(service_tier_level(&send).unwrap(), None);
+    assert_eq!(request_of(&send, &parts).unwrap().service_tier_level, None);
+    assert_eq!(
+        request_of_for_idle(&send, &parts)
+            .unwrap()
+            .service_tier_level
+            .as_deref(),
+        Some("flex")
+    );
+    assert!(freeze_idle_tier(&mut send, Some("unrecognized")).is_err());
+
+    freeze_idle_tier(&mut send, None).unwrap();
+    assert!(has_frozen_tier(&send));
+    assert_eq!(
+        request_of_for_idle(&send, &parts)
+            .unwrap()
+            .service_tier_level,
+        None
     );
 }
 

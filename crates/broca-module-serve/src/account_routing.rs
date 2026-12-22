@@ -2281,9 +2281,44 @@ impl AccountChoice {
 /// A fresh run may reuse only the immediately preceding run, as held by the session fold.
 pub struct AccountReuse<'a> {
     pub previous: &'a Run,
+    /// The preceding run's decoded config, superseded by later render or account changes.
+    pub previous_config: Option<&'a broca_records::record::RunConfig>,
     pub caller_method: Option<AuthMethod>,
     pub clock: Option<&'a broca_core::Clock>,
     pub listing: &'a ListingCache,
+}
+
+fn previous_chatgpt_tier_matches(
+    prior: Option<&broca_records::record::RunConfig>,
+    run: &Run,
+    selected: &AuthSelection,
+    asked: &str,
+) -> bool {
+    fn credential(selection: &AuthSelection) -> &str {
+        selection
+            .resolved_credential_id
+            .as_deref()
+            .unwrap_or(&selection.credential_id)
+    }
+
+    let Some(prior) = prior else {
+        return false;
+    };
+    // A spending approval can refreeze the tier, and an account move can refreeze the
+    // credential. Check the latest render only against the credential it went with.
+    let refrozen_auth = run.refrozen_auth.as_ref().map(AuthSelection::deserialize);
+    let previous = match &refrozen_auth {
+        Some(Ok(auth)) => Some(auth),
+        Some(Err(_)) => return false,
+        None => prior.auth_selection.as_ref(),
+    };
+    let render = match &run.refrozen_render {
+        Some(refrozen) => &refrozen["render_config"],
+        None => &prior.frozen_render_config,
+    };
+    previous.is_some_and(|previous| {
+        credential(previous) == credential(selected) && previous.account_ref == selected.account_ref
+    }) && broca_protocol::frozen_service_tier(render) == asked
 }
 
 fn same_chosen_account(method: AuthMethod, left: &str, right: &str) -> bool {
@@ -2332,6 +2367,8 @@ enum ReuseDecline {
     /// The previous run ended on that account's usage limit, which has not reset yet, or on
     /// the provider refusing that credential.
     AccountWall,
+    /// Routing has not confirmed that this subscription account may use the requested level.
+    ServiceTier,
 }
 
 impl ReuseDecline {
@@ -2352,6 +2389,7 @@ impl ReuseDecline {
             ReuseDecline::CredentialPin => "credential_pin",
             ReuseDecline::AccountPin => "account_pin",
             ReuseDecline::AccountWall => "account_wall",
+            ReuseDecline::ServiceTier => "service_tier",
         }
     }
 }
@@ -2451,6 +2489,19 @@ impl AccountReuse<'_> {
         }
         if self.on_account_wall(&selection, method) {
             return Err(ReuseDecline::AccountWall);
+        }
+        if method == AuthMethod::Chatgpt
+            && inputs.service_tier.is_some_and(|asked| {
+                asked != "standard"
+                    && !previous_chatgpt_tier_matches(
+                        self.previous_config,
+                        self.previous,
+                        &selection,
+                        asked,
+                    )
+            })
+        {
+            return Err(ReuseDecline::ServiceTier);
         }
         Ok((selection, method))
     }

@@ -10,8 +10,8 @@ use broca_session_store::session::Session;
 const V15: &str = "record-fields/v15";
 
 /// Replay the session log through the first `StepStart`, before it records a response.
-/// The legacy prefix is unchanged. To model a later writer without making a new send, add
-/// `service_tier_requested` and `service_tier_applied` only to the copied render setup part.
+/// Copy the writer's prefix, then replace only the logical tier fields in the render part to
+/// exercise legacy recordings and recordings from a later writer without changing wire bytes.
 pub(super) async fn assert_recovery(
     executor: &LiveLoopExecutor,
     original: &Session<&'static MemoryBackend>,
@@ -28,7 +28,7 @@ pub(super) async fn assert_recovery(
         }
     }
     assert!(matches!(prefix.last(), Some(Record::StepStart(_))));
-    assert!(!original.head().features.iter().any(|name| name == V15));
+    assert!(original.head().features.iter().any(|name| name == V15));
 
     let provider = req.model.provider_module_id.clone();
     let marked_level = if provider == "anthropic-platform" {
@@ -51,12 +51,17 @@ pub(super) async fn assert_recovery(
         for part in &mut start.setup {
             let mut value = parts.get(part).unwrap();
             if part.kind == PartKind::RenderConfig {
-                for field in ["service_tier_requested", "service_tier_applied"] {
-                    assert!(
-                        value.get(field).is_none(),
-                        "fresh {provider} emitted {field}"
-                    );
-                }
+                assert!(
+                    value.get("service_tier_requested").is_none(),
+                    "fresh {provider}: {value}"
+                );
+                assert_eq!(
+                    value["service_tier_applied"], "standard",
+                    "fresh {provider}: {value}"
+                );
+                let render = value.as_object_mut().unwrap();
+                render.remove("service_tier_requested");
+                render.remove("service_tier_applied");
                 if let Some(level) = applied {
                     value["service_tier_requested"] = "standard".into();
                     value["service_tier_applied"] = level.into();

@@ -2651,8 +2651,8 @@ fn attempt(http_status: Option<u16>, mut observation: AttemptAccountObservation)
         credential_refresh: None,
         served_account_ref: None,
         stopped_usage: None,
-        account_observation: Box::new(observation),
         tier_observation: None,
+        account_observation: Box::new(observation),
     }
 }
 

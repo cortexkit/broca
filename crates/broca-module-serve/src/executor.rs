@@ -33,6 +33,8 @@ mod plan_selection;
 mod refused_admission;
 mod routed_limits;
 mod saved_admission;
+mod selected_service_tier;
+use selected_service_tier::frozen_abstract_routing_tier;
 mod session_transport;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -944,8 +946,8 @@ struct EpisodeJob<'a> {
     auth: &'a Option<broca_protocol::AuthRequest>,
     /// A queued send's saved conversation key, which outranks the session's.
     conversation_key: &'a Option<String>,
-    /// A queued send's service tier level; routing may choose a different one.
-    queued_service_tier: &'a mut Option<String>,
+    /// The original tier chosen by the send or its saved plan, before any routing step-down.
+    queued_service_tier: &'a Option<String>,
     media_profile: &'a Option<Box<broca_provider::media_profile::MediaProfile>>,
     compaction_media_limits: bool,
     clock: Option<&'a broca_core::Clock>,
@@ -1789,7 +1791,7 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
             model: wall.run_config.model.clone(),
             ..self.req.clone()
         };
-        let mut queued_service_tier = None;
+        let queued_service_tier = None;
         let admitted = self
             .executor
             .admit_episode(
@@ -1800,7 +1802,7 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
                     // are admission-only, not a new pin on this resumed episode.
                     auth: &None,
                     conversation_key: &None,
-                    queued_service_tier: &mut queued_service_tier,
+                    queued_service_tier: &queued_service_tier,
                     media_profile: &None,
                     compaction_media_limits: false,
                     clock: self.clock,
@@ -1932,18 +1934,6 @@ fn frozen_render_config(
     config: &broca_records::record::RunConfig,
 ) -> Option<broca_catalog::live::FrozenRenderConfig> {
     serde_json::from_value(config.frozen_render_config.clone()).ok()
-}
-
-fn frozen_abstract_routing_tier(config: &broca_records::record::RunConfig) -> Option<&str> {
-    if let Some(level) = broca_protocol::frozen_applied_service_tier(&config.frozen_render_config) {
-        return Some(level);
-    }
-    // Legacy runs were admitted without an abstract routing tier; keep that request tierless.
-    if config.service_tier.is_some() {
-        return None;
-    }
-    let tier = broca_protocol::frozen_service_tier(&config.frozen_render_config);
-    (tier != "standard").then_some(tier)
 }
 
 fn frozen_cache_policy(config: &broca_records::record::RunConfig) -> Option<CachePolicy> {
@@ -2275,6 +2265,7 @@ struct EpisodeAccountPreference<'a> {
     credential_id: Option<&'a str>,
     reuse: Option<(
         &'a broca_session_store::fold::operations::Run,
+        Option<&'a broca_records::record::RunConfig>,
         Option<&'a broca_core::Clock>,
     )>,
     /// On a moved session's first run here, the credential its last run used (see
@@ -2621,7 +2612,7 @@ impl LiveLoopExecutor {
                             reuse: history
                                 .prior_folded_run
                                 .filter(|_| fresh_episode)
-                                .map(|previous| (previous, job.clock)),
+                                .map(|previous| (previous, history.last_config, job.clock)),
                             // A moved session's first run here names the credential it last ran on.
                             // A resume keeps its run's account, so only a fresh episode sends it.
                             warm_credential: (job.moved_here && fresh_episode)
@@ -2714,16 +2705,6 @@ impl LiveLoopExecutor {
             // the admission; the actor can still release it when the run job ends.
             budget.learn_hold(hold.hold_id.clone());
         }
-        if let (
-            AccountChoice::Routed {
-                service_tier_chosen: Some(tier),
-                ..
-            },
-            Some(level),
-        ) = (&account_choice, job.queued_service_tier.as_mut())
-        {
-            level.clone_from(tier);
-        }
         // The level routing approved for a saved admission must be reproducible before any
         // credential is read; otherwise the run keeps waiting on its spending pause.
         let mut saved_render = match job.saved_admission.map(|saved| {
@@ -2753,7 +2734,7 @@ impl LiveLoopExecutor {
                 mode: AuthMode::None,
                 pause: routing_decision_error.clone(),
                 selection: None,
-                method: pinned_method,
+                method: pinned_method.or_else(|| self.expected_method(fresh_episode, job.req)),
                 project_id: None,
                 account_id: None,
                 record_version: None,
@@ -3180,6 +3161,16 @@ impl LiveLoopExecutor {
             // While routing still refuses admission, no token may be read or sent.
             let pause_only = still_waiting_admission
                 && family_override == Some(WireFamilyId::OpenAiResponsesChatgpt);
+            let tier = selected_service_tier::admission(
+                (fresh_episode && render.recorded_config.is_none()).then_some(job.req),
+                catalog_provider,
+                self.provider_base_url.as_deref(),
+                &resolution,
+                family_override,
+                &account_choice,
+                job.queued_service_tier.as_deref(),
+                pause_only,
+            )?;
             Box::pin(persistent_admission::resolve(
                 &model_id,
                 self.provider_base_url.as_deref(),
@@ -3189,6 +3180,7 @@ impl LiveLoopExecutor {
                 self.provider_client.clone(),
                 render,
                 (pause_only, job.send_disabled_tools),
+                tier.as_ref(),
             ))
             .await
         };
@@ -3486,7 +3478,7 @@ impl LiveLoopExecutor {
         mode: broca_module::executor::StoreRunMode,
         spend_budget: Option<Arc<broca_session_loop::spend_limit::RunBudget>>,
         media: Option<broca_module::store_media::StoreRunMediaWait>,
-        mut queued_service_tier: Option<String>,
+        queued_service_tier: Option<String>,
         keep_warm: Option<
             Arc<dyn broca_core::keep_warm_wait::KeepWarmDriver<broca_session_loop::run::Admission>>,
         >,
@@ -3665,7 +3657,7 @@ impl LiveLoopExecutor {
                 kind: RunKind::FreshOrResume,
                 auth,
                 conversation_key: &control.conversation_key,
-                queued_service_tier: &mut queued_service_tier,
+                queued_service_tier: &queued_service_tier,
                 media_profile: &None,
                 compaction_media_limits,
                 clock: control.clock.as_ref(),
@@ -4018,9 +4010,10 @@ impl LiveLoopExecutor {
             },
             async { Some(listing) },
             deadline,
-            preference.reuse.map(|(previous, clock)| {
+            preference.reuse.map(|(previous, previous_config, clock)| {
                 broca_module_serve::account_routing::AccountReuse {
                     previous,
+                    previous_config,
                     caller_method: pinned_method,
                     clock,
                     listing: &vault.listing,

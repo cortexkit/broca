@@ -90,6 +90,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 other => adopt_transient(&self.key, "admit its retention policy", other),
             })?;
         let opening = if let Some((scope, manifest)) = opening {
+            if service_tier::manifest_has_tier(&manifest) {
+                self.require_tier_floor()
+                    .await
+                    .map_err(ServeError::Transient)?;
+            }
             let mut setup = Vec::new();
             let manifest =
                 broca_session_loop::run::manifest_parts(&manifest, &mut self.parts, &mut setup)
