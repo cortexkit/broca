@@ -84,6 +84,7 @@ mod reasoning_context_legacy;
 mod refusal_fallback_untouched_requests;
 mod render_golden_version_enforcement;
 mod renderer_version_reproduction;
+mod repeated_tool_ids;
 mod responses_cache_write_usage;
 mod ride_placement_render;
 mod runner_tags_render;
