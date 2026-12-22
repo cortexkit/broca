@@ -1,6 +1,6 @@
-//! A step that applied a cut sealed its own start before its attempt was recorded. A warm, or the
-//! first send after a start of broca, rebuilds that step's request while the actor is held, from
-//! the log the step started in, not from the chat's first record on.
+//! A cut that a run's last step applied is sealed when the run ends, and the step's records with
+//! it. A warm, or the first send after a start of broca, then rebuilds that step's request while
+//! the actor is held, from the log the step started in, not from the chat's first record on.
 
 use super::long_chat::{chat, mid, reopen};
 use super::*;
@@ -31,7 +31,7 @@ fn body(opts: &broca_protocol::CallOptions) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn a_step_that_sealed_its_own_start_is_rebuilt_from_that_log() {
+async fn a_sealed_step_is_rebuilt_from_the_log_it_started_in() {
     let mut read = Vec::new();
     for messages in [600, 3_600] {
         let long = Long {
@@ -78,8 +78,9 @@ async fn a_step_that_sealed_its_own_start_is_rebuilt_from_that_log() {
         let of_step =
             |record: &Record| matches!(record, Record::StepStart(start) if start.run_id == "live");
         let of_attempt = |record: &Record| matches!(record, Record::Attempt(attempt) if attempt.run_id == "live");
-        assert!(!open.iter().any(|(_, record)| of_step(record)));
-        assert!(open.iter().any(|(_, record)| of_attempt(record)));
+        assert!(!open
+            .iter()
+            .any(|(_, record)| of_step(record) || of_attempt(record)));
 
         let bytes = backend.object_bytes_read();
         let key = bind();

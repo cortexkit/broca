@@ -63,9 +63,10 @@ pub(crate) async fn request_as_of<W: Writer>(
 
 /// The request `session` last sent for run `run_id` (for its step `step`, when one is named),
 /// rebuilt from the session's records: its open log when that holds the step's start and the
-/// attempt, else the log holding that start and the ones after it, or, for an attempt the open
-/// log no longer holds, its whole history. Sealed logs are read through `readers`, the backend of
-/// the root holding them. With [`Through::Answer`], the step's reply follows the request. Writes nothing.
+/// attempt, else the sealed log that holds the start and the logs after it, read through
+/// `readers`, the backend of the root holding them. The history before that log is not read,
+/// however long it is: the log starts from a checkpoint of it. With [`Through::Answer`], the
+/// step's reply follows the request. Writes nothing.
 pub(crate) async fn recorded_request<B, R>(
     session: &broca_session_store::session::Session<B>,
     readers: Option<R>,
@@ -128,10 +129,10 @@ where
                 .filter(|run| run.run_id == run_id)
                 .and_then(|run| run.start.clone())
         });
-    let start = if start.is_none() && attempt.is_some() {
+    let start = if start.is_none() {
         Writer::run_start(session, run_id)
             .await
-            .map_err(|error| format!("read the open request's run start: {error:?}"))?
+            .map_err(|error| format!("read the recorded request's run start: {error:?}"))?
     } else {
         start
     };
@@ -148,29 +149,23 @@ where
                     .checkpoint,
             ));
         }
-    } else {
+    } else if let Some((seq, names_message)) = sealed_step_start(session, run_id, step).await? {
         let readers = readers.ok_or("the recorded request's sealed history cannot be read")?;
         let history = session.stored_records(readers);
         let last = session.next_seq().saturating_sub(1);
-        let step_start = match attempt {
-            Some((_, step)) => sealed_step_start(session, run_id, step).await?,
-            None => None,
-        };
-        // A step that applied a cut sealed its own start before its attempt was recorded. The log
-        // that start is in holds the session as the step's request was rendered, so the history
-        // before that log, however long, isn't read.
-        records = match step_start {
-            Some(seq) => {
-                let log = Box::pin(history.from_log_holding(seq, last))
-                    .await
-                    .map_err(|error| format!("read the recorded request's log: {error:?}"))?;
-                checkpoint = Some(Box::new(log.checkpoint));
-                log.records
-            }
-            None => Box::pin(history.records_between(1, last))
+        if names_message {
+            let log = Box::pin(history.from_log_holding(seq, last))
                 .await
-                .map_err(|error| format!("read the recorded request's history: {error:?}"))?,
-        };
+                .map_err(|error| format!("read the recorded request's log: {error:?}"))?;
+            // The session's first log starts from no history, so its records are all there is.
+            checkpoint = (log.checkpoint.covers_through > 0).then(|| Box::new(log.checkpoint));
+            records = log.records;
+        } else {
+            // A step recorded before its start named the message it answers.
+            records = Box::pin(history.records_between(1, last))
+                .await
+                .map_err(|error| format!("read the recorded request's history: {error:?}"))?;
+        }
     }
     let request = Box::pin(broca_session_loop::recorded_request::rebuild_at(
         session, &records, parts, bind, run_id, step, through, checkpoint,
@@ -224,35 +219,40 @@ where
     })
 }
 
-/// The seq of the start of step `step` of run `run_id` that its newest attempt was sent under: the
-/// ledger is read back from its end only that far. `None` when the ledger has no such start with
-/// the id of the step's message.
+/// The seq of the start of the step whose request run `run_id` last sent, or of step `step` when
+/// one is named, and whether that start names the step's message. The ledger is read back from its
+/// end, no further than that start or the run's own. `None` when the session holds no such request.
 async fn sealed_step_start<B: broca_session_store::backend::SessionBackend>(
     session: &broca_session_store::session::Session<B>,
     run_id: &str,
-    step: u64,
-) -> Result<Option<u64>, String> {
-    let of_step = |record: &Record| {
-        matches!(record, Record::StepStart(start)
-            if start.run_id == run_id && start.step_id == step && start.mid.is_some())
-    };
-    let mut past_attempt = false;
+    step: Option<u64>,
+) -> Result<Option<(u64, bool)>, String> {
+    let mut sent = None;
+    let mut found = None;
     let tail = session
-        .ledger_tail_until(|record| {
-            past_attempt |= matches!(record, Record::Attempt(attempt)
-                if broca_session_loop::writer::is_cut_attempt(record)
+        .ledger_tail_until(|record| match record {
+            Record::Attempt(attempt) => {
+                if sent.is_none()
+                    && broca_session_loop::writer::is_cut_attempt(record)
                     && attempt.run_id == run_id
-                    && attempt.step_id == step);
-            // A run's start ends the search: none of its steps started before it.
-            (past_attempt && of_step(record))
-                || matches!(record, Record::RunStart(start) if start.run_id == run_id)
+                    && step.is_none_or(|step| attempt.step_id == step)
+                {
+                    sent = Some(attempt.step_id);
+                }
+                false
+            }
+            Record::StepStart(start) => {
+                if start.run_id == run_id && Some(start.step_id) == sent {
+                    found = Some(start.mid.is_some());
+                }
+                found.is_some()
+            }
+            Record::RunStart(start) => start.run_id == run_id,
+            _ => false,
         })
         .await
         .map_err(|error| format!("find the recorded request's step: {error:?}"))?;
-    Ok(tail
-        .last()
-        .filter(|(_, record)| of_step(record))
-        .map(|(seq, _)| *seq))
+    Ok(found.and_then(|names_message| Some((tail.last()?.0, names_message))))
 }
 
 impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
