@@ -79,6 +79,9 @@ pub use account_routing_saved::replay_saved_admission;
 #[path = "account_routing_refused.rs"]
 mod account_routing_refused;
 pub use account_routing_refused::RefusedAdmission;
+#[path = "account_routing_tier.rs"]
+mod tier;
+pub use tier::TierRefusal;
 
 use crate::auth_routing::{AuthMethod, CredentialId};
 
@@ -849,6 +852,9 @@ pub enum AccountForOutcome {
     /// (`code`: `scope_ended`, `scope_not_live` or `scope_parent_ended`). Routing was never
     /// asked, so this is not routing being unreachable.
     ScopeEnded { code: String },
+    /// Routing can't approve the service level the run named, or answered one the request does
+    /// not allow. Final, unlike an unusable answer.
+    TierRefused(TierRefusal),
 }
 
 impl AccountForOutcome {
@@ -889,6 +895,7 @@ impl AccountForOutcome {
             AccountForOutcome::NoDecisionWithinBudget => "no_decision_within_budget",
             AccountForOutcome::Unreachable(_) => "unreachable",
             AccountForOutcome::ScopeEnded { .. } => "scope_ended",
+            AccountForOutcome::TierRefused(refusal) => refusal.code(),
         }
     }
 }
@@ -1024,9 +1031,13 @@ fn classify_reply(
                         credential_id: credential_id.to_string(),
                         method: result["account"]["method"].as_str().map(str::to_owned),
                         decision_id: result["reason"]["decision_id"].as_str().map(str::to_string),
-                        service_tier_chosen: result["service_tier_chosen"]
-                            .as_str()
-                            .map(str::to_owned),
+                        service_tier_chosen: match &result["service_tier_chosen"] {
+                            Value::Null => None,
+                            Value::String(level) => Some(level.clone()),
+                            // Kept as its JSON text, which is no level, so it is never taken
+                            // for an omitted answer.
+                            other => Some(other.to_string()),
+                        },
                         budget_hold,
                         limits,
                     }
@@ -1500,43 +1511,6 @@ pub fn account_hold_cap(
     }
 }
 
-fn check_account_tier(params: &Value, chosen: Option<&str>) -> Result<(), String> {
-    use cortexkit_role_llm_runner::service_tier::ServiceTier;
-    let requested = params.get("service_tier").and_then(Value::as_str);
-    let rank = |tier| match tier {
-        ServiceTier::Standard => 0,
-        ServiceTier::Fast => 1,
-        ServiceTier::Ultrafast => 2,
-        _ => 3,
-    };
-    let requested_tier = match requested {
-        Some(tier) => ServiceTier::parse(tier)
-            .ok_or_else(|| "route.account_for request names an unknown service_tier".to_owned())?,
-        None => ServiceTier::Standard,
-    };
-    let chosen_tier = match chosen {
-        Some(tier) => ServiceTier::parse(tier).ok_or_else(|| {
-            "route.account_for answered an unknown service_tier_chosen".to_owned()
-        })?,
-        None if requested.is_some() => {
-            return Err("route.account_for omitted service_tier_chosen on a tier request".into())
-        }
-        None => ServiceTier::Standard,
-    };
-    if rank(chosen_tier) > rank(requested_tier) {
-        return Err("route.account_for upgraded service_tier_chosen above the request".into());
-    }
-    // A decision already fixed the tier. The unbound account-admission step-down rule cannot
-    // choose it again, even when a lower level would otherwise be a valid answer.
-    if params.get("decision_id").is_some()
-        && !requested_tier.is_standard()
-        && chosen_tier != requested_tier
-    {
-        return Err("route.account_for changed the decision's fixed service tier".into());
-    }
-    Ok(())
-}
-
 /// The provider and model names `route.account_for` gives routing: the account route's when the
 /// run has one, else the run's own `provider` and `model`.
 fn admitted_names<'a>(
@@ -1611,6 +1585,28 @@ pub struct RoutingClient {
     route_facts: std::sync::OnceLock<Arc<dyn crate::route_facts::RouteFactPublisher>>,
     /// Where a run's end stored its `run_finished` route fact, settled once routing has it.
     route_fact_outbox: std::sync::OnceLock<Arc<dyn crate::route_facts::RouteFactOutbox>>,
+}
+
+/// One `route.account_for` exchange, with what the caller needs beyond its outcome.
+struct Admission {
+    outcome: AccountForOutcome,
+    /// The exact params sent, after negotiation, only for an ordinary admission that routing
+    /// refused at a spending limit, so the run's pause can keep them. They are moved, never
+    /// copied or encoded again, and only then.
+    refused_params: Option<Box<Value>>,
+    /// The run named a service level, and routing's description couldn't be read, so nobody
+    /// knows whether routing would approve that level.
+    tier_unnegotiated: bool,
+}
+
+impl From<AccountForOutcome> for Admission {
+    fn from(outcome: AccountForOutcome) -> Self {
+        Self {
+            outcome,
+            refused_params: None,
+            tier_unnegotiated: false,
+        }
+    }
 }
 
 /// An answered refusal is distinct from an unavailable route. Classifier admission must
@@ -1829,7 +1825,9 @@ impl RoutingClient {
         params: Value,
         deadline: tokio::time::Instant,
     ) -> AccountForOutcome {
-        self.account_for_inner(params, deadline, false).await.0
+        self.account_for_inner(params, deadline, false)
+            .await
+            .outcome
     }
 
     /// Admit a frozen account pin without discarding a chosen account on a tier mismatch.
@@ -1839,18 +1837,7 @@ impl RoutingClient {
         params: Value,
         deadline: tokio::time::Instant,
     ) -> AccountForOutcome {
-        self.account_for_inner(params, deadline, true).await.0
-    }
-
-    /// Asks as [`Self::account_for`] does. When routing refuses at a spending limit, it also
-    /// returns the exact params it sent, after negotiation, so the run's pause can keep them;
-    /// any other answer returns `None`.
-    async fn account_for_keeping_refused(
-        &self,
-        params: Value,
-        deadline: tokio::time::Instant,
-    ) -> (AccountForOutcome, Option<Box<Value>>) {
-        self.account_for_inner(params, deadline, false).await
+        self.account_for_inner(params, deadline, true).await.outcome
     }
 
     /// The outcome of a routing request that got no reply: the run's scope ended, when that is
@@ -1862,35 +1849,38 @@ impl RoutingClient {
         }
     }
 
-    /// The second value is the sent params, only for an ordinary admission that routing refused
-    /// at a spending limit. They are moved, never copied or encoded again, and only then; a fork's
-    /// pinned admission never keeps them.
+    /// Asks routing after negotiating the optional members it declares. `pinned` is a fork's
+    /// admission, whose caller compares the chosen level itself.
     async fn account_for_inner(
         &self,
         mut params: Value,
         deadline: tokio::time::Instant,
         pinned: bool,
-    ) -> (AccountForOutcome, Option<Box<Value>>) {
-        // Legacy tierless admissions must not gain a discovery RPC or its failure modes.
-        let tier_aware = if pinned {
-            true
-        } else if params
-            .get("service_tier")
-            .is_some_and(|tier| !tier.is_null())
-        {
-            match tokio::time::timeout_at(deadline, self.transport.service_tier_supported()).await {
-                Ok(Ok(supported)) => supported,
-                Ok(Err(error)) => return (self.no_reply(error), None),
-                Err(_) => return (AccountForOutcome::NoDecisionWithinBudget, None),
+    ) -> Admission {
+        // An admission that names no level must not gain a discovery RPC or its failure modes.
+        // One that names a level never goes out without it: routing would admit the run at
+        // Standard while its request asked the provider for the named level.
+        if let Some(asked) = tier::asked(&params).filter(|_| !pinned) {
+            let outcome =
+                match tokio::time::timeout_at(deadline, self.transport.service_tier_supported())
+                    .await
+                {
+                    Ok(Ok(true)) => None,
+                    Ok(Ok(false)) => {
+                        return AccountForOutcome::TierRefused(TierRefusal::Unsupported {
+                            asked: asked.to_owned(),
+                        })
+                        .into()
+                    }
+                    Ok(Err(error)) => Some(self.no_reply(error)),
+                    Err(_) => Some(AccountForOutcome::NoDecisionWithinBudget),
+                };
+            if let Some(outcome) = outcome {
+                return Admission {
+                    tier_unnegotiated: true,
+                    ..outcome.into()
+                };
             }
-        } else {
-            false
-        };
-        if !tier_aware {
-            params
-                .as_object_mut()
-                .expect("account_for params are an object")
-                .remove("service_tier");
         }
         // A router that doesn't declare `account_head_turn` refuses the member, so a head's turn
         // asks it as any other run. So does one whose description can't be read: the member
@@ -1904,7 +1894,7 @@ impl RoutingClient {
             .await
             {
                 Ok(support) => support == crate::routing_capabilities::CapabilitySupport::Declared,
-                Err(_) => return (AccountForOutcome::NoDecisionWithinBudget, None),
+                Err(_) => return AccountForOutcome::NoDecisionWithinBudget.into(),
             };
             if !declared {
                 params
@@ -1924,7 +1914,7 @@ impl RoutingClient {
             .await
             {
                 Ok(support) => support == crate::routing_capabilities::CapabilitySupport::Declared,
-                Err(_) => return (AccountForOutcome::NoDecisionWithinBudget, None),
+                Err(_) => return AccountForOutcome::NoDecisionWithinBudget.into(),
             };
             if !declared {
                 params
@@ -1933,27 +1923,27 @@ impl RoutingClient {
                     .remove("warm_credential");
             }
         }
-        let outcome = self
-            .send_account_for(&params, deadline, tier_aware, pinned, None)
-            .await;
+        let outcome = self.send_account_for(&params, deadline, pinned, None).await;
         let refused_at_spend_limit = !pinned
             && matches!(&outcome, AccountForOutcome::Refused(refusal)
                 if refusal.routing_code == SPEND_LIMIT_REACHED);
-        (outcome, refused_at_spend_limit.then(|| Box::new(params)))
+        Admission {
+            refused_params: refused_at_spend_limit.then(|| Box::new(params)),
+            ..outcome.into()
+        }
     }
 
     /// Sends `params` exactly as given, after any negotiation, and reads the answer: the same
-    /// deadline, reply parsing and tier check for every admission. `tier_aware` says whether
-    /// `params` asks for a service tier routing answers; a pinned fork admission compares the
-    /// chosen tier itself. `approval_check`, when given, must accept the `result` of a successful
-    /// reply, or the reply is unusable; such an exchange also keeps routing's refusal text out of
-    /// the log, since it may quote the request.
+    /// deadline, reply parsing and service level check for every admission. With
+    /// `caller_checks_tier` the chosen level is returned unchecked, for a caller that compares it
+    /// itself. `approval_check`, when given, must accept the `result` of a successful reply, or
+    /// the reply is unusable; such an exchange also keeps routing's refusal text out of the log,
+    /// since it may quote the request.
     async fn send_account_for(
         &self,
         params: &Value,
         deadline: tokio::time::Instant,
-        tier_aware: bool,
-        pinned: bool,
+        caller_checks_tier: bool,
         approval_check: Option<&ApprovalCheck<'_>>,
     ) -> AccountForOutcome {
         let body = match serde_json::to_vec(&json!({ "method": ACCOUNT_FOR_OP, "params": params }))
@@ -1989,12 +1979,12 @@ impl RoutingClient {
             ..
         } = &mut outcome
         {
-            if tier_aware && !pinned {
-                if let Err(message) = check_account_tier(params, service_tier_chosen.as_deref()) {
-                    return AccountForOutcome::Unreachable(message);
+            if !caller_checks_tier {
+                if let Err(refusal) = tier::check_answer(params, service_tier_chosen.as_deref()) {
+                    outcome = AccountForOutcome::TierRefused(refusal);
+                } else if tier::asked(params).is_none() {
+                    *service_tier_chosen = None;
                 }
-            } else if !tier_aware {
-                *service_tier_chosen = None;
             }
         }
         // Routing records no time of its own for this call, and every send waits on it, so the
@@ -2288,12 +2278,12 @@ pub struct AccountReuse<'a> {
     pub listing: &'a ListingCache,
 }
 
-fn previous_chatgpt_tier_matches(
-    prior: Option<&broca_records::record::RunConfig>,
-    run: &Run,
+/// The preceding run's latest render config, when it went with the credential `selected` names.
+fn previous_render<'a>(
+    prior: Option<&'a broca_records::record::RunConfig>,
+    run: &'a Run,
     selected: &AuthSelection,
-    asked: &str,
-) -> bool {
+) -> Option<&'a Value> {
     fn credential(selection: &AuthSelection) -> &str {
         selection
             .resolved_credential_id
@@ -2301,24 +2291,31 @@ fn previous_chatgpt_tier_matches(
             .unwrap_or(&selection.credential_id)
     }
 
-    let Some(prior) = prior else {
-        return false;
-    };
+    let prior = prior?;
     // A spending approval can refreeze the tier, and an account move can refreeze the
     // credential. Check the latest render only against the credential it went with.
     let refrozen_auth = run.refrozen_auth.as_ref().map(AuthSelection::deserialize);
     let previous = match &refrozen_auth {
-        Some(Ok(auth)) => Some(auth),
-        Some(Err(_)) => return false,
-        None => prior.auth_selection.as_ref(),
+        Some(Ok(auth)) => auth,
+        Some(Err(_)) => return None,
+        None => prior.auth_selection.as_ref()?,
     };
     let render = match &run.refrozen_render {
         Some(refrozen) => &refrozen["render_config"],
         None => &prior.frozen_render_config,
     };
-    previous.is_some_and(|previous| {
-        credential(previous) == credential(selected) && previous.account_ref == selected.account_ref
-    }) && broca_protocol::frozen_service_tier(render) == asked
+    (credential(previous) == credential(selected) && previous.account_ref == selected.account_ref)
+        .then_some(render)
+}
+
+fn previous_chatgpt_tier_matches(
+    prior: Option<&broca_records::record::RunConfig>,
+    run: &Run,
+    selected: &AuthSelection,
+    asked: &str,
+) -> bool {
+    previous_render(prior, run, selected)
+        .is_some_and(|render| broca_protocol::frozen_service_tier(render) == asked)
 }
 
 fn same_chosen_account(method: AuthMethod, left: &str, right: &str) -> bool {
@@ -2367,7 +2364,7 @@ enum ReuseDecline {
     /// The previous run ended on that account's usage limit, which has not reset yet, or on
     /// the provider refusing that credential.
     AccountWall,
-    /// Routing has not confirmed that this subscription account may use the requested level.
+    /// Routing has not confirmed that this account may use the requested level.
     ServiceTier,
 }
 
@@ -2395,9 +2392,12 @@ impl ReuseDecline {
 }
 
 impl AccountReuse<'_> {
+    /// The previous run's selection, when this run may use it. `tier_unnegotiated` says that
+    /// routing's description couldn't be read for a run that names a service level.
     fn selection(
         &self,
         inputs: &ChoiceInputs<'_>,
+        tier_unnegotiated: bool,
     ) -> Result<(AuthSelection, AuthMethod), ReuseDecline> {
         let start = self
             .previous
@@ -2490,18 +2490,28 @@ impl AccountReuse<'_> {
         if self.on_account_wall(&selection, method) {
             return Err(ReuseDecline::AccountWall);
         }
-        if method == AuthMethod::Chatgpt
-            && inputs.service_tier.is_some_and(|asked| {
-                asked != "standard"
-                    && !previous_chatgpt_tier_matches(
-                        self.previous_config,
-                        self.previous,
-                        &selection,
-                        asked,
-                    )
-            })
-        {
-            return Err(ReuseDecline::ServiceTier);
+        if let Some(asked) = inputs.service_tier.filter(|asked| *asked != "standard") {
+            let confirmed = if method == AuthMethod::Chatgpt {
+                previous_chatgpt_tier_matches(
+                    self.previous_config,
+                    self.previous,
+                    &selection,
+                    asked,
+                )
+            } else if tier_unnegotiated {
+                // Routing itself must have approved this level for this credential. A run that
+                // only reused the account proves nothing, nor does an older record without its
+                // applied level.
+                path == Some(ACCOUNT_DECISION_ROUTED)
+                    && previous_render(self.previous_config, self.previous, &selection)
+                        .and_then(broca_protocol::frozen_applied_service_tier)
+                        == Some(asked)
+            } else {
+                true
+            };
+            if !confirmed {
+                return Err(ReuseDecline::ServiceTier);
+            }
         }
         Ok((selection, method))
     }
@@ -2640,6 +2650,9 @@ pub enum ChoiceRefusal {
     /// (`code` names which). Routing was never asked, so the session's previous account is not
     /// reused: answered as `transient`, since a send under the scope's live epoch can be admitted.
     ScopeEnded { code: String },
+    /// The run's service level can't be approved as asked: refused as a permanent error, never
+    /// answered with the session's previous account.
+    ServiceTier(TierRefusal),
 }
 
 impl From<ChoiceRefusal> for broca_core::RunError {
@@ -2650,6 +2663,9 @@ impl From<ChoiceRefusal> for broca_core::RunError {
             }
             ChoiceRefusal::Unavailable(unavailable) => {
                 broca_core::RunError::RoutingUnavailable(unavailable)
+            }
+            ChoiceRefusal::ServiceTier(refusal) => {
+                broca_core::RunError::Config(refusal.to_string())
             }
             ChoiceRefusal::ScopeEnded { code } => broca_core::RunError::Transient(format!(
                 "the routing route could not open because the session's scope ended ({code}); \
@@ -2834,11 +2850,16 @@ where
     if inputs.hold_cap.evidence_unknown {
         HOLD_CAP_UNKNOWN.fetch_add(1, Ordering::Relaxed);
     }
+    let Admission {
+        outcome,
+        refused_params,
+        tier_unnegotiated,
+    } = client.account_for_inner(params, deadline, false).await;
     let reuse = |reason: &str| -> Result<AccountChoice, ReuseDecline> {
         let (mut selection, method) = reuse
             .as_ref()
             .ok_or(ReuseDecline::NoPreviousRun)?
-            .selection(&inputs)?;
+            .selection(&inputs, tier_unnegotiated)?;
         tracing::info!(
             target: "accounts",
             session = %broca_core::session_addr(inputs.session),
@@ -2850,7 +2871,6 @@ where
         selection.account_decision = Some(decision(ACCOUNT_DECISION_UNREACHABLE, None, None));
         Ok(AccountChoice::Reused(Box::new(selection), method))
     };
-    let (outcome, refused_params) = client.account_for_keeping_refused(params, deadline).await;
     if let Some(params) = refused_params {
         *refused = Some(Box::new(RefusedAdmission::new(
             *params,
@@ -2938,6 +2958,17 @@ where
                 inputs.run_id
             );
             Err(ChoiceRefusal::ScopeEnded { code })
+        }
+        AccountForOutcome::TierRefused(refusal) => {
+            client.counters.bump("tier_refused");
+            record_diagnostic_refusal(provider, refusal.code());
+            tracing::warn!(
+                target: "accounts",
+                session = %broca_core::session_addr(inputs.session),
+                run_id = %inputs.run_id,
+                "{refusal} The send is refused without reusing the previous account"
+            );
+            Err(ChoiceRefusal::ServiceTier(refusal))
         }
         AccountForOutcome::NoDecisionWithinBudget => {
             client.counters.bump("no_decision_within_budget");

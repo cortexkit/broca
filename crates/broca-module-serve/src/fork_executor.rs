@@ -81,6 +81,9 @@ impl LiveLoopExecutor {
                 AccountForOutcome::SelectionDisabled { .. } => {
                     Some(ForkCallRefusal::AccountBlocked { routing_code: "account_selection_disabled".into() })
                 }
+                AccountForOutcome::TierRefused(refusal) => {
+                    Some(ForkCallRefusal::AccountBlocked { routing_code: refusal.code().into() })
+                }
                 AccountForOutcome::ScopeEnded { .. } => {
                     // The routing route never opened, so routing admitted nothing to release.
                     Some(ForkCallRefusal::AccountHeld {

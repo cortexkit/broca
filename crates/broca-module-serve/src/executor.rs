@@ -2638,10 +2638,22 @@ impl LiveLoopExecutor {
                     .await;
                 timing.finish("account_choice", started);
                 refused_request = refused;
-                chosen
+                if fresh_episode {
+                    chosen
+                } else {
+                    selected_service_tier::at_frozen_level(chosen, routing_tier)
+                }
             }
         };
-        let chosen = resumed_choice(chosen, &mut resume_asks, &job.req.run_id);
+        let chosen = match chosen {
+            // Choosing an account fails with `Config` only over the run's service level. That
+            // refusal is final, so a resume must not fall back to the account it recorded. A
+            // spending recheck uses no account when refused, and keeps waiting on its pause.
+            Err(refusal @ RunError::Config(_)) if !job.recheck_spend_admission => {
+                return Err(refusal)
+            }
+            chosen => resumed_choice(chosen, &mut resume_asks, &job.req.run_id),
+        };
         let mut spend_at_admission = None;
         let mut refused_at_spend_limit = None;
         let mut account_choice = match chosen {

@@ -1,6 +1,9 @@
 use broca_catalog::live::{TierAdmission, WireFamilyId};
 use broca_core::{RunError, RunRequest};
-use broca_module_serve::{account_routing::AccountChoice, AuthMethod};
+use broca_module_serve::{
+    account_routing::{AccountChoice, TierRefusal},
+    AuthMethod,
+};
 use broca_protocol::LogicalServiceTier;
 use broca_provider::service_tier::levels::TierRoute;
 
@@ -22,6 +25,28 @@ pub(super) fn frozen_abstract_routing_tier(
     }
     let tier = broca_protocol::frozen_service_tier(render);
     (tier != "standard").then_some(tier)
+}
+
+/// A resumed run keeps the level it froze, so routing's answer must name exactly that level. A
+/// slower one, which a new run would take, would leave the run sending at a level routing did
+/// not approve. `asked` is the level the readmission named, if any.
+pub(super) fn at_frozen_level(
+    chosen: Result<AccountChoice, RunError>,
+    asked: Option<&str>,
+) -> Result<AccountChoice, RunError> {
+    match &chosen {
+        Ok(AccountChoice::Routed {
+            service_tier_chosen,
+            ..
+        }) if service_tier_chosen.as_deref() != asked => Err(RunError::Config(
+            TierRefusal::Answer {
+                asked: asked.map(str::to_owned),
+                chosen: service_tier_chosen.clone(),
+            }
+            .to_string(),
+        )),
+        _ => chosen,
+    }
 }
 
 impl LiveLoopExecutor {

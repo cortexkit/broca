@@ -34,6 +34,10 @@ fn install_tier_catalog(second_provider: bool) -> TestCatalog {
     value["models"]["openai/test-fast-responses"] = responses;
     value["models"]["openai/test-fast-only"] = fast_only;
     value["models"]["openai/test-other-fast"] = value["models"]["openai/test-ultrafast"].clone();
+    let mut every = value["models"]["openai/test-ultrafast"].clone();
+    every["rate.input.mode.flex"] = rate(500_000_000);
+    every["rate.output.mode.flex"] = rate(1_000_000_000);
+    value["models"]["openai/test-every-tier"] = every;
     if second_provider {
         value["models"]["anthropic/test-ultrafast"] = serde_json::json!({
             "existence":"present", "limit.context":200000, "limit.output":64000,

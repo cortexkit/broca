@@ -98,13 +98,22 @@ fn deadline() -> tokio::time::Instant {
 
 /// Routing refuses at a spending limit: the kept request is exactly the params routing received,
 /// with the members a router that doesn't declare them never sees left out, and nothing added.
+/// A service level is never left out: only a send that names none asks such a router.
 #[tokio::test]
 async fn a_spend_refusal_keeps_exactly_the_request_routing_received() {
-    let (_, _, params) = golden();
+    let (_, _, golden) = golden();
     for declares in [true, false] {
+        let mut params = golden.clone();
+        if !declares {
+            params.as_object_mut().unwrap().remove("service_tier");
+        }
         let router = Router::new(declares, refusal(SPEND_LIMIT_REACHED));
-        let (outcome, kept) = client(&router)
-            .account_for_keeping_refused(params.clone(), deadline())
+        let Admission {
+            outcome,
+            refused_params: kept,
+            ..
+        } = client(&router)
+            .account_for_inner(params.clone(), deadline(), false)
             .await;
         assert!(matches!(outcome, AccountForOutcome::Refused(ref r)
             if r.routing_code == SPEND_LIMIT_REACHED));
@@ -121,7 +130,7 @@ async fn a_spend_refusal_keeps_exactly_the_request_routing_received() {
         }
         let mut negotiated = params.clone();
         if !declares {
-            for stripped in ["service_tier", "head_turn", "warm_credential"] {
+            for stripped in ["head_turn", "warm_credential"] {
                 negotiated.as_object_mut().unwrap().remove(stripped);
             }
         }
@@ -140,7 +149,11 @@ async fn only_an_ordinary_spend_refusal_keeps_its_request() {
         ("pinned fork", refusal(SPEND_LIMIT_REACHED), true),
     ] {
         let router = Router::new(true, reply);
-        let (outcome, kept) = client(&router)
+        let Admission {
+            outcome,
+            refused_params: kept,
+            ..
+        } = client(&router)
             .account_for_inner(params.clone(), deadline(), pinned)
             .await;
         if label == "chosen" {
@@ -165,9 +178,10 @@ async fn only_an_ordinary_spend_refusal_keeps_its_request() {
 async fn the_kept_request_records_the_golden_pause() {
     let (bytes, golden, params) = golden();
     let router = Router::new(true, refusal(SPEND_LIMIT_REACHED));
-    let (_, kept) = client(&router)
-        .account_for_keeping_refused(params, deadline())
-        .await;
+    let kept = client(&router)
+        .account_for_inner(params, deadline(), false)
+        .await
+        .refused_params;
     let request = RefusedAdmission::new(
         *kept.unwrap(),
         AuthMethod::ApiKey,

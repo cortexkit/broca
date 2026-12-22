@@ -37,8 +37,6 @@ struct Routing {
     replies: Mutex<VecDeque<RoutingReply>>,
     /// Whether a scoped session gets a route of its own.
     scoped: AtomicBool,
-    /// Whether routing declares no service tiers, as an older router doesn't.
-    tierless: AtomicBool,
     remove_logins_before_reply: Mutex<Option<Arc<ListingCache>>>,
 }
 
@@ -75,7 +73,7 @@ impl RoutingTransport for Route {
     }
 
     async fn service_tier_supported(&self) -> Result<bool, String> {
-        Ok(!self.routing.tierless.load(SeqCst))
+        Ok(true)
     }
 
     async fn request(&self, body: Vec<u8>) -> RoutingReply {
@@ -1509,8 +1507,8 @@ impl Rig {
     }
 }
 
-/// A send asked for Ultrafast through a router that took no tier, so its refused request named
-/// none, yet the run froze Ultrafast. Rechecked against a router that now takes tiers, the saved
+/// An older broca left the level out of its request to a router that took no tier, so its pause
+/// saved a request that names none, yet the run froze Ultrafast. Rechecked against a router that now takes tiers, the saved
 /// request is sent unchanged, and the first send's bytes follow what routing approved for it:
 /// Standard, whether the answer names Standard or omits its level. A faster answer is refused.
 /// With a decision id, the answer must name the level the run froze, and only that runs.
@@ -1522,6 +1520,8 @@ async fn a_tierless_saved_request_runs_at_standard_unless_its_decision_fixed_the
         return;
     }
     let _catalog = install_queued_ultrafast_catalog();
+    /// The one case whose saved request names its level, as every current one does.
+    const NAMED: &str = "decision naming its level";
     let without_level = || {
         let mut approval = approval(OPENAI_ALIAS_KEY, "standard", None);
         approval
@@ -1559,6 +1559,16 @@ async fn a_tierless_saved_request_runs_at_standard_unless_its_decision_fixed_the
             ],
             "ultrafast",
         ),
+        (
+            NAMED,
+            true,
+            vec![
+                approved(OPENAI_ALIAS_KEY, "fast", None),
+                approved(OPENAI_ALIAS_KEY, "standard", None),
+                approved(OPENAI_ALIAS_KEY, "ultrafast", None),
+            ],
+            "ultrafast",
+        ),
     ] {
         let mut rig = Rig::start(&format!(
             "saved-admission-tierless-{}",
@@ -1566,18 +1576,16 @@ async fn a_tierless_saved_request_runs_at_standard_unless_its_decision_fixed_the
         ))
         .await;
         rig.fixed_decision = decision;
-        rig.routing.tierless.store(true, SeqCst);
         rig.refused_fresh(None).await;
-        let refused = rig.routing.asked()[0].1.clone();
-        assert!(
-            refused.get("service_tier").is_none(),
-            "{label}: the old router took no tier"
-        );
+        let mut refused = rig.routing.asked()[0].1.clone();
+        assert_eq!(refused["service_tier"], "ultrafast", "{label}");
+        if label != NAMED {
+            refused.as_object_mut().unwrap().remove("service_tier");
+        }
         assert_eq!(
             rig.run_config().await.frozen_render_config["service_tier"],
             "ultrafast"
         );
-        // The pause keeps exactly the request that was refused.
         let saved = rig
             .save_admission(false, |envelope| {
                 envelope["params"] = refused.clone();
@@ -1587,13 +1595,18 @@ async fn a_tierless_saved_request_runs_at_standard_unless_its_decision_fixed_the
                 );
             })
             .await;
-        rig.routing.tierless.store(false, SeqCst);
+        let frozen = rig.run_config().await.frozen_render_config;
         let last = answers.len() - 1;
         for (index, answer) in answers.into_iter().enumerate() {
             rig.routing.answer(answer);
             let end = rig.recheck(None).await;
             if index < last {
                 rig.assert_still_waiting(end, label).await;
+                assert_eq!(
+                    rig.run_config().await.frozen_render_config,
+                    frozen,
+                    "{label}: a refused answer leaves the frozen render alone"
+                );
                 continue;
             }
             assert_eq!(

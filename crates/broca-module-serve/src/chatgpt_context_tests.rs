@@ -91,6 +91,7 @@ async fn routed_chatgpt_freezes_and_requests_the_routed_limits() {
             }
         }
         let routing = Arc::new(AnswersAdmission {
+            tierless: false,
             reply: Ok(reply),
             asked: Default::default(),
             params: Default::default(),

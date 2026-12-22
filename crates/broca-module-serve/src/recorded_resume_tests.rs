@@ -185,6 +185,14 @@ struct OpenAiPlatformRouting {
     requests: Mutex<Vec<serde_json::Value>>,
     refuse: std::sync::atomic::AtomicBool,
     unavailable: std::sync::atomic::AtomicBool,
+    /// Routing declares no service levels.
+    tierless: std::sync::atomic::AtomicBool,
+    /// Routing's description can't be read.
+    tiers_unreadable: std::sync::atomic::AtomicBool,
+    /// How often a run read routing's description for service levels.
+    tier_probes: std::sync::atomic::AtomicUsize,
+    /// The level routing answers instead of the one asked for; null leaves it out.
+    answered_tier: Mutex<Option<serde_json::Value>>,
     output_limit: Mutex<Option<u32>>,
     /// Runs once, while routing answers the next admission: after the run's listing was read
     /// for its candidates and before its first model call.
@@ -194,7 +202,12 @@ struct OpenAiPlatformRouting {
 #[async_trait::async_trait]
 impl broca_module_serve::account_routing::RoutingTransport for OpenAiPlatformRouting {
     async fn service_tier_supported(&self) -> Result<bool, String> {
-        Ok(true)
+        use std::sync::atomic::Ordering::Relaxed;
+        self.tier_probes.fetch_add(1, Relaxed);
+        if self.tiers_unreadable.load(Relaxed) {
+            return Err("fixture could not read routing's description".into());
+        }
+        Ok(!self.tierless.load(Relaxed))
     }
 
     async fn request(&self, body: Vec<u8>) -> broca_module_serve::account_routing::RoutingReply {
@@ -218,8 +231,10 @@ impl broca_module_serve::account_routing::RoutingTransport for OpenAiPlatformRou
         if let Some(output) = *self.output_limit.lock().unwrap() {
             result["limits"] = json!({"output_tokens":output,"source":{"output_tokens":{"from":"rule"}}});
         }
-        if let Some(tier) = params["service_tier"].as_str() {
-            result["service_tier_chosen"] = json!(tier);
+        let tier = self.answered_tier.lock().unwrap().clone()
+            .unwrap_or_else(|| params["service_tier"].clone());
+        if !tier.is_null() {
+            result["service_tier_chosen"] = tier;
         }
         self.requests.lock().unwrap().push(request);
         if self.unavailable.load(std::sync::atomic::Ordering::Relaxed) {

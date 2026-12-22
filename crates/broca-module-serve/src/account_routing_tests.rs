@@ -128,6 +128,8 @@ struct FakeRouting {
     hang: bool,
     answered: AtomicUsize,
     tiers: bool,
+    /// Routing's description can't be read when a run that names a level asks about it.
+    tiers_unreadable: bool,
     tier_probes: AtomicUsize,
     backoff: bool,
     credential_refused: bool,
@@ -208,6 +210,9 @@ impl RoutingTransport for FakeRouting {
     }
     async fn service_tier_supported(&self) -> Result<bool, String> {
         self.tier_probes.fetch_add(1, Ordering::SeqCst);
+        if self.tiers_unreadable {
+            return Err("fixture could not read routing's description".into());
+        }
         Ok(self.tiers)
     }
     async fn capability(&self, name: &str) -> crate::routing_capabilities::CapabilitySupport {
@@ -269,68 +274,123 @@ async fn tierless_account_request_does_not_probe_router_discovery() {
     );
 }
 
+/// A router that declares service levels or doesn't, whose every admission answers `chosen` as
+/// its level, or leaves the level out when `chosen` is null.
+fn answering_level(tiers: bool, chosen: &Value) -> Arc<FakeRouting> {
+    let mut result = json!({"account":{"account_id":"acct-a","credential_id":"opaque-a"}});
+    if !chosen.is_null() {
+        result["service_tier_chosen"] = chosen.clone();
+    }
+    Arc::new(FakeRouting {
+        tiers,
+        reply: Mutex::new(Some(Ok(Ok(
+            serde_json::to_vec(&json!({"result":result})).unwrap()
+        )))),
+        ..FakeRouting::default()
+    })
+}
+
+/// A router that declares no service levels is never asked about a run that names one: the level
+/// is not left out of the question, and the refusal is final.
 #[tokio::test]
-async fn head_selection_account_tier_is_capability_gated_and_chosen() {
-    for supported in [false, true] {
-        let routing = Arc::new(FakeRouting {
-            tiers: supported,
-            reply: Mutex::new(Some(Ok(Ok(serde_json::to_vec(&json!({"result":{
-                "account":{"account_id":"acct-a","credential_id":"opaque-a"},
-                "service_tier_chosen":"fast"}}))
-            .unwrap())))),
-            ..FakeRouting::default()
-        });
-        let result = client(&routing)
+async fn a_router_without_service_tiers_refuses_every_named_level_unasked() {
+    for asked in ["standard", "fast", "ultrafast", "priority", "flex", "spot"] {
+        let routing = answering_level(false, &json!(asked));
+        let outcome = client(&routing)
             .account_for(
-                json!({"service_tier":"ultrafast"}),
+                json!({"service_tier":asked}),
                 tokio::time::Instant::now() + ADMISSION_BUDGET,
             )
             .await;
-        assert!(
-            matches!(result, AccountForOutcome::Chosen { service_tier_chosen, .. }
-            if service_tier_chosen.as_deref() == supported.then_some("fast"))
-        );
         assert_eq!(
-            routing.requests.lock().unwrap()[0]["params"]
-                .get("service_tier")
-                .and_then(Value::as_str),
-            supported.then_some("ultrafast")
+            outcome,
+            AccountForOutcome::TierRefused(TierRefusal::Unsupported {
+                asked: asked.into()
+            })
         );
+        assert!(routing.requests.lock().unwrap().is_empty(), "{asked}");
         assert_eq!(routing.tier_probes.load(Ordering::SeqCst), 1);
     }
 }
 
+/// Every answer to every request, spelled out: only a speed steps down, only along ultrafast,
+/// fast, standard, and only when no decision fixed the level.
 #[tokio::test]
-async fn head_selection_account_decision_tier_cannot_step_down() {
-    for chosen in [
-        Some("standard"),
-        Some("fast"),
-        Some("ultrafast"),
-        Some("future"),
-        None,
-    ] {
-        let mut result = json!({"account":{"account_id":"acct-a","credential_id":"opaque-a"}});
-        if let Some(chosen) = chosen {
-            result["service_tier_chosen"] = chosen.into();
+async fn an_answered_service_tier_is_accepted_only_where_the_request_allows_it() {
+    let answers = [
+        json!(null),
+        json!("standard"),
+        json!("fast"),
+        json!("ultrafast"),
+        json!("priority"),
+        json!("flex"),
+        json!("spot"),
+        json!("future"),
+        json!(5),
+    ];
+    let unbound: [(Option<&str>, &[Value]); 7] = [
+        (None, &[json!(null), json!("standard")]),
+        (Some("standard"), &[json!("standard")]),
+        (Some("fast"), &[json!("fast"), json!("standard")]),
+        (
+            Some("ultrafast"),
+            &[json!("ultrafast"), json!("fast"), json!("standard")],
+        ),
+        (Some("priority"), &[json!("priority")]),
+        (Some("flex"), &[json!("flex")]),
+        (Some("spot"), &[json!("spot")]),
+    ];
+    for (asked, stepped) in unbound {
+        for decided in [false, true] {
+            for answer in &answers {
+                let allowed = match asked {
+                    Some(asked) if decided => answer == asked,
+                    _ => stepped.contains(answer),
+                };
+                let mut params = json!({});
+                if let Some(asked) = asked {
+                    params["service_tier"] = asked.into();
+                }
+                if decided {
+                    params["decision_id"] = "example-decision".into();
+                }
+                let routing = answering_level(true, answer);
+                let outcome = client(&routing)
+                    .account_for(
+                        params.clone(),
+                        tokio::time::Instant::now() + ADMISSION_BUDGET,
+                    )
+                    .await;
+                let label = format!("asked {asked:?}, decided {decided}, answered {answer}");
+                if allowed {
+                    // The level of a request that named none is left to the request itself.
+                    let kept = asked.and(answer.as_str());
+                    assert!(
+                        matches!(&outcome, AccountForOutcome::Chosen { service_tier_chosen, .. }
+                            if service_tier_chosen.as_deref() == kept),
+                        "{label}: {outcome:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            outcome,
+                            AccountForOutcome::TierRefused(TierRefusal::Answer { .. })
+                        ),
+                        "{label}: {outcome:?}"
+                    );
+                }
+                assert_eq!(
+                    routing.requests.lock().unwrap()[0]["params"],
+                    params,
+                    "{label}"
+                );
+                assert_eq!(
+                    routing.tier_probes.load(Ordering::SeqCst),
+                    usize::from(asked.is_some()),
+                    "{label}"
+                );
+            }
         }
-        let routing = Arc::new(FakeRouting {
-            tiers: true,
-            reply: Mutex::new(Some(Ok(Ok(
-                serde_json::to_vec(&json!({"result":result})).unwrap()
-            )))),
-            ..FakeRouting::default()
-        });
-        let answer = client(&routing)
-            .account_for(
-                json!({"decision_id":"fixed-fast","service_tier":"fast"}),
-                tokio::time::Instant::now() + ADMISSION_BUDGET,
-            )
-            .await;
-        assert_eq!(
-            matches!(answer, AccountForOutcome::Chosen { .. }),
-            chosen == Some("fast"),
-            "chosen={chosen:?}: {answer:?}"
-        );
     }
 }
 

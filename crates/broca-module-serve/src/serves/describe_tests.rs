@@ -12,3 +12,40 @@ fn served_role_description_pins_the_complete_writer_reply() {
     let golden = include_str!("../../tests/golden/served_role_describe.json");
     assert_eq!(bytes, golden);
 }
+
+/// With the per-provider map declared, only its own rows offer a level; an empty map offers none.
+/// Without the map, a caller falls back to the older per-wire speeds, never to another level.
+#[test]
+fn only_a_missing_provider_map_falls_back_to_the_older_speeds() {
+    use cortexkit_role_llm_runner::service_tier::{check_send_for_provider, ServiceTier};
+    use ServiceTier::{Fast, Flex, Priority, Spot, Standard, Ultrafast};
+
+    let wire = "openai.chat_completions";
+    let offered = |describe: &broca_wire::RoleDescribeResponse, provider: &str| {
+        [Standard, Fast, Ultrafast, Priority, Flex, Spot]
+            .into_iter()
+            .filter(|level| {
+                check_send_for_provider(Some(*level), None, provider, wire, &describe.role).is_ok()
+            })
+            .collect::<Vec<_>>()
+    };
+    let legacy = broca_wire::broca_role_describe("test");
+    let declared = with_account_service_tiers(legacy.clone());
+    assert_eq!(
+        offered(&declared, "openai-platform"),
+        [Standard, Fast, Ultrafast, Flex]
+    );
+    assert_eq!(offered(&declared, "example-gateway"), [Standard]);
+
+    let mut empty = declared;
+    empty.role.service_tiers_by_provider = Some(Default::default());
+    let speeds = offered(&legacy, "openai-platform");
+    assert!(
+        speeds.contains(&Fast),
+        "the older map offers this wire Fast"
+    );
+    assert!(speeds
+        .iter()
+        .all(|level| [Standard, Fast, Ultrafast].contains(level)));
+    assert_eq!(offered(&empty, "openai-platform"), [Standard]);
+}
