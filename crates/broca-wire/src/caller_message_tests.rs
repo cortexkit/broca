@@ -639,3 +639,51 @@ fn responses_reasoning_summary_is_read_as_the_stored_blocks_only() {
         ])
     );
 }
+
+/// The descriptor budget includes the read row around the message, including its identities.
+/// This provider-item size fills the budget exactly; one more envelope byte leaves only
+/// non-payload structure over the limit.
+#[test]
+fn descriptor_budget_counts_the_wire_envelope() {
+    use cortexkit_role_llm_runner::read::descriptors::DESCRIPTOR_MESSAGE_MAX;
+
+    let content = vec![ContentBlock::ProviderItem {
+        data: "x".repeat(3_145_384).into(),
+        provider_format: broca_protocol::EncryptedReasoningFormat::OpenAiResponses,
+    }];
+    let mut fits = read_message(content.clone());
+    fits.describe().unwrap();
+    assert!(fits.described.is_none());
+    assert_eq!(
+        serde_json::to_vec(&fits).unwrap().len(),
+        DESCRIPTOR_MESSAGE_MAX
+    );
+
+    let mut one_byte_more = read_message(content);
+    one_byte_more.mid.push('x');
+    assert_eq!(one_byte_more.describe(), Err(4));
+}
+
+/// A structured tool output with only short text needs no reference, so describing it changes
+/// nothing. The read must still serve the structure: without the stored form it would fall back to
+/// the default serializer, which flattens the parts into one text.
+#[test]
+fn a_descriptors_read_keeps_a_structured_output_that_holds_only_short_text() {
+    use broca_protocol::{ToolCallId, ToolOutput, ToolOutputPart, ToolResult};
+
+    let output = ToolOutput::Parts {
+        parts: vec![ToolOutputPart::Text { text: "ok".into() }],
+    };
+    let mut message = read_message(vec![ContentBlock::ToolResult(ToolResult {
+        tool_call_id: ToolCallId("call-1".into()),
+        output,
+        is_error: false,
+        cut: None,
+        provider_error_code: None,
+    })]);
+    message.describe().unwrap();
+    assert_eq!(
+        serde_json::to_value(&message).unwrap()["message"]["content"][0]["output"],
+        json!({"kind": "parts", "parts": [{"kind": "text", "text": "ok"}]})
+    );
+}

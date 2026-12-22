@@ -119,6 +119,9 @@ pub const LOGICAL_SERVICE_TIER_FEATURE: &str = "record-fields/v15";
 /// holds a trust id: a reader that drops that id can use a list that is no longer trusted.
 pub const CATALOG_TRUST_FEATURE: &str = "record-fields/v16";
 
+/// Feature for sealed import archives. Not advertised until archives can be read in full.
+pub const SEALED_IMPORT_FEATURE: &str = "sealed-import/v1";
+
 /// Feature names this build accepts from session logs, store cuts and session moves. A name
 /// added here also goes to the end of [`FORMAT_FEATURES`].
 pub const KNOWN_FEATURES: &[&str] = &[

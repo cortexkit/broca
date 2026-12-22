@@ -698,7 +698,9 @@ impl<B: SessionBackend> Session<B> {
         records: &[Record],
         barrier: bool,
     ) -> Result<(u64, MediaFeed), SessionError> {
-        let (first, feed) = self.append_folding(records, barrier).await?;
+        let (first, feed) = self
+            .append_folding(super::AppendSource::Caller, records, barrier)
+            .await?;
         self.media.changed |= !feed.is_empty();
         Ok((first, feed))
     }

@@ -1129,7 +1129,9 @@ pub(crate) fn seed_with_source_map(
                 .and_then(|send| send.delivery_mode.clone())
                 .or_else(|| ride.and_then(|ride| ride.delivery_mode.clone()))
                 .map(Into::into),
-            delivery_tool_call_id: ride.and_then(|ride| ride.delivery_tool_call_id.clone()),
+            delivery_tool_call_id: ride
+                .and_then(|ride| ride.delivery_tool_call_id.as_deref())
+                .map(Into::into),
             client_message_id: send.and_then(|send| send.client_message_id.clone()),
             sender: send.map(|send| send.sender.as_str().into()),
             marks: send.and_then(|send| send.marks.clone()).map(Into::into),
@@ -1142,6 +1144,7 @@ pub(crate) fn seed_with_source_map(
             no_display_facts: None,
             reasoning_summaries: broca_session_loop::entries::reasoning_summaries(&message.message),
             rich_ui: None,
+            imported_display: None,
             reply_method: if message.message.role == Role::Assistant {
                 message
                     .mid

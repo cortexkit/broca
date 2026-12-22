@@ -471,7 +471,7 @@ pub(crate) fn object_name(
 
 /// The bytes of the object named `name`, opened under the session key and checked against
 /// `reference`.
-async fn read_object<B: SessionBackend>(
+pub(super) async fn read_object<B: SessionBackend>(
     backend: &B,
     addr: &crate::backend::SessionAddr,
     key: &crate::keys::DataKey,
@@ -536,6 +536,42 @@ impl<R: SessionBackend> MediaObjects<R> {
     }
 }
 
+/// The reference `new` gives the bytes of, checked against those bytes.
+fn new_input_medium<'a>(
+    records: &'a [Record],
+    new: &super::NewInputMedia,
+) -> Result<&'a MediaRef, SessionError> {
+    let (record, message, block) = (new.record, new.message, new.block);
+    let reference = match records.get(record) {
+        Some(Record::Input(input)) if message == 0 => input_medium(&input.message, block, new.part),
+        Some(other) => sent_messages(other)
+            .and_then(|(messages, _)| messages.get(message as usize))
+            .and_then(|message| input_medium(message, block, new.part)),
+        None => None,
+    }
+    .ok_or(SessionError::Media(MediaError::NotMedia {
+        record,
+        part: block as usize,
+    }))?;
+    if !matches(reference, &new.bytes) {
+        return Err(SessionError::Media(MediaError::Mismatch {
+            record,
+            part: block as usize,
+        }));
+    }
+    Ok(reference)
+}
+
+/// Checks each medium of `media` as storing it with `records` would, and stores nothing.
+pub(super) fn check_input_media(
+    records: &[Record],
+    media: &[super::NewInputMedia],
+) -> Result<(), SessionError> {
+    media
+        .iter()
+        .try_for_each(|new| new_input_medium(records, new).map(drop))
+}
+
 impl<B: SessionBackend> Session<B> {
     /// This session's media objects, read over `backend`, a handle on the same storage that only
     /// reads.
@@ -582,6 +618,8 @@ impl<B: SessionBackend> Session<B> {
         if self.poisoned {
             return Err(SessionError::Poisoned);
         }
+        super::store_features::reject_imported_displays(records)?;
+        self.check_archive_append(records)?;
         let first = self.next_seq();
         let mut records = records.to_vec();
         let mut written = false;
@@ -646,6 +684,8 @@ impl<B: SessionBackend> Session<B> {
         if self.poisoned {
             return Err(SessionError::Poisoned);
         }
+        super::store_features::reject_imported_displays(records)?;
+        self.check_archive_append(records)?;
         let first = self.next_seq();
         let mut records = records.to_vec();
         if self.store_input_media(&mut records, first, media).await? {
@@ -674,30 +714,8 @@ impl<B: SessionBackend> Session<B> {
             std::collections::HashMap::new();
         let mut written = false;
         for new in media {
+            let reference = new_input_medium(records, &new)?.clone();
             let (record, message, block, part) = (new.record, new.message, new.block, new.part);
-            let not_media = || {
-                SessionError::Media(MediaError::NotMedia {
-                    record,
-                    part: block as usize,
-                })
-            };
-            let reference = match records.get(record) {
-                Some(Record::Input(input)) if message == 0 => {
-                    input_medium(&input.message, block, part)
-                }
-                Some(other) => sent_messages(other)
-                    .and_then(|(messages, _)| messages.get(message as usize))
-                    .and_then(|message| input_medium(message, block, part)),
-                None => None,
-            }
-            .cloned()
-            .ok_or_else(not_media)?;
-            if !matches(&reference, &new.bytes) {
-                return Err(SessionError::Media(MediaError::Mismatch {
-                    record,
-                    part: block as usize,
-                }));
-            }
             let known = self
                 .window
                 .media

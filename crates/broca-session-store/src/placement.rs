@@ -1,10 +1,12 @@
 //! Building durable entry facts for messages placed by the runner or by log recovery.
 
 use broca_protocol::tags::compaction::{numbered_parts, numbered_parts_of, NumberingKind};
+use broca_protocol::tags::{number_kinds, part_kind};
 
 use crate::fold::conversation::{BlockKind, Conversation, WindowMessage};
 use crate::fold::operations::Operations;
 use crate::record::{EntryFacts, Notice, Placement, Record};
+use crate::session::highest_after;
 
 /// The identity and baseline facts shared by placement writers. Optional display and run facts
 /// belong to the writer that has evidence for them.
@@ -38,6 +40,7 @@ pub fn entry_facts(
         reasoning_summaries: Vec::new(),
         rich_ui: None,
         reply_method: None,
+        imported_display: None,
         runner_tag_base: None,
         legacy_view_seq: None,
         notices: Vec::new(),
@@ -80,8 +83,79 @@ pub fn window_numbered_parts(message: &WindowMessage) -> u64 {
     )
 }
 
-/// The highest part number the session has taken: the newest entry's base plus its numbered
-/// parts, or the marker's checkpoint with no window, never below the enrollment or revert floor.
+/// The highest part number a message shows in either numbering, from its `facts` and its place
+/// in `conversation`. A runner's numbering also counts parts the compaction numbering doesn't,
+/// under rules only the run's config states, so every part any rule numbers counts here. That
+/// can only skip numbers, never repeat one.
+fn highest_shown(conversation: &Conversation, facts: &EntryFacts) -> u64 {
+    let (own, kinds): (u64, Vec<_>) = match conversation.open_tool_turn() {
+        Some(message) if facts.ordinal == conversation.placed + 1 => (
+            numbered_parts(message),
+            message
+                .content
+                .iter()
+                .map(|block| part_kind(message.role, block, false))
+                .collect(),
+        ),
+        _ => match conversation.window_message(facts.ordinal) {
+            Some(message) => (
+                window_numbered_parts(message),
+                message
+                    .blocks()
+                    .map(|block| block.runner_kind(message.role(), false))
+                    .collect(),
+            ),
+            None => (0, Vec::new()),
+        },
+    };
+    // Numbered from 0 as a run that shows numbers does, the last number is how many it gives.
+    // `kinds` are few, so numbering them can't overflow.
+    let runner = number_kinds(kinds, true, 0)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0);
+    let runner = facts
+        .runner_tag_base
+        .map_or(0, |base| base.saturating_add(own.max(runner)));
+    highest_after(facts, || own).max(runner)
+}
+
+/// Folds `record`, which `conversation` has just folded, into the highest part number an archive
+/// session has given (see `SessionFacts::archive`). Every other session keeps the mark as its
+/// enrollment and its reverts set it.
+pub(crate) fn raise_tag_high(
+    conversation: &Conversation,
+    operations: &mut Operations,
+    record: &Record,
+) {
+    if let (true, Record::EntryFacts(facts)) = (conversation.session.archive, record) {
+        let shown = highest_shown(conversation, facts);
+        operations.tag_high_water = operations.tag_high_water.max(shown);
+    }
+}
+
+/// The highest part number any message of the window shows, in either numbering.
+pub(crate) fn window_tag_high(conversation: &Conversation) -> u64 {
+    conversation
+        .entries
+        .iter()
+        .chain(&conversation.open_entry)
+        .filter_map(|entry| entry.facts.as_ref())
+        .map(|facts| highest_shown(conversation, facts))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The highest part number the session has taken: the highest number the newest entry lists, or
+/// its base plus its numbered parts, or the marker's checkpoint with no window, never below the
+/// enrollment or revert floor. An archive session keeps every number it gave in that floor, in
+/// both numberings, those before its first message included, so sealed messages count too.
+///
+/// No other entry of the window needs a look: every entry's base is at or above all earlier
+/// numbers, which an import checks for its rows (see `session::import::numbers`) and a message
+/// numbered after this value keeps.
 pub fn lifetime_tag_high(
     conversation: &Conversation,
     operations: &Operations,
@@ -106,7 +180,7 @@ pub fn lifetime_tag_high(
                 .facts
                 .as_ref()
                 .ok_or("entry facts: the newest message has none")?;
-            facts.tag_base + parts
+            highest_after(facts, || parts)
         }
         (None, _) => conversation
             .marker

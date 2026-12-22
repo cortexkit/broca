@@ -17,6 +17,12 @@
 //! in any order of calls and be split over any number of rows, and no turn facts may mark an
 //! answered call unanswered. The checks read only the open log and the session's folded state,
 //! never sealed history.
+//!
+//! In a session [`Session::create_at_ordinal`] made, the open log is checked instead by the rules
+//! its imports were checked by (`import::archive`), with the id maps those imports stored. They
+//! also allow a call answered on its own row or by a user row, a call without a result whose turn
+//! facts say why it has none (`CallFacts::unanswered`), and rows with display facts
+//! (`EntryFacts::imported_display`), which are checked again as stored.
 
 use broca_protocol::caller::RunFinishReason;
 use broca_protocol::content::{ContentBlock, Message, Role};
@@ -54,9 +60,22 @@ impl<B: SessionBackend> Session<B> {
             }
             self.check_views_carried(&Carry::default())?;
             let run_id = self.check_import_end_state()?;
-            let open = self.read_open_log().await?;
+            let open = if self.head.takes_imported_displays() {
+                self.read_imported_log().await?
+            } else {
+                self.read_open_log().await?
+            };
             let (records, _, checkpoint) = &open;
-            let closed = closed_imports(records, checkpoint.conversation.placed)?;
+            let placed = checkpoint.conversation.placed;
+            let closed = if self.head.start.is_some() {
+                let ids = checkpoint.operational.imported_ids.as_ref();
+                let (run_id, placed) = self
+                    .check_archive_log(placed, ids, records, refused)
+                    .await?;
+                ClosedImports { run_id, placed }
+            } else {
+                closed_imports(records, placed)?
+            };
             if closed.run_id != run_id {
                 return Err(refused(
                     "the session's latest run isn't the last imported group's",

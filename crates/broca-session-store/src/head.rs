@@ -16,7 +16,9 @@
 //! mode only: a head failing its check in the mode it names is damage, never read in the other
 //! mode.
 
-use crate::codec::{ByteBuf, DecodeError, Id128, Message as _};
+use broca_records::floor::SEALED_IMPORT_FEATURE;
+
+use crate::codec::{ByteBuf, DecodeError, DecodeErrorKind, Id128, Message as _};
 use crate::keys::{self, Cipher, DataKey, DeploymentKey, UnwrapError};
 
 /// The head format this build writes and reads. A head of any other format refuses by name.
@@ -75,9 +77,10 @@ crate::message! {
 }
 
 crate::message! {
-    /// What a committed change stopped naming: the log it replaced and the directory pages it
-    /// rewrote. They're deleted once `unreferenced_at_ms` is a grace period old, so a reader that
-    /// read the head just before the commit can finish reading them first.
+    /// What a committed change stopped naming: the log it replaced, the directory pages it
+    /// rewrote, and in an archive the id maps later imports replaced. They're deleted once
+    /// `unreferenced_at_ms` is a grace period old, so a reader that read the head just before the
+    /// commit can finish reading them first.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct PendingDeletion {
         1 req change: Id128,
@@ -142,6 +145,46 @@ crate::message! {
 }
 
 crate::message! {
+    /// Where an imported archive starts in the original conversation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SessionStart {
+        1 req first_ordinal: u64,
+        /// The highest part number before the archive's first message, or zero if none.
+        2 req tag_before: u64,
+    }
+}
+
+/// The largest integer a JSON number carries exactly. Part numbers are served in JSON, so the
+/// numbering must leave room for one above `tag_before`.
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+impl SessionStart {
+    /// The highest ordinal a session may hold. Reads name a range by an exclusive upper bound,
+    /// so the ordinal after the last message must still fit in a `u64`.
+    pub const MAX_ORDINAL: u64 = u64::MAX - 1;
+
+    /// Refuses a start no session can have. Nothing comes before message 1, so a session that
+    /// starts there has no earlier part number.
+    pub(crate) fn check(&self) -> Result<(), DecodeError> {
+        let refused = if self.first_ordinal == 0 {
+            "first_ordinal is 0"
+        } else if self.first_ordinal > Self::MAX_ORDINAL {
+            "first_ordinal is above the highest ordinal"
+        } else if self.tag_before >= MAX_SAFE_INTEGER {
+            "tag_before leaves no part number above it"
+        } else if self.first_ordinal == 1 && self.tag_before != 0 {
+            "tag_before is set for a session that starts at message 1"
+        } else {
+            return Ok(());
+        };
+        Err(DecodeError::new(
+            "SessionStart",
+            DecodeErrorKind::BadValue(refused),
+        ))
+    }
+}
+
+crate::message! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Head {
         1 req format: u32,
@@ -182,6 +225,8 @@ crate::message! {
         /// encrypted: only a plain head writes it, so an encrypted head's bytes are as before
         /// plain mode existed, and a build that doesn't know plain mode refuses a plain head.
         19 opt [must] cipher: Cipher,
+        /// Present even for archives starting at ordinal 1, so older readers refuse them.
+        20 opt [must] start: SessionStart,
     }
 }
 
@@ -189,6 +234,37 @@ impl Head {
     /// The session's cipher mode, as its head names it.
     pub fn cipher(&self) -> Cipher {
         self.cipher.unwrap_or(Cipher::XChaCha20Poly1305)
+    }
+
+    /// The ordinal of the session's first message: 1 unless the head names another.
+    pub(crate) fn first_ordinal(&self) -> u64 {
+        self.start.map_or(1, |start| start.first_ordinal)
+    }
+
+    /// Whether the rows an import writes into the session may carry `EntryFacts::imported_display`:
+    /// only an archive's may, whose head has both the start and the feature.
+    pub(crate) fn takes_imported_displays(&self) -> bool {
+        self.start.is_some()
+            && self
+                .features
+                .iter()
+                .any(|name| name == SEALED_IMPORT_FEATURE)
+    }
+
+    /// The start and the feature are written together, so a head with only one of them wasn't
+    /// written by a session store. Opening it would count its messages from the wrong ordinal.
+    fn check_start(&self) -> Result<(), DecodeError> {
+        let featured = self
+            .features
+            .iter()
+            .any(|name| name == SEALED_IMPORT_FEATURE);
+        let refused = match (&self.start, featured) {
+            (None, false) => return Ok(()),
+            (Some(start), true) => return start.check(),
+            (Some(_), false) => "start without the feature sealed-import/v1",
+            (None, true) => "the feature sealed-import/v1 without start",
+        };
+        Err(DecodeError::new("Head", DecodeErrorKind::BadValue(refused)))
     }
 }
 
@@ -199,6 +275,8 @@ pub enum HeadError {
     Decode(DecodeError),
     /// A head written by a newer format.
     Format(u32),
+    /// A head needs a session feature this reader doesn't support.
+    UnsupportedFeature(&'static str),
     /// The head names no data key wrapped under the deployment key given.
     NoKey,
     /// The head is encrypted and the deployment key hasn't loaded.
@@ -246,6 +324,12 @@ pub fn stored_triple(bytes: &[u8]) -> Result<SessionTriple, HeadError> {
     Ok(Head::decode(body).map_err(HeadError::Decode)?.triple)
 }
 
+/// The incarnation a stored head names, read without checking the head. Only for refusing it.
+pub(crate) fn stored_incarnation(bytes: &[u8]) -> Result<Id128, HeadError> {
+    let body = bytes.get(TAG_LEN..).ok_or(HeadError::Malformed)?;
+    Ok(Head::decode(body).map_err(HeadError::Decode)?.incarnation)
+}
+
 /// What a stored head is waiting to delete (see [`PendingDeletion`]), read without checking the
 /// head. Only for deciding whether a collection is due; the collection then opens the head and
 /// checks it.
@@ -268,6 +352,38 @@ pub fn open(bytes: &[u8], deployment: &DeploymentKey) -> Result<(Head, DataKey),
     open_with_deployment_id(bytes, deployment).map(|(head, key, _)| (head, key))
 }
 
+/// Opens a later head of a session whose data key is already unwrapped. The data key never
+/// changes, so a head that fails under it was not written by the session's writer. Which
+/// deployment key wraps it now doesn't matter here.
+pub(crate) fn open_with_data_key(bytes: &[u8], key: &DataKey) -> Result<Head, HeadError> {
+    let (tag, body) = bytes
+        .split_at_checked(TAG_LEN)
+        .ok_or(HeadError::Malformed)?;
+    let head = Head::decode(body).map_err(HeadError::Decode)?;
+    if head.format != HEAD_FORMAT {
+        return Err(HeadError::Format(head.format));
+    }
+    let authentic = head.cipher() == key.cipher()
+        && match key.cipher() {
+            Cipher::None => plain_head_checks(&head, tag, body),
+            Cipher::XChaCha20Poly1305 => keys::verify(key, HEAD_CONTEXT, body, tag),
+        };
+    if !authentic {
+        return Err(HeadError::Authentication);
+    }
+    head.check_start().map_err(HeadError::Decode)?;
+    Ok(head)
+}
+
+/// Whether a plain head passes its unkeyed check. A plain session has no data key, so its head
+/// wraps none.
+fn plain_head_checks(head: &Head, tag: &[u8], body: &[u8]) -> bool {
+    let (pad, check) = tag.split_at(PLAIN_PAD);
+    pad.iter().all(|byte| *byte == 0)
+        && check == crate::frame::plain_check(HEAD_CONTEXT, body)
+        && head.keys.is_empty()
+}
+
 pub(crate) fn open_with_deployment_id(
     bytes: &[u8],
     deployment: &DeploymentKey,
@@ -280,16 +396,12 @@ pub(crate) fn open_with_deployment_id(
     if head.format != HEAD_FORMAT {
         return Err(HeadError::Format(head.format));
     }
-    match head.cipher() {
+    let (key, deployment_id) = match head.cipher() {
         Cipher::None => {
-            let (pad, check) = tag.split_at(PLAIN_PAD);
-            let checks = pad.iter().all(|byte| *byte == 0)
-                && check == crate::frame::plain_check(HEAD_CONTEXT, body);
-            // A plain session has no data key, so its head wraps none.
-            if !checks || !head.keys.is_empty() {
+            if !plain_head_checks(&head, tag, body) {
                 return Err(HeadError::Authentication);
             }
-            Ok((head, DataKey::plain(), None))
+            (DataKey::plain(), None)
         }
         Cipher::XChaCha20Poly1305 => {
             // Every encrypted head wraps its data key; one that wraps none was never written so.
@@ -317,9 +429,11 @@ pub(crate) fn open_with_deployment_id(
             if !keys::verify(&key, HEAD_CONTEXT, body, tag) {
                 return Err(HeadError::Authentication);
             }
-            Ok((head, key, Some(id)))
+            (key, Some(id))
         }
-    }
+    };
+    head.check_start().map_err(HeadError::Decode)?;
+    Ok((head, key, deployment_id))
 }
 
 #[cfg(test)]

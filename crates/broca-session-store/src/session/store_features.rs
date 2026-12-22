@@ -4,9 +4,19 @@ use super::*;
 use broca_records::floor::{
     CHAT_ARRIVAL_ORDER_FEATURE, LOGICAL_SERVICE_TIER_FEATURE, PERSISTENT_REASONING_FEATURE,
     RECORD_FIELDS_FEATURE_V5, RECORD_FIELDS_FEATURE_V6, RECORD_FIELDS_FEATURE_V7,
-    ROUTED_CONTEXT_WINDOW_FEATURE, ROUTING_ADMISSION_FEATURE, STOPPED_STEP_USAGE_FEATURE,
-    TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
+    ROUTED_CONTEXT_WINDOW_FEATURE, ROUTING_ADMISSION_FEATURE, SEALED_IMPORT_FEATURE,
+    STOPPED_STEP_USAGE_FEATURE, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
 };
+
+pub(super) fn reject_imported_displays<'a>(
+    records: impl IntoIterator<Item = &'a Record>,
+) -> Result<(), SessionError> {
+    let carries = |record: &Record| matches!(record, Record::EntryFacts(facts) if facts.imported_display.is_some());
+    if records.into_iter().any(carries) {
+        return Err(SessionError::UnsupportedImportedDisplay);
+    }
+    Ok(())
+}
 
 pub(super) fn record_has_mid_run_apply(record: &Record) -> bool {
     matches!(record, Record::RefreshApplied(applied) if applied.at_step.is_some())
@@ -263,6 +273,7 @@ impl<B: SessionBackend> Session<B> {
             CHAT_ARRIVAL_ORDER_FEATURE,
             ROUTING_ADMISSION_FEATURE,
             LOGICAL_SERVICE_TIER_FEATURE,
+            SEALED_IMPORT_FEATURE,
         ] {
             if self.head.features.iter().any(|feature| feature == required) {
                 self.backend.require_features(&[required])?;

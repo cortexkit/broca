@@ -1192,59 +1192,13 @@ pub enum SendResult {
     Unknown,
 }
 
-/// Serialize `message` as callers read it: every `text_with_state` block becomes a plain `text`
-/// block with the same text, the model's text is cleaned where its writing run cleans it, and
-/// stored media is exposed as not-requested text markers for readers that do not
-/// understand the media grammar.
+/// Serialize `message` as callers read it through the protocol's borrowed serializer. The default
+/// path does not build a JSON value or clone large text and provider state.
 fn serialize_caller_message<S: serde::Serializer>(
     message: &broca_protocol::Message,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serialize_read_message(message, false, serializer)
-}
-
-fn serialize_read_message<S: serde::Serializer>(
-    message: &broca_protocol::Message,
-    media_blocks: bool,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    use broca_protocol::ContentBlock;
-    // The model's text as every exposure shows it: cleaned of tag notation where the run that
-    // wrote it cleans (llm-runner §9.6). The stored message keeps the raw text.
-    let exposed = broca_protocol::tags::exposed_message(message);
-    let mut exposed = exposed;
-    if exposed.content.iter().any(|block| {
-        !media_blocks
-            && matches!(
-                block,
-                ContentBlock::Media(_)
-                    | ContentBlock::ToolResult(broca_protocol::ToolResult {
-                        output: broca_protocol::ToolOutput::Parts { .. },
-                        ..
-                    })
-            )
-    }) {
-        use broca_protocol::content::{media_not_shown_marker, media_parts_text};
-        use broca_protocol::{MediaMarkerReason::NotRequested, ToolOutput};
-        for block in &mut exposed.to_mut().content {
-            match block {
-                ContentBlock::Media(media) => {
-                    *block = ContentBlock::Text {
-                        text: media_not_shown_marker(media, NotRequested).into(),
-                    }
-                }
-                ContentBlock::ToolResult(result) => {
-                    if let ToolOutput::Parts { parts } = &result.output {
-                        result.output = ToolOutput::Text {
-                            text: media_parts_text(parts, NotRequested).into(),
-                        };
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    broca_protocol::caller_message::CallerMessageRef(&exposed).serialize(serializer)
+    broca_protocol::caller_message::ReadMessageRef::new(message, false).serialize(serializer)
 }
 
 /// One message in a `session.read` page.
@@ -1439,264 +1393,81 @@ impl SessionReadMessage {
         })
     }
 
+    fn has_top_level_media(&self) -> bool {
+        self.message
+            .content
+            .iter()
+            .any(|part| matches!(part, broca_protocol::ContentBlock::Media(_)))
+    }
+
+    fn has_tool_media(&self) -> bool {
+        self.message.content.iter().any(|part| {
+            matches!(part, broca_protocol::ContentBlock::ToolResult(result)
+                if matches!(&result.output, broca_protocol::ToolOutput::Parts { parts }
+                    if parts.iter().any(|part| matches!(part, broca_protocol::ToolOutputPart::Media { .. }))))
+        })
+    }
+
+    fn apply_media(&mut self, media: broca_protocol::caller_message::ServedMedia) {
+        let served = broca_protocol::caller_message::served(&self.message, self.ordinal, media)
+            .expect("only descriptor reads have a structural budget");
+        self.described = Some(served.message);
+        self.digest = served.digest;
+        self.part_digests = served.part_digests;
+    }
+
     /// Expose stored media references only for a reader opting in to `media: "blocks"`.
-    /// Leave entries using only the legacy grammar on their byte-identical serializer.
     pub fn show_media_blocks(&mut self) {
         if self.has_media_grammar() {
-            self.described = Some(
-                serde_json::to_value(CallerMessage(&self.message, true))
-                    .expect("a stored message serializes"),
-            );
+            self.apply_media(broca_protocol::caller_message::ServedMedia::Blocks);
         }
     }
 
     pub fn show_media_blocks_with_identity(&mut self) {
-        self.show_media_blocks();
         if self.has_media_grammar() {
-            let inline = self.described.take().expect("blocks were serialized above");
-            self.identify_content(&inline);
-            self.described = Some(inline);
+            self.apply_media(broca_protocol::caller_message::ServedMedia::BlocksWithIdentity);
         }
     }
 
     /// Replace top-level media only. Tool-result text keeps its inline bytes and markers, as
-    /// a read without `tool_media: "refs"` serves them (see [`Self::show_media_refs_with_tool_media`]).
+    /// a read without `tool_media: "refs"` serves them.
     pub fn show_media_refs(&mut self) {
-        if !self
-            .message
-            .content
-            .iter()
-            .any(|part| matches!(part, broca_protocol::ContentBlock::Media(_)))
-        {
-            return;
+        if self.has_top_level_media() {
+            self.apply_media(broca_protocol::caller_message::ServedMedia::Refs {
+                tool_media: false,
+            });
         }
-        let stored = broca_protocol::caller_message::message_content_identity(&self.message).inline;
-        let mut served = serde_json::to_value(CallerMessage(&self.message, false))
-            .expect("a stored message serializes");
-        let stored_parts = stored["content"]
-            .as_array()
-            .expect("message content is an array");
-        let served_parts = served["content"]
-            .as_array_mut()
-            .expect("message content is an array");
-        // Tool-result media refs have no defined wire position. Keep their inline text
-        // and markers instead of introducing a multi-part tool-output shape.
-        for (index, part) in stored_parts.iter().enumerate() {
-            if part.get("type").and_then(serde_json::Value::as_str) == Some("media") {
-                served_parts[index] = serde_json::to_value(media_reference(
-                    part,
-                    Some(broca_protocol::tags::part_key(
-                        self.ordinal.saturating_sub(1),
-                        index,
-                    )),
-                ))
-                .expect("a stored media reference serializes");
-            }
-        }
-        self.identify_content(&stored);
-        self.described = Some(served);
     }
 
-    /// [`Self::show_media_refs`] for a read with `tool_media: "refs"`: a tool result whose
-    /// stored output holds media keeps its structured `parts` output, each media part served as
-    /// the reference `media: "blocks"` serves, never its bytes. Everything outside those outputs,
-    /// the content identities included, is what `media_refs` serves without the opt-in, so a
-    /// message whose only media sits in tool results gets no identity it would otherwise lack.
+    /// Serve media-bearing tool results as structured parts with references on an opted-in read.
     pub fn show_media_refs_with_tool_media(&mut self) {
-        let results: Vec<usize> = self
-            .message
-            .content
-            .iter()
-            .enumerate()
-            .filter(|(_, part)| match part {
-                broca_protocol::ContentBlock::ToolResult(result) => match &result.output {
-                    broca_protocol::ToolOutput::Parts { parts } => parts
-                        .iter()
-                        .any(|part| matches!(part, broca_protocol::ToolOutputPart::Media { .. })),
-                    _ => false,
-                },
-                _ => false,
-            })
-            .map(|(index, _)| index)
-            .collect();
-        self.show_media_refs();
-        if results.is_empty() {
-            return;
+        if self.has_top_level_media() || self.has_tool_media() {
+            self.apply_media(broca_protocol::caller_message::ServedMedia::Refs {
+                tool_media: true,
+            });
         }
-        let blocks = serde_json::to_value(CallerMessage(&self.message, true))
-            .expect("a stored message serializes");
-        let mut served = match self.described.take() {
-            Some(served) => served,
-            None => serde_json::to_value(CallerMessage(&self.message, false))
-                .expect("a stored message serializes"),
-        };
-        for index in results {
-            served["content"][index] = blocks["content"][index].clone();
-        }
-        self.described = Some(served);
     }
 
-    fn identify_content(&mut self, inline: &serde_json::Value) {
-        use cortexkit_role_llm_runner::read::descriptors::PartDigest;
-        self.digest = Some(cortexkit_role_llm_runner::content_digest::content_digest(
-            inline,
-        ));
-        self.part_digests = Some(
-            inline
-                .get("content")
-                .and_then(serde_json::Value::as_array)
-                .into_iter()
-                .flatten()
-                .enumerate()
-                .map(|(index, part)| {
-                    PartDigest::new(
-                        broca_protocol::tags::part_key(self.ordinal.saturating_sub(1), index),
-                        part,
-                    )
-                })
-                .collect(),
-        );
-    }
-
-    /// Serve this entry as a descriptors read does (llm-runner §4.2): its content identities
-    /// before media markers or refs, and large payloads replaced by refs in place, largest first
-    /// past the fixed per-message budget. Selection depends only on this message, so every
-    /// read of it on one lineage gives the same bytes. `Err` when the message's structure alone
-    /// exceeds the budget, which a descriptors read refuses `reply_too_large`.
+    /// Serve this entry with content identities and large payloads replaced by references. `Err`
+    /// when its non-payload structure exceeds the budget, which the read refuses as
+    /// `reply_too_large`.
     pub fn describe(&mut self) -> Result<(), u64> {
-        use cortexkit_role_llm_runner::read::descriptors::{
-            describe, Payload, Reference, DESCRIPTOR_MESSAGE_MAX,
-        };
         self.described = None;
-        // `message_content_identity` is also what each compaction notice to the compaction
-        // provider anchors its `through_digest` on, so a notice's digest and this read's digest
-        // always agree. Part digests come from the same bytes.
-        let inline = broca_protocol::caller_message::message_content_identity(&self.message).inline;
-        self.identify_content(&inline);
-        let parts = inline
-            .get("content")
-            .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut payloads = Vec::new();
-        for (index, part) in parts.iter().enumerate() {
-            let at = |field: &str| format!("/content/{index}/{field}");
-            let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
-            match part.get("type").and_then(serde_json::Value::as_str) {
-                Some("media") => payloads.push((
-                    format!("/content/{index}"),
-                    media_reference(
-                        part,
-                        Some(broca_protocol::tags::part_key(
-                            self.ordinal.saturating_sub(1),
-                            index,
-                        )),
-                    ),
-                )),
-                Some("text") => {
-                    if let Some(text) = text(&part["text"]) {
-                        payloads.push((at("text"), Reference::text(None, &text)));
-                    }
-                }
-                Some("reasoning") => {
-                    if let Some(text) = text(&part["text"]) {
-                        payloads.push((at("text"), Reference::reasoning(None, text.as_bytes())));
-                    }
-                }
-                Some("redacted_reasoning") => {
-                    if let Some(data) = text(&part["data"]) {
-                        payloads.push((at("data"), Reference::reasoning(None, data.as_bytes())));
-                    }
-                }
-                Some("tool_call") => {
-                    let name = part["tool_name"].as_str().unwrap_or_default();
-                    let bytes = serde_json::to_vec(&part["input"]).expect("JSON");
-                    payloads.push((at("input"), Reference::arguments(None, name, &bytes)));
-                }
-                Some("tool_result") => {
-                    let output = &part["output"];
-                    for field in ["text", "message", "reason"] {
-                        if let Some(text) = text(&output[field]) {
-                            payloads.push((
-                                at(&format!("output/{field}")),
-                                Reference::text(None, &text),
-                            ));
-                        }
-                    }
-                    if let Some(value) = output.get("value") {
-                        let encoded = serde_json::to_string(value).expect("JSON");
-                        payloads.push((at("output/value"), Reference::text(None, &encoded)));
-                    }
-                    if let Some(parts) = output.get("parts").and_then(serde_json::Value::as_array) {
-                        for (j, part) in parts.iter().enumerate() {
-                            if let Some(text) = text(&part["text"]) {
-                                payloads.push((
-                                    at(&format!("output/parts/{j}/text")),
-                                    Reference::text(None, &text),
-                                ));
-                            }
-                            if let Some(media) = part.get("media") {
-                                payloads.push((
-                                    at(&format!("output/parts/{j}/media")),
-                                    media_reference(media, None),
-                                ));
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        let payloads: Vec<Payload> = payloads
-            .into_iter()
-            .map(|(pointer, reference)| Payload {
-                pointer,
-                required: matches!(reference, Reference::MediaRef { .. }),
-                reference,
-            })
-            .collect();
-        // The budget is the fixed per-message bound less this entry's envelope, measured with
-        // the message itself left out.
-        let envelope = serialized_json_len(&*self)
-            .saturating_sub(serialized_json_len(&CallerMessage(&self.message, false)));
-        let budget = DESCRIPTOR_MESSAGE_MAX.saturating_sub(envelope);
-        match describe(&inline, &payloads, budget) {
-            Ok(described) => {
-                if described != inline || self.has_media_grammar() {
-                    self.described = Some(described);
-                }
-                Ok(())
-            }
-            Err(_) => Err(self.ordinal),
-        }
-    }
-}
+        let identified =
+            broca_protocol::caller_message::Identified::of(&self.message, self.ordinal);
+        self.digest = Some(identified.digest.clone());
+        self.part_digests = Some(identified.part_digests.clone());
 
-/// A message as callers read it, for serializing outside a read entry.
-struct CallerMessage<'a>(&'a broca_protocol::Message, bool);
-
-impl Serialize for CallerMessage<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_read_message(self.0, self.1, serializer)
-    }
-}
-
-fn media_reference(
-    value: &serde_json::Value,
-    part: Option<String>,
-) -> cortexkit_role_llm_runner::read::descriptors::Reference {
-    let mut value = value.clone();
-    value.as_object_mut().expect("media object").remove("type");
-    let media: broca_protocol::MediaRef =
-        serde_json::from_value(value).expect("stored media has validated reference metadata");
-    cortexkit_role_llm_runner::read::descriptors::Reference::MediaRef {
-        part,
-        kind: media.kind.as_str().into(),
-        mime: media.mime,
-        byte_size: media.byte_size,
-        sha256: media.sha256,
-        width: media.width.map(u64::from),
-        height: media.height.map(u64::from),
+        // Measure everything around the message value only after adding the identities, exactly
+        // as the served row will carry them. This includes the message member's name and colon.
+        let envelope = serialized_json_len(&*self).saturating_sub(serialized_json_len(
+            &broca_protocol::caller_message::ReadMessageRef::new(&self.message, false),
+        ));
+        let served = identified.describe(envelope as u64)?.message;
+        // With neither a replacement nor media grammar, retain the borrowed message serializer.
+        self.described =
+            (served != identified.inline || self.has_media_grammar()).then_some(served);
+        Ok(())
     }
 }
 

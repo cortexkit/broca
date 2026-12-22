@@ -12,9 +12,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::backend::{BackendError, SessionAddr, SessionBackend};
 use crate::checkpoint::Checkpoint;
-use crate::codec::{Id128, Message as _};
+use crate::codec::{DecodeError, Id128, Message as _};
 use crate::directory::Pages;
-use crate::fold::conversation::Conversation;
+use crate::fold::conversation::{Conversation, SessionFacts};
+use crate::fold::operations::Operations;
 use crate::frame::{FrameHeader, FrameKey, FrameRead, FrameStream};
 use crate::head::Head;
 use crate::idindex::{self, IdKind, IndexPages, IndexRoot};
@@ -37,6 +38,15 @@ pub(super) struct Place<'a, B> {
     /// anything (see [`Kept`]).
     pub(super) kept: Option<&'a Kept>,
 }
+
+/// A place is only references, so it is copied like one.
+impl<B> Clone for Place<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B> Copy for Place<'_, B> {}
 
 /// What a [`StoredRecords`] keeps between its reads, so a reader that pages through a session,
 /// as a subscriber's catch-up does, reads the open log whole once and each sealed segment's
@@ -244,8 +254,8 @@ impl<B: SessionBackend> Place<'_, B> {
         let mut records = Vec::new();
         while let Some(batch) = reader.next_batch()? {
             if checkpoint.is_none() {
-                let start =
-                    Checkpoint::decode(reader.checkpoint()).map_err(SessionError::Checkpoint)?;
+                let start = decode_checkpoint(self.head, reader.checkpoint())
+                    .map_err(SessionError::Checkpoint)?;
                 wanted = want.take().and_then(|want| want(&start));
                 checkpoint = Some(start);
             }
@@ -280,7 +290,9 @@ impl<B: SessionBackend> Place<'_, B> {
         let checkpoint = match checkpoint {
             Some(checkpoint) => checkpoint,
             // A log of only its checkpoint: no batch handed it on.
-            None => Checkpoint::decode(&read.checkpoint).map_err(SessionError::Checkpoint)?,
+            None => {
+                decode_checkpoint(self.head, &read.checkpoint).map_err(SessionError::Checkpoint)?
+            }
         };
         let map = OpenMap {
             checkpoint,
@@ -393,7 +405,7 @@ impl<B: SessionBackend> Place<'_, B> {
 
     /// The layout of sealed segment `object` (see [`read_layout`]), from those the place keeps
     /// when it keeps one. A missing segment is damage: the directory names it.
-    async fn layout(
+    pub(super) async fn layout(
         &self,
         object: &str,
         key: &FrameKey,
@@ -533,7 +545,8 @@ impl<B: SessionBackend> Place<'_, B> {
                 .log_start
                 .as_ref()
                 .ok_or(SessionError::CheckpointLost)?;
-            let checkpoint = Checkpoint::decode(&start.0).map_err(SessionError::Checkpoint)?;
+            let checkpoint =
+                decode_checkpoint(self.head, &start.0).map_err(SessionError::Checkpoint)?;
             if checkpoint.covers_through < seq {
                 return Ok(checkpoint);
             }
@@ -707,13 +720,61 @@ pub(super) async fn read_block<B: SessionBackend>(
         .map_err(SessionError::Segment)
 }
 
+/// The conversation the session's first log starts from: no message, with the count of placed
+/// messages at the one before the session's first. That count only gives the first message its
+/// ordinal; for an archive that starts above 1 it names no message the session could read.
+pub(super) fn starting_conversation(head: &Head) -> Conversation {
+    let mut conversation = Conversation::new(head.appends_in_conversation.unwrap_or(false));
+    conversation.placed = head.first_ordinal() - 1;
+    conversation.session = session_facts(head, conversation.placed > 0, &starting_operations(head));
+    conversation
+}
+
+/// The checkpoint in `body` of a log of `head`'s session, ready to fold the log's records from:
+/// every fold of a stored log starts from one read here, so none misses what the checkpoint
+/// itself doesn't say of the session.
+pub(super) fn decode_checkpoint(head: &Head, body: &[u8]) -> Result<Checkpoint, DecodeError> {
+    let mut checkpoint = Checkpoint::decode(body)?;
+    let placed = checkpoint.conversation.placed > 0;
+    checkpoint.conversation.session = session_facts(head, placed, &checkpoint.operational);
+    Ok(checkpoint)
+}
+
+/// The operational state the session's first log starts from: empty, but for the part numbers
+/// the messages before an archive's first one took.
+pub(super) fn starting_operations(head: &Head) -> Operations {
+    Operations {
+        tag_high_water: head.start.map_or(0, |start| start.tag_before),
+        ..Operations::default()
+    }
+}
+
+/// What a fold of `head`'s session has to know of it, when its log starts from `operations`, and
+/// `placed` says whether the session holds a message by then.
+///
+/// A session that wasn't created as an archive is one after it sealed an import's end, which
+/// always leaves a part number mark. Otherwise only an enrollment or a revert sets that mark, and
+/// both are told apart here: an enrollment is kept, and a revert moves the history version. So an
+/// archive of this second kind stops being one at a revert.
+pub(super) fn session_facts(head: &Head, placed: bool, operations: &Operations) -> SessionFacts {
+    let sealed_an_import = placed
+        && operations.imported_ids.is_some()
+        && operations.tag_high_water > 0
+        && operations.enrolled.is_none()
+        && head.history_version.max(operations.history_version) == 0;
+    SessionFacts {
+        archive: head.start.is_some() || sealed_an_import,
+        imported_displays: head.takes_imported_displays(),
+    }
+}
+
 /// The checkpoint the session's first log starts from: empty state.
 pub(super) fn first_log_checkpoint(head: &Head) -> Checkpoint {
     Checkpoint {
         covers_through: 0,
         next_seq: 1,
-        conversation: Conversation::new(head.appends_in_conversation.unwrap_or(false)),
-        operational: Default::default(),
+        conversation: starting_conversation(head),
+        operational: starting_operations(head),
         transcript_base: None,
         ledger_base: None,
         activity_ms: None,

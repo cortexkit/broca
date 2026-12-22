@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::backend::{BackendError, SessionAddr, SessionBackend};
 use crate::checkpoint::Checkpoint;
-use crate::codec::{Id128, Message as _};
+use crate::codec::Id128;
 use crate::directory::Pages;
 use crate::fold::operations::{Operations, Run};
 use crate::head::{self, Head, Residence, SessionTriple};
@@ -334,11 +334,12 @@ impl<B: SessionBackend> StoredLedger<B> {
             .as_ref()
             .expect("pinned open log")
             .synced_len;
-        read_ledger(&bytes, &key, &bind, synced_len, replay, project)
+        read_ledger(&self.head, &bytes, &key, &bind, synced_len, replay, project)
     }
 }
 
 fn read_ledger(
+    head: &Head,
     bytes: &[u8],
     key: &crate::frame::FrameKey,
     bind: &[u8],
@@ -353,7 +354,7 @@ fn read_ledger(
     let mut attempts = AttemptTail::default();
     while let Some(batch) = reader.next_batch()? {
         if replay && checkpoint.is_none() && failure.is_none() {
-            match Checkpoint::decode(reader.checkpoint()) {
+            match super::stored::decode_checkpoint(head, reader.checkpoint()) {
                 Ok(state) => {
                     attempts = AttemptTail::new(state.next_seq);
                     checkpoint = Some(Box::new(state));
@@ -418,7 +419,8 @@ fn read_ledger(
     let state = match checkpoint {
         Some(state) => state,
         None => {
-            let state = Checkpoint::decode(&read.checkpoint).map_err(SessionError::Checkpoint)?;
+            let state = super::stored::decode_checkpoint(head, &read.checkpoint)
+                .map_err(SessionError::Checkpoint)?;
             attempts = AttemptTail::new(state.next_seq);
             Box::new(state)
         }

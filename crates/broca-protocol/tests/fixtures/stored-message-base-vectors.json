@@ -1,0 +1,2237 @@
+{
+  "descriptor_border": {
+    "data_bytes": 3145384,
+    "envelope_bytes": 239
+  },
+  "messages": [
+    {
+      "message": {
+        "content": [
+          {
+            "text": "plain",
+            "type": "text"
+          },
+          {
+            "provider_state": {
+              "data": "opaque",
+              "format": "open_ai_responses"
+            },
+            "text": "stateful",
+            "type": "text_with_state"
+          }
+        ],
+        "role": "assistant"
+      },
+      "name": "text",
+      "row": {
+        "limited": {
+          "parts": [
+            {
+              "part": "m3#0",
+              "text": "plain",
+              "type": "text"
+            },
+            {
+              "part": "m3#1",
+              "text": "stateful",
+              "type": "text"
+            }
+          ],
+          "role": "assistant",
+          "text": "plainstateful"
+        },
+        "unlimited": {
+          "parts": [
+            {
+              "part": "m3#0",
+              "text": "plain",
+              "type": "text"
+            },
+            {
+              "part": "m3#1",
+              "text": "stateful",
+              "type": "text"
+            }
+          ],
+          "role": "assistant",
+          "text": "plainstateful"
+        }
+      },
+      "served": {
+        "blocks": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "text": "plain",
+                "type": "text"
+              },
+              {
+                "text": "stateful",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "blocks_with_identity": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "text": "plain",
+                "type": "text"
+              },
+              {
+                "text": "stateful",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "descriptors": {
+          "digest": "59df24e138a399cbaae63cb8c91559237f9c62d27e96466f3022a5978e7435c5",
+          "message": {
+            "content": [
+              {
+                "text": "plain",
+                "type": "text"
+              },
+              {
+                "text": "stateful",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": [
+            {
+              "digest": "4ef0008a57e4544082180245141326584caa8c0855dffde1a56a8404a75b181c",
+              "part": "m3#0"
+            },
+            {
+              "digest": "4d3cf93aa856333fbca06f6143dcd7b07400464251961038e84bd02099dd34f0",
+              "part": "m3#1"
+            }
+          ]
+        },
+        "inline": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "text": "plain",
+                "type": "text"
+              },
+              {
+                "text": "stateful",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "refs": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "text": "plain",
+                "type": "text"
+              },
+              {
+                "text": "stateful",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "refs_with_tool_media": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "text": "plain",
+                "type": "text"
+              },
+              {
+                "text": "stateful",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        }
+      }
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "signature": "signed",
+            "text": "thinking",
+            "type": "reasoning"
+          }
+        ],
+        "role": "assistant"
+      },
+      "name": "reasoning",
+      "row": {
+        "limited": {
+          "parts": [
+            {
+              "part": "m3#0",
+              "text": "thinking",
+              "type": "reasoning"
+            }
+          ],
+          "role": "assistant",
+          "text": ""
+        },
+        "unlimited": {
+          "parts": [
+            {
+              "part": "m3#0",
+              "text": "thinking",
+              "type": "reasoning"
+            }
+          ],
+          "role": "assistant",
+          "text": ""
+        }
+      },
+      "served": {
+        "blocks": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "signature": "signed",
+                "text": "thinking",
+                "type": "reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "blocks_with_identity": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "signature": "signed",
+                "text": "thinking",
+                "type": "reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "descriptors": {
+          "digest": "d3e080ee578013f619ad2b723070c9098da9473796484018ce391ef2f337e307",
+          "message": {
+            "content": [
+              {
+                "signature": "signed",
+                "text": "thinking",
+                "type": "reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": [
+            {
+              "digest": "2cec674404c9336de92fac0da7f7b6c83e18f45b3a2fc2e55dff20d221ddde63",
+              "part": "m3#0"
+            }
+          ]
+        },
+        "inline": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "signature": "signed",
+                "text": "thinking",
+                "type": "reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "refs": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "signature": "signed",
+                "text": "thinking",
+                "type": "reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "refs_with_tool_media": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "signature": "signed",
+                "text": "thinking",
+                "type": "reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        }
+      }
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "data": "{\"encrypted_content\":\"opaque\",\"id\":\"rs\",\"summary\":[{\"text\":\"Weighing it.\",\"type\":\"summary_text\"}],\"type\":\"reasoning\"}",
+            "provider_format": "open_ai_responses",
+            "type": "redacted_reasoning"
+          }
+        ],
+        "role": "assistant"
+      },
+      "name": "redacted_reasoning_with_summary",
+      "row": {
+        "limited": {
+          "parts": [
+            {
+              "part": "m3#0",
+              "text": "Weighing it.",
+              "type": "reasoning"
+            }
+          ],
+          "role": "assistant",
+          "text": ""
+        },
+        "unlimited": {
+          "parts": [
+            {
+              "part": "m3#0",
+              "text": "Weighing it.",
+              "type": "reasoning"
+            }
+          ],
+          "role": "assistant",
+          "text": ""
+        }
+      },
+      "served": {
+        "blocks": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "data": "{\"encrypted_content\":\"opaque\",\"id\":\"rs\",\"summary\":[{\"text\":\"Weighing it.\",\"type\":\"summary_text\"}],\"type\":\"reasoning\"}",
+                "provider_format": "open_ai_responses",
+                "type": "redacted_reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "blocks_with_identity": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "data": "{\"encrypted_content\":\"opaque\",\"id\":\"rs\",\"summary\":[{\"text\":\"Weighing it.\",\"type\":\"summary_text\"}],\"type\":\"reasoning\"}",
+                "provider_format": "open_ai_responses",
+                "type": "redacted_reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "descriptors": {
+          "digest": "7f82a09f1d39e97f401997386766b77c6e9c9e57f376696981dd6cc6734b2100",
+          "message": {
+            "content": [
+              {
+                "data": "{\"encrypted_content\":\"opaque\",\"id\":\"rs\",\"summary\":[{\"text\":\"Weighing it.\",\"type\":\"summary_text\"}],\"type\":\"reasoning\"}",
+                "provider_format": "open_ai_responses",
+                "type": "redacted_reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": [
+            {
+              "digest": "cb42f194a8411dd86ced43e05cc5eaa9847f8d0416fac1f11296e45848afe5a0",
+              "part": "m3#0"
+            }
+          ]
+        },
+        "inline": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "data": "{\"encrypted_content\":\"opaque\",\"id\":\"rs\",\"summary\":[{\"text\":\"Weighing it.\",\"type\":\"summary_text\"}],\"type\":\"reasoning\"}",
+                "provider_format": "open_ai_responses",
+                "type": "redacted_reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "refs": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "data": "{\"encrypted_content\":\"opaque\",\"id\":\"rs\",\"summary\":[{\"text\":\"Weighing it.\",\"type\":\"summary_text\"}],\"type\":\"reasoning\"}",
+                "provider_format": "open_ai_responses",
+                "type": "redacted_reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "refs_with_tool_media": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "data": "{\"encrypted_content\":\"opaque\",\"id\":\"rs\",\"summary\":[{\"text\":\"Weighing it.\",\"type\":\"summary_text\"}],\"type\":\"reasoning\"}",
+                "provider_format": "open_ai_responses",
+                "type": "redacted_reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        }
+      }
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "data": "{\"encrypted_content\":\"opaque\",\"id\":\"rs\",\"summary\":[],\"type\":\"reasoning\"}",
+            "provider_format": "open_ai_responses",
+            "type": "redacted_reasoning"
+          }
+        ],
+        "role": "assistant"
+      },
+      "name": "redacted_reasoning_without_summary",
+      "row": {
+        "limited": {
+          "parts": [
+            {
+              "kind": "redacted_reasoning",
+              "part": "m3#0",
+              "type": "other"
+            }
+          ],
+          "role": "assistant",
+          "text": ""
+        },
+        "unlimited": {
+          "parts": [
+            {
+              "kind": "redacted_reasoning",
+              "part": "m3#0",
+              "type": "other"
+            }
+          ],
+          "role": "assistant",
+          "text": ""
+        }
+      },
+      "served": {
+        "blocks": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "data": "{\"encrypted_content\":\"opaque\",\"id\":\"rs\",\"summary\":[],\"type\":\"reasoning\"}",
+                "provider_format": "open_ai_responses",
+                "type": "redacted_reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "blocks_with_identity": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "data": "{\"encrypted_content\":\"opaque\",\"id\":\"rs\",\"summary\":[],\"type\":\"reasoning\"}",
+                "provider_format": "open_ai_responses",
+                "type": "redacted_reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "descriptors": {
+          "digest": "90982826e5dcd38bc9f62366939bc141870542121241a9fbf0ad37181824bf3b",
+          "message": {
+            "content": [
+              {
+                "data": "{\"encrypted_content\":\"opaque\",\"id\":\"rs\",\"summary\":[],\"type\":\"reasoning\"}",
+                "provider_format": "open_ai_responses",
+                "type": "redacted_reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": [
+            {
+              "digest": "db1632d4f1259b259ba2c68fe479a68f220c6fb46d97cd6e50bf39bcd1d39344",
+              "part": "m3#0"
+            }
+          ]
+        },
+        "inline": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "data": "{\"encrypted_content\":\"opaque\",\"id\":\"rs\",\"summary\":[],\"type\":\"reasoning\"}",
+                "provider_format": "open_ai_responses",
+                "type": "redacted_reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "refs": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "data": "{\"encrypted_content\":\"opaque\",\"id\":\"rs\",\"summary\":[],\"type\":\"reasoning\"}",
+                "provider_format": "open_ai_responses",
+                "type": "redacted_reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "refs_with_tool_media": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "data": "{\"encrypted_content\":\"opaque\",\"id\":\"rs\",\"summary\":[],\"type\":\"reasoning\"}",
+                "provider_format": "open_ai_responses",
+                "type": "redacted_reasoning"
+              }
+            ],
+            "role": "assistant"
+          },
+          "part_digests": null
+        }
+      }
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "input": {
+              "text": "éééé"
+            },
+            "thought_signature": "thought",
+            "tool_call_id": "call",
+            "tool_name": "work",
+            "type": "tool_call"
+          }
+        ],
+        "origin": {
+          "model_id": "model",
+          "provider_module_id": "mock"
+        },
+        "role": "assistant"
+      },
+      "name": "tool_call",
+      "row": {
+        "limited": {
+          "model": "mock/model",
+          "parts": [
+            {
+              "arguments": "{\"text\":\"",
+              "arguments_truncated": true,
+              "name": "work",
+              "part": "m3#0",
+              "tool_call_id": "call",
+              "type": "tool_call"
+            }
+          ],
+          "role": "assistant",
+          "text": ""
+        },
+        "unlimited": {
+          "model": "mock/model",
+          "parts": [
+            {
+              "arguments": "{\"text\":\"éééé\"}",
+              "name": "work",
+              "part": "m3#0",
+              "tool_call_id": "call",
+              "type": "tool_call"
+            }
+          ],
+          "role": "assistant",
+          "text": ""
+        }
+      },
+      "served": {
+        "blocks": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "input": {
+                  "text": "éééé"
+                },
+                "thought_signature": "thought",
+                "tool_call_id": "call",
+                "tool_name": "work",
+                "type": "tool_call"
+              }
+            ],
+            "origin": {
+              "model_id": "model",
+              "provider_module_id": "mock"
+            },
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "blocks_with_identity": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "input": {
+                  "text": "éééé"
+                },
+                "thought_signature": "thought",
+                "tool_call_id": "call",
+                "tool_name": "work",
+                "type": "tool_call"
+              }
+            ],
+            "origin": {
+              "model_id": "model",
+              "provider_module_id": "mock"
+            },
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "descriptors": {
+          "digest": "625304c1bc0f7106c600abfed12342ccd5a0e35cbea6a432ed8b75e8fbc97e91",
+          "message": {
+            "content": [
+              {
+                "input": {
+                  "text": "éééé"
+                },
+                "thought_signature": "thought",
+                "tool_call_id": "call",
+                "tool_name": "work",
+                "type": "tool_call"
+              }
+            ],
+            "origin": {
+              "model_id": "model",
+              "provider_module_id": "mock"
+            },
+            "role": "assistant"
+          },
+          "part_digests": [
+            {
+              "digest": "28a7699d4d9c2666a2c7f6300766078b1964883c41c712f3e61c6d05203d8979",
+              "part": "m3#0"
+            }
+          ]
+        },
+        "inline": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "input": {
+                  "text": "éééé"
+                },
+                "thought_signature": "thought",
+                "tool_call_id": "call",
+                "tool_name": "work",
+                "type": "tool_call"
+              }
+            ],
+            "origin": {
+              "model_id": "model",
+              "provider_module_id": "mock"
+            },
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "refs": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "input": {
+                  "text": "éééé"
+                },
+                "thought_signature": "thought",
+                "tool_call_id": "call",
+                "tool_name": "work",
+                "type": "tool_call"
+              }
+            ],
+            "origin": {
+              "model_id": "model",
+              "provider_module_id": "mock"
+            },
+            "role": "assistant"
+          },
+          "part_digests": null
+        },
+        "refs_with_tool_media": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "input": {
+                  "text": "éééé"
+                },
+                "thought_signature": "thought",
+                "tool_call_id": "call",
+                "tool_name": "work",
+                "type": "tool_call"
+              }
+            ],
+            "origin": {
+              "model_id": "model",
+              "provider_module_id": "mock"
+            },
+            "role": "assistant"
+          },
+          "part_digests": null
+        }
+      }
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "is_error": false,
+            "output": {
+              "kind": "text",
+              "text": "result éééé"
+            },
+            "tool_call_id": "call",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool"
+      },
+      "name": "tool_result_text",
+      "row": {
+        "limited": {
+          "parts": [
+            {
+              "content": "result é",
+              "part": "m3#0",
+              "tool_call_id": "call",
+              "truncated": true,
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        },
+        "unlimited": {
+          "parts": [
+            {
+              "content": "result éééé",
+              "part": "m3#0",
+              "tool_call_id": "call",
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        }
+      },
+      "served": {
+        "blocks": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "result éééé"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "blocks_with_identity": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "result éééé"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "descriptors": {
+          "digest": "c02285d69b50158fc173a0b44bcd84061da0dfb92cbad81b875983a6b87dbc2b",
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "result éééé"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": [
+            {
+              "digest": "2a2787ca279add48f61262032098678b8e105092ad27fb0ed5d975e738954a61",
+              "part": "m3#0"
+            }
+          ]
+        },
+        "inline": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "result éééé"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "refs": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "result éééé"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "refs_with_tool_media": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "result éééé"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        }
+      }
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "is_error": false,
+            "output": {
+              "kind": "json",
+              "value": {
+                "answer": 42
+              }
+            },
+            "tool_call_id": "call",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool"
+      },
+      "name": "tool_result_json",
+      "row": {
+        "limited": {
+          "parts": [
+            {
+              "content": "{\"answer\":",
+              "part": "m3#0",
+              "tool_call_id": "call",
+              "truncated": true,
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        },
+        "unlimited": {
+          "parts": [
+            {
+              "content": "{\"answer\":42}",
+              "part": "m3#0",
+              "tool_call_id": "call",
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        }
+      },
+      "served": {
+        "blocks": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "json",
+                  "value": {
+                    "answer": 42
+                  }
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "blocks_with_identity": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "json",
+                  "value": {
+                    "answer": 42
+                  }
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "descriptors": {
+          "digest": "78d71c3b2c2dd0161163dcf02761e5780f974238ee02e763d4eecfbe3d1dabde",
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "json",
+                  "value": {
+                    "answer": 42
+                  }
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": [
+            {
+              "digest": "a9a6deecdc093a93720ccc04cab0a6ba6308eb8490cda2eebae40cc7b4229634",
+              "part": "m3#0"
+            }
+          ]
+        },
+        "inline": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "json",
+                  "value": {
+                    "answer": 42
+                  }
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "refs": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "json",
+                  "value": {
+                    "answer": 42
+                  }
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "refs_with_tool_media": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "json",
+                  "value": {
+                    "answer": 42
+                  }
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        }
+      }
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "is_error": true,
+            "output": {
+              "kind": "denied",
+              "reason": "not allowed"
+            },
+            "tool_call_id": "call",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool"
+      },
+      "name": "tool_result_denied",
+      "row": {
+        "limited": {
+          "parts": [
+            {
+              "content": "not allowed",
+              "is_error": true,
+              "part": "m3#0",
+              "tool_call_id": "call",
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        },
+        "unlimited": {
+          "parts": [
+            {
+              "content": "not allowed",
+              "is_error": true,
+              "part": "m3#0",
+              "tool_call_id": "call",
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        }
+      },
+      "served": {
+        "blocks": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": true,
+                "output": {
+                  "kind": "denied",
+                  "reason": "not allowed"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "blocks_with_identity": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": true,
+                "output": {
+                  "kind": "denied",
+                  "reason": "not allowed"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "descriptors": {
+          "digest": "2bdf47cb145662c92af4796d48f53f6c012f18152efd4c9b027f18ed69ebde6e",
+          "message": {
+            "content": [
+              {
+                "is_error": true,
+                "output": {
+                  "kind": "denied",
+                  "reason": "not allowed"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": [
+            {
+              "digest": "a0b7d32d7803a95c989e55234e51f1072f97f645b4be67f8ad14cf3827828814",
+              "part": "m3#0"
+            }
+          ]
+        },
+        "inline": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": true,
+                "output": {
+                  "kind": "denied",
+                  "reason": "not allowed"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "refs": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": true,
+                "output": {
+                  "kind": "denied",
+                  "reason": "not allowed"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "refs_with_tool_media": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": true,
+                "output": {
+                  "kind": "denied",
+                  "reason": "not allowed"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        }
+      }
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "is_error": true,
+            "output": {
+              "code": "unavailable",
+              "detail": "offline",
+              "kind": "error",
+              "message": "failed",
+              "module": "tools",
+              "nothing_sent": true,
+              "retry": "later"
+            },
+            "tool_call_id": "call",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool"
+      },
+      "name": "tool_result_error",
+      "row": {
+        "limited": {
+          "parts": [
+            {
+              "content": "failed\nmodu",
+              "is_error": true,
+              "part": "m3#0",
+              "tool_call_id": "call",
+              "truncated": true,
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        },
+        "unlimited": {
+          "parts": [
+            {
+              "content": "failed\nmodule: tools\ncode: unavailable\ndetail: offline\nnothing was sent\nretry: later",
+              "is_error": true,
+              "part": "m3#0",
+              "tool_call_id": "call",
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        }
+      },
+      "served": {
+        "blocks": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": true,
+                "output": {
+                  "code": "unavailable",
+                  "detail": "offline",
+                  "kind": "error",
+                  "message": "failed",
+                  "module": "tools",
+                  "nothing_sent": true,
+                  "retry": "later"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "blocks_with_identity": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": true,
+                "output": {
+                  "code": "unavailable",
+                  "detail": "offline",
+                  "kind": "error",
+                  "message": "failed",
+                  "module": "tools",
+                  "nothing_sent": true,
+                  "retry": "later"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "descriptors": {
+          "digest": "01989f61d2eb19b86bf32e39db80db0921493b12dc94370b3332466b00699a2e",
+          "message": {
+            "content": [
+              {
+                "is_error": true,
+                "output": {
+                  "code": "unavailable",
+                  "detail": "offline",
+                  "kind": "error",
+                  "message": "failed",
+                  "module": "tools",
+                  "nothing_sent": true,
+                  "retry": "later"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": [
+            {
+              "digest": "e4b2bdec9324e8425f5b56e2fc81f501bdaa91dfc16cc439fa6ac5f594dec389",
+              "part": "m3#0"
+            }
+          ]
+        },
+        "inline": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": true,
+                "output": {
+                  "code": "unavailable",
+                  "detail": "offline",
+                  "kind": "error",
+                  "message": "failed",
+                  "module": "tools",
+                  "nothing_sent": true,
+                  "retry": "later"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "refs": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": true,
+                "output": {
+                  "code": "unavailable",
+                  "detail": "offline",
+                  "kind": "error",
+                  "message": "failed",
+                  "module": "tools",
+                  "nothing_sent": true,
+                  "retry": "later"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "refs_with_tool_media": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": true,
+                "output": {
+                  "code": "unavailable",
+                  "detail": "offline",
+                  "kind": "error",
+                  "message": "failed",
+                  "module": "tools",
+                  "nothing_sent": true,
+                  "retry": "later"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        }
+      }
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "byte_size": 69,
+            "height": 2,
+            "kind": "image",
+            "mime": "image/png",
+            "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+            "type": "media",
+            "width": 1
+          }
+        ],
+        "role": "user"
+      },
+      "name": "photo",
+      "row": {
+        "limited": {
+          "parts": [
+            {
+              "media": {
+                "byte_size": 69,
+                "height": 2,
+                "kind": "image",
+                "mime": "image/png",
+                "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                "type": "media_ref",
+                "width": 1
+              },
+              "part": "m3#0",
+              "type": "file"
+            }
+          ],
+          "role": "user",
+          "text": ""
+        },
+        "unlimited": {
+          "parts": [
+            {
+              "media": {
+                "byte_size": 69,
+                "height": 2,
+                "kind": "image",
+                "mime": "image/png",
+                "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                "type": "media_ref",
+                "width": 1
+              },
+              "part": "m3#0",
+              "type": "file"
+            }
+          ],
+          "role": "user",
+          "text": ""
+        }
+      },
+      "served": {
+        "blocks": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "byte_size": 69,
+                "height": 2,
+                "kind": "image",
+                "mime": "image/png",
+                "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                "type": "media",
+                "width": 1
+              }
+            ],
+            "role": "user"
+          },
+          "part_digests": null
+        },
+        "blocks_with_identity": {
+          "digest": "a92c3cc0f39cba79bf1eab84dbbce165ca34504fc69e053492dde129cfe4d495",
+          "message": {
+            "content": [
+              {
+                "byte_size": 69,
+                "height": 2,
+                "kind": "image",
+                "mime": "image/png",
+                "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                "type": "media",
+                "width": 1
+              }
+            ],
+            "role": "user"
+          },
+          "part_digests": [
+            {
+              "digest": "e0ebc74f49d637066e3cb453da7397a453da93940039ac70f169fbab111cc40c",
+              "part": "m3#0"
+            }
+          ]
+        },
+        "descriptors": {
+          "digest": "a92c3cc0f39cba79bf1eab84dbbce165ca34504fc69e053492dde129cfe4d495",
+          "message": {
+            "content": [
+              {
+                "byte_size": 69,
+                "height": 2,
+                "kind": "image",
+                "mime": "image/png",
+                "part": "m3#0",
+                "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                "type": "media_ref",
+                "width": 1
+              }
+            ],
+            "role": "user"
+          },
+          "part_digests": [
+            {
+              "digest": "e0ebc74f49d637066e3cb453da7397a453da93940039ac70f169fbab111cc40c",
+              "part": "m3#0"
+            }
+          ]
+        },
+        "inline": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "text": "[media not shown: kind=image mime=image/png bytes=69 sha256=b1ff9c8ea3a7 reason=not_requested]",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "part_digests": null
+        },
+        "refs": {
+          "digest": "a92c3cc0f39cba79bf1eab84dbbce165ca34504fc69e053492dde129cfe4d495",
+          "message": {
+            "content": [
+              {
+                "byte_size": 69,
+                "height": 2,
+                "kind": "image",
+                "mime": "image/png",
+                "part": "m3#0",
+                "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                "type": "media_ref",
+                "width": 1
+              }
+            ],
+            "role": "user"
+          },
+          "part_digests": [
+            {
+              "digest": "e0ebc74f49d637066e3cb453da7397a453da93940039ac70f169fbab111cc40c",
+              "part": "m3#0"
+            }
+          ]
+        },
+        "refs_with_tool_media": {
+          "digest": "a92c3cc0f39cba79bf1eab84dbbce165ca34504fc69e053492dde129cfe4d495",
+          "message": {
+            "content": [
+              {
+                "byte_size": 69,
+                "height": 2,
+                "kind": "image",
+                "mime": "image/png",
+                "part": "m3#0",
+                "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                "type": "media_ref",
+                "width": 1
+              }
+            ],
+            "role": "user"
+          },
+          "part_digests": [
+            {
+              "digest": "e0ebc74f49d637066e3cb453da7397a453da93940039ac70f169fbab111cc40c",
+              "part": "m3#0"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "is_error": false,
+            "output": {
+              "kind": "parts",
+              "parts": [
+                {
+                  "kind": "text",
+                  "text": "before éééé"
+                },
+                {
+                  "kind": "media",
+                  "media": {
+                    "byte_size": 69,
+                    "height": 2,
+                    "kind": "image",
+                    "mime": "image/png",
+                    "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                    "width": 1
+                  }
+                },
+                {
+                  "kind": "text",
+                  "text": "after"
+                }
+              ]
+            },
+            "tool_call_id": "call",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool"
+      },
+      "name": "tool_result_photo_and_text",
+      "row": {
+        "limited": {
+          "parts": [
+            {
+              "content": "before é",
+              "files": [
+                {
+                  "media": {
+                    "byte_size": 69,
+                    "height": 2,
+                    "kind": "image",
+                    "mime": "image/png",
+                    "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                    "type": "media_ref",
+                    "width": 1
+                  }
+                }
+              ],
+              "part": "m3#0",
+              "tool_call_id": "call",
+              "truncated": true,
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        },
+        "unlimited": {
+          "parts": [
+            {
+              "content": "before ééééafter",
+              "files": [
+                {
+                  "media": {
+                    "byte_size": 69,
+                    "height": 2,
+                    "kind": "image",
+                    "mime": "image/png",
+                    "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                    "type": "media_ref",
+                    "width": 1
+                  }
+                }
+              ],
+              "part": "m3#0",
+              "tool_call_id": "call",
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        }
+      },
+      "served": {
+        "blocks": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "parts",
+                  "parts": [
+                    {
+                      "kind": "text",
+                      "text": "before éééé"
+                    },
+                    {
+                      "kind": "media",
+                      "media": {
+                        "byte_size": 69,
+                        "height": 2,
+                        "kind": "image",
+                        "mime": "image/png",
+                        "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                        "width": 1
+                      }
+                    },
+                    {
+                      "kind": "text",
+                      "text": "after"
+                    }
+                  ]
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "blocks_with_identity": {
+          "digest": "4a616ae5914a7434022bd3da575036f64163bcc139a3cd2261de710830100604",
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "parts",
+                  "parts": [
+                    {
+                      "kind": "text",
+                      "text": "before éééé"
+                    },
+                    {
+                      "kind": "media",
+                      "media": {
+                        "byte_size": 69,
+                        "height": 2,
+                        "kind": "image",
+                        "mime": "image/png",
+                        "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                        "width": 1
+                      }
+                    },
+                    {
+                      "kind": "text",
+                      "text": "after"
+                    }
+                  ]
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": [
+            {
+              "digest": "ce66a756143c25f773a10f5f51d62e4139555e2cd730cd2544ce862cef18410b",
+              "part": "m3#0"
+            }
+          ]
+        },
+        "descriptors": {
+          "digest": "4a616ae5914a7434022bd3da575036f64163bcc139a3cd2261de710830100604",
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "parts",
+                  "parts": [
+                    {
+                      "kind": "text",
+                      "text": "before éééé"
+                    },
+                    {
+                      "kind": "media",
+                      "media": {
+                        "byte_size": 69,
+                        "height": 2,
+                        "kind": "image",
+                        "mime": "image/png",
+                        "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                        "type": "media_ref",
+                        "width": 1
+                      }
+                    },
+                    {
+                      "kind": "text",
+                      "text": "after"
+                    }
+                  ]
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": [
+            {
+              "digest": "ce66a756143c25f773a10f5f51d62e4139555e2cd730cd2544ce862cef18410b",
+              "part": "m3#0"
+            }
+          ]
+        },
+        "inline": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "before éééé\n[media not shown: kind=image mime=image/png bytes=69 sha256=b1ff9c8ea3a7 reason=not_requested]\nafter"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "refs": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "before éééé\n[media not shown: kind=image mime=image/png bytes=69 sha256=b1ff9c8ea3a7 reason=not_requested]\nafter"
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "refs_with_tool_media": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "parts",
+                  "parts": [
+                    {
+                      "kind": "text",
+                      "text": "before éééé"
+                    },
+                    {
+                      "kind": "media",
+                      "media": {
+                        "byte_size": 69,
+                        "height": 2,
+                        "kind": "image",
+                        "mime": "image/png",
+                        "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                        "width": 1
+                      }
+                    },
+                    {
+                      "kind": "text",
+                      "text": "after"
+                    }
+                  ]
+                },
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        }
+      }
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "cut": {
+              "bytes_omitted": 9,
+              "lines_omitted": 2
+            },
+            "is_error": false,
+            "output": {
+              "kind": "text",
+              "text": "kept éééé"
+            },
+            "provider_error_code": "cut",
+            "tool_call_id": "call",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool"
+      },
+      "name": "cut_tool_result",
+      "row": {
+        "limited": {
+          "parts": [
+            {
+              "content": "kept éé",
+              "cut": {
+                "bytes_omitted": 9,
+                "lines_omitted": 2
+              },
+              "part": "m3#0",
+              "tool_call_id": "call",
+              "truncated": true,
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        },
+        "unlimited": {
+          "parts": [
+            {
+              "content": "kept éééé",
+              "cut": {
+                "bytes_omitted": 9,
+                "lines_omitted": 2
+              },
+              "part": "m3#0",
+              "tool_call_id": "call",
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        }
+      },
+      "served": {
+        "blocks": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "cut": {
+                  "bytes_omitted": 9,
+                  "lines_omitted": 2
+                },
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "kept éééé"
+                },
+                "provider_error_code": "cut",
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "blocks_with_identity": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "cut": {
+                  "bytes_omitted": 9,
+                  "lines_omitted": 2
+                },
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "kept éééé"
+                },
+                "provider_error_code": "cut",
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "descriptors": {
+          "digest": "6a03457ec7d454069a7be138e439a14eec049d1fea4706fb9e97aae9cbbe3b72",
+          "message": {
+            "content": [
+              {
+                "cut": {
+                  "bytes_omitted": 9,
+                  "lines_omitted": 2
+                },
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "kept éééé"
+                },
+                "provider_error_code": "cut",
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": [
+            {
+              "digest": "1005db7d478578e2b4df4d379d74ac5f4ba474f4d21460bce2a6a68003989af1",
+              "part": "m3#0"
+            }
+          ]
+        },
+        "inline": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "cut": {
+                  "bytes_omitted": 9,
+                  "lines_omitted": 2
+                },
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "kept éééé"
+                },
+                "provider_error_code": "cut",
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "refs": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "cut": {
+                  "bytes_omitted": 9,
+                  "lines_omitted": 2
+                },
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "kept éééé"
+                },
+                "provider_error_code": "cut",
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        },
+        "refs_with_tool_media": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "cut": {
+                  "bytes_omitted": 9,
+                  "lines_omitted": 2
+                },
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "kept éééé"
+                },
+                "provider_error_code": "cut",
+                "tool_call_id": "call",
+                "type": "tool_result"
+              }
+            ],
+            "role": "tool"
+          },
+          "part_digests": null
+        }
+      }
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "text": "instructions",
+            "type": "text"
+          }
+        ],
+        "role": "system"
+      },
+      "name": "system",
+      "row": {
+        "limited": {
+          "parts": [
+            {
+              "part": "m3#0",
+              "text": "instructions",
+              "type": "text"
+            }
+          ],
+          "role": "system",
+          "text": "instructions"
+        },
+        "unlimited": {
+          "parts": [
+            {
+              "part": "m3#0",
+              "text": "instructions",
+              "type": "text"
+            }
+          ],
+          "role": "system",
+          "text": "instructions"
+        }
+      },
+      "served": {
+        "blocks": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "text": "instructions",
+                "type": "text"
+              }
+            ],
+            "role": "system"
+          },
+          "part_digests": null
+        },
+        "blocks_with_identity": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "text": "instructions",
+                "type": "text"
+              }
+            ],
+            "role": "system"
+          },
+          "part_digests": null
+        },
+        "descriptors": {
+          "digest": "2d0f818913c3fc44dbc2bfa795ee8d9d64ffc08030d25bb65b010bf89dccb4c0",
+          "message": {
+            "content": [
+              {
+                "text": "instructions",
+                "type": "text"
+              }
+            ],
+            "role": "system"
+          },
+          "part_digests": [
+            {
+              "digest": "56313d29e8ab54afdfcba8b52df46bea76868a549b24997c25147fe89f90c51d",
+              "part": "m3#0"
+            }
+          ]
+        },
+        "inline": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "text": "instructions",
+                "type": "text"
+              }
+            ],
+            "role": "system"
+          },
+          "part_digests": null
+        },
+        "refs": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "text": "instructions",
+                "type": "text"
+              }
+            ],
+            "role": "system"
+          },
+          "part_digests": null
+        },
+        "refs_with_tool_media": {
+          "digest": null,
+          "message": {
+            "content": [
+              {
+                "text": "instructions",
+                "type": "text"
+              }
+            ],
+            "role": "system"
+          },
+          "part_digests": null
+        }
+      }
+    }
+  ]
+}

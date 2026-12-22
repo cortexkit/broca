@@ -153,6 +153,7 @@ fn facts(ordinal: u64, mid: &str) -> Record {
         reasoning_summaries: Vec::new(),
         rich_ui: None,
         reply_method: None,
+        imported_display: None,
         notices: Vec::new(),
         runner_tag_base: None,
         legacy_view_seq: None,
