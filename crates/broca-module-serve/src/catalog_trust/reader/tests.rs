@@ -670,3 +670,85 @@ async fn failed_verified_b_preserves_the_saved_withdrawal_until_a_retry_lands() 
     let legacy = fixed(&disk_root, &clock, TrustObservation::Legacy);
     assert_eq!(legacy.check().await.decision, TrustDecision::Legacy);
 }
+
+/// A verified record that never reached the disk must not cost the saved withdrawal: "pending"
+/// takes its place, and only a verified record ends the hold.
+#[tokio::test]
+async fn pending_after_an_unsaved_verified_record_keeps_the_saved_withdrawal() {
+    let disk_root = root("trust-pending-after-unsaved-verified");
+    let clock = Clock::new();
+    let withdrawal = fixed(
+        &disk_root,
+        &clock,
+        TrustObservation::Record(record(CatalogTrustState::Withdrawn, ID_A)),
+    );
+    assert_eq!(withdrawal.check().await.decision, TrustDecision::Withdrawn);
+    drop(withdrawal);
+
+    let mut disk = DiskStore::new(disk_root.clone());
+    let (stall_b, b_staged, release_b) = stall();
+    disk.before_publish = Box::new(move |save| {
+        if matches!(&save.last_trust, LastTrust::Record(b) if b.id == ID_B
+            && b.state == CatalogTrustState::Verified)
+        {
+            stall_b()?;
+        }
+        Ok(())
+    });
+    let (r, next) = scripted(
+        disk,
+        &clock,
+        TrustObservation::Record(record(CatalogTrustState::Verified, ID_B)),
+    );
+    let mut check_b = Box::pin(r.check());
+    assert!(poll!(check_b.as_mut()).is_pending());
+    wait_for("verified B to stage", b_staged.notified(), String::new).await;
+    *next.lock().unwrap() =
+        TrustObservation::Record(record(CatalogTrustState::FirstReleasePending, ID_B));
+    clock.advance(1_000);
+    assert_eq!(r.check().await.decision, TrustDecision::Pending);
+    saved(&r).await;
+    assert!(held_on_disk(&disk_root));
+    release_b.send(()).unwrap();
+    wait_for_staged_files_to_be_removed(&disk_root).await;
+    assert!(held_on_disk(&disk_root));
+    *next.lock().unwrap() = TrustObservation::Legacy;
+    clock.advance(1_000);
+    assert_eq!(r.check().await.decision, TrustDecision::Withdrawn);
+}
+
+/// The clock never moves here, so an older read that ends after a refusal still ends in time.
+/// Only the order of the two observations can discard it.
+#[tokio::test]
+async fn an_older_read_that_ends_in_time_cannot_replace_a_refusal() {
+    let clock = Clock::new();
+    let disk_root = root("trust-older-read-in-time");
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let r = reader(DiskStore::new(disk_root.clone()), &clock, {
+        let (entered, release) = (entered.clone(), release.clone());
+        move |_| {
+            let (entered, release) = (entered.clone(), release.clone());
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                TrustObservation::Record(record(CatalogTrustState::Verified, ID_A))
+            }
+        }
+    });
+    let mut first = Box::pin(r.check());
+    assert!(poll!(first.as_mut()).is_pending());
+    wait_for("verified read A to start", entered.notified(), String::new).await;
+    r.note_withdrawal();
+    assert_eq!(first.await.decision, TrustDecision::Withdrawn);
+    release.notify_one();
+    // The read's task holds the source until it hands its result over.
+    wait_until("the older read to end", || {
+        ready(match Arc::strong_count(r.source.get().unwrap()) {
+            1 => Ok(()),
+            count => Err(format!("{count} holders")),
+        })
+    })
+    .await;
+    assert_eq!(r.check().await.decision, TrustDecision::Withdrawn);
+    assert!(held_on_disk(&disk_root));
+}
