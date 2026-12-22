@@ -244,14 +244,15 @@ async fn rebuild_registrations(
     Ok(registrations)
 }
 
-/// How long a call handed back for the person's steer keeps its session from moving. Nothing
-/// tells broca that a provider was uninstalled or dropped the result, and without a bound such a
-/// session could never move again. The provider contract keeps a settled result for the same 24
-/// hours (`CONTRACT.md` §7, "Retention").
+/// How long a call handed back because the person sent a message while it ran keeps its session
+/// from moving. Nothing tells broca that a provider was uninstalled or dropped the result, and
+/// without a bound such a session could never move again. The provider contract keeps a settled
+/// result for the same 24 hours (`CONTRACT.md` §7, "Retention").
 pub const HANDED_BACK_HOLDS_SESSION: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Whether a provider still owes `session` the final result of a call handed back for the
-/// person's steer: a background job whose result broca would write into the session as a notice.
+/// Whether a provider still owes `session` the final result of a call handed back because the
+/// person sent a message while it ran: a background job whose result broca would write into the
+/// session as a notice.
 ///
 /// The debt ends when the notice is in the session, which every terminal of the provider brings
 /// about, its own `expired` included, and when the intake retired the call's registration

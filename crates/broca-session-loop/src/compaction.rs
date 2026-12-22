@@ -62,8 +62,9 @@ pub struct Ctx {
 ///
 /// That run may have moved to another account after its start, so the account comes from
 /// `previous`, read before this run's start replaced it in the fold. Without it, as when this
-/// run is resumed after a restart, the account is unknown and the ride names no account change:
-/// one that didn't happen would have the provider rewrite a prompt whose cache still lives.
+/// run is resumed after a restart, the account is unknown and the compaction call names no
+/// account change: one that didn't happen would have the provider rewrite a prompt whose cache
+/// still lives.
 pub async fn earlier_context<W: Writer>(
     writer: &W,
     admission: &Admission,

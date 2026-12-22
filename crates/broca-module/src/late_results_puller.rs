@@ -1285,8 +1285,8 @@ enum Source {
 }
 
 impl Source {
-    /// Why the registration of the call `key` is over, if it is, and whether no withdrawal can
-    /// be owed for the call either, so its watch goes with it.
+    /// Why the registration of the call `key` is over, if it is, and whether broca can also stop
+    /// watching the call for a withdrawal it might still have to send to the provider.
     fn retirement(&self, key: &str) -> Option<(&'static str, bool)> {
         match self {
             Source::Stored(stored) => stored
