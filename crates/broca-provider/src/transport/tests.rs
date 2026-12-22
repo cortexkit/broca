@@ -77,6 +77,9 @@ mod gemini_errors {
     include!("../transport_gemini_error_tests.rs");
 }
 
+#[path = "../transport_gemini_finish_tests.rs"]
+mod gemini_finish;
+
 mod anthropic_stream_errors {
     include!("../transport_anthropic_stream_error_tests.rs");
 }

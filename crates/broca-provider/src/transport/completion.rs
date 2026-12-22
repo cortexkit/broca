@@ -94,6 +94,26 @@ pub(super) fn validate_attempt_completion(
         return Ok(completion);
     }
 
+    // A provider can report that it could not produce the reply, with usage for what did
+    // stream. Retry like any other missing completion, retaining the provider's diagnosis.
+    if let Some(code) = completion.iter().find_map(|event| match event {
+        NormalizedEvent::Control(ProviderControl::StepFinished {
+            finish_reason: broca_protocol::FinishReason::Error,
+            raw_finish_reason,
+            ..
+        }) => raw_finish_reason.as_deref(),
+        _ => None,
+    }) {
+        let mut error =
+            transport_error(&format!("provider could not complete its answer ({code})"));
+        error.class = ErrorClass::Transient;
+        error.provider_code = Some(code.to_owned());
+        return Err(AttemptFailure::transport(
+            error,
+            AttemptOutcome::EofBeforeCompletion,
+        ));
+    }
+
     let missing = match (has_message, has_finished) {
         (false, false) => "an assembled assistant message and Finished control",
         (false, true) => "an assembled assistant message",
