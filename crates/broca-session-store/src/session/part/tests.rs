@@ -9,9 +9,13 @@ use crate::keys::Cipher;
 
 mod archives;
 mod costs;
+mod cuts;
 mod enrolled;
 mod files;
 mod fixture;
+mod import_costs;
+mod media_bytes;
+mod numbering;
 mod refusals;
 
 cipher_tests!(

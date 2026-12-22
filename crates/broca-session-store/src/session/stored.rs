@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::backend::{BackendError, SessionAddr, SessionBackend};
 use crate::checkpoint::Checkpoint;
-use crate::codec::{DecodeError, Id128, Message as _};
+use crate::codec::{DecodeError, DecodeErrorKind, Id128, Message as _};
 use crate::directory::Pages;
-use crate::fold::conversation::{Conversation, SessionFacts};
+use crate::fold::conversation::{Conversation, HighMarks, SessionFacts};
 use crate::fold::operations::Operations;
 use crate::frame::{FrameHeader, FrameKey, FrameRead, FrameStream};
 use crate::head::Head;
@@ -726,6 +726,9 @@ pub(super) async fn read_block<B: SessionBackend>(
 pub(super) fn starting_conversation(head: &Head) -> Conversation {
     let mut conversation = Conversation::new(head.appends_in_conversation.unwrap_or(false));
     conversation.placed = head.first_ordinal() - 1;
+    conversation.high_marks = head
+        .start
+        .map(|start| HighMarks::before_the_first_row(start.tag_before));
     conversation.session = session_facts(head, conversation.placed > 0, &starting_operations(head));
     conversation
 }
@@ -735,6 +738,18 @@ pub(super) fn starting_conversation(head: &Head) -> Conversation {
 /// itself doesn't say of the session.
 pub(super) fn decode_checkpoint(head: &Head, body: &[u8]) -> Result<Checkpoint, DecodeError> {
     let mut checkpoint = Checkpoint::decode(body)?;
+    let kept = [
+        checkpoint.conversation.high_marks.is_some(),
+        checkpoint.operational.native_run.is_some(),
+    ];
+    if kept != [head.start.is_some(); 2] {
+        // Both are in every state of an archive, from its first log on, and in no other's. An
+        // import checked without them could give a part number twice.
+        return Err(DecodeError::new(
+            "Checkpoint",
+            DecodeErrorKind::BadValue("what an archive keeps for its next import"),
+        ));
+    }
     let placed = checkpoint.conversation.placed > 0;
     checkpoint.conversation.session = session_facts(head, placed, &checkpoint.operational);
     Ok(checkpoint)
@@ -745,6 +760,7 @@ pub(super) fn decode_checkpoint(head: &Head, body: &[u8]) -> Result<Checkpoint, 
 pub(super) fn starting_operations(head: &Head) -> Operations {
     Operations {
         tag_high_water: head.start.map_or(0, |start| start.tag_before),
+        native_run: head.start.map(|_| false),
         ..Operations::default()
     }
 }

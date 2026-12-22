@@ -37,7 +37,7 @@ use std::collections::BTreeSet;
 use crate::backend::SessionBackend;
 use crate::checkpoint::Checkpoint;
 use crate::codec::{hex, Id128, Message as _};
-use crate::directory::{DirEntry, Pages, FANOUT};
+use crate::directory::{Appended, DirEntry, Pages, FANOUT};
 use crate::fold::conversation::Conversation;
 use crate::fold::operations::Operations;
 use crate::head::{self, LastChange, OpenLog, PendingDeletion};
@@ -520,13 +520,6 @@ impl<B: SessionBackend> Session<B> {
         // checkpoint no longer names is deleted with the rest of what the change replaced.
         let (mut media, media_replaced) = self.media_for_seal(&name, intent_seq).await?;
 
-        let pages = Pages {
-            backend: &self.backend,
-            addr: &self.addr,
-            session: self.head.session_id,
-            key: &key,
-            fanout: FANOUT,
-        };
         let mut sealed = Sealed {
             change,
             transcript_records: transcript.len(),
@@ -549,44 +542,10 @@ impl<B: SessionBackend> Session<B> {
         }
         let mut transcript_dir = self.head.transcript_dir.clone();
         if !transcript.is_empty() {
-            let object = format!("{name}/t");
-            let (placed_before, placed_after) =
-                placed_counts(&checkpoint.conversation, &transcript).map_err(SessionError::Fold)?;
-            let ordinals =
-                (placed_after > placed_before[0]).then(|| (placed_before[0] + 1, placed_after));
-            let build = if self.head.start.is_some() {
-                segment::build_archive
-            } else {
-                segment::build
-            };
-            let bytes = build(
-                &key,
-                object.as_bytes(),
-                &transcript,
-                SegmentMeta {
-                    session_id: self.head.session_id,
-                    created_at_ms: now_ms,
-                    prefixes: Vec::new(),
-                    leading: Some(checkpoint.conversation.encode()),
-                    trailer: None,
-                    log_start: None,
-                    placed_before,
-                },
-            )
-            .map_err(SessionError::Segment)?;
-            sealed.transcript_bytes = bytes.len() as u64;
-            self.backend
-                .put_object(&self.addr, &object, &bytes, self.version)
+            let (bytes, appended) = self
+                .seal_transcript(&name, &checkpoint.conversation, &transcript, now_ms)
                 .await?;
-            let appended = pages
-                .append(
-                    transcript_dir.as_ref(),
-                    entry(object, &transcript, bytes.len(), now_ms, ordinals),
-                    &format!("{name}/dt"),
-                    self.version,
-                )
-                .await
-                .map_err(SessionError::Directory)?;
+            sealed.transcript_bytes = bytes;
             replaced.extend(appended.replaced);
             transcript_dir = Some(appended.root);
         }
@@ -727,6 +686,64 @@ impl<B: SessionBackend> Session<B> {
             cold_since_ms: None,
             media: Some(media),
         })
+    }
+
+    /// Seals `transcript`, records of an open log that started from `leading`, into one segment of
+    /// the change `name`, and adds it to the end of the transcript directory. Returns the
+    /// segment's size and the directory's new root.
+    pub(super) async fn seal_transcript(
+        &self,
+        name: &str,
+        leading: &Conversation,
+        transcript: &[(u64, Record)],
+        now_ms: u64,
+    ) -> Result<(u64, Appended), SessionError> {
+        let key = self.key.frame_key();
+        let object = format!("{name}/t");
+        let (placed_before, placed_after) =
+            placed_counts(leading, transcript).map_err(SessionError::Fold)?;
+        let ordinals =
+            (placed_after > placed_before[0]).then(|| (placed_before[0] + 1, placed_after));
+        let build = if self.head.start.is_some() {
+            segment::build_archive
+        } else {
+            segment::build
+        };
+        let bytes = build(
+            &key,
+            object.as_bytes(),
+            transcript,
+            SegmentMeta {
+                session_id: self.head.session_id,
+                created_at_ms: now_ms,
+                prefixes: Vec::new(),
+                leading: Some(leading.encode()),
+                trailer: None,
+                log_start: None,
+                placed_before,
+            },
+        )
+        .map_err(SessionError::Segment)?;
+        self.backend
+            .put_object(&self.addr, &object, &bytes, self.version)
+            .await?;
+        let pages = Pages {
+            backend: &self.backend,
+            addr: &self.addr,
+            session: self.head.session_id,
+            key: &key,
+            fanout: FANOUT,
+        };
+        let appended = pages
+            .append(
+                self.head.transcript_dir.as_ref(),
+                entry(object, transcript, bytes.len(), now_ms, ordinals),
+                &format!("{name}/dt"),
+                self.version,
+            )
+            .await
+            .map_err(SessionError::Directory)?;
+        Ok((bytes.len() as u64, appended))
     }
 
     /// Seals a change's ledger records into one ledger segment, with `settled` (the operational

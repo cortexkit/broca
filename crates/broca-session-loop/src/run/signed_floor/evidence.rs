@@ -79,6 +79,7 @@ impl FloorEvidence {
             | SessionError::ViewNotCarried
             | SessionError::EnrollmentNotCarried
             | SessionError::RevertRefused(_)
+            | SessionError::CutRefused(_)
             | SessionError::Media(_)
             | SessionError::NotInMemory
             | SessionError::NotHeld(_) => Self::Damage,

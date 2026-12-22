@@ -1473,6 +1473,7 @@ mod operations {
         refusal_round_started_at_ms,
         activity_watermark_ms,
         undelivered,
+        native_run,
     } runtime {
         pending_refusal_time,
     });

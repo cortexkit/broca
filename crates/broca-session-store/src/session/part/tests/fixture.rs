@@ -19,7 +19,7 @@ use crate::record::{
     Assistant, BatchStart, CallFacts, CallOutcome, EntryFacts, ImportReceipt, Input, Placement,
     Record, RunEnd, RunStart, SetupStub, StepStart, ToolIntent, ToolOutcome, ToolReply, TurnFacts,
 };
-use crate::session::{Carry, NewInputMedia, NewMedia, Session};
+use crate::session::{Carry, NewInputMedia, NewMedia, Session, SessionError};
 
 pub(super) const PROJECT_ROOT: &str = "/Users/somebody/secret-project";
 pub(super) const HARNESS: &str = "some-harness";
@@ -532,7 +532,7 @@ fn step(run: &str, step_id: u64) -> Record {
 pub(super) const ROUND: u64 = 4;
 
 /// What round `n` of a run's messages holds: the pictures its question and its tool result carry.
-pub(super) fn pictures(n: u64) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn pictures(n: impl std::fmt::Display) -> (Vec<u8>, Vec<u8>) {
     (
         format!("asked {n}").into_bytes(),
         format!("answered {n}").into_bytes(),
@@ -682,31 +682,70 @@ pub(super) async fn import<B: SessionBackend>(
     n: u64,
     calls: &[(&str, Option<&str>)],
 ) {
+    let rows = Rows::of(n, calls, &n.to_string());
+    let ids = (FIRST..FIRST + (n + 1) * ROUND)
+        .map(|ordinal| (source_id(ordinal), ordinal))
+        .collect();
+    rows.append(session, ids).await.unwrap();
+}
+
+/// An import's records and the media its rows carry.
+pub(super) struct Rows {
+    pub(super) records: Vec<Record>,
+    pub(super) media: Vec<NewInputMedia>,
+}
+
+impl Rows {
+    pub(super) async fn append<B: SessionBackend>(
+        &self,
+        session: &mut Session<B>,
+        ids: Vec<(String, u64)>,
+    ) -> Result<(), SessionError> {
+        session
+            .append_import(&self.records, self.media.clone(), ids, &import_receipt())
+            .await
+            .map(|_| ())
+    }
+
+    /// The rows of import `n`, whose texts and pictures say `label`. Another label gives other
+    /// messages with the same numbers, ids, part numbers and call keys.
+    pub(super) fn of(n: u64, calls: &[(&str, Option<&str>)], label: &str) -> Self {
+        import_rows(n, calls, label)
+    }
+}
+
+fn import_rows(n: u64, calls: &[(&str, Option<&str>)], label: &str) -> Rows {
     let run = format!("import-{n}");
     let (first, base) = (
         FIRST + n * ROUND,
         TAG_BEFORE + imported_before(n, calls.len()),
     );
-    let (asked, answer) = pictures(n);
+    let (asked, answer) = pictures(label);
     let model_ids: Vec<String> = (0..calls.len()).map(|at| format!("c{at}")).collect();
-    let mut made = vec![text(&format!("calls {n}"))];
+    let mut made = vec![text(&format!("calls {label}"))];
     made.extend(model_ids.iter().map(|id| call(id)));
     let results = model_ids
         .iter()
         .enumerate()
-        .map(|(at, id)| result(id, &format!("result {n}"), (at == 0).then_some(&answer[..])))
+        .map(|(at, id)| {
+            result(
+                id,
+                &format!("result {label}"),
+                (at == 0).then_some(&answer[..]),
+            )
+        })
         .collect();
     let messages = [
         Message::new(
             Role::User,
             vec![
-                text(&format!("question {n}")),
+                text(&format!("question {label}")),
                 ContentBlock::Media(image(&asked)),
             ],
         ),
         Message::new(Role::Assistant, made),
         Message::new(Role::Tool, results),
-        Message::new(Role::Assistant, vec![text(&format!("answer {n}"))]),
+        Message::new(Role::Assistant, vec![text(&format!("answer {label}"))]),
     ];
     let after_calls = base + 2 + calls.len() as u64;
     let bases = [base, base + 1, after_calls, after_calls];
@@ -714,7 +753,18 @@ pub(super) async fn import<B: SessionBackend>(
     for ((at, message), tag_base) in messages.into_iter().enumerate().zip(bases) {
         let ordinal = first + at as u64;
         records.push(input(&run, Placement::Imported, message));
-        records.push(facts(ordinal, source_id(ordinal), tag_base, false));
+        let mut row = facts(ordinal, source_id(ordinal), tag_base, false);
+        if at == 3 {
+            // Another runner's rows come with display facts, and only an archive may hold them:
+            // a reader of a sealed part must know that it reads one.
+            let Record::EntryFacts(facts) = &mut row else {
+                unreachable!("`facts` builds entry facts");
+            };
+            let shown = serde_json::json!({"completed_at": 1_700_000_000_000u64});
+            Arc::make_mut(facts).imported_display =
+                Some(Box::new(broca_protocol::json::Json::from_value(&shown)));
+        }
+        records.push(row);
         if at == 1 {
             let named: Vec<_> = model_ids
                 .iter()
@@ -741,22 +791,19 @@ pub(super) async fn import<B: SessionBackend>(
             bytes: answer,
         },
     ];
-    let ids = (FIRST..first + ROUND)
-        .map(|ordinal| (source_id(ordinal), ordinal))
-        .collect();
-    let receipt = ImportReceipt {
-        import_id: run,
+    Rows { records, media }
+}
+
+pub(super) fn import_receipt() -> ImportReceipt {
+    ImportReceipt {
+        import_id: "import".into(),
         digest: "digest".into(),
         shape: "runner".into(),
         moves: Vec::new(),
         imported_messages: ROUND,
         dropped_system_messages: 0,
         sealed_move: None,
-    };
-    session
-        .append_import(&records, media, ids, &receipt)
-        .await
-        .unwrap();
+    }
 }
 
 /// The part numbers the imports before import `n` took, each with as many `calls`.

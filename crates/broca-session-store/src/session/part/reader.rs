@@ -8,7 +8,7 @@ use broca_protocol::content::{ContentBlock, ToolOutput, ToolOutputPart, ToolResu
 use super::backend::ReadOnly;
 use super::last::{LastMessage, SealedState};
 use super::names::{self, Names};
-use super::numbers::numbered_blocks;
+use super::numbers::block_with_number;
 use super::{CallLookup, NoPartRef, PageDirection, PartError, PartMedia, PartRef, SealedPart};
 use super::{NumberedBlock, PartResult};
 use crate::backend::{BackendError, SessionBackend};
@@ -62,10 +62,8 @@ impl Pinned {
         part: &PartRef,
         (stored, head, key): (Vec<u8>, Head, DataKey),
     ) -> PartResult<Self> {
-        let known = |feature: &String| {
-            feature == broca_records::floor::SEALED_IMPORT_FEATURE
-                || broca_records::floor::KNOWN_FEATURES.contains(&feature.as_str())
-        };
+        let known =
+            |feature: &String| broca_records::floor::KNOWN_FEATURES.contains(&feature.as_str());
         if !head.features.iter().all(known) {
             return Err(PartError::Unsupported);
         }
@@ -88,7 +86,15 @@ impl Pinned {
             .as_ref()
             .and_then(|root| root.last_ordinal);
         if sealed.is_none_or(|last| last < part.through.ordinal) {
-            return Err(PartError::Missing);
+            // An older copy of the session doesn't hold the part's end yet. In a session whose
+            // history was cut back, a record it already gave a seq to was dropped, and that seq
+            // is never given again.
+            let dropped = head.history_version > 0 && names.seq < head.next_seq;
+            return Err(if dropped {
+                PartError::Mismatch
+            } else {
+                PartError::Missing
+            });
         }
         let kept = Kept::default();
         let place = Place {
@@ -428,7 +434,7 @@ impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
         let mut memo = self.take_pages();
         let found = range
             .search_numbering(
-                Some(number),
+                number,
                 |entry| {
                     let decided = overlay
                         .as_ref()
@@ -450,11 +456,7 @@ impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
             return Ok(None);
         };
         let entry = recount(entry);
-        let block = numbered_blocks(&entry).and_then(|(base, blocks)| {
-            let at = number.checked_sub(base)?.checked_sub(1)?;
-            blocks.get(usize::try_from(at).ok()?).copied()
-        });
-        Ok(block.map(|block| NumberedBlock { entry, block }))
+        Ok(block_with_number(&entry, number).map(|block| NumberedBlock { entry, block }))
     }
 
     pub(super) async fn entry_by_call_key(

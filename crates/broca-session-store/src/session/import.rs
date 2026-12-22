@@ -34,6 +34,7 @@ use super::media::MediaError;
 use super::{AppendSource, Appended, Session, SessionError};
 use crate::backend::{SessionBackend, Version};
 use crate::codec::{hex, Message as _};
+use crate::fold::conversation::Conversation;
 use crate::head::{Head, PendingDeletion, Residence};
 use crate::keys::random_id;
 use crate::record::{
@@ -206,6 +207,12 @@ impl<B: SessionBackend> Session<B> {
     /// a session from [`Session::create_at_ordinal`] everything about the import is checked
     /// before anything is stored, its media and calls included, and an import that breaks a rule
     /// is refused (see `archive`). Such a session appends only the import it prepared last.
+    ///
+    /// It also has to come with the bytes of every medium its messages name. They may be left out
+    /// only where another message of the same import brings them, or one still in the open log
+    /// has them. For a medium that only a sealed message has, the caller brings the bytes again:
+    /// nothing but the messages themselves says which media sealed history holds, and the store
+    /// doesn't search a chat's whole history for an import. They are then stored again.
     pub async fn prepare_import(
         &mut self,
         records: &[Record],
@@ -242,6 +249,7 @@ impl<B: SessionBackend> Session<B> {
                 }
             }
             super::media::check_input_media(&records, &media)?;
+            self.check_media_brought(&records, &media)?;
             if !move_list_matches(receipt, move_list) {
                 return Err(refused("the sealed move list doesn't match its receipt"));
             }
@@ -264,6 +272,9 @@ impl<B: SessionBackend> Session<B> {
             super::store_features::reject_imported_displays(&records)?;
         }
         self.store_input_media(&mut records, first, media).await?;
+        if archive {
+            self.point_at_stored_media(&mut records);
+        }
         let Some(Record::RunStart(start)) = records.first_mut() else {
             return Err(SessionError::Fold(
                 "an import's batch starts with its seeded run start".into(),
@@ -334,7 +345,7 @@ impl<B: SessionBackend> Session<B> {
             return Err(refused("it doesn't start with its seeded run start"));
         }
         let previous = self.imported_map().await?;
-        let marks = self.placed_high_marks().await?;
+        let marks = self.placed_high_marks()?;
         let numbered = (self.next_seq()..).zip(records);
         let mut groups =
             archive::groups(self.conversation.placed, marks, numbered).map_err(refused)?;
@@ -346,20 +357,49 @@ impl<B: SessionBackend> Session<B> {
         Ok(std::mem::take(&mut group.displays))
     }
 
+    /// Refuses an import into an archive that names a medium without bringing its bytes, unless
+    /// another of its messages brings them or the open log names them.
+    fn check_media_brought(
+        &self,
+        records: &[Record],
+        media: &[NewInputMedia],
+    ) -> Result<(), SessionError> {
+        let ordinal = |at: usize| {
+            let rows = records[..=at].iter();
+            let rows = rows.filter(|record| matches!(record, Record::Input(_)));
+            self.conversation.placed + rows.count() as u64
+        };
+        let located =
+            |record: &Record| matches!(record, Record::Input(input) if !input.media.is_empty());
+        if let Some(at) = records.iter().position(located) {
+            return Err(refused(format!(
+                "message {} says itself where its media are stored",
+                ordinal(at)
+            )));
+        }
+        match self.medium_without_bytes(records, media)? {
+            Some((at, digest)) => Err(refused(format!(
+                "message {} names the medium {digest} without its bytes",
+                ordinal(at)
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Checks an archive's open log again by the rules its imports were checked by, with the
-    /// id maps they stored: `records` after a checkpoint that had placed `placed` messages and
+    /// id maps they stored: `records` after a checkpoint with the conversation `before`, which
     /// named the id map `ids`. Returns the last imported group's run and last ordinal, or the
     /// error `refused` makes of what is wrong.
     pub(super) async fn check_archive_log(
         &self,
-        placed: u64,
+        before: &Conversation,
         ids: Option<&ImportedIds>,
         records: &[(u64, Record)],
         refused: impl Fn(String) -> SessionError,
     ) -> Result<(String, u64), SessionError> {
         let numbered = records.iter().map(|(seq, record)| (*seq, record));
-        let marks = self.high_marks_before(placed + 1).await?;
-        let groups = archive::groups(placed, marks, numbered).map_err(&refused)?;
+        let marks = super::read::kept_marks(before)?;
+        let groups = archive::groups(before.placed, marks, numbered).map_err(&refused)?;
         let Some(last) = groups.last() else {
             return Err(refused("the open log holds no imported group".into()));
         };

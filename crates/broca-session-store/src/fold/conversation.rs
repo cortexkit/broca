@@ -134,6 +134,19 @@ crate::message! {
 }
 
 crate::message! {
+    /// How far the part numbers of an archive's messages have come, in both numberings (see
+    /// `session::import::numbers`): what the next imported row has to stay above.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct HighMarks {
+        /// The highest number given so far, in the numbering `EntryFacts::tag_base` checkpoints.
+        1 req number: u64,
+        /// The lowest checkpoint of the runner's own numbering the next row may have: the last
+        /// row's that has one, or a higher number that a row lists. 0 while no row has either.
+        2 req runner: u64,
+    }
+}
+
+crate::message! {
     /// An assistant message that called tools, held until each call has its reply.
     #[derive(Debug, Clone)]
     struct ToolTurn {
@@ -290,6 +303,17 @@ state! {
         /// message that carried it.
         18 opt pub [must] latest_deadline: PersistentDeadline => {
             owner: "run loop",
+            reset: "never",
+            bound: Bound::Fixed,
+        },
+        /// In a session created at a chosen message number, and only there: how far the part
+        /// numbers have come by the end of the newest message. The next import continues from
+        /// here. Finding it in the messages instead would mean reading back through sealed
+        /// history to the last one with a checkpoint of the runner's, and through all of it when
+        /// there is none. A reader that dropped it would write a state no import can be checked
+        /// from, so it is must-understand.
+        19 opt pub [must] high_marks: HighMarks => {
+            owner: "import",
             reset: "never",
             bound: Bound::Fixed,
         },
@@ -636,6 +660,7 @@ impl Conversation {
             joined_through: None,
             persistent_notes: Vec::new(),
             latest_deadline: None,
+            high_marks: None,
             changes: WindowChanges::default(),
             open_sources: OpenSources::default(),
             tool_repetition: ToolRepetitionState::default(),
@@ -694,6 +719,7 @@ impl Conversation {
             joined_through: self.joined_through,
             persistent_notes: Vec::new(),
             latest_deadline: self.latest_deadline.clone(),
+            high_marks: self.high_marks,
             changes: WindowChanges::default(),
             open_sources: self.open_sources.clone(),
             tool_repetition: ToolRepetitionState::default(),
@@ -1170,6 +1196,9 @@ impl Conversation {
                 }
                 // Facts for a message below the window have nothing to attach to here, as the
                 // message itself isn't held: a fold that keeps only counts drops both.
+                if let Some(marks) = self.high_marks {
+                    self.high_marks = Some(crate::placement::marks_after(self, marks, facts));
+                }
             }
             Record::TurnFacts(turn) => {
                 let start = self.window_start();

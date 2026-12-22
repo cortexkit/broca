@@ -248,7 +248,11 @@ pub(in crate::session) fn check_ids(
             ));
         }
     }
-    for earlier in previous.iter().flat_map(|map| &map.ids) {
+    // After a cut (see `Session::cut_import`) the map before it still names the messages dropped.
+    // This group takes their numbers, so it may give their ids to other messages, or to none.
+    let first = group.rows.first().expect("a group holds a row").0;
+    let kept = previous.iter().flat_map(|map| &map.ids);
+    for earlier in kept.filter(|earlier| earlier.ordinal < first) {
         match map.get(earlier.mid.as_str()) {
             Some(ordinal) if *ordinal == earlier.ordinal => {}
             Some(ordinal) => {
