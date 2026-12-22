@@ -79,6 +79,10 @@ mod anthropic_stream_errors {
     include!("../transport_anthropic_stream_error_tests.rs");
 }
 
+mod model_switch {
+    include!("../transport_model_switch_tests.rs");
+}
+
 mod request_invalid {
     include!("../transport_request_invalid_tests.rs");
 }
