@@ -101,8 +101,9 @@ pub const ROUTING_ADMISSION_FEATURE: &str = "record-fields/v13";
 /// tell who is allowed to send or which plan a send must use without a run start.
 pub const SESSION_ADOPTED_FEATURE: &str = "record-fields/v14";
 
-/// A frozen render can distinguish its original service level from the applied level.
-/// An older reader can mistake either for a different level when inferring it from wire bytes.
+/// A session can freeze a queue or plan selection, record a render's logical service levels,
+/// or record per-attempt tier evidence. An older reader can infer the wrong level from the
+/// provider's wire bytes, or lose the selection before admission.
 pub const LOGICAL_SERVICE_TIER_FEATURE: &str = "record-fields/v15";
 
 /// Feature names this build accepts from session logs, store cuts and session moves.

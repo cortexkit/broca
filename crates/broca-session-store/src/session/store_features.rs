@@ -2,10 +2,10 @@
 
 use super::*;
 use broca_records::floor::{
-    CHAT_ARRIVAL_ORDER_FEATURE, PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V5,
-    RECORD_FIELDS_FEATURE_V6, RECORD_FIELDS_FEATURE_V7, ROUTED_CONTEXT_WINDOW_FEATURE,
-    ROUTING_ADMISSION_FEATURE, STOPPED_STEP_USAGE_FEATURE, TOOL_REMOVALS_FEATURE,
-    TOOL_ROUTES_FEATURE,
+    CHAT_ARRIVAL_ORDER_FEATURE, LOGICAL_SERVICE_TIER_FEATURE, PERSISTENT_REASONING_FEATURE,
+    RECORD_FIELDS_FEATURE_V5, RECORD_FIELDS_FEATURE_V6, RECORD_FIELDS_FEATURE_V7,
+    ROUTED_CONTEXT_WINDOW_FEATURE, ROUTING_ADMISSION_FEATURE, STOPPED_STEP_USAGE_FEATURE,
+    TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
 };
 
 pub(super) fn record_has_mid_run_apply(record: &Record) -> bool {
@@ -187,6 +187,13 @@ impl<B: SessionBackend> Session<B> {
             .await
     }
 
+    /// Call before publishing a frozen service level, including a queued or saved plan choice.
+    /// The feature is durable both in the state root and in the head that travels on a move.
+    pub async fn require_logical_service_tier(&mut self) -> Result<(), SessionError> {
+        self.require_record_feature(LOGICAL_SERVICE_TIER_FEATURE)
+            .await
+    }
+
     pub(super) async fn require_record_feature(
         &mut self,
         required: &str,
@@ -255,6 +262,7 @@ impl<B: SessionBackend> Session<B> {
             ROUTED_CONTEXT_WINDOW_FEATURE,
             CHAT_ARRIVAL_ORDER_FEATURE,
             ROUTING_ADMISSION_FEATURE,
+            LOGICAL_SERVICE_TIER_FEATURE,
         ] {
             if self.head.features.iter().any(|feature| feature == required) {
                 self.backend.require_features(&[required])?;

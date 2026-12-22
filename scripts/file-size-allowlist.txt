@@ -1,4 +1,4 @@
 # Hand-written Rust files over the 5,000-line limit, as `<lines> <path> <reason>`: the size
 # each had when the limit began, which it may not grow past. scripts/check-file-sizes.sh reads
 # this file. Lower or drop an entry when its file shrinks.
-5971 crates/broca-provider/src/transport.rs provider HTTP and socket transport; split retry and socket
+5964 crates/broca-provider/src/transport.rs provider HTTP and socket transport; split retry and socket

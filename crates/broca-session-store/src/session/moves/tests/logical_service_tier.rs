@@ -57,12 +57,15 @@ fn logical_service_tier_reader_reopens_a_v15_mixed_history() {
             .unwrap();
         for (run_id, render, _, applied, _) in runs {
             if applied.is_some() && !store.has_feature(LOGICAL_SERVICE_TIER_FEATURE).unwrap() {
-                // Simulate a later writer raising its floor before publishing the first
-                // start with a logical level.
-                session
-                    .require_record_feature(LOGICAL_SERVICE_TIER_FEATURE)
-                    .await
-                    .unwrap();
+                session.require_logical_service_tier().await.unwrap();
+                assert!(read_floor(&floor)
+                    .unwrap()
+                    .contains(LOGICAL_SERVICE_TIER_FEATURE));
+                assert!(session
+                    .head()
+                    .features
+                    .iter()
+                    .any(|name| name == LOGICAL_SERVICE_TIER_FEATURE));
             }
             let (part, _) = setup
                 .put(PartKind::RenderConfig, render.as_bytes())
