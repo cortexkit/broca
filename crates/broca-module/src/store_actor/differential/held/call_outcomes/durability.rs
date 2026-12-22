@@ -106,8 +106,7 @@ async fn an_end_whose_write_failed_is_never_told_or_served() {
     live.told(&before.calls[1..], &before);
 
     // The actor stops, and hands back the session it held.
-    run.commands = Direct::nobody(run.backend);
-    let mut session = (&mut run.served).await.unwrap();
+    let mut session = run.stops().await;
     assert!(session.poisoned());
     assert!(matches!(
         session
