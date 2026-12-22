@@ -3500,11 +3500,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 "store restart resume outcome");
             active.cancelling_pause = None;
         }
-        if self.restart_admitting && self.restart_wait_over() {
-            tracing::info!(target: "lifecycle", session = %broca_core::session_addr(&self.key),
-                run_id = %active.run_id.0, outcome = "continued",
-                "store restart resume outcome");
-            self.finish_restart_waiters(Ok(self.restart_recovery()));
+        if self.restart_admitting {
+            let run_id = active.run_id.clone();
+            if self.restart_wait_over() {
+                tracing::info!(target: "lifecycle", session = %broca_core::session_addr(&self.key),
+                    run_id = %run_id.0, outcome = "continued", "store restart resume outcome");
+                self.finish_restart_waiters(Ok(self.restart_recovery()));
+            }
         }
     }
 
