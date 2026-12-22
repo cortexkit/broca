@@ -5,7 +5,8 @@ use super::{CallOutcome, OutcomeDisplayFact, ToolOutcome, ToolReply, Unanswered}
 impl OutcomeDisplayFact {
     /// Project a newly recorded terminal from its matching stored reply, if any. The reply
     /// can carry the actual finish even when recovery has to create a new outcome record.
-    /// `cancel_requested_before_outcome` refers to record order, not timestamp order.
+    /// Set `cancel_requested_before_outcome` only if this run's cancel request precedes the
+    /// outcome in record order, even when both were recorded in the same millisecond.
     pub fn for_terminal(
         outcome: &ToolOutcome,
         reply: Option<&ToolReply>,
@@ -34,6 +35,8 @@ impl OutcomeDisplayFact {
                 Some("validation_failed" | "unavailable") => {
                     ("error", Some(Unanswered::NotExecuted))
                 }
+                // A routed call proven unsent can have an intent key but no structured detail.
+                // The key identifies the call; it does not say why dispatch failed.
                 _ => ("error", None),
             },
         };

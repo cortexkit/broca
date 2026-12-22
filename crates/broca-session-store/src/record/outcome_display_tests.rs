@@ -1,6 +1,7 @@
 use broca_protocol::content::{MediaKind, MediaRef, ResultCut, ToolOutputPart};
 use broca_protocol::structured_output::{SUBMIT_RESULT_RECORDED, SUBMIT_RESULT_TOOL};
 use broca_protocol::ToolCallId;
+use broca_records::record::NoDispatchReason;
 
 use super::*;
 use crate::codec::Digest;
@@ -71,12 +72,12 @@ fn a_derived_outcome_keeps_the_surviving_reply_time() {
     let (mut outcome, mut reply) = terminal("call", ToolOutput::Text { text: "yes".into() }, false);
     outcome.finished_at_ms = Some(90);
     assert_eq!(
-        OutcomeDisplayFact::for_terminal(&outcome, Some(&reply), 90, false),
+        OutcomeDisplayFact::for_terminal(&outcome, Some(&reply), 110, false),
         fact(71, "ok", 3, None)
     );
     reply.finished_at_ms = None;
     assert_eq!(
-        OutcomeDisplayFact::for_terminal(&outcome, Some(&reply), 90, false),
+        OutcomeDisplayFact::for_terminal(&outcome, Some(&reply), 110, false),
         fact(90, "ok", 3, None)
     );
 }
@@ -90,7 +91,8 @@ fn runner_answer_with_an_outcome_key_is_ok() {
         },
         false,
     );
-    // The outcome owns the call key because submit_result has no dispatch intent.
+    // The runner handles submit_result internally without dispatching to a module,
+    // so the call key is stored on the outcome rather than on a ToolIntent.
     outcome.call_key = Some("lineage:82".into());
     assert_eq!(
         OutcomeDisplayFact::for_terminal(&outcome, Some(&reply), 90, false),
@@ -132,17 +134,25 @@ fn denied_result_records_denied() {
 
 #[test]
 fn hook_refusal_projection_uses_the_ledger_reason_without_rewriting_model_output() {
-    let (mut outcome, reply) = terminal("call", ToolOutput::error("hook refuses"), true);
-    for (reason, name, unanswered) in [
-        ("pre_tool_denied", "denied", Unanswered::Denied),
-        ("pre_tool_unavailable", "error", Unanswered::NotExecuted),
+    for (reason, message, expected) in [
+        (
+            "pre_tool_denied",
+            "hook refuses",
+            fact(71, "denied", 12, Some(Unanswered::Denied)),
+        ),
+        (
+            "pre_tool_unavailable",
+            "pre_tool_unavailable: check; the tool was not executed",
+            fact(71, "error", 54, Some(Unanswered::NotExecuted)),
+        ),
     ] {
+        let (mut outcome, reply) = terminal("call", ToolOutput::error(message), true);
         outcome.reason = Some(reason.into());
         assert_eq!(
             OutcomeDisplayFact::for_terminal(&outcome, Some(&reply), 90, false),
-            fact(71, name, 12, Some(unanswered))
+            expected
         );
-        assert_eq!(reply.result.output.model_text(), "hook refuses");
+        assert_eq!(reply.result.output.model_text(), message);
         assert_eq!(outcome.display_fact, None);
     }
 }
@@ -259,21 +269,119 @@ fn closure_uses_the_variant_and_counts_a_synthetic_result_only_if_stored() {
 
 #[test]
 fn not_dispatched_classification_uses_the_recorded_detail() {
-    let (mut outcome, mut reply) = terminal("call", ToolOutput::error("call closed"), true);
-    outcome.outcome = CallOutcome::NotDispatched;
-    outcome.finished_at_ms = None;
-    reply.finished_at_ms = None;
-    for (kind, name, unanswered) in [
-        ("denied", "denied", Some(Unanswered::Denied)),
-        ("policy_blocked", "denied", Some(Unanswered::Denied)),
-        ("validation_failed", "error", Some(Unanswered::NotExecuted)),
-        ("unavailable", "error", Some(Unanswered::NotExecuted)),
-        ("arguments_incomplete", "error", None),
+    for (reason, output, name, bytes, unanswered) in [
+        (
+            NoDispatchReason::Denied {
+                reason: "permission denied".into(),
+            },
+            ToolOutput::Denied {
+                reason: "permission denied".into(),
+            },
+            "denied",
+            17,
+            Some(Unanswered::Denied),
+        ),
+        (
+            NoDispatchReason::PolicyBlocked {
+                detail: "blocked by policy".into(),
+            },
+            ToolOutput::error("blocked by policy"),
+            "denied",
+            17,
+            Some(Unanswered::Denied),
+        ),
+        (
+            NoDispatchReason::ValidationFailed {
+                detail: "invalid arguments".into(),
+            },
+            ToolOutput::error("invalid arguments"),
+            "error",
+            17,
+            Some(Unanswered::NotExecuted),
+        ),
+        (
+            NoDispatchReason::Unavailable {
+                detail: "tool plane unavailable".into(),
+                module: None,
+                code: None,
+                refusal_detail: None,
+            },
+            ToolOutput::error("tool plane unavailable"),
+            "error",
+            22,
+            Some(Unanswered::NotExecuted),
+        ),
+        (
+            NoDispatchReason::ArgumentsIncomplete {
+                tool_name: "fixture-tool".into(),
+            },
+            ToolOutput::error(
+                "Tool call `fixture-tool` was not run: the reply hit the output limit before its \
+                 arguments were complete. Re-issue it with complete arguments, and split large \
+                 payloads into smaller calls.",
+            ),
+            "error",
+            186,
+            None,
+        ),
     ] {
-        outcome.detail = Some(serde_json::json!({"kind":kind}).into());
+        let (mut outcome, mut reply) = terminal("call", output, true);
+        outcome.outcome = CallOutcome::NotDispatched;
+        outcome.finished_at_ms = None;
+        reply.finished_at_ms = None;
+        if matches!(reason, NoDispatchReason::ArgumentsIncomplete { .. }) {
+            outcome.reason = Some("arguments_incomplete".into());
+        }
+        outcome.detail = Some(serde_json::to_value(reason).unwrap().into());
         assert_eq!(
             OutcomeDisplayFact::for_terminal(&outcome, Some(&reply), 90, false),
-            fact(90, name, 11, unanswered)
+            fact(90, name, bytes, unanswered)
+        );
+        assert_eq!(
+            OutcomeDisplayFact::for_terminal(&outcome, None, 90, false),
+            fact(90, name, 0, unanswered)
+        );
+    }
+}
+
+#[test]
+fn unsent_routed_call_without_structured_detail_is_an_error_without_unanswered() {
+    for (reason, message, bytes) in [
+        (
+            None,
+            "tool not dispatched: recorded tool target could not be verified",
+            63,
+        ),
+        (
+            Some("agent_rebound"),
+            "route_drained: the tool was not run because its route was closed (agent_rebound)",
+            80,
+        ),
+    ] {
+        let (mut outcome, reply) = terminal("call", ToolOutput::error(message), true);
+        outcome.outcome = CallOutcome::NotDispatched;
+        outcome.reason = reason.map(str::to_owned);
+        outcome.unsent_intent_key = Some("lineage:82".into());
+        assert_eq!(
+            OutcomeDisplayFact::for_terminal(&outcome, Some(&reply), 90, false),
+            fact(71, "error", bytes, None)
+        );
+    }
+}
+
+#[test]
+fn stop_before_send_is_interrupted_with_or_without_an_unsent_intent_key() {
+    let (mut outcome, reply) = terminal(
+        "call",
+        ToolOutput::error("tool not run: the run was interrupted before this call was dispatched"),
+        true,
+    );
+    outcome.outcome = CallOutcome::Interrupted;
+    for key in [None, Some("lineage:82".into())] {
+        outcome.unsent_intent_key = key;
+        assert_eq!(
+            OutcomeDisplayFact::for_terminal(&outcome, Some(&reply), 90, false),
+            fact(71, "interrupted", 69, Some(Unanswered::Interrupted))
         );
     }
 }
