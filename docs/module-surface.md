@@ -166,7 +166,7 @@ token is complete, including an older fusiform's unpaged response. Pages are
 assembled before the existing catalog parser, monotonicity checks, and atomic
 LKG write run; no partial catalog is installed.
 
-All pages must agree on `catalog_version` and `resolved_at_ms`. A mismatch or a
+All pages must agree on `catalog_version`, `resolved_at_ms` and `trust_id`. A mismatch or a
 response with code `catalog_changed` discards the assembly and restarts from page
 one, at most twice. Every other refusal, including `refused`, remains terminal on
 both first-page and continuation requests. Message wording is diagnostic only;
@@ -182,9 +182,22 @@ same route for `openai`, `auth_method: "chatgpt"`, and `limit.context`. The prod
 does not support paging a provider- or auth-scoped read. The overlay and ordinary
 rows are published and saved together. A failed or version-skewed plane reply keeps
 the previous overlay, if any; a successful reply replaces it, and an explicit
-no-coverage reply clears it. Boot with a last-known-good catalog and subsequent run
-admissions still do not wait for a catalog request. On first boot without a catalog,
-the extra call adds one round trip to the initial refresh.
+no-coverage reply clears it. A plane reply whose `trust_id` differs from the pages'
+fails the whole poll.
+
+The catalog is served and saved with the `trust_id` of the reply it came from, or
+without one when the producer sends none. While the id stays the same, a refresh
+refuses a lower version or a missing model identity, keeps published names at an equal
+version, and keeps the previous row for one it cannot use. When the id differs from the
+installed catalog's, or only one of the two has an id, the new reply replaces the whole
+catalog at any version: no row, name or overlay is carried over, and a failed plane reply
+leaves the overlay absent. Before the first id is saved, broca adds `record-fields/v16` to
+the state root's `feature-floor`; if it cannot, the refresh fails and the previous catalog
+stays.
+
+Boot with a last-known-good catalog and subsequent run admissions still do not wait for a
+catalog request. On first boot without a catalog, the overlay call adds one round trip to
+the initial refresh.
 
 A fresh ChatGPT sign-in run prefers the plane's context limit over the ordinary
 row when it has a value. An explicit caller limit still wins, API-key runs use the

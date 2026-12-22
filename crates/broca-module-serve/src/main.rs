@@ -439,9 +439,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // consumer connection, but construction performs no fusiform route.open; only the detached
     // poll below can dial that sibling module.
     broca_module_serve::diagnostics::install(state_root.clone());
-    let catalog_cache = Arc::new(broca_catalog::CatalogCache::open(
-        state_root.join("catalog/fusiform-lkg.json"),
-    ));
+    let catalog_cache = Arc::new(
+        broca_catalog::CatalogCache::open(state_root.join("catalog/fusiform-lkg.json"))
+            .with_feature_floor(state_root.join(broca_records::FEATURE_FLOOR_FILENAME)),
+    );
     if let Some(error) = catalog_cache.lkg_load_error() {
         tracing::warn!(
             target: "catalog",

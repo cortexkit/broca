@@ -3675,25 +3675,221 @@ fn a_saved_copy_loads_with_and_without_a_trust_id() {
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
-/// The reply repeats the saved copy's version and facts, so the served index is reused. The
-/// copy's id must not be reused with it.
+const OTHER_TRUST_ID: &str = "0123456789abcdef0123456789abcdef";
+
+fn floor_beside(path: &Path) -> PathBuf {
+    path.with_file_name(broca_records::FEATURE_FLOOR_FILENAME)
+}
+
+fn open_with_floor(path: &Path) -> CatalogCache {
+    CatalogCache::open(path).with_feature_floor(floor_beside(path))
+}
+
+/// Every reply here repeats the same version and facts, so only its id can decide what is saved.
 #[test]
-fn a_refresh_neither_saves_the_replys_trust_id_nor_keeps_the_old_one() {
+fn a_refresh_saves_the_id_of_its_own_reply() {
     let path = temp_lkg("trust-id-refresh");
-    save_copy_with_trust_id(&path);
-    let cache = CatalogCache::open(&path);
-    let before = cache.snapshot().unwrap();
-    let mut reply = response(200);
-    reply.trust_id = Some("0123456789abcdef0123456789abcdef".into());
-    cache.refresh(reply).unwrap();
-    let after = cache.snapshot().unwrap();
-    assert!(after.shares_index_with(&before));
-    assert_eq!(after.trust_id(), None);
-    assert_eq!(
-        fs::read(&path).unwrap(),
-        serde_json::to_vec(&response(200)).unwrap(),
-        "the saved copy keeps the bytes it had before trust ids"
-    );
+    let cache = open_with_floor(&path);
+    for (instant, trust_id) in [
+        (100, None),
+        (200, Some(TRUST_ID)),
+        (300, Some(TRUST_ID)),
+        (400, Some(OTHER_TRUST_ID)),
+        (500, None),
+    ] {
+        let mut reply = response(instant);
+        reply.trust_id = trust_id.map(str::to_owned);
+        cache.refresh(reply.clone()).unwrap();
+        assert_eq!(cache.snapshot().unwrap().trust_id(), trust_id);
+        assert_eq!(
+            CatalogCache::open(&path).snapshot().unwrap().trust_id(),
+            trust_id
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            serde_json::to_vec(&reply).unwrap()
+        );
+        let floor = broca_records::read_floor(&floor_beside(&path)).unwrap();
+        assert_eq!(
+            floor.contains("record-fields/v16"),
+            instant >= 200,
+            "only the first saved id raises the floor"
+        );
+    }
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// The saved copy may hold an id only once the state root's floor names the format, so a floor
+/// that can't be raised, or that nobody configured, leaves memory and disk as they were.
+#[test]
+fn a_trust_id_is_not_saved_when_the_feature_floor_cannot_be_raised() {
+    let path = temp_lkg("trust-id-floor");
+    CatalogCache::open(&path).refresh(response(100)).unwrap();
+    let saved = fs::read(&path).unwrap();
+    // A directory where the floor file belongs can't be read or replaced as a floor.
+    fs::create_dir(floor_beside(&path)).unwrap();
+    for cache in [open_with_floor(&path), CatalogCache::open(&path)] {
+        let mut reply = response(200);
+        reply.trust_id = Some(TRUST_ID.into());
+        let error = cache.refresh(reply).unwrap_err();
+        assert!(
+            matches!(error, CatalogRefreshError::FeatureFloor(_)),
+            "{error}"
+        );
+        assert_eq!(cache.snapshot().unwrap().trust_id(), None);
+        assert_eq!(cache.snapshot().unwrap().resolved_at_ms(), 100);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        cache
+            .refresh(response(100))
+            .expect("a reply without an id needs no floor");
+    }
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+const SONNET: &str = "anthropic/claude-sonnet-4-5";
+
+/// A served list with a named row, a second usable row and a ChatGPT overlay, all of which a
+/// later refresh could carry over.
+fn install_list_to_replace(path: &Path, trust_id: Option<&str>) -> CatalogCache {
+    let cache = open_with_floor(path);
+    let mut list = response(100);
+    list.trust_id = trust_id.map(str::to_owned);
+    list.models
+        .get_mut(SONNET)
+        .unwrap()
+        .insert("model.name".into(), "Old name".into());
+    list.models
+        .insert("openai/gpt-chat".into(), chat_row(400_000));
+    let overlay = BTreeMap::from([(
+        "chatgpt".into(),
+        BTreeMap::from([(
+            "anthropic".into(),
+            BTreeMap::from([("claude-sonnet-4-5".into(), 123)]),
+        )]),
+    )]);
+    cache
+        .refresh_polled(list, overlay, 1, Instant::now())
+        .unwrap();
+    cache
+}
+
+/// The same list without its name, and with a row that can't be used.
+fn nameless_list_with_an_unusable_row(trust_id: Option<&str>) -> FusiformCatalogResponse {
+    let mut list = response(200);
+    list.trust_id = trust_id.map(str::to_owned);
+    let mut unusable = chat_row(1_000);
+    unusable.insert("capability.tool_call".into(), serde_json::json!("yes"));
+    list.models.insert("openai/gpt-chat".into(), unusable);
+    list
+}
+
+fn list_facts(snapshot: &CatalogSnapshot) -> (Option<String>, Option<u64>, Option<u64>) {
+    (
+        snapshot.model_batch_row(SONNET).unwrap().model_name,
+        snapshot
+            .model_for_serving("openai", "gpt-chat")
+            .and_then(|(_, model)| model.limits.context),
+        snapshot.context_limit_for_auth_method("chatgpt", "anthropic", "claude-sonnet-4-5"),
+    )
+}
+
+#[test]
+fn under_the_same_trust_id_a_refresh_refuses_and_fills_gaps_as_before() {
+    for trust_id in [None, Some(TRUST_ID)] {
+        let path = temp_lkg("same-trust-id");
+        let cache = install_list_to_replace(&path, trust_id);
+        let saved = fs::read(&path).unwrap();
+
+        let mut older = nameless_list_with_an_unusable_row(trust_id);
+        older.catalog_version -= 1;
+        assert!(matches!(
+            cache.refresh(older),
+            Err(CatalogRefreshError::Stale { .. })
+        ));
+        let mut partial = nameless_list_with_an_unusable_row(trust_id);
+        partial.models.remove("anthropic/claude-retired");
+        assert!(matches!(
+            cache.refresh(partial),
+            Err(CatalogRefreshError::Incomplete { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        assert_eq!(cache.snapshot().unwrap().resolved_at_ms(), 100);
+
+        cache
+            .refresh(nameless_list_with_an_unusable_row(trust_id))
+            .unwrap();
+        for snapshot in [
+            cache.snapshot().unwrap(),
+            CatalogCache::open(&path).snapshot().unwrap(),
+        ] {
+            assert_eq!(snapshot.resolved_at_ms(), 200);
+            assert_eq!(snapshot.trust_id(), trust_id);
+            assert_eq!(
+                list_facts(&snapshot),
+                (Some("Old name".into()), Some(400_000), Some(123))
+            );
+        }
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+#[test]
+fn another_trust_id_replaces_the_whole_list_at_an_equal_or_lower_version() {
+    for (old_id, new_id) in [
+        (Some(TRUST_ID), Some(OTHER_TRUST_ID)),
+        (None, Some(TRUST_ID)),
+        (Some(TRUST_ID), None),
+    ] {
+        for version in [9, 3] {
+            let path = temp_lkg("another-trust-id");
+            let cache = install_list_to_replace(&path, old_id);
+            let mut list = nameless_list_with_an_unusable_row(new_id);
+            list.catalog_version = version;
+            list.models.remove("anthropic/claude-retired");
+            cache
+                .refresh_polled(list.clone(), BTreeMap::new(), 1, Instant::now())
+                .unwrap();
+
+            for snapshot in [
+                cache.snapshot().unwrap(),
+                CatalogCache::open(&path).snapshot().unwrap(),
+            ] {
+                assert_eq!(snapshot.catalog_version(), version);
+                assert_eq!(snapshot.trust_id(), new_id);
+                assert!(!snapshot.is_withdrawn("anthropic", "claude-retired"));
+                // The last value is the ordinary row's limit, so no overlay applies.
+                assert_eq!(list_facts(&snapshot), (None, None, Some(200_000)));
+            }
+            assert_eq!(cache.health(200).unwrap().rows_excluded, 1);
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                serde_json::to_vec(&list).unwrap(),
+                "the saved copy holds the new reply and nothing else"
+            );
+            let _ = fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+}
+
+/// A write can reach the disk and still fail, which leaves memory on the list before it. A later
+/// reply under that list's id must not take rows from the newer file.
+#[test]
+fn a_kept_row_is_not_taken_from_a_saved_copy_with_another_trust_id() {
+    let path = temp_lkg("kept-row-other-trust-id");
+    let cache = install_list_to_replace(&path, Some(TRUST_ID));
+    let mut newer = response(150);
+    newer.trust_id = Some(OTHER_TRUST_ID.into());
+    newer
+        .models
+        .insert("openai/gpt-chat".into(), chat_row(777_000));
+    fs::write(&path, serde_json::to_vec(&newer).unwrap()).unwrap();
+
+    cache
+        .refresh(nameless_list_with_an_unusable_row(Some(TRUST_ID)))
+        .unwrap();
+    let reopened = CatalogCache::open(&path).snapshot().unwrap();
+    assert_eq!(reopened.trust_id(), Some(TRUST_ID));
+    assert!(reopened.model_for_serving("openai", "gpt-chat").is_none());
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 

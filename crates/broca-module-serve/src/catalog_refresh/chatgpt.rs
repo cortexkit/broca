@@ -12,10 +12,13 @@ const CONTEXT_FACT: &str = "limit.context";
 impl CatalogPoller {
     /// Fetch just the context limits on the ChatGPT sign-in plane. The producer does not support
     /// paging scoped reads, so one reply replaces the entire plane's limits.
+    ///
+    /// [`ReadError::Changed`] means the reply was read under another trust id than the ordinary
+    /// pages, so neither may be installed. Any other failure costs only this overlay.
     pub(super) async fn read_chatgpt_context_limits(
         &self,
         ordinary: &FusiformCatalogResponse,
-    ) -> Result<AuthMethodContextLimits, PollError> {
+    ) -> Result<AuthMethodContextLimits, ReadError> {
         let method = AuthMethod::Chatgpt.as_token();
         let mut handle =
             self.handle.lock().unwrap().clone().ok_or_else(|| {
@@ -46,40 +49,49 @@ impl CatalogPoller {
             })) if code == "no_coverage" => {
                 return Ok(BTreeMap::from([(method.into(), BTreeMap::new())]));
             }
-            Err(ReadError::Failed(error)) => return Err(error),
+            Err(ReadError::Failed(error)) => return Err(error.into()),
             Err(ReadError::Changed(reason)) => {
                 return Err(PollError::Refused {
                     code: Some("catalog_changed".into()),
                     reason,
-                });
+                }
+                .into());
             }
         };
+        if page.catalog.trust_id != ordinary.trust_id {
+            return Err(ReadError::Changed(
+                "catalog.get trust id differs between the ordinary pages and the ChatGPT plane"
+                    .into(),
+            ));
+        }
         if page.next_page_token.is_some()
             || page.plane["auth_method"] != method
             || page.plane["provider_id"] != PROVIDER
             || page.catalog.source != ordinary.source
         {
-            return Err(PollError::Protocol(
-                "unexpected ChatGPT catalog plane reply".into(),
-            ));
+            return Err(
+                PollError::Protocol("unexpected ChatGPT catalog plane reply".into()).into(),
+            );
         }
         if page.catalog.catalog_version != ordinary.catalog_version {
             return Err(PollError::Protocol(format!(
                 "ChatGPT catalog version {} differs from ordinary catalog version {}",
                 page.catalog.catalog_version, ordinary.catalog_version,
-            )));
+            ))
+            .into());
         }
         if !page.catalog.withheld.is_empty() || !page.catalog.uncertain.is_empty() {
-            return Err(PollError::Protocol(
-                "qualified facts in the ChatGPT catalog plane".into(),
-            ));
+            return Err(
+                PollError::Protocol("qualified facts in the ChatGPT catalog plane".into()).into(),
+            );
         }
         let mut limits = BTreeMap::new();
         for (identity, facts) in page.catalog.models {
             let Some((PROVIDER, model_id)) = identity.split_once('/') else {
                 return Err(PollError::Protocol(format!(
                     "unexpected ChatGPT catalog model {identity}"
-                )));
+                ))
+                .into());
             };
             if let Some(value) = facts.get(CONTEXT_FACT).filter(|value| !value.is_null()) {
                 let limit = value.as_u64().ok_or_else(|| {

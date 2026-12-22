@@ -42,11 +42,15 @@ pub(super) fn load_lkg(path: &Path) -> Result<Option<LkgDocument<'static>>, Stri
 /// served from the replaced catalog keeps the LKG's earlier row, so a restart serves it too, and
 /// a document a restart couldn't load at all (one that `open` would refuse) is refused here and
 /// the earlier LKG stays.
+///
+/// A response with a trust id is written only after `feature_floor` durably lists the format
+/// that covers the id, so no build that would ignore the id can be placed on this copy.
 pub(super) fn persist_bootable_lkg(
     path: &Path,
     response: &FusiformCatalogResponse,
     auth_method_context_limits: &AuthMethodContextLimits,
     excluded: &[RowExclusion],
+    feature_floor: Option<&Path>,
 ) -> Result<(), CatalogRefreshError> {
     let mut persisted = Cow::Borrowed(response);
     let kept: Vec<&str> = excluded
@@ -55,7 +59,13 @@ pub(super) fn persist_bootable_lkg(
         .map(|row| row.model.as_str())
         .collect();
     if !kept.is_empty() {
-        if let Ok(Some(previous)) = load_lkg(path) {
+        // The file can be newer than memory when a write reached the disk and then failed, so
+        // check that its rows are of the same trust period.
+        if let Some(previous) = load_lkg(path)
+            .ok()
+            .flatten()
+            .filter(|previous| previous.catalog.trust_id == response.trust_id)
+        {
             let persisted = persisted.to_mut();
             for identity in kept {
                 if let Some(row) = previous.catalog.models.get(identity) {
@@ -65,6 +75,14 @@ pub(super) fn persist_bootable_lkg(
         }
     }
     ServingCatalog::from_fusiform(&persisted.models, None)?;
+    if persisted.trust_id.is_some() {
+        let floor = feature_floor.ok_or_else(|| {
+            CatalogRefreshError::FeatureFloor("no feature floor is configured".into())
+        })?;
+        broca_records::raise_floor(floor, &[broca_records::floor::CATALOG_TRUST_FEATURE]).map_err(
+            |error| CatalogRefreshError::FeatureFloor(format!("{}: {error}", floor.display())),
+        )?;
+    }
     persist_lkg(
         path,
         &LkgDocument {

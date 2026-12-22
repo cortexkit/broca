@@ -187,17 +187,29 @@ impl CatalogPoller {
                 self.chatgpt_plane_failed.store(false, Ordering::Relaxed);
                 updates
             }
-            Err(error) => {
+            Err(ReadError::Changed(reason)) => {
+                return Err(PollError::Refused { code: None, reason });
+            }
+            Err(ReadError::Failed(error)) => {
                 if !self.chatgpt_plane_failed.swap(true, Ordering::Relaxed) {
                     tracing::warn!(target: "catalog", %error, "ChatGPT catalog plane refresh failed; retaining any prior plane limits");
                 }
                 Default::default()
             }
         };
-        // Only a complete, pinned read reaches the existing parser and durable cache path.
-        self.cache
-            .refresh_polled(response, overlay_updates, page_count, poll_started)
-            .map_err(|error| PollError::Cache(error.to_string()))?;
+        // Only a complete, pinned read reaches the existing parser and durable cache path. The
+        // install waits for the disk under a standard mutex, so it must not hold up a Tokio
+        // worker.
+        let cache = self.cache.clone();
+        let span = tracing::Span::current();
+        broca_diagnostics::spawn_blocking(broca_diagnostics::JobKind::StoreWrite, move || {
+            span.in_scope(|| {
+                cache.refresh_polled(response, overlay_updates, page_count, poll_started)
+            })
+        })
+        .await
+        .map_err(|error| PollError::Cache(format!("catalog install stopped: {error}")))?
+        .map_err(|error| PollError::Cache(error.to_string()))?;
         if let Ok(catalog) = self.cache.snapshot() {
             let hook = self.first_refresh.lock().unwrap().take();
             if let Some(hook) = hook {
@@ -277,6 +289,11 @@ impl CatalogPoller {
                 };
                 let page = match page.and_then(|page| {
                     if let Some(first) = &assembled {
+                        if page.catalog.trust_id != first.trust_id {
+                            return Err(ReadError::Changed(
+                                "catalog.get trust id changed between pages".into(),
+                            ));
+                        }
                         if page.catalog.catalog_version != first.catalog_version
                             || page.catalog.resolved_at_ms != first.resolved_at_ms
                         {
@@ -1284,6 +1301,120 @@ mod tests {
         let [_, mut last] = split_pages(&full_response(7, 10));
         last["resolved_at_ms"] = serde_json::json!(11);
         assert_restarts_without_mixing(Ok(last)).await;
+    }
+
+    #[tokio::test]
+    async fn trust_id_mismatch_restarts_without_mixing_pages() {
+        let [_, mut last] = split_pages(&full_response(7, 10));
+        last["trust_id"] = serde_json::json!("b5c5d3e41310b47d2bf2e7e3663c8c4f");
+        assert_restarts_without_mixing(Ok(last)).await;
+    }
+
+    /// A copy saved before trust ids, then one from each trust period in Model Catalog's own
+    /// samples: an upgraded store, a verified list, the list after a withdrawal, and a restored
+    /// store. Versions go down, as a restored store's can.
+    #[tokio::test]
+    async fn copies_from_every_trust_period_reload_under_their_own_id() {
+        use fusiform_protocol::{CatalogTrust, CatalogUse};
+
+        let dir = test_dir();
+        let path = dir.join("lkg.json");
+        let cache = Arc::new(
+            CatalogCache::open(&path)
+                .with_feature_floor(dir.join(broca_records::FEATURE_FLOOR_FILENAME)),
+        );
+        cache.refresh(full_response(9, 1)).unwrap();
+        let mut held = CatalogCache::open(&path).snapshot().unwrap();
+        assert_eq!(held.trust_id(), None);
+        for (version, file, earlier_copy) in [
+            (
+                8,
+                include_str!("../tests/fixtures/catalog-trust/upgraded-file.json"),
+                CatalogUse::Current,
+            ),
+            (
+                7,
+                include_str!("../tests/fixtures/catalog-trust/restored-file-before.json"),
+                CatalogUse::Refresh,
+            ),
+            (
+                6,
+                include_str!("../tests/fixtures/catalog-trust/recovered-file.json"),
+                CatalogUse::Refresh,
+            ),
+            (
+                5,
+                include_str!("../tests/fixtures/catalog-trust/restored-file-after.json"),
+                CatalogUse::Refresh,
+            ),
+        ] {
+            let record: CatalogTrust = serde_json::from_str(file).unwrap();
+            assert_eq!(record.permits(held.trust_id()), earlier_copy, "{file}");
+            let mut reply = full_response(version, 10);
+            reply.trust_id = Some(record.id.clone());
+            let route = scripted_route(vec![
+                Ok(serde_json::to_value(reply).unwrap()),
+                Ok(wrapped_refusal("no_coverage")),
+            ]);
+            CatalogPoller::with_route(route, identity(), cache.clone())
+                .poll()
+                .await
+                .unwrap();
+            let reopened = CatalogCache::open(&path);
+            assert_eq!(reopened.lkg_load_error(), None);
+            held = reopened.snapshot().unwrap();
+            assert_eq!(held.catalog_version(), version);
+            assert_eq!(record.permits(held.trust_id()), CatalogUse::Current);
+            assert!(held.model_for_serving("openai", "gpt-4o").is_some());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The feature floor's lock stands in for a slow disk: the install waits for it. On this
+    /// single-threaded runtime nothing else could run if the install waited on the worker.
+    #[tokio::test]
+    async fn an_install_that_waits_for_the_disk_leaves_the_async_worker_free() {
+        let dir = test_dir();
+        let floor = dir.join(broca_records::FEATURE_FLOOR_FILENAME);
+        let lock = broca_owner_only::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(floor.with_extension("lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let (progress, observed) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let progressed = observed
+                .recv_timeout(broca_test_support::EVENT_HANG_GUARD)
+                .is_ok();
+            drop(lock);
+            progressed
+        });
+
+        let mut reply = full_response(7, 10);
+        reply.trust_id = Some("b5c5d3e41310b47d2bf2e7e3663c8c4f".into());
+        let route = scripted_route(vec![
+            Ok(serde_json::to_value(reply).unwrap()),
+            Ok(wrapped_refusal("no_coverage")),
+        ]);
+        let cache = Arc::new(CatalogCache::open(dir.join("lkg.json")).with_feature_floor(&floor));
+        let poller = CatalogPoller::with_route(route.clone(), identity(), cache.clone());
+        // The scripted replies are ready at once, so the first poll of this future reaches the
+        // install before the second future runs.
+        let (polled, ()) = tokio::join!(poller.poll(), async {
+            assert_eq!(route.arguments.lock().unwrap().len(), 2);
+            assert!(cache.snapshot().is_err(), "the install is still waiting");
+            // The holder is gone if it already gave up; its own result reports that.
+            let _ = progress.send(());
+        });
+        polled.unwrap();
+        assert!(
+            holder.join().unwrap(),
+            "the install must not run on the async worker"
+        );
+        assert!(cache.snapshot().is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
