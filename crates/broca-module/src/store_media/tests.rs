@@ -307,6 +307,91 @@ async fn a_runs_writes_reach_the_index_before_it_hears_and_read_no_log() {
     assert!(shows(&body, 1), "{body}");
 }
 
+#[tokio::test]
+async fn a_held_batch_stores_both_an_input_photo_and_a_terminal_watermark() {
+    use broca_session_loop::durable::{Durable, SetupParts};
+    use broca_session_loop::parts::SharedParts;
+    use broca_session_loop::shared::ActorWriter;
+    use broca_session_store::fold::{conversation::Conversation, operations::Operations};
+    use broca_session_store::keys::Cipher;
+    use broca_session_store::record::{CallOutcome, OutcomeDisplayFact, ToolOutcome};
+
+    for cipher in Cipher::ALL {
+        let backend: &'static MemoryBackend = Box::leak(Box::default());
+        let key = deployment().creating(cipher);
+        let session = Session::create(backend, addr(), triple(), &key, false)
+            .await
+            .unwrap();
+        let mut store = Store::over(backend, session).await;
+        let mut held = broca_session_loop::media::HeldInputMedia::default();
+        held.hold(&reference(1), Arc::new(bytes(1)));
+        let mut photo_input = input("r", Placement::RunInput, None, photo("look", 1));
+        let Record::Input(input) = &mut photo_input else {
+            unreachable!()
+        };
+        input.written_at_ms = Some(50);
+        let mut batch = vec![
+            start("r", vec![store.config.clone()]),
+            photo_input,
+            facts(1, store.session.message_id(2)),
+            Record::ToolOutcome(ToolOutcome {
+                run_id: "r".into(),
+                batch_id: String::new(),
+                tool_call_id: broca_protocol::ToolCallId("synthetic".into()),
+                outcome: CallOutcome::Interrupted,
+                result_digest: broca_session_store::codec::Digest([0; 32]),
+                is_error: false,
+                reason: None,
+                finished_at_ms: Some(50),
+                detail: None,
+                hooks: None,
+                call_key: None,
+                yielded_by: None,
+                unsent_intent_key: None,
+                display_fact: Some(OutcomeDisplayFact {
+                    finished_at_ms: Some(50),
+                    outcome: Some("interrupted".into()),
+                    output_bytes: Some(0),
+                    unanswered: None,
+                }),
+                activity_watermark_ms: None,
+            }),
+        ];
+        let (mut writer, mut link) = ActorWriter::new(&store.session, None);
+        let mut build = |_: &Conversation, _: &Operations, _: u64| std::mem::take(&mut batch);
+        let mut appends = store.appends();
+        let mut parts = SharedParts::new(Box::new(MemoryParts::default()));
+        let mut durable = Durable {
+            writer: &mut appends,
+            parts: &mut parts,
+            store: None::<&SetupParts<&MemoryBackend>>,
+            media: Some(&mut held),
+        };
+        let (returned, ()) = tokio::join!(writer.append_with(&mut build, true), async {
+            let request = link.next().await.unwrap();
+            link.serve(&mut durable, request).await;
+        });
+        let returned = returned.unwrap();
+        let Some(Record::ToolOutcome(outcome)) = returned.last() else {
+            panic!("the run receives the outcome it appended");
+        };
+        assert_eq!(outcome.activity_watermark_ms, Some(51), "{cipher:?}");
+        assert_eq!(writer.operations().activity_watermark_ms, Some(51));
+        assert!(held.is_empty(), "the append consumed the held photo");
+
+        let view = Session::view(backend, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert_eq!(view.operations.activity_watermark_ms, Some(51));
+        let records = view.open_log_records().await.unwrap();
+        assert!(records
+            .iter()
+            .any(|(_, record)| record == returned.last().unwrap()));
+        let body = store.render().unwrap();
+        assert!(shows(&body, 1), "{cipher:?}: {body}");
+    }
+}
+
 /// A session that never captured an image keeps no index after 1,000 steps: none in memory,
 /// none saved by a seal, and the store's fold keeps its scalars only.
 #[tokio::test]

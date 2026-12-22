@@ -399,6 +399,10 @@ fn written_under(operations: &Operations) -> Option<ViewRef> {
 }
 
 impl<W: Writer> Writer for Placed<'_, W> {
+    fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
+        self.inner.record_tool_outcome_watermarks(records)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         self.inner.require_cycle_guidance().await
     }
@@ -515,7 +519,11 @@ impl<W: Writer> Writer for Placed<'_, W> {
             .append_with(
                 &mut |conversation, operations, first_seq| {
                     first = first_seq;
-                    let batch = build(conversation, operations, first_seq);
+                    let mut batch = build(conversation, operations, first_seq);
+                    if let Err(error) = record_display_facts(&mut batch, operations) {
+                        failure = Some(error);
+                        return Vec::new();
+                    }
                     let placing = Placing {
                         conversation,
                         first_seq,
@@ -832,6 +840,49 @@ pub struct Placing<'a> {
 /// last turn's facts with the calls it abandoned as cancelled.
 pub fn with_facts(batch: Vec<Record>, at: &Placing<'_>) -> Result<Vec<Record>, String> {
     with_facts_and_messages(batch, at).map(|(records, _)| records)
+}
+
+/// New loop terminals put their reply immediately before the outcome. Classify them only
+/// after the builder has set the final reason and detail, while append ordering is protected
+/// against concurrent cancellation. Historical records bypass this step.
+fn record_display_facts(records: &mut [Record], operations: &Operations) -> Result<(), String> {
+    let mut cancelled = operations
+        .run
+        .as_ref()
+        .filter(|run| run.finished.is_none() && run.cancel.is_some())
+        .map(|run| run.run_id.as_str());
+    let mut reply = None;
+    for record in records {
+        match record {
+            Record::ToolReply(record) => reply = Some(&*record),
+            Record::ToolOutcome(outcome) if outcome.display_fact.is_none() => {
+                let reply = reply.take().filter(|reply| {
+                    reply.run_id == outcome.run_id
+                        && reply.batch_id.as_deref() == Some(outcome.batch_id.as_str())
+                        && reply.result.tool_call_id == outcome.tool_call_id
+                });
+                let closed_at = outcome
+                    .finished_at_ms
+                    .or_else(|| reply.and_then(|reply| reply.finished_at_ms))
+                    .ok_or_else(|| {
+                        format!(
+                            "new tool outcome for {} has no closure time",
+                            outcome.tool_call_id.0
+                        )
+                    })?;
+                outcome.display_fact = Some(OutcomeDisplayFact::for_terminal(
+                    outcome,
+                    reply,
+                    closed_at,
+                    cancelled == Some(outcome.run_id.as_str()),
+                ));
+            }
+            Record::CancelRequest(cancel) => cancelled = Some(&cancel.run_id),
+            Record::RunStart(_) | Record::RunEnd(_) => cancelled = None,
+            _ => reply = None,
+        }
+    }
+    Ok(())
 }
 
 /// The final stored id of a step's assistant message, not the provider's message id.

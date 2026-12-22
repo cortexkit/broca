@@ -52,8 +52,8 @@ use broca_protocol::{BatchId, RunId, StepId, ToolCallId};
 use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::fold::operations::Operations;
 use broca_session_store::held::HeldBytes;
-use broca_session_store::record::{CallOutcome, Placement, Record, Stream};
-use cortexkit_role_llm_runner::live::LiveEvent;
+use broca_session_store::record::{CallOutcome, OutcomeDisplayFact, Placement, Record, Stream};
+use cortexkit_role_llm_runner::live::{LiveEvent, ToolFinished};
 
 /// One unit of a store session's control stream. Its cursor is `(seq, sub_index)`; the caller
 /// adds the session's cursor identity.
@@ -101,6 +101,34 @@ impl Units<'_> {
 
     fn boundary(&mut self, mid: &str, event: LiveEvent) {
         self.push(boundary_unit(mid.to_owned()), event);
+    }
+}
+
+enum ToolFinish<'a> {
+    Recorded(&'a OutcomeDisplayFact),
+    Legacy(&'a str),
+}
+
+impl ToolFinish<'_> {
+    fn event(&self, mid: &str, result: &ToolResult, observed_at: Option<u64>) -> Option<LiveEvent> {
+        Some(match self {
+            // Both members are required on the live wire. A partial fact may still be read
+            // as stored, but cannot supply a finish frame without inventing a value.
+            Self::Recorded(fact) => LiveEvent::ToolFinished(ToolFinished::new(
+                mid,
+                &result.tool_call_id.0,
+                fact.outcome.as_deref()?,
+                fact.output_bytes?,
+                fact.finished_at_ms,
+            )),
+            Self::Legacy(outcome) => tool_finished_event_at(
+                mid.to_owned(),
+                &result.tool_call_id,
+                outcome,
+                result,
+                observed_at,
+            ),
+        })
     }
 }
 
@@ -674,18 +702,23 @@ impl StoreControl {
                     .map(|(result, _)| result)
                     .filter(|result| result.tool_call_id == outcome.tool_call_id);
                 if let Some(result) = result {
-                    let name = match outcome.outcome {
-                        CallOutcome::NotDispatched => outcome
-                            .detail
-                            .as_ref()
-                            .and_then(|detail| {
-                                serde_json::from_value::<broca_records::record::NoDispatchReason>(
-                                    detail.clone().parse(),
-                                )
-                                .ok()
-                            })
-                            .map_or("error", |reason| no_dispatch_outcome(&reason)),
-                        other => tool_outcome(dispatch_outcome(other), &result, self.cancelled),
+                    let finish = match &outcome.display_fact {
+                        Some(fact) => ToolFinish::Recorded(fact),
+                        None => ToolFinish::Legacy(match outcome.outcome {
+                            CallOutcome::NotDispatched => outcome
+                                .detail
+                                .as_ref()
+                                .and_then(|detail| {
+                                    serde_json::from_value::<
+                                            broca_records::record::NoDispatchReason,
+                                        >(
+                                            detail.clone().parse()
+                                        )
+                                        .ok()
+                                })
+                                .map_or("error", |reason| no_dispatch_outcome(&reason)),
+                            other => tool_outcome(dispatch_outcome(other), &result, self.cancelled),
+                        }),
                     };
                     self.indeterminate.record_dispatch_terminal(
                         &outcome.tool_call_id,
@@ -693,12 +726,28 @@ impl StoreControl {
                     );
                     // A copy answered without a dispatch intent has its own key on its outcome,
                     // apart from any other copy of its id.
-                    let own = outcome.call_key.as_ref().map(|key| CallIdentity {
-                        key: Some(key.clone()),
-                        schema_pin: None,
-                        module_id: None,
-                    });
-                    self.terminal(&result, name, outcome.finished_at_ms, own, units);
+                    let own = if let Some(key) = outcome
+                        .unsent_intent_key
+                        .as_ref()
+                        .filter(|_| outcome.display_fact.is_some())
+                    {
+                        Some(
+                            self.calls
+                                .get(&outcome.tool_call_id)
+                                .filter(|identity| identity.key.as_ref() == Some(key))
+                                .cloned()
+                                .unwrap_or_else(|| CallIdentity {
+                                    key: Some(key.clone()),
+                                    ..Default::default()
+                                }),
+                        )
+                    } else {
+                        outcome.call_key.as_ref().map(|key| CallIdentity {
+                            key: Some(key.clone()),
+                            ..Default::default()
+                        })
+                    };
+                    self.terminal(&result, finish, outcome.finished_at_ms, own, units);
                     self.tool_changed(outcome, live, units);
                 }
                 let status = self
@@ -1001,7 +1050,7 @@ impl StoreControl {
     fn terminal(
         &mut self,
         result: &ToolResult,
-        outcome: &str,
+        finish: ToolFinish<'_>,
         observed_at: Option<u64>,
         own: Option<CallIdentity>,
         units: &mut Units<'_>,
@@ -1016,10 +1065,9 @@ impl StoreControl {
         let first_start = call.is_some() && self.started_tools.insert(id.clone());
         let identity = own.unwrap_or_else(|| self.calls.get(id).cloned().unwrap_or_default());
         let finished = |owner: &str| {
-            let mut event =
-                tool_finished_event_at(owner.to_owned(), id, outcome, result, observed_at);
+            let mut event = finish.event(owner, result, observed_at)?;
             identity.stamp(&mut event);
-            event
+            Some(event)
         };
         let event = match (&owner, &call) {
             (Some(owner), Some(call)) if first_start => {
@@ -1028,7 +1076,7 @@ impl StoreControl {
                 self.order_tool_started(&mut event, None);
                 Some(event)
             }
-            (Some(owner), Some(_)) => Some(finished(owner)),
+            (Some(owner), Some(_)) => finished(owner),
             // A result whose call isn't one the stored assistant message made has no lifecycle
             // to report.
             _ => None,
@@ -1042,7 +1090,8 @@ impl StoreControl {
         );
         if first_start {
             if let Some(owner) = &owner {
-                units.boundary(owner, finished(owner));
+                // Keep the boundary at its usual cursor position, even without a live event.
+                units.push_visible(Some(boundary_unit(owner.clone())), finished(owner), true);
             }
         }
     }
@@ -1244,7 +1293,13 @@ impl StoreControl {
                 if let Some((result, closed_at)) = self.reply.take() {
                     self.indeterminate
                         .record_dispatch_terminal(&result.tool_call_id, false);
-                    self.terminal(&result, "denied", closed_at, None, units);
+                    self.terminal(
+                        &result,
+                        ToolFinish::Legacy("denied"),
+                        closed_at,
+                        None,
+                        units,
+                    );
                 }
             }
             // A recovery's close-out result is the transcript reply just before it; it yields

@@ -72,6 +72,10 @@ pub trait Writer {
     /// Require the reader floor before storing a marked Chat run's render config.
     async fn require_chat_arrival_order(&mut self) -> Result<(), SessionError>;
 
+    /// Stamp new display-bearing terminal records under exclusive access to the actual writer.
+    /// The caller must keep that access until it appends this batch. Do not use for copied history.
+    fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError>;
+
     /// Appends `records` as one all-or-nothing batch and returns the first record's seq. With
     /// `barrier`, it returns only once the batch is durable.
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError>;
@@ -429,6 +433,10 @@ pub trait Writer {
 }
 
 impl<B: SessionBackend> Writer for Session<B> {
+    fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
+        Session::record_tool_outcome_watermarks(self, records)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         Session::require_cycle_guidance(self).await
     }
@@ -689,9 +697,10 @@ impl<B: SessionBackend> Writer for Session<B> {
                   + Send),
         barrier: bool,
     ) -> Result<Vec<Record>, SessionError> {
-        let records = build(&self.conversation, &self.operations, self.next_seq());
+        let mut records = build(&self.conversation, &self.operations, self.next_seq());
         if !records.is_empty() {
             let barrier = barrier || ends_run(&records);
+            self.record_tool_outcome_watermarks(&mut records)?;
             Session::append(self, &records, barrier).await?;
         }
         Ok(records)
