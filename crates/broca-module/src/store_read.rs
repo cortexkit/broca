@@ -1240,7 +1240,7 @@ pub(crate) fn latest_undelivered(
         .run
         .as_ref()
         .is_some_and(|run| run.finished.is_none());
-    operations.undelivered.as_ref().filter(|_| !open)
+    operations.undelivered.as_deref().filter(|_| !open)
 }
 
 /// The session's lifecycle beside a page: its latest run's state, and for an ended or paused

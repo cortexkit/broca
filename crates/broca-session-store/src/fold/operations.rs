@@ -1188,8 +1188,9 @@ state! {
         },
         /// The run of the latest queued send that ended undelivered, while no later run has
         /// started or ended. That run never started, so `run` still holds the one before it.
-        /// Readers of the latest run's state show this one unless `run` is going or paused.
-        37 opt pub undelivered: Undelivered => {
+        /// Readers of the latest run's state show this one unless `run` is going or paused. Boxed,
+        /// because every open session holds this state and almost none holds such a run.
+        37 opt pub undelivered: Box<Undelivered> => {
             owner: "queue",
             reset: "run_start or run_end",
             bound: Bound::Declared,
@@ -2354,7 +2355,7 @@ impl Operations {
             }
             Record::RunStart(_) | Record::RunEnd(_) => self.undelivered = None,
             Record::Retraction(retraction) if retraction.ended.is_some() => {
-                self.undelivered = Undelivered::of(retraction);
+                self.undelivered = Undelivered::of(retraction).map(Box::new);
             }
             // Admission writes at most one of each; were a second written, the first stands, as
             // it was the one in force when the second was.
