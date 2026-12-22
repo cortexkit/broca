@@ -1,5 +1,6 @@
 //! Orders observations and turns their evidence into a process-wide trust decision.
 
+use super::decision::TrustDecision;
 use super::store::{DiskStore, LastTrust, SavedTrust, StoreWriter};
 use super::*;
 
@@ -18,15 +19,6 @@ impl Observe for CatalogTrustSource {
     async fn observe(&self, started_at: Instant) -> TrustObservation {
         CatalogTrustSource::observe(self, started_at).await
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum TrustDecision {
-    Verified(CatalogTrust),
-    Withdrawn,
-    Pending,
-    Legacy,
-    Unreadable,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -148,7 +140,7 @@ impl State {
                     && self.saved.legacy_confirmed
                     && durable >= self.confirm_after =>
             {
-                TrustDecision::Legacy
+                TrustDecision::SavedLegacy
             }
             TrustObservation::Legacy
             | TrustObservation::InvalidStatus

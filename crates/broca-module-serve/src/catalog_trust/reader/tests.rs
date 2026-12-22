@@ -1,5 +1,7 @@
 use super::*;
 
+mod decisions;
+
 use std::future::{ready, Future};
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -399,13 +401,13 @@ async fn reader_leaves_no_open_marker_and_restart_preserves_lawful_legacy_confir
         &clock,
         TrustObservation::NoAnswer,
     );
-    assert_eq!(r.check().await.decision, TrustDecision::Legacy);
+    assert_eq!(r.check().await.decision, TrustDecision::SavedLegacy);
     *next.lock().unwrap() = TrustObservation::InvalidStatus;
     clock.advance(1_000);
     assert_eq!(r.check().await.decision, TrustDecision::Unreadable);
     *next.lock().unwrap() = TrustObservation::NoAnswer;
     clock.advance(1_000);
-    assert_eq!(r.check().await.decision, TrustDecision::Legacy);
+    assert_eq!(r.check().await.decision, TrustDecision::SavedLegacy);
     *next.lock().unwrap() =
         TrustObservation::Record(record(CatalogTrustState::FirstReleasePending, ID_B));
     clock.advance(1_000);

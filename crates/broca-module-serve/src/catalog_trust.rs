@@ -194,6 +194,7 @@ fn decode_status(value: Value) -> TrustObservation {
     }
 }
 
+mod decision;
 mod reader;
 mod store;
 #[cfg(test)]

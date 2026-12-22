@@ -16,17 +16,17 @@ fn verified() -> CatalogTrust {
     serde_json::from_str(VERIFIED_FILE).unwrap()
 }
 
-fn verified_status() -> Value {
+pub(super) fn verified_status() -> Value {
     serde_json::from_str(VERIFIED_STATUS).unwrap()
 }
 
-fn legacy_status() -> Value {
+pub(super) fn legacy_status() -> Value {
     let mut body = verified_status();
     body.as_object_mut().unwrap().remove("trust").unwrap();
     body
 }
 
-fn envelope(body: &Value, is_error: bool) -> Value {
+pub(super) fn envelope(body: &Value, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": body.to_string()}], "isError": is_error})
 }
 
