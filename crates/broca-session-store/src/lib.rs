@@ -12,6 +12,7 @@
 //! - `codec`: the tagged binary encoding every record, page and part is written in.
 //! - `content`: encodings for the renderer's message and content types.
 //! - `record`: the records of a session log, in two streams.
+//! - `imported_display`: the check of the display facts sealed with another runner's message.
 //! - `frame`: how one record sits in an open log, sealed in its session's mode.
 //! - `fold`: rebuilding a session's state from its records, one fold per stream.
 //! - `log`: the open log, written in all-or-nothing batches and read with its end classified.
@@ -69,6 +70,7 @@ pub mod fuzzing;
 pub mod head;
 pub mod held;
 pub mod idindex;
+pub mod imported_display;
 pub mod interned;
 pub mod keys;
 pub mod log;
