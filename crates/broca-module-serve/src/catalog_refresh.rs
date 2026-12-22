@@ -442,15 +442,27 @@ const CATALOG_RETRY_FIRST: Duration = Duration::from_secs(5);
 /// The longest wait between retries of a failing poll.
 const CATALOG_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 
-/// How long to wait before the next poll, given how many polls in a row have just failed.
+/// How often to poll, and for how long after the first success, on a computer that started
+/// without a saved catalog. A newly installed fusiform serves the current models before it has
+/// loaded its price history. Rows it derives from the history, such as aliases and the prices of
+/// resold models, are missing until then, and this loop doesn't hear when they arrive.
+const CATALOG_SETTLING_POLL: Duration = Duration::from_secs(2 * 60);
+const CATALOG_SETTLING: Duration = Duration::from_secs(10 * 60);
+
+/// How long to wait before the next poll, given how many polls in a row have just failed and
+/// whether the catalog may still be `settling` (see [`CATALOG_SETTLING`]).
 ///
 /// A failure waits a short, doubling delay rather than the full refresh interval. At boot
 /// fusiform is often not yet reachable when the first poll runs, and a short fusiform outage
 /// is ordinary; waiting the full interval after either kept the catalog on its last-known-good
 /// copy for half an hour per failed poll. A success returns to the normal cadence.
-fn next_poll_delay(consecutive_failures: u32) -> Duration {
+fn next_poll_delay(consecutive_failures: u32, settling: bool) -> Duration {
     if consecutive_failures == 0 {
-        return CATALOG_POLL_INTERVAL;
+        return if settling {
+            CATALOG_SETTLING_POLL
+        } else {
+            CATALOG_POLL_INTERVAL
+        };
     }
     let doublings = (consecutive_failures - 1).min(16);
     CATALOG_RETRY_FIRST
@@ -459,8 +471,9 @@ fn next_poll_delay(consecutive_failures: u32) -> Duration {
 }
 
 /// Start the refresh loop: every 30 minutes after a successful poll, sooner after a failed one
-/// (see [`next_poll_delay`]). The first poll runs in the detached task, after startup has
-/// finished wiring the cache; no fusiform route is opened by this function itself.
+/// or on a new computer (see [`next_poll_delay`]). The first poll runs in the detached task,
+/// after startup has finished wiring the cache; no fusiform route is opened by this function
+/// itself.
 pub fn spawn_catalog_poll(poller: Arc<CatalogPoller>) -> tokio::task::JoinHandle<()> {
     let warmup_until = poller.cache.snapshot().is_err().then(|| {
         let until = tokio::time::Instant::now() + CATALOG_WARMUP;
@@ -472,9 +485,15 @@ pub fn spawn_catalog_poll(poller: Arc<CatalogPoller>) -> tokio::task::JoinHandle
         // this first sleep; constructing the poller and spawning this loop never opens the route.
         tokio::time::sleep(Duration::from_millis(1)).await;
         let mut consecutive_failures: u32 = 0;
+        let mut settled_at = None;
         loop {
             match poller.poll().await {
-                Ok(()) => consecutive_failures = 0,
+                Ok(()) => {
+                    consecutive_failures = 0;
+                    if warmup_until.is_some() && settled_at.is_none() {
+                        settled_at = Some(tokio::time::Instant::now() + CATALOG_SETTLING);
+                    }
+                }
                 Err(error) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     let warming_up = warmup_until
@@ -503,11 +522,12 @@ pub fn spawn_catalog_poll(poller: Arc<CatalogPoller>) -> tokio::task::JoinHandle
                         target: "catalog",
                         "fusiform catalog refresh failed; retaining last-known-good memory, \
                          retrying in {}s: {error}",
-                        next_poll_delay(consecutive_failures).as_secs()
+                        next_poll_delay(consecutive_failures, false).as_secs()
                     );
                 }
             }
-            tokio::time::sleep(next_poll_delay(consecutive_failures)).await;
+            let settling = settled_at.is_some_and(|at| tokio::time::Instant::now() < at);
+            tokio::time::sleep(next_poll_delay(consecutive_failures, settling)).await;
         }
     })
 }
@@ -778,12 +798,63 @@ mod tests {
     /// normal interval.
     #[test]
     fn a_failed_poll_retries_on_a_capped_backoff() {
-        assert_eq!(next_poll_delay(0), CATALOG_POLL_INTERVAL);
-        assert_eq!(next_poll_delay(1), Duration::from_secs(5));
-        assert_eq!(next_poll_delay(2), Duration::from_secs(10));
-        assert_eq!(next_poll_delay(3), Duration::from_secs(20));
-        assert_eq!(next_poll_delay(8), CATALOG_RETRY_MAX);
-        assert_eq!(next_poll_delay(u32::MAX), CATALOG_RETRY_MAX);
+        assert_eq!(next_poll_delay(0, false), CATALOG_POLL_INTERVAL);
+        assert_eq!(next_poll_delay(1, false), Duration::from_secs(5));
+        assert_eq!(next_poll_delay(2, false), Duration::from_secs(10));
+        assert_eq!(next_poll_delay(3, false), Duration::from_secs(20));
+        assert_eq!(next_poll_delay(8, false), CATALOG_RETRY_MAX);
+        assert_eq!(next_poll_delay(u32::MAX, false), CATALOG_RETRY_MAX);
+        assert_eq!(next_poll_delay(1, true), Duration::from_secs(5));
+    }
+
+    /// The scripted replies of `polls` successful polls, the first of catalog version 7 and the
+    /// later ones of version 8.
+    fn growing_catalog(polls: usize) -> Arc<FakeRoute> {
+        let replies = (0..polls).flat_map(|poll| {
+            let full = full_response(if poll == 0 { 7 } else { 8 }, 10 + poll as i64);
+            [
+                Ok(tool_reply(serde_json::to_value(full).unwrap(), false)),
+                Ok(wrapped_refusal("no_coverage")),
+            ]
+        });
+        scripted_route(replies.collect())
+    }
+
+    fn polls(route: &FakeRoute) -> usize {
+        // A successful poll reads one page and the ChatGPT plane.
+        route.arguments.lock().unwrap().len() / 2
+    }
+
+    /// A new computer's fusiform serves its complete catalog minutes after its first one, so a
+    /// start without a saved catalog polls again soon, for ten minutes only.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_without_a_catalog_polls_again_until_the_catalog_settles() {
+        let cache = Arc::new(CatalogCache::empty());
+        let route = growing_catalog(7);
+        let task = start_test_poller(route.clone(), &cache);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(polls(&route), 1);
+        assert_eq!(cache.snapshot().unwrap().catalog_version(), 7);
+        tokio::time::sleep(CATALOG_SETTLING_POLL).await;
+        assert_eq!(polls(&route), 2);
+        assert_eq!(cache.snapshot().unwrap().catalog_version(), 8);
+        tokio::time::sleep(CATALOG_SETTLING).await;
+        assert_eq!(polls(&route), 6);
+        tokio::time::sleep(CATALOG_POLL_INTERVAL - CATALOG_SETTLING_POLL).await;
+        assert_eq!(polls(&route), 7, "the ordinary interval applies again");
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_with_a_saved_catalog_keeps_the_ordinary_interval() {
+        let cache = Arc::new(CatalogCache::empty());
+        let first = CatalogPoller::with_route(growing_catalog(1), identity(), cache.clone());
+        first.poll().await.unwrap();
+        let route = growing_catalog(2);
+        let task = start_test_poller(route.clone(), &cache);
+        tokio::time::sleep(CATALOG_POLL_INTERVAL - Duration::from_secs(1)).await;
+        assert_eq!(polls(&route), 1);
+        task.abort();
     }
 
     /// The refresh loop polls again within a minute when fusiform is unreachable at boot,
