@@ -144,8 +144,8 @@ impl Side {
         assert_eq!(listed, keyed, "run.tool_calls, {when}");
     }
 
-    /// Runs a second send that makes no calls, to its end.
-    async fn runs_again(&self) {
+    /// Starts a second run, `r2`, under the plan and tools of the first.
+    pub(super) async fn runs_again(&self) {
         let mut request = request("again");
         request.tools = None;
         request.inherit_frozen = broca_protocol::request::InheritedParam::ALL

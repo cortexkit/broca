@@ -203,17 +203,15 @@ async fn each_way_a_call_ends_is_told_alike_live_and_saved() {
     assert!(side.registry.stop_and_seal().await);
 }
 
-/// The records an older build stored for `side`'s run, which are these without the ends they
-/// tell of, still replay and read as that build told them: a hook's refusal was an error like
-/// any other, with nothing on a read about why.
-async fn older_hook_records_are_told_as_before(side: &Side) {
+/// Makes `records`, a session with one tool step, what an older build would have stored of it:
+/// no call's end tells its outcome or size or marks the session as changed, and the closed step's
+/// facts are worked out from what is left. Returns the message that made the calls.
+pub(super) fn without_ends(records: &mut [(u64, Record)]) -> Arc<broca_protocol::Message> {
     use broca_session_loop::entries::{turn_facts, CallEvent, Terminal};
-    let stored = side.stored().await;
-    let mut records = stored.records_from(0).await.unwrap();
     let mut assistant = None;
     let mut reply = None;
     let mut events = Vec::new();
-    for (seq, record) in &mut records {
+    for (seq, record) in records {
         match record {
             Record::Assistant(answer) if assistant.is_none() => {
                 assistant = Some(answer.message.clone());
@@ -234,6 +232,16 @@ async fn older_hook_records_are_told_as_before(side: &Side) {
             _ => {}
         }
     }
+    assistant.expect("a step made the calls")
+}
+
+/// The records an older build stored for `side`'s run, which are these without the ends they
+/// tell of, still replay and read as that build told them: a hook's refusal was an error like
+/// any other, with nothing on a read about why.
+async fn older_hook_records_are_told_as_before(side: &Side) {
+    let stored = side.stored().await;
+    let mut records = stored.records_from(0).await.unwrap();
+    let assistant = without_ends(&mut records);
     let mut control = crate::store_control::StoreControl::default();
     let mut told = HashMap::new();
     for (at, (seq, record)) in records.iter().enumerate() {
@@ -255,11 +263,7 @@ async fn older_hook_records_are_told_as_before(side: &Side) {
             _ => None,
         })
         .unwrap();
-    let times = serde_json::to_value(crate::store_read::turn_times(
-        assistant.as_ref().unwrap(),
-        turn,
-    ))
-    .unwrap();
+    let times = serde_json::to_value(crate::store_read::turn_times(&assistant, turn)).unwrap();
     for (id, bytes) in [("vetoed", 12), ("hook_down", 54)] {
         assert_eq!(told[id], ("error".to_owned(), bytes, Some(T)));
         let time = times

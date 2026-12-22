@@ -208,7 +208,7 @@ pub(super) fn prompt_at(side: &Side, call: usize) -> Value {
 
 /// Sends `text` as a later run of the session's plan and waits for it to complete. The index of
 /// the provider call its first step made.
-async fn later_run(side: &Side, run_id: &str, text: &str) -> usize {
+pub(super) async fn later_run(side: &Side, run_id: &str, text: &str) -> usize {
     let call = side.provider.calls().len();
     let outcome = side
         .send_request(run_id, untooled(text), Some(planned("plan-1", None)))
