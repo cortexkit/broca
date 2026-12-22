@@ -22,7 +22,9 @@
 //! private place nothing else reads until it is whole. An import that stopped between batches
 //! can't be continued, taken back or sealed, and reads don't hide the rows it wrote, so its
 //! private copy is thrown away. In return an archive checks each import whole before it stores
-//! any of it (see `archive`), and appends only what it checked.
+//! any of it (see `archive`), and appends only what it checked. Each import's id map names every
+//! id so far; the next seal lets go of those a later import replaced, and they are deleted with
+//! the log it replaces, after the grace period.
 
 use std::sync::Arc;
 
@@ -86,6 +88,26 @@ pub(crate) fn id_map_name(ids: &ImportedIds) -> String {
         &hex(&ids.generation.0)[..16],
         ids.seq,
     )
+}
+
+/// The id maps of an archive that a later import replaced: those named by the state its open log
+/// started from (`before`) and by the imports in the log's `records`, but for `current`, the
+/// session's only map now. Once a seal takes the records out of the open log, no check compares
+/// one map with the next again, so nothing reads these any more.
+pub(super) fn replaced_id_maps<'a>(
+    before: Option<&'a ImportedIds>,
+    records: &'a [(u64, Record)],
+    current: Option<&'a ImportedIds>,
+) -> impl Iterator<Item = String> + 'a {
+    let imports = records.iter().filter_map(|(_, record)| match record {
+        Record::RunStart(start) => start.imported_ids.as_ref(),
+        _ => None,
+    });
+    before
+        .into_iter()
+        .chain(imports)
+        .filter(move |ids| Some(*ids) != current)
+        .map(id_map_name)
 }
 
 /// The name of the receipt object beside the id map `ids` points at.

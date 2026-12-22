@@ -529,6 +529,13 @@ impl<B: SessionBackend> Session<B> {
         };
         let mut replaced = Vec::new();
         replaced.extend(media_replaced);
+        if self.head.start.is_some() {
+            replaced.extend(super::import::replaced_id_maps(
+                checkpoint.operational.imported_ids.as_ref(),
+                records,
+                settled.imported_ids.as_ref(),
+            ));
+        }
         let mut transcript_dir = self.head.transcript_dir.clone();
         if !transcript.is_empty() {
             let object = format!("{name}/t");

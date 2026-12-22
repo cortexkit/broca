@@ -328,8 +328,11 @@ enum Named {
         object: MediaObject,
     },
     Setup(PartRef),
-    /// An import's id map and receipt.
-    Import(ImportedIds),
+    /// An import's receipt, and its id map if `map` is set.
+    Import {
+        ids: ImportedIds,
+        map: bool,
+    },
     /// An enrollment's decisions.
     Enrollment(crate::record::EnrollmentOverlayRef),
     /// The saved media index a checkpoint names.
@@ -358,11 +361,28 @@ fn named_by(record: &Record) -> Vec<Named> {
         .collect();
     named.extend(named_parts(record).iter().cloned().map(Named::Setup));
     match record {
-        Record::RunStart(start) => named.extend(start.imported_ids.clone().map(Named::Import)),
+        Record::RunStart(start) => named.extend(
+            start
+                .imported_ids
+                .clone()
+                .map(|ids| Named::Import { ids, map: true }),
+        ),
         Record::CompactionEnrolled(enrolled) => {
             named.push(Named::Enrollment(enrolled.overlay.clone()))
         }
         _ => {}
+    }
+    named
+}
+
+/// [`named_by`] for a sealed record. An archive's seal lets go of the id maps later imports
+/// replaced, so a sealed import of one doesn't need its map: the state names the current one.
+fn named_by_sealed(record: &Record, archive: bool) -> Vec<Named> {
+    let mut named = named_by(record);
+    for file in &mut named {
+        if let Named::Import { map, .. } = file {
+            *map = !archive;
+        }
     }
     named
 }
@@ -372,7 +392,7 @@ fn named_by_state(operations: &Operations) -> Vec<Named> {
     let mut named: Vec<Named> = operations
         .imported_ids
         .clone()
-        .map(Named::Import)
+        .map(|ids| Named::Import { ids, map: true })
         .into_iter()
         .collect();
     named.extend(
@@ -449,14 +469,16 @@ impl<B: SessionBackend> Objects<'_, B> {
                 }
                 Err(LookupError::KeyUnavailable) => Err(Stop::Error(RestoreError::KeyUnavailable)),
             },
-            Named::Import(ids) => {
-                let map = super::import::id_map_name(ids);
-                let whole = self
-                    .sealed_object(&map)
-                    .await?
-                    .is_some_and(|bytes| ImportedIdMap::decode(&bytes).is_ok());
-                if !whole {
-                    return Ok(Some(format!("import id map {map}")));
+            Named::Import { ids, map } => {
+                if *map {
+                    let name = super::import::id_map_name(ids);
+                    let whole = self
+                        .sealed_object(&name)
+                        .await?
+                        .is_some_and(|bytes| ImportedIdMap::decode(&bytes).is_ok());
+                    if !whole {
+                        return Ok(Some(format!("import id map {name}")));
+                    }
                 }
                 let receipt = super::import::receipt_name(ids);
                 let Some(decoded) = self
@@ -692,7 +714,8 @@ async fn check_version<B: SessionBackend>(
                 let records = opened.block(position).map_err(|_| lacks(segment.clone()))?;
                 for (_, record) in records.iter().filter(|(seq, _)| entry.keeps(*seq)) {
                     retained_routing_admission |= record_has_routing_admission(record);
-                    if let Some(what) = objects.first_lacking(named_by(record)).await? {
+                    let named = named_by_sealed(record, head.start.is_some());
+                    if let Some(what) = objects.first_lacking(named).await? {
                         return Err(lacks(what));
                     }
                 }

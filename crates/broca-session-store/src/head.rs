@@ -77,8 +77,8 @@ crate::message! {
 }
 
 crate::message! {
-    /// What a committed change stopped naming: the log it replaced and the directory pages it
-    /// rewrote. They're deleted once `unreferenced_at_ms` is a grace period old, so a reader that
+    /// What a committed change stopped naming: the log it replaced, the directory pages it
+    /// rewrote, and in an archive the id maps later imports replaced. They're deleted once `unreferenced_at_ms` is a grace period old, so a reader that
     /// read the head just before the commit can finish reading them first.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct PendingDeletion {
