@@ -94,18 +94,11 @@ pub fn recheck_frozen_service_tier(
     let Some(level) = frozen.service_tier_applied else {
         return Ok(None);
     };
-    check_family(route, frozen)?;
     if level == LogicalServiceTier::Standard {
-        if frozen.wire_mode.is_some()
-            || frozen.speed.is_some()
-            || !matches!(frozen.service_tier.as_deref(), None | Some("default"))
-        {
-            return Err(
-                "The frozen Standard service tier carries nonstandard request bytes.".into(),
-            );
-        }
+        check_frozen_standard(route, frozen)?;
         return Ok(Some(STANDARD_QUOTE));
     }
+    check_family(route, frozen)?;
     let ids = catalog.mode_wire_ids(provider_id, model_id);
     let priced = catalog.quoted_modes(provider_id, model_id);
     let plan = tier_plan(
@@ -124,10 +117,23 @@ pub fn recheck_frozen_service_tier(
     Ok(Some(plan.into()))
 }
 
-pub(super) fn check_family(
+/// A Standard request can keep the provider's explicit `default` value, but not any
+/// nonstandard wire parameters. This check does not need a current catalog snapshot.
+pub(super) fn check_frozen_standard(
     route: TierRoute<'_>,
     frozen: &FrozenRenderConfig,
 ) -> Result<(), String> {
+    check_family(route, frozen)?;
+    if frozen.wire_mode.is_some()
+        || frozen.speed.is_some()
+        || !matches!(frozen.service_tier.as_deref(), None | Some("default"))
+    {
+        return Err("The frozen Standard service tier carries nonstandard request bytes.".into());
+    }
+    Ok(())
+}
+
+fn check_family(route: TierRoute<'_>, frozen: &FrozenRenderConfig) -> Result<(), String> {
     if route.family != frozen.family_id {
         return Err(format!(
             "The service tier route uses {:?}, not the resolved {:?} wire family.",

@@ -947,7 +947,7 @@ fn resolve_provider_inner(
                 .split_once('/')
                 .ok_or("The frozen service tier has no catalog model.")?;
             if recorded.service_tier_applied == Some(broca_protocol::LogicalServiceTier::Standard) {
-                service_tier::check_family(route, recorded)?;
+                service_tier::check_frozen_standard(route, recorded)?;
             } else {
                 let catalog = crate::catalog().map_err(|error| error.to_string())?;
                 recheck_frozen_service_tier(&catalog, route, vendor, model_id, recorded)?;
