@@ -2722,6 +2722,7 @@ async fn pending_bind_goodbye_cannot_publish_a_late_ack() {
                 scope: broca_protocol::SendScope::Unstamped,
                 stamped_project: None,
                 consumer_format: Default::default(),
+                call_mode: None,
             },
             cancel,
             refusal: Ok(None),

@@ -561,6 +561,9 @@ struct BindObservation {
     /// What the consumer declared about reading tool replies, under either version's name for
     /// the reply format.
     consumer_format: crate::llm_tools::ConsumerFormat,
+    /// Whether the model, a program or a flow makes the calls on this route, as the daemon
+    /// derived it from the scope. `None` only before a bind.
+    call_mode: Option<subc_protocol::call_mode::CallMode>,
 }
 
 /// Preserve the scope identity, including the agent and run identifiers of an agent-run scope
@@ -1415,6 +1418,7 @@ where
                                                     bind.principal.as_ref(),
                                                     &bind.scope,
                                                     bind.consumer_format,
+                                                    bind.call_mode.as_ref(),
                                                     bind.stamped_project.as_ref().and_then(
                                                         |stamp| stamp.project_id.as_deref(),
                                                     ),
@@ -1698,6 +1702,7 @@ async fn handle_control_request(
             target,
             role_versions,
             consumer_capabilities,
+            call_mode,
             ..
         } => {
             stall::method_context(1);
@@ -1754,6 +1759,12 @@ async fn handle_control_request(
                     .map(crate::scope_workdir::StampedProject::from_stamp),
                 consumer_format: crate::llm_tools::ConsumerFormat::from_capabilities(
                     consumer_capabilities.as_deref(),
+                ),
+                // A daemon that predates call modes sends none; the scope gives the same answer.
+                call_mode: Some(
+                    call_mode.unwrap_or_else(|| {
+                        subc_protocol::call_mode::derive_call_mode(scope.as_ref())
+                    }),
                 ),
             };
             if !serves_bind_target(&target, bind.role, routes.llm_tools.is_some()) {

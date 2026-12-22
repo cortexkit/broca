@@ -6,7 +6,9 @@ use broca_store::grants::{GrantsStore, HeldCall, HeldState, HoldRequest};
 use broca_store::system_one::{BatchScope, StoredBatch};
 use cortexkit_llm_tools::classify;
 use cortexkit_role_classifier::errors::Refusal;
+use cortexkit_role_tool_provider::catalog::{select_direct, select_tools_omitting, CatalogTool};
 use serde_json::{json, value::RawValue, Value};
+use subc_protocol::call_mode::CallMode;
 use subc_protocol::tool_call::ToolCallRequest;
 use tokio::sync::watch;
 
@@ -492,23 +494,29 @@ impl LlmTools {
         scope: &SendScope,
         consumer: ConsumerFormat,
     ) -> Answer {
-        self.answer_for_consumer_in_project(body, principal, scope, consumer, None)
+        self.answer_for_consumer_in_project(body, principal, scope, consumer, None, None)
             .await
     }
 
-    /// `stamped_project_id` comes only from the daemon scope stamp, never the bind identity
-    /// or a workdir-derived project. Unstamped callers cannot use project-wide grants.
+    /// `call_mode` is the mode the daemon derived for the route, or `None` for a caller inside
+    /// this process, which has no route. `stamped_project_id` comes only from the daemon scope
+    /// stamp, never the bind identity or a workdir-derived project. Unstamped callers cannot
+    /// use project-wide grants.
     pub async fn answer_for_consumer_in_project(
         self: &Arc<Self>,
         body: &[u8],
         principal: Option<&BindPrincipal>,
         scope: &SendScope,
         consumer: ConsumerFormat,
+        call_mode: Option<&CallMode>,
         stamped_project_id: Option<&str>,
     ) -> Answer {
         let reads_held_reply = consumer.held_reply;
         let call: ToolCallRequest = serde_json::from_slice(body)
             .map_err(|e| unspent(Refusal::invalid_params("request", e.to_string())))?;
+        if let Some(mode) = call_mode {
+            check_call_mode(&call.name, mode)?;
+        }
         match call.name.as_str() {
             // Refusals of model tool calls, an unknown tool name included, state spend; the
             // provider's own operations (`role.describe`, `tool.catalog`, late results) do not.
@@ -517,6 +525,11 @@ impl LlmTools {
                 json!({
                     "majors": [{"version":"tool-provider/v1", "ops":["role.describe", "tool.catalog", "late_results", "late_results.ack"], "stability":"alpha"}],
                     "implementation_version": env!("CARGO_PKG_VERSION"),
+                    "capabilities": [
+                        cortexkit_role_tool_provider::CATALOG_DIRECT,
+                        cortexkit_role_tool_provider::CATALOG_TOOLS_OMIT,
+                        cortexkit_role_tool_provider::CATALOG_TOOLS,
+                    ],
                 }),
             ),
             "tool.catalog" => self.catalog(&call.arguments, consumer.result_format),
@@ -664,7 +677,11 @@ impl LlmTools {
         let request: cortexkit_role_tool_provider::catalog::CatalogRequest =
             serde_json::from_value(arguments.clone())
                 .map_err(|e| catalog_error("arguments", e.to_string()))?;
-        if let Some(field) = request.params.keys().next() {
+        if let Some(field) = request
+            .params
+            .keys()
+            .find(|key| !CATALOG_PARAMS.contains(&key.as_str()))
+        {
             return Err(catalog_error(
                 &format!("params.{field}"),
                 format!("model tools have no catalog parameter {field}"),
@@ -728,6 +745,9 @@ impl LlmTools {
             [classify] if include_classify => hash(classify),
             _ => hash(&json!(tools)),
         };
+        // The generation names everything offered, so it stays the same however a request
+        // narrows the answer.
+        let omitted = narrow(&request.params, &mut tools)?;
         let mut answer =
             json!({"generation":generation,"tools":tools,"capabilities":{"late_results":true}});
         if let Some(composition) = request.composition {
@@ -743,6 +763,10 @@ impl LlmTools {
             );
         }
         answer["catalog_digest"] = json!(digest);
+        // Outside the digest, which covers only what is served.
+        if let Some(omitted) = omitted {
+            answer["omitted"] = json!(omitted);
+        }
         raw(None, answer)
     }
 
@@ -1617,6 +1641,52 @@ fn error(refusal: Refusal, spend: Option<Spend>) -> Vec<u8> {
 /// A refusal returned before this invocation sent anything to a provider.
 fn unspent(refusal: Refusal) -> Vec<u8> {
     error(refusal, Some(Spend::Nothing))
+}
+
+/// The catalog parameters broca takes: `tools` names the tools wanted, `tools_missing: "omit"`
+/// leaves out a name broca doesn't serve now instead of refusing the list, and `direct` keeps
+/// only the tools the model itself may call.
+const CATALOG_PARAMS: [&str; 3] = ["tools", "tools_missing", "direct"];
+
+/// Keep the tools a catalog request asked for, in the order broca lists them. Returns the names
+/// it left out when the request sent `tools_missing: "omit"`.
+fn narrow(
+    params: &serde_json::Map<String, Value>,
+    tools: &mut Vec<Value>,
+) -> Result<Option<Vec<String>>, Vec<u8>> {
+    let refused = |error| serde_json::to_vec(&error).expect("catalog refusal encodes");
+    let offered: Vec<CatalogTool> =
+        serde_json::from_value(json!(tools)).expect("broca's own catalog decodes");
+    let selected = select_tools_omitting(params, &offered).map_err(refused)?;
+    let kept = select_direct(params, &selected.tools).map_err(refused)?;
+    tools.retain(|tool| kept.iter().any(|kept| tool["name"] == kept.name.as_str()));
+    Ok(selected.omitted)
+}
+
+/// Refuse a model tool call on a route whose mode the tool doesn't list. The model can't call
+/// these tools itself: only a program or a flow can. A name broca doesn't serve, and the
+/// provider's own operations, pass.
+fn check_call_mode(name: &str, mode: &CallMode) -> Result<(), Vec<u8>> {
+    let model_tool = [
+        CLASSIFY_TOOL_NAME,
+        extract::NAME,
+        super::complete::COMPLETE_TOOL_NAME,
+    ]
+    .contains(&name);
+    let mode = json!(mode);
+    if !model_tool
+        || mode
+            .as_str()
+            .is_some_and(|mode| cortexkit_llm_tools::MODES.contains(&mode))
+    {
+        return Ok(());
+    }
+    let refusal = json!({
+        "code": cortexkit_role_tool_provider::errors::CALL_MODE_UNSUPPORTED,
+        "message": format!("{name} can be called only from a program or an automation, not by the model directly"),
+        "detail": {"tool": name, "mode": mode},
+    });
+    Err(Spend::Nothing.mark_body(serde_json::to_vec(&refusal).expect("refusal encodes")))
 }
 
 fn catalog_error(field: &str, message: String) -> Vec<u8> {

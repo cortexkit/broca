@@ -163,6 +163,20 @@ the selection it was held with, without selecting again. The result names the
 model actually used; repeating a recorded `call_key` returns that outcome
 without calling routing or the provider again.
 
+Programs and flows call the model tools (`llm_classify`, `llm_extract` and
+`llm_complete`); a model can't call them directly. The catalog lists them for the modes
+`codemode` and `flow`, and a call on a route in any other mode is refused as
+`call_mode_unsupported` with nothing spent. `tool.catalog` takes three optional parameters:
+
+- `tools`: the names wanted. A name broca doesn't serve now, such as `llm_classify`
+  without a usable sign-in, refuses the request.
+- `tools_missing: "omit"`: leave such names out instead and return them in `omitted`.
+- `direct`: which of the named tools the model may call itself. For these tools it is
+  `[]`, and the answer then lists none, because programs read the unfiltered catalog.
+
+`role.describe` declares the three as `tool-catalog-tools/v1`, `tool-catalog-tools-omit/v1`
+and `tool-catalog-direct/v1`.
+
 ## `extractor/v1`
 
 Open a broca management route with `role_versions: {"extractor":"v1"}` and a

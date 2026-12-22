@@ -233,6 +233,24 @@ const SITES: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "route.rs",
+        "to_vec(&error).expect(\"catalog refusal encodes\")",
+        1,
+        "no member: a tool.catalog refusal answers no model call",
+    ),
+    (
+        "route.rs",
+        "\"code\": cortexkit_role_tool_provider::errors::CALL_MODE_UNSUPPORTED",
+        1,
+        "no spend: mark_body",
+    ),
+    (
+        "route.rs",
+        "to_vec(&refusal).expect(\"refusal encodes\")",
+        1,
+        "no spend: mark_body (the same call_mode_unsupported body)",
+    ),
+    (
+        "route.rs",
         "refusal_body(&refusal)",
         1,
         "the route's `error`: its caller states the spend",

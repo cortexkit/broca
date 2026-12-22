@@ -1084,6 +1084,7 @@ impl ProjectRig {
                     result_format: None,
                     held_reply: true,
                 },
+                Some(&subc_protocol::call_mode::CallMode::Codemode),
                 project,
             )
             .await
@@ -1223,6 +1224,7 @@ async fn revoke_start_gate_does_not_delay_a_standing_deny() {
                 result_format: None,
                 held_reply: true,
             },
+            Some(&subc_protocol::call_mode::CallMode::Codemode),
             Some("project-a"),
         )
         .await
