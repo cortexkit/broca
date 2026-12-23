@@ -2,7 +2,9 @@
 //!
 //! A runner serves a package in pages on its `llm-runner` role, to the module it exported the
 //! package for. The daemon tells it which module asks. The route names the session that the chat
-//! goes on in and no scope: the package belongs to a module, not to a scope.
+//! goes on in and no scope: the package belongs to a module, not to a scope. Like every operation
+//! of that role, a page is asked for on the runner's management surface, and answered inside
+//! `result`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,7 +41,7 @@ pub struct SubcPackageRoute {
 impl SubcPackageRoute {
     pub fn new(conn: Arc<SubcConnection>, runner_module: &str, bind: &BindIdentity) -> Self {
         Self {
-            route: Arc::new(RoleRoute::without_discovery(conn, ROLE, VERSION)),
+            route: Arc::new(RoleRoute::without_discovery(conn, ROLE, VERSION).on_management()),
             runner_module: runner_module.to_owned(),
             bind: bind.clone(),
         }
@@ -49,17 +51,31 @@ impl SubcPackageRoute {
     pub async fn read(&self, method: &str, params: &Value) -> Result<Value, PackageRouteError> {
         let request = json!({ "method": method, "params": params });
         let deadline = Instant::now() + PAGE_BUDGET;
-        self.route
-            .call(
-                &self.runner_module,
-                &self.bind,
-                None,
-                &request,
-                deadline,
-                true,
-            )
-            .await
-            .map_err(read_error)
+        let reply = self.route.call(
+            &self.runner_module,
+            &self.bind,
+            None,
+            &request,
+            deadline,
+            true,
+        );
+        answer_in(reply.await.map_err(read_error)?)
+    }
+}
+
+/// The answer in a role's `reply`.
+fn answer_in(reply: Value) -> Result<Value, PackageRouteError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        result: Value,
+    }
+    match serde_json::from_value(reply) {
+        Ok(Reply { result }) => Ok(result),
+        Err(error) => Err(PackageRouteError::Refused {
+            code: errors::HARNESS_MOVE_PACKAGE_INVALID.into(),
+            message: format!("the runner's reply isn't one of its role: {error}"),
+        }),
     }
 }
 
@@ -99,6 +115,20 @@ fn read_error(error: FetchError) -> PackageRouteError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_is_taken_out_of_its_reply() {
+        let page = json!({"package_id": "p"});
+        assert_eq!(answer_in(json!({"result": page})), Ok(page.clone()));
+        for reply in [page.clone(), json!({"result": page, "more": 1}), json!([])] {
+            let refused = answer_in(reply).unwrap_err();
+            assert!(
+                matches!(&refused, PackageRouteError::Refused { code, .. }
+                    if code == errors::HARNESS_MOVE_PACKAGE_INVALID),
+                "{refused:?}"
+            );
+        }
+    }
 
     /// Only a runner's own lasting refusal ends an import. Whatever keeps a page from being asked
     /// for may pass.

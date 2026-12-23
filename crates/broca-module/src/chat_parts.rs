@@ -155,7 +155,7 @@ impl<'a> Earlier<'a> {
     /// Opens `named`, or takes it as it is open already.
     pub(crate) async fn open(&self, named: &EarlierPart) -> Result<PartRows, ServeError> {
         match opened(self.store, named).await {
-            Ok(open) => Ok(PartRows::new(open, through(named), is_closed(named))),
+            Ok(open) => Ok(rows_of(open, named)),
             Err(error) => {
                 tracing::warn!(
                     store = %named.store,
@@ -213,8 +213,13 @@ macro_rules! ask_parts {
 }
 pub(crate) use ask_parts;
 
+/// The rows of `named`, which is open as `open`.
+pub(crate) fn rows_of(open: Arc<opened::OpenPart>, named: &EarlierPart) -> PartRows {
+    PartRows::new(open, through(named), is_closed(named))
+}
+
 /// Whether another module wrote the part, so that a page of it is a page of closed rows.
-fn is_closed(named: &EarlierPart) -> bool {
+pub(crate) fn is_closed(named: &EarlierPart) -> bool {
     named.store != OWN_STORE
 }
 

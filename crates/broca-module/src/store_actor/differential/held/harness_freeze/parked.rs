@@ -1,5 +1,5 @@
-//! Crash cuts of a run whose held call was answered. A frozen chat takes each of them to its end, as
-//! it would without the freeze, and is idle then.
+//! Crash cuts of a run with a held call. A frozen chat takes each run whose call was answered to its
+//! end, as it would without the freeze, and is idle then. A run whose call waits for a person stays.
 
 use super::super::release;
 use super::*;
@@ -174,5 +174,92 @@ async fn harness_freeze_ends_a_resumed_run_cut_before_its_next_step_as_without_i
         assert!(side.registry.stop_and_seal().await);
     }
     assert_eq!(ends[0], ends[1]);
+    assert!(source.registry.stop_and_seal().await);
+}
+
+/// A run stopped by a restart was taken up again and sent the two calls of its answer. One waits for
+/// a person's approval, and the process ended before the other one answered. The restart's pause
+/// still stands then, because only a step clears it. Neither the next open nor the command that
+/// takes up runs stopped by a restart moves the run while the chat is frozen, and every read says
+/// that it is paused. After the abort it ends as it does without a freeze, and no call is sent again.
+#[tokio::test]
+async fn harness_freeze_keeps_a_run_cut_by_a_restart_while_a_call_waits_for_a_person() {
+    use broca_session_store::record::{Pause, Resumed};
+    let source = Side::new(true, Cipher::None, vec![release::two_reads("m1")]).await;
+    *source.executor.tools.6.lock().unwrap() = vec!["c1"];
+    source.send().await;
+    source.idle().await;
+    let mut records = ledger(&source).await;
+    let sent = source.executor.tools.0.load(Ordering::SeqCst);
+    assert_eq!(sent, 2);
+    records.retain(|record| match record {
+        Record::ToolHeld(held) => held.tool_call_id.0 == "c1",
+        Record::Pause(_) => false,
+        _ => true,
+    });
+    let batch = records
+        .iter()
+        .position(|record| matches!(record, Record::BatchStart(_)))
+        .unwrap();
+    // The new chat's log starts with a record of its own, so `records[0]` gets sequence 2.
+    let pause_seq = batch as u64 + 2;
+    records.splice(
+        batch..batch,
+        [
+            Record::Pause(Pause {
+                run_id: "r1".into(),
+                reason: broca_protocol::PauseReason::Restart,
+                ts_ms: broca_core::clock::epoch_millis(),
+                error: None,
+                account_limit: None,
+                spend_limit: None,
+                routing_admission: None,
+            }),
+            Record::Resumed(Resumed {
+                run_id: "r1".into(),
+                resumed_from_seq: pause_seq,
+                messages: 0,
+                model_steps: 0,
+                tool_results: 0,
+                redone: vec![],
+                indeterminate: vec![],
+            }),
+        ],
+    );
+
+    let control = cut(&source, "cut-unfrozen", &records).await;
+    open(&control).await;
+    let ended = finished(&control).await;
+    assert!(control.registry.stop_and_seal().await);
+
+    records.push(freeze());
+    let side = cut(&source, "cut-frozen", &records).await;
+    let assert_kept = || async {
+        let status = side.status().await;
+        assert_eq!(
+            (&status["state"], &status["reason"]),
+            (&json!("paused"), &json!("restart")),
+            "{status}"
+        );
+        assert_eq!(ledger(&side).await.len(), records.len());
+    };
+    assert_kept().await;
+    open(&side).await;
+    assert_kept().await;
+    super::super::restart::resume_command(&side).await;
+    side.idle().await;
+    assert_kept().await;
+    let actor = side.registry.actor_for(&side.key).await.unwrap();
+    let answer = freeze_live(&actor).await;
+    assert_eq!(
+        (answer.idle, answer.paused.as_deref()),
+        (false, Some("tool_held"))
+    );
+
+    thaw_parked(&side, &actor).await;
+    assert_eq!(finished(&side).await, ended);
+    assert!(side.executor.provider.inner.calls().is_empty());
+    assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), sent);
+    assert!(side.registry.stop_and_seal().await);
     assert!(source.registry.stop_and_seal().await);
 }

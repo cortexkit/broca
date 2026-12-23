@@ -108,6 +108,9 @@ pub struct StoreHead {
     senders: Vec<PlanSender>,
     clock: crate::store_awaits::HeadClock,
     round: Option<Arc<fallback::Round>>,
+    /// The model's cut goes through a message in an earlier part of the chat that couldn't be read,
+    /// so the reply leaves it out. The next head has to try again.
+    cut_unread: bool,
 }
 
 /// The delivery modes a head's sender grants are drawn from: every mode the serve layer offers.
@@ -211,10 +214,11 @@ pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
         .flatten();
     let (first_ordinal, cut) = match model_cut {
         Some((first, cut)) => (Some(first), Some(cut)),
-        // A recorded session has an ordinal origin even before its first message.
+        // Without a cut the chat starts at 1, also where earlier parts hold its first messages. A
+        // recorded session has this origin even before its first message.
         None => {
-            let recorded = updated_at.is_some() || served.last_ordinal().is_some();
-            (recorded.then_some(served.first), None)
+            let recorded = updated_at.is_some() || served.newest_in_chat().is_some();
+            (recorded.then_some(1), None)
         }
     };
     broca_wire::HeadResponse {
@@ -225,7 +229,7 @@ pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
         model,
         service_tier,
         usage: usage.filter(|usage| usage.consistent()),
-        last_ordinal: served.last_ordinal(),
+        last_ordinal: served.newest_in_chat(),
         first_ordinal,
         cut,
         last_run_state: state.last_run_id.map(|run_id| broca_wire::LastRunState {
@@ -259,7 +263,7 @@ pub(crate) fn revision<B: SessionBackend>(
         broca_session_store::codec::hex(&head.incarnation.0),
         version,
     );
-    match crate::chat_border::Served::of(session).last_ordinal() {
+    match crate::chat_border::Served::of(session).newest_in_chat() {
         Some(ordinal) => expect.with_last_ordinal(ordinal),
         None => expect,
     }
@@ -273,7 +277,24 @@ pub async fn build<B: SessionBackend>(
     parts: &dyn Parts,
     live: bool,
 ) -> Result<StoreHead, StoreHeadError> {
-    build_with_retry(session, parts, live, Default::default(), None, None, None).await
+    build_with_retry(
+        session,
+        parts,
+        live,
+        Default::default(),
+        None,
+        Kept::default(),
+    )
+    .await
+}
+
+/// What a head is built with beside its session, where the caller has it.
+#[derive(Default)]
+pub(crate) struct Kept<'a> {
+    pub heads: Option<&'a KeptHeads>,
+    pub walks: Option<(&'a crate::store_status::KeptWalks, &'a str)>,
+    /// What finds the chat's earlier parts.
+    pub store: Option<&'a crate::store_open::StoreRuntime>,
 }
 
 pub(crate) async fn build_with_retry<B: SessionBackend>(
@@ -282,8 +303,7 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
     live: bool,
     labels: crate::store_awaits::Labels,
     retry: Option<&cortexkit_role_llm_runner::awaits::RunAwaits>,
-    heads: Option<&KeptHeads>,
-    walks: Option<(&crate::store_status::KeptWalks, &str)>,
+    kept: Kept<'_>,
 ) -> Result<StoreHead, StoreHeadError> {
     let operations = &session.operations;
     let page = Box::pin(crate::store_read::read_page(session, None, Some(1)))
@@ -313,7 +333,7 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
                 parts,
                 &run.run_id,
                 live,
-                walks,
+                kept.walks,
             ))
             .await,
         ),
@@ -394,10 +414,12 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         }
     }
     let served = crate::chat_border::Served::of(session);
+    let cut = Box::pin(model_cut(session, served, &kept)).await?;
+    let cut_unread = matches!(cut, Some((_, None)));
     let mut reply = head_reply(HeadFacts {
         lineage_state: state,
         served,
-        model_cut: Box::pin(model_cut(session, served, heads)).await?,
+        model_cut: cut.and_then(|(first, entry)| Some((first, entry?))),
         interrupt_reason,
         selection,
         run_model: latest_model,
@@ -497,6 +519,7 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         senders,
         clock,
         round,
+        cut_unread,
     })
 }
 
@@ -519,14 +542,13 @@ fn last_run_reply_method(
 }
 
 /// The first number kept for the model and the entry before it, when the applied view cuts the
-/// session's own messages. A cut right before the session's first message goes through one that
-/// an earlier part of the chat holds, which isn't read here, so it reads as no cut: the number
-/// kept from is the session's first either way.
+/// chat. A cut right before the session's first message goes through one that an earlier part of
+/// the chat holds; it is `None` while that part can't be read.
 async fn model_cut<B: SessionBackend>(
     session: &Session<B>,
     served: crate::chat_border::Served,
-    heads: Option<&KeptHeads>,
-) -> Result<Option<(u64, HeadCut)>, StoreHeadError> {
+    kept: &Kept<'_>,
+) -> Result<Option<(u64, Option<HeadCut>)>, StoreHeadError> {
     let Some((marker, applied)) = session
         .conversation
         .marker
@@ -538,7 +560,7 @@ async fn model_cut<B: SessionBackend>(
     // Applying a view and writing its marker are separate writes. An older marker does not
     // describe the new view, which may have no cut at all.
     let first = marker.first_kept_ordinal;
-    let after_a_message = served.first + 1..=served.newest.saturating_add(1);
+    let after_a_message = served.first.max(2)..=served.newest.saturating_add(1);
     if marker.view_version != applied.view.version || !after_a_message.contains(&first) {
         return Ok(None);
     }
@@ -548,29 +570,58 @@ async fn model_cut<B: SessionBackend>(
         view_version: marker.view_version,
         first,
     };
+    // `Err(None)` is a part that can't be read.
     let read = || async {
         let ordinal = first - 1;
+        if ordinal < served.first {
+            let read = cut_in_earlier_part(session, ordinal, kept.store).await;
+            return read.map_err(Some)?.ok_or(None);
+        }
         let damaged = |reason: String| {
             StoreHeadError::Session(SessionError::Fold(format!("model cut: {reason}")))
         };
         let entry = crate::store_read::served_compaction_entries(session, ordinal, 1)
             .await
-            .map_err(StoreHeadError::Session)?
+            .map_err(|error| Some(StoreHeadError::Session(error)))?
             .pop()
             .filter(|entry| entry.ordinal == ordinal)
             .ok_or_else(|| damaged(format!("no entry at ordinal {ordinal}")))?;
         let entry = broca_session_loop::entries::project(&entry).map_err(damaged)?;
         Ok(HeadCut::new(entry.mid, entry.digest, entry.written_at))
     };
-    let cut = match heads {
-        Some(heads) => heads
-            .cut_cell(&session.address().0, key)
-            .get_or_try_init(read)
-            .await?
-            .clone(),
-        None => read().await?,
+    let cut = match kept.heads {
+        Some(heads) => {
+            let cell = heads.cut_cell(&session.address().0, key);
+            cell.get_or_try_init(read).await.cloned()
+        }
+        None => read().await,
     };
-    Ok(Some((first, cut)))
+    match cut {
+        Ok(cut) => Ok(Some((first, Some(cut)))),
+        Err(None) => Ok(Some((first, None))),
+        Err(Some(error)) => Err(error),
+    }
+}
+
+/// Message `ordinal`, which an earlier part of the chat holds, as a cut through it names it.
+/// `None` while the part can't be read.
+async fn cut_in_earlier_part<B: SessionBackend>(
+    session: &Session<B>,
+    ordinal: u64,
+    store: Option<&crate::store_open::StoreRuntime>,
+) -> Result<Option<HeadCut>, StoreHeadError> {
+    let earlier =
+        crate::chat_parts::Earlier::of(session, store).map_err(StoreHeadError::Session)?;
+    let Some((earlier, named)) = earlier.and_then(|e| Some((e, e.holding(ordinal)?))) else {
+        return Ok(None);
+    };
+    // The refusal is in the log already.
+    let Ok(rows) = earlier.open(named).await else {
+        return Ok(None);
+    };
+    let entries = crate::store_entries::entries_of(&rows, ordinal, 1).await;
+    let entry = entries.ok().and_then(|mut entries| entries.pop());
+    Ok(entry.map(|entry| HeadCut::new(entry.mid, entry.digest, entry.written_at)))
 }
 
 /// Serves `session.head` for the session `key`, kept in the session store: the head built from a
@@ -812,6 +863,10 @@ impl KeptHeads {
     ) {
         if head.clock.heap_bytes() > HEAD_CLOCK_HEAP_BYTES {
             self.count_not_kept("wait_too_large");
+            return;
+        }
+        if head.cut_unread {
+            self.count_not_kept("earlier_part_unread");
             return;
         }
         let mut head = head.clone();

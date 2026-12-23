@@ -71,12 +71,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .is_some_and(|wait| wait.submission.0 == first && (self.now_ms)() < wait.ask_again_ms)
     }
 
-    /// When the waiting send's run is asked for again, while a wait can start one: not during a
-    /// run, nor while the module stops.
+    /// When the waiting send's run is asked for again; `None` while the module stops, which
+    /// starts no run. The actor waits for this time only while it has no run.
     pub(super) fn saved_reset_deadline(&self) -> Option<u64> {
         self.saved_reset_wait
             .as_ref()
-            .filter(|_| self.run.is_none() && !self.stopping && !self.is_accepting_drain())
+            .filter(|_| !self.stopping && !self.is_accepting_drain())
             .map(|wait| wait.ask_again_ms)
     }
 
@@ -84,7 +84,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// set back meanwhile.
     pub(super) async fn wake_saved_reset(&mut self) {
         self.drain().await;
-        // The drain can fail to start anything, as when an expired send's end can't be written.
+        // The drain can fail to start anything, as when an earlier write failed and an expired
+        // send's end can't be written any more.
         // The next try is put off, so a time already past doesn't wake the actor at once again.
         let now = (self.now_ms)();
         if let Some(wait) = self

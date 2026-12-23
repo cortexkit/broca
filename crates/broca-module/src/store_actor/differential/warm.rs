@@ -635,7 +635,7 @@ async fn harness_freeze_waits_for_a_warm_that_is_being_sent() {
         let answer = side.registry.route_harness_move(&side.key, caller, request);
         match answer.await.unwrap() {
             MoveAnswer::Freeze(answer) => answer,
-            MoveAnswer::Aborted => panic!("a freeze is answered as one"),
+            _ => panic!("a freeze is answered as one"),
         }
     };
     let during = async {

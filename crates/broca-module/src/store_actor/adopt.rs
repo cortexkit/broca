@@ -121,7 +121,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let receipt = Box::new(SessionAdopted {
             send_id: request.send_id,
             plan_identity: identity,
-            last_ordinal: crate::chat_border::Served::of(&self.session).last_ordinal(),
+            last_ordinal: crate::chat_border::Served::of(&self.session).newest_in_chat(),
             opening,
             retention_policy: policy,
             at_ms: Some(at_ms),

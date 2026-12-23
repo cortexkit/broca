@@ -98,13 +98,17 @@ fn loaded() -> Measured {
         "the crate's tests count with the counting allocator"
     );
     let backend = MemoryBackend::default();
-    let written = block_on(async {
+    // The writing session stays until the end, and with it the schema pins, which all sessions of
+    // a process share (`SharedJson`). Otherwise who frees them depends on the tests that run
+    // beside this one.
+    let (writer, written) = block_on(async {
         let mut session = Session::create(&backend, addr(), triple(), &deployment(), false)
             .await
             .unwrap();
-        write(&mut session, &Shape::production(MESSAGES))
+        let written = write(&mut session, &Shape::production(MESSAGES))
             .await
-            .unwrap()
+            .unwrap();
+        (session, written)
     });
     let (session, load) =
         measure(|| block_on(Session::load(&backend, addr(), &triple(), &deployment())).unwrap());
@@ -122,6 +126,7 @@ fn loaded() -> Measured {
     let total = load.held.max(0) as u64;
     let rest = total.saturating_sub(messages + entry_facts + kept + id_index);
     drop(session);
+    drop(writer);
     Measured {
         w,
         messages: written.messages,

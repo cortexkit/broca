@@ -6,7 +6,8 @@ use subc_config::{Layer, Schema, ValidationContext};
 
 use super::{Settings, SCHEMA};
 use crate::config::{
-    AnthropicFallbackConfig, ImportConfig, SessionStorageConfig, StorageSyncConfig,
+    AnthropicFallbackConfig, HarnessSwitchConfig, ImportConfig, SessionStorageConfig,
+    StorageSyncConfig,
 };
 
 fn schema() -> Schema {
@@ -50,6 +51,7 @@ fn the_schema_defaults_are_the_readers_defaults() {
         )+};
     }
     same!(
+        HarnessSwitchConfig,
         StorageSyncConfig,
         SessionStorageConfig,
         AnthropicFallbackConfig,
@@ -128,6 +130,7 @@ fn a_file_in_todays_unchanged_shapes_is_a_valid_user_layer() {
         "providers": {"typesafe": {"base_url": "http://127.0.0.1:9/v1"}},
         "anthropic_fallbacks": {"mode": "server"},
         "session_storage": {"encryption": "on"},
+        "harness_switch": true,
     });
     schema()
         .validate_layer(Layer::User, &file, &context())
@@ -140,6 +143,7 @@ fn a_file_in_todays_unchanged_shapes_is_a_valid_user_layer() {
         json!({"max_same_account_wait": 61}),
         json!({"session_storage": {"encryption": "maybe"}}),
         json!({"billing": {"charge_basis": {}}}),
+        json!({"harness_switch": "on"}),
         json!({"context_management": {"projects": {"synthetic": {"kind": "none"}}}}),
         json!({"context_management": {"projects": {"C:synthetic": {"kind": "none"}}}}),
     ] {
@@ -232,6 +236,13 @@ fn visible_settings_carry_their_level_section_order_and_plain_title() {
             "advanced",
             "Importing chats",
             1,
+        ),
+        (
+            "/harness_switch",
+            "Move chats between Model Runner and other harnesses (trial)",
+            "expert",
+            "Importing chats",
+            2,
         ),
         (
             "/account_selection/routing_module",

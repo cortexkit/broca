@@ -427,9 +427,10 @@ async fn a_plan_is_fetched_through_the_real_daemon_on_v1_routes() {
     }})).await);
     rig.wait_for_finished(1).await;
     let baseline = reply["baseline"].clone();
+    // Without the optional provider, what's left is the plain worker's composition.
     assert_eq!(
         baseline["composition_digest"],
-        "ae5f5d0a9238f443ea4676e31000c9233381a4c07ee962bd941c3d51fe933fb4"
+        raw_vector("plans/broca-worker.json")["composition_digest"]
     );
     assert!(!baseline["tool_names"]
         .as_array()
@@ -460,7 +461,8 @@ async fn a_plan_is_fetched_through_the_real_daemon_on_v1_routes() {
         let record = seen[id].lock().unwrap();
         let request = record.catalogs.last().unwrap();
         assert_eq!(request["composition"], expected_composition);
-        assert!(request.get("preset").is_none());
+        // Asked for its text again, a provider is told which of its tools the text is about.
+        assert_eq!(request["preset"], "reader");
     }
     let counts: HashMap<_, _> = seen
         .iter()

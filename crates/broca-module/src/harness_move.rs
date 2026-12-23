@@ -31,6 +31,9 @@ pub enum MoveRequest {
 pub enum MoveAnswer {
     Freeze(FreezeAnswer),
     Aborted,
+    /// The move that brought the chat into this session was aborted before the chat went on here.
+    /// The session is released, and may still have to be deleted.
+    Dropped,
 }
 
 /// Why a request was refused. Nothing was written for it.
@@ -51,6 +54,8 @@ pub enum MoveRefusal {
     },
     /// The chat went on in another session, so this one can't be frozen again or go on.
     Left,
+    /// The chat already goes on in this session, so the move that brought it can't be undone.
+    Started,
     UnknownSession,
     InvalidParams {
         field: &'static str,
@@ -68,6 +73,7 @@ impl MoveRefusal {
             Self::SealedHistoryRequired => errors::SEALED_HISTORY_REQUIRED,
             Self::SealedHistoryUnavailable { .. } => errors::SEALED_HISTORY_UNAVAILABLE,
             Self::Left => errors::SESSION_LEFT,
+            Self::Started => errors::HARNESS_MOVE_STARTED,
             Self::UnknownSession => errors::UNKNOWN_SESSION,
             Self::InvalidParams { .. } => errors::INVALID_PARAMS,
             Self::Unavailable(_) => errors::TRANSIENT,
@@ -87,6 +93,7 @@ impl MoveRefusal {
                 "the session's closed messages can't be named for a move".into()
             }
             Self::Left => "this session's chat went on in another session".into(),
+            Self::Started => "the chat already goes on in this session".into(),
             Self::UnknownSession => "session does not exist".into(),
             Self::InvalidParams { field } => format!("{field} is empty or too long"),
             Self::Unavailable(message) => message.clone(),

@@ -122,6 +122,37 @@ async fn inline_import_invalid_and_empty_payloads_match_today_and_leave_a_fillab
     store.closed().await;
 }
 
+/// The caller of an import writes the messages itself, and a person's message keeps an origin that
+/// the caller gave it. No model wrote that message, so no read says so.
+#[tokio::test]
+async fn an_imported_persons_message_names_no_model() {
+    let store = module(vec![]).await;
+    let model = broca_protocol::ModelHandle::new("example-provider", "model-1");
+    let mut messages = vec![
+        text(Role::User, "question"),
+        text(Role::Assistant, "answer"),
+    ];
+    for message in &mut messages {
+        message.origin = Some(model.clone());
+    }
+    let imported = store
+        .registry
+        .import(imported(&store, "seed", messages))
+        .await;
+    imported.unwrap();
+    let _served = crate::store_read::reply_model::tests::Served::set(true);
+    let mut request = crate::serve::SessionReadRequest::new(store.key.clone(), Some(1), None);
+    request.include_display_facts = true;
+    let page = store.registry.read(request).await.unwrap();
+    let named = page.messages.iter().map(|message| {
+        assert_eq!(message.message.origin.as_ref(), Some(&model));
+        message.reply_model.as_ref().map(|model| model.display())
+    });
+    let expected = [None, Some("example-provider/model-1".to_owned())];
+    assert_eq!(named.collect::<Vec<_>>(), expected);
+    store.closed().await;
+}
+
 #[tokio::test]
 async fn conversation_key_sends_and_subsequent_sends_are_admitted_alike() {
     // These in-process loops have no account selection. This proves admission and read parity,

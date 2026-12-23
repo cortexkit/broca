@@ -13,7 +13,9 @@ use broca_provider::spec::CostSchedule;
 use broca_records::record::AuthSelection;
 use broca_session_store::record::{SpendLimitPause, SpendLimitQuestion};
 
-const CHECK_BOUND: Duration = Duration::from_millis(300);
+/// How long a question to the spending service may take. Without an answer by then the step goes
+/// on unchecked.
+pub const CHECK_BOUND: Duration = Duration::from_millis(300);
 const RELEASE_WINDOW: Duration = Duration::from_secs(120);
 
 pub enum BudgetReply {
@@ -41,6 +43,10 @@ pub trait BudgetOwner: Send + Sync {
     /// Only confirmed plan coverage exempts a sign-in. A provider or login method alone
     /// cannot tell us whether the account selected for this step is covered.
     fn needs_check(&self, selection: &AuthSelection) -> bool;
+    /// [`CHECK_BOUND`], unless a test's owner has to answer on a loaded machine too.
+    fn bound(&self) -> Duration {
+        CHECK_BOUND
+    }
     /// Only a complete roster without a spending service proves that no limit applies.
     async fn removed(&self) -> bool {
         false
@@ -196,7 +202,7 @@ impl RunBudget {
             let lookup = match lookup {
                 Some(lookup) => lookup,
                 None => match tokio::time::timeout_at(
-                    deadline.min(Instant::now() + CHECK_BOUND),
+                    deadline.min(Instant::now() + self.owner.bound()),
                     account(),
                 )
                 .await
@@ -225,7 +231,7 @@ impl RunBudget {
                     lookup.scope.as_ref(),
                     lookup.request,
                     Question::Release,
-                    deadline.min(Instant::now() + CHECK_BOUND),
+                    deadline.min(Instant::now() + self.owner.bound()),
                 )
                 .await
             {
@@ -250,7 +256,7 @@ impl RunBudget {
     }
 
     async fn try_release(&self, run_id: &str, hold_id: &str, deadline: Instant) -> bool {
-        let attempt_bound = deadline.min(Instant::now() + CHECK_BOUND);
+        let attempt_bound = deadline.min(Instant::now() + self.owner.bound());
         match tokio::time::timeout_at(
             attempt_bound,
             self.owner.release(run_id, hold_id.to_owned()),
@@ -278,7 +284,7 @@ impl RunBudget {
     /// An accelerated price can be missing on a plan route. If there is no spending
     /// service at all, this estimate is not needed. Never assume that on a timeout.
     pub(crate) async fn owner_removed(&self) -> bool {
-        tokio::time::timeout(CHECK_BOUND, self.owner.removed())
+        tokio::time::timeout(self.owner.bound(), self.owner.removed())
             .await
             .unwrap_or(false)
     }
@@ -403,7 +409,7 @@ impl RunBudget {
         mut quote: Quote,
         question: Question,
     ) -> Authorization {
-        let deadline = Instant::now() + CHECK_BOUND;
+        let deadline = Instant::now() + self.owner.bound();
         let hold_id = match self.usable_hold() {
             Some(hold) => hold,
             None => {
@@ -470,7 +476,7 @@ impl RunBudget {
         selection: &AuthSelection,
         estimate: u64,
     ) -> bool {
-        let deadline = Instant::now() + CHECK_BOUND;
+        let deadline = Instant::now() + self.owner.bound();
         let ask =
             |id: String, estimate| request(&id, selection, estimate).with_card(CardPolicy::Never);
         let hold_id = match self.usable_hold() {

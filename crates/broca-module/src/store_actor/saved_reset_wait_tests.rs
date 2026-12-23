@@ -574,6 +574,56 @@ async fn an_interrupting_send_runs_at_once_and_the_waiting_one_after_it() {
     );
 }
 
+/// The ninety seconds belong to one send. The next one, refused after the first was taken back
+/// or while an interrupt goes ahead of it, has its own.
+#[tokio::test]
+async fn each_waiting_send_has_its_own_ninety_seconds() {
+    for interrupts in [false, true] {
+        let (fixture, serving) = Fixture::new_session(
+            &format!("own-bound-{interrupts}"),
+            vec![
+                waits_until(START + 15_000),
+                waits_until(START + 94_000),
+                waits_until(START + 94_000),
+                waits_until(START + 99_000),
+            ],
+            &["two", "one"],
+        )
+        .await;
+        is_pending(&serving.message("m1", "first").await, "m1");
+        fixture.time(START + 89_000);
+        serving.until_asked(2).await;
+        if interrupts {
+            let outcome = send_as(
+                &serving.commands,
+                "m2",
+                request("second"),
+                SendKey::Minted,
+                broca_protocol::Delivery::Interrupt,
+            )
+            .await;
+            is_pending(&outcome, "m2");
+        } else {
+            is_pending(&serving.message("m2", "second").await, "m2");
+            assert_eq!(serving.retract("m1").await, RetractOutcome::Retracted);
+        }
+        serving.until_asked(3).await;
+        // Ninety-four seconds after the first send's refusal, five after the second one's.
+        fixture.time(START + 94_000);
+        serving.until_asked(4).await;
+        fixture.time(START + 99_000);
+        let mut asked = vec!["m1", "m1", "m2", "m2", "m2"];
+        if interrupts {
+            asked.push("m1");
+        }
+        serving.until_asked(asked.len()).await;
+        assert_eq!(serving.asked_runs(), asked);
+        let (started, ended) = started_and_ended(&serving.close().await).await;
+        assert_eq!(started, &asked[4..]);
+        assert!(ended.iter().all(|end| end.failure.is_none()), "{ended:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_waiting_send_superseded_by_a_newer_one_never_runs() {
     let (fixture, serving) =
@@ -614,6 +664,58 @@ async fn a_waiting_send_that_expired_is_not_asked_for_again() {
     serving_actor.actor.settle_saved_reset_wait().await;
     serving_actor.actor.run_to_end().await;
     assert_eq!(serving_actor.asked(), ["m1", "m2"]);
+}
+
+/// Once a write has failed, the session takes no more, not even the end of an expired send, and
+/// every drain stops there. The waiting send's time is past, so without a new one the actor
+/// would wake again at once, for ever.
+#[tokio::test]
+async fn a_drain_that_starts_nothing_puts_the_next_try_off() {
+    let fixture = Fixture::new("no-spin");
+    let (executor, mut actor) = fixture
+        .actor(vec![waits_until(START + 5_000)], &[], None, false)
+        .await;
+    let mut direct = Direct {
+        executor,
+        actor: &mut actor,
+    };
+    direct.message("m1", "first").await;
+    // Sends whose expiry has passed, made from the first one's records.
+    let queued = direct.actor.session.open_log_records().await.unwrap();
+    let expired = |submission: &str| -> Vec<Record> {
+        let mut records = Vec::new();
+        for (_, record) in &queued {
+            let mut record = record.clone();
+            match &mut record {
+                Record::QueuedSend(send) => send.submission_id = submission.into(),
+                Record::DeliveryOrdered(ordered) => {
+                    ordered.submission_id = submission.into();
+                    ordered.order["expires_at_ms"] = json!(1);
+                }
+                _ => continue,
+            }
+            records.push(record);
+        }
+        assert_eq!(records.len(), 2);
+        records
+    };
+    Writer::append(&mut direct.actor.durable(), &expired("sub-m2"), true)
+        .await
+        .unwrap();
+    fixture.backend.crash_after(Some(0));
+    Writer::append(&mut direct.actor.durable(), &expired("sub-m3"), true)
+        .await
+        .unwrap_err();
+    assert!(direct.actor.session.poisoned());
+    for tried in [START + 5_000, START + 20_000] {
+        assert_eq!(direct.actor.saved_reset_deadline(), Some(tried));
+        fixture.time(tried);
+        direct.actor.wake_saved_reset().await;
+        direct.actor.settle_saved_reset_wait().await;
+        assert!(direct.actor.run.is_none());
+        assert_eq!(direct.asked(), ["m1"]);
+    }
+    assert_eq!(direct.actor.saved_reset_deadline(), Some(START + 35_000));
 }
 
 /// An actor driven command by command, for what only the actor itself shows.

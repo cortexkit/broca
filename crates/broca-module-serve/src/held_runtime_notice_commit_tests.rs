@@ -307,7 +307,7 @@ async fn harness_freeze_late_result_after_the_idle_answer_and_a_kill_starts_noth
         let request = FreezeRequest::new("move-one", "freeze-one");
         match ask(registry, bind, MoveRequest::Freeze(request)).await {
             MoveAnswer::Freeze(answer) => answer,
-            MoveAnswer::Aborted => panic!("a freeze is answered as one"),
+            _ => panic!("a freeze is answered as one"),
         }
     }
     fn copy(from: &std::path::Path, to: &std::path::Path) {

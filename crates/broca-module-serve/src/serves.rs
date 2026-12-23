@@ -73,6 +73,9 @@ pub(crate) async fn describe(
             capability != cortexkit_role_llm_runner::capabilities::TAG_READ_HISTORY
         });
     }
+    if let Some(switch) = handler.harness_switch() {
+        describe.role = switch.declare(describe.role);
+    }
     describe.session_class.backup_classes = handler.backup_classes();
     if let Some(source) = source {
         describe.role.serves = Some(source.snapshot().await);

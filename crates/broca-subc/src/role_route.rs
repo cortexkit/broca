@@ -12,7 +12,9 @@ use subc_protocol::scope::{ScopeSelector, ScopeStamp};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 use tokio::time::{timeout_at, Instant};
 
-use crate::connection::{ConnError, RouteHandle, RouteOpenRetry, SubcConnection};
+use crate::connection::{
+    ConnError, RoleSurface, RouteHandle, RouteOpenRetry, ServedRole, SubcConnection,
+};
 use crate::scope_describe::ScopeDescriber;
 
 // The serialized selector includes its owner, ref and frozen epoch. Keeping it in the key
@@ -45,8 +47,7 @@ type DescribeCheck = fn(&Value) -> Result<(), String>;
 
 pub(crate) struct RoleRoute {
     conn: Arc<SubcConnection>,
-    role: &'static str,
-    version: &'static str,
+    role: ServedRole,
     check_describe: Option<DescribeCheck>,
     routes: Mutex<HashMap<RouteKey, RouteSlot>>,
     /// Asks the daemon about a scope before a scoped open, so a run whose owner re-synced
@@ -64,8 +65,11 @@ impl RoleRoute {
     ) -> Self {
         Self {
             conn,
-            role,
-            version,
+            role: ServedRole {
+                name: role,
+                version,
+                surface: RoleSurface::Tools,
+            },
             check_describe: Some(check_describe),
             routes: Mutex::new(HashMap::new()),
             describer: None,
@@ -87,12 +91,21 @@ impl RoleRoute {
     ) -> Self {
         Self {
             conn,
-            role,
-            version,
+            role: ServedRole {
+                name: role,
+                version,
+                surface: RoleSurface::Tools,
+            },
             check_describe: None,
             routes: Mutex::new(HashMap::new()),
             describer: None,
         }
+    }
+
+    /// Opens the role where a module serves its sessions instead of among its tools.
+    pub(crate) fn on_management(mut self) -> Self {
+        self.role.surface = RoleSurface::Management;
+        self
     }
 
     pub(crate) async fn close_session_routes(&self, bind: &BindIdentity) {
@@ -361,7 +374,6 @@ impl RoleRoute {
                 provider,
                 bind,
                 self.role,
-                self.version,
                 selector,
                 RouteOpenRetry {
                     budget: deadline.saturating_duration_since(Instant::now()),
@@ -371,7 +383,7 @@ impl RoleRoute {
             .await
             .map_err(|error| {
                 if scoped {
-                    crate::role_route_diagnostics::observe(provider, self.role, bind, &error);
+                    crate::role_route_diagnostics::observe(provider, self.role.name, bind, &error);
                 }
                 open_error(error)
             })?;

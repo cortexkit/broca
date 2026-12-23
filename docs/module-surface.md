@@ -1850,6 +1850,9 @@ directory revives the session; nothing about it was destroyed.
 The exact `broca-unscoped-v1` storage namespace is exempt: it is never a filesystem
 directory, even if a directory with that name exists in the process's working directory.
 Legacy directory-root sessions retain the guard.
+A scoped session is also accepted when the folder its scope names (`workdir`) exists: a session
+keeps its `project_root` when it moves to another computer, where that path means nothing. The
+refusal then names `workdir`.
 
 **This is deliberate.** Writes create durable state under a key derived from the bind
 triple, and appending new state beneath a root that is gone (or running tools there) is
@@ -2250,6 +2253,8 @@ the pin encodes the tool name, schema digest and semantics version frozen at dis
 Both read envelopes and display rows
 use the same stored strings, not a current tool catalog. A prepared call declined before
 dispatch keeps its key but has no dispatch schema pin.
+`reply_model: {provider, model}` on an assistant entry names the model that wrote it, as recorded
+with it; `REPLY_MODEL_SERVED` keeps it off until every reader of a move package knows it.
 
 For sessions held by `broca-session-store`, an assistant reply routed to the refusal fallback
 carries `model_fallback: {requested, answered, by, cause, category?}` on a `session.read` entry
@@ -3221,6 +3226,71 @@ are exact for a source newest, or both `unminted:` markers for an added newest. 
 line reports the count and reason. The wrapper prevents this partial rehearsal list from
 being mistaken for a real import reply, and contains no message content. `--tag-floor` requires
 `--moves-out`; seeding also validates that imported part numbers fit above that floor.
+
+### Moving a chat between harnesses without copying its closed history
+
+With the `harness_switch` setting on ([settings](settings.md#harness_switch)), broca serves the
+`harness_move` and `sealed_history` groups of the `llm-runner/v1` role (sections 9.29 and 9.31 of the role's
+contract, `CONTRACT.md` of the `cortexkit-role-llm-runner` crate).
+`role.describe` then lists both groups and their nine operations, with the members
+
+```json
+{"harness_move": {"format": "harness-move/v1", "exports": ["broca"], "imports": ["broca"]},
+ "sealed_history": {"store": "broca", "reads": ["broca", "thalamus-harness"]}}
+```
+
+With the setting off, the answer has none of this and the operations are unknown methods, except
+where one ends a move that began while the setting was on (below). The manifest never names them,
+because it is sent before broca has its settings.
+
+The module that owns a chat moves it. It freezes the chat's session, exports the messages in use
+for the runner that takes them, and has that runner import them. The closed messages stay where
+they were written, as *sealed parts* that the new session names. After the new session has started,
+the old one is left, for good.
+
+| Operation | On the route of | Answers | Refusals of its own |
+| --- | --- | --- | --- |
+| `harness_move.freeze {move_id, request_key, sealed?}` | the old session | `{idle, queued, paused?, through?, sealed?}`; ask again until `idle` | `harness_move_conflict`, `harness_move_key_reused`, `sealed_history_required`, `sealed_history_unavailable {reason}`, `session_left` |
+| `harness_move.export {move_id, through_mid, reader, request_key, sealed?}` | the old session | `{package_id, format, bytes, sha256, entries, media}` | `harness_move_not_frozen`, `harness_move_source_advanced {newest_mid}`, `harness_move_unsupported {harness}`, `harness_move_key_reused`, `sealed_history_required`, `sealed_history_unavailable {reason}`, `session_left` |
+| `harness_move.package_page {package_id, offset, limit}` | any session | `{package_id, offset, data_base64, sha256, next_offset}` | `harness_move_package_gone` |
+| `harness_move.media_page {package_id, media_ref, offset, limit}` | any session | the same, with `media_ref` | `harness_move_package_gone` |
+| `harness_move.import {package, move_id, to, model, session_name?, request_key, sealed?}` | the new session | `{session_id_new, session_ref_new, list?}` | `harness_move_package_invalid {reason, line?}`, `harness_move_source_unavailable`, `harness_move_package_gone`, `harness_move_numbering_differs {source_entry}`, `harness_move_unsupported {harness}`, `harness_move_key_reused`, `message_id_repeated {mid}`, `sealed_part_unreadable {through, reason}`, `session_exists`, `session_left` |
+| `harness_move.abort {move_id, request_key}` | the old or the new session | `{}` | `harness_move_started`, `harness_move_conflict`, `harness_move_key_reused`, `session_left` |
+| `harness_move.release_package {package_id}` | any session | `{}` | |
+| `sealed_history.leave {move_id, request_key}` | the old session | `{}` | `session_not_frozen` |
+| `sealed_history.release_part {part, request_key}` | any session | `{released}` | `sealed_part_in_use` |
+
+Each of them also answers `invalid_params {field}` for a request it can't read, and `transient`
+when the same request may succeed later.
+
+**Who may ask.** Only the module that owns the session, on a route of its own and not on one of a
+flow or a run. A page is also read by the module that the export named as `reader`. Everyone else
+is refused `harness_move_not_permitted`, before anything about the chat is said: not whether it is
+frozen, was left, or came from elsewhere. broca checks this itself for each operation, from the
+principal and the scope that the daemon stamped on the route.
+
+**What the operations rely on.**
+
+- While a chat is frozen, `session.send` is refused `session_moving` and reads are answered. What
+  the chat had accepted before runs to its end.
+- An export stores only a receipt. Each page is cut from a package made again from the frozen
+  session, so the same bytes come after a restart. A package can be read for 24 hours, and until
+  the freeze is lifted, the session is left or the package is released.
+- An import reads the package of another runner on a route to that runner's `llm-runner/v1` role,
+  and a package of broca itself directly. It publishes the new session whole or not at all.
+- `harness_move.abort` in the old session lifts the freeze. In the new session it deletes what the
+  same move brought there, as long as no message was sent to it; after that it is refused
+  `harness_move_started`. For any other move it changes nothing and answers `{}`.
+- Every request can be repeated after a lost answer or a restart, and gets the answer it would have
+  had.
+
+**With the setting off,** broca still answers what ends a move: `harness_move.abort` for a session
+that a move has ever frozen or that a move has brought to broca, `sealed_history.leave` for a
+session that a move has ever frozen, and `sealed_history.release_part` for a part whose session was
+left. These aren't declared then, and a caller who may not use them gets `unknown_method`, like
+everyone for every other chat. A package that is being read when the setting is turned off can't be
+read further, so its move has to be aborted. Reads across a chat's parts, the refusals of a frozen
+or left session, and the keeping of parts don't depend on the setting.
 
 ### Restoring the new storage from a backup
 

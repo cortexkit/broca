@@ -153,6 +153,10 @@ pub fn manifest(module_id: &str) -> ModuleManifest {
 }
 
 /// The management request list is also the source of `health.check` request-counter names.
+///
+/// The operations that move a chat between harnesses are left out. A setting decides whether they
+/// are served, and the manifest goes out before the settings arrive. A caller learns of them from
+/// `role.describe`, as it does of the fork operations.
 pub(crate) fn management_operations() -> Vec<ManagementOperation> {
     let mut operations = vec![
         ManagementOperation {
@@ -998,6 +1002,20 @@ mod provenance_tests {
             ]),
             "the default configuration consumes the default tool module, the catalog and the vault"
         );
+    }
+
+    /// The manifest can't follow the setting that offers to move chats, so it never says that
+    /// they can be moved.
+    #[test]
+    fn the_manifest_names_no_operation_that_moves_a_chat() {
+        use cortexkit_role_llm_runner::capabilities::{group_ops, HARNESS_MOVE, SEALED_HISTORY};
+        let encoded = serde_json::to_string(&manifest("broca")).expect("manifest serialises");
+        for method in [HARNESS_MOVE, SEALED_HISTORY]
+            .into_iter()
+            .flat_map(|group| group_ops(group).expect("a group of the contract"))
+        {
+            assert!(!encoded.contains(method), "{method}");
+        }
     }
 
     /// The fleet lists this module under its declared display name, falling back to

@@ -1,0 +1,115 @@
+//! Who may ask for what: the daemon says which module calls and under which scope, and only the
+//! chat's owner moves it. The reader of a package reads that package and nothing else.
+
+use super::*;
+
+/// The refusal says that the caller may not ask, and nothing about the chat.
+fn assert_not_permitted(answer: Result<Value, Value>, what: &str) {
+    let refusal = answer.expect_err(what);
+    assert_eq!(
+        refusal["code"],
+        errors::HARNESS_MOVE_NOT_PERMITTED,
+        "{what}: {refusal}"
+    );
+    let members: Vec<_> = refusal.as_object().unwrap().keys().collect();
+    assert!(refusal.get("detail").is_none(), "{what}: {members:?}");
+    for named in [MOVE_ON, MOVE_IN, "in-use", COMPACTOR, "thalamus"] {
+        assert!(!refusal.to_string().contains(named), "{what}: {refusal}");
+    }
+}
+
+/// Each operation by itself, asked by a module that is neither the owner nor the reader, on a
+/// route of its own and on one under the owner's scope, before and after the chat moved on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_else_moves_a_chat_or_reads_its_package() {
+    let Some(switch) = Switch::start().await else {
+        return;
+    };
+    let stranger = switch.connect_as(STRANGER).await;
+    let reader = switch.connect_as(READER).await;
+    // `asker` is refused `method` on `session`, whichever route it asks on.
+    let refused = async |asker: &SubcConnection, session: &str, method: &str, params: &Value| {
+        for scoped in [false, true] {
+            let answer = switch
+                .ask_on(asker, session, scoped, method, params.clone())
+                .await;
+            assert_not_permitted(answer, &format!("{method} on {session}, scoped {scoped}"));
+        }
+    };
+    switch.running("chat").await;
+
+    let freeze = Switch::freeze_request();
+    refused(&stranger, "chat", ops::HARNESS_MOVE_FREEZE, &freeze).await;
+    refused(&reader, "chat", ops::HARNESS_MOVE_FREEZE, &freeze).await;
+    // Nothing was written: the chat still takes messages.
+    switch.turn("chat", "after-the-refused-freeze").await;
+    let frozen = switch.freeze("chat").await;
+
+    let export = Switch::export_request(&frozen, STRANGER);
+    refused(&stranger, "chat", ops::HARNESS_MOVE_EXPORT, &export).await;
+    refused(&reader, "chat", ops::HARNESS_MOVE_EXPORT, &export).await;
+    let exported = switch.export("chat", &frozen, READER).await;
+    let id = &exported["package_id"];
+
+    let page = json!({"package_id": id, "offset": 0, "limit": 10});
+    refused(&stranger, "chat", ops::HARNESS_MOVE_PACKAGE_PAGE, &page).await;
+    refused(&stranger, "its own", ops::HARNESS_MOVE_PACKAGE_PAGE, &page).await;
+    let media_ref = format!("{}:application/pdf", sha256(&stand_ins::document()));
+    let mut media = page.clone();
+    for named in [media_ref.as_str(), "no such file"] {
+        media["media_ref"] = json!(named);
+        refused(&stranger, "its own", ops::HARNESS_MOVE_MEDIA_PAGE, &media).await;
+    }
+    let release = json!({"package_id": id});
+    refused(
+        &stranger,
+        "chat",
+        ops::HARNESS_MOVE_RELEASE_PACKAGE,
+        &release,
+    )
+    .await;
+    // The reader reads, and only the coordinator lets the package go.
+    refused(&reader, "chat", ops::HARNESS_MOVE_RELEASE_PACKAGE, &release).await;
+    switch
+        .ask_on(&reader, "own", false, ops::HARNESS_MOVE_PACKAGE_PAGE, page)
+        .await
+        .unwrap();
+
+    // Another module's import into the owner's sessions: one that runs, and one that a move
+    // brought. The very request that brought it is refused like any other.
+    let into_running = switch.source.import("chat");
+    refused(&stranger, "chat", ops::HARNESS_MOVE_IMPORT, &into_running).await;
+
+    let abort = json!({"move_id": MOVE_ON, "request_key": "abort"});
+    refused(&stranger, "chat", ops::HARNESS_MOVE_ABORT, &abort).await;
+    refused(&reader, "chat", ops::HARNESS_MOVE_ABORT, &abort).await;
+    let leave = json!({"move_id": MOVE_ON, "request_key": "leave"});
+    refused(&stranger, "chat", ops::SEALED_HISTORY_LEAVE, &leave).await;
+    refused(&reader, "chat", ops::SEALED_HISTORY_LEAVE, &leave).await;
+    let part = &frozen["sealed"]["parts"][1];
+    let release_part = json!({"request_key": "release", "part": {"store": part["store"],
+        "locator": part["locator"], "incarnation": part["incarnation"]}});
+    let method = ops::SEALED_HISTORY_RELEASE_PART;
+    refused(&stranger, "its own", method, &release_part).await;
+
+    // Nobody but the owner learns that the chat went on elsewhere.
+    switch
+        .answer("chat", ops::SEALED_HISTORY_LEAVE, leave.clone())
+        .await;
+    let page = json!({"package_id": id, "offset": 0, "limit": 10});
+    for (session, method, params) in [
+        ("chat", ops::HARNESS_MOVE_FREEZE, &freeze),
+        ("chat", ops::HARNESS_MOVE_EXPORT, &export),
+        ("chat", ops::HARNESS_MOVE_IMPORT, &into_running),
+        ("chat", ops::HARNESS_MOVE_ABORT, &abort),
+        ("chat", ops::SEALED_HISTORY_LEAVE, &leave),
+        ("its own", ops::HARNESS_MOVE_PACKAGE_PAGE, &page),
+        ("its own", ops::HARNESS_MOVE_RELEASE_PACKAGE, &release),
+        ("its own", ops::SEALED_HISTORY_RELEASE_PART, &release_part),
+    ] {
+        refused(&stranger, session, method, params).await;
+    }
+    let freeze = switch.ask("chat", ops::HARNESS_MOVE_FREEZE, freeze).await;
+    assert_eq!(code(&freeze), errors::SESSION_LEFT);
+    switch.finish();
+}
