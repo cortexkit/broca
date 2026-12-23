@@ -194,6 +194,7 @@ pub const FORMAT_FEATURES: &[&str] = &[
     TOOL_ROUTES_FEATURE,
     USAGE_FACTS_FEATURE,
     CATALOG_TRUST_FEATURE,
+    SEALED_IMPORT_FEATURE,
 ];
 
 /// The `sessions` format number this build reads, which `release-manifest.json` declares.
