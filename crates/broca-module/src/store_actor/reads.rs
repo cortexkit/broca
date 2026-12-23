@@ -101,6 +101,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             stream_head: self.fanout.as_ref().and_then(|fanout| fanout.head()),
             entry_speaks_for,
             class: self.class_placement.as_ref().map(|(class, _)| *class),
+            store: None,
         };
         if matches!(request, crate::store_reads::StoreReadRequest::Head) {
             // The actor has the folded head facts already. Missing pieces come from the newest
@@ -248,6 +249,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             stream_head,
             entry_speaks_for: crate::store_entries::EntryAttribution::Known(false),
             class: Some(class),
+            store: None,
         };
         // Idle close can beat background seeding. Use the cursor the close head resolves,
         // without rereading the log or changing which head error takes precedence. The

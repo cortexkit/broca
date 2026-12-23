@@ -98,8 +98,7 @@ pub(crate) fn command_kind(command: &LineageCmd) -> &'static str {
         ResumeRestart { .. } => "ResumeRestart",
         ResumeHeld { .. } => "ResumeHeld",
         AcceptHeldResult { .. } => "AcceptHeldResult",
-        #[cfg(test)]
-        HarnessTransitionForTest { .. } => "HarnessTransitionForTest",
+        HarnessMove { .. } => "HarnessMove",
         Send { .. } => "Send",
         Import { .. } => "Import",
         Store { command, .. } => match command {

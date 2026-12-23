@@ -124,6 +124,8 @@ pub fn project(entry: &SessionReadMessage, limits: Option<&Limits>) -> DisplayRo
     row.notice = entry.notice;
     row.keep = entry.keep;
     row.model_fallback.clone_from(&entry.model_fallback);
+    row.runner_entry.clone_from(&entry.runner_entry);
+    row.host_frames.clone_from(&entry.host_frames);
     if entry.message.role == Role::Assistant {
         row.reply_method = entry.reply_method;
     }
@@ -152,6 +154,17 @@ pub fn raw_entry(entry: &SessionReadMessage, written_at: u64) -> Value {
     value
 }
 
+/// The numbers of the messages that lie in one place with message `ordinal`: the first, and the
+/// one after the last. `borders` are the last numbers of the chat's earlier parts, oldest first.
+fn within(borders: &[u64], ordinal: u64) -> (u64, u64) {
+    let place = borders.partition_point(|last| *last < ordinal);
+    let first = match place.checked_sub(1) {
+        Some(before) => borders[before] + 1,
+        None => 1,
+    };
+    (first, borders.get(place).map_or(u64::MAX, |last| last + 1))
+}
+
 /// Read one page only; output-reference derivation shares the page's entries and target cache.
 pub async fn read<H: ServeHandler + ?Sized>(
     handler: &H,
@@ -174,6 +187,9 @@ pub async fn read<H: ServeHandler + ?Sized>(
     let store_mid = store.as_ref().map(|store| store.mid_ordinal);
     // The number of the session's first message, not of the first one kept for the model.
     let first_ordinal = store.as_ref().map_or(1, |store| store.first_ordinal);
+    let borders = store
+        .as_ref()
+        .map_or_else(Vec::new, |store| store.borders.clone());
     let head = match store {
         Some(store) => broca_wire::HeadResponse {
             incarnation: store.incarnation,
@@ -259,18 +275,24 @@ pub async fn read<H: ServeHandler + ?Sized>(
         .limit
         .unwrap_or(100)
         .min(broca_core::SESSION_READ_MAX_LIMIT);
+    // A page ends where the chat's messages go on in another place (see `chat_parts`).
+    let (lowest, highest) = match backward {
+        true => within(&borders, boundary.saturating_sub(1)),
+        false => within(&borders, boundary),
+    };
     let start = if backward {
-        page_start(boundary.saturating_sub(limit), first_ordinal)
+        page_start(boundary.saturating_sub(limit), first_ordinal.max(lowest))
     } else {
         boundary
     };
     let stop = if backward {
         boundary
     } else {
-        end.min(start.saturating_add(limit))
+        end.min(start.saturating_add(limit)).min(highest)
     };
     let mut entries = Vec::new();
     let mut entry_bytes = 0;
+    let mut row_shape = None;
     let mut from = start;
     while from < stop {
         let mut read = SessionReadRequest::new(session.clone(), Some(from), Some(stop - from));
@@ -279,6 +301,7 @@ pub async fn read<H: ServeHandler + ?Sized>(
         read.include_reply_method = request.form() == HistoryForm::Display;
         // Raw history also reports positive sender evidence, but no other opt-in envelope facts.
         read.include_display_facts = true;
+        read.include_sealed = request.include_sealed;
         read.max_bytes = Some(broca_wire::READ_MAXIMUM_MAX_BYTES);
         // Display needs stored payloads; raw history honors the caller's descriptor choice.
         read.media = if request.form() == HistoryForm::Display {
@@ -287,15 +310,18 @@ pub async fn read<H: ServeHandler + ?Sized>(
             request.media.unwrap_or_default()
         };
         let page = handler.read(read).await?;
-        let Some(last) = page.messages.last() else {
-            break;
-        };
-        from = last.ordinal.saturating_add(1);
+        row_shape = page.row_shape;
+        match (page.messages.last(), page.next_from_ordinal) {
+            (Some(last), _) => from = last.ordinal.saturating_add(1),
+            // A page of only messages that reads don't list.
+            (None, Some(next)) if next > from => from = next,
+            (None, _) => break,
+        }
         for entry in page.messages {
             entry_bytes += broca_protocol::serialized_json_bytes(&entry);
             entries.push(entry);
         }
-        if !backward {
+        if !backward && !entries.is_empty() {
             break;
         }
         // Stage only a bounded raw suffix before deriving descriptors. Limits can make a
@@ -316,7 +342,8 @@ pub async fn read<H: ServeHandler + ?Sized>(
             field: "written_at",
         })?);
     }
-    let refs = if request.form() == HistoryForm::Display {
+    // The references of another runner's replies aren't in the rows it left behind.
+    let refs = if request.form() == HistoryForm::Display && row_shape.is_none() {
         crate::output_refs::page_output_refs(
             handler,
             session,
@@ -332,6 +359,9 @@ pub async fn read<H: ServeHandler + ?Sized>(
     for (entry, written_at) in entries.iter().zip(creation_times) {
         let value = if request.form() == HistoryForm::Display {
             let mut row = project(entry, request.limits.as_ref());
+            if row_shape.is_some() {
+                crate::chat_parts::closed_rows::display(entry, &mut row);
+            }
             if entry.message.role == Role::Assistant {
                 row.rich_ui = entry.rich_ui.clone();
             }
@@ -371,6 +401,10 @@ pub async fn read<H: ServeHandler + ?Sized>(
         }
         if after < end {
             page["newer"] = cursor(&lineage, head.history_version, after, false).into();
+        }
+        // Display rows have one form, whoever wrote the message.
+        if let (HistoryForm::Raw, Some(shape)) = (request.form(), &row_shape) {
+            page["row_shape"] = shape.as_str().into();
         }
         page
     };

@@ -814,6 +814,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             }),
         run_events: Some(store_run_events.clone()),
         send_states: Some(store_run_events.clone()),
+        part_folders: broca_module_serve::part_folders::part_folders(),
     };
     if let Err(error) = store_slot.open_without_key(&store_setup).await {
         // Plain sessions stay unserved until the key loads, which opens the runtime again.

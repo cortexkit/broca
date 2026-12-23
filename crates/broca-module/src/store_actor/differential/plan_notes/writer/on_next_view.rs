@@ -11,6 +11,7 @@ use broca_session_store::record::{SessionRefresh, ViewApplied};
 use tokio::sync::{mpsc, oneshot, Notify};
 
 mod harness_freeze;
+mod moving;
 
 const POLICY: &str = cortexkit_role_llm_runner::rungs::ON_NEXT_VIEW;
 

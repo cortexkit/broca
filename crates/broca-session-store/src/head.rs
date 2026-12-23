@@ -344,6 +344,16 @@ pub fn stored_triple(bytes: &[u8]) -> Result<SessionTriple, HeadError> {
     Ok(Head::decode(body).map_err(HeadError::Decode)?.triple)
 }
 
+/// The earlier parts a stored head lists, read without checking the head. Only for keeping those
+/// parts: a head that turns out damaged may still need them once it is repaired.
+pub fn stored_earlier(bytes: &[u8]) -> Result<Vec<EarlierPart>, HeadError> {
+    let body = bytes.get(TAG_LEN..).ok_or(HeadError::Malformed)?;
+    Ok(Head::decode(body)
+        .map_err(HeadError::Decode)?
+        .earlier()
+        .to_vec())
+}
+
 /// The incarnation a stored head names, read without checking the head. Only for refusing
 /// it, or for telling it from another session's.
 pub fn stored_incarnation(bytes: &[u8]) -> Result<Id128, HeadError> {

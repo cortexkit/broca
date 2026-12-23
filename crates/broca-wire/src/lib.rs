@@ -10,6 +10,7 @@ pub mod import_list_sources;
 pub mod memory_report;
 pub use memory_report::*;
 pub mod plan_view;
+mod read_response_debug;
 pub mod request_dump;
 mod result_frame;
 pub use result_frame::*;
@@ -1081,6 +1082,10 @@ pub struct ReadParams {
     /// Opt in to stored client identity and per-call timing beside each message, never in it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_display_facts: bool,
+    /// The caller reads pages of closed rows too (see [`SessionReadResponse::row_shape`]).
+    /// Without it such a page is refused `sealed_history_not_requested`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_sealed: bool,
     /// Continue strictly after a stable mid at the supplied history version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_mid: Option<String>,
@@ -1267,6 +1272,18 @@ pub struct SessionReadMessage {
     /// entry stored from an ordered message, served only with `include_display_facts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub part_orders: Vec<cortexkit_role_llm_runner::read::PartOrder>,
+    /// The parts a host wrote, on a closed row whose runner recorded them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
+    /// The text a host put around a person's words, on a closed row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_frames: Option<Vec<cortexkit_role_llm_runner::attribution::HostFrame>>,
+    /// What the runner itself added to the chat with this message, on a closed row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_entry: Option<cortexkit_role_llm_runner::display::RunnerEntry>,
+    /// The names a harness kept for the message's files, on a closed row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_names: Vec<cortexkit_role_llm_runner::read::FileName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_as: Option<cortexkit_role_llm_runner::delivery_order::EntryDelivery>,
     /// The content identity of the whole stored message, before read-time media markers
@@ -1330,6 +1347,14 @@ impl Serialize for SessionReadMessage {
             part_keys: &'a Option<Vec<String>>,
             #[serde(skip_serializing_if = "<[_]>::is_empty")]
             part_orders: &'a [cortexkit_role_llm_runner::read::PartOrder],
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            host_parts: &'a [cortexkit_role_llm_runner::read::HostPart],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            host_frames: &'a Option<Vec<cortexkit_role_llm_runner::attribution::HostFrame>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            runner_entry: &'a Option<cortexkit_role_llm_runner::display::RunnerEntry>,
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            file_names: &'a [cortexkit_role_llm_runner::read::FileName],
             #[serde(skip_serializing_if = "Option::is_none")]
             delivered_as: &'a Option<cortexkit_role_llm_runner::delivery_order::EntryDelivery>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -1368,6 +1393,10 @@ impl Serialize for SessionReadMessage {
             tool_calls: &self.tool_calls,
             part_keys: &self.part_keys,
             part_orders: &self.part_orders,
+            host_parts: &self.host_parts,
+            host_frames: &self.host_frames,
+            runner_entry: &self.runner_entry,
+            file_names: &self.file_names,
             delivered_as: &self.delivered_as,
             digest: &self.digest,
             part_digests: &self.part_digests,
@@ -1531,7 +1560,7 @@ pub struct SessionReadLineageState {
 /// empty lineage omits it. `session.subscribe` with `from: head` starts strictly after it, so the
 /// handoff has neither a gap nor a duplicate. `lineage_id` is the opaque durable log identity;
 /// legacy lineages omit it until their next write.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionReadResponse {
     pub messages: Vec<SessionReadMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1567,6 +1596,10 @@ pub struct SessionReadResponse {
     /// entry is atomic: one entry larger than `max_bytes` is returned whole, alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_late_after: Option<String>,
+    /// `broca` on a page of closed rows: messages another runner wrote, which this one reads from
+    /// that runner's sealed files. A page never mixes them with its own rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_shape: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

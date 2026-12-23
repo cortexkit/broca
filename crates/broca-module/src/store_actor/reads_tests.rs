@@ -729,6 +729,7 @@ impl Module {
             entry_speaks_for: crate::store_entries::EntryAttribution::Known(false),
             // The root the actor's session is in, so a head names the policy it names.
             class: Some(broca_records::session_storage::StorageClass::Ordinary),
+            store: None,
         };
         execute(&view, &context, request).await
     }
@@ -2109,7 +2110,7 @@ async fn the_served_history_version_is_the_stored_one_past_the_exposure_epoch() 
             Err(ServeError::HistoryChanged)
         ));
     }
-    let head = crate::store_entries::history_head_of(&*view, None)
+    let head = crate::store_entries::history_head_of(&*view, None, None)
         .await
         .unwrap();
     assert_eq!(head.history_version, 2);

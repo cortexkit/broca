@@ -19,6 +19,7 @@ pub mod actor;
 pub mod adopt;
 pub mod cache;
 pub mod chat_border;
+pub mod chat_parts;
 /// The run loop's tests and this crate's lay their chats at a later first message alike.
 #[cfg(test)]
 #[allow(dead_code)]
@@ -32,6 +33,7 @@ pub mod fanout;
 pub mod fork_answer;
 pub mod fork_spend;
 pub mod fork_state;
+pub mod harness_move;
 pub mod head_time;
 pub mod held_slots;
 pub mod held_withdrawals;

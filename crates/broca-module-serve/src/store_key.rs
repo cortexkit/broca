@@ -3,7 +3,7 @@
 //!
 //! Each deployment key is a static vault record, `opaque:broca-deployment:<key-id>`. Setup, or the
 //! operator, grants `reserved:broca` an exact `read` on it, and broca's manifest declares a read of
-//! the category `broca-deployment`, which covers further keys. Its value is 32 random bytes written
+//! the category `llm-runner`, which covers further keys. Its value is 32 random bytes written
 //! as 64 lowercase hex characters. New encrypted data uses the lowest readable key in the
 //! scoped vault listing; existing sessions open under the key that wrapped them.
 //!

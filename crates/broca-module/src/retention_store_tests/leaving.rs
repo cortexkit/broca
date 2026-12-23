@@ -118,7 +118,7 @@ fn user_message(ordinal: u64, tag_base: u64) -> [Record; 2] {
 /// Creates the session `key` holding four messages of a finished run, the first three of them
 /// sealed, then `last`. Returns the reference to the sealed ones.
 async fn seed_chat(rig: &Rig, key: &BindIdentity, last: &[Record]) -> PartRef {
-    let backend = LocalBackend::new(CLASS.store_root(&rig.root));
+    let backend = LocalBackend::for_state_root(CLASS.store_root(&rig.root), &rig.root);
     let mut session = Session::create(&backend, addr(key), triple(key), &deployment(), false)
         .await
         .unwrap();
@@ -198,7 +198,7 @@ impl Rig {
         principal: Option<&BindPrincipal>,
     ) -> Result<bool, &'static str> {
         self.registry
-            .release_part(principal, &release_request(part))
+            .release_part(principal, &SendScope::Internal, &release_request(part))
             .await
             .map_err(|error| error.code())
     }
@@ -408,6 +408,63 @@ async fn a_session_this_move_has_not_frozen_or_that_still_works_is_not_left() {
         );
         assert_eq!(rig.files(), before, "{} {move_id}", key.session);
     }
+}
+
+/// A route stamped for a flow or a run of the owner's agent belongs to a sender in the session.
+/// What can't be undone isn't up to it, although it presents the owner's name.
+#[tokio::test]
+async fn a_route_of_a_flow_or_a_run_neither_leaves_nor_releases() {
+    let rig = Rig::new("leave-sender-route", Duration::from_secs(600)).await;
+    let key = rig.key("chat");
+    let part = seed_chat(&rig, &key, &[freeze()]).await;
+    let route = |flow: Option<&str>, run: Option<&str>| {
+        SendScope::Stamped(broca_protocol::BindScope {
+            scope: broca_protocol::SessionScope {
+                owner: owner(),
+                scope_ref: "agent".into(),
+                scope_epoch: 1,
+                flow_id: flow.map(Into::into),
+                sender: None,
+                agent_id: None,
+                run_id: run.map(Into::into),
+                agent_id_frozen: false,
+            },
+            kind: broca_protocol::ScopeKind::Head,
+            parent: None,
+            parent_state: None,
+            owner_authorized: true,
+        })
+    };
+    let (own, flow, run) = (
+        route(None, None),
+        route(Some("f"), None),
+        route(None, Some("r")),
+    );
+    let request = LeaveRequest::new(MOVE, "leave-one");
+    let leave = async |scope: &SendScope| {
+        rig.registry
+            .leave_session(&key, Some(&owner()), scope, &request)
+            .await
+            .map_err(|error| error.code())
+    };
+    let release = async |scope: &SendScope| {
+        rig.registry
+            .release_part(Some(&owner()), scope, &release_request(&part))
+            .await
+            .map_err(|error| error.code())
+    };
+    let before = rig.files();
+    for scope in [&flow, &run] {
+        assert_eq!(leave(scope).await, Err("harness_move_not_permitted"));
+    }
+    assert_eq!(rig.files(), before);
+    leave(&own).await.unwrap();
+    let before = rig.files();
+    for scope in [&flow, &run] {
+        assert_eq!(release(scope).await, Err("harness_move_not_permitted"));
+    }
+    assert_eq!(rig.files(), before);
+    assert_eq!(release(&own).await, Ok(true));
 }
 
 /// A queued send that would start a run is work the session still has. One that only waits for a

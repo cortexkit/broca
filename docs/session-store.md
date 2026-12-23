@@ -107,9 +107,11 @@ run after a seal.
 A session frozen for a move to another harness takes `record-fields/v17`: the ledger records
 `HarnessFrozen` (kind 111), `HarnessThawed` (112) and `HarnessHeldResult` (113, a late tool result
 saved while its call can't go on), and the fields that carry the freeze and the saved result into
-a sealed checkpoint. An older build would admit messages or resume a paused run. This build honours
-a freeze, but never writes a freeze or a thaw. Under a freeze it saves late results, and before the
-first one it raises `record-fields/v17` in the state root and in the session head.
+a sealed checkpoint. An older build would admit messages or resume a paused run. This build writes
+all three records, and raises `record-fields/v17` in the state root and in the session head before
+the first freeze and the first saved result. The operations that freeze and thaw a session
+(`harness_move.freeze` and `harness_move.abort`) are answered as unknown methods while
+`broca_module::sealed_history::SERVED` is false, so no session is frozen before it is switched on.
 
 The floor names a build raises regardless of which records a session holds are
 `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a subset of the names it knows.
@@ -252,7 +254,9 @@ in the store that holds them, and its own messages start at the number after the
   deleted only when none of these sessions has a head any more. The folder is only an index of the
   heads, and its existence says that it is complete. When it is missing, as after a restore from a
   backup, broca reads the durable sessions' heads once after it starts and creates it. While a head
-  can't be read the folder isn't created, and no part is released.
+  can't be read the folder isn't created, and no part is released. Sessions whose files came back
+  into a root that has the folder are added to it by `session.restore_from_backup`, before it
+  repairs anything.
 - **What isn't carried yet.** A session with earlier parts, or one that was left, is refused
   `sealed_history_not_carried` by moves to another computer, archives and restores, because the
   copy would lose the older messages.

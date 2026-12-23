@@ -36,6 +36,7 @@ async fn rig_awaiting_key(
         billing: None,
         run_events: None,
         send_states: None,
+        part_folders: Vec::new(),
     };
     if !open_late {
         slot.open_without_key(&setup).await.unwrap();

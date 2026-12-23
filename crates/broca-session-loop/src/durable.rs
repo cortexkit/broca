@@ -247,6 +247,10 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.admit_mid_run_apply()
     }
 
+    fn started_unfrozen(&self) -> bool {
+        self.writer.started_unfrozen()
+    }
+
     fn set_step_plan_display(&mut self, plan: Option<&broca_records::record::PlanManifest>) {
         self.writer.set_step_plan_display(plan);
     }

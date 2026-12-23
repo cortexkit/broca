@@ -37,8 +37,10 @@ async fn closed_chat_refuses_a_send() {
         session: key.session.clone(),
     };
     let deployment = DeploymentKey::new(1, &[7; 32]).creating(Cipher::None);
-    let backend =
-        LocalBackend::new(broca_records::session_storage::StorageClass::Ordinary.store_root(&root));
+    let backend = LocalBackend::for_state_root(
+        broca_records::session_storage::StorageClass::Ordinary.store_root(&root),
+        &root,
+    );
     let addr = SessionAddr(broca_core::session_addr(&key));
     let mut session = Session::create(backend, addr, triple, &deployment, false)
         .await
@@ -66,6 +68,7 @@ async fn closed_chat_refuses_a_send() {
         billing: None,
         run_events: None,
         send_states: None,
+        part_folders: Vec::new(),
     })
     .await
     .unwrap();
@@ -147,6 +150,18 @@ async fn closed_chat_refuses_a_send() {
             8,
             cortexkit_role_llm_runner::ops::SEALED_HISTORY_RELEASE_PART,
             json!({}),
+            "unknown_method",
+        ),
+        (
+            9,
+            cortexkit_role_llm_runner::ops::HARNESS_MOVE_FREEZE,
+            json!({"move_id":"m", "request_key":"k"}),
+            "unknown_method",
+        ),
+        (
+            10,
+            cortexkit_role_llm_runner::ops::HARNESS_MOVE_ABORT,
+            json!({"move_id":"m", "request_key":"k"}),
             "unknown_method",
         ),
     ] {

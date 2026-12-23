@@ -22,7 +22,7 @@ async fn harness_freeze_refuses_real_prepare_even_when_closed_or_sealed() {
         let addr = SessionAddr(broca_core::session_addr(&session));
         broca_core::SessionRefIndex::record_session(source.index.as_ref(), &addr.0, &session)
             .unwrap();
-        let backend = LocalBackend::new(class.store_root(&source.root));
+        let backend = LocalBackend::for_state_root(class.store_root(&source.root), &source.root);
         let mut writer = Session::load(
             &backend,
             addr.clone(),

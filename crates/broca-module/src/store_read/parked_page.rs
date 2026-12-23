@@ -7,9 +7,10 @@ use broca_core::Cursor;
 use broca_records::session_storage::StorageClass;
 use broca_session_store::backend::SessionAddr;
 use broca_session_store::held::{serde_heap_bytes, HeldBytes};
-use broca_session_store::session::{Position, SealedConversation, StoredLedger};
+use broca_session_store::session::{PageDirection, Position, SealedConversation, StoredLedger};
 
 use super::*;
+use crate::chat_parts::Rows;
 use crate::serve::ServeError;
 use crate::store_open::StoreRuntime;
 use crate::store_reads::{PageAnswer, PageRequest};
@@ -227,6 +228,14 @@ impl ParkedPages {
             self.miss("reply_model_fallbacks");
             return None;
         }
+        // The page of a chat's earlier part needs the whole session's facts for its reply.
+        if request
+            .from_ordinal
+            .is_some_and(|from| !ledger.earlier().is_empty() && from < ledger.first_ordinal())
+        {
+            self.miss("earlier_part");
+            return None;
+        }
         let source = PageSource::Sealed {
             facts: &facts,
             ledger: &ledger,
@@ -263,26 +272,36 @@ pub(crate) enum PageSource<'a, B: SessionBackend> {
         ledger: &'a StoredLedger<B>,
         head: &'a broca_session_store::head::Head,
     },
+    /// The messages of an earlier part of `chat`'s chat. Everything else a page says is about the
+    /// chat, so it comes from the session that runs it now.
+    Part {
+        chat: &'a Session<B>,
+        rows: &'a crate::chat_parts::PartRows,
+        /// The setup parts that the part's runs name, when this module wrote it.
+        setup: Option<&'a dyn Parts>,
+        /// The run that wrote the message after the part, when it says so.
+        next_run: Option<String>,
+    },
 }
 
 impl<'a, B: SessionBackend> PageSource<'a, B> {
     pub(crate) fn folded(&self) -> Option<&'a Session<B>> {
         match self {
             Self::Folded(session) => Some(session),
-            Self::Sealed { .. } => None,
+            Self::Sealed { .. } | Self::Part { .. } => None,
         }
     }
 
     pub(super) fn head(&self) -> &'a broca_session_store::head::Head {
         match self {
-            Self::Folded(session) => session.head(),
+            Self::Folded(session) | Self::Part { chat: session, .. } => session.head(),
             Self::Sealed { head, .. } => head,
         }
     }
 
     pub(super) fn latest(&self) -> Option<(&'a str, bool)> {
         match self {
-            Self::Folded(session) => session
+            Self::Folded(session) | Self::Part { chat: session, .. } => session
                 .operations
                 .run
                 .as_ref()
@@ -296,7 +315,7 @@ impl<'a, B: SessionBackend> PageSource<'a, B> {
 
     pub(super) fn latest_start(&self) -> Option<(&'a str, Option<&'a RunStart>)> {
         match self {
-            Self::Folded(session) => session
+            Self::Folded(session) | Self::Part { chat: session, .. } => session
                 .operations
                 .run
                 .as_ref()
@@ -305,10 +324,38 @@ impl<'a, B: SessionBackend> PageSource<'a, B> {
         }
     }
 
+    /// Whether the chat's session cleans the replies an import wrote into it, which its
+    /// history version says too.
     pub(super) fn clean_imports(&self) -> bool {
         match self {
-            Self::Folded(session) => crate::store_exposure::clean_imports(&session.operations),
+            Self::Folded(session) | Self::Part { chat: session, .. } => {
+                crate::store_exposure::clean_imports(&session.operations)
+            }
             Self::Sealed { facts, .. } => facts.clean_imports,
+        }
+    }
+
+    /// Whether the page's imported replies are served cleaned.
+    pub(super) fn cleans_imported_rows(&self) -> bool {
+        match self {
+            Self::Part { rows, .. } => rows.imported(),
+            source => source.clean_imports(),
+        }
+    }
+
+    /// The number of the chat's newest message.
+    pub(super) fn chat_newest(&self) -> u64 {
+        match self {
+            Self::Part { chat, .. } => crate::chat_border::Served::of(chat).newest,
+            source => source.served().newest,
+        }
+    }
+
+    /// The run of the message after the source's last one, which no read of the source gives.
+    pub(super) fn next_run(&self) -> Option<&str> {
+        match self {
+            Self::Part { next_run, .. } => next_run.as_deref(),
+            _ => None,
         }
     }
 
@@ -316,12 +363,13 @@ impl<'a, B: SessionBackend> PageSource<'a, B> {
         match self {
             Self::Folded(session) => crate::chat_border::Served::of(session),
             Self::Sealed { facts, .. } => facts.served,
+            Self::Part { rows, .. } => rows.served(),
         }
     }
 
     pub(super) fn lineage(&self) -> SessionReadLineageState {
         match self {
-            Self::Folded(session) => lineage_state(session),
+            Self::Folded(session) | Self::Part { chat: session, .. } => lineage_state(session),
             Self::Sealed { facts, .. } => facts.lineage.clone(),
         }
     }
@@ -331,7 +379,9 @@ impl<'a, B: SessionBackend> PageSource<'a, B> {
         known: Option<Option<Cursor>>,
     ) -> Result<Option<Cursor>, ServeError> {
         match self {
-            Self::Folded(session) => super::stream_head(session, known).await,
+            Self::Folded(session) | Self::Part { chat: session, .. } => {
+                super::stream_head(session, known).await
+            }
             Self::Sealed { facts, .. } => Ok(Some(facts.cursor)),
         }
     }
@@ -344,6 +394,7 @@ impl<'a, B: SessionBackend> PageSource<'a, B> {
                     .sealed_message_ordinal(facts.rules, facts.window, mid)
                     .await
             }
+            Self::Part { rows, .. } => Ok(rows.by_mid(mid).await?.map(|entry| entry.ordinal)),
         }
     }
 
@@ -353,7 +404,10 @@ impl<'a, B: SessionBackend> PageSource<'a, B> {
         limit: usize,
     ) -> Result<Vec<StoredEntry>, SessionError> {
         match self {
-            Self::Folded(session) => super::served_entries(session, from, limit).await,
+            Self::Folded(session) => {
+                Rows::entries(*session, from, PageDirection::Forward, limit).await
+            }
+            Self::Part { rows, .. } => rows.entries(from, PageDirection::Forward, limit).await,
             Self::Sealed { facts, .. } => {
                 let remaining = (facts.served.newest + 1).saturating_sub(from);
                 let limit = (limit as u64).min(remaining) as usize;
@@ -372,6 +426,7 @@ impl<'a, B: SessionBackend> PageSource<'a, B> {
     ) -> Result<Vec<StoredEntry>, SessionError> {
         match self {
             Self::Folded(session) => session.entries(from, limit).await,
+            Self::Part { rows, .. } => rows.entries(from, PageDirection::Forward, limit).await,
             Self::Sealed { ledger, facts, .. } => {
                 if from.saturating_add(limit as u64) > facts.window {
                     return Err(SessionError::Fold(
@@ -391,6 +446,10 @@ impl<'a, B: SessionBackend> PageSource<'a, B> {
         use crate::store_output_refs::{run_block_order, run_block_order_from};
         match self {
             Self::Folded(session) => run_block_order(session, parts, run).await,
+            Self::Part { rows, setup, .. } => {
+                let start = rows.run_start(run);
+                run_block_order_from(rows.session_id(), setup.unwrap_or(parts), run, start).await
+            }
             // A run the sealed history holds no start for (an import's seeded messages)
             // announced nothing.
             Self::Sealed { ledger, .. } => {
@@ -414,6 +473,10 @@ impl<'a, B: SessionBackend> PageSource<'a, B> {
         use crate::store_output_refs::{run_rules, run_rules_from};
         match self {
             Self::Folded(session) => run_rules(session, parts, run).await,
+            Self::Part { rows, setup, .. } => {
+                let start = rows.run_start(run);
+                run_rules_from(rows.session_id(), setup.unwrap_or(parts), run, start).await
+            }
             Self::Sealed { ledger, .. } => {
                 run_rules_from(self.head().session_id, parts, run, async {
                     if let Some((_, Some(start))) = self.latest_start().filter(|(id, _)| *id == run)

@@ -1188,15 +1188,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     answered |= commands::may_write(&command);
                     if let LineageCmd::CutLock { reply, mode } = command {
                         self.settle_views(commands).await;
-                        use broca_wire::agent_data::busy::reason_codes::RUN_ACTIVE;
-                        let mut busy = if self.run.is_some() {
-                            Some(RUN_ACTIVE)
-                        } else if self.warm.is_some() {
-                            Some("cache_warm")
-                        } else if self.media_build.is_some() || self.media_waiting.is_some() {
-                            Some("send_queued")
+                        let mut busy = if let Some(work) = self.work_in_progress() {
+                            Some(work)
                         } else if mode == crate::registry::CutLockMode::Leave {
                             crate::store_open::left::unfinished(self.session.operations())
+                        } else if self.harness_frozen() {
+                            // The freeze can have come after the move's own check.
+                            Some(crate::move_files::store::HARNESS_FREEZE_BUSY)
                         } else {
                             crate::move_files::store::store_busy(&self.session)
                         };
@@ -2250,9 +2248,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 let _ = reply.send(Box::pin(self.accept_held_result(*entry)).await);
                 false
             }
-            #[cfg(test)]
-            LineageCmd::HarnessTransitionForTest { record, reply } => {
-                let _ = reply.send(self.harness_transition_for_test(*record).await);
+            LineageCmd::HarnessMove {
+                caller,
+                request,
+                reply,
+            } => {
+                Box::pin(self.harness_move(caller, *request, reply)).await;
                 false
             }
             LineageCmd::Cancel { run_id, at, reply } => {
@@ -3108,7 +3109,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 previous_model,
                 &model_key(model),
                 plan.flushed_since_accept,
-                crate::plan_change::view_waiting(operations),
+                crate::plan_change::view_waiting(operations) || self.applied_view_unsent(),
                 operations.last_cache_send.as_ref(),
                 (self.now_ms)(),
             );
@@ -4683,9 +4684,8 @@ fn reopen(command: LineageCmd) {
         // The registry can route another resume to a fresh actor.
         LineageCmd::ResumeHeld { reply } => drop(reply),
         LineageCmd::AcceptHeldResult { reply, .. } => drop(reply),
-        #[cfg(test)]
-        LineageCmd::HarnessTransitionForTest { reply, .. } => {
-            let _ = reply.send(Err(CLOSING.into()));
+        LineageCmd::HarnessMove { reply, .. } => {
+            let _ = reply.send(None);
         }
         LineageCmd::Send { reply, .. } => {
             let _ = reply.send(SendOutcome::Reopen);
@@ -4773,10 +4773,6 @@ fn refuse(command: LineageCmd) {
         LineageCmd::AcceptHeldResult { reply, .. } => {
             let _ = reply.send(Err(unserved("a late tool result")));
         }
-        #[cfg(test)]
-        LineageCmd::HarnessTransitionForTest { reply, .. } => {
-            let _ = reply.send(Err(unserved("a synthetic harness transition")));
-        }
         LineageCmd::Import { reply, .. } => {
             let _ = reply.send(crate::actor::ImportOutcome::Error(
                 broca_core::ImportError::Log(unserved("an import")),
@@ -4821,6 +4817,7 @@ fn refuse(command: LineageCmd) {
         | LineageCmd::SessionRefresh { .. }
         | LineageCmd::SessionRefreshPolicy { .. }
         | LineageCmd::SessionFlushPrefix { .. }
+        | LineageCmd::HarnessMove { .. }
         | LineageCmd::Release { .. } => unreachable!("served by the actor"),
     }
 }
@@ -4835,6 +4832,7 @@ mod cache_policy;
 mod collect;
 mod expiry;
 mod harness_freeze;
+mod harness_move;
 mod held;
 mod held_release;
 mod idle_warm;

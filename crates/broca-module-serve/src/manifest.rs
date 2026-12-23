@@ -826,7 +826,7 @@ pub fn manifest_configured(module_id: &str, consumer_routes: &ConsumerRoutes) ->
 /// keys (`llm-provider`), and reads and lists company gateway keys (`llm-gateway`), each listed
 /// key being an account it offers routing.
 ///
-/// It also reads the session store's deployment keys (`broca-deployment`), so a second key, after
+/// It also reads the session store's deployment keys (`llm-runner`), so a second key, after
 /// a rotation or from a paired computer, needs no new grant. This stands beside the exact read
 /// that setup grants on each key, not in its place: a declared grant counts only once the daemon
 /// has recognised the program as first-party, which can take half a minute after a restart, and
@@ -838,7 +838,7 @@ fn provider_declarations() -> subc_protocol::provider_declarations::ProviderDecl
             {"category": "llm-provider", "operation": "read"},
             {"category": "llm-gateway", "operation": "read"},
             {"category": "llm-gateway", "operation": "list"},
-            {"category": "broca-deployment", "operation": "read"},
+            {"category": "llm-runner", "operation": "read"},
         ],
     });
     BTreeMap::from([(
@@ -1133,7 +1133,7 @@ mod provenance_tests {
                 {"category": "llm-provider", "operation": "read"},
                 {"category": "llm-gateway", "operation": "read"},
                 {"category": "llm-gateway", "operation": "list"},
-                {"category": "broca-deployment", "operation": "read"},
+                {"category": "llm-runner", "operation": "read"},
             ]}})
         );
         let hello = |manifest: &serde_json::Value| serde_json::json!({ "manifest": manifest });

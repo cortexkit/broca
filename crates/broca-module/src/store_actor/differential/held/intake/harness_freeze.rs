@@ -105,9 +105,10 @@ fn assert_unacked(rig: &Intake) {
 #[tokio::test]
 async fn frozen_save_wins_same_pull_and_reopens_with_or_without_receipts() {
     let original = parked().await;
+    let floor = original.dir.join(FEATURE_FLOOR_FILENAME);
+    assert!(!read_floor(&floor).unwrap().contains(HARNESS_FREEZE_FEATURE));
     let frozen = frozen_from(&original).await;
     let floor = frozen.dir.join(FEATURE_FLOOR_FILENAME);
-    assert!(!read_floor(&floor).unwrap().contains(HARNESS_FREEZE_FEATURE));
     let rig = Intake::new(&frozen).await;
     {
         let mut entries = rig.feed.entries.lock().unwrap();

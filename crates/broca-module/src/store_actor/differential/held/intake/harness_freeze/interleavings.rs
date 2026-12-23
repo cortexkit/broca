@@ -1,7 +1,6 @@
 use super::*;
-use crate::actor::LineageCmd;
 use crate::held_slots::{HeldReleaseTransport, HeldReleases};
-use crate::store_actor::differential::held::harness_freeze::thaw_parked;
+use crate::store_actor::differential::held::harness_freeze::{freeze_live, thaw_parked};
 use broca_core::tool_plane::{
     HeldRelease, HeldReleaseDelivery, HeldReleaseGuard, ProviderHeldLifecycle,
 };
@@ -36,15 +35,8 @@ async fn at_handoff() -> (Side, RunCut) {
 
 async fn freeze_during_handoff(side: &Side) -> crate::registry::ActorHandle {
     let actor = side.registry.open_handle(&side.key).unwrap();
-    let (reply, result) = tokio::sync::oneshot::channel();
-    assert!(actor
-        .send(LineageCmd::HarnessTransitionForTest {
-            record: Box::new(freeze()),
-            reply
-        })
-        .await
-        .is_ok());
-    result.await.unwrap().unwrap();
+    let answer = freeze_live(&actor).await;
+    assert!(!answer.idle, "the run's task still holds the chat");
     actor
 }
 

@@ -478,7 +478,8 @@ impl RunExecutor for HeldExecutor {
                                 ts_ms: self.pause_ts_ms(reason),
                                 error: None,
                                 account_limit: None,
-                                spend_limit: None,
+                                spend_limit: (reason == broca_protocol::PauseReason::SpendLimit)
+                                    .then(spend_limit),
                                 routing_admission: None,
                             },
                         )],
@@ -494,6 +495,24 @@ impl RunExecutor for HeldExecutor {
         }
         .await;
         StoreRunEnd { parts, result }
+    }
+}
+
+/// What a pause for a spending limit says about the limit, which its record can't leave out.
+fn spend_limit() -> Box<broca_session_store::record::SpendLimitPause> {
+    let samples = cortexkit_role_llm_runner::vectors::file("spend-limit-pause.json").unwrap();
+    let samples: Value = serde_json::from_str(samples).unwrap();
+    Box::new(broca_session_store::record::SpendLimitPause {
+        detail: serde_json::from_value(samples["status"]["spend_limit"].clone()).unwrap(),
+        request_id: "r1:step-1".into(),
+        question: broca_session_store::record::SpendLimitQuestion::BudgetOwner,
+    })
+}
+
+/// The module that owns the comparisons' chats, as its route would attest it.
+fn owner() -> broca_protocol::BindPrincipal {
+    broca_protocol::BindPrincipal::Reserved {
+        module_id: "prefrontal-core".into(),
     }
 }
 
@@ -564,6 +583,7 @@ impl Side {
     }
     async fn send_run_to(&self, key: &BindIdentity, run_id: &str) {
         let mut request = request("hello");
+        request.principal = Some(owner());
         if run_id != "r1" {
             // The session's first send froze its tools, so a later one names none.
             request.tools = None;

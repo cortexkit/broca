@@ -17,8 +17,8 @@ use tokio_util::sync::CancellationToken;
 #[path = "intake/harness_freeze.rs"]
 mod harness_freeze;
 
-struct Feed {
-    entries: Mutex<Vec<LateEntry>>,
+pub(super) struct Feed {
+    pub(super) entries: Mutex<Vec<LateEntry>>,
     acks: Mutex<Vec<Cursor>>,
     refuse_ack: std::sync::atomic::AtomicBool,
     cursor_seq: std::sync::atomic::AtomicU64,
@@ -137,7 +137,7 @@ impl HeldDelivery for Delivery {
 
 pub(super) struct Intake {
     intake: Arc<LateResultsIntake>,
-    feed: Arc<Feed>,
+    pub(super) feed: Arc<Feed>,
     pub(super) delivery: Arc<Delivery>,
     store: Arc<LateResultsStore>,
     key: String,

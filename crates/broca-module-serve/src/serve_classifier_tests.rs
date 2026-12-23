@@ -52,6 +52,7 @@ impl ServeHandler for InstantSessions {
     async fn read(&self, _req: SessionReadRequest) -> Result<SessionReadResponse, ServeError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(SessionReadResponse {
+            row_shape: None,
             history_version: 0,
             incarnation: "unwritten".into(),
             next_late_after: None,

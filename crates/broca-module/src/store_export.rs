@@ -222,8 +222,9 @@ async fn facts<B: SessionBackend>(
             include_reply_method: true,
             ..Default::default()
         };
-        // Nobody subscribes from this page, so no cursor is looked up for it.
-        let page = crate::store_read::page(session, parts, &request, Some(None))
+        // Nobody subscribes from this page, so no cursor is looked up for it. Only the session's own
+        // messages are exported, so nothing finds the chat's earlier parts.
+        let page = crate::store_read::page(session, parts, None, &request, Some(None))
             .await
             .map_err(ExportError::Facts)?;
         let messages = page.response.messages;

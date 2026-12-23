@@ -471,6 +471,7 @@ pub trait SessionInventoryReadiness: Send + Sync {
 }
 
 mod adopt;
+mod harness_move;
 mod idle_warm;
 pub mod leaving;
 pub(crate) mod media_head;
