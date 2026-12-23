@@ -719,19 +719,40 @@ impl<B: SessionBackend> Session<B> {
         Ok(map)
     }
 
-    /// On a session an import moved in, the entry the move's first view cuts through
-    /// (`Operations::move_cut`), as its id and ordinal: no later view may cut before it (the
-    /// compaction contract's MV7). `None` on any other session, and when the session no longer
-    /// holds that entry.
-    pub async fn moved_through(&self) -> Result<Option<(String, u64)>, SessionError> {
+    /// The entry no view of a moved-in session may cut before.
+    ///
+    /// On a session that continues a chat, that is the last message of the earlier parts
+    /// ([`Session::border`]), which the head names, wherever the first view cuts. On any other
+    /// session an import moved in, it is the entry the move's first view cuts through
+    /// (`Operations::move_cut`; the compaction contract's MV7). `None` on a session nothing was
+    /// moved into, and when the session no longer holds that entry.
+    pub async fn moved_through(&self) -> Result<Option<MovedThrough>, SessionError> {
+        if let Some(border) = self.border() {
+            return Ok(Some(MovedThrough {
+                mid: border.mid.clone(),
+                ordinal: border.ordinal,
+                tag_checkpoint: Some(border.tag_checkpoint),
+            }));
+        }
         let Some(mid) = self.operations.move_cut.clone() else {
             return Ok(None);
         };
-        Ok(self
-            .entry_by_mid(&mid)
-            .await?
-            .map(|entry| (mid, entry.ordinal)))
+        Ok(self.entry_by_mid(&mid).await?.map(|entry| MovedThrough {
+            mid,
+            ordinal: entry.ordinal,
+            tag_checkpoint: None,
+        }))
     }
+}
+
+/// The entry no view may cut before (see [`Session::moved_through`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedThrough {
+    pub mid: String,
+    pub ordinal: u64,
+    /// The highest part number up to and including the entry, when it is the last message of the
+    /// chat's earlier parts. `None` when the session holds the entry itself.
+    pub tag_checkpoint: Option<u64>,
 }
 
 #[cfg(test)]

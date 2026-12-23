@@ -27,9 +27,8 @@ pub struct State {
     latest_applied_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     applied_by: Option<String>,
-    /// For a moved-in session, the entry its move cut through, which no view may cut before
-    /// ([`views::check_moved`]). The host sets it from the session's import when it restores the
-    /// state; it is never stored with it.
+    /// For a moved-in session, the entry no view may cut before ([`views::check_moved`]). The host
+    /// sets it when it restores the state; it is never stored with it.
     #[serde(skip)]
     moved: Option<views::MovedThrough>,
 }
@@ -91,6 +90,8 @@ impl State {
         };
         let through = match views::cut_through(view) {
             None => None,
+            // Its ordinal is known, and its entry may lie outside the session.
+            Some(through) if through == moved.mid => Some(moved.ordinal),
             Some(through) => match entries.iter().find(|entry| entry.mid == through) {
                 Some(entry) => Some(entry.ordinal),
                 None => journal.entry_ordinal(through).await?,
@@ -209,6 +210,19 @@ impl State {
     /// Sets the entry the session's move cut through, for a moved-in session.
     pub fn set_moved(&mut self, moved: Option<views::MovedThrough>) {
         self.moved = moved;
+    }
+
+    /// `entries` without the one that stands in for a message of another store
+    /// ([`views::MovedThrough::stand_in`]): the entries the compaction provider is told of.
+    pub fn own_entries<'e>(&self, entries: &'e [Entry]) -> &'e [Entry] {
+        let border = self
+            .moved
+            .as_ref()
+            .filter(|moved| moved.tag_checkpoint.is_some());
+        let own = border.map_or(0, |border| {
+            entries.partition_point(|entry| entry.ordinal <= border.ordinal)
+        });
+        &entries[own..]
     }
 
     pub fn restore_applied(&mut self, identity: &AppliedView) -> Result<(), String> {
@@ -366,6 +380,7 @@ impl State {
                 .flat_map(|entry| &entry.parts)
                 .filter_map(|part| part.tag)
                 .max()
+                .or_else(|| self.moved.as_ref()?.tag_checkpoint)
                 .unwrap_or(0);
             let next = boundary.entries.get(position + 1);
             let first_kept_mid = next.map_or(boundary.next_mid, |entry| entry.mid.as_str());

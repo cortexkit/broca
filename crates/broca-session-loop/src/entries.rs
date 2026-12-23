@@ -754,8 +754,14 @@ impl<W: Writer> Writer for Placed<'_, W> {
         Ok(mid)
     }
 
-    async fn moved_through(&self) -> Result<Option<(String, u64)>, SessionError> {
+    async fn moved_through(
+        &self,
+    ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError> {
         self.inner.moved_through().await
+    }
+
+    async fn in_earlier_part(&self, mid: &str) -> Result<bool, SessionError> {
+        self.inner.in_earlier_part(mid).await
     }
 
     async fn entries_by_mid(

@@ -2521,6 +2521,8 @@ message! {
     pub struct TranscriptReverted {
         1 req change: crate::codec::Id128,
         /// The seq of the first transcript record dropped, and of the last one the branch held.
+        /// Between them can lie entry facts the branch keeps: those of messages placed together
+        /// with the dropped one and before it, which follow it.
         2 req from_seq: u64,
         3 req through_seq: u64,
         4 req ordinal: u64,

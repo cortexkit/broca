@@ -9,6 +9,10 @@
 //! - **What it starts at.** The request names the message by id, never by ordinal, since an
 //!   ordinal is taken again after a revert. The message must be a run's own input, the only place
 //!   a run can start again.
+//! - **Where it can't go.** A session that continues a chat holds none of the messages before its
+//!   first one, so it can't undo them. Its head names the last of them, the border. An id the
+//!   session doesn't hold may be an older one's, which only the earlier parts tell, and this
+//!   library doesn't open those: that refusal says so, and the caller looks there.
 //! - **What must be settled first.** No run active or paused, no tool turn waiting for results,
 //!   no send in the queue. A revert never decides on its own what happens to open work; the
 //!   caller ends, cancels or retracts it first.
@@ -20,6 +24,13 @@
 //!   it dropped, the segment holding it ended just before it) and the new log starts with no
 //!   window: the session is *window-pending* until a window can be copied back in, which isn't
 //!   built yet.
+//! - **Messages placed together.** A run can place several messages at once, and their entry facts
+//!   follow the last of them. So an undo at a later one keeps the facts of the earlier ones, though
+//!   they were written after it. In sealed history the directory is then cut before the first of
+//!   them, and the kept ones go into the new log with their facts, as their only window.
+//! - **The compaction views.** The new log starts with no view the session named, since a view is
+//!   stored as changes against earlier ones, in records that stay behind. The caller brings a copy
+//!   of each view that still applies on the shorter branch ([`Session::revert_carrying`]).
 //! - **The ledger.** Every ledger record of the old log is sealed, as a ledger seal does, with a
 //!   `TranscriptReverted` record that only the revert's own ledger segment holds. Its fold moves
 //!   the history version and owes the compaction provider a `transcript_changed` notice.
@@ -41,17 +52,22 @@ use crate::record::{ChangeIntent, ChangeKind, Placement, Record, Stream, Transcr
 use crate::segment::Segment;
 
 use super::seal::{Created, Sealed};
-use super::{apply, log_bind, Session, SessionError};
+use super::{apply, log_bind, PartThrough, Session, SessionError};
 
 /// Why a revert was refused. Nothing was written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevertRefusal {
     /// A run is active or paused, or a tool turn waits for results.
     RunOpen,
     /// Sends wait in the queue.
     QueueNotEmpty,
-    /// No message on the current branch has the id.
+    /// No message on the current branch has the id, and no earlier part can have it.
     UnknownMessage,
+    /// The message is this one, the last of the chat's earlier parts: the session starts after it.
+    PastBorder(PartThrough),
+    /// No message on the current branch has the id. The chat has older messages in earlier parts,
+    /// which end with this one, and one of them may have it.
+    NotInSession(PartThrough),
     /// The message isn't a run's own input.
     NotRunInput,
     /// The resend isn't a run start with a send id, the run's input, and its entry facts.
@@ -85,10 +101,17 @@ pub enum Reverted {
 struct Located {
     /// The seq of its input record: the first transcript record the branch drops.
     seq: u64,
-    /// The conversation just before it.
+    /// The first record of the messages placed together with it: `seq`, when it was placed alone or
+    /// first.
+    group_seq: u64,
+    /// The conversation just before `group_seq`.
     before: Conversation,
-    /// The branch's last transcript record before it, which the new log's back-links continue.
+    /// The branch's last transcript record before `group_seq`, which the new log's back-links
+    /// continue.
     prev_transcript: Option<u64>,
+    /// The records from `group_seq` on that the branch keeps: the messages placed together with it
+    /// and before it, and their entry facts, which follow it.
+    kept: Vec<(u64, Record)>,
     sealed: bool,
 }
 
@@ -96,24 +119,64 @@ struct Located {
 /// `ordinal`, and returns where it is if it's a run's own input.
 fn locate<'a>(
     mut conversation: Conversation,
-    records: impl Iterator<Item = (u64, &'a Record)>,
+    records: impl Iterator<Item = (u64, &'a Record)> + Clone,
     ordinal: u64,
     mut prev: Option<u64>,
     sealed: bool,
 ) -> Result<Option<Located>, SessionError> {
-    for (seq, record) in records {
-        if record.stream() != Stream::Transcript {
-            continue;
-        }
+    let fold = |conversation: &mut Conversation, record: &Record| {
+        conversation
+            .apply(record)
+            .map_err(|e| SessionError::Fold(format!("conversation: {e:?}")))
+    };
+    let mut records = records.filter(|(_, record)| record.stream() == Stream::Transcript);
+    let (first, all) = (conversation.clone(), records.clone());
+    // The messages whose entry facts are still to come, the seqs of the first of them and of the
+    // record before it, and every record since.
+    let mut waiting: Vec<u64> = Vec::new();
+    let mut group = None;
+    let mut since: Vec<(u64, Record)> = Vec::new();
+    while let Some((seq, record)) = records.next() {
         let places_next =
             conversation.open_tool_turn().is_none() && conversation.placed + 1 == ordinal;
         if places_next {
             match record {
                 Record::Input(input) => {
-                    return Ok((input.placement == Placement::RunInput).then_some(Located {
+                    if input.placement != Placement::RunInput {
+                        return Ok(None);
+                    }
+                    let mut kept = since;
+                    let placed = kept.len();
+                    for (seq, record) in records {
+                        match record {
+                            Record::EntryFacts(facts) if waiting.contains(&facts.ordinal) => {
+                                waiting.retain(|ordinal| *ordinal != facts.ordinal);
+                                kept.push((seq, record.clone()));
+                            }
+                            // The facts of messages placed together follow them at once.
+                            Record::Input(_) | Record::EntryFacts(_) => {}
+                            _ => break,
+                        }
+                    }
+                    // A session from before entry facts existed has none to keep.
+                    let found = (kept.len() > placed).then_some(group).flatten();
+                    let (group_seq, prev_transcript) = found.unwrap_or((seq, prev));
+                    let before = if group_seq == seq {
+                        kept.clear();
+                        conversation
+                    } else {
+                        let mut before = first;
+                        for (_, record) in all.take_while(|(seq, _)| *seq < group_seq) {
+                            fold(&mut before, record)?;
+                        }
+                        before
+                    };
+                    return Ok(Some(Located {
                         seq,
-                        before: conversation,
-                        prev_transcript: prev,
+                        group_seq,
+                        before,
+                        prev_transcript,
+                        kept,
                         sealed,
                     }));
                 }
@@ -122,9 +185,22 @@ fn locate<'a>(
                 _ => {}
             }
         }
-        conversation
-            .apply(record)
-            .map_err(|e| SessionError::Fold(format!("conversation: {e:?}")))?;
+        if matches!(record, Record::Input(_)) && waiting.is_empty() {
+            group = Some((seq, prev));
+            since.clear();
+        }
+        fold(&mut conversation, record)?;
+        match record {
+            Record::Input(_) => waiting.push(conversation.placed),
+            Record::EntryFacts(facts) => waiting.retain(|ordinal| *ordinal != facts.ordinal),
+            // Nothing else comes between messages placed together, so none of these waits.
+            _ => waiting.clear(),
+        }
+        if waiting.is_empty() {
+            since.clear();
+        } else {
+            since.push((seq, record.clone()));
+        }
         prev = Some(seq);
         if conversation.placed >= ordinal {
             return Ok(None);
@@ -154,7 +230,8 @@ impl<B: SessionBackend> Session<B> {
     /// ordinal and id the revert fills in. On a session on the current compaction contract,
     /// `tag_high` is the highest part number any message took before the revert, which the
     /// caller counts (the store can't count a message's numbered parts) and the revert records;
-    /// off the contract it is `None`.
+    /// off the contract it is `None`. The session then names no compaction view, as after
+    /// [`Session::revert_carrying`] with none.
     pub async fn revert(
         &mut self,
         target: &str,
@@ -162,15 +239,32 @@ impl<B: SessionBackend> Session<B> {
         tag_high: Option<u64>,
         now_ms: u64,
     ) -> Result<Reverted, SessionError> {
+        self.revert_carrying(target, resend, &[], tag_high, now_ms)
+            .await
+    }
+
+    /// [`Session::revert`], keeping the compaction views that `views` holds: a whole copy of each,
+    /// as a seal carries them, and the `ViewApplied` of the applied one. The session names no
+    /// other view afterwards. Which views the shorter branch can still render is the caller's to
+    /// say, since the store doesn't read them.
+    pub async fn revert_carrying(
+        &mut self,
+        target: &str,
+        resend: Vec<Record>,
+        views: &[Record],
+        tag_high: Option<u64>,
+        now_ms: u64,
+    ) -> Result<Reverted, SessionError> {
         // Rebuilding the branch holds multiple folded states. Keep that future on the heap
         // rather than embedding it in every caller's async frame.
-        Box::pin(self.revert_inner(target, resend, tag_high, now_ms)).await
+        Box::pin(self.revert_inner(target, resend, views, tag_high, now_ms)).await
     }
 
     async fn revert_inner(
         &mut self,
         target: &str,
         mut resend: Vec<Record>,
+        views: &[Record],
         tag_high: Option<u64>,
         now_ms: u64,
     ) -> Result<Reverted, SessionError> {
@@ -181,6 +275,12 @@ impl<B: SessionBackend> Session<B> {
             return Err(SessionError::ChangeOpen);
         }
         let send_id = check_resend(&resend)?;
+        let is_view = |record: &Record| matches!(record, Record::View(_) | Record::ViewApplied(_));
+        if !views.iter().all(is_view) {
+            return Err(SessionError::Fold(
+                "an undo carries only compaction views".into(),
+            ));
+        }
         // A retry is answered before the target is resolved: after the commit, the target is
         // no longer on the branch.
         let used = self.find_id(IdKind::SendId, &send_id).await?;
@@ -205,8 +305,14 @@ impl<B: SessionBackend> Session<B> {
         if self.operations.on_contract() != tag_high.is_some() {
             return refuse(RevertRefusal::TagHigh);
         }
+        if let Some(border) = self.border().filter(|border| border.mid == target) {
+            return refuse(RevertRefusal::PastBorder(border.clone()));
+        }
         let Some(ordinal) = self.find_message(target).await? else {
-            return refuse(RevertRefusal::UnknownMessage);
+            return refuse(match self.border() {
+                Some(border) => RevertRefusal::NotInSession(border.clone()),
+                None => RevertRefusal::UnknownMessage,
+            });
         };
         if self
             .operations
@@ -259,6 +365,7 @@ impl<B: SessionBackend> Session<B> {
                 &batches,
                 &checkpoint,
                 &mut resend,
+                views,
                 tag_high,
                 now_ms,
             )
@@ -423,6 +530,7 @@ impl<B: SessionBackend> Session<B> {
         batches: &[std::ops::Range<usize>],
         checkpoint: &Checkpoint,
         resend: &mut [Record],
+        views: &[Record],
         tag_high: Option<u64>,
         now_ms: u64,
     ) -> Result<Created, SessionError> {
@@ -458,8 +566,10 @@ impl<B: SessionBackend> Session<B> {
         // The transcript: cut the directory at the message if it's sealed; otherwise keep the
         // open log's records before it.
         let (transcript_dir, abandoned, mut conversation, base) = if located.sealed {
-            let last_kept = ordinal.checked_sub(1).filter(|last| *last >= 1);
-            let (root, gone) = self.cut_directory(&name, located.seq, last_kept).await?;
+            let last_kept = Some(located.before.placed).filter(|last| *last >= 1);
+            let (root, gone) = self
+                .cut_directory(&name, located.group_seq, last_kept)
+                .await?;
             let list = self.list_abandoned(&name, gone).await?;
             let mut start = located.before;
             start.clear_window();
@@ -508,27 +618,48 @@ impl<B: SessionBackend> Session<B> {
             .into_written(&mut encoder);
         let mut window = OpenLogIndex::default();
         let mut kept_records = 0;
-        if !located.sealed {
-            for batch in batches {
-                let kept: Vec<(u64, &Record)> = records[batch.clone()]
+        let kept_after = |seq: u64| located.kept.iter().any(|(kept, _)| *kept == seq);
+        let kept_batches: Vec<Vec<(u64, &Record)>> = if located.sealed {
+            let kept = located.kept.iter().map(|(seq, record)| (*seq, record));
+            vec![kept.collect()]
+        } else {
+            let kept = batches.iter().map(|batch| {
+                records[batch.clone()]
                     .iter()
                     .filter(|(seq, record)| {
-                        record.stream() == Stream::Transcript && *seq < located.seq
+                        record.stream() == Stream::Transcript
+                            && (*seq < located.seq || kept_after(*seq))
                     })
                     .map(|(seq, record)| (*seq, record))
-                    .collect();
-                if kept.is_empty() {
-                    continue;
-                }
-                for (seq, record) in &kept {
-                    conversation
-                        .apply(record)
-                        .map_err(|e| SessionError::Fold(format!("conversation: {e:?}")))?;
-                    window.note(*seq, record);
-                }
-                kept_records += kept.len();
-                bytes.extend(encoder.copy_batch(&kept)?.into_written(&mut encoder));
+                    .collect()
+            });
+            kept.collect()
+        };
+        for kept in kept_batches.iter().filter(|kept| !kept.is_empty()) {
+            for (seq, record) in kept {
+                conversation
+                    .apply(record)
+                    .map_err(|e| SessionError::Fold(format!("conversation: {e:?}")))?;
+                window.note(*seq, record);
             }
+            kept_records += kept.len();
+            bytes.extend(encoder.copy_batch(kept)?.into_written(&mut encoder));
+        }
+        let mut operations = settled;
+        let mut open_ids = OpenIds::new(idindex::hash_key(&self.key));
+        if !views.is_empty() {
+            let first = encoder.next_seq();
+            let encoded = encoder.batch(views)?;
+            let places = encoded.places(encoder.offset());
+            for ((offset, record), place) in views.iter().enumerate().zip(places) {
+                let seq = first + offset as u64;
+                media.fold(seq, record, &conversation, &operations);
+                apply(&mut conversation, &mut operations, seq, record)
+                    .map_err(SessionError::Fold)?;
+                window.note(seq, record);
+                open_ids.add(seq, record, place);
+            }
+            bytes.extend(encoded.into_written(&mut encoder));
         }
         // The resend, with its entry facts' ordinal and id, which only the revert knows.
         let first = encoder.next_seq();
@@ -540,7 +671,6 @@ impl<B: SessionBackend> Session<B> {
                 facts.mid = format!("g{}.{}", &generation[..16], first + offset as u64);
             }
         }
-        let mut operations = settled;
         for (offset, record) in resend.iter().enumerate() {
             let seq = first + offset as u64;
             media.fold(seq, record, &conversation, &operations);
@@ -555,7 +685,6 @@ impl<B: SessionBackend> Session<B> {
         }
         media.flush();
         let encoded = encoder.batch(resend)?;
-        let mut open_ids = OpenIds::new(idindex::hash_key(&self.key));
         for ((offset, record), place) in resend
             .iter()
             .enumerate()

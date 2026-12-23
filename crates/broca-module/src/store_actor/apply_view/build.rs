@@ -14,7 +14,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use broca_core::compaction_v2::{received::ReceivedView, views::cut_through};
+use broca_core::compaction_v2::received::ReceivedView;
 use broca_session_store::backend::{SessionAddr, SessionBackend};
 use broca_session_store::session::{EnrollmentOverlay, SealedConversation, StoredRecords};
 use tokio::task::{JoinError, JoinHandle};
@@ -148,7 +148,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         // Only the check of a cut uses the summary. A view that can't be read is refused below.
         let cuts = ReceivedView::parse(&command.view)
-            .is_ok_and(|received| cut_through(received.view()).is_some());
+            .is_ok_and(|received| self.own_cut(received.view()).is_some());
         if !cuts {
             return false;
         }

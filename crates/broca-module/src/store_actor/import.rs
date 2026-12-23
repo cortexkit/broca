@@ -6,7 +6,7 @@ use broca_session_store::record::{Record, ViewApplied};
 use broca_session_store::session::SessionError;
 use broca_wire::head_import::InstallViewReply;
 
-use super::StoreActor;
+use super::{border::CutRefusal, StoreActor};
 use crate::store_import::{
     delete_sources, newest_of_entry, page_moves, payload_digest, read_source, reply_of,
     seed_with_source_map, ImportCommand, ImportRefusal, InstallViewCommand, SeedFacts,
@@ -604,6 +604,27 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 "an installed view is the session's first, version 1",
             );
         }
+        if let Err(refused) = self.check_cut(view).await {
+            return match refused {
+                CutRefusal::BeforeBorder(moved_through) => StoreOutcome::Refused(
+                    ImportRefusal::new(
+                        "cut_before_move",
+                        "the view has no cut, or cuts before the messages this session was given",
+                    )
+                    .with_detail(serde_json::json!({"moved_through": moved_through})),
+                ),
+                CutRefusal::Unreadable(refusal) => {
+                    StoreOutcome::Refused(super::border::unreadable(refusal))
+                }
+                CutRefusal::Storage(error) => {
+                    super::warn_refusal(&self.key, None, "find an installed view's cut", error);
+                    refuse(
+                        "session_needs_recovery",
+                        "broca could not read the imported conversation. Wait for the session to recover before trying again.",
+                    )
+                }
+            };
+        }
         // The view must fit the imported history as its provider read it: every message and
         // part it names is one the import wrote, by its source id. Rendering filters out an edit
         // naming a message it doesn't hold, so a view naming an id the import never had would
@@ -617,7 +638,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             checksum: view.checksum.to_string(),
         };
         // A retry of the same install is answered as the first was.
-        if let Some(applied) = &operations.view_applied {
+        if let Some(applied) = &self.session.operations.view_applied {
             return if applied.view.version == reply.version
                 && applied.view.checksum == reply.checksum
             {
@@ -648,7 +669,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // The cut's marker, as the first step would write it when it applies the view
         // (`State::recover_marker`), so the history before the cut is sealed now rather than at
         // the first step: until then every open and read of the session would hold all of it.
-        let marker = cut_marker(view, &entries, &self.key);
+        let tag_before = self.session.border().map(|border| border.tag_checkpoint);
+        let marker = cut_marker(view, &entries, tag_before, &self.key);
         let mut records = carry.clone();
         records.extend(marker.clone().map(Record::Marker));
         if let Err(error) = self.session.append(&records, true).await {
@@ -658,7 +680,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 "broca could not save this session's update. Try again.",
             );
         }
-        if let Some(marker) = marker {
+        // A cut at the border keeps every message of the session, so there is nothing to seal.
+        let first = self.session.first_ordinal();
+        if let Some(marker) = marker.filter(|marker| marker.first_kept_ordinal > first) {
             // The image index is brought up to every record now, so the seal saves it: an
             // imported head seals again only at its provider's next cut, and until a seal saves
             // the index, each opening of the session builds it again from every record before
@@ -730,7 +754,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 _ => None,
             })
             .collect();
-        let mut entries = project(
+        let entries = project(
             &joined(
                 self.session
                     .entries_by_mid(&named)
@@ -740,6 +764,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .await
             .map_err(read_error)?,
         )?;
+        let mut entries = crate::chat_border::with_border(&self.session, entries);
         let cut = view.edits.iter().find_map(|edit| match &edit.op {
             EditOp::Cut { through } => entries
                 .iter()
@@ -805,11 +830,13 @@ thread_local! {
 
 /// The marker of `view`'s cut over `entries`, the session's compaction entries in order: the
 /// entry after the one the cut goes through is the first kept, and the provider's numbering
-/// resumes after the highest part number up to the cut. `None` when the view cuts nothing, or
-/// cuts through the newest entry, whose next message has no id yet.
+/// resumes after the highest part number up to the cut, or after `tag_before`, the highest one of
+/// the chat's earlier parts, when no entry up to the cut has one. `None` when the view cuts
+/// nothing, or cuts through the newest entry, whose next message has no id yet.
 fn cut_marker(
     view: &broca_core::compaction_v2::protocol::view::View,
     entries: &[broca_core::compaction_v2::protocol::read::Entry],
+    tag_before: Option<u64>,
     key: &broca_protocol::BindIdentity,
 ) -> Option<broca_session_store::record::Marker> {
     use broca_core::compaction_v2::protocol::view::EditOp;
@@ -824,6 +851,7 @@ fn cut_marker(
         .flat_map(|entry| &entry.parts)
         .filter_map(|part| part.tag)
         .max()
+        .or(tag_before)
         .unwrap_or(0);
     Some(broca_session_store::record::Marker {
         view_version: view.version,

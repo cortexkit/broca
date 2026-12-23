@@ -27,6 +27,8 @@ use crate::store_import::{
     ApplyViewCommand, ImportCommand, ImportRoots, InstallViewCommand, StoreCommand, StoreOutcome,
 };
 
+#[path = "import_border_tests.rs"]
+mod border;
 #[path = "import_inline_tests.rs"]
 mod inline;
 
@@ -1359,8 +1361,14 @@ impl Writer for Unsealed<'_> {
         Writer::entry_at(&*self.0, ordinal).await
     }
 
-    async fn moved_through(&self) -> Result<Option<(String, u64)>, SessionError> {
+    async fn moved_through(
+        &self,
+    ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError> {
         Writer::moved_through(&*self.0).await
+    }
+
+    async fn in_earlier_part(&self, mid: &str) -> Result<bool, SessionError> {
+        Writer::in_earlier_part(&*self.0, mid).await
     }
 }
 
