@@ -165,6 +165,7 @@ pub fn failed_warm_cost(
     if !broca_core::cache_warm::warm_budget_needs_pricing(envelope) {
         return Ok(0.0);
     }
+    // The newest list, whichever one the run froze: this is what the warm costs at today's price.
     let catalog =
         broca_catalog::runtime::catalog().map_err(|e| format!("pricing_unavailable: {e}"))?;
     failed_warm_cost_with_catalog(&catalog, config, reservation, envelope, ttl_ms)

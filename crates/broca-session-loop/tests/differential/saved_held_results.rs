@@ -437,8 +437,9 @@ async fn frozen_saved_held_result_refuses_resume_before_touching_the_batch() {
     );
 }
 
-/// A second freeze can arrive when a thawed run has just begun to resume. The run stops before it
-/// takes the saved answer, which stays saved and is taken once after the next thaw.
+/// A second freeze can arrive when a thawed run has just begun to resume. A session's owner lets
+/// such a run finish (`Writer::started_unfrozen`). A run whose writer has no owner to say so stops
+/// before it takes the saved answer, which stays saved and is taken once after the next thaw.
 #[tokio::test]
 async fn a_freeze_during_the_resume_leaves_the_saved_answer_for_the_next_thaw() {
     let (scenario, source) = parked_batch().await;

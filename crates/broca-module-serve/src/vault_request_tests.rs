@@ -1817,6 +1817,7 @@ async fn a_not_applied_report_with_an_unchanged_version_pauses_without_re_sendin
     assert_eq!(recovery.reported, Some(1));
     assert_eq!(methods(&recovery.requests), REPORT_THEN_REREAD);
     assert_eq!(recovery.logs.len(), 1);
+    assert!(recovery.logs[0].starts_with("message=credential reread "), "{}", recovery.logs[0]);
     assert!(recovery.logs[0].contains("outcome=same_version") && recovery.logs[0].contains("rejected_version=1") && recovery.logs[0].contains("served_version=1") && recovery.logs[0].contains("expires_at_ms=none"), "{}", recovery.logs[0]);
     assert!(!recovery.logs[0].contains("stand-in-token"));
 }
@@ -2244,7 +2245,15 @@ async fn capture_credential_logs<F: std::future::Future>(future: F) -> (F::Outpu
     let logs = events
         .into_iter()
         .filter(|event| event.target == "credentials")
-        .map(|event| event.message().to_owned())
+        .map(|event| {
+            let mut line = format!("message={} ", event.message());
+            for (key, value) in &event.fields {
+                if key != "message" {
+                    line.push_str(&format!("{key}={value} "));
+                }
+            }
+            line
+        })
         .collect();
     (output, logs)
 }
@@ -2754,6 +2763,7 @@ async fn a_provider_outside_the_catalog_borrows_the_rows_its_credentials_serve()
         return;
     }
     let _catalog = install_test_catalog();
+    let loaded = broca_catalog::catalog().unwrap();
     let root = fresh_vault_root("served-provider");
     let daemon = CapturingVaultDaemon::start(&root).await;
     let other = serde_json::json!({"id": "apikey:corp:gw", "type": "apikey", "categories": ["llm"],
@@ -2765,11 +2775,11 @@ async fn a_provider_outside_the_catalog_borrows_the_rows_its_credentials_serve()
     let executor = executor_with_vault_addressing(&root, &daemon, Duration::from_secs(2),
         pool_listing(&[other, unserved]), supervised_broca_identity()).await;
 
-    assert_eq!(executor.served_provider_for("anthropic-platform", None).await.unwrap().as_deref(), Some("anthropic"));
-    assert_eq!(executor.served_provider_for("anthropic", None).await.unwrap(), None);
+    assert_eq!(executor.served_provider_for("anthropic-platform", Some(&loaded)).await.unwrap().as_deref(), Some("anthropic"));
+    assert_eq!(executor.served_provider_for("anthropic", Some(&loaded)).await.unwrap(), None);
     for (provider, why) in [("corp", "several catalog providers"), ("nowhere", "name no catalog provider"),
         ("unlisted", "no active credential")] {
-        match executor.served_provider_for(provider, None).await {
+        match executor.served_provider_for(provider, Some(&loaded)).await {
             Err(RunError::Config(message)) => assert!(message.contains(why), "{provider}: {message}"),
             other => panic!("{provider}: {other:?}"),
         }
@@ -2796,7 +2806,7 @@ async fn a_provider_outside_the_catalog_borrows_the_rows_its_credentials_serve()
     let unread = executor_with_vault_addressing(&root, &daemon, Duration::from_secs(2),
         Arc::new(broca_module_serve::account_routing::ListingCache::default()),
         supervised_broca_identity()).await;
-    assert!(matches!(unread.served_provider_for("anthropic-platform", None).await,
+    assert!(matches!(unread.served_provider_for("anthropic-platform", Some(&loaded)).await,
         Err(RunError::CredentialsUnavailable)));
     drop(unread);
     daemon.assert_healthy();

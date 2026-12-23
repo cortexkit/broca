@@ -21,8 +21,14 @@ pub(crate) fn unfinished(
     operations
         .queue
         .iter()
-        .any(|pending| !pending.waits_for_run.unwrap_or(false))
+        .any(starts_a_run)
         .then_some("send_queued")
+}
+
+/// Whether the queued send `pending` starts a run of its own on an idle session. One that doesn't
+/// only rides along with a run that something else starts.
+pub(crate) fn starts_a_run(pending: &broca_session_store::fold::operations::Pending) -> bool {
+    !pending.waits_for_run.unwrap_or(false)
 }
 
 /// The name this store has in a part's reference.

@@ -166,11 +166,10 @@ impl RequestGzipPolicy {
     pub(crate) fn latch(&self, status: u16, rejection: Rejection) {
         if !self.latch.swap(true, Ordering::AcqRel) {
             tracing::warn!(
-                status,
-                reason = rejection.reason(),
-                "a gzip-encoded request to {ANTHROPIC_API_HOST} was refused; it was re-sent \
-                 uncompressed, and request gzip is off for that host until restart"
-            );
+    status,
+    reason = rejection.reason(),
+    "a gzip-encoded request to api.anthropic.com was refused; it was re-sent uncompressed, and request gzip is off for that host until restart",
+)
         }
     }
 }

@@ -260,8 +260,12 @@ pub async fn replay_saved_admission(
         )),
         AccountForOutcome::TierRefused(refusal) => {
             client.counters.bump("tier_refused");
-            tracing::warn!(target: "accounts", run_id,
-                "{refusal} The run keeps waiting on its spending pause");
+            tracing::warn!(
+                target: "accounts",
+                run_id,
+                refusal = %refusal,
+                "the run keeps waiting on its spending pause",
+            );
             Err(ChoiceRefusal::ServiceTier(refusal))
         }
         other => {

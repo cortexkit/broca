@@ -68,6 +68,28 @@ async fn serve_store_run_with_control(
     control: broca_core::run::RunControl,
     auth: Option<broca_protocol::AuthRequest>,
 ) -> broca_module::executor::StoreRunEnd {
+    // Boxed because the run's future is large: held inline by every caller, it overflows the
+    // stack of a test thread.
+    Box::pin(serve_store_run_spending(
+        executor, session, parts, req, mode, control, auth, None,
+    ))
+    .await
+}
+
+/// [`serve_store_run_with_control`] whose steps ask `spend_budget` before they are sent.
+#[allow(clippy::too_many_arguments)]
+async fn serve_store_run_spending(
+    executor: &LiveLoopExecutor,
+    session: &mut broca_session_store::session::Session<
+        &'static broca_session_store::backend::MemoryBackend,
+    >,
+    parts: &broca_session_loop::parts::SharedParts,
+    req: broca_core::RunRequest,
+    mode: broca_module::executor::StoreRunMode,
+    control: broca_core::run::RunControl,
+    auth: Option<broca_protocol::AuthRequest>,
+    spend_budget: Option<Arc<broca_session_loop::spend_limit::RunBudget>>,
+) -> broca_module::executor::StoreRunEnd {
     // The production actor fences fresh logical renders before handing the executor a job.
     // This driver stands in for that actor; resume keeps the session's existing requirement.
     if mode == broca_module::executor::StoreRunMode::Fresh && req.service_tier.is_none() {
@@ -85,7 +107,7 @@ async fn serve_store_run_with_control(
     let _ = media_sent.send(index.for_run());
     let (writer, mut link) = broca_session_loop::shared::ActorWriter::new(session, None);
     let job = broca_module::executor::StoreRunJob {
-        spend_budget: None,
+        spend_budget,
         req,
         auth,
         control,
@@ -167,7 +189,9 @@ fn request_kind(request: &broca_session_loop::shared::Request) -> &'static str {
         Request::EntryByMid { .. } => "entry by mid",
         Request::EntryAt { .. } => "entry at",
         Request::MovedThrough { .. } => "moved through",
+        Request::InEarlierPart { .. } => "in earlier part",
         Request::EntriesByMid { .. } => "entries by mid",
+        Request::EntriesBetween { .. } => "entries between",
         Request::SealedDerived { .. } => "sealed derived",
         Request::KeepSealedDerived { .. } => "keep sealed derived",
         Request::Enrollment { .. } => "enrollment",

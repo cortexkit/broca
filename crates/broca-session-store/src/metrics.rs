@@ -12,6 +12,9 @@ use serde::Serialize;
 
 use crate::session::Sealed;
 
+mod steps;
+pub use steps::{accounted, step, waited, Accounted, Step};
+
 #[derive(Clone, Copy)]
 pub enum Phase {
     Open,
@@ -198,6 +201,8 @@ pub struct Timer {
     phase: Phase,
     started: Option<Instant>,
     elapsed: Duration,
+    /// Where the time goes, for a phase that has a budget. Boxed: a timer lives across awaits.
+    places: Option<Box<(Option<steps::Mark>, steps::Spent)>>,
 }
 
 /// Per-call timings, logged only in filesystem-instrumented builds (`fs-override`). The
@@ -293,8 +298,10 @@ impl<F: FnOnce() -> Option<String>> Drop for ScopedTimer<F> {
 
 impl Phase {
     pub fn start(self) -> Timer {
+        let budget = PHASE_THRESHOLDS[self as usize].slow_us;
         Timer {
             phase: self,
+            places: budget.map(|_| Box::new((steps::Mark::now(), Default::default()))),
             started: Some(Instant::now()),
             elapsed: Duration::ZERO,
         }
@@ -314,10 +321,22 @@ impl Timer {
         if let Some(started) = self.started.take() {
             self.elapsed += started.elapsed();
         }
+        self.count_places();
     }
 
     pub fn resume(&mut self) {
+        if let Some(places) = &mut self.places {
+            places.0 = steps::Mark::now();
+        }
         self.started = Some(Instant::now());
+    }
+
+    fn count_places(&mut self) {
+        if let Some((mark, spent)) = self.places.as_deref_mut() {
+            if let Some(mark) = mark.take() {
+                spent.add(&mark);
+            }
+        }
     }
 
     /// `session` is the already-hashed storage address. A sweep has no single session.
@@ -326,7 +345,7 @@ impl Timer {
     }
 
     /// Defers address hashing/allocation until a slow phase actually needs a log line.
-    pub fn finish_with(self, session: impl FnOnce() -> Option<String>) {
+    pub fn finish_with(mut self, session: impl FnOnce() -> Option<String>) {
         let elapsed = self.elapsed + self.started.map_or(Duration::ZERO, |start| start.elapsed());
         let elapsed_us = elapsed.as_micros().clamp(1, u128::from(u64::MAX)) as u64;
         let counter = &COUNTERS[self.phase as usize];
@@ -340,8 +359,14 @@ impl Timer {
             .is_some_and(|limit| elapsed > Duration::from_micros(limit))
             && tracing::enabled!(target: "session_storage", tracing::Level::WARN)
         {
+            self.count_places();
+            let spent = self.places.as_deref().map(|(_, spent)| spent);
             tracing::warn!(target: "session_storage", session = session().as_deref(), phase = spec.name,
-                elapsed_us, elapsed_ms = elapsed_us / 1000, "slow session storage phase");
+                elapsed_us, elapsed_ms = elapsed_us / 1000,
+                spent_ms = spent.and_then(|spent| spent.places(elapsed)).as_deref(),
+                cpu_ms = spent.and_then(steps::Spent::cpu_ms),
+                major_faults = spent.and_then(steps::Spent::major_faults),
+                "slow session storage phase");
         }
     }
 }

@@ -98,8 +98,7 @@ pub(crate) fn command_kind(command: &LineageCmd) -> &'static str {
         ResumeRestart { .. } => "ResumeRestart",
         ResumeHeld { .. } => "ResumeHeld",
         AcceptHeldResult { .. } => "AcceptHeldResult",
-        #[cfg(test)]
-        HarnessTransitionForTest { .. } => "HarnessTransitionForTest",
+        HarnessMove { .. } => "HarnessMove",
         Send { .. } => "Send",
         Import { .. } => "Import",
         Store { command, .. } => match command {
@@ -191,7 +190,9 @@ pub(crate) fn run_request_kind(request: &broca_session_loop::shared::Request) ->
         EntryByMid { .. } => "RunRequest::EntryByMid",
         EntryAt { .. } => "RunRequest::EntryAt",
         MovedThrough { .. } => "RunRequest::MovedThrough",
+        InEarlierPart { .. } => "RunRequest::InEarlierPart",
         EntriesByMid { .. } => "RunRequest::EntriesByMid",
+        EntriesBetween { .. } => "RunRequest::EntriesBetween",
         SealedDerived { .. } => "RunRequest::SealedDerived",
         KeepSealedDerived { .. } => "RunRequest::KeepSealedDerived",
         Enrollment { .. } => "RunRequest::Enrollment",

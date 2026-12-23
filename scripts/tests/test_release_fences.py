@@ -54,6 +54,18 @@ class SubcApiFence(unittest.TestCase):
                 self.assertIn(name, refused.stderr)
 
 
+class SentenceList(unittest.TestCase):
+    def test_no_marker_is_part_of_a_log_sentence(self):
+        """Every program carries the list of the log sentences, so a marker in one of them would
+        make staging refuse a program that is fit for release."""
+        script = (ROOT / "scripts/nonshipping-markers.sh").read_text()
+        table = script.split("<<'MARKERS'\n")[1].split("\nMARKERS")[0]
+        markers = [line.split()[1] for line in table.splitlines()]
+        self.assertIn(CLOCK_MARKER, markers)
+        sentences = (ROOT / "crates/broca-module-serve/doctor-manifest.json").read_text()
+        self.assertEqual([marker for marker in markers if marker in sentences], [])
+
+
 class RetryMarkerStaging(unittest.TestCase):
     def probe(self, content):
         with tempfile.TemporaryDirectory(prefix="broca-retry-marker-") as tmp:

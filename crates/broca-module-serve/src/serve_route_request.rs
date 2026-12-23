@@ -1635,6 +1635,7 @@ where
                 include_rich_ui: params.include_rich_ui,
                 include_reply_method: params.include_reply_method,
                 include_display_facts: params.include_display_facts,
+                include_sealed: params.include_sealed,
                 after_mid: params.after_mid,
                 history_version: params.history_version,
                 lineage_id: None,

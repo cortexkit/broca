@@ -471,6 +471,7 @@ pub trait SessionInventoryReadiness: Send + Sync {
 }
 
 mod adopt;
+mod harness_move;
 mod idle_warm;
 pub mod leaving;
 pub(crate) mod media_head;
@@ -1728,7 +1729,8 @@ impl LineageRegistry {
             BindOwnership::Unreadable(error) => {
                 tracing::warn!(
                     target: "scope",
-                    "route.bind ownership unknown, history unreadable: {error}"
+                    error = %error,
+                    "route.bind ownership unknown, history unreadable",
                 );
                 None
             }
@@ -1776,7 +1778,11 @@ impl LineageRegistry {
         match self.bind_checks(key).await {
             Ok(checks) => Some(checks),
             Err(error) => {
-                tracing::warn!(target: "scope", "route.bind ownership unknown, history unreadable: {error}");
+                tracing::warn!(
+                    target: "scope",
+                    error = %error,
+                    "route.bind ownership unknown, history unreadable",
+                );
                 None
             }
         }
@@ -3633,6 +3639,11 @@ impl LineageRegistry {
         let clock = service.clock.clone();
         let poll = clock.poll_changes();
         tokio::pin!(poll);
+        // Kept outside `tokio::select!` so the log-manifest scanner sees the macro.
+        fn log_retention_sweep_deferred() {
+            tracing::warn!(target: "retention", "retention sweep deferred; retrying next pass");
+        }
+
         tokio::select! {
             _ = self.inner.stopping.cancelled() => Ok(()),
             result = &mut poll => result.map_err(|e| OpenError::Open(e.to_string())),
@@ -3647,7 +3658,7 @@ impl LineageRegistry {
                     let full;
                     (full, since_full) = crate::retention::next_pass(since_full, clock_changed);
                     if self.sweep(service.clock.now_ms(), full, startup).await.is_err() {
-                        tracing::warn!(target: "retention", "retention sweep deferred; retrying next pass");
+                        log_retention_sweep_deferred();
                     }
                     startup = false;
                 }

@@ -367,6 +367,7 @@ fn compaction_v2_a_moved_session_refuses_views_cutting_before_the_move() {
     let moved = views::MovedThrough {
         mid: "m-moved".into(),
         ordinal: 4,
+        tag_checkpoint: None,
     };
     let cut = |through: &str| {
         View::seal(
@@ -1835,6 +1836,9 @@ async fn an_applied_view_records_whether_it_kept_the_conversations_head() {
     }
     assert_eq!(*journal.heads.lock().unwrap(), [true, false, true]);
 }
+
+#[path = "border_tests.rs"]
+mod border;
 
 #[path = "statement_seq_tests.rs"]
 mod statement_seq;

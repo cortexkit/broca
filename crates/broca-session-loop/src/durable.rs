@@ -247,6 +247,10 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.admit_mid_run_apply()
     }
 
+    fn started_unfrozen(&self) -> bool {
+        self.writer.started_unfrozen()
+    }
+
     fn set_step_plan_display(&mut self, plan: Option<&broca_records::record::PlanManifest>) {
         self.writer.set_step_plan_display(plan);
     }
@@ -357,8 +361,14 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.entry_at(ordinal).await
     }
 
-    async fn moved_through(&self) -> Result<Option<(String, u64)>, SessionError> {
+    async fn moved_through(
+        &self,
+    ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError> {
         self.writer.moved_through().await
+    }
+
+    async fn in_earlier_part(&self, mid: &str) -> Result<bool, SessionError> {
+        self.writer.in_earlier_part(mid).await
     }
 
     async fn entries_by_mid(
@@ -366,6 +376,14 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         mids: &[String],
     ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
         self.writer.entries_by_mid(mids).await
+    }
+
+    async fn entries_between(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
+        self.writer.entries_between(from, through).await
     }
 
     async fn sealed_derived(

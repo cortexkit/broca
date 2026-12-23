@@ -300,3 +300,33 @@ async fn subscription_refusals_and_incompatible_pins_do_not_call_the_api() {
     drop(daemon);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// The sign-in method comes from the list the admission pinned, not from one that a refresh
+/// loaded after it.
+#[tokio::test]
+async fn the_sign_in_method_comes_from_the_admissions_list() {
+    if !run_catalog_drift_child(
+        "google_selection::the_sign_in_method_comes_from_the_admissions_list",
+    ) {
+        return;
+    }
+    let _catalog = catalog();
+    let root = fresh_vault_root("gemini-pinned-list");
+    let daemon = CapturingVaultDaemon::start(&root).await;
+    let live = executor_with_capturing_vault(&root, &daemon).await;
+    let pinned = AdmissionList::default();
+    pinned.read().unwrap();
+    // A later list doesn't have these models.
+    let _later = install_deepseek_test_catalog();
+    for (model, method) in [
+        (API, AuthMethod::ApiKey),
+        (SUBSCRIPTION, AuthMethod::Antigravity),
+    ] {
+        let method_from = |list| live.model_auth_method("google", model, None, list);
+        assert_eq!(method_from(&pinned), Ok(Some(method)));
+        assert_eq!(method_from(&AdmissionList::default()), Ok(None));
+    }
+    drop(live);
+    drop(daemon);
+    std::fs::remove_dir_all(root).unwrap();
+}

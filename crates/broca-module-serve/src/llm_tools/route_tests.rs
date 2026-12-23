@@ -337,3 +337,27 @@ fn classify_catalog_changes_consumer_fingerprint_when_a_login_appears_or_disappe
     cache.store(listing(vec![]));
     assert_eq!(catalog_answer(&tools, false), without_login);
 }
+
+/// The guide comes with the tool and is part of what the digest covers, so an agent's guide is
+/// renewed when only its text changes.
+#[test]
+fn the_catalog_gives_each_listed_tool_its_guide() {
+    let (tools, _) = catalog_rig();
+    let answer = catalog_answer(&tools, false);
+    let guides = answer["capability_guides"].as_object().unwrap();
+    assert_eq!(guides.keys().collect::<Vec<_>>(), [classify::TAG]);
+    let typed: cortexkit_role_tool_provider::catalog::CatalogAnswer =
+        serde_json::from_value(answer.clone()).unwrap();
+    cortexkit_role_tool_provider::catalog::check_capability_guides(&typed).unwrap();
+
+    let mut covered = answer.clone();
+    covered.as_object_mut().unwrap().remove("catalog_digest");
+    assert_eq!(answer["catalog_digest"], json!(hash(&covered)));
+
+    // The model itself is offered none of these tools, so it gets no guide for them.
+    let asked = json!({"params": {"tools": [CLASSIFY_TOOL_NAME], "direct": []}});
+    let direct = tools.catalog(&asked, None).unwrap();
+    let direct: Value = serde_json::from_str(direct.get()).unwrap();
+    assert_eq!(direct["tools"], json!([]));
+    assert_eq!(direct.get("capability_guides"), None);
+}

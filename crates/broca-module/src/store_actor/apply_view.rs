@@ -34,7 +34,7 @@ use broca_session_store::session::Session;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use super::{Commands, StoreActor};
+use super::{border::CutRefusal, Commands, StoreActor};
 use crate::store_import::{ApplyViewCommand, ImportRefusal, StoreOutcome};
 use crate::store_timing::{millis, SLOW_HOLD};
 
@@ -246,24 +246,42 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         let mut state = compaction.state.try_lock().ok()?;
         timing.resume();
-        Some(match self.accept_view(&mut state, command, timing).await {
-            Ok(answer) => StoreOutcome::ViewApplied(answer),
-            Err(error) => internal(error),
-        })
+        Some(
+            self.accept_view(&mut state, command, timing)
+                .await
+                .unwrap_or_else(internal),
+        )
     }
 
     /// Checks the view against the session's entries under the provider rules the latest run
-    /// froze, and records it as the accepted view when it passes. The answer's JSON.
+    /// froze, and records it as the accepted view when it passes.
     async fn accept_view(
         &mut self,
         state: &mut State,
         command: &ApplyViewCommand,
         timing: &mut ViewTiming,
-    ) -> Result<String, String> {
+    ) -> Result<StoreOutcome, String> {
         let started = Instant::now();
         let parsed = ReceivedView::parse(&command.view).map_err(|error| error.to_string());
         timing.parse = started.elapsed();
         let received = parsed?;
+        let answer = |answer: &ApplyViewAnswer| {
+            serde_json::to_string(answer)
+                .map(StoreOutcome::ViewApplied)
+                .map_err(|error| error.to_string())
+        };
+        match self.check_cut(received.view()).await {
+            Ok(()) => {}
+            Err(CutRefusal::BeforeBorder(moved_through)) => {
+                return answer(&ApplyViewAnswer::Refused {
+                    refusal: v2::protocol::view::ViewRefusal::CutBeforeMove { moved_through },
+                });
+            }
+            Err(CutRefusal::Unreadable(refusal)) => {
+                return Ok(StoreOutcome::Refused(super::border::unreadable(refusal)));
+            }
+            Err(CutRefusal::Storage(error)) => return Err(error),
+        }
         let started = Instant::now();
         let start = self
             .session
@@ -281,7 +299,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let prepared = async {
             #[cfg(test)]
             let substep = Instant::now();
-            let mut entries = self.entries_to_check(received.view()).await?;
+            let entries = self.entries_to_check(received.view()).await?;
+            let mut entries = crate::chat_border::with_border(&self.session, entries);
             #[cfg(test)]
             if crate::chat_border::Served::of(&self.session).count() > 300_000 {
                 eprintln!(
@@ -358,7 +377,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .await;
         timing.accept = started.elapsed();
         timing.journal_ms = journal.write_ms.load(Ordering::Relaxed);
-        let answer = match accepted? {
+        let accepted = match accepted? {
             Ok(()) => {
                 // The state names the provider too, so the step that applies the view and a seal
                 // carrying it keep who handed it over.
@@ -376,16 +395,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 active.link.note_own(seq, &[record]);
             }
         }
-        serde_json::to_string(&answer).map_err(|error| error.to_string())
+        answer(&accepted)
+    }
+
+    /// The message `view` cuts through, unless it cuts nothing of the session: it has no cut, or
+    /// one at the border, which lies before the session's first message.
+    fn own_cut<'v>(&self, view: &'v ProviderView) -> Option<&'v str> {
+        let border = self.session.border().map(|border| border.mid.as_str());
+        v2::views::cut_through(view).filter(|cut| Some(*cut) != border)
     }
 
     /// A cut checks the retained tail, every named entry, and sealed entries whose removal
-    /// could cause a refusal. A view without a cut needs the whole transcript.
+    /// could cause a refusal. A view that cuts nothing needs the whole transcript.
     pub(super) async fn entries_to_check(
         &self,
         view: &ProviderView,
     ) -> Result<Vec<v2::protocol::read::Entry>, String> {
-        let Some(cut) = v2::views::cut_through(view) else {
+        let Some(cut) = self.own_cut(view) else {
             return crate::store_entries::all_entries(&self.session).await;
         };
         let before = self.summary_before();
@@ -516,6 +542,35 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .transpose()
     }
 
+    /// The first message the session's next request can send, for a caller that asks which of
+    /// `notes` it still shows: the window's first, unless the newest view cuts earlier or not at
+    /// all. The views are looked at only when a note was placed before the window.
+    pub(super) async fn first_sent(
+        &self,
+        notes: &[broca_session_store::record::PlanNotes],
+    ) -> Result<u64, String> {
+        let window_start = self.session.conversation.window_start();
+        if !notes
+            .iter()
+            .any(|delivery| delivery.anchor < window_start && !delivery.notes.is_empty())
+            || self.session.operations.view_accepted.is_none()
+        {
+            return Ok(window_start);
+        }
+        let state = self.view_state().await?;
+        let after_cut = match state.latest().map(v2::views::cut_through) {
+            None => window_start,
+            Some(None) => self.session.first_ordinal(),
+            Some(Some(through)) => self
+                .session
+                .find_message(through)
+                .await
+                .map_err(|error| format!("{error:?}"))?
+                .map_or(window_start, |ordinal| ordinal + 1),
+        };
+        Ok(after_cut.min(window_start))
+    }
+
     async fn include_floor(
         &self,
         entries: &mut Vec<v2::protocol::read::Entry>,
@@ -531,14 +586,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Ok(())
     }
 
-    /// The window's entries, after the earlier entries among `named`, in ordinal order: a
-    /// session sealed behind a cut keeps only these in the transcript its next step reads
-    /// (`broca_session_loop::compaction::transcript`), when `named` are the messages its views
-    /// name. Nearby named entries share sealed reads without decoding the whole history.
-    pub(super) async fn window_and_named(
+    /// The window's entries, after the sealed ones the applied and accepted views of `state`
+    /// name or bring back, in ordinal order: a session sealed behind a cut keeps only these in
+    /// the transcript its next step reads (`broca_session_loop::compaction::transcript`). Nearby
+    /// named entries share sealed reads without decoding the whole history, and what a run of
+    /// this session read of the messages brought back is used again.
+    pub(super) async fn window_and_shown(
         &self,
-        named: Vec<String>,
+        state: &State,
     ) -> Result<Vec<v2::protocol::read::Entry>, String> {
+        let named = named_mids(state.latest().into_iter().chain(state.applied()));
         let window_start = self.session.conversation.window_start();
         let read_error = |error| format!("{error:?}");
         let sealed = crate::store_read::served_compaction_entries_by_mid(&self.session, &named)
@@ -552,6 +609,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .filter(|entry| entry.ordinal < window_start)
             .map(broca_session_loop::entries::project)
             .collect::<Result<Vec<_>, _>>()?;
+        entries.extend(
+            broca_session_loop::compaction::entries_brought_back(&self.session, state)
+                .await
+                .map_err(|error| format!("{error:?}"))?,
+        );
         let window =
             crate::store_read::served_compaction_entries(&self.session, window_start, usize::MAX)
                 .await
@@ -585,6 +647,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return Ok(());
         }
         let every = crate::store_entries::all_entries(&self.session).await?;
+        let every = crate::chat_border::with_border(&self.session, every);
         let answer = |entries: &[v2::protocol::read::Entry]| -> Result<String, String> {
             let conditions = v2::host::conditions(config, entries, false, None, floor)?;
             Ok(format!(

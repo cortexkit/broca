@@ -263,6 +263,7 @@ fn group(first: u64, rows: Vec<Row>, joined: &[u64]) -> Group {
                 ..EntryState::default()
             },
             open: false,
+            pruned: false,
         });
     }
     records.push(Record::RunEnd(RunEnd {

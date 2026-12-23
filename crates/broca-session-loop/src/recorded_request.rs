@@ -129,11 +129,13 @@ pub async fn rebuild_at<W: Writer>(
     let conversation = {
         let first_kept = records[..=attempt_at]
             .iter()
-            .rev()
-            .find_map(|(_, record)| match record {
+            .filter_map(|(_, record)| match record {
                 Record::Marker(marker) => Some(marker.first_kept_ordinal),
                 _ => None,
             })
+            // The furthest cut, not the latest: a view that cuts earlier than the one before it
+            // unseals nothing, and its messages come from sealed history as the live step's did.
+            .max()
             // Without a cut nothing was sealed: every message is after this one.
             .unwrap_or(0);
         let enrolled = operations.enrolled_through();
@@ -261,8 +263,12 @@ pub async fn rebuild_at<W: Writer>(
     if let Some(context) = opts.step_context.as_mut() {
         context.max_output_tokens = cap.map(|cap| cap.max_output_tokens);
     }
+    let sealed = crate::compaction::sealed::answers_sent(&before, &opts.prompt)
+        .await
+        .map_err(|error| format!("the sealed messages the recorded step sent: {error:?}"))?;
     let route = crate::refusal::recorded_prepare(
         &before.conversation,
+        &sealed,
         &before.operations,
         &config.frozen_render_config,
         step,
@@ -567,10 +573,24 @@ impl<W: Writer> Writer for Before<'_, W> {
         self.writer.entry_at(ordinal).await
     }
 
-    async fn moved_through(&self) -> Result<Option<(String, u64)>, SessionError> {
+    async fn moved_through(
+        &self,
+    ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError> {
         self.writer.moved_through().await
+    }
+
+    async fn in_earlier_part(&self, mid: &str) -> Result<bool, SessionError> {
+        self.writer.in_earlier_part(mid).await
     }
     async fn entries_by_mid(&self, mids: &[String]) -> Result<Vec<StoredEntry>, SessionError> {
         self.writer.entries_by_mid(mids).await
+    }
+
+    async fn entries_between(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<StoredEntry>, SessionError> {
+        self.writer.entries_between(from, through).await
     }
 }

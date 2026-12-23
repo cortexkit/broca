@@ -58,6 +58,10 @@ impl AttemptRequests {
     }
 }
 
+/// How many entries one [`Writer::entries_between`] call of a long read asks for. A read of this
+/// many sealed messages fetches its blocks from storage together.
+pub const SEALED_BATCH: u64 = 1024;
+
 /// Declared with native async methods, so whether a run's future is `Send` follows from the
 /// concrete writer: a run over [`crate::shared::ActorWriter`] can be spawned on a multi-threaded
 /// runtime, while a session's own backend may keep futures on one thread (WebAssembly).
@@ -171,6 +175,14 @@ pub trait Writer {
     }
 
     fn admit_mid_run_apply(&self) -> bool {
+        false
+    }
+
+    /// Whether the session's owner started this run while the session wasn't frozen for a move
+    /// to another harness. Such a run is a running turn: a freeze that lands before its first
+    /// record does lets it finish, saved late results included. A writer whose owner decided
+    /// nothing of the kind says no, and a frozen session's saved results then stay where they are.
+    fn started_unfrozen(&self) -> bool {
         false
     }
 
@@ -396,9 +408,17 @@ pub trait Writer {
             .and_then(|entry| entry.state.facts.as_ref().map(|facts| facts.mid.clone())))
     }
 
-    /// For a session moved in by an import, the id and ordinal of the entry the move's first view
-    /// cuts through (`Session::moved_through`); `None` for any other session.
-    async fn moved_through(&self) -> Result<Option<(String, u64)>, SessionError>;
+    /// For a session moved in by an import, the entry no view may cut before
+    /// (`Session::moved_through`); `None` for any other session.
+    async fn moved_through(
+        &self,
+    ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError>;
+
+    /// Whether message `mid`, which the session doesn't hold, is one of the chat's messages before
+    /// the session's first. Those are in the chat's earlier parts (`Session::earlier`), which only
+    /// the session's owner can open. Also true when a part that may hold it can't be read now, so
+    /// that a message is never called unknown because of that.
+    async fn in_earlier_part(&self, mid: &str) -> Result<bool, SessionError>;
 
     /// The entries whose message ids `mids` lists, in ordinal order, each once; an id no entry
     /// has is left out. A session reads named entries close to each other in one pass.
@@ -416,6 +436,16 @@ pub trait Writer {
         out.dedup_by_key(|entry| entry.ordinal);
         Ok(out)
     }
+
+    /// The entries with ordinals `from` to `through`, in order, as compaction reads them (see
+    /// `Session::compaction_entries`): what a compaction view that cuts earlier than the view
+    /// before it brings back from sealed history. A caller asks for a long range a batch at a
+    /// time ([`SEALED_BATCH`]), so none is held whole while it is read.
+    async fn entries_between(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError>;
 
     /// What a reader derived from the session's sealed history and asked it to keep (see
     /// `Session::keep_sealed_derived`); `None` when nothing is kept, or the history version
@@ -562,8 +592,10 @@ impl<B: SessionBackend> Writer for Session<B> {
             .into_iter().find(|(_, record)| matches!(record, Record::RefreshApplied(apply) if apply.generation == generation))
             .ok_or(SessionError::Missing)?;
         let prefix = self.from_log_holding(seq, seq - 1).await?;
+        let first_sent =
+            crate::compaction::first_sent_ordinal(&self.conversation, &self.operations);
         let held = |delivery: &broca_session_store::record::PlanNotes| {
-            !delivery.notes.is_empty() && delivery.anchor >= self.conversation.window_start()
+            !delivery.notes.is_empty() && delivery.anchor >= first_sent
         };
         for (seq, record) in prefix.records.iter().rev() {
             if *seq <= prefix.checkpoint.covers_through {
@@ -872,8 +904,16 @@ impl<B: SessionBackend> Writer for Session<B> {
         Session::entry_by_mid(self, mid).await
     }
 
-    async fn moved_through(&self) -> Result<Option<(String, u64)>, SessionError> {
+    async fn moved_through(
+        &self,
+    ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError> {
         Session::moved_through(self).await
+    }
+
+    /// The store alone opens no other store's parts, so with any it answers that they may hold
+    /// the message.
+    async fn in_earlier_part(&self, _: &str) -> Result<bool, SessionError> {
+        Ok(!self.earlier().is_empty())
     }
 
     async fn entry_at(
@@ -891,6 +931,27 @@ impl<B: SessionBackend> Writer for Session<B> {
         mids: &[String],
     ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
         Session::entries_by_mid(self, mids).await
+    }
+
+    async fn entries_between(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
+        let mut out = Vec::new();
+        let mut next = from;
+        while next <= through {
+            let limit = usize::try_from(through - next + 1)
+                .unwrap_or(usize::MAX)
+                .min(broca_session_store::session::SEALED_ENTRIES_IN_MEMORY);
+            let read = self.compaction_entries(next, limit).await?;
+            let Some(last) = read.last() else {
+                break;
+            };
+            next = last.ordinal + 1;
+            out.extend(read);
+        }
+        Ok(out)
     }
 
     async fn sealed_derived(

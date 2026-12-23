@@ -17,9 +17,9 @@ Object {
     "runner": String("broca"),
     "session": String("s1"),
     "step_id": String("1"),
-    "system_digest": String("706a8085c2aa82a37be44dcfd0b0787159380bb86a677bae19f2596f990c8d9c"),
+    "system_digest": String("c61234f68172f5d40d7f0055738f16d491a16a17dd8013851f02fea03d021c4f"),
     "terminal_status": String("completed"),
-    "tools_digest": String("872c8c5544fb7b1ea07472366c321cb9b002285aafecc2b6e217aa87e6156349"),
+    "tools_digest": String("043a2ef3bda1789875fe49ee438998ec03ed8b1522256c0f0ab490a4ab8b9aa4"),
     "view_version": Number(0),
     "warm_up": Bool(true),
 }

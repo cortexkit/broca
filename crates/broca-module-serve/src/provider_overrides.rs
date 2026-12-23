@@ -71,11 +71,13 @@ impl ProviderOverrides {
 
     /// Name every override whose provider `catalog` does not serve. Overrides are applied
     /// when each new run starts, so a later catalog refresh that serves the provider makes
-    /// the override take effect; the notice only describes the catalog it was given.
-    pub fn notices(&self, catalog: &broca_catalog::CatalogSnapshot) -> Vec<String> {
-        self.0.keys().filter(|provider| !catalog.contains_provider(provider)).map(|provider| format!(
-            "provider base_url override for '{provider}' is unused: the loaded catalog does not serve this provider; new runs use the override once a catalog refresh serves it"
-        )).collect()
+    /// the override take effect; the list only describes the catalog it was given.
+    pub fn unserved_providers(&self, catalog: &broca_catalog::CatalogSnapshot) -> Vec<&str> {
+        self.0
+            .keys()
+            .filter(|provider| !catalog.contains_provider(provider))
+            .map(String::as_str)
+            .collect()
     }
 
     /// Report, once at boot, the overrides the catalog does not serve.
@@ -89,24 +91,37 @@ impl ProviderOverrides {
         &self,
         cache: &broca_catalog::CatalogCache,
         poller: crate::catalog_refresh::CatalogPoller,
-        report: impl Fn(String) + Send + 'static,
+        report: impl Fn(&str) + Send + 'static,
     ) -> crate::catalog_refresh::CatalogPoller {
         if self.0.is_empty() {
             return poller;
         }
         match cache.snapshot() {
             Ok(catalog) => {
-                self.notices(&catalog).into_iter().for_each(report);
+                for provider in self.unserved_providers(&catalog) {
+                    report(provider);
+                }
                 poller
             }
             Err(_) => {
                 let overrides = self.clone();
                 poller.on_first_refresh(move |catalog| {
-                    overrides.notices(catalog).into_iter().for_each(report);
+                    for provider in overrides.unserved_providers(catalog) {
+                        report(provider);
+                    }
                 })
             }
         }
     }
+}
+
+/// Warn once for a configured base_url override that the loaded catalog does not serve.
+pub fn warn_unserved_provider_override(provider: &str) {
+    tracing::warn!(
+        target: "catalog",
+        provider = %provider,
+        "provider base_url override is unused: the loaded catalog does not serve this provider; new runs use the override once a catalog refresh serves it"
+    );
 }
 
 #[cfg(test)]
@@ -162,9 +177,28 @@ mod tests {
         let catalog = broca_catalog::Catalog::from_json_str("{}", "{}").unwrap();
         let cache = broca_catalog::CatalogCache::empty();
         cache.install_parsed_for_test(&catalog, 0, broca_catalog::CatalogSource::Fusiform);
-        assert_eq!(overrides.notices(&cache.snapshot().unwrap()), vec![
-            "provider base_url override for 'not-served' is unused: the loaded catalog does not serve this provider; new runs use the override once a catalog refresh serves it"
-        ]);
+        assert_eq!(
+            overrides.unserved_providers(&cache.snapshot().unwrap()),
+            vec!["not-served"]
+        );
         assert!(catalog.provider("not-served").is_none());
+    }
+
+    #[test]
+    fn unserved_override_warning_has_fixed_message_and_provider_field() {
+        let capture = broca_test_support::LogCapture::new();
+        capture.in_scope(|| warn_unserved_provider_override("not-served"));
+        let events = capture.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].target, "catalog");
+        assert_eq!(events[0].level, tracing::Level::WARN);
+        assert_eq!(
+            events[0].message(),
+            "provider base_url override is unused: the loaded catalog does not serve this provider; new runs use the override once a catalog refresh serves it"
+        );
+        assert_eq!(
+            events[0].fields.get("provider").map(String::as_str),
+            Some("not-served")
+        );
     }
 }

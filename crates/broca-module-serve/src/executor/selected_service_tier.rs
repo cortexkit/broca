@@ -7,7 +7,7 @@ use broca_module_serve::{
 use broca_protocol::LogicalServiceTier;
 use broca_provider::service_tier::levels::TierRoute;
 
-use super::{AuthMode, AuthResolution, LiveLoopExecutor};
+use super::{AdmissionList, AuthMode, AuthResolution, LiveLoopExecutor};
 
 pub(super) fn frozen_abstract_routing_tier(
     config: &broca_records::record::RunConfig,
@@ -64,10 +64,13 @@ impl LiveLoopExecutor {
 
 /// Bind the selected level to the account and wire family this episode will actually use. The
 /// original selection stays on the job, and only the catalog turns the approved level into bytes.
+/// The wire family is read from `model_list`, the list the episode is then resolved from: another
+/// list can serve the model on another wire, and the two would refuse each other.
 /// `new_run` is the run's request, or `None` when the run already recorded what it sends.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn admission<'a>(
     new_run: Option<&'a RunRequest>,
+    model_list: &AdmissionList,
     vendor: &str,
     base_url: Option<&'a str>,
     auth: &AuthResolution,
@@ -95,7 +98,7 @@ pub(super) fn admission<'a>(
             route.provider.as_str()
         });
     let base_url = base_url.filter(|url| !url.is_empty());
-    let catalog = broca_catalog::catalog().ok();
+    let catalog = model_list.read().ok();
     let model = req.model.model_id.as_str();
     let family = family_override
         .or_else(|| {
@@ -104,7 +107,7 @@ pub(super) fn admission<'a>(
                 .map(|(family, _)| family)
         })
         .or_else(|| {
-            let catalog = catalog.as_ref()?;
+            let catalog = catalog?;
             if catalog.routing_facts(vendor, model).is_some() {
                 catalog
                     .catalog_route(vendor, model)

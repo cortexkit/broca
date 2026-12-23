@@ -1582,9 +1582,19 @@ async fn a_routing_pick_broca_did_not_offer_is_refused_and_logged_as_an_error() 
         .filter(|event| event.level == tracing::Level::ERROR)
         .collect();
     assert_eq!(errors.len(), 1, "one ERROR per occurrence");
-    let message = errors[0].message();
-    assert!(message.contains("chatgpt:openai"), "{message}");
-    assert!(message.contains("not one of the 2 candidates"), "{message}");
+    let error = &errors[0];
+    assert_eq!(
+        error.message(),
+        "routing picked a credential or account outside the candidates broca offered for this provider; the run is refused routing_unavailable"
+    );
+    assert_eq!(
+        error.fields.get("credential_id").map(String::as_str),
+        Some("chatgpt:openai")
+    );
+    assert_eq!(
+        error.fields.get("candidate_count").map(String::as_str),
+        Some("2")
+    );
 }
 
 /// An offered credential under another account than the one routing names is not a pick broca
@@ -1810,18 +1820,23 @@ async fn an_unmapped_credential_is_never_offered_warned_once_and_counted() {
     })
     .await;
     assert_eq!(cache.unmapped().count(), 2);
-    let warnings: Vec<String> = events
+    let warnings: Vec<_> = events
         .iter()
         .filter(|event| event.level == tracing::Level::WARN)
-        .map(|event| event.message().to_owned())
         .collect();
     assert_eq!(warnings.len(), 2, "{warnings:?}");
-    assert!(warnings
-        .iter()
-        .any(|w| w.contains("oauth:anthropic:acct-c") && w.contains("no provider_ids")));
-    assert!(warnings
-        .iter()
-        .any(|w| w.contains("oauth:anthropic:acct-d") && w.contains("no auth_method")));
+    assert!(warnings.iter().all(|event| {
+        event.message()
+            == "vault credential has incomplete metadata, so it is never offered for account selection until the vault lists it with both"
+    }));
+    assert!(warnings.iter().any(|event| {
+        event.fields.get("credential_id").map(String::as_str) == Some("oauth:anthropic:acct-c")
+            && event.fields.get("missing").map(String::as_str) == Some("provider_ids")
+    }));
+    assert!(warnings.iter().any(|event| {
+        event.fields.get("credential_id").map(String::as_str) == Some("oauth:anthropic:acct-d")
+            && event.fields.get("missing").map(String::as_str) == Some("auth_method")
+    }));
 
     let routing = FakeRouting::choosing("acct-b", "oauth:anthropic:acct-b");
     let client = client(&routing);
@@ -1884,15 +1899,14 @@ async fn an_uncategorized_exact_grant_record_is_not_judged_for_routing_metadata(
         ["oauth:anthropic:acct-d"],
         "only the model credential is judged"
     );
-    let warnings: Vec<String> = events
+    let warnings: Vec<_> = events
         .iter()
         .filter(|event| event.level == tracing::Level::WARN)
-        .map(|event| event.message().to_owned())
         .collect();
     assert!(
         warnings
             .iter()
-            .all(|w| !w.contains("opaque:broca-deployment:1")),
+            .all(|event| !format!("{:?}", event.fields).contains("opaque:broca-deployment:1")),
         "{warnings:?}"
     );
     assert_eq!(
@@ -2355,9 +2369,10 @@ async fn outage_no_eligible_account_is_an_account_limit_not_unreachable() {
     assert!(!wire.to_string().contains("unreachable"));
     assert!(!wire.to_string().contains("could not be reached"));
     assert!(
-        events
-            .iter()
-            .any(|event| event.message().contains("(no_eligible_account)")),
+        events.iter().any(|event| {
+            event.message() == "route.account_for round trip"
+                && event.fields.get("outcome").map(String::as_str) == Some("no_eligible_account")
+        }),
         "round-trip outcome names routing's code: {events:?}"
     );
     assert!(events

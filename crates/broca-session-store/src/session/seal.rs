@@ -44,6 +44,7 @@ use crate::head::{self, LastChange, OpenLog, PendingDeletion};
 use crate::idindex::{self, IndexPages, IndexRoot, OpenIds, Retired};
 use crate::keys::random_id;
 use crate::log::{self, ChainBase, LogEncoder};
+use crate::metrics::{step, Step};
 use crate::record::{ChangeAborted, ChangeIntent, ChangeKind, Record, Stream};
 use crate::segment::{self, SegmentMeta};
 
@@ -376,22 +377,24 @@ impl<B: SessionBackend> Session<B> {
             .read_log(&self.addr, &self.log, 0..self.encoder.offset())
             .await?;
         let mut checkpoint = None;
-        let read = log::read(
-            &bytes,
-            &self.key.frame_key(),
-            &log_bind(&self.head.session_id, &self.log),
-            open.synced_len,
-            |body| {
-                let decoded = super::stored::decode_checkpoint(&self.head, body)
-                    .map_err(|e| e.to_string())?;
-                let base = ChainBase {
-                    transcript: decoded.transcript_base,
-                    ledger: decoded.ledger_base,
-                };
-                checkpoint = Some(decoded);
-                Ok(base)
-            },
-        )?;
+        let read = step(Step::Decode, || {
+            log::read(
+                &bytes,
+                &self.key.frame_key(),
+                &log_bind(&self.head.session_id, &self.log),
+                open.synced_len,
+                |body| {
+                    let decoded = super::stored::decode_checkpoint(&self.head, body)
+                        .map_err(|e| e.to_string())?;
+                    let base = ChainBase {
+                        transcript: decoded.transcript_base,
+                        ledger: decoded.ledger_base,
+                    };
+                    checkpoint = Some(decoded);
+                    Ok(base)
+                },
+            )
+        })?;
         if read.end != log::LogEnd::Clean {
             return Err(SessionError::Damaged(read.end));
         }

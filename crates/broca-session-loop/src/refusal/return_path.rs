@@ -15,10 +15,14 @@
 //! messages placed in it don't end it. A block is kept when leaving it out would leave its
 //! message empty.
 
+use std::sync::Arc;
+
 use broca_protocol::content::{ContentBlock, Message, Role};
 use broca_protocol::request::ModelHandle;
 use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::record::RemovedReasoning;
+
+use crate::compaction::sealed::SealedEntry;
 
 /// A reasoning block a provider signed: the only kind a request echoes.
 pub(crate) fn is_reasoning(block: &ContentBlock) -> bool {
@@ -86,12 +90,18 @@ pub(super) fn latest_has_source_reasoning(
 }
 
 /// Leaves the fallback reasoning out of `prompt` (see the module doc), returning each block left
-/// out by its entry id and its position in the stored message.
-pub(crate) fn strip(conversation: &Conversation, prompt: &mut [Message]) -> Vec<RemovedReasoning> {
+/// out by its entry id and its position in the stored message. `sealed` are the messages from
+/// before the window that a compaction view may send again, in order.
+pub(crate) fn strip(
+    conversation: &Conversation,
+    sealed: &[Arc<SealedEntry>],
+    prompt: &mut [Message],
+) -> Vec<RemovedReasoning> {
     if conversation
         .entries
         .iter()
         .chain(conversation.open_entry.iter())
+        .chain(sealed.iter().map(|sealed| &sealed.state))
         .all(|entry| entry.fallback_reasoning.is_empty())
     {
         return Vec::new();
@@ -110,8 +120,16 @@ pub(crate) fn strip(conversation: &Conversation, prompt: &mut [Message]) -> Vec<
         let window = message
             .ordinal
             .and_then(|ordinal| conversation.window_entry(ordinal + 1));
-        let entry = window.map(|(_, entry)| entry);
-        let stored = window.and_then(|(stored, _)| stored.held());
+        let before = message.ordinal.filter(|_| window.is_none()).and_then(|at| {
+            let found = sealed.binary_search_by_key(&(at + 1), |sealed| sealed.ordinal);
+            Some(&sealed[found.ok()?])
+        });
+        let entry = window
+            .map(|(_, entry)| entry)
+            .or(before.map(|sealed| &sealed.state));
+        let stored = window
+            .and_then(|(stored, _)| stored.held())
+            .or(before.map(|sealed| &sealed.message));
         let marks = entry.map_or(&[][..], |entry| entry.fallback_reasoning.as_slice());
         // The marks are positions in the stored message. They apply to the message the request
         // sends only when its blocks line up with the stored ones: the same number of blocks, and

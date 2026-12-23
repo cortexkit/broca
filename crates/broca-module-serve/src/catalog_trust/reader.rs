@@ -21,6 +21,17 @@ impl Observe for CatalogTrustSource {
     }
 }
 
+#[cfg(test)]
+struct TestSource<F>(F);
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl<F: Fn() -> TrustObservation + Send + Sync> Observe for TestSource<F> {
+    async fn observe(&self, _: Instant) -> TrustObservation {
+        (self.0)()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Ticket {
     generation: u64,
@@ -30,6 +41,9 @@ struct Ticket {
 /// A decision is not a permanent permission. Check that it is still current at the point of use.
 pub(crate) struct TrustCheck {
     pub decision: TrustDecision,
+    /// Whether anything answered this check. A decision made without an answer rests on the saved
+    /// state alone, as at the start of a computer whose Model Catalog isn't up yet.
+    pub answered: bool,
     ticket: Ticket,
 }
 
@@ -159,6 +173,19 @@ pub struct CatalogTrustReader {
 }
 
 impl CatalogTrustReader {
+    /// Opens the state saved under `state_root`, as a restart does.
+    #[cfg(test)]
+    pub(crate) fn with_test_source(
+        state_root: &Path,
+        observe: impl Fn() -> TrustObservation + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        let disk = DiskStore::new(state_root.to_owned());
+        let loaded = disk.load();
+        let reader = Self::new(Arc::new(disk), loaded, Instant::now);
+        reader.install_source(TestSource(observe));
+        reader
+    }
+
     /// Load after acquiring the serving process's state-root lock. Loading is read-only.
     pub async fn open_locked(state_root: &Path) -> Arc<Self> {
         let disk = Arc::new(DiskStore::new(state_root.to_owned()));
@@ -285,6 +312,7 @@ impl CatalogTrustReader {
                     {
                         return TrustCheck {
                             decision,
+                            answered: *observation != TrustObservation::NoAnswer,
                             ticket: *latest,
                         };
                     }
@@ -297,6 +325,7 @@ impl CatalogTrustReader {
                 } else {
                     return TrustCheck {
                         decision: TrustDecision::Unreadable,
+                        answered: false,
                         ticket,
                     };
                 }

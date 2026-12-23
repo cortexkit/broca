@@ -326,7 +326,12 @@ impl HeldRuntime {
                 let module = module.to_owned();
                 tokio::spawn(async move {
                     if let Err(error) = intake.ensure_puller(&module).await {
-                        tracing::warn!(target: "late_results", module, "late-results puller did not start: {error}");
+                        tracing::warn!(
+                            target: "late_results",
+                            module,
+                            error = %error,
+                            "late-results puller did not start",
+                        )
                     }
                 });
             }
@@ -438,7 +443,8 @@ impl HeldRuntime {
                     ),
                     Err(error) => tracing::warn!(
                         target: "late_results",
-                        "late-results rebuild failed; entries stay blocked: {error}"
+                        error = %error,
+                        "late-results rebuild failed; entries stay blocked",
                     ),
                 }
                 tokio::select! {
@@ -452,7 +458,11 @@ impl HeldRuntime {
         let (calls, modules) = match self.store.recovery_snapshot() {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                tracing::warn!(target: "late_results", "late-results recovery could not read registrations/feeds: {error}");
+                tracing::warn!(
+                    target: "late_results",
+                    error = %error,
+                    "late-results recovery could not read registrations/feeds",
+                );
                 return;
             }
         };
@@ -471,7 +481,12 @@ impl HeldRuntime {
             .into_iter()
             .partition(|(_, error)| broca_module::store_open::is_key_unavailable(error));
         for (session, error) in &failed {
-            tracing::warn!(target: "late_results", session = %session.session, "late-results recovery could not open a registered session: {error}");
+            tracing::warn!(
+                target: "late_results",
+                session = %session.session,
+                error = %error,
+                "late-results recovery could not open a registered session",
+            )
         }
         if opened > 0 || !failed.is_empty() || !after_key.is_empty() {
             tracing::info!(
@@ -499,7 +514,11 @@ impl HeldRuntime {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    tracing::warn!(target: "late_results", "late-results registration sweep failed: {error}")
+                    tracing::warn!(
+                        target: "late_results",
+                        error = %error,
+                        "late-results registration sweep failed",
+                    )
                 }
             }
         }
@@ -515,7 +534,12 @@ impl HeldRuntime {
                 return;
             }
             if let Err(error) = self.intake.ensure_puller(&module).await {
-                tracing::warn!(target: "late_results", module, "late-results puller did not start: {error}");
+                tracing::warn!(
+                    target: "late_results",
+                    module,
+                    error = %error,
+                    "late-results puller did not start",
+                )
             }
         }
         // Withdrawal retries and old watching rows must never stand between a paused worker
@@ -523,7 +547,11 @@ impl HeldRuntime {
         let withdrawals = self.withdrawals.clone();
         tokio::spawn(async move {
             if let Err(error) = withdrawals.recover().await {
-                tracing::warn!(target: "late_results", "provider-held withdrawal recovery failed: {error}");
+                tracing::warn!(
+                    target: "late_results",
+                    error = %error,
+                    "provider-held withdrawal recovery failed",
+                )
             }
         });
     }
@@ -555,8 +583,9 @@ fn open_or_recreate_with_probe(
             ));
             tracing::warn!(
                 target: "late_results",
-                "late-results store unreadable ({error}); keeping it as {} and rebuilding",
-                aside.display()
+                error = %error,
+                path = %aside.display(),
+                "late-results store unreadable; moving it aside and rebuilding",
             );
             std::fs::rename(path, &aside).map_err(|error| error.to_string())?;
             Ok((LateResultsStore::open(path)?, true))

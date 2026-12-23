@@ -700,6 +700,17 @@ A phase exceeding its budget emits one WARN on `session_storage`, with `phase`, 
 collection/sweep 1 s. Append and media wait have counters but no slow-line policy. Normal phases
 emit no lines.
 
+The line also says where the time went. `spent_ms` lists what took a millisecond or more, longest
+first, such as `folder_sync=57012 mkdir=40 other=12`: file operations by kind (`file_open`, `read`,
+`write`, `file_sync`, `folder_sync`, `mkdir`, `rename`, `remove`, `list`, `lookup`), waits for a
+lock (`fence_lock`, `log_lock`, `folder_lock`) or for a place to load a stored session
+(`read_slot`), and `decode`, `recovery`, `feature_floor` and `expiry_markers`. A step inside
+another counts for itself only. `suspended` is the time the task waited for another task or for its
+turn on a thread, and `other` is what no step covers. `cpu_ms` is the processor time of the
+thread and `major_faults` the page faults that read from disk (of the whole process on macOS, absent
+on Windows); both are absent when the phase was suspended in between. A long `other` with little
+`cpu_ms` waited for memory or for the processor.
+
 ### Repetition warnings
 
 Fresh admissions freeze `repetition_after_input` in the render config: repetition warnings start
@@ -3118,6 +3129,16 @@ highest imported part number, counting from `tag_floor`. Otherwise it refuses
 with the same view and checkpoint answers the same way as the original install. The sealed move's
 first `session.send` must use the sealed provider, model, optional variant and compaction preset;
 otherwise `move_model_mismatch` reports `detail: {sealed, sent}` and writes no send.
+
+A session can continue a chat whose older messages stayed in sealed parts elsewhere. The last of
+those messages is the border. There the checkpoint counts the whole chat, and a view has to cut at
+the border or after it: one that cuts earlier, or not at all, is refused `cut_before_move` with
+`detail: {moved_through}`, the border's message id. A cut at the border keeps every message of the
+session. `session.apply_view` and a view answered to a running step refuse the same with their own
+`cut_before_move`. An id that neither the session nor its head knows is looked up in the earlier
+parts. If one of them can't be read, `session.install_view` and `session.apply_view` refuse
+`sealed_part_unreadable` with `detail: {through, reason}`, and a running step's view is refused
+`cut_before_move`, because a step never waits for an earlier part.
 
 OpenCode 1 source rows cover every session message, ordered by `time_created`, then id, even
 when a row projects nothing and has `entry: null`. The extract preserves both ordering columns.

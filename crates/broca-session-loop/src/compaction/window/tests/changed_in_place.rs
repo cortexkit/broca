@@ -28,7 +28,8 @@ async fn read(
         .update(session, &runs, enrollment.as_ref(), false)
         .await
         .unwrap();
-    let stored = prompt.stored(&transcript.sealed).to_vec();
+    assert!(transcript.sealed.messages.is_empty(), "nothing is sealed");
+    let stored = prompt.stored().to_vec();
     (transcript, stored)
 }
 

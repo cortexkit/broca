@@ -760,8 +760,14 @@ impl Writer for Logging<'_, '_> {
         Writer::entry_at(&*self.session, ordinal).await
     }
 
-    async fn moved_through(&self) -> Result<Option<(String, u64)>, SessionError> {
+    async fn moved_through(
+        &self,
+    ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError> {
         Writer::moved_through(&*self.session).await
+    }
+
+    async fn in_earlier_part(&self, mid: &str) -> Result<bool, SessionError> {
+        Writer::in_earlier_part(&*self.session, mid).await
     }
 
     async fn entries_by_mid(
@@ -769,6 +775,14 @@ impl Writer for Logging<'_, '_> {
         mids: &[String],
     ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
         Writer::entries_by_mid(&*self.session, mids).await
+    }
+
+    async fn entries_between(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
+        Writer::entries_between(&*self.session, from, through).await
     }
 
     async fn sealed_derived(
@@ -1884,7 +1898,8 @@ async fn a_second_wall_never_moves_back_to_the_first_account() {
 }
 
 /// A run that moved pauses for a restart, and its resume continues on the account it moved
-/// to, under the render config the move refroze: no drift, and no second refreeze.
+/// to, under the render config the move refroze and the model list it started with: no drift,
+/// and no second refreeze.
 #[tokio::test]
 async fn a_moved_run_resumes_on_the_account_it_moved_to() {
     let backend = MemoryBackend::default();
@@ -1918,6 +1933,7 @@ async fn a_moved_run_resumes_on_the_account_it_moved_to() {
     let control = broca_core::RunControl {
         cancel: Some(Default::default()),
         auth_selection: Some(a.clone()),
+        trust_id: Some("list-a".into()),
         ..Default::default()
     };
     let now = || NOW;
@@ -1980,6 +1996,11 @@ async fn a_moved_run_resumes_on_the_account_it_moved_to() {
     let b = routed("B", "decision-B");
     assert_eq!(recorded.auth_selection.as_ref(), Some(&b));
     assert_eq!(recorded.frozen_render_config, render_config("B"));
+    assert_eq!(
+        recorded.trust_id.as_deref(),
+        Some("list-a"),
+        "the move changes the account, not the model list the settings came from"
+    );
     let resumed_on: Box<dyn Provider> =
         Box::new(Account::new("B", vec![Reply::Answer], &sent, &log));
     let second = seams(

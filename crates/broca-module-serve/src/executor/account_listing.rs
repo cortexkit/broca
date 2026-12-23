@@ -15,7 +15,8 @@ pub async fn refresh_listing(vault: &VaultAuth) -> Option<Arc<ScopedList>> {
         Err(error) => {
             tracing::warn!(
                 target: "accounts",
-                "credential.list_scoped failed; account candidates keep the previous listing: {error}"
+                error = %error,
+                "credential.list_scoped failed; account candidates keep the previous listing",
             );
             None
         }

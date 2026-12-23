@@ -346,7 +346,7 @@ class ReleaseSteps(unittest.TestCase):
         self.root = Path(tmp.name)
         for name in ('scripts/release/github-assets.sh', 'scripts/release/macos-sign-notarize.sh',
                      'scripts/release/wait-workflow.sh', 'scripts/release/release.py',
-                     'scripts/release/build-binaries.sh', 'scripts/release/check-glibc-floor.sh',
+                     'scripts/nonshipping-markers.sh', 'scripts/release/build-binaries.sh', 'scripts/release/check-glibc-floor.sh',
                      'scripts/lib/exit-guard.sh'):
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, self.root / name)
@@ -827,6 +827,17 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
                     self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
                     self.assertIn(f'{program} in {paths[1]} contains {name} {count} times', run.stderr)
                     self.assertNotIn(paths[0], run.stderr)
+
+    def test_a_program_with_test_only_code_is_refused(self):
+        path = 'ck-broca-linux-x64.zip'
+        marker = 'BROCA_TEST_CLOCK_RETENTION_CLOCK_OVERRIDE_V1'
+        for contents, notices, status in ((marker, 'notices', 2), ('binary', marker, 0)):
+            with self.subTest(contents=contents):
+                self.write_archive(self.root / path, [('ck-broca', contents), (NOTICES, notices)])
+                run = self.check_paths(path)
+                self.assertEqual(run.returncode, status, run.stdout + run.stderr)
+                if status:
+                    self.assertIn(f'ck-broca in {path} contains {marker}', run.stderr)
 
     def test_a_windows_cargo_home_is_found_with_either_separator_and_any_case(self):
         path = 'ck-broca-windows-x64.zip'

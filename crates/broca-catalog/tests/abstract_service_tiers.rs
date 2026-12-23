@@ -195,6 +195,7 @@ fn published_fireworks_variant_ids_are_exact_and_quotes_fail_closed_after_freeze
         assert_eq!(quote.reservation, reservation);
         assert_eq!(
             apply_approved_service_tier(
+                broca_catalog::catalog().ok().as_ref(),
                 &mut frozen,
                 level.as_str(),
                 Some(BASE),
@@ -206,6 +207,7 @@ fn published_fireworks_variant_ids_are_exact_and_quotes_fail_closed_after_freeze
         );
         let before = serde_json::to_value(&frozen).unwrap();
         let stepped = apply_approved_service_tier(
+            broca_catalog::catalog().ok().as_ref(),
             &mut frozen,
             "standard",
             Some(BASE),
@@ -374,6 +376,7 @@ fn a_recorded_speed_steps_down_with_its_bytes_and_keeps_the_original_request() {
     };
     let approve = |frozen: &mut FrozenRenderConfig, level: LogicalServiceTier, route| {
         apply_approved_service_tier(
+            broca_catalog::catalog().ok().as_ref(),
             frozen,
             level.as_str(),
             None,

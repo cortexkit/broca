@@ -112,7 +112,7 @@ mod resolved;
 use resolved::{resolve, Resolved};
 mod stopped_usage;
 mod stops;
-mod waiting_cut;
+pub(crate) mod waiting_cut;
 use stops::{
     append_end, closing_places, finish, finish_idle, hard_stop, name_resumed_from,
     pause_before_batch, stop_before_batch, stopped_batch, stopped_batch_in,
@@ -214,6 +214,13 @@ pub struct Admission {
     /// doesn't carry (`RunConfig::served_provider`). Stored in the run's config members, so a
     /// resume and the run's spend read it back and never resolve it again.
     pub served_provider: Option<String>,
+    /// The trust id of the model list the run's settings were taken from (`RunConfig::trust_id`),
+    /// `None` when that list has none. Stored in the run's config members beside its render
+    /// config, so no request shows it. It only says which list that was. It gives no permission:
+    /// whether a request may still use that list depends on the trust in force when it is sent.
+    /// A resume, an account move and a fallback keep it, because the run's settings still come
+    /// from that list.
+    pub trust_id: Option<String>,
     /// The service tier the send asked for. The provider's frozen render config holds the tier
     /// requests are sent at; this is what the attempt records and compaction conditions name.
     pub service_tier: Option<broca_protocol::request::ServiceTier>,
@@ -1546,6 +1553,7 @@ pub fn admission_of_start(
         route_decision_id: start.route_decision_id.clone(),
         account_route: decode(member("account_route"))?,
         served_provider: spend_limit::recorded_provider(member("served_provider"))?,
+        trust_id: decode(member("trust_id"))?,
         service_tier: decode(start.service_tier.clone().map(Value::String))?,
         variant: decode(member("variant"))?,
         work_class: decode(member("work_class"))?,
@@ -1721,6 +1729,7 @@ mod compaction_setup;
 mod preview;
 mod run_facts;
 use compaction_setup::{compaction_ctx, compaction_unavailable};
+pub(crate) use preview::latest_settings;
 pub use preview::{
     next_history_request, next_note_anchors, next_note_anchors_for, offline_media_request,
     offline_next_media_request, offline_request, HistoryRequestConfig,
@@ -2202,6 +2211,10 @@ where
                 return compaction_unavailable(writer, seams, admission, &message).await;
             }
         }
+        if !ending {
+            signed_floor::follow_view(writer, admission, compaction, tool_sets, &mut episodes)
+                .await?;
+        }
         // Queued sends with a delivery order are read before the batch is built, since their
         // records may be sealed. One queued after this read waits for the next boundary.
         client_fallback::start_clock(&mut step_clock, seams, admission, entering.is_none());
@@ -2463,6 +2476,7 @@ where
             let after_apply = mid_run::recovery_ride(writer, admission, cut).await?;
             let prepared = crate::compaction::prepare(
                 writer,
+                parts,
                 admission,
                 seams,
                 ctx,
@@ -2491,6 +2505,9 @@ where
                 std::ops::ControlFlow::Continue(ready) => opts = *ready,
                 std::ops::ControlFlow::Break(closed) => return Ok(closed),
             }
+            // A ride can bring a view of its own.
+            signed_floor::follow_view(writer, admission, compaction, tool_sets, &mut episodes)
+                .await?;
             if let Some(removals) = &mut responses_removals {
                 removals
                     .cover(writer, &admission.run_id, &mut opts, step_id)
@@ -2546,7 +2563,7 @@ where
             step_id,
             opts,
             &mut fallback_opts,
-            (&mut media_step, compaction.is_some()),
+            (&mut media_step, compaction),
         );
         if test_mid_run && call_ready {
             if let Some(next) = Box::pin(mid_run::apply(
@@ -2567,6 +2584,7 @@ where
                 );
                 let rebuilt = Box::pin(mid_run::rebuild_after_apply(
                     writer,
+                    parts,
                     &next,
                     live_before_apply.expect("a step testing a refresh keeps its live input"),
                     &episodes,
@@ -2582,6 +2600,8 @@ where
                     std::ops::ControlFlow::Continue(ready) => *ready,
                     std::ops::ControlFlow::Break(closed) => return Ok(closed),
                 };
+                signed_floor::follow_view(writer, &next, compaction, tool_sets, &mut episodes)
+                    .await?;
                 if let Some(removals) = &mut responses_removals {
                     removals
                         .cover(writer, &admission.run_id, &mut rebuilt, step_id)
@@ -2603,7 +2623,7 @@ where
                         shown_tags: &mut shown_tags,
                         rendered: &rendered,
                         media: &mut media_step,
-                        compacted: compaction.is_some(),
+                        compaction,
                     },
                 )?;
                 changed_admission = Some(next);
@@ -3670,6 +3690,7 @@ async fn admit<W: Writer>(
             "served_provider",
             to_value(admission.served_provider.as_ref())?,
         ),
+        ("trust_id", to_value(admission.trust_id.as_ref())?),
         ("variant", to_value(admission.variant.as_ref())?),
         (
             "context_management",

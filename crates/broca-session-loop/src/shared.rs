@@ -167,10 +167,19 @@ pub enum Request {
         reply: Reply<Option<StoredEntry>>,
     },
     MovedThrough {
-        reply: Reply<Option<(String, u64)>>,
+        reply: Reply<Option<broca_session_store::session::MovedThrough>>,
+    },
+    InEarlierPart {
+        mid: String,
+        reply: Reply<bool>,
     },
     EntriesByMid {
         mids: Vec<String>,
+        reply: Reply<Vec<StoredEntry>>,
+    },
+    EntriesBetween {
+        from: u64,
+        through: u64,
         reply: Reply<Vec<StoredEntry>>,
     },
     SealedDerived {
@@ -213,6 +222,9 @@ pub struct ActorWriter {
     attempt_requests: Option<AttemptRequests>,
     request_shapes: Option<broca_core::request_shape::RequestShapes>,
     admit_mid_run_apply: bool,
+    /// Whether the session was free of a freeze when its owner made this writer
+    /// ([`Writer::started_unfrozen`]).
+    started_unfrozen: bool,
     requests: mpsc::Sender<Request>,
     conversation: Conversation,
     operations: Operations,
@@ -299,6 +311,7 @@ impl ActorWriter {
                 attempt_requests: None,
                 request_shapes: None,
                 admit_mid_run_apply: false,
+                started_unfrozen: session.operations().harness_freeze.is_none(),
                 requests: sender,
                 conversation: session.conversation().clone(),
                 operations: session.operations().clone(),
@@ -606,6 +619,10 @@ impl Writer for ActorWriter {
         self.admit_mid_run_apply
     }
 
+    fn started_unfrozen(&self) -> bool {
+        self.started_unfrozen
+    }
+
     async fn riding_refresh(
         &self,
         candidate: crate::writer::RidingCandidate,
@@ -775,13 +792,36 @@ impl Writer for ActorWriter {
         self.ask(|reply| Request::EntryAt { ordinal, reply }).await
     }
 
-    async fn moved_through(&self) -> Result<Option<(String, u64)>, SessionError> {
+    async fn moved_through(
+        &self,
+    ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError> {
         self.ask(|reply| Request::MovedThrough { reply }).await
+    }
+
+    async fn in_earlier_part(&self, mid: &str) -> Result<bool, SessionError> {
+        self.ask(|reply| Request::InEarlierPart {
+            mid: mid.to_owned(),
+            reply,
+        })
+        .await
     }
 
     async fn entries_by_mid(&self, mids: &[String]) -> Result<Vec<StoredEntry>, SessionError> {
         self.ask(|reply| Request::EntriesByMid {
             mids: mids.to_vec(),
+            reply,
+        })
+        .await
+    }
+
+    async fn entries_between(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<StoredEntry>, SessionError> {
+        self.ask(|reply| Request::EntriesBetween {
+            from,
+            through,
             reply,
         })
         .await
@@ -1025,8 +1065,18 @@ impl RunLink {
             Request::MovedThrough { reply } => {
                 let _ = reply.send(session.moved_through().await);
             }
+            Request::InEarlierPart { mid, reply } => {
+                let _ = reply.send(session.in_earlier_part(&mid).await);
+            }
             Request::EntriesByMid { mids, reply } => {
                 let _ = reply.send(session.entries_by_mid(&mids).await);
+            }
+            Request::EntriesBetween {
+                from,
+                through,
+                reply,
+            } => {
+                let _ = reply.send(session.entries_between(from, through).await);
             }
             Request::SealedDerived { reply } => {
                 let _ = reply.send(session.sealed_derived().await);

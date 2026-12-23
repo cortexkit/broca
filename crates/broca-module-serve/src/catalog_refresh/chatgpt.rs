@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
 use broca_catalog::runtime::AuthMethodContextLimits;
-use broca_catalog::FusiformCatalogResponse;
+use broca_catalog::PackedCatalogResponse;
 use broca_protocol::AuthMethod;
+use tokio::time::Instant;
 
-use super::{decode_tool_response, CatalogPoller, PollError, ReadError};
+use super::{read_reply, CatalogPoller, PollError, PollRouteHandle, ReadError, RefreshKey};
 
 const PROVIDER: &str = "openai";
 const CONTEXT_FACT: &str = "limit.context";
@@ -17,37 +18,51 @@ impl CatalogPoller {
     /// pages, so neither may be installed. Any other failure costs only this overlay.
     pub(super) async fn read_chatgpt_context_limits(
         &self,
-        ordinary: &FusiformCatalogResponse,
+        handle: &mut PollRouteHandle,
+        ordinary: &PackedCatalogResponse,
+        key: Option<&RefreshKey>,
+        deadline: Instant,
     ) -> Result<AuthMethodContextLimits, ReadError> {
         let method = AuthMethod::Chatgpt.as_token();
-        let mut handle =
-            self.handle.lock().unwrap().clone().ok_or_else(|| {
-                PollError::Transport("no catalog route for the ChatGPT plane".into())
-            })?;
         let arguments = serde_json::json!({
             "provider_id": PROVIDER,
             "auth_method": method,
             "fact_prefixes": [CONTEXT_FACT],
         });
         // This read is optional; do not make a healthy ordinary refresh wait for a route retry.
+        // The unpaged overlay has its own one-call limit per pass, not the ordinary page and byte
+        // budget. An optional plane must not exhaust the ordinary list's capacity.
         let mut transport_retried = true;
-        let mut pages = 0;
+        let mut pages_left = 1;
+        let verified = matches!(key, Some(RefreshKey::Verified(_)));
+        let empty_plane = || BTreeMap::from([(method.into(), BTreeMap::new())]);
         let result = self
             .call_page(
-                &mut handle,
+                handle,
                 &mut transport_retried,
                 &arguments,
-                &mut pages,
-                1,
+                &mut pages_left,
+                deadline,
             )
             .await
-            .and_then(decode_tool_response);
+            .and_then(|reply| {
+                read_reply(&reply, |body| {
+                    let trust_id = body.string("trust_id");
+                    if body.string("code").as_deref() == Some("no_coverage")
+                        && (!verified || key.is_some_and(|key| key.matches(trust_id.as_deref())))
+                    {
+                        return Ok(None);
+                    }
+                    body.into_page().map(Some)
+                })
+            });
         let page = match result {
-            Ok(page) => page,
+            Ok(Some(page)) => page,
+            Ok(None) => return Ok(empty_plane()),
             Err(ReadError::Failed(PollError::Refused {
                 code: Some(code), ..
-            })) if code == "no_coverage" => {
-                return Ok(BTreeMap::from([(method.into(), BTreeMap::new())]));
+            })) if code == "no_coverage" && !verified => {
+                return Ok(empty_plane());
             }
             Err(ReadError::Failed(error)) => return Err(error.into()),
             Err(ReadError::Changed(reason)) => {
@@ -58,7 +73,9 @@ impl CatalogPoller {
                 .into());
             }
         };
-        if page.catalog.trust_id != ordinary.trust_id {
+        if key.is_some_and(|key| !key.matches(page.catalog.trust_id.as_deref()))
+            || page.catalog.trust_id != ordinary.trust_id
+        {
             return Err(ReadError::Changed(
                 "catalog.get trust id differs between the ordinary pages and the ChatGPT plane"
                     .into(),
@@ -93,6 +110,7 @@ impl CatalogPoller {
                 ))
                 .into());
             };
+            let facts = facts.read();
             if let Some(value) = facts.get(CONTEXT_FACT).filter(|value| !value.is_null()) {
                 let limit = value.as_u64().ok_or_else(|| {
                     PollError::Protocol(format!(

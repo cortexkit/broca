@@ -62,7 +62,11 @@ pub fn classify_status_reply(reply: Result<Vec<u8>, Vec<u8>>) -> StatusOutcome {
             match serde_json::from_slice::<Envelope>(&body) {
                 Ok(reply) => StatusOutcome::Answer(reply.result),
                 Err(error) => {
-                    tracing::info!(target: "cache_warm", "route.account_status unreadable: {error}");
+                    tracing::info!(
+                        target: "cache_warm",
+                        error = %error,
+                        "route.account_status unreadable",
+                    );
                     StatusOutcome::Stop {
                         code: "reading_missing".into(),
                     }
@@ -145,7 +149,11 @@ pub async fn automatic_warm_quota(
         StatusOutcome::Stop { code } => QuotaDecision::Stop { code },
         StatusOutcome::Unavailable { cause } => {
             client.counters().bump("warm_quota_fallback");
-            tracing::info!(target: "cache_warm", "route.account_status fallback: {cause}");
+            tracing::info!(
+                target: "cache_warm",
+                error = %cause,
+                "route.account_status fallback",
+            );
             headers_fallback(family, latest_headers)
         }
     }

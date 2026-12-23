@@ -421,10 +421,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             "a run starts while another run's task is out"
         );
         let started = timing.start();
-        let done = tokio::spawn(async move {
+        let done = tokio::spawn(broca_session_store::metrics::accounted(async move {
             timing.finish("executor_dispatch", started);
             executor.execute_on_store(job, out).await
-        });
+        }));
         self.run = Some(ActiveRun {
             restart_from_seq: self.restart_admitting.then(|| self.session.next_seq()),
             cancelling_pause,

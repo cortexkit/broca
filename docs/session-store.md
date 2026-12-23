@@ -95,8 +95,10 @@ root and the authenticated session head. Other families and unmarked runs do not
 A run frozen with the Model Catalog's trust id (the run config's `trust_id`, stored beside the
 render config) and a `Retraction` whose `ended` says why and when its send ended undelivered take
 `record-fields/v16`. An older build that dropped the id could continue a run on a list that is no
-longer trusted, and one that skipped `ended` would report the send as retracted. This build reads
-both and writes neither. It does save the trust id with the model catalog
+longer trusted, and one that skipped `ended` would report the send as retracted. Before publishing
+either, the store raises the name in the state root and the authenticated session head. New runs
+freeze the id of the list their settings were read from; a run whose list has none raises nothing.
+This build does not write `ended`. It also saves the trust id with the model catalog
 (`catalog/fusiform-lkg.json`), and raises the name in the state root before the first such copy.
 `record-fields/v15` is reserved. The operational fold keeps the run of the latest undelivered send
 in the ordinary optional field `undelivered`, so `session.head` and `session.read` still name that
@@ -105,9 +107,11 @@ run after a seal.
 A session frozen for a move to another harness takes `record-fields/v17`: the ledger records
 `HarnessFrozen` (kind 111), `HarnessThawed` (112) and `HarnessHeldResult` (113, a late tool result
 saved while its call can't go on), and the fields that carry the freeze and the saved result into
-a sealed checkpoint. An older build would admit messages or resume a paused run. This build honours
-a freeze, but never writes a freeze or a thaw. Under a freeze it saves late results, and before the
-first one it raises `record-fields/v17` in the state root and in the session head.
+a sealed checkpoint. An older build would admit messages or resume a paused run. This build writes
+all three records, and raises `record-fields/v17` in the state root and in the session head before
+the first freeze and the first saved result. The operations that freeze and thaw a session
+(`harness_move.freeze` and `harness_move.abort`) are answered as unknown methods while
+`broca_module::sealed_history::SERVED` is false, so no session is frozen before it is switched on.
 
 The floor names a build raises regardless of which records a session holds are
 `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a subset of the names it knows.

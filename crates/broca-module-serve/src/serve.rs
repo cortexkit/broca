@@ -154,88 +154,7 @@ fn request_operation(body: &[u8]) -> String {
         .unwrap_or_else(|_| "<invalid>".into())
 }
 
-fn is_slow_request(phase: &str, elapsed_us: u64) -> bool {
-    // The close phase measures the stream's lifetime, not request latency.
-    matches!(phase, "open" | "reply") && elapsed_us > 2_000_000
-}
-
-async fn log_served_request<F: std::future::Future>(
-    operation: &str,
-    session: &BrocaBindIdentity,
-    caller_module_id: Option<&str>,
-    phase: &str,
-    future: F,
-) -> F::Output {
-    let started = tokio::time::Instant::now();
-    broca_module::store_reads::media_timing::with_media_timing(
-        operation == cortexkit_role_llm_runner::ops::SESSION_MEDIA_READ,
-        REQUEST_OUTCOME.scope(std::cell::RefCell::new(None), async {
-            let (output, actor_opened) =
-                broca_module::registry::with_request_actor_opened(catch_panic(future)).await;
-            if output.is_err() && !terminal_handed_off() {
-                // reply_on_panic sends the wire code "transient" when no reply was claimed.
-                record_request_outcome("transient");
-            }
-            let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-            // Compute the session-address hash only when a line will be emitted; log the hash rather than the raw session path or request body.
-            if is_slow_request(phase, elapsed_us)
-                || tracing::enabled!(target: "requests", tracing::Level::DEBUG)
-            {
-                REQUEST_OUTCOME.with(|outcome| {
-                    emit_request_log(
-                        operation,
-                        &broca_core::session_addr(session),
-                        caller_module_id,
-                        outcome.borrow().as_deref().unwrap_or("ok"),
-                        phase,
-                        actor_opened,
-                        elapsed_us,
-                    );
-                });
-            }
-            output.unwrap_or_else(|()| std::panic::resume_unwind(Box::new(())))
-        }),
-    )
-    .await
-}
-
-fn emit_request_log(
-    operation: &str,
-    session: &str,
-    caller_module_id: Option<&str>,
-    outcome: &str,
-    phase: &str,
-    actor_opened: bool,
-    elapsed_us: u64,
-) {
-    let elapsed_ms = elapsed_us / 1000;
-    let media = broca_module::store_reads::media_timing::current();
-    macro_rules! served {
-        ($level:ident) => {
-            tracing::$level!(
-                target: "requests", operation, session, caller_module_id, outcome, phase,
-                actor_opened, elapsed_us, elapsed_ms,
-                media_wait_us = media.map(|t| t.wait_us),
-                media_authorize_us = media.map(|t| t.authorize_us),
-                media_migration_us = media.map(|t| t.migration_us),
-                media_expiry_us = media.map(|t| t.expiry_us),
-                media_view_us = media.map(|t| t.view_us),
-                media_actor_us = media.map(|t| t.actor_us),
-                media_lookup_us = media.map(|t| t.lookup_us),
-                media_index = media.and_then(|t| t.index.map(|i| i.as_str())),
-                media_object_io_us = media.map(|t| t.object_io_us),
-                media_object_verify_us = media.map(|t| t.object_verify_us),
-                media_reply_us = media.map(|t| t.reply_us),
-                "served management request"
-            )
-        };
-    }
-    if is_slow_request(phase, elapsed_us) {
-        served!(warn);
-    } else {
-        served!(debug);
-    }
-}
+use request_log::log_served_request;
 
 // Keep the first keys seen rather than evicting them: this bounds log volume even if a peer
 // cycles through many channel/epoch pairs, while the counters continue to capture every drop.
@@ -511,6 +430,7 @@ mod dispatch_lane;
 #[path = "serve_hello.rs"]
 mod hello;
 mod request_access;
+mod request_log;
 mod request_terminal;
 #[path = "serve_run_ids.rs"]
 mod run_ids;
@@ -2220,7 +2140,7 @@ where
             result = task => result,
         }
     });
-    match catch_panic(task).await {
+    match catch_panic(broca_session_store::metrics::accounted(task)).await {
         Ok(result) => result,
         // A request answers once. Once its terminal has been claimed (written, answered by a
         // CANCEL, or delegated to a stream's forward task), a second answer could become an
@@ -3505,8 +3425,13 @@ async fn send_undeliverable_unit(
     }
     tracing::warn!(
         target: "wire.egress",
-        channel, epoch, corr, reason, %detail,
-        "ending subscribe stream on an undeliverable unit: {message}"
+        channel,
+        epoch,
+        corr,
+        reason,
+        %detail,
+        error_message = %message,
+        "ending subscribe stream on an undeliverable unit",
     );
     let body = ErrorBody::new(SUBSCRIBE_UNIT_UNDELIVERABLE, message).with_detail(detail);
     send_subscribe_error_body(writer, (ver, channel, epoch, corr), seq, body).await
@@ -3680,6 +3605,12 @@ fn refused_send_code(error: &ServeError) -> String {
         ServeError::HistoryChanged => broca_wire::HISTORY_CHANGED.into(),
         ServeError::CursorExpired => "cursor_expired".into(),
         ServeError::UnknownMid(_) => broca_wire::UNKNOWN_MID.into(),
+        ServeError::SealedHistoryNotRequested { .. } => {
+            cortexkit_role_llm_runner::errors::SEALED_HISTORY_NOT_REQUESTED.into()
+        }
+        ServeError::SealedPartUnreadable { .. } => {
+            cortexkit_role_llm_runner::errors::SEALED_PART_UNREADABLE.into()
+        }
         ServeError::UnknownRun(_) => broca_wire::UNKNOWN_RUN.into(),
         ServeError::ScopeRefused(_)
         | ServeError::ScopeFreezeBusy { .. }
@@ -4036,6 +3967,14 @@ async fn send_serve_error(
         ServeError::HistoryChanged => broca_wire::HISTORY_CHANGED,
         ServeError::CursorExpired => "cursor_expired",
         ServeError::UnknownMid(_) => broca_wire::UNKNOWN_MID,
+        ServeError::SealedHistoryNotRequested { .. } | ServeError::SealedPartUnreadable { .. } => {
+            let refusal = err.sealed_refusal().expect("one of the sealed refusals");
+            let mut body = ErrorBody::new(refusal.code, refusal.message);
+            if let Some(detail) = refusal.detail {
+                body = body.with_detail(detail);
+            }
+            return send_error_body(writer, ver, channel, epoch, corr, body).await;
+        }
         ServeError::UnknownSend => cortexkit_role_llm_runner::errors::UNKNOWN_SEND,
         ServeError::UnknownSession => cortexkit_role_llm_runner::errors::UNKNOWN_SESSION,
         ServeError::UnknownRun(_) => broca_wire::UNKNOWN_RUN,
@@ -4443,9 +4382,17 @@ fn log_fork_op<T>(
     match result {
         Ok(_) => tracing::info!(target: "fork", op, session = %session.session, fork_id, ask_id,
             outcome = "ok", answered, elapsed_ms, "fork operation"),
-        Err(error) => tracing::warn!(target: "fork", op, session = %session.session, fork_id,
-            ask_id, outcome = error.code(), message = %error.message(), elapsed_ms,
-            "fork operation refused"),
+        Err(error) => tracing::warn!(
+            target: "fork",
+            op,
+            session = %session.session,
+            fork_id,
+            ask_id,
+            outcome = error.code(),
+            error_message = %error.message(),
+            elapsed_ms,
+            "fork operation refused",
+        ),
     }
 }
 

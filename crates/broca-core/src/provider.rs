@@ -816,9 +816,17 @@ pub struct StubProvider {
     refusal_fallback: Option<(broca_protocol::request::ModelHandle, Option<u64>)>,
     route: Arc<Mutex<crate::refusal_fallback::StepRoute>>,
     routes: Arc<Mutex<Vec<crate::refusal_fallback::StepRoute>>>,
+    render_config: Option<serde_json::Value>,
 }
 
 impl StubProvider {
+    /// Record `config` as the frozen render config, in place of the stateless marker, so a run
+    /// frozen with it can be resumed on this provider.
+    pub fn with_render_config(mut self, config: serde_json::Value) -> Self {
+        self.render_config = Some(config);
+        self
+    }
+
     /// Act as an episode that froze `model` (with `context_limit`) as its refusal fallback.
     pub fn with_refusal_fallback(
         mut self,
@@ -842,12 +850,19 @@ impl StubProvider {
             refusal_fallback: None,
             route: Arc::new(Mutex::new(crate::refusal_fallback::StepRoute::Source)),
             routes: Arc::new(Mutex::new(Vec::new())),
+            render_config: None,
         }
     }
 }
 
 #[async_trait]
 impl Provider for StubProvider {
+    fn render_config_blob(&self) -> serde_json::Value {
+        self.render_config
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({ "render_config": "stateless" }))
+    }
+
     fn refusal_fallback_model(&self) -> Option<broca_protocol::request::ModelHandle> {
         self.refusal_fallback
             .as_ref()

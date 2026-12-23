@@ -610,6 +610,10 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.inner.admit_mid_run_apply()
     }
 
+    fn started_unfrozen(&self) -> bool {
+        self.inner.started_unfrozen()
+    }
+
     fn set_step_plan_display(&mut self, plan: Option<&broca_records::record::PlanManifest>) {
         self.rich_ui = plan
             .and_then(|plan| plan.rich_ui.as_ref())
@@ -750,8 +754,14 @@ impl<W: Writer> Writer for Placed<'_, W> {
         Ok(mid)
     }
 
-    async fn moved_through(&self) -> Result<Option<(String, u64)>, SessionError> {
+    async fn moved_through(
+        &self,
+    ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError> {
         self.inner.moved_through().await
+    }
+
+    async fn in_earlier_part(&self, mid: &str) -> Result<bool, SessionError> {
+        self.inner.in_earlier_part(mid).await
     }
 
     async fn entries_by_mid(
@@ -759,6 +769,14 @@ impl<W: Writer> Writer for Placed<'_, W> {
         mids: &[String],
     ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
         self.inner.entries_by_mid(mids).await
+    }
+
+    async fn entries_between(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
+        self.inner.entries_between(from, through).await
     }
 
     async fn sealed_derived(

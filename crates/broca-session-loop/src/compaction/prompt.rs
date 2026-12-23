@@ -459,33 +459,45 @@ impl KeptPrompt {
         Ok(())
     }
 
-    /// The stored prompt a request renders from: `sealed`, the sealed messages a transcript put
-    /// in front of the window's entries, each stamped with its own position, then the window's
-    /// messages as kept. Called after [`KeptPrompt::update`].
-    pub(crate) fn stored(&mut self, sealed: &crate::compaction::SealedMessages) -> &[Message] {
-        let kept = self
-            .0
-            .as_mut()
-            .expect("a stored prompt is lent after it is brought up to date");
-        if !kept
-            .front_of
+    /// Whether the messages in front of the window's are those of `sealed`.
+    pub(crate) fn follows(&self, sealed: &crate::compaction::SealedMessages) -> bool {
+        self.0
             .as_ref()
+            .and_then(|kept| kept.front_of.as_ref())
             .is_some_and(|front| Arc::ptr_eq(front, sealed))
-        {
-            let stamped: Vec<Message> = sealed
-                .iter()
-                .map(|(ordinal, message)| {
-                    let mut message = Message::clone(message);
-                    message.ordinal = Some(ordinal - 1);
-                    message
-                })
-                .collect();
-            let count = stamped.len();
-            kept.prompt.splice(..kept.front, stamped);
+    }
+
+    /// Puts `messages`, the stored messages of `sealed` (see `sealed::stored_messages`), in front
+    /// of the window's, in place of those there.
+    pub(crate) fn put_front(
+        &mut self,
+        sealed: &crate::compaction::SealedMessages,
+        messages: Vec<Message>,
+    ) {
+        if let Some(kept) = self.0.as_mut() {
+            let count = messages.len();
+            kept.prompt.splice(..kept.front, messages);
             kept.front = count;
             kept.front_of = Some(Arc::clone(sealed));
         }
+    }
+
+    /// The stored prompt a request renders from: the sealed messages in front of the window's
+    /// entries, as [`KeptPrompt::put_front`] left them, then the window's messages as kept. Called
+    /// after [`KeptPrompt::update`].
+    pub(crate) fn stored(&self) -> &[Message] {
+        let kept = self
+            .0
+            .as_ref()
+            .expect("a stored prompt is lent after it is brought up to date");
         &kept.prompt
+    }
+
+    /// The window's messages of the stored prompt, without the sealed ones in front.
+    pub(crate) fn window(&self) -> &[Message] {
+        self.0
+            .as_ref()
+            .map_or(&[], |kept| &kept.prompt[kept.front..])
     }
 }
 

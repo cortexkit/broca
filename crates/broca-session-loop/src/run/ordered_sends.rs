@@ -159,7 +159,8 @@ async fn end_unreadable_sends<W: Writer>(
             target: "session.send",
             submission_id = %id,
             run_id = %run_id,
-            "{message}; the send is ended undelivered"
+            reason = reason,
+            "the queued send is unreadable; the send is ended undelivered",
         );
         let failure = broca_records::record::QueuedAdmissionFailure {
             run_id: broca_protocol::RunId(run_id.clone()),

@@ -74,7 +74,8 @@ async fn estimate<W: Writer>(
                 base.render_episodes = Arc::clone(episodes);
             }
             Arc::make_mut(&mut base.render_episodes).raw_ordinals = true;
-            (next_step, None, super::with_sealed(base, transcript))
+            let front = stamped(&transcript.sealed);
+            (next_step, None, super::with_front(base, front))
         }
     };
     let mut opts = base;
@@ -298,6 +299,7 @@ pub(super) async fn restore_options<W: Writer>(
     writer: &W,
     admission: &Admission,
     floor: Option<u64>,
+    front: &super::SealedMessages,
 ) -> Result<CallOptions, LoopError> {
     let conversation = crate::writer::whole_conversation(writer).await?;
     let mut prompt = conversation
@@ -313,9 +315,26 @@ pub(super) async fn restore_options<W: Writer>(
         message.ordinal = Some(conversation.window_start() - 1 + index as u64);
     }
     let mut opts = CallOptions::new(prompt);
+    // Messages a view brings back can hold a note's place again.
+    if front.from.is_some() {
+        opts = super::with_front(opts, stamped(front));
+    }
     opts.target_model = Some(admission.model.clone());
     let history = Arc::make_mut(&mut opts.render_episodes);
     history.raw_ordinals = true;
     history.signed_floor = floor;
     Ok(opts)
+}
+
+/// The sealed messages `front` holds, each with its own position, as stored.
+fn stamped(front: &super::SealedMessages) -> Vec<broca_protocol::Message> {
+    front
+        .messages
+        .iter()
+        .map(|sealed| {
+            let mut message = broca_protocol::Message::clone(&sealed.message);
+            message.ordinal = Some(sealed.ordinal - 1);
+            message
+        })
+        .collect()
 }

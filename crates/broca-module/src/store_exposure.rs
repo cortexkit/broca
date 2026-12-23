@@ -78,7 +78,7 @@ pub(crate) fn clean_imports(operations: &Operations) -> bool {
 /// This policy is for display only. Imported entries have no writing run; native entries
 /// keep using the cleaning fact their own run recorded, even if a later run changes policy.
 pub(crate) fn clean_entry(facts: &EntryFacts, clean_imports: bool) -> bool {
-    facts.clean_reply || (clean_imports && !facts.native && facts.run_id.is_none())
+    facts.cleans_reply(clean_imports)
 }
 
 /// `message` as the llm-runner surface serves it: cleaned of tag notation if the display

@@ -121,7 +121,7 @@ pub(crate) fn opening_drains(
     pending: &broca_session_store::fold::operations::Pending,
     now: Option<u64>,
 ) -> bool {
-    !pending.waits_for_run.unwrap_or(false)
+    super::left::starts_a_run(pending)
         || pending
             .expires_at_ms
             .is_some_and(|at| now.is_none_or(|now| at <= now))
@@ -619,16 +619,17 @@ impl crate::registry::LineageRegistry {
                 let candidate = (inventory.class, addr.clone());
                 let writer_memory = Arc::clone(&writer_memory);
                 let task = recoveries.spawn(
-                    async move {
-                        Box::pin(registry.recover_store_candidate(
-                            &runtime,
-                            &inventory,
-                            &addr,
-                            &writer_memory,
-                            queued_at,
-                        ))
-                        .await
-                    }
+                    accounted(async move {
+                        registry
+                            .recover_store_candidate(
+                                &runtime,
+                                &inventory,
+                                &addr,
+                                &writer_memory,
+                                queued_at,
+                            )
+                            .await
+                    })
                     .in_current_span(),
                 );
                 in_flight.insert(task.id(), candidate);

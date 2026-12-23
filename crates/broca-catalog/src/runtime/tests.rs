@@ -3675,6 +3675,24 @@ fn a_saved_copy_loads_with_and_without_a_trust_id() {
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// A refresh never installs a list with withheld or uncertain facts, so a start must not serve one
+/// from the disk either.
+#[test]
+fn a_saved_copy_with_withheld_or_uncertain_facts_is_not_served() {
+    let path = temp_lkg("saved-qualified");
+    CatalogCache::open(&path).refresh(response(100)).unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for member in ["withheld", "uncertain"] {
+        let mut qualified = saved.clone();
+        qualified[member] = serde_json::json!([{"fact": "limit.context"}]);
+        fs::write(&path, qualified.to_string()).unwrap();
+        let cache = CatalogCache::open(&path);
+        assert!(cache.lkg_load_error().is_some(), "{member}");
+        assert!(cache.snapshot().is_err(), "{member}");
+    }
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
 const OTHER_TRUST_ID: &str = "0123456789abcdef0123456789abcdef";
 
 fn floor_beside(path: &Path) -> PathBuf {
@@ -3746,6 +3764,52 @@ fn a_trust_id_is_not_saved_when_the_feature_floor_cannot_be_raised() {
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// A reply the caller withdraws at either step replaces nothing. Withdrawn before any disk work,
+/// it does not even raise the floor, which would rule out older builds for a list never saved.
+#[test]
+fn a_reply_its_caller_withdraws_leaves_the_saved_and_installed_catalog() {
+    let path = temp_lkg("withdrawn-reply");
+    let folder = path.parent().unwrap();
+    let cache = open_with_floor(&path);
+    cache.refresh(response(100)).unwrap();
+    let saved = fs::read(&path).unwrap();
+    for refused in [InstallStep::Start, InstallStep::Replace] {
+        let mut reply = response(200);
+        reply.trust_id = Some(TRUST_ID.into());
+        let mut staged = false;
+        let result = cache.refresh_polled(reply, BTreeMap::new(), 1, Instant::now(), |step| {
+            staged = fs::read_dir(folder)
+                .unwrap()
+                .any(|entry| entry.unwrap().path().extension() == Some("tmp".as_ref()));
+            step != refused
+        });
+        assert!(
+            matches!(result, Err(CatalogRefreshError::Discarded)),
+            "{result:?}"
+        );
+        assert_eq!(
+            staged,
+            refused == InstallStep::Replace,
+            "the last question comes after the new copy is written"
+        );
+        assert_eq!(floor_beside(&path).exists(), staged);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        assert_eq!(cache.snapshot().unwrap().resolved_at_ms(), 100);
+        assert!(fs::read_dir(folder)
+            .unwrap()
+            .all(|entry| entry.unwrap().path().extension() != Some("tmp".as_ref())));
+        assert_eq!(cache.total_refusals(), 0);
+    }
+    let unsaved = CatalogCache::empty();
+    let result =
+        unsaved.refresh_polled(response(100), BTreeMap::new(), 1, Instant::now(), |step| {
+            step == InstallStep::Start
+        });
+    assert!(matches!(result, Err(CatalogRefreshError::Discarded)));
+    assert!(unsaved.snapshot().is_err());
+    let _ = fs::remove_dir_all(folder);
+}
+
 const SONNET: &str = "anthropic/claude-sonnet-4-5";
 
 /// A served list with a named row, a second usable row and a ChatGPT overlay, all of which a
@@ -3768,9 +3832,49 @@ fn install_list_to_replace(path: &Path, trust_id: Option<&str>) -> CatalogCache 
         )]),
     )]);
     cache
-        .refresh_polled(list, overlay, 1, Instant::now())
+        .refresh_polled(list, overlay, 1, Instant::now(), |_| true)
         .unwrap();
     cache
+}
+
+/// An earlier list only fills in a name that the new one lacks.
+#[test]
+fn a_renamed_model_takes_its_new_name_at_the_same_version() {
+    let path = temp_lkg("renamed-model");
+    let cache = install_list_to_replace(&path, None);
+    let mut renamed = response(200);
+    let row = renamed.models.get_mut(SONNET).unwrap();
+    row.insert("model.name".into(), "New name".into());
+    renamed
+        .models
+        .insert("openai/gpt-chat".into(), chat_row(400_000));
+    cache.refresh(renamed).unwrap();
+    for snapshot in [
+        cache.snapshot().unwrap(),
+        CatalogCache::open(&path).snapshot().unwrap(),
+    ] {
+        let name = snapshot.model_batch_row(SONNET).unwrap().model_name;
+        assert_eq!(name.as_deref(), Some("New name"));
+    }
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// A row kept from the saved copy is written into the new one, so one that a start couldn't
+/// read there must not get in: the whole list would be lost at the next start.
+#[test]
+fn a_kept_row_with_an_unknown_state_is_not_saved_again() {
+    let path = temp_lkg("kept-row-unknown-state");
+    let cache = install_list_to_replace(&path, None);
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["models"]["openai/gpt-chat"]["existence"] = "paused".into();
+    fs::write(&path, saved.to_string()).unwrap();
+    let before = fs::read(&path).unwrap();
+    assert!(cache
+        .refresh(nameless_list_with_an_unusable_row(None))
+        .is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(cache.snapshot().unwrap().resolved_at_ms(), 100);
+    let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
 /// The same list without its name, and with a row that can't be used.
@@ -3847,7 +3951,7 @@ fn another_trust_id_replaces_the_whole_list_at_an_equal_or_lower_version() {
             list.catalog_version = version;
             list.models.remove("anthropic/claude-retired");
             cache
-                .refresh_polled(list.clone(), BTreeMap::new(), 1, Instant::now())
+                .refresh_polled(list.clone(), BTreeMap::new(), 1, Instant::now(), |_| true)
                 .unwrap();
 
             for snapshot in [

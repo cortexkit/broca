@@ -33,6 +33,7 @@ use broca_session_loop::parts::{
 use broca_session_store::backend::{LocalBackend, SessionAddr};
 use broca_session_store::head::SessionTriple;
 use broca_session_store::keys::{Cipher, DeploymentKey};
+use broca_session_store::metrics::{accounted, step, Step};
 use broca_session_store::record::{PartKind, PartRef};
 use broca_session_store::session::{Position, Session, SessionError};
 use tokio::sync::mpsc;
@@ -129,6 +130,8 @@ pub struct StoreRuntime {
     held_calls: held_calls::KeptHeldCalls,
     parked_pages: crate::store_read::parked_page::ParkedPages,
     parked_status: parked_status::ParkedStatus,
+    /// Where chats' earlier parts are, and those that are open.
+    pub(crate) chat_parts: crate::chat_parts::ChatParts,
     startup_shapes: recovery::StartupShapes,
     /// Held shared while a session that names other sessions' parts comes into being, and alone
     /// while such a part is deleted (see [`StoreRuntime::name_parts`]).
@@ -401,6 +404,7 @@ impl StoreRuntime {
             held_calls: Default::default(),
             parked_pages: Default::default(),
             parked_status: Default::default(),
+            chat_parts: Default::default(),
             startup_shapes: Default::default(),
             part_names: Default::default(),
             restart_shapes: Arc::new(crate::store_actor::restart_shapes::RestartShapes::new(
@@ -591,6 +595,12 @@ impl StoreRuntime {
     /// usage export.
     pub fn with_billing(mut self, billing: crate::store_billing::StoreBilling) -> Self {
         self.billing = Some(billing);
+        self
+    }
+
+    /// Reads chats' earlier parts from `folders`, beside the store's own.
+    pub fn with_part_folders(mut self, folders: Vec<crate::chat_parts::PartFolder>) -> Self {
+        self.chat_parts.folders = folders;
         self
     }
 
@@ -1723,6 +1733,7 @@ impl StoreRuntime {
                 self.executor.compaction_plane(),
             ),
             class: Some(class),
+            store: Some(self),
         }
     }
 
@@ -1781,19 +1792,22 @@ impl StoreRuntime {
         let triple = triple(key);
         let class = match create {
             Some(class) => class,
-            None => self
-                .class_of(key)?
+            None => step(Step::Lookup, || self.class_of(key))?
                 .ok_or_else(|| open_error(key, SessionError::Missing, false))?,
         };
         let backend = self.backend(class);
-        let floors = probe.time("expiry_markers", || self.expiry_markers(key))?;
+        let floors = probe.time("expiry_markers", || {
+            step(Step::ExpiryMarkers, || self.expiry_markers(key))
+        })?;
         let mut session = if create.is_some() {
             // Before the head exists, fence rollback to builds that cannot read the store
             // format or its must-understand records.
             let mut features = vec![SESSION_STORAGE_FEATURE];
             features.extend_from_slice(WRITTEN_RECORD_FIELDS_FEATURES);
             probe.time("feature_floor", || {
-                floor::raise_floor(&self.state_root.join(FEATURE_FLOOR_FILENAME), &features)
+                step(Step::FeatureFloor, || {
+                    floor::raise_floor(&self.state_root.join(FEATURE_FLOOR_FILENAME), &features)
+                })
             })
             .map_err(|error| {
                 tracing::warn!(session = ?key, ?error, "raise the feature floor for new storage");
@@ -1860,6 +1874,7 @@ impl StoreRuntime {
         .with_class_placement(class, registry.backup_classes())
         .with_settled(Arc::clone(&self.settled))
         .with_sealed_view_summaries(Arc::clone(&self.sealed_view_summaries))
+        .with_earlier_messages(Arc::new(crate::chat_parts::ActorsParts(registry.clone())))
         // A send's attachments are uploaded beside the session, under the state root, whichever
         // storage keeps it.
         .with_uploads(broca_core::media_uploads::Uploads::at(&self.state_root));
@@ -1932,7 +1947,7 @@ impl StoreRuntime {
             run_in_flight: Arc::clone(&run_in_flight),
         };
         let exit_key = key.clone();
-        let served = tokio::spawn(actor.serve_in_registry(commands, life));
+        let served = tokio::spawn(accounted(actor.serve_in_registry(commands, life)));
         tokio::spawn(async move {
             // The actor gives its slot up itself; a panic doesn't, so its slot is cleared here
             // and the session reopens.
@@ -1997,6 +2012,8 @@ pub struct StoreRuntimeSetup {
     pub run_events: Option<Arc<dyn crate::store_run_events::RunEventSink>>,
     /// Where send state notices go (see [`StoreRuntime::with_send_states`]).
     pub send_states: Option<Arc<dyn crate::store_send_states::SendStateSink>>,
+    /// Where other modules keep parts of chats (see [`StoreRuntime::with_part_folders`]).
+    pub part_folders: Vec<crate::chat_parts::PartFolder>,
 }
 
 impl StoreRuntimeSetup {
@@ -2033,6 +2050,7 @@ impl StoreRuntimeSetup {
     fn configured(&self, runtime: StoreRuntime) -> StoreRuntime {
         let mut runtime = runtime
             .with_import_roots(self.import_roots.clone())
+            .with_part_folders(self.part_folders.clone())
             .with_omp_agent_folders(self.omp_agent_folders.clone());
         if let Some(billing) = &self.billing {
             runtime = runtime.with_billing(billing.clone());

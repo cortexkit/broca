@@ -96,7 +96,14 @@ fn warn_refusal(
     operation: &str,
     error: impl std::fmt::Debug,
 ) {
-    tracing::warn!(target: "broca.store_actor", ?session, ?run_id, ?error, "{operation}");
+    tracing::warn!(
+        target: "broca.store_actor",
+        ?session,
+        ?run_id,
+        ?error,
+        operation,
+        "store actor operation failed",
+    )
 }
 
 /// One INFO line when a send's admission records a scope at another epoch than the one its
@@ -263,6 +270,8 @@ pub struct StoreActor<B: SessionBackend> {
     /// applied to it before the write is answered, and each run renders its media from it (see
     /// `store_media`).
     media: crate::store_media::SessionIndex,
+    /// Finds messages of the chat in the parts before this session (see `border`).
+    earlier_messages: Option<Arc<dyn crate::chat_border::EarlierMessages>>,
     /// Handles on the session's storage that only read, which a run reads its media objects
     /// through while the actor writes. Without them a run that renders media refuses.
     readers: Option<Arc<dyn Fn() -> B + Send + Sync>>,
@@ -643,6 +652,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             uploads: None,
             held: broca_session_loop::HeldInputMedia::default(),
             media,
+            earlier_messages: None,
             readers: None,
             media_build: None,
             media_waiting: None,
@@ -1181,15 +1191,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     answered |= commands::may_write(&command);
                     if let LineageCmd::CutLock { reply, mode } = command {
                         self.settle_views(commands).await;
-                        use broca_wire::agent_data::busy::reason_codes::RUN_ACTIVE;
-                        let mut busy = if self.run.is_some() {
-                            Some(RUN_ACTIVE)
-                        } else if self.warm.is_some() {
-                            Some("cache_warm")
-                        } else if self.media_build.is_some() || self.media_waiting.is_some() {
-                            Some("send_queued")
+                        let mut busy = if let Some(work) = self.work_in_progress() {
+                            Some(work)
                         } else if mode == crate::registry::CutLockMode::Leave {
                             crate::store_open::left::unfinished(self.session.operations())
+                        } else if self.harness_frozen() {
+                            // The freeze can have come after the move's own check.
+                            Some(crate::move_files::store::HARNESS_FREEZE_BUSY)
                         } else {
                             crate::move_files::store::store_busy(&self.session)
                         };
@@ -2243,9 +2251,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 let _ = reply.send(Box::pin(self.accept_held_result(*entry)).await);
                 false
             }
-            #[cfg(test)]
-            LineageCmd::HarnessTransitionForTest { record, reply } => {
-                let _ = reply.send(self.harness_transition_for_test(*record).await);
+            LineageCmd::HarnessMove {
+                caller,
+                request,
+                reply,
+            } => {
+                Box::pin(self.harness_move(caller, *request, reply)).await;
                 false
             }
             LineageCmd::Cancel { run_id, at, reply } => {
@@ -2990,6 +3001,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 None
             };
             let spare = std::collections::BTreeSet::new();
+            let window_start = Box::pin(self.first_sent(&plan.notes))
+                .await
+                .map_err(SendOutcome::Transient)?;
             let at_start = crate::plan_notes::at_start(&crate::plan_notes::Facts {
                 current: current.as_deref(),
                 noted_system: noted_system.as_deref(),
@@ -2997,7 +3011,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 generation: pending.generation,
                 system_note: plan.pending_note.as_deref().or(inherited_note.as_deref()),
                 delivered: &plan.notes,
-                window_start: self.session.conversation().window_start(),
+                window_start,
                 cache_lost,
                 turn_system,
                 model_key: model_key(model),
@@ -3101,7 +3115,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 previous_model,
                 &model_key(model),
                 plan.flushed_since_accept,
-                crate::plan_change::view_waiting(operations),
+                crate::plan_change::view_waiting(operations) || self.applied_view_unsent(),
                 operations.last_cache_send.as_ref(),
                 (self.now_ms)(),
             );
@@ -4676,9 +4690,8 @@ fn reopen(command: LineageCmd) {
         // The registry can route another resume to a fresh actor.
         LineageCmd::ResumeHeld { reply } => drop(reply),
         LineageCmd::AcceptHeldResult { reply, .. } => drop(reply),
-        #[cfg(test)]
-        LineageCmd::HarnessTransitionForTest { reply, .. } => {
-            let _ = reply.send(Err(CLOSING.into()));
+        LineageCmd::HarnessMove { reply, .. } => {
+            let _ = reply.send(None);
         }
         LineageCmd::Send { reply, .. } => {
             let _ = reply.send(SendOutcome::Reopen);
@@ -4766,10 +4779,6 @@ fn refuse(command: LineageCmd) {
         LineageCmd::AcceptHeldResult { reply, .. } => {
             let _ = reply.send(Err(unserved("a late tool result")));
         }
-        #[cfg(test)]
-        LineageCmd::HarnessTransitionForTest { reply, .. } => {
-            let _ = reply.send(Err(unserved("a synthetic harness transition")));
-        }
         LineageCmd::Import { reply, .. } => {
             let _ = reply.send(crate::actor::ImportOutcome::Error(
                 broca_core::ImportError::Log(unserved("an import")),
@@ -4814,6 +4823,7 @@ fn refuse(command: LineageCmd) {
         | LineageCmd::SessionRefresh { .. }
         | LineageCmd::SessionRefreshPolicy { .. }
         | LineageCmd::SessionFlushPrefix { .. }
+        | LineageCmd::HarnessMove { .. }
         | LineageCmd::Release { .. } => unreachable!("served by the actor"),
     }
 }
@@ -4823,11 +4833,13 @@ mod admission;
 mod apply_view;
 pub(crate) use apply_view::SealedSummaryCache;
 mod adopt;
+mod border;
 mod builders;
 mod cache_policy;
 mod collect;
 mod expiry;
 mod harness_freeze;
+mod harness_move;
 mod held;
 mod held_release;
 mod idle_warm;

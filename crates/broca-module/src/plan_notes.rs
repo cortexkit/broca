@@ -57,7 +57,7 @@ pub(crate) struct Facts<'a> {
     /// Every delivery since the change was first accepted (the fold's notes).
     pub delivered: &'a [PlanNotes],
     /// The ordinal of the first conversation entry the session still renders: a note anchored
-    /// before it went out with the history a compaction cut sealed, and renders no more.
+    /// before it went out with the history a compaction cut hides, and renders no more.
     pub window_start: u64,
     /// Anchors that the next request's projected view and renderer can carry. Without that
     /// projection, only anchors before `window_start` are known to be cut.

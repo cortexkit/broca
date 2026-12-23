@@ -485,6 +485,14 @@ message! {
 }
 
 impl EntryFacts {
+    /// Whether every reader is shown the message without the part numbers that the model wrote
+    /// into it, when the message is a reply: its run cleans replies, or it came in with an import,
+    /// whose replies can repeat numbers of the chat they are from. `imported` says whether an
+    /// import wrote messages into the session. A reply that a request replays keeps its numbers.
+    pub fn cleans_reply(&self, imported: bool) -> bool {
+        self.clean_reply || (imported && !self.native && self.run_id.is_none())
+    }
+
     pub fn reply_method(&self) -> Option<broca_protocol::reply_method::ReplyMethod> {
         self.reply_method
             .as_deref()
@@ -2521,6 +2529,8 @@ message! {
     pub struct TranscriptReverted {
         1 req change: crate::codec::Id128,
         /// The seq of the first transcript record dropped, and of the last one the branch held.
+        /// Between them can lie entry facts the branch keeps: those of messages placed together
+        /// with the dropped one and before it, which follow it.
         2 req from_seq: u64,
         3 req through_seq: u64,
         4 req ordinal: u64,

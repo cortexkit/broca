@@ -1109,15 +1109,29 @@ async fn flush(
         match result {
             Ok(()) => journal.outbox[index].closed = true,
             Err(RoutingCallError::Refused { code, message, .. }) if code == "unknown_decision" => {
-                tracing::warn!(target: "system_one", %code, %message, "closing routing report for an unknown decision");
+                tracing::warn!(
+                    target: "system_one",
+                    %code,
+                    error_message = %message,
+                    "closing routing report for an unknown decision",
+                );
                 journal.outbox[index].closed = true;
             }
             Err(RoutingCallError::Refused { code, message, .. }) if code == "report_conflict" => {
-                tracing::error!(target: "system_one", %code, %message, "routing report conflict closed; immutable body cannot be retried");
+                tracing::error!(
+                    target: "system_one",
+                    %code,
+                    error_message = %message,
+                    "routing report conflict closed; immutable body cannot be retried",
+                );
                 journal.outbox[index].closed = true;
             }
             Err(RoutingCallError::Invalid(message)) => {
-                tracing::error!(target: "system_one", %message, "routing RPC was not confirmed; keeping its immutable debt");
+                tracing::error!(
+                    target: "system_one",
+                    error_message = %message,
+                    "routing RPC was not confirmed; keeping its immutable debt",
+                );
                 break;
             }
             Err(RoutingCallError::Refused { code, message, .. })
@@ -1126,7 +1140,12 @@ async fn flush(
                     "invalid_request" | "account_not_authorized" | "admission_conflict"
                 ) =>
             {
-                tracing::error!(target: "system_one", %code, %message, "terminal routing RPC refusal closed");
+                tracing::error!(
+                    target: "system_one",
+                    %code,
+                    error_message = %message,
+                    "terminal routing RPC refusal closed",
+                );
                 journal.outbox[index].closed = true;
             }
             Err(error) => {

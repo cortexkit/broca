@@ -177,12 +177,20 @@ impl Asks for SubcAsks {
             .await;
         match &answer {
             Err(error @ PrivateContentError::SessionUnverified { .. }) => {
-                tracing::warn!(target: "llm_tools", scope = %scope.scope().scope_ref,
-                    "private_content.query could not verify the session ({error}); the call must be retried");
+                tracing::warn!(
+                    target: "llm_tools",
+                    scope = %scope.scope().scope_ref,
+                    error = %error,
+                    "private_content.query could not verify the session; the call must be retried",
+                )
             }
             Err(error) => {
-                tracing::warn!(target: "llm_tools", scope = %scope.scope().scope_ref,
-                    "private_content.query did not answer ({error}); the scope counts as marked");
+                tracing::warn!(
+                    target: "llm_tools",
+                    scope = %scope.scope().scope_ref,
+                    error = %error,
+                    "private_content.query did not answer; the scope counts as marked",
+                )
             }
             Ok(_) => {}
         }
@@ -392,9 +400,13 @@ impl PrivateContent {
                 }
                 // No Basal, no such operation, or no answer: the base set only, not cached.
                 Err(error) => {
-                    tracing::warn!(target: "llm_tools", flow = flow_id,
+                    tracing::warn!(
+                        target: "llm_tools",
+                        flow = flow_id,
                         code = error.code().unwrap_or("unavailable"),
-                        "flow providers unavailable ({error}); the flow may call the base set only");
+                        error = %error,
+                        "flow providers unavailable; the flow may call the base set only",
+                    );
                     None
                 }
             },

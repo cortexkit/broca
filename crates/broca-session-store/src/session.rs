@@ -33,6 +33,7 @@ use crate::head::{
 use crate::idindex::{self, OpenIds};
 use crate::keys::{self, random_id, Cipher, DataKey, DeploymentKey};
 use crate::log::{ChainBase, FramePlace, LogEncoder, LogEnd, LogError, ReadLog};
+use crate::metrics::{step, Step};
 use crate::record::{ChangeAborted, Record, Stream, WriterOpened};
 
 /// The id of every session's first data key. The data key never rotates.
@@ -1007,15 +1008,17 @@ impl<B: SessionBackend> Session<B> {
         let bytes = backend.read_log(&addr, &open.change, 0..end).await?;
         let bind = log_bind(&head.session_id, &open.change);
         let frame_key = key.frame_key();
-        let (read, folds) = fold_log(
-            &head,
-            bytes,
-            &frame_key,
-            &bind,
-            open.synced_len,
-            idindex::hash_key(&key),
-            per_run,
-        )?;
+        let (read, folds) = step(Step::Decode, || {
+            fold_log(
+                &head,
+                bytes,
+                &frame_key,
+                &bind,
+                open.synced_len,
+                idindex::hash_key(&key),
+                per_run,
+            )
+        })?;
         let Folds {
             next_seq: checkpoint_next_seq,
             conversation,
@@ -1238,6 +1241,18 @@ impl<B: SessionBackend> Session<B> {
             .any(store_features::record_has_persistent_reasoning)
         {
             self.require_record_feature(broca_records::floor::PERSISTENT_REASONING_FEATURE)
+                .await?;
+        }
+        if records.iter().any(store_features::record_has_catalog_trust) {
+            self.require_record_feature(broca_records::floor::CATALOG_TRUST_FEATURE)
+                .await?;
+        }
+        // A build that can't read the freeze would run what the freeze holds back.
+        if records
+            .iter()
+            .any(|record| matches!(record, Record::HarnessFrozen(_)))
+        {
+            self.require_record_feature(broca_records::floor::HARNESS_FREEZE_FEATURE)
                 .await?;
         }
         let timing = crate::metrics::Phase::Append
@@ -1500,6 +1515,13 @@ impl<B: SessionBackend> Session<B> {
         self.head.earlier()
     }
 
+    /// The border between the chat's earlier parts and this session: the last message before the
+    /// session's first, with its number, its id and the highest part number up to it. `None` when
+    /// the head names no earlier part. The head holds it, so asking opens no part.
+    pub fn border(&self) -> Option<&PartThrough> {
+        self.earlier().last().map(|earlier| &earlier.part.through)
+    }
+
     /// The hashed storage address, suitable for diagnostics without exposing the project root,
     /// harness name or session name it was computed from.
     pub fn address(&self) -> &SessionAddr {
@@ -1679,7 +1701,9 @@ pub use media::{
 mod import;
 pub(crate) use import::numbers::highest_after;
 pub use import::numbers::{numbered_part, NumberedPart};
-pub use import::{is_broca_id_form, NewInputMedia, PreparedImport, MAX_BATCH_RECORDS};
+pub use import::{
+    is_broca_id_form, MovedThrough, NewInputMedia, PreparedImport, MAX_BATCH_RECORDS,
+};
 mod media_index;
 pub use crate::fold::media::{
     limits_in, LimitsSource, MediaFeed, MediaFold, MediaIndexRef, MediaItem, MediaStart,
@@ -1699,7 +1723,7 @@ pub use read::SealedConversation;
 mod tail;
 pub use read::{
     served_window, window_entries, window_entries_with, StoredEntry,
-    COMPACTION_PAGE_ENTRIES_IN_MEMORY, SEALED_ENTRIES_MAX_BYTES,
+    COMPACTION_PAGE_ENTRIES_IN_MEMORY, SEALED_ENTRIES_IN_MEMORY, SEALED_ENTRIES_MAX_BYTES,
 };
 mod stored;
 pub use stored::{replay_start, LogFrom, StoredRecords};

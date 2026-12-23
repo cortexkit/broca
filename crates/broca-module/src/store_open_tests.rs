@@ -22,6 +22,8 @@ use crate::LineageRegistry;
 #[cfg(feature = "test-clock")]
 #[path = "store_open_tests/head_fallback.rs"]
 mod head_fallback;
+#[path = "store_open_tests/open_waits.rs"]
+mod open_waits;
 
 /// An executor for sessions whose tests run nothing.
 struct NoRuns;
@@ -1521,6 +1523,7 @@ async fn record_fields_floor_raise_failure_keeps_the_store_unavailable() {
         billing: None,
         run_events: None,
         send_states: None,
+        part_folders: Vec::new(),
     };
     let (opened, _) = traced(Some(Io::Rename), || {
         futures::executor::block_on(slot.open_without_key(&setup))

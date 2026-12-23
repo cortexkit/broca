@@ -17,16 +17,17 @@
 //! `setup`). It isn't fenced: a part is named by its content, so two writers storing the same
 //! name store the same bytes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use broca_owner_only::OpenOptions;
 
 use crate::codec::{hex, Id128};
+use crate::metrics::{step, Step};
 
 /// A head version: it only grows, and it is the compare-and-swap version and the fencing token.
 pub type Version = u64;
@@ -890,9 +891,6 @@ pub struct LocalBackend {
     feature_floor: Option<PathBuf>,
     fences: Mutex<HashMap<SessionAddr, Version>>,
     open_logs: Mutex<HashMap<(SessionAddr, Id128), OpenLog>>,
-    /// Directory names whose parent barriers have completed in this backend. A new writer
-    /// does not assume the previous one finished those barriers.
-    durable_dirs: Mutex<HashSet<PathBuf>>,
     /// Counts of actual file reads, for tests: reads of a log, and reads of only a log's
     /// checkpoint frame (see [`crate::log::reads_checkpoint_frame_only`]).
     #[cfg(feature = "fs-override")]
@@ -906,6 +904,9 @@ pub struct LocalBackend {
     /// Counts of whole objects read through [`SessionBackend::get_object`], for tests.
     #[cfg(feature = "fs-override")]
     object_reads: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// Counts of parts of objects read through [`SessionBackend::get_object_range`], for tests.
+    #[cfg(feature = "fs-override")]
+    range_reads: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 struct OpenLog {
@@ -945,13 +946,14 @@ impl LocalBackend {
             feature_floor,
             fences: Mutex::new(HashMap::new()),
             open_logs: Mutex::new(HashMap::new()),
-            durable_dirs: Mutex::new(HashSet::new()),
             #[cfg(feature = "fs-override")]
             log_reads: None,
             #[cfg(feature = "fs-override")]
             head_reads: None,
             #[cfg(feature = "fs-override")]
             object_reads: None,
+            #[cfg(feature = "fs-override")]
+            range_reads: None,
         }
     }
 
@@ -1001,6 +1003,25 @@ impl LocalBackend {
     ) -> Self {
         self.object_reads = Some(reads);
         self
+    }
+
+    /// Count the parts of objects read through [`SessionBackend::get_object_range`] in `reads`,
+    /// across handles belonging to one test runtime.
+    #[cfg(feature = "fs-override")]
+    pub fn with_range_reads_for_test(
+        mut self,
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.range_reads = Some(reads);
+        self
+    }
+
+    fn fences(&self) -> MutexGuard<'_, HashMap<SessionAddr, Version>> {
+        step(Step::FenceLock, || self.fences.lock().unwrap())
+    }
+
+    fn open_logs(&self) -> MutexGuard<'_, HashMap<(SessionAddr, Id128), OpenLog>> {
+        step(Step::LogLock, || self.open_logs.lock().unwrap())
     }
 
     fn head_dir(&self, s: &SessionAddr) -> PathBuf {
@@ -1069,7 +1090,9 @@ impl LocalBackend {
     /// it has no head. Two equal stamps mean the head wasn't written in between: every head write
     /// renames a new file into place ([`write_head_file`]).
     pub fn head_stamp(&self, s: &SessionAddr) -> Result<Option<HeadStamp>, BackendError> {
-        match std::fs::metadata(self.head_dir(s).join("head")) {
+        match step(Step::Lookup, || {
+            std::fs::metadata(self.head_dir(s).join("head"))
+        }) {
             Ok(metadata) => Ok(Some(HeadStamp::of(&metadata))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
@@ -1150,7 +1173,7 @@ impl LocalBackend {
     /// deletion mark, so a crash part way leaves it to be found again.
     fn remove_session_folders(&self, s: &SessionAddr) -> Result<(), BackendError> {
         for dir in [self.log_dir(s), self.object_dir(s), self.head_dir(s)] {
-            match self.remove_cached_subtree(&dir) {
+            match folders::remove(&dir) {
                 Ok(()) => {
                     if let Some(parent) = dir.parent() {
                         sync_dir(parent)?;
@@ -1194,7 +1217,7 @@ impl LocalBackend {
         to: u64,
         stamp_ms: u64,
     ) -> Result<PathBuf, BackendError> {
-        self.open_logs.lock().unwrap().remove(&(s.clone(), *log));
+        self.open_logs().remove(&(s.clone(), *log));
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1226,7 +1249,7 @@ impl LocalBackend {
 
     fn fence(&self, s: &SessionAddr, at: Version) -> Result<(), BackendError> {
         let probe = crate::metrics::OpenProbe::new(&s.0, Some(at));
-        let mut fences = probe.time("fence_lock", || self.fences.lock().unwrap());
+        let mut fences = probe.time("fence_lock", || self.fences());
         let current = match fences.get(s) {
             Some(version) => *version,
             None => {
@@ -1262,7 +1285,7 @@ impl LocalBackend {
         act: impl FnOnce(&mut File) -> Result<T, BackendError>,
     ) -> Result<T, BackendError> {
         let probe = crate::metrics::OpenProbe::new(&s.0, None);
-        let mut open_logs = probe.time("open_logs_lock", || self.open_logs.lock().unwrap());
+        let mut open_logs = probe.time("open_logs_lock", || self.open_logs());
         let key = (s.clone(), *log);
         // A cold reader may have only read permission. A later fenced writer
         // replaces its handle under the same lock, only if the reopen succeeds.
@@ -1271,14 +1294,16 @@ impl LocalBackend {
                 return act(&mut open.file);
             }
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(writable)
-            .open(self.log_path(s, log))
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::NotFound => BackendError::NoSuchLog,
-                _ => BackendError::Io(error),
-            })?;
+        let file = step(Step::Open, || {
+            OpenOptions::new()
+                .read(true)
+                .write(writable)
+                .open(self.log_path(s, log))
+        })
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => BackendError::NoSuchLog,
+            _ => BackendError::Io(error),
+        })?;
         open_logs.insert(key.clone(), OpenLog { file, writable });
         act(&mut open_logs.get_mut(&key).expect("inserted above").file)
     }
@@ -1349,10 +1374,10 @@ pub fn head_file_reads() -> u64 {
 /// A head file's version and bytes, or `None` when there is no such file.
 fn read_head_at(path: &Path) -> Result<Option<(Vec<u8>, Version)>, BackendError> {
     let mut bytes = Vec::new();
-    match File::open(path) {
+    match step(Step::Open, || File::open(path)) {
         Ok(mut file) => {
             HEAD_FILE_READS.with(|reads| reads.set(reads.get() + 1));
-            file.read_to_end(&mut bytes)?
+            step(Step::Read, || file.read_to_end(&mut bytes))?
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -1388,59 +1413,8 @@ impl LocalBackend {
         self.create_dirs_durably(&[dir])
     }
 
-    /// Create every directory before syncing their parents, so siblings share a barrier.
     fn create_dirs_durably(&self, dirs: &[&Path]) -> io::Result<()> {
-        let mut durable = self.durable_dirs.lock().unwrap();
-        let mut parents = Vec::new();
-        let mut entries = Vec::new();
-        for &dir in dirs {
-            debug_assert!(dir.starts_with(&self.root));
-            if durable.contains(dir) {
-                continue;
-            }
-            let existing = dir
-                .ancestors()
-                .find(|path| path.as_os_str().is_empty() || path.exists());
-            // Include the store root's name and any ancestors created above it.
-            let mut stop = match (self.root.parent(), existing) {
-                (Some(parent), Some(existing)) if parent.starts_with(existing) => Some(existing),
-                (parent, _) => parent,
-            };
-            if existing != Some(dir) {
-                broca_owner_only::create_dir_all(dir)?;
-                #[cfg(test)]
-                crate::session::after_creation_path_io("mkdir", dir);
-                // The known ancestor's own name is durable, but not the new child inside it.
-                if let Some(known) = dir.ancestors().skip(1).find(|path| durable.contains(*path)) {
-                    stop = Some(known);
-                }
-            }
-            for parent in dir.ancestors().skip(1) {
-                if !parents.contains(&parent) {
-                    parents.push(parent);
-                }
-                if Some(parent) == stop {
-                    break;
-                }
-            }
-            // A directory sync covers its children's names, not its own name.
-            entries.extend(
-                dir.ancestors()
-                    .take_while(|path| Some(*path) != stop && path.starts_with(&self.root)),
-            );
-        }
-        for parent in parents {
-            sync_dir(parent)?;
-        }
-        durable.extend(entries.into_iter().map(Path::to_owned));
-        Ok(())
-    }
-
-    fn remove_cached_subtree(&self, dir: &Path) -> io::Result<()> {
-        let mut durable = self.durable_dirs.lock().unwrap();
-        // Even a failed recursive removal may already have removed some children.
-        durable.retain(|path| !path.starts_with(dir));
-        std::fs::remove_dir_all(dir)
+        folders::create_durably(&self.root, dirs)
     }
 }
 
@@ -1477,17 +1451,19 @@ fn write_file(
     );
     let temp = dir.join(temp);
     let mut file = probe.time("head_open_owner_only", || {
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temp)
+        step(Step::Open, || {
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&temp)
+        })
     })?;
     #[cfg(test)]
     crate::session::after_creation_path_io("head temp open", &temp);
     probe.time("head_write", || {
         for part in parts {
-            file.write_all(part)?;
+            step(Step::Write, || file.write_all(part))?;
             #[cfg(test)]
             crate::session::after_creation_path_io("head part write", &temp);
         }
@@ -1505,7 +1481,7 @@ fn write_file(
     drop(file);
     probe.time("head_rename", || {
         let target = dir.join(name);
-        std::fs::rename(&temp, &target)?;
+        step(Step::Rename, || std::fs::rename(&temp, &target))?;
         #[cfg(test)]
         crate::session::after_creation_path_io("head rename", &target);
         Ok::<(), io::Error>(())
@@ -1570,15 +1546,19 @@ fn kept_versions(versions: &Path) -> io::Result<Vec<Version>> {
 /// Deletes every head version in `versions` whose next version was written at least
 /// [`HEAD_VERSION_KEEP_MS`] before `now`, keeping the newest two. Returns how many it deleted.
 fn prune_versions(versions: &Path, now: std::time::SystemTime) -> io::Result<usize> {
-    let kept = kept_versions(versions)?;
+    let kept = step(Step::List, || kept_versions(versions))?;
     let keep = std::time::Duration::from_millis(HEAD_VERSION_KEEP_MS);
     let mut deleted = 0;
     // A version's age is how long the next one has existed. Its mtime is when it was written:
     // version files are never changed after their rename.
     for pair in kept.windows(2).take(kept.len().saturating_sub(2)) {
-        let next = std::fs::metadata(versions.join(pair[1].to_string()))?.modified()?;
+        let next = step(Step::Lookup, || {
+            std::fs::metadata(versions.join(pair[1].to_string()))?.modified()
+        })?;
         if now.duration_since(next).is_ok_and(|age| age >= keep) {
-            std::fs::remove_file(versions.join(pair[0].to_string()))?;
+            step(Step::Remove, || {
+                std::fs::remove_file(versions.join(pair[0].to_string()))
+            })?;
             deleted += 1;
         }
     }
@@ -1594,7 +1574,9 @@ impl SessionBackend for LocalBackend {
             let floor = self.feature_floor.as_deref().ok_or(BackendError::Corrupt(
                 "class store has no state-root feature floor",
             ))?;
-            broca_records::floor::raise_floor(floor, features)?;
+            step(Step::FeatureFloor, || {
+                broca_records::floor::raise_floor(floor, features)
+            })?;
         }
         Ok(())
     }
@@ -1605,7 +1587,7 @@ impl SessionBackend for LocalBackend {
         }
         let head = self.read_head_file(s)?;
         if let Some((_, version)) = &head {
-            self.fences.lock().unwrap().insert(s.clone(), *version);
+            self.fences().insert(s.clone(), *version);
             #[cfg(feature = "fs-override")]
             if let Some(cut) = AFTER_HEAD_READ.with(|pending| pending.borrow_mut().take()) {
                 cut();
@@ -1656,9 +1638,7 @@ impl SessionBackend for LocalBackend {
             head,
         )?;
         write_head_file(s, &dir, "head.tmp", "head", next, head)?;
-        probe.time("fence_update", || {
-            self.fences.lock().unwrap().insert(s.clone(), next)
-        });
+        probe.time("fence_update", || self.fences().insert(s.clone(), next));
         // The head is committed, so a failure to delete old versions mustn't read as a failed
         // write: the versions stay, and the next write deletes them.
         // A move pins a pre-freeze head version. Even an old version must survive every
@@ -1688,12 +1668,14 @@ impl SessionBackend for LocalBackend {
         let dir = self.log_dir(s);
         probe.time("log_mkdir_owner_only", || self.create_dir_durably(&dir))?;
         let file = probe.time("log_open_owner_only", || {
-            OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
-                .open(self.log_path(s, log))
+            step(Step::Open, || {
+                OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .read(true)
+                    .write(true)
+                    .open(self.log_path(s, log))
+            })
         })?;
         #[cfg(test)]
         crate::session::after_creation_path_io("draft log open", &dir);
@@ -1701,7 +1683,7 @@ impl SessionBackend for LocalBackend {
         // syncs this same file, including its creation/truncation, before any head opens the log.
         probe.time("log_directory_sync", || sync_dir(&dir))?;
         probe.time("open_logs_insert", || {
-            self.open_logs.lock().unwrap().insert(
+            self.open_logs().insert(
                 (s.clone(), *log),
                 OpenLog {
                     file,
@@ -1720,8 +1702,10 @@ impl SessionBackend for LocalBackend {
     ) -> Result<Vec<u8>, BackendError> {
         self.with_log(s, log, |file| {
             let mut bytes = vec![0u8; (range.end - range.start) as usize];
-            file.seek(SeekFrom::Start(range.start))?;
-            file.read_exact(&mut bytes)?;
+            step(Step::Read, || {
+                file.seek(SeekFrom::Start(range.start))?;
+                file.read_exact(&mut bytes)
+            })?;
             #[cfg(feature = "fs-override")]
             if let Some((reads, checkpoint_frame_reads)) = &self.log_reads {
                 let log_len = file.metadata()?.len();
@@ -1771,7 +1755,7 @@ impl SessionBackend for LocalBackend {
                 file.write_all(&bytes[..bytes.len() / 2])?;
                 return Err(io::Error::from(io::ErrorKind::StorageFull).into());
             }
-            probe.time("log_write", || file.write_all(bytes))?;
+            probe.time("log_write", || step(Step::Write, || file.write_all(bytes)))?;
             #[cfg(test)]
             crate::session::after_creation_io(if expected_end == 0 {
                 "checkpoint write"
@@ -1812,7 +1796,7 @@ impl SessionBackend for LocalBackend {
             if file.metadata()?.len() != expected_end || to > expected_end {
                 return Err(BackendError::Fenced);
             }
-            file.set_len(to)?;
+            step(Step::Write, || file.set_len(to))?;
             crate::durable::sync(file)?;
             Ok(())
         })
@@ -1825,8 +1809,8 @@ impl SessionBackend for LocalBackend {
         at: Version,
     ) -> Result<(), BackendError> {
         self.fence(s, at)?;
-        self.open_logs.lock().unwrap().remove(&(s.clone(), *log));
-        match std::fs::remove_file(self.log_path(s, log)) {
+        self.open_logs().remove(&(s.clone(), *log));
+        match step(Step::Remove, || std::fs::remove_file(self.log_path(s, log))) {
             Ok(()) => sync_dir(&self.log_dir(s))?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -1851,12 +1835,14 @@ impl SessionBackend for LocalBackend {
             .parent()
             .expect("an object lives in its change's folder");
         self.create_dir_durably(dir)?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
-        file.write_all(bytes)?;
+        let mut file = step(Step::Open, || {
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+        })?;
+        step(Step::Write, || file.write_all(bytes))?;
         crate::durable::sync(&file)?;
         Ok(())
     }
@@ -1891,7 +1877,8 @@ impl SessionBackend for LocalBackend {
         if let Some(reads) = &self.object_reads {
             reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        match std::fs::read(self.object_path(s, name)?) {
+        let path = self.object_path(s, name)?;
+        match step(Step::Read, || std::fs::read(path)) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
@@ -1904,7 +1891,12 @@ impl SessionBackend for LocalBackend {
         name: &str,
         range: Range<u64>,
     ) -> Result<Option<Vec<u8>>, BackendError> {
-        let mut file = match std::fs::File::open(self.object_path(s, name)?) {
+        #[cfg(feature = "fs-override")]
+        if let Some(reads) = &self.range_reads {
+            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let path = self.object_path(s, name)?;
+        let mut file = match step(Step::Open, || File::open(path)) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -1912,13 +1904,16 @@ impl SessionBackend for LocalBackend {
         let len = usize::try_from(range.end.saturating_sub(range.start))
             .map_err(|_| io::Error::other(format!("range {range:?} is too long")))?;
         let mut bytes = vec![0; len];
-        file.seek(SeekFrom::Start(range.start))?;
-        file.read_exact(&mut bytes)?;
+        step(Step::Read, || {
+            file.seek(SeekFrom::Start(range.start))?;
+            file.read_exact(&mut bytes)
+        })?;
         Ok(Some(bytes))
     }
 
     async fn object_size(&self, s: &SessionAddr, name: &str) -> Result<Option<u64>, BackendError> {
-        match std::fs::metadata(self.object_path(s, name)?) {
+        let path = self.object_path(s, name)?;
+        match step(Step::Lookup, || std::fs::metadata(path)) {
             Ok(metadata) => Ok(Some(metadata.len())),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
@@ -1936,7 +1931,7 @@ impl SessionBackend for LocalBackend {
         let dir = path
             .parent()
             .expect("an object lives in its change's folder");
-        match std::fs::remove_file(&path) {
+        match step(Step::Remove, || std::fs::remove_file(&path)) {
             Ok(()) => sync_dir(dir)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 // A previous collection may have stopped after unlinking, before the barrier.
@@ -1958,7 +1953,7 @@ impl SessionBackend for LocalBackend {
         at: Version,
     ) -> Result<(), BackendError> {
         self.fence(s, at)?;
-        match self.remove_cached_subtree(&self.object_dir(s).join(hex(&change.0))) {
+        match folders::remove(&self.object_dir(s).join(hex(&change.0))) {
             Ok(()) => sync_dir(&self.object_dir(s))?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -1972,16 +1967,15 @@ impl SessionBackend for LocalBackend {
         // leaves of the rest belongs to no session. It is renamed to the deletion mark rather
         // than removed, so the rest is found and removed after a crash (see `finish_deletion`).
         let heads = self.head_dir(s);
-        match std::fs::rename(heads.join("head"), heads.join(DELETING)) {
+        match step(Step::Rename, || {
+            std::fs::rename(heads.join("head"), heads.join(DELETING))
+        }) {
             Ok(()) => sync_dir(&heads)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        self.fences.lock().unwrap().remove(s);
-        self.open_logs
-            .lock()
-            .unwrap()
-            .retain(|(addr, _), _| addr != s);
+        self.fences().remove(s);
+        self.open_logs().retain(|(addr, _), _| addr != s);
         self.remove_session_folders(s)
     }
 
@@ -2007,7 +2001,8 @@ impl SessionBackend for LocalBackend {
     }
 
     async fn get_setup(&self, name: &str) -> Result<Option<Vec<u8>>, BackendError> {
-        match std::fs::read(self.setup_path(name)?) {
+        let path = self.setup_path(name)?;
+        match step(Step::Read, || std::fs::read(path)) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
@@ -2040,4 +2035,5 @@ impl SessionBackend for LocalBackend {
 #[cfg(test)]
 mod tests;
 
+mod folders;
 pub mod unpublished;

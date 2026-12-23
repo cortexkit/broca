@@ -54,9 +54,11 @@ pub struct Usage {
     /// written. Measured when this was documented: absent-and-after-the-boundary covered 3,901
     /// openai rows and 567 anthropic rows, none of which predate anything.
     ///
-    /// Scoped to the affected provider it is exact: zero xAI rows carry an absent version after
-    /// the first stamped one, so `provider = 'xai' AND version IS NULL` selects precisely the
-    /// pre-fix population and nothing else.
+    /// Even for xAI the version is not enough on its own. It marks the Chat Completions policy that
+    /// adds the separate count. xAI has been called over the Responses API since 25 October 2026,
+    /// where the output already includes reasoning, so those rows are right and carry no version.
+    /// The pre-fix rows are the xAI rows without a version from before 13 August 2026, the day of
+    /// the first stamped one. An attempt record says it itself in `reasoning_included_in_output`.
     ///
     /// That inequality CONVICTS AND NEVER ACQUITS. Zero violations across a provider proves only
     /// that no row was lopsided enough to show a difference; a short reasoning trace under a long
