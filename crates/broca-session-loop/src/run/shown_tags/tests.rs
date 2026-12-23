@@ -498,3 +498,40 @@ async fn only_an_archive_starts_a_run_above_sealed_history_without_a_cut() {
         }
     }
 }
+
+/// While a cut's history isn't sealed yet, the window still holds every message, so the numbers
+/// come from the messages, not from the cut's marker. Nothing of sealed history is kept for the
+/// runs of such a session either. Both hold wherever the session's messages begin.
+#[tokio::test]
+async fn a_session_with_nothing_sealed_is_read_from_its_window_alone() {
+    for (first, tag_before) in [(1, 0), (901, 5_000)] {
+        let backend = MemoryBackend::default();
+        let mut session = archive(&backend, Cipher::None, first, tag_before).await;
+        let rows = [(2, tag_before, None), (3, tag_before + 10, None)];
+        import(&mut session, &rows, true).await;
+        let marker = Record::Marker(broca_session_store::record::Marker {
+            view_version: 1,
+            first_kept_mid: format!("source-{}", first + 1),
+            first_kept_ordinal: first + 1,
+            // Higher than any number, so that counting it shows.
+            checkpoint: tag_before + 50,
+            harness: None,
+            session: None,
+        });
+        session.append(&[marker], true).await.unwrap();
+        let parts = MemoryParts::default();
+        assert_eq!(
+            shown_high(&session, &parts, false).await.unwrap(),
+            tag_before + 13,
+            "from {first}"
+        );
+
+        let backend = MemoryBackend::default();
+        let mut session = archive(&backend, Cipher::None, first, tag_before).await;
+        try_run(&mut session, &mut MemoryParts::default(), "native", true)
+            .await
+            .unwrap();
+        assert_eq!(session.conversation.window_start(), first);
+        assert!(session.sealed_derived().is_none(), "from {first}");
+    }
+}

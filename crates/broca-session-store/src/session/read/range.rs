@@ -745,10 +745,11 @@ impl<B: SessionBackend> StoredLedger<B> {
         } else {
             None
         };
-        let first = self.place().head.first_ordinal();
-        let Some(ordinal) = ordinal.filter(|ordinal| (first..window).contains(ordinal)) else {
+        let Some(ordinal) = ordinal.filter(|ordinal| *ordinal < window) else {
             return Ok(None);
         };
+        // Asked for a message before the session's first, the scan gives the first one, whose
+        // number then differs.
         let (entries, _) = range.scan(ordinal, 1, &mut PageMemo::default()).await?;
         let matches = entries.first().is_some_and(|entry| {
             entry.ordinal == ordinal

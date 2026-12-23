@@ -212,7 +212,9 @@ async fn waits_for_results<B: SessionBackend>(
             Some(entry) => entry.clone(),
             None => {
                 let (read, _) = range.scan(ordinal, 1, memo).await?;
-                read.into_iter().next().ok_or_else(|| lost(ordinal))?
+                read.into_iter()
+                    .find(|entry| entry.ordinal == ordinal)
+                    .ok_or_else(|| lost(ordinal))?
             }
         };
     }

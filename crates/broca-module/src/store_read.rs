@@ -127,7 +127,9 @@ pub async fn served_compaction_entries_by_tag<B: SessionBackend>(
     let mut ordinals = std::collections::BTreeSet::new();
     for tag in tags {
         if let Some(entry) = crate::chat_border::entry_by_part_number(session, *tag).await? {
-            ordinals.insert((entry.ordinal - 1).max(session.first_ordinal()));
+            // Before the session's first message there is none: the read below then gives the first
+            // one, whose number differs, and leaves it out.
+            ordinals.insert(entry.ordinal - 1);
             ordinals.insert(entry.ordinal);
         }
     }

@@ -231,7 +231,9 @@ fn list_view(rows: &[Value], wrong_expect: bool) -> View {
     )
 }
 
-async fn check_import(source: Source, params: FileImportParams, needs_reasoning: bool) {
+/// Seals a list of what the import of `built` moved, and checks it against the session's entries.
+async fn check_import(built: fn() -> (Source, FileImportParams), needs_reasoning: bool) {
+    let (source, params) = built();
     let backend: &'static MemoryBackend = Box::leak(Box::default());
     let mut actor = StoreActor::new(
         bind(),
@@ -302,12 +304,10 @@ async fn check_import(source: Source, params: FileImportParams, needs_reasoning:
 
 #[tokio::test]
 async fn sealed_omp_edit_metadata_matches_admitted_entries_before_and_after_install() {
-    let (source, params) = omp();
-    check_import(source, params, true).await;
+    crate::chat_start::at_each_start(|| check_import(omp, true)).await;
 }
 
 #[tokio::test]
 async fn sealed_opencode2_edit_metadata_matches_admitted_entries_before_and_after_install() {
-    let (source, params) = opencode2();
-    check_import(source, params, false).await;
+    check_import(opencode2, false).await;
 }
