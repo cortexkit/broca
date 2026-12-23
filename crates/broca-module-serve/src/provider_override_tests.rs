@@ -231,7 +231,7 @@ async fn runtime_override_preserves_auth_billing_and_cache_predicates() {
         inherit_frozen_cache: false, structured_output: None,
     head_turn: false, };
     assert!(executor
-        .cache_policy_for_episode(true, None, &req, req.model.provider_module_id.as_str(), None)
+        .cache_policy_for_episode(true, None, &req, req.model.provider_module_id.as_str(), None, &AdmissionList::default())
         .unwrap()
         .is_none());
     // DeepSeek caches automatically. Switch to the overridden Anthropic provider and
@@ -243,7 +243,7 @@ async fn runtime_override_preserves_auth_billing_and_cache_predicates() {
         cache
     });
     assert!(executor
-        .cache_policy_for_episode(true, Some(WireFamilyId::AnthropicMessages), &req, req.model.provider_module_id.as_str(), None)
+        .cache_policy_for_episode(true, Some(WireFamilyId::AnthropicMessages), &req, req.model.provider_module_id.as_str(), None, &AdmissionList::default())
         .unwrap()
         .is_some());
     assert_resume_replays_the_admitted_cache_policy(&executor, req.clone());
@@ -269,7 +269,7 @@ fn assert_resume_replays_the_admitted_cache_policy(
     req.cache = None;
     let family = Some(WireFamilyId::AnthropicMessages);
     let fresh = executor
-        .cache_policy_for_episode(true, family, &req, req.model.provider_module_id.as_str(), None)
+        .cache_policy_for_episode(true, family, &req, req.model.provider_module_id.as_str(), None, &AdmissionList::default())
         .unwrap();
     assert!(
         matches!(
@@ -305,14 +305,14 @@ fn assert_resume_replays_the_admitted_cache_policy(
 
     assert_eq!(
         executor
-            .cache_policy_for_episode(false, family, &req, req.model.provider_module_id.as_str(), Some(&admitted_with(None)))
+            .cache_policy_for_episode(false, family, &req, req.model.provider_module_id.as_str(), Some(&admitted_with(None)), &AdmissionList::default())
             .unwrap(),
         None,
         "a run admitted before the default froze no policy and resumes with no markers"
     );
     assert_eq!(
         executor
-            .cache_policy_for_episode(false, family, &req, req.model.provider_module_id.as_str(), Some(&admitted_with(fresh.clone())))
+            .cache_policy_for_episode(false, family, &req, req.model.provider_module_id.as_str(), Some(&admitted_with(fresh.clone())), &AdmissionList::default())
             .unwrap(),
         fresh,
         "a run admitted with the default resumes with it"

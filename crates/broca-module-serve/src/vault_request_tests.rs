@@ -2512,6 +2512,7 @@ async fn a_provider_outside_the_catalog_borrows_the_rows_its_credentials_serve()
         return;
     }
     let _catalog = install_test_catalog();
+    let loaded = broca_catalog::catalog().unwrap();
     let root = fresh_vault_root("served-provider");
     let daemon = CapturingVaultDaemon::start(&root).await;
     let other = serde_json::json!({"id": "apikey:corp:gw", "type": "apikey", "categories": ["llm"],
@@ -2523,11 +2524,11 @@ async fn a_provider_outside_the_catalog_borrows_the_rows_its_credentials_serve()
     let executor = executor_with_vault_addressing(&root, &daemon, Duration::from_secs(2),
         pool_listing(&[other, unserved]), supervised_broca_identity()).await;
 
-    assert_eq!(executor.served_provider_for("anthropic-platform", None).await.unwrap().as_deref(), Some("anthropic"));
-    assert_eq!(executor.served_provider_for("anthropic", None).await.unwrap(), None);
+    assert_eq!(executor.served_provider_for("anthropic-platform", Some(&loaded)).await.unwrap().as_deref(), Some("anthropic"));
+    assert_eq!(executor.served_provider_for("anthropic", Some(&loaded)).await.unwrap(), None);
     for (provider, why) in [("corp", "several catalog providers"), ("nowhere", "name no catalog provider"),
         ("unlisted", "no active credential")] {
-        match executor.served_provider_for(provider, None).await {
+        match executor.served_provider_for(provider, Some(&loaded)).await {
             Err(RunError::Config(message)) => assert!(message.contains(why), "{provider}: {message}"),
             other => panic!("{provider}: {other:?}"),
         }
@@ -2554,7 +2555,7 @@ async fn a_provider_outside_the_catalog_borrows_the_rows_its_credentials_serve()
     let unread = executor_with_vault_addressing(&root, &daemon, Duration::from_secs(2),
         Arc::new(broca_module_serve::account_routing::ListingCache::default()),
         supervised_broca_identity()).await;
-    assert!(matches!(unread.served_provider_for("anthropic-platform", None).await,
+    assert!(matches!(unread.served_provider_for("anthropic-platform", Some(&loaded)).await,
         Err(RunError::CredentialsUnavailable)));
     drop(unread);
     daemon.assert_healthy();

@@ -7,8 +7,8 @@
 //! static, reused or earlier credential.
 
 use super::{
-    decode_recorded_render_config, AccountChoice, AuthMode, AuthResolution, LiveLoopExecutor,
-    PriorRunView, RunError,
+    decode_recorded_render_config, AccountChoice, AdmissionList, AuthMode, AuthResolution,
+    LiveLoopExecutor, PriorRunView, RunError,
 };
 use broca_module_serve::account_routing::replay_saved_admission;
 use broca_module_serve::serves::GatewayListing;
@@ -178,6 +178,7 @@ pub(super) fn approved_render(
     saved: &Saved,
     choice: &AccountChoice,
     prior: Option<&PriorRunView>,
+    model_list: &AdmissionList,
 ) -> Result<Option<FrozenRenderConfig>, String> {
     let (
         Saved::Ready(saved),
@@ -197,6 +198,7 @@ pub(super) fn approved_render(
         .as_deref()
         .unwrap_or(prior.config.model.provider_module_id.as_str());
     let changed = broca_catalog::live::apply_approved_service_tier(
+        model_list.for_run(&prior.config),
         &mut frozen,
         level,
         saved.admission.base_wire_model_id.as_deref(),
@@ -384,15 +386,29 @@ mod tests {
     #[test]
     fn a_run_that_already_called_its_provider_never_changes_level_on_replay() {
         let prior = prior();
-        assert!(approved_render(&saved(true), &approved("standard"), Some(&prior)).is_err());
-        assert!(
-            approved_render(&saved(true), &approved("ultrafast"), Some(&prior))
-                .unwrap()
-                .is_none()
-        );
-        let stepped = approved_render(&saved(false), &approved("standard"), Some(&prior))
-            .unwrap()
-            .expect("an unsent run steps down");
+        assert!(approved_render(
+            &saved(true),
+            &approved("standard"),
+            Some(&prior),
+            &AdmissionList::default()
+        )
+        .is_err());
+        assert!(approved_render(
+            &saved(true),
+            &approved("ultrafast"),
+            Some(&prior),
+            &AdmissionList::default()
+        )
+        .unwrap()
+        .is_none());
+        let stepped = approved_render(
+            &saved(false),
+            &approved("standard"),
+            Some(&prior),
+            &AdmissionList::default(),
+        )
+        .unwrap()
+        .expect("an unsent run steps down");
         assert_eq!(stepped.service_tier.as_deref(), Some("default"));
     }
 }

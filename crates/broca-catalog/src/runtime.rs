@@ -583,6 +583,16 @@ impl RowExclusion {
 #[derive(Clone)]
 pub struct CatalogSnapshot(Arc<LoadedCatalog>);
 
+impl std::fmt::Debug for CatalogSnapshot {
+    /// Which list it is, without its thousands of rows.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogSnapshot")
+            .field("catalog_version", &self.catalog_version())
+            .field("trust_id", &self.trust_id())
+            .finish_non_exhaustive()
+    }
+}
+
 impl CatalogSnapshot {
     /// Model ids from the published catalog, including present rows admission cannot serve.
     /// Discovery needs those rows as well, since routing expands an `all` list independently.

@@ -132,8 +132,11 @@ fn apply_queued_service_tier(
 /// own needs `base_wire_model_id`, the model id it would send without that mode; with none the
 /// level cannot be reproduced and this refuses rather than guessing the id. A refusal-fallback
 /// config is stepped down the same way, so no request of the run keeps the faster bytes.
+/// `catalog` is the model list the run may still take a setting from. Without one no mode is
+/// priced, so only a level that needs no priced mode applies.
 /// Returns whether anything changed.
 pub fn apply_approved_service_tier(
+    catalog: Option<&crate::CatalogSnapshot>,
     frozen: &mut FrozenRenderConfig,
     level: &str,
     base_wire_model_id: Option<&str>,
@@ -171,9 +174,7 @@ pub fn apply_approved_service_tier(
     stepped.speed = None;
     stepped.service_tier = None;
     stepped.service_tier_request = None;
-    // Without a catalog no mode is priced, so only a level that needs no priced mode applies.
-    let catalog = crate::catalog().ok();
-    let (priced, wire_ids) = catalog.as_ref().map_or_else(Default::default, |catalog| {
+    let (priced, wire_ids) = catalog.map_or_else(Default::default, |catalog| {
         (
             catalog.priced_modes(provider_id, model_id),
             catalog.mode_wire_ids(provider_id, model_id),
@@ -192,6 +193,7 @@ pub fn apply_approved_service_tier(
     if let Some(fallback) = stepped.refusal_fallback.as_mut() {
         let model = fallback.model.clone();
         apply_approved_service_tier(
+            catalog,
             &mut fallback.frozen,
             level,
             None,
@@ -262,7 +264,7 @@ mod tests {
         }));
         let mut same = frozen.clone();
         assert_eq!(
-            apply_approved_service_tier(&mut same, "ultrafast", None, "openai", "model"),
+            apply_approved_service_tier(None, &mut same, "ultrafast", None, "openai", "model"),
             Ok(false)
         );
         assert_eq!(
@@ -271,9 +273,15 @@ mod tests {
             "the same level changes nothing"
         );
 
-        assert!(
-            apply_approved_service_tier(&mut frozen, "standard", None, "openai", "model").unwrap()
-        );
+        assert!(apply_approved_service_tier(
+            None,
+            &mut frozen,
+            "standard",
+            None,
+            "openai",
+            "model"
+        )
+        .unwrap());
         for frozen in [&frozen, &frozen.refusal_fallback.as_ref().unwrap().frozen] {
             assert_eq!(frozen.service_tier.as_deref(), Some("default"));
             assert_eq!(frozen.speed, None);
@@ -286,7 +294,8 @@ mod tests {
             assert_eq!(request.provider, "openai");
         }
         assert!(
-            apply_approved_service_tier(&mut frozen, "fast", None, "openai", "model").is_err(),
+            apply_approved_service_tier(None, &mut frozen, "fast", None, "openai", "model")
+                .is_err(),
             "an approval never raises the frozen level"
         );
     }
@@ -297,15 +306,22 @@ mod tests {
         twin.wire_model_id = "model-highspeed".into();
         twin.wire_mode = Some("fast".into());
         let mut unknown = twin.clone();
-        assert!(
-            apply_approved_service_tier(&mut unknown, "standard", None, "openai", "model").is_err()
-        );
+        assert!(apply_approved_service_tier(
+            None,
+            &mut unknown,
+            "standard",
+            None,
+            "openai",
+            "model"
+        )
+        .is_err());
         assert_eq!(
             serde_json::to_value(&unknown).unwrap(),
             serde_json::to_value(&twin).unwrap(),
             "a refused step leaves the config unchanged"
         );
         assert!(apply_approved_service_tier(
+            None,
             &mut twin,
             "standard",
             Some("model"),

@@ -1,4 +1,4 @@
-use crate::catalog_trust::TrustObservation;
+use crate::catalog_trust::{CatalogData, DataUse, TrustObservation};
 use broca_catalog::CatalogRefreshError;
 use broca_test_support::{wait_for, wait_until_sync, EVENT_HANG_GUARD};
 use fusiform_protocol::{CatalogTrust, CatalogUse};
@@ -701,6 +701,54 @@ async fn a_restart_can_choose_a_new_trust_key_within_the_original_refresh() {
     first.await.unwrap().unwrap();
     assert_eq!(route.arguments.lock().unwrap().len(), 4);
     assert_eq!(cache.snapshot().unwrap().trust_id(), Some(b.id.as_str()));
+}
+
+/// With an older catalog answering, a saved copy that has an id can't be used, live or after a
+/// restart, until a refresh from that catalog succeeds. The refresh replaces the copy with one
+/// without an id. Settings a run froze under the old id keep that id, so they stay unusable.
+#[tokio::test]
+async fn an_older_catalog_must_be_read_before_a_saved_copy_with_an_id_is_used() {
+    let dir = test_dir();
+    let cache = test_pass_cache(&dir);
+    let record = verified(5);
+    let marked = serde_json::to_value(marked_response(7, 10, &record)).unwrap();
+    let route = scripted_route(vec![Ok(marked), Ok(wrapped_refusal("no_coverage"))]);
+    let answer = record.clone();
+    trusted_poller(&dir, route, cache.clone(), move || {
+        TrustObservation::Record(answer.clone())
+    })
+    .poll()
+    .await
+    .unwrap();
+
+    let older = serde_json::to_value(full_response(6, 9)).unwrap();
+    let route = scripted_route(vec![
+        Ok(wrapped_refusal("unavailable")),
+        Ok(older),
+        Ok(wrapped_refusal("no_coverage")),
+    ]);
+    let poller = trusted_poller(&dir, route, cache.clone(), || TrustObservation::Legacy);
+    let decision = poller.trust.as_ref().unwrap().check().await.decision;
+    assert_eq!(decision, TrustDecision::Legacy);
+    let saved_copies = || {
+        [&cache, &test_pass_cache(&dir)].map(|cache| {
+            let copy = cache.snapshot().unwrap();
+            let id = copy.trust_id().map(str::to_owned);
+            (decision.data_use(CatalogData::SavedCopy(id.as_deref())), id)
+        })
+    };
+    let marked = (DataUse::Refresh, Some(record.id.clone()));
+    assert_eq!(saved_copies(), [marked.clone(), marked.clone()]);
+    assert!(poller.poll().await.is_err());
+    assert_eq!(saved_copies(), [marked.clone(), marked]);
+    poller.poll().await.unwrap();
+    assert_eq!(saved_copies(), [(DataUse::Current, None), (DataUse::Current, None)]);
+    assert_eq!(
+        decision.data_use(CatalogData::Frozen(Some(&record.id))),
+        DataUse::Blocked(Some(
+            cortexkit_role_llm_runner::errors::causes::MODEL_LIST_REPLACED
+        ))
+    );
 }
 
 /// An installed copy without an id, so that any write for a list with an id would show: in the

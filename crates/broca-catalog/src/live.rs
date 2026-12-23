@@ -46,7 +46,7 @@ pub use reasoning_mode::ReasoningModeAdmission;
 pub use service_tier::{apply_approved_service_tier, check_service_tier_level};
 use service_tier::{apply_service_tier, TierModes};
 use token_limits::catalog_context_limit;
-pub use token_limits::episode_context_limit;
+pub use token_limits::{default_max_output_tokens, episode_context_limit};
 pub use unresolved_endpoint::direct_url_placeholder;
 use unresolved_endpoint::refuse_unresolved_base_url;
 
@@ -72,6 +72,10 @@ impl CodeAssistRoute<'_> {
 /// policies within the same `AnthropicMessages` family.
 #[derive(Debug, Clone, Default)]
 pub struct ResolveOptions<'a> {
+    /// The model list a fresh episode takes its settings from. A caller that reads other
+    /// settings from a list too passes the same one here, because a refresh can replace the
+    /// process's list between two reads. `None` reads the list loaded now.
+    pub catalog: Option<&'a crate::CatalogSnapshot>,
     /// An optional runtime-only raw quota tap, never part of the render bundle.
     pub quota_observer: Option<Arc<dyn broca_provider::quota::QuotaObserver>>,
     /// Consider media facts for a fresh, media-enabled episode. A tool can return media even
@@ -211,6 +215,13 @@ pub fn joining_temperature(
     )
 }
 
+impl ResolveOptions<'_> {
+    /// The model list this resolution reads: the caller's, else the one loaded now.
+    fn model_list(&self) -> Result<crate::CatalogSnapshot, crate::CatalogUnavailable> {
+        self.catalog.cloned().map_or_else(crate::catalog, Ok)
+    }
+}
+
 /// A resolved, runnable provider plus the secret-free descriptors a harness's run request
 /// and greppable/structured output need.
 pub struct ProviderResolution {
@@ -238,6 +249,10 @@ pub struct ProviderResolution {
     /// override path (the endpoint is opaque, no catalog model spec) and on the
     /// family-override path (built from family defaults, not a catalog model).
     pub context_limit: Option<u64>,
+    /// The trust id of the model list the settings were taken from. `None` when that list has
+    /// none, and when no list was read: an opaque endpoint, or a resume from its recorded
+    /// config, which keeps the id its run stored.
+    pub trust_id: Option<String>,
 }
 
 /// Resolution failures retain typed refusals for admission-time wire errors.
@@ -424,7 +439,7 @@ pub fn resolve_catalog_episode_at_base_url(
     let use_catalog = model
         .split_once('/')
         .is_some_and(|(provider_id, model_id)| {
-            crate::catalog()
+            opts.model_list()
                 .ok()
                 .is_some_and(|catalog| catalog.contains_model(provider_id, model_id))
         });
@@ -727,34 +742,6 @@ pub const FALLBACK_MAX_OUTPUT_TOKENS: u32 = 32_000;
 /// value is sent as given. Raise it when a model above it is confirmed to accept its limit.
 pub const MAX_DEFAULT_OUTPUT_TOKENS: u32 = 131_072;
 
-/// The output cap for a send that set none, from the model's catalog limits.
-///
-/// The model's own `limit.output` is used when it is known AND strictly below the same model's
-/// `limit.context`. A published output limit that is not below the context window is a
-/// placeholder, not a cap: over a thousand live rows publish output equal to or greater than
-/// context (grok-4.6 at 500,000/500,000, an image model with 32,768 context and 64,000 output),
-/// and requesting it would reserve the whole window, or more, for output. Those are treated
-/// exactly like an unknown limit. When the context window itself is unknown there is nothing to
-/// compare against, so the output limit is used as served.
-///
-/// Zero is treated as an unknown output limit too. A limit that does not fit the wire's
-/// u32 is not a real cap either and falls back. The fallback stays strictly below a known
-/// positive context window; an unknown or zero context does not constrain it.
-pub fn default_max_output_tokens(output_limit: Option<u64>, context_limit: Option<u64>) -> u32 {
-    output_limit
-        .filter(|&output| output > 0)
-        .filter(|&output| context_limit.is_none_or(|context| output < context))
-        .and_then(|output| u32::try_from(output).ok())
-        .map(|output| output.min(MAX_DEFAULT_OUTPUT_TOKENS))
-        .unwrap_or_else(|| {
-            context_limit
-                .filter(|&context| context > 0)
-                .map_or(FALLBACK_MAX_OUTPUT_TOKENS, |context| {
-                    u64::from(FALLBACK_MAX_OUTPUT_TOKENS).min(context - 1) as u32
-                })
-        })
-}
-
 impl EpisodeRenderConfig<'_> {
     fn apply(self, mut config: FrozenRenderConfig) -> FrozenRenderConfig {
         config.image_notice_labels = self
@@ -960,6 +947,7 @@ fn resolve_provider_inner(
             auth_desc,
             provider_tag: provider_id.into(),
             context_limit: None,
+            trust_id: None,
         });
     }
     // Production resumes use the complete recorded config, not a partial compatibility override.
@@ -1080,6 +1068,7 @@ fn resolve_provider_inner(
             // The override endpoint is opaque (no catalog model spec) — the transform, if
             // wired, falls back to its own persisted limit.
             context_limit: None,
+            trust_id: None,
         });
     }
 
@@ -1095,7 +1084,7 @@ fn resolve_provider_inner(
     // Taking the snapshot is an Arc clone over memory. It never opens fusiform or reads the LKG.
     // Without a catalog snapshot, provider resolution fails as configuration rather than
     // reporting an unsupported variant for a model whose options we cannot inspect.
-    let catalog = crate::catalog().map_err(|error| error.to_string())?;
+    let catalog = opts.model_list().map_err(|error| error.to_string())?;
     let episode_render = EpisodeRenderConfig {
         recorded_config: None,
         wire_family: episode_render.wire_family,
@@ -1360,6 +1349,7 @@ fn resolve_provider_inner(
                 opts.variant,
                 None,
             ),
+            trust_id: catalog.trust_id().map(str::to_owned),
         });
     }
     let recorded_opencode_go_family = if provider_id == "opencode-go" {
@@ -1648,6 +1638,7 @@ fn resolve_provider_inner(
             None,
             recorded_opencode_go_family,
         ),
+        trust_id: catalog.trust_id().map(str::to_owned),
     })
 }
 

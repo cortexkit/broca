@@ -103,6 +103,10 @@ pub struct RunControl {
     /// catalog doesn't carry (`RunConfig::served_provider`). A fresh run freezes it; a resume
     /// keeps the value already frozen.
     pub served_provider: Option<String>,
+    /// The trust id of the model list admission took the run's settings from
+    /// (`RunConfig::trust_id`), or `None` when that list has none. A fresh run freezes it; a
+    /// resume keeps the value already frozen, never this one.
+    pub trust_id: Option<String>,
     /// Admission identity bit for the optional tool surface. It is frozen in `RunConfig` but
     /// never supplied to a provider renderer.
     pub tools_were_omitted: bool,
@@ -218,6 +222,7 @@ impl Default for RunControl {
             admitted_context_limit: None,
             routed_limits: false,
             served_provider: None,
+            trust_id: None,
             tools_were_omitted: false,
             send_disabled_tools: false,
             shutdown_seal: None,

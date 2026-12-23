@@ -36,6 +36,7 @@ include!("../recorded_resume_tests.rs");
 mod anthropic_restart;
 mod google_selection;
 mod media_admission;
+mod model_list_id;
 mod route_limits_rollback;
 include!("../workers_ai_chat_tests.rs");
 include!("../store_run_tests.rs");
@@ -462,6 +463,7 @@ fn resolve_for_test(
             "eyJhbGciOiJub25lIn0.eyJjaGF0Z3B0X2FjY291bnRfaWQiOiAiYWNjdC10ZXN0In0.sig".into(),
         ),
         &broca_catalog::live::ResolveOptions {
+            catalog: None,
             credential_hosts: Default::default(),
             media: false,
             media_profile: None,
@@ -498,6 +500,7 @@ fn resolve_for_test(
 fn chatgpt_pause_only_construction_is_gated_and_repaired_resume_is_strict() {
     let _catalog = install_test_catalog();
     let options = broca_catalog::live::ResolveOptions {
+        catalog: None,
         credential_hosts: Default::default(),
         media: false,
         media_profile: None,

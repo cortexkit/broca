@@ -1803,7 +1803,8 @@ async fn a_second_wall_never_moves_back_to_the_first_account() {
 }
 
 /// A run that moved pauses for a restart, and its resume continues on the account it moved
-/// to, under the render config the move refroze: no drift, and no second refreeze.
+/// to, under the render config the move refroze and the model list it started with: no drift,
+/// and no second refreeze.
 #[tokio::test]
 async fn a_moved_run_resumes_on_the_account_it_moved_to() {
     let backend = MemoryBackend::default();
@@ -1837,6 +1838,7 @@ async fn a_moved_run_resumes_on_the_account_it_moved_to() {
     let control = broca_core::RunControl {
         cancel: Some(Default::default()),
         auth_selection: Some(a.clone()),
+        trust_id: Some("list-a".into()),
         ..Default::default()
     };
     let now = || NOW;
@@ -1899,6 +1901,11 @@ async fn a_moved_run_resumes_on_the_account_it_moved_to() {
     let b = routed("B", "decision-B");
     assert_eq!(recorded.auth_selection.as_ref(), Some(&b));
     assert_eq!(recorded.frozen_render_config, render_config("B"));
+    assert_eq!(
+        recorded.trust_id.as_deref(),
+        Some("list-a"),
+        "the move changes the account, not the model list the settings came from"
+    );
     let resumed_on: Box<dyn Provider> =
         Box::new(Account::new("B", vec![Reply::Answer], &sent, &log));
     let second = seams(

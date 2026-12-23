@@ -209,6 +209,13 @@ pub struct Admission {
     /// doesn't carry (`RunConfig::served_provider`). Stored in the run's config members, so a
     /// resume and the run's spend read it back and never resolve it again.
     pub served_provider: Option<String>,
+    /// The trust id of the model list the run's settings were taken from (`RunConfig::trust_id`),
+    /// `None` when that list has none. Stored in the run's config members beside its render
+    /// config, so no request shows it. It only says which list that was. It gives no permission:
+    /// whether a request may still use that list depends on the trust in force when it is sent.
+    /// A resume, an account move and a fallback keep it, because the run's settings still come
+    /// from that list.
+    pub trust_id: Option<String>,
     /// The service tier the send asked for. The provider's frozen render config holds the tier
     /// requests are sent at; this is what the attempt records and compaction conditions name.
     pub service_tier: Option<broca_protocol::request::ServiceTier>,
@@ -1516,6 +1523,7 @@ pub fn admission_of_start(
         route_decision_id: start.route_decision_id.clone(),
         account_route: decode(member("account_route"))?,
         served_provider: spend_limit::recorded_provider(member("served_provider"))?,
+        trust_id: decode(member("trust_id"))?,
         service_tier: decode(start.service_tier.clone().map(Value::String))?,
         variant: decode(member("variant"))?,
         work_class: decode(member("work_class"))?,
@@ -3664,6 +3672,7 @@ async fn admit<W: Writer>(
             "served_provider",
             to_value(admission.served_provider.as_ref())?,
         ),
+        ("trust_id", to_value(admission.trust_id.as_ref())?),
         ("variant", to_value(admission.variant.as_ref())?),
         (
             "context_management",

@@ -287,6 +287,7 @@ mod tests {
             auth_desc: "test".into(),
             provider_tag: "openai".into(),
             context_limit: None,
+            trust_id: None,
         }
     }
 
