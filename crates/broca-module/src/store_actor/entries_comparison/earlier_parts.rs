@@ -13,6 +13,7 @@ use crate::store_read::reply_model::tests::Served;
 mod calls;
 mod chat;
 mod cuts;
+mod head;
 mod moved_in;
 mod named;
 mod opened;
