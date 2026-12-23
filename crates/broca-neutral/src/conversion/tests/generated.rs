@@ -183,9 +183,9 @@ fn facts(dice: &mut Dice, message: &mut NeutralMessage, odd: bool) {
         let mut time = item(id, json!({}));
         if !dice.one_in(4) {
             call["call_key"] = json!(format!("m{ordinal}/{id}"));
-            if dice.one_in(3) {
-                call["call_carrier"] = json!("elsewhere");
-            }
+        }
+        if dice.one_in(3) {
+            call["call_carrier"] = json!("elsewhere");
         }
         if dice.one_in(3) {
             call["dispatched_to"] = json!("example-tools");

@@ -554,9 +554,7 @@ pub(super) fn encode_calls(
             }
         }
         let call_key = match attrs.get("call_key").map(Value::as_str) {
-            None if attrs.get("call_carrier").is_some() => {
-                return Err(refuse("a call without a key names a carrier"))
-            }
+            // The runner that recorded a call is known also where it gave the call no key.
             None => minted(ordinal, block),
             Some(Some(key)) if !key.is_empty() && !is_minted(key) => key.to_owned(),
             Some(_) => return Err(refuse("tool call key is empty or reserved")),
