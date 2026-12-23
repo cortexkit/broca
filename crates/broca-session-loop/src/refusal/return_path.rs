@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use broca_protocol::content::{ContentBlock, Message, Role};
 use broca_protocol::request::ModelHandle;
-use broca_session_store::fold::conversation::Conversation;
+use broca_session_store::fold::conversation::{BlockRef, Conversation};
 use broca_session_store::record::RemovedReasoning;
 
 use crate::compaction::sealed::SealedEntry;
@@ -34,12 +34,29 @@ pub(crate) fn is_reasoning(block: &ContentBlock) -> bool {
 }
 
 /// Whether `sent` is `stored` block for block where `marks` point: the same number of blocks,
-/// and each marked block the same signed reasoning in both.
-fn lines_up(stored: &[ContentBlock], sent: &[ContentBlock], marks: &[u32]) -> bool {
+/// and each marked block the same signed reasoning in both. A stored block can be released from
+/// memory although the request sends it: a compaction view hid it before, and only the request
+/// got its content back. Its shape still tells that it is the same block.
+fn lines_up<'a>(
+    stored: impl ExactSizeIterator<Item = BlockRef<'a>>,
+    sent: &[ContentBlock],
+    marks: &[u32],
+) -> bool {
+    if marks.is_empty() {
+        return true;
+    }
+    let stored: Vec<_> = stored.collect();
     stored.len() == sent.len()
         && marks.iter().all(|at| {
             let at = *at as usize;
-            match (stored.get(at), sent.get(at)) {
+            let stored = match (stored.get(at), sent.get(at)) {
+                (Some(BlockRef::Held(stored)), _) => Some(*stored),
+                (Some(BlockRef::Released(shape)), Some(sent)) => {
+                    return is_reasoning(sent) && shape.is_of(sent);
+                }
+                _ => None,
+            };
+            match (stored, sent.get(at)) {
                 (
                     Some(ContentBlock::Reasoning {
                         signature: Some(stored),
@@ -78,7 +95,7 @@ pub(super) fn latest_has_source_reasoning(
         .and_then(|ordinal| conversation.window_entry(ordinal + 1))
         .and_then(|(stored, entry)| {
             let marks = entry.fallback_reasoning.as_slice();
-            lines_up(&stored.held()?.content, &message.content, marks).then_some(marks)
+            lines_up(stored.blocks(), &message.content, marks).then_some(marks)
         })
         .unwrap_or_default();
     (message.origin.as_ref() == Some(source) || !marks.is_empty())
@@ -127,17 +144,20 @@ pub(crate) fn strip(
         let entry = window
             .map(|(_, entry)| entry)
             .or(before.map(|sealed| &sealed.state));
-        let stored = window
-            .and_then(|(stored, _)| stored.held())
-            .or(before.map(|sealed| &sealed.message));
         let marks = entry.map_or(&[][..], |entry| entry.fallback_reasoning.as_slice());
         // The marks are positions in the stored message. They apply to the message the request
         // sends only when its blocks line up with the stored ones: the same number of blocks, and
         // each marked one the same signed reasoning. A message a compaction view or a projection
         // rewrote fails that, and is sent as it is; its own model's reasoning then still counts
         // for the rest of the turn.
-        let aligned =
-            stored.is_some_and(|stored| lines_up(&stored.content, &message.content, marks));
+        let aligned = match (window, before) {
+            (Some((stored, _)), _) => lines_up(stored.blocks(), &message.content, marks),
+            (None, Some(sealed)) => {
+                let stored = sealed.message.content.iter().map(BlockRef::Held);
+                lines_up(stored, &message.content, marks)
+            }
+            (None, None) => false,
+        };
         let marks = if aligned { marks } else { &[][..] };
         let mid = entry
             .and_then(|entry| entry.facts.as_ref())
