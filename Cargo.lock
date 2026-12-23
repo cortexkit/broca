@@ -672,6 +672,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "broca-neutral"
+version = "0.4.277"
+dependencies = [
+ "base64",
+ "broca-protocol",
+ "broca-session-store",
+ "cortexkit-role-compaction",
+ "cortexkit-role-llm-runner 0.10.57",
+ "futures",
+ "imagesize",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "broca-owner-only"
 version = "0.4.278"
 dependencies = [
@@ -2569,6 +2587,12 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
 ]
+
+[[package]]
+name = "imagesize"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09e54e57b4c48b40f7aec75635392b12b3421fa26fe8b4332e63138ed278459c"
 
 [[package]]
 name = "indexmap"
