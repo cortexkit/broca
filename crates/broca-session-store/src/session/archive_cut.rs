@@ -149,7 +149,7 @@ impl<B: SessionBackend> Session<B> {
             if keep_through == self.conversation.placed {
                 return Ok(());
             }
-            let open = self.read_imported_log().await?;
+            let open = self.read_open_log().await?;
             let plan = self.plan_cut(keep_through, &open).await?;
             let change = random_id();
             let intent = Record::ChangeIntent(ChangeIntent {

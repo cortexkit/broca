@@ -353,20 +353,23 @@ fn deployment() -> DeploymentKey {
     DeploymentKey::new(1, &[9; 32])
 }
 
+fn triple() -> SessionTriple {
+    SessionTriple {
+        project_root: "/project".into(),
+        harness: "broca".into(),
+        session: "new-chat".into(),
+    }
+}
+
 type Actor = StoreActor<&'static MemoryBackend>;
 
 /// The actor of an empty session.
 async fn empty(form: Option<SignatureForm>) -> Actor {
     let backend: &'static MemoryBackend = Box::leak(Box::default());
-    let triple = SessionTriple {
-        project_root: "/project".into(),
-        harness: "broca".into(),
-        session: "new-chat".into(),
-    };
     let session = Session::create(
         backend,
         SessionAddr(ADDR.into()),
-        triple,
+        triple(),
         &deployment(),
         false,
     )
