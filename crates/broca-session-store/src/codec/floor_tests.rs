@@ -97,7 +97,11 @@ const MESSAGES: &[MessageCoverage] = &[
     message::<record::Retraction>(&[(3, "ended", V16)]),
     message::<record::StepRefused>(&[(9, "by_model", V1), (11, "credited", V3)]),
     message::<record::TranscriptReverted>(&[(6, "tag_high", V1)]),
-    message::<Head>(&[(19, "cipher", V1), (20, "start", SEALED_IMPORT_FEATURE)]),
+    message::<Head>(&[
+        (19, "cipher", V1),
+        (20, "start", SEALED_IMPORT_FEATURE),
+        (21, "earlier", SEALED_IMPORT_FEATURE),
+    ]),
     message::<PendingInput>(&[
         (9, "media", V1),
         (10, "message_marks", V1),

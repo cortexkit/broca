@@ -16,6 +16,7 @@ use crate::record::{Assistant, EntryFacts, Input, Placement, Record, ToolReply};
 mod batches;
 mod calls;
 mod displays;
+mod earlier;
 mod feature;
 mod id_maps;
 mod imports;
@@ -746,7 +747,7 @@ fn a_replacement_keeps_the_start(cipher: Cipher) {
         let folder = Folder::new();
         let session = try_create(&backend, cipher, START).await.unwrap();
         let mut staged = session
-            .stage_replacement(LocalBackend::new(&folder.0), 7)
+            .stage_replacement(LocalBackend::new(&folder.0), 7, None)
             .await
             .unwrap();
         assert_eq!(staged.session_start(), Some(START));

@@ -352,9 +352,9 @@ state! {
 }
 
 /// What a fold has to know of its session before the first record it folds, and no checkpoint
-/// stores: the head and the checkpoint decide it together. The session store sets both members
+/// stores: the head and the checkpoint decide it together. The session store sets every member
 /// at once (`session::stored::session_facts`), and a fold nobody told anything is of a session
-/// that is no archive.
+/// that is no archive and starts its chat.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SessionFacts {
     /// Whether the session is an archive: created at a chosen message number, or holding an
@@ -367,6 +367,19 @@ pub struct SessionFacts {
     /// says (`Head::takes_imported_displays`). False for a session that only sealed an import's
     /// end, which is an archive too.
     pub(crate) imported_displays: bool,
+    /// How many messages the chat has before the session's first one, which other sessions hold
+    /// (see `Head::start`). `placed` counts them too: it is the newest message's number.
+    pub messages_before: u64,
+}
+
+impl SessionFacts {
+    /// A session that is no archive, whose first message has number `first_ordinal`.
+    pub fn from_message(first_ordinal: u64) -> Self {
+        Self {
+            messages_before: first_ordinal - 1,
+            ..Self::default()
+        }
+    }
 }
 
 impl crate::held::HeldBytes for SessionFacts {
@@ -822,6 +835,21 @@ impl Conversation {
         let turn = self.open.as_ref()?;
         let entry = self.open_entry.as_ref()?;
         Some((self.placed + 1, &turn.assistant, entry))
+    }
+
+    /// The conversation a session of `session`'s kind starts from, before its first message: the
+    /// next message placed takes the session's first number.
+    pub fn starting(appends_in_conversation: bool, session: SessionFacts) -> Self {
+        let mut conversation = Self::new(appends_in_conversation);
+        conversation.placed = session.messages_before;
+        conversation.session = session;
+        conversation
+    }
+
+    /// The number of the session's first message in the chat: 1 unless the session continues one.
+    /// The session placed `placed + 1 - first_ordinal()` messages.
+    pub fn first_ordinal(&self) -> u64 {
+        self.session.messages_before + 1
     }
 
     /// The ordinal of the window's first message, or the next ordinal when the window is empty.

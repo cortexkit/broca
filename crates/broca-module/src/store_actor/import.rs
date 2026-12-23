@@ -412,7 +412,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .map_err(|error| (write_failed(error), false))?;
         let mut staged = self
             .session
-            .stage_replacement(backend, (self.now_ms)())
+            .stage_replacement(backend, (self.now_ms)(), None)
             .await
             .map_err(|error| (refused(error), false))?;
         let prefix = staged.message_id_prefix();

@@ -28,7 +28,7 @@ use crate::codec::{ByteBuf, DecodeError, Id128, Message as _};
 use crate::fold::conversation::Conversation;
 use crate::fold::operations::Operations;
 use crate::head::{
-    self, Head, HeadError, OpenLog, Residence, SessionStart, SessionTriple, WrappedKey,
+    self, EarlierPart, Head, HeadError, OpenLog, Residence, SessionStart, SessionTriple, WrappedKey,
 };
 use crate::idindex::{self, OpenIds};
 use crate::keys::{self, random_id, Cipher, DataKey, DeploymentKey};
@@ -714,6 +714,7 @@ impl<B: SessionBackend> Session<B> {
             appends_in_conversation: appends_in_conversation.then_some(true),
             cipher,
             start,
+            earlier: None,
         };
         Self::create_from_head(backend, addr, head, &key, log).await
     }
@@ -727,6 +728,8 @@ impl<B: SessionBackend> Session<B> {
         key: &DataKey,
         log: Id128,
     ) -> Result<Self, SessionError> {
+        head.check_beginning()
+            .map_err(|error| SessionError::Head(HeadError::Decode(error)))?;
         // The state root names the feature before any head that needs it exists, so a rollback
         // can't place a build that would refuse the session.
         if head.start.is_some() {
@@ -1477,6 +1480,24 @@ impl<B: SessionBackend> Session<B> {
     /// a session from any other constructor, which starts at message 1 with no earlier part.
     pub fn session_start(&self) -> Option<SessionStart> {
         self.head.start
+    }
+
+    /// The number of the session's first message in the chat: 1 unless the session begins later.
+    /// Message numbers count the chat's messages, so the session holds
+    /// `newest - first_ordinal() + 1` of them, not `newest`.
+    pub fn first_ordinal(&self) -> u64 {
+        self.head.first_ordinal()
+    }
+
+    /// The highest part number any message before the session's first took, or 0.
+    pub fn tag_before(&self) -> u64 {
+        self.head.tag_before()
+    }
+
+    /// The sealed parts holding the chat's messages before the session's first, oldest first.
+    /// Empty for a session that starts its chat, and for an archive whose maker didn't say.
+    pub fn earlier(&self) -> &[EarlierPart] {
+        self.head.earlier()
     }
 
     /// The hashed storage address, suitable for diagnostics without exposing the project root,

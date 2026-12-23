@@ -347,7 +347,7 @@ mod tests {
                 notice: None,
             })
             .collect();
-        EnrollmentOverlay::new(Arc::new(EnrolledEntries { entries })).unwrap()
+        EnrollmentOverlay::new(Arc::new(EnrolledEntries { entries }), 1).unwrap()
     }
 
     /// The rules a refresh adding a compaction provider is checked against, in order: a window

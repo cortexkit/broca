@@ -759,7 +759,7 @@ pub(super) fn decode_checkpoint(head: &Head, body: &[u8]) -> Result<Checkpoint, 
 /// the messages before an archive's first one took.
 pub(super) fn starting_operations(head: &Head) -> Operations {
     Operations {
-        tag_high_water: head.start.map_or(0, |start| start.tag_before),
+        tag_high_water: head.tag_before(),
         native_run: head.start.map(|_| false),
         ..Operations::default()
     }
@@ -781,6 +781,7 @@ pub(super) fn session_facts(head: &Head, placed: bool, operations: &Operations) 
     SessionFacts {
         archive: head.start.is_some() || sealed_an_import,
         imported_displays: head.takes_imported_displays(),
+        messages_before: head.first_ordinal() - 1,
     }
 }
 
