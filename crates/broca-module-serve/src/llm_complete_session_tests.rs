@@ -580,7 +580,8 @@ async fn llm_complete_approved_before_a_restart_runs_once_the_key_loads() {
     let answer: serde_json::Value = serde_json::from_str(&settled.body).unwrap();
     assert_eq!(answer["text"], "done");
     assert_eq!(http.requests.lock().unwrap().len(), 1);
-    drop((tools, held, records));
+    // Windows removes no folder with an open database in it, and this is the last holder of one.
+    drop((tools, held, records, grants));
     restarted.close().await;
     broca_test_support::remove_rig_dir(root);
 }
