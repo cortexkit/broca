@@ -260,6 +260,32 @@ async fn a_package_above_the_limit_is_refused_before_it_is_whole() {
     assert!((1..=MAX_BYTES).contains(&most), "{most}");
 }
 
+/// The first line is written last, so it can take a package over the limit that its messages
+/// still met.
+#[test]
+fn the_first_line_counts_towards_the_limit() {
+    let mut package = held("a.1", MAX_BYTES - 1).package;
+    let package = Arc::get_mut(&mut package).unwrap();
+    let model = Model::new(String::new(), String::new());
+    let source = Source::new("this-runner".into(), HARNESS.into(), "chat".into(), model);
+    let refused = package.finish(source, 1, &order(Vec::new()), None);
+    assert!(matches!(refused, Err(BuildError::TooLarge)), "{refused:?}");
+}
+
+/// Without a message and without sealed parts there is nothing that the package could go through.
+/// The registry finds no newest message in such a chat and asks for no package, so only a direct
+/// caller meets this.
+#[tokio::test]
+async fn an_empty_chat_makes_no_package() {
+    let (addr, triple, deployment) = key();
+    let session = Session::create(MemoryBackend::default(), addr, triple, &deployment, false)
+        .await
+        .unwrap();
+    let parts = MemoryParts::default();
+    let refused = build(&session, &parts, &order(Vec::new()), &|_| ()).await;
+    assert!(matches!(refused, Err(BuildError::Empty)), "{refused:?}");
+}
+
 fn held(package_id: &str, bytes: usize) -> Held {
     let package = Package {
         header: Vec::new(),

@@ -5,10 +5,13 @@ use super::*;
 use crate::harness_move::{AbortRequest, MoveAnswer, MoveCaller, MoveRequest};
 use crate::move_package::tests::decoded;
 use crate::registry::exporting::{PackageError, Page};
+use crate::store_import::{RecordExportCommand, StoreCommand, StoreOutcome};
+use broca_protocol::content::{ToolOutput, ToolOutputPart};
 use broca_session_store::codec::hex;
-use broca_session_store::record::HarnessThawed;
-use broca_session_store::session::NewInputMedia;
-use cortexkit_role_llm_runner::harness_move::{Entry, Part};
+use broca_session_store::record::{HarnessPackage, HarnessThawed};
+use broca_session_store::session::{NewInputMedia, NewMedia};
+use broca_session_store::synthetic::{Runs, Shape};
+use cortexkit_role_llm_runner::harness_move::{Attachment, Entry, Part, ResultPart};
 use cortexkit_role_llm_runner::sealed::{ExportAnswer, ExportRequest};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -145,6 +148,48 @@ impl Rig {
         (header, entries)
     }
 
+    /// The whole file that the package calls `media_ref`, as its reader gets it.
+    async fn file(&self, answer: &ExportAnswer, media_ref: &str) -> Result<Vec<u8>, PackageError> {
+        let (reader, scope) = (module(READER), SendScope::Internal);
+        let id = &answer.package_id;
+        let mut bytes = Vec::new();
+        let mut offset = Some(0);
+        while let Some(at) = offset {
+            let page = self
+                .registry
+                .media_page(Some(&reader), &scope, id, media_ref, at, 9_000)
+                .await?;
+            bytes.extend(page.bytes);
+            offset = page.next_offset;
+        }
+        Ok(bytes)
+    }
+
+    async fn command(&self, key: &BindIdentity, command: StoreCommand) -> StoreOutcome {
+        let outcome = self.registry.route_store_command(key, command).await;
+        outcome.unwrap()
+    }
+
+    /// Opens the session's actor, which writes the head, with a command that changes nothing.
+    async fn opened(&self, key: &BindIdentity) {
+        let command = StoreCommand::ReleasePackage("0123456789abcdef.unknown".into());
+        let outcome = self.command(key, command).await;
+        assert!(
+            matches!(outcome, StoreOutcome::PackageReleased),
+            "{outcome:?}"
+        );
+        assert_eq!(self.registry.slot_state(key), Some("open"));
+    }
+
+    /// Exports the session `key` while its files can't be written. Its actor goes away, although
+    /// it would stay open for a long time.
+    async fn export_fails(&self, key: &BindIdentity) {
+        let refused = self.export_as(key, Some(&owner()), &request("k")).await;
+        assert_eq!(refused.unwrap_err().code(), "transient");
+        assert_eq!(self.in_memory(), 0, "nobody was told this package's id");
+        self.closed(key).await;
+    }
+
     /// Waits until no actor holds the session `key`, so that a test can write it.
     async fn closed(&self, key: &BindIdentity) {
         broca_test_support::wait_until("the session's actor closes", || async {
@@ -221,12 +266,137 @@ async fn an_export_answers_what_its_pages_hold_and_the_same_key_answers_the_same
     assert_ne!(again.package_id, first.package_id);
     assert_eq!(rig.package(&again).await.1, entries);
     assert_eq!(rig.package(&first).await.1, entries);
-    let mut other = request("k");
-    other.reader = "somebody-else".into();
-    assert_eq!(
-        rig.export_as(&one, Some(&owner()), &other).await,
-        Err(PackageError::KeyReused)
-    );
+}
+
+/// A coordinator that repeats a key with other parameters would take the first package for the one
+/// it asked for now.
+#[tokio::test]
+async fn a_key_that_made_an_export_is_refused_with_other_parameters() {
+    let rig = brief("export-key").await;
+    let (closed, short) = (rig.key("closed"), rig.key("short"));
+    seed(&rig, &closed).await;
+    let mut records = vec![started("r1", None)];
+    records.extend((1..=2).flat_map(|ordinal| user_message(ordinal, ordinal - 1)));
+    records.extend([store_end("r1", ENDED_MS), store_billed("r1"), freeze()]);
+    rig.seed_in(CLASS, &short, &records, false).await;
+    let mut whole = request("k");
+    (whole.sealed, whole.through_mid) = (false, "m2".into());
+    for (key, request) in [(&closed, request("k")), (&short, whole)] {
+        let answer = rig.export_as(key, Some(&owner()), &request).await.unwrap();
+        rig.closed(key).await;
+        let files = rig.files();
+        let changes: [fn(&mut ExportRequest); 3] = [
+            |request| request.reader = "somebody-else".into(),
+            |request| request.through_mid = "m1".into(),
+            |request| request.sealed = !request.sealed,
+        ];
+        for change in changes {
+            let mut other = request.clone();
+            change(&mut other);
+            let refused = rig.export_as(key, Some(&owner()), &other).await;
+            assert_eq!(refused, Err(PackageError::KeyReused), "{other:?}");
+        }
+        assert_eq!(rig.files(), files);
+        let again = rig.export_as(key, Some(&owner()), &request).await;
+        assert_eq!(again.unwrap(), answer);
+    }
+}
+
+/// The actor looks again before it records an export: the session was read, and its package made,
+/// while others could still change it.
+#[tokio::test]
+async fn an_export_that_came_too_late_is_not_recorded() {
+    let rig = Rig::new("export-late", Duration::from_secs(600)).await;
+    let (chat, live, paused) = (rig.key("chat"), rig.key("live"), rig.key("paused"));
+    seed(&rig, &chat).await;
+    seed_chat(&rig, &live, &[]).await;
+    let mut records = vec![started("r1", None)];
+    records.extend(user_message(1, 0));
+    records.push(store_paused_for("r1", ENDED_MS, PauseReason::AuthRequired));
+    records.push(freeze());
+    rig.seed_in(CLASS, &paused, &records, false).await;
+    let first = rig.export(&chat, "k").await;
+    let command = |move_id: &str, request_key: &str| RecordExportCommand {
+        move_id: move_id.into(),
+        package_id: "0123456789abcdef.late".into(),
+        receipt: HarnessPackage {
+            request_key: request_key.into(),
+            reader: READER.into(),
+            through_mid: "m4".into(),
+            after: 3,
+            bytes: 1,
+            sha256: "0a".repeat(32),
+            entries: 1,
+            media: 0,
+            media_bytes: 0,
+            created_at_ms: 1,
+        },
+    };
+    let record = |command| StoreCommand::RecordExport(Box::new(command));
+    for (key, late, reason) in [
+        (&chat, command("move-two", "k2"), "another move froze it"),
+        (&live, command(MOVE, "k2"), "nothing froze it"),
+        // It waits for a sign-in, so its run can still go on.
+        (&paused, command(MOVE, "k2"), "a run isn't finished"),
+    ] {
+        rig.opened(key).await;
+        let files = rig.session_files(key);
+        let outcome = rig.command(key, record(late)).await;
+        assert!(
+            matches!(outcome, StoreOutcome::NotFrozen),
+            "{reason}: {outcome:?}"
+        );
+        assert_eq!(rig.session_files(key), files, "{reason}");
+    }
+    let files = rig.session_files(&chat);
+    let outcome = rig.command(&chat, record(command(MOVE, "k"))).await;
+    let StoreOutcome::Exported(export) = outcome else {
+        panic!("the key's own export is answered: {outcome:?}");
+    };
+    assert_eq!(export.package_id, first.package_id);
+    assert_eq!(rig.session_files(&chat), files);
+
+    // Nothing else stood in the way of these commands.
+    let outcome = rig.command(&chat, record(command(MOVE, "k2"))).await;
+    let StoreOutcome::Exported(export) = outcome else {
+        panic!("an export in time is recorded: {outcome:?}");
+    };
+    assert_eq!(export.package_id, "0123456789abcdef.late");
+    assert_ne!(rig.session_files(&chat), files);
+}
+
+/// The state root couldn't name the format of the receipt, so the log was never written. The next
+/// request opens the session again and finds it as stored.
+#[tokio::test]
+async fn an_export_whose_format_was_not_named_is_repeated() {
+    let rig = Rig::new("export-no-floor", Duration::from_secs(600)).await;
+    let key = rig.key("chat");
+    seed(&rig, &key).await;
+    rig.opened(&key).await;
+    // A folder where the list of formats belongs can't be written like a file.
+    let floor = rig.root.join("feature-floor");
+    let aside = rig.root.join("floor-aside");
+    std::fs::rename(&floor, &aside).unwrap();
+    std::fs::create_dir(&floor).unwrap();
+    rig.export_fails(&key).await;
+    std::fs::remove_dir(&floor).unwrap();
+    std::fs::rename(&aside, &floor).unwrap();
+    let answer = rig.export(&key, "k").await;
+    rig.package(&answer).await;
+}
+
+/// The disk filled up in the middle of the receipt, so the log ends with half of one.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn an_export_whose_receipt_was_cut_off_is_repeated() {
+    let rig = Rig::new("export-full-disk", Duration::from_secs(600)).await;
+    let key = rig.key("chat");
+    seed(&rig, &key).await;
+    rig.opened(&key).await;
+    broca_session_store::backend::fill_disk_for_next_append_for_test();
+    rig.export_fails(&key).await;
+    let answer = rig.export(&key, "k").await;
+    rig.package(&answer).await;
 }
 
 #[tokio::test]
@@ -278,6 +448,93 @@ async fn a_file_is_served_by_pages_and_only_if_the_package_names_it() {
         }
     }
     assert_eq!(rig.files(), files, "a page writes nothing");
+}
+
+/// The package has two places for a tool result's files: beside its text, or, when the text goes
+/// on after a file, among its parts. The reader gets the bytes of both.
+#[tokio::test]
+async fn the_files_of_tool_results_are_served_wherever_the_result_shows_them() {
+    let rig = brief("export-tool-files").await;
+    let key = rig.key("chat");
+    let mut runs = Runs::new(&Shape::production(0), 0);
+    let mut batches = runs.start("r1");
+    batches.extend(runs.tool_step("r1", 1, 2));
+    batches.extend(runs.finish("r1", 2));
+    batches.push(vec![store_billed("r1"), freeze()]);
+    let Record::RunStart(start) = &mut batches[0][0] else {
+        unreachable!("a run begins with its start");
+    };
+    start.principal = Some(serde_json::to_value(owner()).unwrap());
+
+    let files = [picture(), [picture(), b"another".to_vec()].concat()];
+    let mut unplaced = files.iter();
+    let backend = LocalBackend::for_state_root(CLASS.store_root(&rig.root), &rig.root);
+    let mut session = Session::create(&backend, addr(&key), triple(&key), &deployment(), false)
+        .await
+        .unwrap();
+    for mut batch in batches {
+        let mut media = Vec::new();
+        for (at, record) in batch.iter_mut().enumerate() {
+            let Record::ToolReply(reply) = record else {
+                continue;
+            };
+            let bytes = unplaced.next().unwrap();
+            let file = broca_core::media_validation::validate_media(bytes, "application/pdf");
+            let words = |text: &str| ToolOutputPart::Text { text: text.into() };
+            let mut parts = vec![
+                words("Here it is."),
+                ToolOutputPart::Media {
+                    media: file.unwrap(),
+                },
+            ];
+            if unplaced.len() == 0 {
+                parts.push(words("Is that the one?"));
+            }
+            reply.result.output = ToolOutput::Parts { parts };
+            media.push(NewMedia {
+                record: at,
+                part: 1,
+                bytes: bytes.clone(),
+            });
+        }
+        session.append_media(&batch, media, true).await.unwrap();
+    }
+    session.close().await.unwrap();
+    assert_eq!(unplaced.len(), 0);
+
+    let mut whole = request("k");
+    (whole.sealed, whole.through_mid) = (false, "m-syn-00000004".into());
+    let answer = rig.export_as(&key, Some(&owner()), &whole).await.unwrap();
+    let bytes: usize = files.iter().map(Vec::len).sum();
+    assert_eq!(
+        (answer.media.count, answer.media.bytes),
+        (2, bytes as u64),
+        "{answer:?}"
+    );
+    let (_, entries) = rig.package(&answer).await;
+    let parts = entries.iter().flat_map(|entry| &entry.parts);
+    let tools = parts.filter_map(|part| match part {
+        Part::Tool(tool) => Some(tool),
+        _ => None,
+    });
+    let tools: Vec<_> = tools.collect();
+    let [beside, among] = &tools[..] else {
+        panic!("{tools:?}");
+    };
+    let Some([Attachment::File(beside)]) = beside.attachments.as_deref() else {
+        panic!("{beside:?}");
+    };
+    let Some([ResultPart::Text(_), ResultPart::File(among), ResultPart::Text(_)]) =
+        among.output_parts.as_deref()
+    else {
+        panic!("{among:?}");
+    };
+    for (media_ref, bytes) in [&beside.media_ref, &among.media_ref]
+        .into_iter()
+        .zip(&files)
+    {
+        assert_eq!(rig.file(&answer, media_ref).await.as_ref(), Ok(bytes));
+    }
 }
 
 /// A file is read whole, and one at a time in the whole module, so that readers of many files
@@ -413,12 +670,16 @@ async fn only_the_owner_exports_and_only_the_reader_and_the_owner_read() {
 async fn an_export_is_refused_with_its_reason_and_writes_nothing() {
     let rig = brief("export-refused").await;
     let me = owner();
-    let (frozen, live, short, paused) = (
+    let (frozen, live, short, paused, empty) = (
         rig.key("frozen"),
         rig.key("live"),
         rig.key("short"),
         rig.key("paused"),
+        rig.key("empty"),
     );
+    let mut records = finished(None);
+    records.push(freeze());
+    rig.seed_in(CLASS, &empty, &records, false).await;
     seed_chat(&rig, &frozen, &[freeze()]).await;
     seed_chat(&rig, &live, &[]).await;
     let mut records = vec![started("r1", None)];
@@ -467,6 +728,13 @@ async fn an_export_is_refused_with_its_reason_and_writes_nothing() {
             with(&|request| request.sealed = false),
             "sealed_history_required",
             None,
+        ),
+        // A run ended without a message, so nothing could be handed over.
+        (
+            &empty,
+            with(&|request| request.sealed = false),
+            "harness_move_unsupported",
+            Some(json!({"harness": "broca"})),
         ),
         // Nothing of it is sealed, so there are no parts to leave behind.
         (
@@ -653,13 +921,27 @@ async fn a_package_is_served_for_a_day() {
     const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
     at(ENDED_MS);
     let answer = rig.export(&key, "k").await;
+    let id = &answer.package_id;
+    rig.closed(&key).await;
+    let packages = rig.registry.packages();
+    let kept = || packages.get(&addr(&key).0, id);
     at(ENDED_MS + DAY_MS - 1);
-    rig.page(&answer.package_id).await.unwrap();
+    rig.page(id).await.unwrap();
+    // The next page needs no look at the session, so this package's age is all that ends it.
+    assert!(kept().unwrap().seen_at.is_some());
     at(ENDED_MS + DAY_MS);
-    assert_eq!(rig.page(&answer.package_id).await, Err(PackageError::Gone));
-    assert_eq!(rig.in_memory(), 0);
+    assert_eq!(rig.page(id).await, Err(PackageError::Gone));
+    assert!(kept().is_none());
+    // Now it would have to be made again, which the unchanged session still allows.
+    assert_eq!(rig.page(id).await, Err(PackageError::Gone));
+    at(ENDED_MS + DAY_MS - 1);
+    rig.page(id).await.unwrap();
+    at(ENDED_MS + DAY_MS);
+    packages.forget(&addr(&key).0, None);
+    assert_eq!(rig.page(id).await, Err(PackageError::Gone));
+    assert!(kept().is_none());
     assert_eq!(rig.export(&key, "k").await, answer);
-    assert_eq!(rig.page(&answer.package_id).await, Err(PackageError::Gone));
+    assert_eq!(rig.page(id).await, Err(PackageError::Gone));
     let again = rig.export(&key, "k2").await;
     rig.package(&again).await;
 }
