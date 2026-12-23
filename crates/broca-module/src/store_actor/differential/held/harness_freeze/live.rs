@@ -35,7 +35,13 @@ async fn view(side: &Side) -> Vec<Record> {
     let runtime = side.registry.store_runtime().unwrap();
     let view = runtime.current_view(&side.key).await.unwrap().unwrap();
     let records = view.records_from(0).await.unwrap();
-    records.into_iter().map(|(_, record)| record).collect()
+    // An idle chat closes after a moment, and the next question opens it again. That leaves a
+    // record of its own, which says nothing about the run.
+    records
+        .into_iter()
+        .map(|(_, record)| record)
+        .filter(|record| !matches!(record, Record::WriterOpened(_)))
+        .collect()
 }
 
 async fn parked() -> Side {
