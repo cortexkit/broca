@@ -189,6 +189,12 @@ fn each_member_is_accepted_and_comes_back_as_written() {
     ]});
     assert_eq!(on_prompt(framed.clone()).unwrap().parse(), framed);
     accepted.insert("host_frames".into());
+    let joined = json!({"joined_sends": [
+        {"part": 0, "start": 4, "end": 9, "sender": "one", "notice": true},
+        {"part": 2, "start": 0, "end": 4, "sender": "two"},
+    ]});
+    assert_eq!(on_prompt(joined.clone()).unwrap().parse(), joined);
+    accepted.insert("joined_sends".into());
     let names = json!({"file_names": [{"part": 0, "name": "é".repeat(511) + "ab"}, {"part": 2, "name": "b"}]});
     assert_eq!(on_files(names.clone()).unwrap().parse(), names);
     accepted.insert("file_names".into());
@@ -308,6 +314,13 @@ fn each_member_refuses_what_it_does_not_take() {
             BadValue,
         ),
         (json!({"left_out": [1]}), LeftOut, None, Some(1), WrongBlock),
+        (
+            json!({"joined_sends": []}),
+            JoinedSends,
+            None,
+            None,
+            WrongRole,
+        ),
         (
             json!({"part_numbers": [null, 1]}),
             PartNumbers,
@@ -763,6 +776,266 @@ fn a_left_out_block_is_unsigned_reasoning_that_nothing_else_names() {
     let only = json!({"left_out": [0]});
     for role in [Role::User, Role::System, Role::Tool] {
         assert_eq!(checked(role, &only), of(None, WrongRole), "{role:?}");
+    }
+}
+
+/// A message that holds the words of several sends, in a text and in a framed one, with a picture
+/// between them.
+fn joined_message() -> Message {
+    let blocks = vec![
+        text("Größe?\n\nAnd the colour."),
+        file("image/svg+xml"),
+        text("<é>words</é>"),
+        text(""),
+    ];
+    Message::new(Role::User, blocks)
+}
+
+/// The sends of [`joined_message`].
+fn joined() -> Value {
+    json!([
+        {"part": 0, "start": 0, "end": 8, "sender": "app", "send_id": "send 1",
+            "client_message_id": "Ab_9-z", "notice": true,
+            "speaks_for": {"agent_id": "agent one", "name": "Ada L."}},
+        {"part": 0, "start": 10, "end": 25, "sender": "app"},
+        {"part": 2, "start": 4, "end": 9, "sender": "other app"},
+    ])
+}
+
+/// Each rule about the sends of a joined message refuses a list that breaks only that rule. The
+/// lists that `Ok` stands beside break none.
+#[test]
+fn a_joined_send_has_a_range_of_its_own_and_the_marks_of_a_message() {
+    use Problem::*;
+    type Change = fn(&mut Value);
+    type Refused = (Option<&'static str>, Option<usize>, Problem);
+    let long = |bytes: usize| "a".repeat(bytes);
+    let frame = json!([{"part": 2, "code": "mid_turn", "head_bytes": 4, "tail_bytes": 5}]);
+    let checked = |sends: Value, frames: Option<&Value>, role| {
+        let mut value = json!({"joined_sends": sends});
+        if let Some(frames) = frames {
+            value["host_frames"] = frames.clone();
+        }
+        let message = Message::new(role, joined_message().content);
+        check(&value.to_string(), &message, None, &[]).map(drop)
+    };
+    let changes: Vec<(Change, Result<(), Refused>)> = vec![
+        (|_| {}, Ok(())),
+        (|all| *all = json!([]), Err((None, None, Empty))),
+        (|all| *all = json!([all[0]]), Err((None, None, TooFew))),
+        (
+            |all| *all = json!({"0": all[0]}),
+            Err((None, None, BadValue)),
+        ),
+        (
+            |all| all[0]["x"] = json!(1),
+            Err((None, None, UnknownMember)),
+        ),
+        (
+            |all| all[0]["part"] = json!("0"),
+            Err((Some("part"), None, BadValue)),
+        ),
+        (
+            |all| all[2]["part"] = json!(4),
+            Err((None, Some(4), NoSuchBlock)),
+        ),
+        (
+            |all| all[2]["part"] = json!(1),
+            Err((None, Some(1), WrongBlock)),
+        ),
+        // The ranges: one byte too far, inside a character, and empty.
+        (
+            |all| all[1]["end"] = json!(26),
+            Err((None, Some(0), Contradiction)),
+        ),
+        (
+            |all| all[0]["start"] = json!(3),
+            Err((None, Some(0), Contradiction)),
+        ),
+        (
+            |all| all[0]["end"] = json!(3),
+            Err((None, Some(0), Contradiction)),
+        ),
+        (
+            |all| all[0]["end"] = json!(0),
+            Err((Some("end"), Some(0), BadValue)),
+        ),
+        (
+            |all| all[1]["start"] = json!(25),
+            Err((Some("end"), Some(0), BadValue)),
+        ),
+        (
+            |all| all[1]["start"] = json!(26),
+            Err((Some("end"), Some(0), BadValue)),
+        ),
+        (
+            |all| all[0]["start"] = json!(-1),
+            Err((Some("start"), Some(0), BadValue)),
+        ),
+        (
+            |all| drop(all[0].as_object_mut().unwrap().remove("start")),
+            Err((Some("start"), Some(0), MissingMember)),
+        ),
+        (
+            |all| drop(all[0].as_object_mut().unwrap().remove("end")),
+            Err((Some("end"), Some(0), MissingMember)),
+        ),
+        // Their order. Two ranges may touch.
+        (|all| all[1]["start"] = json!(8), Ok(())),
+        (
+            |all| all[1]["start"] = json!(7),
+            Err((None, Some(0), Overlap)),
+        ),
+        (
+            |all| all[1]["start"] = json!(0),
+            Err((None, Some(0), Overlap)),
+        ),
+        (
+            |all| all.as_array_mut().unwrap().swap(0, 1),
+            Err((None, Some(0), NotAscending)),
+        ),
+        (
+            |all| all.as_array_mut().unwrap().swap(1, 2),
+            Err((None, Some(0), NotAscending)),
+        ),
+        // What it says of the sender.
+        (
+            |all| drop(all[1].as_object_mut().unwrap().remove("sender")),
+            Err((Some("sender"), Some(0), MissingMember)),
+        ),
+        (
+            |all| all[1]["sender"] = json!(""),
+            Err((Some("sender"), Some(0), BadValue)),
+        ),
+        (
+            |all| all[0]["send_id"] = json!(""),
+            Err((Some("send_id"), Some(0), BadValue)),
+        ),
+        (
+            |all| all[0]["client_message_id"] = json!(""),
+            Err((Some("client_message_id"), Some(0), BadValue)),
+        ),
+        (
+            |all| all[0]["client_message_id"] = json!("a b"),
+            Err((Some("client_message_id"), Some(0), BadValue)),
+        ),
+        (
+            |all| all[0]["notice"] = json!(false),
+            Err((Some("notice"), Some(0), BadValue)),
+        ),
+        (
+            |all| all[0]["speaks_for"] = json!("Ada"),
+            Err((Some("speaks_for"), Some(0), BadValue)),
+        ),
+        (
+            |all| all[0]["speaks_for"] = json!({"name": "Ada"}),
+            Err((Some("agent_id"), Some(0), MissingMember)),
+        ),
+        (
+            |all| all[0]["speaks_for"]["x"] = json!(1),
+            Err((Some("speaks_for"), Some(0), UnknownMember)),
+        ),
+        (
+            |all| all[0]["speaks_for"]["agent_id"] = json!("é"),
+            Err((Some("agent_id"), Some(0), BadValue)),
+        ),
+        (
+            |all| all[0]["speaks_for"]["name"] = json!(""),
+            Err((Some("name"), Some(0), BadValue)),
+        ),
+    ];
+    let refused =
+        |(field, block, problem): Refused| Err(refusal(Member::JoinedSends, field, block, problem));
+    for (nth, (change, expected)) in changes.into_iter().enumerate() {
+        let mut sends = joined();
+        change(&mut sends);
+        let expected = expected.or_else(refused);
+        assert_eq!(
+            checked(sends.clone(), None, Role::User),
+            expected,
+            "{nth}: {sends}"
+        );
+    }
+    for (member, bytes) in [("client_message_id", 64), ("agent_id", 128), ("name", 64)] {
+        for (bytes, takes) in [(bytes, true), (bytes + 1, false)] {
+            let mut sends = joined();
+            if member == "client_message_id" {
+                sends[0][member] = json!(long(bytes));
+            } else {
+                sends[0]["speaks_for"][member] = json!(long(bytes));
+            }
+            let refused = refused((Some(member), Some(0), BadValue));
+            let expected = if takes { Ok(()) } else { refused };
+            assert_eq!(checked(sends, None, Role::User), expected, "{member}");
+        }
+    }
+    for role in [Role::Assistant, Role::System, Role::Tool] {
+        assert_eq!(
+            checked(joined(), None, role),
+            refused((None, None, WrongRole)),
+            "{role:?}"
+        );
+    }
+
+    // The words in a frame are one send, all of them.
+    assert_eq!(checked(joined(), Some(&frame), Role::User), Ok(()));
+    let changes: [Change; 4] = [
+        |all| all[2]["start"] = json!(5),
+        |all| all[2]["end"] = json!(8),
+        |all| drop(all.as_array_mut().unwrap().pop()),
+        |all| {
+            let mut second = all[2].clone();
+            second["start"] = json!(9);
+            second["end"] = json!(10);
+            all.as_array_mut().unwrap().push(second);
+        },
+    ];
+    for change in changes {
+        let mut sends = joined();
+        change(&mut sends);
+        assert_eq!(checked(sends.clone(), None, Role::User), Ok(()), "{sends}");
+        let expected = refused((None, Some(2), Contradiction));
+        assert_eq!(
+            checked(sends.clone(), Some(&frame), Role::User),
+            expected,
+            "{sends}"
+        );
+    }
+}
+
+#[test]
+fn the_words_of_a_joined_send_are_those_of_its_range() {
+    let message = joined_message();
+    let display = json!({"joined_sends": joined()});
+    let display = check(&display.to_string(), &message, None, &[]).unwrap();
+    assert!(needs_second_version(&display));
+    let change = crate::codec::Id128([0; 16]);
+    let record = crate::record::Record::ChangeAborted(crate::record::ChangeAborted { change });
+    let mut facts = crate::placement::entry_facts(&record, 1, "m".into(), None, 0, false);
+    assert_eq!(joined_sends(&facts), []);
+    facts.imported_display = Some(Box::new(display));
+    let sends = joined_sends(&facts);
+    let said: Vec<_> = sends
+        .iter()
+        .map(|send| {
+            let id = send.client_message_id.as_deref();
+            (send.sender.as_str(), id, send.words_in(&message))
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("app", Some("Ab_9-z"), Some("Größe?")),
+            ("app", None, Some("And the colour.")),
+            ("other app", None, Some("words")),
+        ]
+    );
+    for other in [
+        json!({"omitted": [0]}),
+        json!({"file_names": [{"part": 1, "name": "joined_sends"}]}),
+    ] {
+        let display = check(&other.to_string(), &message, None, &[]).unwrap();
+        assert!(!needs_second_version(&display), "{other}");
     }
 }
 

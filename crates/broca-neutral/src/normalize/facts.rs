@@ -41,6 +41,7 @@ pub(super) fn normalize(
     part_keys(ordinal, facts, ids)?;
     part_orders(ordinal, facts, ids)?;
     host_frames(ordinal, facts, ids)?;
+    joined_sends(ordinal, facts, ids)?;
     notices(ordinal, facts, ids)?;
     tools(ordinal, facts, &entry.parts, unstored)
 }
@@ -255,6 +256,20 @@ fn host_frames(ordinal: u64, facts: &mut Facts, ids: &Ids) -> Result<(), Convert
     }
     if has_marks || !marks.is_empty() {
         facts.insert("host_parts".into(), Value::Array(marks));
+    }
+    Ok(())
+}
+
+/// The list of the sends that one message holds names their parts. The ranges count bytes of the
+/// parts' texts, and no text is changed on the way into a row.
+fn joined_sends(ordinal: u64, facts: &mut Facts, ids: &Ids) -> Result<(), ConvertError> {
+    let Some(sends) = facts.get_mut("joined_sends") else {
+        return Ok(());
+    };
+    let refuse = || unsupported(ordinal, "invalid joined_sends fact");
+    for send in sends.as_array_mut().ok_or_else(refuse)? {
+        let new = ids.get(ordinal, &named(send).ok_or_else(refuse)?)?;
+        send["part"] = json!(new.parse::<u64>().expect("a new id is a position"));
     }
     Ok(())
 }

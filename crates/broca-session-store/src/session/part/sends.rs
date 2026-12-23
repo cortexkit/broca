@@ -7,6 +7,7 @@ use super::reader::Reader;
 use super::{PageDirection, SentMessage};
 use crate::backend::SessionBackend;
 use crate::idindex::{self, IdKind};
+use crate::imported_display::joined_sends;
 use crate::record::Record;
 use crate::session::{SessionError, StoredEntry};
 
@@ -74,7 +75,13 @@ impl<B: SessionBackend> Reader<'_, '_, B> {
             .await?;
         Ok(entries.into_iter().find(|entry| {
             let facts = entry.state.facts.as_ref();
-            facts.is_some_and(|facts| facts.client_message_id.as_deref() == Some(client_message_id))
+            // A message can hold several sends, and names only one of them itself.
+            facts.is_some_and(|facts| {
+                facts.client_message_id.as_deref() == Some(client_message_id)
+                    || joined_sends(facts)
+                        .iter()
+                        .any(|send| send.client_message_id.as_deref() == Some(client_message_id))
+            })
         }))
     }
 

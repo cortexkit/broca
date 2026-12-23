@@ -115,7 +115,12 @@ fn displayed(label: &str, first: u64) -> (Import, Vec<Value>) {
                 {"part": 3, "indeterminate": true, "unanswered": "gone_quiet"},
             ],
         }),
-        json!({"runner_entry": {"code": "host_stopped"}, "listed": false}),
+        json!({
+            "runner_entry": {"code": "host_stopped"},
+            "listed": false,
+            "joined_sends": [{"part": 0, "start": 0, "end": 7, "sender": "someone"},
+                {"part": 1, "start": 3, "end": 13, "sender": "somebody else"}],
+        }),
         json!({"numbers_unknown": true}),
     ];
     let mut rows = 0;

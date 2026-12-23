@@ -180,6 +180,34 @@ impl Import {
     }
 }
 
+/// [`import`], whose first message holds two sends of one app. The message's own ids are those of
+/// the first.
+pub(super) fn joined(label: &str, first: u64) -> Import {
+    let mut import = import(label, first);
+    // The result is a short one, so that all four messages are sealed in one block.
+    let changes = [
+        (0, text("first words\n\nsecond words")),
+        (2, result("c1", "short")),
+    ];
+    for (at, content) in changes {
+        let Record::Input(input) = &mut import.records[1 + 2 * at] else {
+            panic!("each message of an import is followed by its facts");
+        };
+        let message = std::sync::Arc::make_mut(&mut input.message);
+        message.content[0] = content;
+        import.messages[at] = message.clone();
+    }
+    let facts = import.facts(0);
+    facts.sender = Some("app".into());
+    facts.client_message_id = Some("app-1".into());
+    let display = serde_json::json!({"joined_sends": [
+        {"part": 0, "start": 0, "end": 11, "sender": "app", "client_message_id": "app-1"},
+        {"part": 0, "start": 13, "end": 25, "sender": "app", "client_message_id": "app-2"},
+    ]});
+    facts.imported_display = Some(Box::new(broca_protocol::json::Json::from_value(&display)));
+    import
+}
+
 /// Appends `import` with `ids` as the session's id map.
 pub(super) async fn write(
     session: &mut Session<&MemoryBackend>,

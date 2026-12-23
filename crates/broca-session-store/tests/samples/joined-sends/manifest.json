@@ -1,0 +1,254 @@
+{
+  "archives": [
+    {
+      "address": "69788796a5b4c3d2",
+      "deployment_key": {
+        "id": 6,
+        "secret": "0606060606060606060606060606060606060606060606060606060606060606"
+      },
+      "encrypted": false,
+      "part": {
+        "first": 901,
+        "incarnation": "32eba5fbbb5707b49c91c665699b8ddd",
+        "locator": "p1.69788796a5b4c3d2.5a5d2975145e53a275fb2406aa2ac1e0527eb357f29c986e4346fa009ae20b50",
+        "position": "s1.9",
+        "tag_before": 40,
+        "through": {
+          "mid": "sample/903",
+          "ordinal": 903,
+          "tag_checkpoint": 44
+        }
+      },
+      "rows": [
+        {
+          "blocks": [
+            {
+              "text": "Größer, bitte.\n\nAnd the lamp?\n\nIt's late.",
+              "type": "text"
+            }
+          ],
+          "entry_facts": {
+            "clean_reply": false,
+            "client_message_id": "client-901",
+            "created_at_ms": 1700000000001,
+            "delivery_mode": null,
+            "delivery_tool_call_id": null,
+            "generated_under": null,
+            "imported_display": {
+              "joined_sends": [
+                {
+                  "client_message_id": "client-901",
+                  "end": 16,
+                  "part": 0,
+                  "send_id": "send-1",
+                  "sender": "sample-sender",
+                  "start": 0
+                },
+                {
+                  "client_message_id": "client-901b",
+                  "end": 31,
+                  "part": 0,
+                  "send_id": "send-2",
+                  "sender": "sample-sender",
+                  "start": 18
+                },
+                {
+                  "end": 43,
+                  "notice": true,
+                  "part": 0,
+                  "sender": "another-sender",
+                  "speaks_for": {
+                    "agent_id": "sample-agent",
+                    "name": "Clock"
+                  },
+                  "start": 33
+                }
+              ]
+            },
+            "kept_notice": null,
+            "legacy_view_seq": null,
+            "marks": null,
+            "mid": "sample/901",
+            "named_speaker": null,
+            "native": false,
+            "no_display_facts": null,
+            "notice": null,
+            "notices": [],
+            "ordinal": 901,
+            "reasoning_summaries": [],
+            "render_tags": false,
+            "rich_ui": null,
+            "run_id": null,
+            "runner_tag_base": null,
+            "send_id": "send-1",
+            "sender": "sample-sender",
+            "tag_base": 40,
+            "usage": null,
+            "written_at_ms": 1700000000000
+          },
+          "media": [],
+          "mid": "sample/901",
+          "ordinal": 901,
+          "origin": null,
+          "role": "user",
+          "turn_facts": null
+        },
+        {
+          "blocks": [
+            {
+              "input": {
+                "of": "look"
+              },
+              "tool_call_id": "look",
+              "tool_name": "look",
+              "type": "tool_call"
+            }
+          ],
+          "entry_facts": {
+            "clean_reply": false,
+            "client_message_id": "client-902",
+            "created_at_ms": 1700000001001,
+            "delivery_mode": null,
+            "delivery_tool_call_id": null,
+            "generated_under": null,
+            "imported_display": {
+              "part_keys": [
+                "0"
+              ]
+            },
+            "kept_notice": null,
+            "legacy_view_seq": null,
+            "marks": null,
+            "mid": "sample/902",
+            "named_speaker": null,
+            "native": false,
+            "no_display_facts": null,
+            "notice": null,
+            "notices": [],
+            "ordinal": 902,
+            "reasoning_summaries": [],
+            "render_tags": false,
+            "rich_ui": null,
+            "run_id": null,
+            "runner_tag_base": null,
+            "send_id": null,
+            "sender": "sample-sender",
+            "tag_base": 41,
+            "usage": null,
+            "written_at_ms": 1700000001000
+          },
+          "media": [],
+          "mid": "sample/902",
+          "ordinal": 902,
+          "origin": {
+            "model_id": "sample-model",
+            "provider_module_id": "sample-provider"
+          },
+          "role": "assistant",
+          "turn_facts": {
+            "calls": [
+              {
+                "call_key": "look/1",
+                "carrier": "sample-runner",
+                "dispatched_at_ms": null,
+                "dispatched_to": null,
+                "finished_at_ms": null,
+                "schema_pin": null,
+                "tool_call_id": "look",
+                "unanswered": null
+              }
+            ],
+            "ordinal": 902
+          }
+        },
+        {
+          "blocks": [
+            {
+              "is_error": false,
+              "output": {
+                "kind": "text",
+                "text": "a lamp"
+              },
+              "tool_call_id": "look",
+              "type": "tool_result"
+            },
+            {
+              "text": "<w>Is it on?</w>",
+              "type": "text"
+            },
+            {
+              "text": "Never mind.",
+              "type": "text"
+            }
+          ],
+          "entry_facts": {
+            "clean_reply": false,
+            "client_message_id": "client-903",
+            "created_at_ms": 1700000002001,
+            "delivery_mode": null,
+            "delivery_tool_call_id": null,
+            "generated_under": null,
+            "imported_display": {
+              "host_frames": [
+                {
+                  "code": "mid_turn",
+                  "head_bytes": 3,
+                  "part": 1,
+                  "tail_bytes": 4
+                }
+              ],
+              "joined_sends": [
+                {
+                  "client_message_id": "client-903",
+                  "end": 12,
+                  "part": 1,
+                  "sender": "sample-sender",
+                  "start": 3
+                },
+                {
+                  "end": 11,
+                  "part": 2,
+                  "sender": "sample-sender",
+                  "start": 0
+                }
+              ]
+            },
+            "kept_notice": null,
+            "legacy_view_seq": null,
+            "marks": null,
+            "mid": "sample/903",
+            "named_speaker": null,
+            "native": false,
+            "no_display_facts": null,
+            "notice": null,
+            "notices": [],
+            "ordinal": 903,
+            "reasoning_summaries": [],
+            "render_tags": false,
+            "rich_ui": null,
+            "run_id": null,
+            "runner_tag_base": null,
+            "send_id": null,
+            "sender": "sample-sender",
+            "tag_base": 42,
+            "usage": null,
+            "written_at_ms": 1700000002000
+          },
+          "media": [],
+          "mid": "sample/903",
+          "ordinal": 903,
+          "origin": null,
+          "role": "user",
+          "turn_facts": null
+        }
+      ],
+      "store": "joined-sends",
+      "triple": {
+        "harness": "sample",
+        "project_root": "/sample/project",
+        "session": "sample-joined-sends"
+      }
+    }
+  ],
+  "format": "sealed-archive-sample/1"
+}

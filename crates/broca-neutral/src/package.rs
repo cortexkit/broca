@@ -52,11 +52,12 @@ use crate::{
 };
 
 /// The facts beside the entry that name a part by a number.
-const NUMBERED: [&str; 6] = [
+const NUMBERED: [&str; 7] = [
     "attribution",
     "file_names",
     "host_frame",
     "host_frames",
+    "joined_sends",
     "notices",
     "reasoning_summaries",
 ];

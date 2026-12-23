@@ -2,6 +2,7 @@
 
 mod beside_the_message;
 mod generated;
+mod joined_sends;
 mod left_out;
 mod own_rows;
 mod package;

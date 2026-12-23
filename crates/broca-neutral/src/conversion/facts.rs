@@ -27,12 +27,13 @@ use crate::{ConvertError, NeutralMessage};
 const WITH_THE_RESULT: &str = "tool_result";
 
 /// Members that keep their name and form.
-const AS_THEY_ARE: [Member; 7] = [
+const AS_THEY_ARE: [Member; 8] = [
     Member::CompletedAt,
     Member::PartKeys,
     Member::Run,
     Member::RunnerEntry,
     Member::HostFrames,
+    Member::JoinedSends,
     Member::PartOrders,
     Member::ModelFallback,
 ];

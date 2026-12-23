@@ -9,10 +9,10 @@
 //! cargo run -p broca-session-store --example sealed-archive -- check <folder>
 //! ```
 //!
-//! `write` stores three archives in `<folder>`, and `manifest.json` beside them, which says what a
-//! reader must find (see `sample/manifest.rs` for its form): a plain and an encrypted one, and
-//! `left-out`, whose replies show thinking that was never part of them. Only a library that knows
-//! `sealed-import/v2` opens the last one. `write <folder> <archive>` stores one of them alone. `check`
+//! `write` stores four archives in `<folder>`, and `manifest.json` beside them, which says what a
+//! reader must find (see `sample/manifest.rs` for its form): a plain and an encrypted one,
+//! `left-out`, whose replies show thinking that was never part of them, and `joined-sends`, whose
+//! messages hold several sends each. Only a library that knows `sealed-import/v2` opens the last two. `write <folder> <archive>` stores one of them alone. `check`
 //! reads the archives of any such folder, whoever wrote it, and compares every message with the
 //! manifest. It writes nothing. It ends with exit code 1 and the first difference it finds.
 //!

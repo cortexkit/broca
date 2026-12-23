@@ -67,7 +67,7 @@ fn a_written_sample_checks_out_and_checking_writes_nothing() {
     sample::write(&folder.0, None).unwrap();
     let before = files(&folder.0);
     let said = sample::check(&folder.0).unwrap();
-    assert_eq!(said, "3 archives with 25 messages are as the manifest says");
+    assert_eq!(said, "4 archives with 28 messages are as the manifest says");
     assert_eq!(files(&folder.0), before);
     // A second sample would mix with the first.
     assert!(sample::write(&folder.0, None).is_err());
@@ -82,7 +82,10 @@ fn the_sample_holds_every_form_an_archive_can_have() {
     let manifest = folder.manifest();
     let archives = manifest["archives"].as_array().unwrap();
     let encrypted: Vec<_> = archives.iter().map(|a| a["encrypted"].as_bool()).collect();
-    assert_eq!(encrypted, [Some(false), Some(true), Some(false)]);
+    assert_eq!(
+        encrypted,
+        [Some(false), Some(true), Some(false), Some(false)]
+    );
     for (archive, highest) in archives.iter().zip([70, 62]) {
         let part = &archive["part"];
         assert_eq!(
@@ -93,10 +96,9 @@ fn the_sample_holds_every_form_an_archive_can_have() {
 
         let rows = archive["rows"].as_array().unwrap();
         let used: BTreeSet<&str> = rows.iter().flat_map(members).collect();
-        // The one member that needs a later version of the format, and so an archive of its own.
-        let all = Member::ALL
-            .iter()
-            .filter(|member| **member != Member::LeftOut);
+        // The two that need a later version of the format, and so archives of their own.
+        let later = [Member::LeftOut, Member::JoinedSends];
+        let all = Member::ALL.iter().filter(|member| !later.contains(member));
         let all: BTreeSet<&str> = all.map(|member| member.as_str()).collect();
         assert_eq!(used, all);
         let has = |wanted: &dyn Fn(&Value) -> bool| rows.iter().any(wanted);
@@ -124,6 +126,21 @@ fn the_sample_holds_every_form_an_archive_can_have() {
         .map(|row| row["entry_facts"]["imported_display"]["left_out"].clone())
         .collect();
     assert_eq!(left_out, [Value::Null, json!([0, 4]), json!([2])]);
+    let rows = archives[3]["rows"].as_array().unwrap().iter();
+    let sends = rows.map(|row| {
+        let sends = &row["entry_facts"]["imported_display"]["joined_sends"];
+        let sends = sends.as_array().into_iter().flatten();
+        let words = sends.map(|send| {
+            let at = |name: &str| send[name].as_u64().unwrap() as usize;
+            let text = row["blocks"][at("part")]["text"].as_str().unwrap();
+            text[at("start")..at("end")].to_owned()
+        });
+        words.collect::<Vec<_>>()
+    });
+    let sends: Vec<_> = sends.collect();
+    assert_eq!(sends[0], ["Größer, bitte.", "And the lamp?", "It's late."]);
+    assert!(sends[1].is_empty());
+    assert_eq!(sends[2], ["Is it on?", "Never mind."]);
 }
 
 /// The names of the members that a row's display facts have.
@@ -133,10 +150,10 @@ fn members(row: &Value) -> impl Iterator<Item = &str> {
     members.map(|(name, _)| name.as_str())
 }
 
-/// Only the archive that holds such a reply names the later version of the format, so an older build
-/// goes on reading the others.
+/// Only the archives that need the later version of the format name it, so an older build goes on
+/// reading the others.
 #[test]
-fn only_the_archive_with_left_out_blocks_needs_the_second_version() {
+fn only_the_archives_with_later_members_need_the_second_version() {
     let folder = Folder::new("features");
     sample::write(&folder.0, None).unwrap();
     let named = |store: &str| {
@@ -146,6 +163,10 @@ fn only_the_archive_with_left_out_blocks_needs_the_second_version() {
     assert_eq!(named("plain"), "sealed-import/v1\n");
     assert_eq!(named("encrypted"), "sealed-import/v1\n");
     assert_eq!(named("left-out"), "sealed-import/v1\nsealed-import/v2\n");
+    assert_eq!(
+        named("joined-sends"),
+        "sealed-import/v1\nsealed-import/v2\n"
+    );
 }
 
 /// The process that reads an archive has nothing of it but the files.
@@ -164,27 +185,33 @@ fn another_process_finds_what_was_written() {
     let read = read.unwrap();
     let said = String::from_utf8_lossy(&read.stdout);
     assert!(read.status.success(), "{read:?}");
-    assert!(said.contains("3 archives with 25 messages are as the manifest says"));
+    assert!(said.contains("4 archives with 28 messages are as the manifest says"));
 }
 
-/// The recorded archive is what an earlier build wrote and other programs test their readers with.
-/// It holds the same messages as the one that this build writes.
+/// The recorded archives are what an earlier build wrote and other programs test their readers with.
+/// Each holds the same messages as the one of its name that this build writes.
 #[test]
-fn the_recorded_archive_with_left_out_blocks_is_still_read() {
-    let recorded = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/samples/left-out-blocks");
-    let before = files(&recorded);
-    let said = sample::check(&recorded).unwrap();
-    assert_eq!(said, "1 archives with 3 messages are as the manifest says");
-    assert_eq!(files(&recorded), before);
+fn the_recorded_archives_are_still_read() {
+    for (recorded, archive) in [
+        ("left-out-blocks", "left-out"),
+        ("joined-sends", "joined-sends"),
+    ] {
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/samples");
+        let recorded = samples.join(recorded);
+        let before = files(&recorded);
+        let said = sample::check(&recorded).unwrap();
+        assert_eq!(said, "1 archives with 3 messages are as the manifest says");
+        assert_eq!(files(&recorded), before);
 
-    let folder = Folder::new("recorded");
-    sample::write(&folder.0, Some("left-out")).unwrap();
-    let manifest = std::fs::read_to_string(recorded.join("manifest.json")).unwrap();
-    let manifest: Value = serde_json::from_str(&manifest).unwrap();
-    assert_eq!(
-        manifest["archives"][0]["rows"],
-        folder.manifest()["archives"][0]["rows"]
-    );
+        let folder = Folder::new(&format!("recorded-{archive}"));
+        sample::write(&folder.0, Some(archive)).unwrap();
+        let manifest = std::fs::read_to_string(recorded.join("manifest.json")).unwrap();
+        let manifest: Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(
+            manifest["archives"][0]["rows"],
+            folder.manifest()["archives"][0]["rows"]
+        );
+    }
 }
 
 /// Nothing is left in the open log, and the owner's own view reads the same rows.

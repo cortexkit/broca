@@ -240,17 +240,17 @@ impl<B: SessionBackend> Session<B> {
             .await
     }
 
-    /// Fences an import into a session that starts after another one's messages. With `left_out`,
-    /// a row of it names blocks that never belonged to its message.
+    /// Fences an import into a session that starts after another one's messages. With
+    /// `second_version`, a row of it has a member that only that version of the format knows.
     ///
     /// The head needs the names since its first such import, but a store copied to another state
     /// root can lack them there, so each import names them in the root again.
     pub(super) async fn require_import_features(
         &mut self,
-        left_out: bool,
+        second_version: bool,
     ) -> Result<(), SessionError> {
         self.require_record_feature(SEALED_IMPORT_FEATURE).await?;
-        if left_out || self.head.names(SEALED_IMPORT_FEATURE_V2) {
+        if second_version || self.head.names(SEALED_IMPORT_FEATURE_V2) {
             self.require_record_feature(SEALED_IMPORT_FEATURE_V2)
                 .await?;
         }

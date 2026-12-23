@@ -16,6 +16,7 @@ cipher_tests!(
     a_receipt_can_follow_the_rows,
     numbers_given_to_messages_that_are_gone_stay_taken,
     a_sent_message_is_found_in_a_part,
+    a_joined_send_is_found_in_a_part,
 );
 
 const FIRST: u64 = START.first_ordinal;
@@ -362,6 +363,45 @@ fn a_sent_message_is_found_in_a_part(cipher: Cipher) {
         for (send, app) in [("send-0", "app-9"), ("send-2", "app-2"), ("other", "app-0")] {
             assert_eq!(part.sent_message(send, app).await.unwrap(), None, "{send}");
         }
+    });
+}
+
+/// A message that came with the chat can hold several sends. Each is found by its own id.
+fn a_joined_send_is_found_in_a_part(cipher: Cipher) {
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let mut session = staged(&backend, cipher).await;
+        let one = super::imports::joined("one", FIRST);
+        super::imports::write(&mut session, &one, super::imports::ids(&[&one]))
+            .await
+            .unwrap();
+        session.seal_import_end(1).await.unwrap();
+        let next = FIRST + super::imports::ROWS;
+        let mut begun = of_run(start("run"), "run");
+        if let Record::RunStart(start) = &mut begun {
+            start.send_id = Some("send".into());
+        }
+        let mut asked = facts(next, session.message_id(2), 200, None);
+        if let Record::EntryFacts(facts) = &mut asked {
+            std::sync::Arc::make_mut(facts).run_id = Some("run".into());
+        }
+        let records = [
+            begun,
+            of_run(input(vec![text("ask")]), "run"),
+            asked,
+            end("run"),
+        ];
+        session.append(&records, true).await.unwrap();
+        session.seal(None, 2).await.unwrap();
+        let named = session.sealed_part().await.unwrap().unwrap();
+        let part = SealedPart::open(&backend, &deployment(cipher), &named)
+            .await
+            .unwrap();
+        for app in ["app-1", "app-2"] {
+            let sent = part.sent_message("send", app).await.unwrap().unwrap();
+            assert_eq!(sent.entry.ordinal, FIRST, "{app}");
+        }
+        assert_eq!(part.sent_message("send", "app-3").await.unwrap(), None);
     });
 }
 

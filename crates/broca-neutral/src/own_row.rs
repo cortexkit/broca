@@ -289,7 +289,12 @@ pub(crate) fn rename_parts(
     let left_out = std::mem::take(&mut message.left_out).into_iter();
     let left_out = left_out.map(|mut id| rename(&mut id).map(|()| id));
     message.left_out = left_out.collect::<Result<_, _>>()?;
-    for name in ["notices", "host_frames", "reasoning_summaries"] {
+    for name in [
+        "notices",
+        "host_frames",
+        "joined_sends",
+        "reasoning_summaries",
+    ] {
         let items = message.facts.get_mut(name).and_then(Value::as_array_mut);
         for item in items.into_iter().flatten() {
             item["part"] = json!(moved(position(item))?);

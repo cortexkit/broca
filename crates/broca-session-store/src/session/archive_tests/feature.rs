@@ -12,7 +12,7 @@ use broca_records::floor::{
 };
 use futures::executor::block_on;
 
-use super::imports::{ids, import, receipt, Import};
+use super::imports::{ids, import, joined, receipt, Import};
 use super::{addr, deployment, load, snapshot, try_create, Folder, SEALED_IMPORT_FEATURE, START};
 use crate::backend::{LocalBackend, MemoryBackend, SessionBackend};
 use crate::keys::Cipher;
@@ -23,7 +23,7 @@ use crate::session::{PartError, SealedPart, Session, SessionError};
 cipher_tests!(
     an_archive_writes_nothing_until_the_state_root_names_the_feature,
     a_build_without_the_name_refuses_the_archive_and_its_state_root,
-    only_an_import_with_a_left_out_block_names_the_second_version,
+    only_an_import_that_needs_the_second_version_names_it,
     the_second_version_is_named_before_the_first_byte_that_needs_it,
 );
 
@@ -236,15 +236,26 @@ fn a_build_without_the_name_refuses_the_archive_and_its_state_root(cipher: Ciphe
     });
 }
 
-/// Which formats an archive needs is known when it is imported, so one without such a block stays
-/// readable for a build that knows only the first version. An archive that gets such a row later
-/// names the second version then, and keeps it.
-fn only_an_import_with_a_left_out_block_names_the_second_version(cipher: Cipher) {
+/// Which formats an archive needs is known when it is imported. So one without left-out blocks and
+/// joined sends stays readable for a build that knows only the first version. An archive that gets
+/// such a row later names the second version then, and keeps it.
+fn only_an_import_that_needs_the_second_version_names_it(cipher: Cipher) {
     block_on(async {
+        let first = START.first_ordinal;
+        let folder = Folder::new();
+        let session = try_create(LocalBackend::new(&folder.0), cipher, START).await;
+        let mut session = session.unwrap();
+        let sends = joined("sends", first);
+        write_import(&mut session, &sends, ids(&[&sends]))
+            .await
+            .unwrap();
+        assert_eq!(folder.features(), BOTH);
+        assert_eq!(session.head().features, BOTH);
+        session.close().await.unwrap();
+
         let folder = Folder::new();
         let store = LocalBackend::new(&folder.0);
         let mut session = try_create(&store, cipher, START).await.unwrap();
-        let first = START.first_ordinal;
         let one = with_reasoning("one", first, false);
         write_import(&mut session, &one, ids(&[&one]))
             .await
