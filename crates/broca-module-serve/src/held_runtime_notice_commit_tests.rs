@@ -280,6 +280,126 @@ async fn harness_freeze_late_notice_intake_does_not_ack_a_failed_order_commit() 
     late_notice_with_failed_commit(true).await;
 }
 
+/// The call of an ended run was handed back, and its result comes after the coordinator heard that
+/// the frozen chat is idle, in a process that started after the first one was killed. The result is
+/// stored and acknowledged, no run starts, and the chat is still idle. After the abort it goes the
+/// way of any such notice: the next turn takes it.
+#[tokio::test]
+async fn harness_freeze_late_result_after_the_idle_answer_and_a_kill_starts_nothing() {
+    use broca_module::harness_move::{AbortRequest, MoveAnswer, MoveCaller, MoveRequest};
+    use cortexkit_role_llm_runner::sealed::{FreezeAnswer, FreezeRequest};
+
+    async fn ask(
+        registry: &LineageRegistry,
+        bind: &BindIdentity,
+        request: MoveRequest,
+    ) -> MoveAnswer {
+        let caller = MoveCaller {
+            principal: Some(broca_protocol::BindPrincipal::Reserved {
+                module_id: "owner".into(),
+            }),
+            scope: broca_protocol::SendScope::Unstamped,
+        };
+        let answer = registry.route_harness_move(bind, caller, request);
+        answer.await.unwrap()
+    }
+    async fn frozen(registry: &LineageRegistry, bind: &BindIdentity) -> FreezeAnswer {
+        let request = FreezeRequest::new("move-one", "freeze-one");
+        match ask(registry, bind, MoveRequest::Freeze(request)).await {
+            MoveAnswer::Freeze(answer) => answer,
+            MoveAnswer::Aborted => panic!("a freeze is answered as one"),
+        }
+    }
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    let scratch = |name: &str| {
+        broca_test_support::scratch_root().join(format!("late-idle-{}-{name}", std::process::id()))
+    };
+    let (before, root) = (scratch("before"), scratch("after"));
+    let store_root = broca_records::session_storage::StorageClass::Ordinary.store_root(&before);
+    let bind = BindIdentity::new(before.join("project"), "runner", "yielded");
+    let triple = SessionTriple {
+        project_root: bind.project_root.display().to_string(),
+        harness: bind.harness.clone(),
+        session: bind.session.clone(),
+    };
+    let mut session = Session::create(
+        LocalBackend::for_state_root(&store_root, &before),
+        SessionAddr(broca_core::session_addr(&bind)),
+        triple,
+        &DeploymentKey::new(1, &[7; 32]).creating(Cipher::None),
+        false,
+    )
+    .await
+    .unwrap();
+    session.append(&handed_back_records(), true).await.unwrap();
+    session.close().await.unwrap();
+    let killed = registry(&before, Arc::new(NoRuns)).await;
+    let answer = frozen(&killed, &bind).await;
+    assert!(answer.idle, "{answer:?}");
+    assert_eq!(answer.queued, 0);
+    // What a kill right after the answer leaves on the disk.
+    copy(
+        &before.join(broca_records::SESSION_STORAGE_DIR),
+        &root.join(broca_records::SESSION_STORAGE_DIR),
+    );
+    assert!(killed.stop_and_seal().await);
+
+    let registry = self::registry(&root, Arc::new(NoRuns)).await;
+    let resumer = Arc::new(LateBoundResumer::default());
+    resumer.bind(registry.clone());
+    let store = Arc::new(LateResultsStore::open(&root.join("late-results.db")).unwrap());
+    let mut registration = registration(KEY.into(), &bind);
+    registration.module = PROVIDER.into();
+    store.register_calls(&[registration]).unwrap();
+    let feed = Arc::new(NoticeFeed::default());
+    let delivery = Arc::new(SlotDelivery::new(
+        HeldSlots::new(),
+        resumer,
+        Arc::new(broca_subc::late_entry_tool_result),
+    ));
+    let intake = LateResultsIntake::new(store, "broca", delivery, feed.clone());
+    intake.set_session_store(registry.store_runtime().unwrap());
+    intake.set_registry(registry.clone());
+    intake.wake_puller(PROVIDER);
+    broca_test_support::wait_for("the stored result's ack", feed.ack.notified(), || {
+        format!("not delivered: {:?}", intake.stuck_deliveries())
+    })
+    .await;
+
+    let after = frozen(&registry, &bind).await;
+    assert!(after.idle, "{after:?}");
+    assert_eq!((after.queued, &after.paused), (1, &None));
+    let runtime = registry.store_runtime().unwrap();
+    let view = runtime.current_view(&bind).await.unwrap().unwrap();
+    assert_eq!(view.operations.owner.episodes, 1, "no run started");
+    let submission = view.operations.queue[0].submission_id.clone();
+    drop(view);
+
+    let abort = MoveRequest::Abort(AbortRequest {
+        move_id: "move-one".into(),
+        request_key: "abort-one".into(),
+    });
+    assert_eq!(ask(&registry, &bind, abort).await, MoveAnswer::Aborted);
+    assert!(registry.stop_and_seal().await);
+    drop(intake);
+    drop(registry);
+    take_notice_on_next_turn(&root, &bind, &submission).await;
+    let _ = std::fs::remove_dir_all(&before);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 async fn registry(root: &std::path::Path, executor: Arc<dyn RunExecutor>) -> Arc<LineageRegistry> {
     let slot = Arc::new(StoreSlot::awaiting_key(root, None).creating(Cipher::None));
     slot.open_without_key(&StoreRuntimeSetup {
@@ -582,7 +702,8 @@ mod saved_result {
                     tool_call_id: call.tool_call_id.clone(),
                     call_key: key.call_key.into(),
                     module: PROVIDER.into(),
-                    reason: "queued".into(),
+                    // A person's call, so that the freeze keeps its result until the thaw.
+                    reason: "consent".into(),
                     detail_digest: None,
                 })
                 .await

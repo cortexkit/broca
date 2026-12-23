@@ -40,7 +40,7 @@ impl SavedHeldWake {
         &mut self,
         actor: &StoreActor<B>,
     ) -> Option<usize> {
-        if actor.harness_frozen() {
+        if actor.freeze_keeps_run() {
             self.attempted = 0;
             self.clear_retry();
             return None;
@@ -187,12 +187,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             slots.close_call_release(&registration.module, &registration.call_key);
             return Ok(HeldIntakeDecision::saved_event(&saved.event_id, &event_id));
         }
-        let frozen = self.harness_frozen();
+        let kept = self.freeze_keeps_run();
         let live = self
             .run
             .as_ref()
             .filter(|active| active.run_id.0 == run.run_id);
-        let live_step_boundary = !frozen
+        let live_step_boundary = !kept
             && run.paused.is_none()
             && live.is_some_and(|active| !active.cancel.is_cancelled());
         if (self.run.is_some() && live.is_none())
@@ -207,7 +207,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let result = result
             .filter(|result| result.tool_call_id == tool_call_id)
             .ok_or("the feed entry did not map to the registered held call")?;
-        if frozen {
+        if kept {
             if self.run.is_some() || !self.waiting_on_hold() {
                 return Err("the frozen held batch has not parked".into());
             }
@@ -252,13 +252,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// Make the held pause durable before serving commands or attempting saved-result admission.
+    /// A run that a freeze keeps in a pause stays in that one.
     pub(super) async fn park_held(&mut self) -> bool {
-        let frozen = self.harness_frozen();
+        let kept = self.freeze_keeps_run();
         let Some(run) = self.session.operations().run.as_ref() else {
             return false;
         };
-        if !matches!(run.resolution(), Resolution::ProviderHeld(waiting) if frozen || !waiting.is_empty())
-        {
+        if !super::recovery_decision::waits_on_hold(run, kept) {
             return false;
         }
         if run.paused != Some(broca_protocol::PauseReason::ToolHeld) {
@@ -308,7 +308,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     fn ready_saved_held_count(&self) -> Option<usize> {
-        if self.run.is_some() || self.harness_frozen() || self.session.poisoned() {
+        if self.run.is_some() || self.freeze_keeps_run() || self.session.poisoned() {
             return None;
         }
         let run = self.unfinished_run().filter(|run| run.cancel.is_none())?;
@@ -337,7 +337,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 
     pub(super) async fn resume_held(&mut self) -> Result<(), String> {
         self.settle_ended_calls();
-        if self.harness_frozen() && (self.run.is_none() || self.paused().is_some()) {
+        if self.freeze_keeps_run() && (self.run.is_none() || self.paused().is_some()) {
             // The held batch cannot sync the deposit until thaw. Leave the provider's entry
             // unacknowledged, without delaying other deliveries for this provider's feed.
             return Err("session_moving: the held run is frozen".into());

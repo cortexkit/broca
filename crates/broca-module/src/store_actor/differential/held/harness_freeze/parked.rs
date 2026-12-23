@@ -1,9 +1,9 @@
-//! Crash cuts of a run whose held call was answered. A frozen chat parks each of them and goes on
-//! only after the thaw.
+//! Crash cuts of a run whose held call was answered. A frozen chat takes each of them to its end, as
+//! it would without the freeze, and is idle then.
 
 use super::super::release;
 use super::*;
-use broca_protocol::{PauseReason, RunFinishReason};
+use broca_protocol::RunFinishReason;
 
 async fn ledger(side: &Side) -> Vec<Record> {
     let runtime = side.registry.store_runtime().unwrap();
@@ -101,11 +101,24 @@ async fn open(side: &Side) {
     side.idle().await;
 }
 
+/// Asks for the freeze's answer again, as the coordinator does, until the chat is idle.
+async fn until_idle(side: &Side) {
+    broca_test_support::wait_until("the frozen chat is idle", || async {
+        let actor = side.registry.actor_for(&side.key).await.unwrap();
+        let answer = freeze_live(&actor).await;
+        assert_eq!(answer.paused, None);
+        match answer.idle {
+            true => Ok(()),
+            false => Err(format!("{answer:?}")),
+        }
+    })
+    .await;
+}
+
 /// The last held call was answered while its run still waited for it, and the process ended before
-/// the batch did, so no pause was written. A frozen chat writes the held pause once. From then on
-/// reads need no actor, and the thaw takes the batch to its end.
+/// the batch did, so no pause was written. The next open of the frozen chat finishes the run.
 #[tokio::test]
-async fn harness_freeze_parks_a_batch_whose_calls_all_ended() {
+async fn harness_freeze_finishes_a_batch_whose_calls_all_ended() {
     let (source, whole) = answered().await;
     let held = whole
         .iter()
@@ -121,39 +134,26 @@ async fn harness_freeze_parks_a_batch_whose_calls_all_ended() {
     records.push(freeze());
     let mut side = cut(&source, "all-ended", &records).await;
     open(&side).await;
-    let parked = ledger(&side).await;
-    let written = &parked[records.len()..];
-    assert!(
-        matches!(written, [Record::Pause(pause)] if pause.reason == PauseReason::ToolHeld),
-        "{written:?}"
-    );
-    assert!(side.registry.stop_and_seal().await);
-
-    side = side.restarted().await;
-    side.status().await;
-    assert!(
-        side.registry.slot_state(&side.key).is_none(),
-        "a parked run is read without its actor"
-    );
-    open(&side).await;
-    assert_eq!(ledger(&side).await, parked);
-    assert!(side.executor.provider.inner.calls().is_empty());
-    assert!(side.registry.stop_and_seal().await);
-
-    side = side.restarted().await;
-    seed(&side, &[thaw()]).await;
-    open(&side).await;
     assert_eq!(finished(&side).await, RunFinishReason::Completed);
     assert_eq!(side.executor.provider.inner.calls().len(), 1);
+    until_idle(&side).await;
+    let ended = ledger(&side).await;
+    assert!(side.registry.stop_and_seal().await);
+
+    side = side.restarted().await;
+    open(&side).await;
+    until_idle(&side).await;
+    assert_eq!(ledger(&side).await, ended);
+    assert!(side.executor.provider.inner.calls().is_empty());
     assert!(side.registry.stop_and_seal().await);
     assert!(source.registry.stop_and_seal().await);
 }
 
 /// The answered batch ended, and the process stopped before the next step. The run's held pause
-/// still stands then, because only a step clears it. An open normally closes such a run as cut
-/// off. Under a freeze it leaves the run as it is, and the thaw brings it to the same end.
+/// still stands then, because only a step clears it. An open closes such a run as cut off, with or
+/// without a freeze.
 #[tokio::test]
-async fn harness_freeze_leaves_a_resumed_run_cut_before_its_next_step() {
+async fn harness_freeze_ends_a_resumed_run_cut_before_its_next_step_as_without_it() {
     let (source, whole) = answered().await;
     let end = whole
         .iter()
@@ -161,22 +161,16 @@ async fn harness_freeze_leaves_a_resumed_run_cut_before_its_next_step() {
         .unwrap();
     let mut ends = Vec::new();
     for frozen in [false, true] {
-        let mut side = cut(&source, "before-the-step", &whole[..=end]).await;
+        let side = cut(&source, "before-the-step", &whole[..=end]).await;
         if frozen {
             seed(&side, &[freeze()]).await;
-            let before = ledger(&side).await;
-            for _ in 0..2 {
-                open(&side).await;
-                assert_eq!(ledger(&side).await, before);
-                assert!(side.executor.provider.inner.calls().is_empty());
-                assert!(side.registry.stop_and_seal().await);
-                side = side.restarted().await;
-            }
-            seed(&side, &[thaw()]).await;
         }
         open(&side).await;
         let reason = finished(&side).await;
         ends.push((reason, side.executor.provider.inner.calls().len()));
+        if frozen {
+            until_idle(&side).await;
+        }
         assert!(side.registry.stop_and_seal().await);
     }
     assert_eq!(ends[0], ends[1]);

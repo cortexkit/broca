@@ -125,6 +125,16 @@ compared with the receipt's digest. The store raises the name in the state root 
 head before the first such record. Only the export operations write one, and this build doesn't
 serve them yet.
 
+What a freeze does to work that the session had accepted before it is worked out from these records
+and the run's own, never from a further mark. An unfinished run goes on by itself, also after a
+restart, unless it needs a person: a sign-in, a spending limit, or an open tool call whose
+`ToolHeld` names a reason that is a person's wait (`consent`, `login_handoff`, `login_capture`; the
+tool-provider contract's `is_person_wait`). Such a run stays where it is, and `HarnessHeldResult`
+keeps a late result for it until the thaw. A late result for any other held call is taken as
+without a freeze and leaves no such record. The session is idle once the log holds no unfinished
+run and no queued send that starts one. A frozen session takes neither, so nothing starts after
+that, and a process that opens it later finds the same.
+
 The floor names a build raises regardless of which records a session holds are
 `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a subset of the names it knows.
 This build lists `record-fields/v1` through `record-fields/v4`, `record-fields/v7` and

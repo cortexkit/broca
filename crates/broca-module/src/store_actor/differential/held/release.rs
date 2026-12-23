@@ -90,12 +90,18 @@ pub(super) async fn send(
 }
 
 async fn held() -> Side {
-    let side = Side::new(
-        true,
-        Cipher::None,
-        vec![super::super::super::tests::read_step("m1")],
+    held_on(
+        Side::new(
+            true,
+            Cipher::None,
+            vec![super::super::super::tests::read_step("m1")],
+        )
+        .await,
     )
-    .await;
+    .await
+}
+
+async fn held_on(side: Side) -> Side {
     let started = send(&side, "r1", person("start"), Some(plan()), false).await;
     assert!(matches!(started, SendOutcome::Active { .. }), "{started:?}");
     side.idle().await;
@@ -769,18 +775,31 @@ async fn shutdown_abandons_a_release_still_waiting_to_be_sent() {
 }
 
 /// A person's message that waits behind a held call has the provider asked to hand the call back
-/// when the chat opens. A frozen chat doesn't ask, because nothing could go on with the answer.
+/// when the chat opens, also when the chat is frozen. Only a call that waits for a person isn't asked
+/// for until the thaw, because nothing could go on with the answer.
 #[tokio::test]
-async fn harness_freeze_asks_for_no_held_call_until_the_thaw() {
+async fn harness_freeze_asks_for_a_call_held_for_a_person_only_after_the_thaw() {
+    for person in [false, true] {
+        asks_for_the_held_call(person).await;
+    }
+}
+
+async fn asks_for_the_held_call(for_person: bool) {
     use super::harness_freeze::{freeze, seed, thaw};
-    let initial = held().await;
+    let steps = vec![super::super::super::tests::read_step("m1")];
+    let initial = held_on(if for_person {
+        Side::for_person(steps).await
+    } else {
+        Side::new(true, Cipher::None, steps).await
+    })
+    .await;
     let answer = send(&initial, "steer", person("before the freeze"), None, false).await;
     assert!(matches!(answer, SendOutcome::Active { .. }), "{answer:?}");
     let frozen = initial.restarted().await;
     seed(&frozen, &[freeze()]).await;
     let thawed = frozen.restarted().await;
     seed(&thawed, &[thaw()]).await;
-    for (side, asks) in [(&frozen, false), (&thawed, true)] {
+    for (side, asks) in [(&frozen, !for_person), (&thawed, true)] {
         let (asked, mut seen) = mpsc::unbounded_channel();
         side.executor.slots.with_releases(HeldReleases::new(
             "broca".into(),
@@ -790,15 +809,18 @@ async fn harness_freeze_asks_for_no_held_call_until_the_thaw() {
         side.registry.actor_for(&side.key).await.unwrap();
         side.idle().await;
         if asks {
-            let key = broca_test_support::wait_for("the thawed hold asked", seen.recv(), || {
-                "the waiting message asked for nothing after the thaw".into()
+            let key = broca_test_support::wait_for("the hold asked", seen.recv(), || {
+                "the waiting message asked for nothing".into()
             })
             .await;
             assert_eq!(key, Some(held_key(side, "c1")));
         } else {
             // A request goes out on a task of its own, which gets its turn here.
             side.idle().await;
-            assert!(seen.try_recv().is_err(), "a frozen chat asked its provider");
+            assert!(
+                seen.try_recv().is_err(),
+                "a frozen chat asked for a person's call"
+            );
         }
         assert!(side.registry.stop_and_seal().await);
     }

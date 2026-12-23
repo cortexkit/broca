@@ -1482,7 +1482,7 @@ async fn run_facts_from<B: SessionBackend>(
     } = walked;
     // A resumed run goes on before its next step clears the pause, for as long as the tool calls
     // it still has to send take.
-    let going = live && source.operations().run_goes_on();
+    let going = live && broca_session_loop::freeze::run_goes_on(source.operations());
     let unfinished = latest.filter(|run| run.finished.is_none() && (run.paused.is_none() || going));
     let mut predicted = false;
     if let Some(run) = unfinished.filter(|_| !live) {
@@ -1623,9 +1623,10 @@ fn predicted_end<B: SessionBackend>(
         interrupt_reason,
         error,
     };
-    // A frozen run with anything left to recover never gets here: the reader has its actor open
-    // the session first. The freeze is passed so that both decide by the same rule.
-    match crate::store_actor::recovery_mode(run, session.operations.harness_freeze.is_some()) {
+    // A run a freeze keeps never gets here with anything left to recover: the reader has its actor
+    // open the session first. The freeze is passed so that both decide by the same rule.
+    let kept = broca_session_loop::freeze::keeps_run(&session.operations);
+    match crate::store_actor::recovery_mode(run, kept) {
         None => Ok(None),
         // The writer must close out a recorded submit or decide whether to resume the cut run.
         // Don't expose the predicted interruption while it can still complete or continue.

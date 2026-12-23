@@ -47,12 +47,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return;
         }
         let frozen = self.harness_frozen();
+        let kept = self.freeze_keeps_run();
         let operations = self.session.operations();
         let Some(run) = operations.run.as_ref().filter(|run| run.finished.is_none()) else {
             return self.drain().await;
         };
         if run.paused == Some(broca_protocol::PauseReason::Restart) && run.cancel.is_none() {
-            if frozen {
+            if kept {
                 return;
             }
             if self.interrupt_waits_on_pause() {
@@ -63,9 +64,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             return;
         }
-        let mode = match recovery_mode(run, frozen) {
+        let mode = match recovery_mode(run, kept) {
             Some(mode) => mode,
-            None if frozen => return,
+            None if kept => return,
             None => {
                 if self.interrupt_waits_on_pause() {
                     return self.end_paused().await;
@@ -119,9 +120,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // restart continues as any restart pause does.
                 if matches!(mode, StoreRunMode::Seal(_)) {
                     self.run_current_to_end().await;
-                    if frozen {
-                        return;
-                    }
                     // An interrupt queued before the crash ends the paused run, and the seal's own
                     // end already started that ending (`finish_run`). Its pause still stands here
                     // until the ending is written, but nothing is left to recover.
@@ -192,7 +190,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     pub(super) async fn resume_restart_pause(&mut self) -> Result<RestartRecovery, String> {
-        if self.harness_frozen() || self.run.is_some() || self.is_accepting_drain() {
+        if self.freeze_keeps_run() || self.run.is_some() || self.is_accepting_drain() {
             return Ok(self.restart_recovery());
         }
         let Some(run) = self.session.operations().run.as_ref().filter(|run| {
