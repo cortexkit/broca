@@ -223,80 +223,37 @@ impl Adapter for BrocaAdapter {
 fn manifest_crate_dirs(metadata: &serde_json::Value) -> Vec<(String, PathBuf)> {
     use std::collections::{BTreeMap, BTreeSet};
 
-    let packages: BTreeMap<String, &serde_json::Value> = metadata["packages"]
+    let packages: BTreeMap<&str, &serde_json::Value> = metadata["packages"]
         .as_array()
         .expect("cargo metadata packages")
         .iter()
-        .map(|pkg| (pkg["id"].as_str().unwrap().to_owned(), pkg))
+        .map(|pkg| (pkg["name"].as_str().unwrap(), pkg))
         .collect();
-    let workspace_ids: BTreeSet<String> = metadata["workspace_members"]
-        .as_array()
-        .expect("cargo metadata workspace_members")
-        .iter()
-        .map(|id| id.as_str().unwrap().to_owned())
-        .collect();
-    let resolve: BTreeMap<String, &serde_json::Value> = metadata["resolve"]["nodes"]
-        .as_array()
-        .expect("cargo metadata resolve.nodes")
-        .iter()
-        .map(|node| (node["id"].as_str().unwrap().to_owned(), node))
-        .collect();
-
-    let root_id = packages
-        .values()
-        .find(|pkg| {
-            pkg["name"] == "broca-module-serve"
-                && workspace_ids.contains(pkg["id"].as_str().unwrap())
-        })
-        .expect("broca-module-serve is a workspace package")["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
 
     let mut visited = BTreeSet::new();
-    let mut stack = vec![root_id];
+    let mut stack = vec!["broca-module-serve"];
     while let Some(current) = stack.pop() {
-        if !visited.insert(current.clone()) {
+        if !visited.insert(current) {
             continue;
         }
-        let pkg = packages[&current];
-        let node = resolve
-            .get(&current)
-            .expect("workspace package in resolve graph");
-        for dep in node["deps"].as_array().expect("resolve deps") {
-            let dep_id = dep["pkg"].as_str().unwrap();
-            if !workspace_ids.contains(dep_id) {
-                continue;
-            }
-            let extern_name = dep["name"].as_str().unwrap_or_default();
-            let normal_decl = pkg["dependencies"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|decl| {
-                    let lib_name = decl["rename"]
-                        .as_str()
-                        .or_else(|| decl["name"].as_str())
-                        .unwrap_or_default();
-                    lib_name.replace('-', "_") == extern_name
-                        && matches!(decl["kind"].as_str(), None | Some("normal"))
-                        && !decl["optional"].as_bool().unwrap_or(false)
-                });
-            let normal_kind = dep["dep_kinds"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|kind| kind["kind"].is_null() || kind["kind"] == "normal");
-            if normal_decl && normal_kind {
-                stack.push(dep_id.to_owned());
+        let dependencies = packages[current]["dependencies"].as_array();
+        for dependency in dependencies.expect("package dependencies") {
+            let name = dependency["name"].as_str().unwrap();
+            // Only a dependency on a workspace crate names a path.
+            if dependency["path"].is_string()
+                && dependency["kind"].is_null()
+                && dependency["optional"] == false
+                && packages.contains_key(name)
+            {
+                stack.push(name);
             }
         }
     }
 
     let mut crates: Vec<(String, PathBuf)> = visited
         .iter()
-        .map(|id| {
-            let pkg = &packages[id];
+        .map(|name| {
+            let pkg = &packages[name];
             let manifest = PathBuf::from(pkg["manifest_path"].as_str().unwrap());
             (
                 pkg["name"].as_str().unwrap().to_owned(),
@@ -356,7 +313,15 @@ fn doctor_log_manifest_passes_the_pinned_generators_check() {
     );
     let cargo_metadata = Command::new(env!("CARGO"))
         .current_dir(crate_dir)
-        .args(["metadata", "--format-version", "1", "--locked", "--offline"])
+        // Without `--no-deps`, Cargo reads every dependency's own manifest, and a CI job that runs
+        // prebuilt tests has downloaded none of them.
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ])
         .output()
         .expect("run cargo metadata");
     assert!(cargo_metadata.status.success(), "{cargo_metadata:?}");

@@ -23,48 +23,28 @@ OUT_PATH = "crates/broca-module-serve/doctor-manifest.json"
 
 
 def closure_crates(metadata: dict) -> list[tuple[str, Path]]:
-    workspace_ids = set(metadata["workspace_members"])
-    packages = {
-        pkg["id"]: pkg
-        for pkg in metadata["packages"]
-        if pkg["id"] in workspace_ids
-    }
-    resolve = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    root_ids = [pid for pid, pkg in packages.items() if pkg["name"] == ROOT_PACKAGE]
-    if len(root_ids) != 1:
-        raise SystemExit(f"{ROOT_PACKAGE} is not a single workspace package: {root_ids}")
+    packages = {pkg["name"]: pkg for pkg in metadata["packages"]}
+    if ROOT_PACKAGE not in packages:
+        raise SystemExit(f"{ROOT_PACKAGE} is not a workspace package")
 
     seen: set[str] = set()
-    stack = list(root_ids)
+    stack = [ROOT_PACKAGE]
     while stack:
         current = stack.pop()
         if current in seen:
             continue
         seen.add(current)
-        pkg = packages[current]
-        for dep in resolve[current]["deps"]:
-            dep_id = dep["pkg"]
-            if dep_id not in packages:
-                continue
-            extern_name = dep["name"]
-            normal_decl = any(
-                (decl.get("rename") or decl["name"]).replace("-", "_") == extern_name
-                and decl.get("kind") in (None, "normal")
-                and not decl.get("optional", False)
-                for decl in pkg["dependencies"]
-            )
-            normal_kind = any(
-                kind.get("kind") in (None, "normal") for kind in dep["dep_kinds"]
-            )
-            if normal_decl and normal_kind:
-                stack.append(dep_id)
+        for dependency in packages[current]["dependencies"]:
+            # Only a dependency on a workspace crate names a path.
+            if (
+                dependency.get("path")
+                and dependency.get("kind") is None
+                and not dependency.get("optional", False)
+                and dependency["name"] in packages
+            ):
+                stack.append(dependency["name"])
 
-    crates = [
-        (pkg["name"], Path(pkg["manifest_path"]).parent)
-        for pid, pkg in packages.items()
-        if pid in seen
-    ]
-    return sorted(crates, key=lambda item: item[0])
+    return sorted((name, Path(packages[name]["manifest_path"]).parent) for name in seen)
 
 
 def main() -> int:
@@ -84,7 +64,7 @@ def main() -> int:
     cargo = os.environ.get("CARGO", "cargo")
     metadata = json.loads(
         subprocess.check_output(
-            [cargo, "metadata", "--format-version", "1", "--locked"],
+            [cargo, "metadata", "--format-version", "1", "--no-deps"],
             cwd=ROOT,
         )
     )
