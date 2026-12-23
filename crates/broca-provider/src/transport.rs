@@ -27,13 +27,15 @@
 use broca_diagnostics::{spawn_blocking, spawn_blocking_on, JobKind};
 
 use std::{
-    path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Once, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, OnceLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(test)]
+use std::{path::PathBuf, sync::atomic::AtomicUsize};
 
 use async_trait::async_trait;
 use broca_core::ShutdownSeal;
