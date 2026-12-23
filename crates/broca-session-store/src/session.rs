@@ -1514,6 +1514,13 @@ impl<B: SessionBackend> Session<B> {
         self.head.earlier()
     }
 
+    /// The border between the chat's earlier parts and this session: the last message before the
+    /// session's first, with its number, its id and the highest part number up to it. `None` when
+    /// the head names no earlier part. The head holds it, so asking opens no part.
+    pub fn border(&self) -> Option<&PartThrough> {
+        self.earlier().last().map(|earlier| &earlier.part.through)
+    }
+
     /// The hashed storage address, suitable for diagnostics without exposing the project root,
     /// harness name or session name it was computed from.
     pub fn address(&self) -> &SessionAddr {
@@ -1693,7 +1700,9 @@ pub use media::{
 mod import;
 pub(crate) use import::numbers::highest_after;
 pub use import::numbers::{numbered_part, NumberedPart};
-pub use import::{is_broca_id_form, NewInputMedia, PreparedImport, MAX_BATCH_RECORDS};
+pub use import::{
+    is_broca_id_form, MovedThrough, NewInputMedia, PreparedImport, MAX_BATCH_RECORDS,
+};
 mod media_index;
 pub use crate::fold::media::{
     limits_in, LimitsSource, MediaFeed, MediaFold, MediaIndexRef, MediaItem, MediaStart,

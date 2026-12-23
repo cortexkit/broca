@@ -208,11 +208,12 @@ pub async fn prepare_reading_back(
     mut estimate: impl FnMut(&[Message]) -> Result<u64, String>,
 ) -> Result<Prepared, String> {
     let mut restored = Vec::new();
-    let (mut view, frozen) = {
+    let (mut view, frozen, own) = {
         let mut state = state.lock().await;
         let frozen = state.step_is_frozen(at.step);
         state.start_step(at.step);
-        (state.shared_view_for_step(at.step), frozen)
+        let own = state.own_entries(at.entries);
+        (state.shared_view_for_step(at.step), frozen, own)
     };
     let mut setup = conditions::setup_request(
         at.preset,
@@ -222,8 +223,8 @@ pub async fn prepare_reading_back(
         at.after_page_entry_budget,
     );
     setup.applied_view = view.as_deref().map(View::applied);
-    setup.newest = views::newest(at.entries);
-    runtime.observe(at.entries);
+    setup.newest = views::newest(own);
+    runtime.observe(own);
     // With no view to fall back on, an unanswered Setup is waited out for a bounded time before
     // the run ends; a refused one ends it at once.
     if !runtime.ensure_setup(plane, &setup).await

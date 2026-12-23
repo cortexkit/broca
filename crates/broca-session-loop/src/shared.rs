@@ -167,7 +167,11 @@ pub enum Request {
         reply: Reply<Option<StoredEntry>>,
     },
     MovedThrough {
-        reply: Reply<Option<(String, u64)>>,
+        reply: Reply<Option<broca_session_store::session::MovedThrough>>,
+    },
+    InEarlierPart {
+        mid: String,
+        reply: Reply<bool>,
     },
     EntriesByMid {
         mids: Vec<String>,
@@ -783,8 +787,18 @@ impl Writer for ActorWriter {
         self.ask(|reply| Request::EntryAt { ordinal, reply }).await
     }
 
-    async fn moved_through(&self) -> Result<Option<(String, u64)>, SessionError> {
+    async fn moved_through(
+        &self,
+    ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError> {
         self.ask(|reply| Request::MovedThrough { reply }).await
+    }
+
+    async fn in_earlier_part(&self, mid: &str) -> Result<bool, SessionError> {
+        self.ask(|reply| Request::InEarlierPart {
+            mid: mid.to_owned(),
+            reply,
+        })
+        .await
     }
 
     async fn entries_by_mid(&self, mids: &[String]) -> Result<Vec<StoredEntry>, SessionError> {
@@ -1032,6 +1046,9 @@ impl RunLink {
             }
             Request::MovedThrough { reply } => {
                 let _ = reply.send(session.moved_through().await);
+            }
+            Request::InEarlierPart { mid, reply } => {
+                let _ = reply.send(session.in_earlier_part(&mid).await);
             }
             Request::EntriesByMid { mids, reply } => {
                 let _ = reply.send(session.entries_by_mid(&mids).await);

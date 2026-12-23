@@ -2448,6 +2448,10 @@ impl Operations {
                 if let Some(high) = reverted.tag_high {
                     self.tag_high_water = self.tag_high_water.max(high);
                 }
+                // The log after an undo starts with copies of the views that still apply, and
+                // they set these again. A view it has no copy of can't be rebuilt from there.
+                self.view_accepted = None;
+                self.view_applied = None;
             }
             Record::CompactionEnrolled(enrolled) => {
                 if self.enrolled.is_some() {

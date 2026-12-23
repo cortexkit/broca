@@ -2907,8 +2907,14 @@ impl Writer for Recording<'_, '_> {
         Writer::entry_at(&*self.session, ordinal).await
     }
 
-    async fn moved_through(&self) -> Result<Option<(String, u64)>, SessionError> {
+    async fn moved_through(
+        &self,
+    ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError> {
         Writer::moved_through(&*self.session).await
+    }
+
+    async fn in_earlier_part(&self, mid: &str) -> Result<bool, SessionError> {
+        Writer::in_earlier_part(&*self.session, mid).await
     }
     fn media(&self) -> Option<Arc<dyn MediaCapture>> {
         Some(Arc::clone(&self.media) as Arc<dyn MediaCapture>)

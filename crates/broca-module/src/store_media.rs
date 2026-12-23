@@ -1210,8 +1210,14 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         broca_session_loop::Writer::entry_at(&*self.session, ordinal).await
     }
 
-    async fn moved_through(&self) -> Result<Option<(String, u64)>, SessionError> {
+    async fn moved_through(
+        &self,
+    ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError> {
         broca_session_loop::Writer::moved_through(&*self.session).await
+    }
+
+    async fn in_earlier_part(&self, mid: &str) -> Result<bool, SessionError> {
+        broca_session_loop::Writer::in_earlier_part(&*self.session, mid).await
     }
 
     async fn entries_by_mid(

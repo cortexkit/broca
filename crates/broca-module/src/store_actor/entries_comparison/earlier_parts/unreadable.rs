@@ -37,14 +37,14 @@ fn change_a_byte(path: &Path, at: usize) {
 }
 
 /// A part that can't be read, for `reason`. `name` is what is wrong with it.
-struct Broken {
-    name: &'static str,
-    part: EarlierPart,
-    reason: PartError,
+pub(super) struct Broken {
+    pub name: &'static str,
+    pub part: EarlierPart,
+    pub reason: PartError,
 }
 
 /// The parts of a chat after `before`, each unreadable in its own way.
-async fn broken(chat: &Chat) -> Vec<Broken> {
+pub(super) async fn broken(chat: &Chat) -> Vec<Broken> {
     let before = &chat.parts[0].part;
     let sample = || chat::shifted_sample(before);
     let mut parts = Vec::new();

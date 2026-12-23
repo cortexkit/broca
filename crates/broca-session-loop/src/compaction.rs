@@ -214,13 +214,25 @@ pub fn restore(
 pub async fn restore_live<W: Writer>(writer: &W, bind: &BindIdentity) -> Result<State, LoopError> {
     let records = writer.open_log_records().await?;
     let mut state = restore(&records, bind, writer.operations()).map_err(LoopError::Parts)?;
-    state.set_moved(
-        writer
-            .moved_through()
-            .await?
-            .map(|(mid, ordinal)| v2::views::MovedThrough { mid, ordinal }),
-    );
+    state.set_moved(writer.moved_through().await?.map(moved_in_view));
     Ok(state)
+}
+
+/// The entry no view of a session may cut before, in the form views are checked against.
+fn moved_in_view(moved: broca_session_store::session::MovedThrough) -> v2::views::MovedThrough {
+    v2::views::MovedThrough {
+        mid: moved.mid,
+        ordinal: moved.ordinal,
+        tag_checkpoint: moved.tag_checkpoint,
+    }
+}
+
+/// The future `make` gives, on the heap. A step's stack is nearly used up by the futures nested in
+/// it, so a read that most steps don't make must take no room there. `Box::pin` in the step itself
+/// would still build the future in the step's own frame before moving it.
+#[inline(never)]
+fn on_heap<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
 }
 
 /// The compaction journal appends an accepted view, an applied view and a marker durably before
@@ -376,13 +388,22 @@ impl<W: Writer> Journal for StoreJournal<'_, W> {
     }
 
     async fn entry_ordinal(&self, mid: &str) -> Result<Option<u64>, String> {
-        self.writer
-            .lock()
-            .await
-            .entry_by_mid(mid)
-            .await
-            .map(|entry| entry.map(|entry| entry.ordinal))
-            .map_err(|error| format!("{error:?}"))
+        on_heap(|| async {
+            let writer = self.writer.lock().await;
+            let own = writer.entry_by_mid(mid).await;
+            if let Some(entry) = own.map_err(|error| format!("{error:?}"))? {
+                return Ok(Some(entry.ordinal));
+            }
+            if writer.conversation().first_ordinal() == 1 {
+                return Ok(None);
+            }
+            // The caller asks only whether a cut there is early enough to be refused, and any
+            // place before the border is: which one a message of an earlier part has doesn't
+            // matter.
+            let earlier = writer.in_earlier_part(mid).await;
+            Ok(earlier.map_err(|error| format!("{error:?}"))?.then_some(0))
+        })
+        .await
     }
 }
 
@@ -435,6 +456,11 @@ pub fn unavailable_error(message: &str) -> broca_protocol::ProviderError {
 /// the entries and rejected if it names a message the transcript does not hold. So each sealed
 /// entry named by the applied or accepted view is read back and put in front, with its message.
 /// Rendering changes nothing: each of these entries is before the cut, which leaves it out.
+///
+/// A session that continues a chat doesn't hold the messages before its first one, but a view may
+/// cut through the last of them. So an entry with no parts stands in for that one, in front of
+/// everything else and under every view, since a view the provider answers a step with is checked
+/// against the transcript read before it ([`v2::views::MovedThrough::stand_in`]).
 pub struct Transcript {
     pub entries: Arc<Vec<cortexkit_role_compaction::read::Entry>>,
     /// The sealed messages put in front of the window's, for the stored prompt, with ordinals.
@@ -516,7 +542,8 @@ pub async fn transcript<W: Writer>(writer: &W, ctx: &Ctx) -> Result<Transcript, 
         })
         .map_err(LoopError::Parts)?;
     let window_start = conversation.window_start();
-    if window_start <= conversation.first_ordinal() {
+    let first = conversation.first_ordinal();
+    if window_start <= first && first == 1 {
         ctx.window
             .set_sealed(None, Vec::new(), Vec::new(), Vec::new());
     } else {
@@ -529,7 +556,7 @@ pub async fn transcript<W: Writer>(writer: &W, ctx: &Ctx) -> Result<Transcript, 
             }
         };
         if ctx.window.sealed_for().as_ref() != Some(&key) {
-            let (entries, messages, delivered) = sealed_entries(writer, ctx).await?;
+            let (entries, messages, delivered) = on_heap(|| front_entries(writer, ctx)).await?;
             ctx.window
                 .set_sealed(Some(key), entries, messages, delivered);
         }
@@ -540,20 +567,49 @@ pub async fn transcript<W: Writer>(writer: &W, ctx: &Ctx) -> Result<Transcript, 
     Ok(transcript)
 }
 
+/// What a transcript puts in front of the window's entries: the entries, their messages with
+/// ordinals, and the texts delivered with their calls.
+type Front = (
+    Vec<cortexkit_role_compaction::read::Entry>,
+    Vec<(u64, Arc<broca_protocol::Message>)>,
+    Vec<(String, Vec<Delivered>)>,
+);
+
+/// The entry that stands in for the last message before the session's first one, when an earlier
+/// part of the chat holds it, then the sealed entries the applied and accepted views name, in
+/// ordinal order.
+async fn front_entries<W: Writer>(writer: &W, ctx: &Ctx) -> Result<Front, LoopError> {
+    let conversation = writer.conversation();
+    let border = if conversation.first_ordinal() == 1 {
+        None
+    } else {
+        let moved = writer.moved_through().await?;
+        moved.and_then(|moved| moved_in_view(moved).stand_in())
+    };
+    let (mut entries, mut messages, delivered) =
+        if conversation.window_start() <= conversation.first_ordinal() {
+            Front::default()
+        } else {
+            let border = border.as_ref().map(|border| border.mid.as_str());
+            sealed_entries(writer, ctx, border).await?
+        };
+    if let Some(border) = border {
+        // Rendering lines messages up with entries by position, so the entry has one too.
+        let empty = broca_protocol::Message::new(broca_protocol::content::Role::System, Vec::new());
+        messages.insert(0, (border.ordinal, Arc::new(empty)));
+        entries.insert(0, border);
+    }
+    Ok((entries, messages, delivered))
+}
+
 /// The sealed entries the applied and accepted views name, in ordinal order, with their messages
-/// and delivered texts: what a transcript puts in front of the window's entries.
-#[allow(clippy::type_complexity)]
+/// and delivered texts. `border` is the message before the session's first one, which it doesn't
+/// hold.
 async fn sealed_entries<W: Writer>(
     writer: &W,
     ctx: &Ctx,
-) -> Result<
-    (
-        Vec<cortexkit_role_compaction::read::Entry>,
-        Vec<(u64, Arc<broca_protocol::Message>)>,
-        Vec<(String, Vec<Delivered>)>,
-    ),
-    LoopError,
-> {
+    border: Option<&str>,
+) -> Result<Front, LoopError> {
     use cortexkit_role_compaction::view::{EditOp, InsertAt};
     let conversation = writer.conversation();
     let window_start = conversation.window_start();
@@ -594,7 +650,7 @@ async fn sealed_entries<W: Writer>(
         .collect();
     let wanted: Vec<&String> = cuts
         .union(&named)
-        .filter(|mid| !in_window.contains(mid.as_str()))
+        .filter(|mid| !in_window.contains(mid.as_str()) && border != Some(mid.as_str()))
         .collect();
     let kept = sealed_transcript(writer).await?;
     let missing: Vec<String> = {
@@ -641,10 +697,11 @@ async fn sealed_entries<W: Writer>(
     parts
         .by_mid
         .retain(|mid, _| named_now.contains(mid.as_str()));
-    if let Some(mid) = cuts
-        .iter()
-        .find(|mid| !in_window.contains(mid.as_str()) && !parts.by_mid.contains_key(*mid))
-    {
+    if let Some(mid) = cuts.iter().find(|mid| {
+        !in_window.contains(mid.as_str())
+            && !parts.by_mid.contains_key(*mid)
+            && border != Some(mid.as_str())
+    }) {
         return Err(LoopError::Parts(format!(
             "a compaction view cuts through {mid}, which the session doesn't hold"
         )));
@@ -991,11 +1048,54 @@ pub async fn seal_ledger<W: Writer>(
 /// names the provider the state holds for it, so the new log restores who handed each view
 /// over. Empty when the session names no view.
 pub fn carried_views(state: &State, operations: &Operations) -> Result<Vec<Record>, LoopError> {
+    carried(state, operations, |_| true)
+}
+
+/// What an undo at message `ordinal` carries into the new log (`Session::revert_carrying`): the
+/// views of [`carried_views`] that cut nothing, or cut through a message the undo leaves or
+/// through the last one before the session's first. A view that cuts through an undone message
+/// can't be rendered any more, so the session drops it. An edit that names an undone message is
+/// left out when the view is rendered.
+pub async fn views_kept_by_undo<W: Writer>(
+    writer: &W,
+    bind: &BindIdentity,
+    ordinal: u64,
+) -> Result<Vec<Record>, LoopError> {
+    let records = writer.open_log_records().await?;
+    let state = restore(&records, bind, writer.operations()).map_err(LoopError::Parts)?;
+    let mut gone = Vec::new();
+    for view in [state.applied(), state.latest()].into_iter().flatten() {
+        let Some(through) = v2::views::cut_through(view) else {
+            continue;
+        };
+        let kept = match writer.entry_by_mid(through).await? {
+            Some(entry) => entry.ordinal < ordinal,
+            None => writer
+                .moved_through()
+                .await?
+                .is_some_and(|moved| moved.mid == through),
+        };
+        if !kept {
+            gone.push(view.version);
+        }
+    }
+    carried(&state, writer.operations(), |version| {
+        !gone.contains(&version)
+    })
+}
+
+/// [`carried_views`], without those whose version `keeps` doesn't name.
+fn carried(
+    state: &State,
+    operations: &Operations,
+    keeps: impl Fn(u64) -> bool,
+) -> Result<Vec<Record>, LoopError> {
     let record = |previous: Option<&ReceivedView>, view: &ReceivedView, by: Option<&str>| {
         view_record(previous, view, by).map_err(LoopError::Parts)
     };
     let mut carry = Vec::new();
     let applied = match (state.applied_received(), &operations.view_applied) {
+        (Some(applied), Some(_)) if !keeps(applied.view().version) => None,
         (Some(applied), Some(slot)) => {
             carry.push(record(None, applied, state.applied_by())?);
             // A copy of a view the session already applied, which rebuilds nothing, so a plan
@@ -1016,7 +1116,9 @@ pub fn carried_views(state: &State, operations: &Operations) -> Result<Vec<Recor
         }
     };
     if let Some(latest) = state.latest_received().filter(|latest| {
-        applied.is_none_or(|applied| latest.view().version != applied.view().version)
+        let version = latest.view().version;
+        let copied = applied.is_some_and(|applied| applied.view().version == version);
+        !copied && keeps(version)
     }) {
         carry.push(record(applied, latest, state.accepted_by())?);
     }
@@ -1686,7 +1788,10 @@ pub(crate) async fn notice_for_route<W: Writer, P, T>(
         notes::Next::Boundary(episodes),
     )
     .await;
-    let applied = ctx.session.state.lock().await.applied_identity();
+    let (applied, own) = {
+        let state = ctx.session.state.lock().await;
+        (state.applied_identity(), state.own_entries(entries))
+    };
     let mut setup = v2::conditions::setup_request(
         &ctx.preset,
         &conditions,
@@ -1695,8 +1800,8 @@ pub(crate) async fn notice_for_route<W: Writer, P, T>(
         COMPACTION_PAGE_ENTRIES_IN_MEMORY,
     );
     setup.applied_view = applied.clone();
-    setup.newest = v2::views::newest(entries);
-    ctx.session.runtime.observe(entries);
+    setup.newest = v2::views::newest(own);
+    ctx.session.runtime.observe(own);
     ctx.session
         .runtime
         .flush(
