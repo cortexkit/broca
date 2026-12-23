@@ -91,7 +91,7 @@ async fn the_request_of_a_call_is_found_without_reading_its_whole_run() {
         // The same calls of both runs, those of the last steps: two large batches are among them.
         for (seq, intent) in intents.iter().rev().take(198).step_by(7) {
             let before = backend.object_reads();
-            let found = request_of(&session, *seq, intent).await.unwrap();
+            let found = request_of(&session, *seq, intent, &unread).await.unwrap();
             reads = reads.max(backend.object_reads() - before);
             if steps == 20 {
                 assert_eq!(found, request_from_the_run(&session, *seq, intent).await);
@@ -121,7 +121,10 @@ async fn tag_request_cost() {
         let expected = request_from_the_run(&session, *seq, intent).await;
         let whole = (backend.object_reads() - before, began.elapsed());
         let (before, began) = (backend.object_reads(), Instant::now());
-        assert_eq!(request_of(&session, *seq, intent).await.unwrap(), expected);
+        assert_eq!(
+            request_of(&session, *seq, intent, &unread).await.unwrap(),
+            expected
+        );
         let back = (backend.object_reads() - before, began.elapsed());
         println!(
             "{messages} | {}, {:?} | {}, {:?}",

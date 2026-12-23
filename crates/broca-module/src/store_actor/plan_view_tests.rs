@@ -162,6 +162,7 @@ async fn ask(commands: &Harness, request: StoreReadRequest) -> StoreReadReply {
                 stream_head: None,
                 entry_speaks_for,
                 class: None,
+                store: None,
             };
             crate::store_reads::execute(&view, &context, &request).await
         }

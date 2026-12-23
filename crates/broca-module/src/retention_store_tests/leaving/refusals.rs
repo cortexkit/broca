@@ -99,6 +99,7 @@ impl Rig {
                 include_display_facts: false,
                 include_tools: false,
                 include_rich_ui: false,
+                include_sealed: false,
                 include_reply_method: false,
             }),
             StoreReadRequest::Entries { from: 1, limit: 4 },
