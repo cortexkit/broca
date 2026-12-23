@@ -767,6 +767,51 @@ async fn requests_at_the_border_are_those_of_a_session_of_its_own() {
     }
 }
 
+/// When a run's step applies a view, the marker of its cut says after which part number the
+/// provider's numbering goes on. Up to a cut at the border no message of the session has such a
+/// number, so the marker names the border's own checkpoint, as after `session.install_view`. That
+/// holds for a view the provider answers the step with, and for one accepted before the run. After
+/// a cut among the session's messages it goes on after their numbers.
+#[tokio::test]
+async fn a_step_that_cuts_at_the_border_keeps_the_borders_checkpoint() {
+    let older = nowhere();
+    let (border, first) = (older.border().clone(), older.start().first);
+    let at_border = ("msg_u1", first, border.tag_checkpoint);
+    // `msg_u1` has one part number and `msg_a1` two.
+    let after_it = ("msg_u2", first + 2, border.tag_checkpoint + 3);
+    for (through, expected) in [(border.mid.as_str(), at_border), ("msg_a1", after_it)] {
+        for accepted_before in [false, true] {
+            let case = format!("through {through}, accepted before: {accepted_before}");
+            let backend: &'static MemoryBackend = Box::leak(Box::default());
+            let mut session = with_exchanges(continuing(backend, &older).await).await;
+            let mut parts = MemoryParts::default();
+            let compactor = Compactor::default();
+            let run = ("r0", "m0");
+            run_once(&mut session, &mut parts, &compactor, run, "First.").await;
+            if accepted_before {
+                let held = MemoryParts {
+                    parts: parts.parts.clone(),
+                };
+                let (commands, served) = serve_with(session, held);
+                assert_eq!(apply(&commands, &cut(1, through)).await, "accepted");
+                drop(commands);
+                session = served.await.unwrap();
+            } else {
+                compactor.answer_next_ride(cut(1, through));
+            }
+            assert!(session.operations.view_applied.is_none(), "{case}");
+            assert!(session.conversation.marker.is_none(), "{case}");
+            // Another model, so that the step asks the provider for a view.
+            let run = ("r1", "m1");
+            run_once(&mut session, &mut parts, &compactor, run, "Next.").await;
+            assert!(session.operations.view_applied.is_some(), "{case}");
+            let marker = session.conversation.marker.as_ref().unwrap();
+            let kept = (marker.first_kept_mid.as_str(), marker.first_kept_ordinal);
+            assert_eq!((kept.0, kept.1, marker.checkpoint), expected, "{case}");
+        }
+    }
+}
+
 /// A provider may go back from a cut of the session's own messages to the border. The messages
 /// between the two cuts are sealed by then, and the request holds them again: every message from
 /// the session's first one on.

@@ -1837,6 +1837,9 @@ async fn an_applied_view_records_whether_it_kept_the_conversations_head() {
     assert_eq!(*journal.heads.lock().unwrap(), [true, false, true]);
 }
 
+#[path = "border_tests.rs"]
+mod border;
+
 #[path = "statement_seq_tests.rs"]
 mod statement_seq;
 
