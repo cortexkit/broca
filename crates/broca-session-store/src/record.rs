@@ -1778,7 +1778,7 @@ message! {
 message! {
     /// A session that ran outside the current compaction contract moved onto it: the run whose
     /// start shares this record's batch is its first run on the contract. The messages already
-    /// placed, ordinals 1 through `through_ordinal`, keep their records and their facts; what
+    /// placed, the session's first through `through_ordinal`, keep their records and their facts; what
     /// `session.entries` serves about them on the contract was decided here, once, and is stored
     /// in the session object `overlay` names. Written after the run's input records, so the run's
     /// start is still followed directly by its input. A session enrolls at most once.
@@ -1835,7 +1835,8 @@ message! {
 
 message! {
     /// An enrollment's per-message decisions, the body of the object [`EnrollmentOverlayRef`]
-    /// names: one entry per ordinal from 1 through the enrollment's `through_ordinal`, in order.
+    /// names: one entry per ordinal from the session's first message through the enrollment's
+    /// `through_ordinal`, in order.
     #[derive(Debug, Clone, PartialEq, Serialize)]
     pub struct EnrolledEntries {
         1 rep entries: EnrolledEntry,

@@ -29,13 +29,14 @@
 use std::sync::Arc;
 
 use broca_protocol::json::Json;
+use broca_records::floor::SEALED_IMPORT_FEATURE;
 
 use super::media::MediaError;
 use super::{AppendSource, Appended, Session, SessionError};
 use crate::backend::{SessionBackend, Version};
 use crate::codec::{hex, Message as _};
 use crate::fold::conversation::Conversation;
-use crate::head::{Head, PendingDeletion, Residence};
+use crate::head::{EarlierParts, Head, PendingDeletion, Residence, SessionBeginning};
 use crate::keys::random_id;
 use crate::record::{
     ImportReceipt, ImportedId, ImportedIdMap, ImportedIds, Placement, Record, SealedMove,
@@ -525,10 +526,16 @@ impl<B: SessionBackend> Session<B> {
     /// head lists this session's open log, which the replacement no longer names, for deletion
     /// from `now_ms` on, after the usual grace period. Only a session that never sealed or
     /// changed its log is replaced: everything else it stores would be left unnamed.
+    ///
+    /// `beginning` is where the replacement starts in its chat, and the parts holding the messages
+    /// before it: an import that continues a chat publishes both together with its rows. `None`
+    /// keeps what this session's head says. A session that already says where it starts keeps it,
+    /// so another `beginning` is refused, as is one that can't be true, with nothing written.
     pub async fn stage_replacement<S: SessionBackend>(
         &self,
         staging: S,
         now_ms: u64,
+        beginning: Option<SessionBeginning>,
     ) -> Result<Session<S>, SessionError> {
         let head = &self.head;
         if head.last_change.is_some()
@@ -541,6 +548,22 @@ impl<B: SessionBackend> Session<B> {
                 "only a session that never changed its log is replaced".into(),
             ));
         }
+        let (start, earlier) = match beginning {
+            None => (head.start, head.earlier.clone()),
+            Some(SessionBeginning { start, earlier }) => {
+                let parts = (!earlier.is_empty()).then_some(EarlierParts { parts: earlier });
+                (Some(start), parts)
+            }
+        };
+        if head.start.is_some() && (head.start, &head.earlier) != (start, &earlier) {
+            return Err(SessionError::Fold(
+                "the session already starts somewhere else in its chat".into(),
+            ));
+        }
+        let mut features = head.features.clone();
+        if start.is_some() && !features.iter().any(|name| name == SEALED_IMPORT_FEATURE) {
+            features.push(SEALED_IMPORT_FEATURE.to_owned());
+        }
         let log = random_id();
         let replacement = Head {
             format: head.format,
@@ -549,7 +572,7 @@ impl<B: SessionBackend> Session<B> {
             incarnation: head.incarnation,
             history_version: self.operations.history_version,
             residence: Residence::Creating(log),
-            features: head.features.clone(),
+            features,
             keys: head.keys.clone(),
             generation: random_id(),
             next_seq: 1,
@@ -569,7 +592,8 @@ impl<B: SessionBackend> Session<B> {
             cold_since_ms: None,
             appends_in_conversation: head.appends_in_conversation,
             cipher: head.cipher,
-            start: head.start,
+            start,
+            earlier,
         };
         Session::create_from_head(staging, self.addr.clone(), replacement, &self.key, log).await
     }

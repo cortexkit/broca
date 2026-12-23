@@ -1138,6 +1138,10 @@ fn every_read_equals_a_fresh_views_at_every_step() {
 }
 
 async fn compare_reads_at_every_step() {
+    crate::chat_start::at_each_start(compare_reads_at_every_step_at).await;
+}
+
+async fn compare_reads_at_every_step_at() {
     let m = module(vec![
         read_step("a1"),
         text_step("a2", "one"),

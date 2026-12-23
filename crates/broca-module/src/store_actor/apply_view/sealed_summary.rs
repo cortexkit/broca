@@ -130,10 +130,11 @@ impl SealedSummaryCache {
 }
 
 impl SealedSummary {
-    pub(super) fn new(history: History) -> Self {
+    /// A summary of nothing yet, for a session whose first message has number `first`.
+    pub(super) fn new(history: History, first: u64) -> Self {
         Self {
             history,
-            before: 1,
+            before: first,
             running: Some(Vec::new()),
             last_visible: None,
             last_non_system: None,
@@ -229,7 +230,7 @@ mod tests {
             enrollment: None,
         };
         let addr = |i| SessionAddr(format!("{i:016x}"));
-        let summary = Arc::new(SealedSummary::new(history.clone()));
+        let summary = Arc::new(SealedSummary::new(history.clone(), 1));
         for i in 0..SESSION_LIMIT {
             cache.put(addr(i), Arc::clone(&summary));
         }

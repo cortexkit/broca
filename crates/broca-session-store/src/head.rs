@@ -21,6 +21,10 @@ use broca_records::floor::SEALED_IMPORT_FEATURE;
 use crate::codec::{ByteBuf, DecodeError, DecodeErrorKind, Id128, Message as _};
 use crate::keys::{self, Cipher, DataKey, DeploymentKey, UnwrapError};
 
+mod earlier;
+
+pub use earlier::{EarlierPart, EarlierParts, SessionBeginning};
+
 /// The head format this build writes and reads. A head of any other format refuses by name.
 pub const HEAD_FORMAT: u32 = 1;
 
@@ -227,6 +231,10 @@ crate::message! {
         19 opt [must] cipher: Cipher,
         /// Present even for archives starting at ordinal 1, so older readers refuse them.
         20 opt [must] start: SessionStart,
+        /// The sealed parts holding the chat's messages before `start`, when another session
+        /// wrote them. Written with the start and never changed, so it needs no record of its own,
+        /// and must-understand, so no reader takes the session's first message for the chat's.
+        21 opt [must] earlier: EarlierParts,
     }
 }
 
@@ -241,6 +249,11 @@ impl Head {
         self.start.map_or(1, |start| start.first_ordinal)
     }
 
+    /// The highest part number before the session's first message, or 0.
+    pub(crate) fn tag_before(&self) -> u64 {
+        self.start.map_or(0, |start| start.tag_before)
+    }
+
     /// Whether the rows an import writes into the session may carry `EntryFacts::imported_display`:
     /// only an archive's may, whose head has both the start and the feature.
     pub(crate) fn takes_imported_displays(&self) -> bool {
@@ -249,6 +262,13 @@ impl Head {
                 .features
                 .iter()
                 .any(|name| name == SEALED_IMPORT_FEATURE)
+    }
+
+    /// Refuses a head whose account of where the session begins can't be true. A writer checks it
+    /// before it writes the session's first head, and every reader checks it again.
+    pub(crate) fn check_beginning(&self) -> Result<(), DecodeError> {
+        self.check_start()?;
+        self.check_earlier()
     }
 
     /// The start and the feature are written together, so a head with only one of them wasn't
@@ -371,7 +391,7 @@ pub(crate) fn open_with_data_key(bytes: &[u8], key: &DataKey) -> Result<Head, He
     if !authentic {
         return Err(HeadError::Authentication);
     }
-    head.check_start().map_err(HeadError::Decode)?;
+    head.check_beginning().map_err(HeadError::Decode)?;
     Ok(head)
 }
 
@@ -432,7 +452,7 @@ pub(crate) fn open_with_deployment_id(
             (key, Some(id))
         }
     };
-    head.check_start().map_err(HeadError::Decode)?;
+    head.check_beginning().map_err(HeadError::Decode)?;
     Ok((head, key, deployment_id))
 }
 

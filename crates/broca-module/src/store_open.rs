@@ -155,6 +155,10 @@ pub struct StoreRuntime {
     pub(crate) object_reads: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     held_reopen_projection: Option<(Arc<tokio::sync::Notify>, PathBuf)>,
+    /// Where the chats of the sessions this runtime creates begin. No operation creates a
+    /// session that begins after message 1.
+    #[cfg(test)]
+    chat_start: crate::chat_start::Start,
     #[cfg(test)]
     summary_build_gate: Option<Arc<tokio::sync::Notify>>,
 }
@@ -409,6 +413,8 @@ impl StoreRuntime {
             object_reads: Arc::default(),
             #[cfg(test)]
             held_reopen_projection: None,
+            #[cfg(test)]
+            chat_start: crate::chat_start::current(),
             #[cfg(test)]
             summary_build_gate: None,
         })
@@ -1677,6 +1683,34 @@ impl StoreRuntime {
         }
     }
 
+    /// Creates the session a first send opens, whose served history starts at `history_version`.
+    async fn create_session(
+        &self,
+        backend: LocalBackend,
+        addr: SessionAddr,
+        triple: SessionTriple,
+        history_version: u64,
+    ) -> Result<Session<LocalBackend>, SessionError> {
+        #[cfg(test)]
+        if self.chat_start.first != 1 {
+            let crate::chat_start::Start { first, tag_before } = self.chat_start;
+            let deployment = self.deployment();
+            return Box::pin(Session::create_at_ordinal(
+                backend, addr, triple, deployment, false, first, tag_before,
+            ))
+            .await;
+        }
+        Session::create_with_history_version(
+            backend,
+            addr,
+            triple,
+            self.deployment(),
+            false,
+            history_version,
+        )
+        .await
+    }
+
     /// Opens the session `key` as the actor for registry slot `gen`: creating it in the root of
     /// class `create` when that is given, else loading it from the root holding its head. The
     /// caller holds the session `lease`, which the actor keeps for its whole life.
@@ -1732,15 +1766,7 @@ impl StoreRuntime {
                 .map(broca_session_store::expired::Marker::next_history_version)
                 .max()
                 .unwrap_or(0);
-            Session::create_with_history_version(
-                backend,
-                addr,
-                triple,
-                self.deployment(),
-                false,
-                history_version,
-            )
-            .await
+            Box::pin(self.create_session(backend, addr, triple, history_version)).await
         } else {
             let load_addr = addr.clone();
             crate::closed_view_load::writer_load(&load_addr.0, Box::pin(async {

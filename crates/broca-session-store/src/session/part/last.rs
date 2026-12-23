@@ -91,7 +91,9 @@ impl SealedState {
             return Ok(None);
         };
         let key = place.key.frame_key();
-        let overlay = read_overlay(place.backend, place.addr, &key, &enrolled.overlay).await?;
+        let first = self.session.messages_before + 1;
+        let overlay =
+            read_overlay(place.backend, place.addr, &key, &enrolled.overlay, first).await?;
         covers(&overlay, enrolled)?;
         Ok(Some(overlay))
     }

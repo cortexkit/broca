@@ -33,6 +33,8 @@ pub(crate) type OverlayCache = std::sync::Mutex<Option<(EnrollmentOverlayRef, En
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnrollmentOverlay {
     entries: Arc<EnrolledEntries>,
+    /// The number of the session's first message, which the first entry is about.
+    first: u64,
 }
 
 /// The overlay holds only its entries, which the session's memory report counts.
@@ -49,32 +51,33 @@ thread_local! {
 }
 
 impl EnrollmentOverlay {
-    /// The overlay over `entries`, which must hold one entry per ordinal from 1, in order.
-    pub fn new(entries: Arc<EnrolledEntries>) -> Result<Self, String> {
+    /// The overlay over `entries`, which must hold one entry per ordinal from `first`, the
+    /// number of the session's first message, in order.
+    pub fn new(entries: Arc<EnrolledEntries>, first: u64) -> Result<Self, String> {
         #[cfg(test)]
         ORDINALS_CHECKED.with(|checked| checked.set(checked.get() + entries.entries.len() as u64));
         if let Some((at, entry)) = entries
             .entries
             .iter()
             .enumerate()
-            .find(|(at, entry)| entry.ordinal != *at as u64 + 1)
+            .find(|(at, entry)| entry.ordinal != first + *at as u64)
         {
             return Err(format!(
                 "its entry at position {at} names ordinal {}",
                 entry.ordinal
             ));
         }
-        Ok(Self { entries })
+        Ok(Self { entries, first })
     }
 
     /// The newest message placed before the session enrolled.
     pub fn through_ordinal(&self) -> u64 {
-        self.entries.entries.len() as u64
+        self.first - 1 + self.entries.entries.len() as u64
     }
 
     /// The decision about message `ordinal`, if it was placed before the session enrolled.
     pub fn entry(&self, ordinal: u64) -> Option<&EnrolledEntry> {
-        let at = usize::try_from(ordinal.checked_sub(1)?).ok()?;
+        let at = usize::try_from(ordinal.checked_sub(self.first)?).ok()?;
         self.entries.entries.get(at)
     }
 
@@ -144,13 +147,14 @@ pub(crate) fn enrollment_name(overlay: &EnrollmentOverlayRef) -> String {
     )
 }
 
-/// The decisions stored in the object `named` points at. One that is missing or doesn't read is
-/// damage.
+/// The decisions stored in the object `named` points at, about the messages from `first` on. One
+/// that is missing or doesn't read is damage.
 pub(super) async fn read_overlay<B: SessionBackend>(
     backend: &B,
     addr: &SessionAddr,
     key: &FrameKey,
     named: &EnrollmentOverlayRef,
+    first: u64,
 ) -> Result<EnrollmentOverlay, SessionError> {
     let name = enrollment_name(named);
     let damaged = |reason: &str| SessionError::EnrollmentDamaged(format!("{name}: {reason}"));
@@ -163,7 +167,7 @@ pub(super) async fn read_overlay<B: SessionBackend>(
         .ok_or_else(|| damaged("doesn't open under the session key"))?;
     let entries = EnrolledEntries::decode(&bytes)
         .map_err(|error| damaged(&format!("doesn't decode: {error}")))?;
-    EnrollmentOverlay::new(Arc::new(entries)).map_err(|error| damaged(&error))
+    EnrollmentOverlay::new(Arc::new(entries), first).map_err(|error| damaged(&error))
 }
 
 /// Refuses decisions that don't cover exactly the messages placed before the session enrolled.
@@ -200,8 +204,8 @@ impl<B: SessionBackend> Session<B> {
             return Err(SessionError::Poisoned);
         }
         let entries = Arc::new(entries.clone());
-        let checked =
-            EnrollmentOverlay::new(entries.clone()).map_err(SessionError::EnrollmentDamaged)?;
+        let checked = EnrollmentOverlay::new(entries.clone(), self.first_ordinal())
+            .map_err(SessionError::EnrollmentDamaged)?;
         let overlay = EnrollmentOverlayRef {
             log: self.log,
             generation: self.head.generation,
@@ -246,6 +250,7 @@ impl<B: SessionBackend> Session<B> {
                     &self.addr,
                     &self.key.frame_key(),
                     &enrolled.overlay,
+                    self.first_ordinal(),
                 )
                 .await?;
                 *self.enrollment.lock().expect("enrollment cache") =

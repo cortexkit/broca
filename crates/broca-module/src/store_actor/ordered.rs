@@ -527,7 +527,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 None => restored().await?,
             }
         };
-        let entries = if self.session.conversation.window_start() > 1 {
+        let entries = if self.session.conversation.window_start() > self.session.first_ordinal() {
             self.window_and_named(super::apply_view::named_mids(
                 state.latest().into_iter().chain(state.applied()),
             ))

@@ -365,6 +365,8 @@ fn seeded(history: HeadHistory, floor: Option<u64>) -> Result<Seed, ImportRefusa
             now_ms: 5,
             prefix: "gfeed",
             first_seq: 10,
+            first_ordinal: 1,
+            tag_before: 0,
         },
     )
 }
@@ -411,6 +413,8 @@ fn an_imports_retention_gives_the_session_a_deadline() {
                 now_ms: 5_000,
                 prefix: "gfeed",
                 first_seq: 10,
+                first_ordinal: 1,
+                tag_before: 0,
             },
         )
         .unwrap();

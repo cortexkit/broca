@@ -46,31 +46,35 @@ use last::{LastMessage, SealedState};
 use names::Names;
 use reader::{Attempt, CallMap, Pinned};
 
-/// Names a sealed part of a session, at one exact state. The strings are opaque to everyone but
-/// this library.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PartRef {
-    /// The session, by its address in the store and a digest of its whole identity.
-    pub locator: String,
-    /// The session's incarnation, which changes when its history is replaced.
-    pub incarnation: String,
-    /// The part's exact state: that its last message, and so every message before it, is the
-    /// one that was named.
-    pub position: String,
-    /// The part's first message, counted in the whole chat.
-    pub first: u64,
-    /// The highest part number before the first message, or 0.
-    pub tag_before: u64,
-    pub through: PartThrough,
+crate::message! {
+    /// Names a sealed part of a session, at one exact state. The strings are opaque to everyone
+    /// but this library. A session that continues the chat stores it in its head.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    pub struct PartRef {
+        /// The session, by its address in the store and a digest of its whole identity.
+        1 req locator: String,
+        /// The session's incarnation, which changes when its history is replaced.
+        2 req incarnation: String,
+        /// The part's exact state: that its last message, and so every message before it, is the
+        /// one that was named.
+        3 req position: String,
+        /// The part's first message, counted in the whole chat.
+        4 req first: u64,
+        /// The highest part number before the first message, or 0.
+        5 req tag_before: u64,
+        6 req through: PartThrough,
+    }
 }
 
-/// A part's last message.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PartThrough {
-    pub ordinal: u64,
-    pub mid: String,
-    /// The highest part number up to and including this message.
-    pub tag_checkpoint: u64,
+crate::message! {
+    /// A part's last message.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    pub struct PartThrough {
+        1 req ordinal: u64,
+        2 req mid: String,
+        /// The highest part number up to and including this message.
+        3 req tag_checkpoint: u64,
+    }
 }
 
 /// Why a part can't be opened or read. It says nothing about where the part is or what it holds.
@@ -390,7 +394,7 @@ async fn name_part<B: SessionBackend>(
         incarnation: names::incarnation(&head.incarnation),
         position: names::position(last.seq),
         first: head.first_ordinal(),
-        tag_before: head.start.map_or(0, |start| start.tag_before),
+        tag_before: head.tag_before(),
         through: last.through,
     }))
 }

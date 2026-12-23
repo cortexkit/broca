@@ -43,8 +43,7 @@ pub async fn resolve<B: SessionBackend>(
     let (shown, call_mid) = request_of(session, intent_seq, &intent).await?;
     // An undo that removed the call's message removed the request's answer with it: the call
     // is no longer part of the session's history.
-    let present = session
-        .entries_by_mid(std::slice::from_ref(&call_mid))
+    let present = crate::chat_border::entries_by_id(session, std::slice::from_ref(&call_mid))
         .await
         .map_err(|error| {
             crate::store_read::read_failed(&session.head().triple, Some(&intent.run_id), error)
@@ -84,7 +83,8 @@ pub async fn resolve<B: SessionBackend>(
         .await
         .map_err(|error| crate::store_read::read_failed(&session.head().triple, None, error))?
     {
-        if resolved.ordinal <= receipt.imported_messages {
+        // The import wrote the session's first messages.
+        if resolved.ordinal < session.first_ordinal() + receipt.imported_messages {
             return Err(refused(
                 UNKNOWN_TAG,
                 format!("part number {tag} is on a message the session imported"),
@@ -100,15 +100,9 @@ async fn intent_of<B: SessionBackend>(
     session: &Session<B>,
     call_key: &str,
 ) -> Result<(u64, ToolIntent), ServeError> {
-    session
-        .find_id(IdKind::CallKey, call_key)
+    crate::chat_border::call_by_key(session, call_key)
         .await
         .map_err(|error| crate::store_read::read_failed(&session.head().triple, None, error))?
-        .into_iter()
-        .find_map(|(seq, record)| match record {
-            Record::ToolIntent(intent) => Some((seq, intent)),
-            _ => None,
-        })
         .ok_or_else(|| refused(UNKNOWN_CALL, format!("no call has key {call_key}")))
 }
 

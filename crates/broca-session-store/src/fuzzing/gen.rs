@@ -1704,7 +1704,7 @@ mod stored {
         cold_since_ms,
         appends_in_conversation,
         cipher,
-    } runtime { start });
+    } runtime { start, earlier });
     variants!(
         crate::keys::Cipher: crate::keys::Cipher::XChaCha20Poly1305,
         crate::keys::Cipher::None,
