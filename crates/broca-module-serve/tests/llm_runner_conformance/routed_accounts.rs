@@ -243,9 +243,9 @@ pub(super) fn seed_catalog(
         if provider == "anthropic" {
             // A fork-routing head can start at the fast tier. Its synthetic model must price
             // that tier just as a production model offering it must.
-            value["models"][&model]["rate.input.mode.priority"] =
+            value["models"][&model]["rate.input.mode.fast"] =
                 json!({"currency":"USD","exponent":9,"state":"priced","units":2_000_000_000_u64});
-            value["models"][&model]["rate.output.mode.priority"] =
+            value["models"][&model]["rate.output.mode.fast"] =
                 json!({"currency":"USD","exponent":9,"state":"priced","units":4_000_000_000_u64});
         }
         if provider == "openai" {

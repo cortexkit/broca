@@ -50,6 +50,8 @@ include!("../queued_service_tier_tests.rs");
 include!("../service_tier_writer_tests.rs");
 include!("../service_tier_answer_tests.rs");
 include!("../service_tier_spending_tests.rs");
+#[path = "../service_level_e2e_tests.rs"]
+mod service_levels;
 include!("../default_effort_head_tests.rs");
 include!("../auth_hint_writer_tests.rs");
 include!("../vault_request_tests.rs");

@@ -419,6 +419,13 @@ fn fork_uses_the_logical_service_tier_after_a_step_down() {
     assert_eq!(fork_service_tier(&config), Some("standard"));
 }
 
+#[test]
+fn fork_of_a_head_that_asked_for_no_level_asks_for_none() {
+    let mut config = plain_run_config();
+    config.frozen_render_config = serde_json::json!({"service_tier_applied": "standard"});
+    assert_eq!(fork_service_tier(&config), None);
+}
+
 fn assert_fork_release(router: &ForkRouting, admissions: usize) {
     let requests = router.requests.lock().unwrap();
     assert_eq!(requests.len(), admissions + 1);
