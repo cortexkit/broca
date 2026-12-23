@@ -37,6 +37,7 @@ mod anthropic_restart;
 mod google_selection;
 mod media_admission;
 mod model_list_id;
+mod model_list_levels;
 mod recorded_tier_reader;
 mod route_limits_rollback;
 include!("../workers_ai_chat_tests.rs");

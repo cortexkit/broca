@@ -125,6 +125,7 @@ impl LiveLoopExecutor {
         req: &broca_core::RunRequest,
         saved: &Saved,
         budget: Option<&broca_session_loop::spend_limit::RunBudget>,
+        model_list: &AdmissionList,
     ) -> Result<AccountChoice, RunError> {
         let waiting = |why: &str| {
             tracing::warn!(target: "accounts", run_id = %req.run_id.0, why,
@@ -154,12 +155,11 @@ impl LiveLoopExecutor {
         {
             return waiting("the vault has no current listing");
         }
-        let catalog = broca_catalog::catalog().ok();
-        let catalog_serves = move |id: &str| {
-            catalog
-                .as_ref()
-                .is_some_and(|catalog| catalog.serves_provider(id))
-        };
+        // This read also pins the list that a lower approved level is applied from. A refresh
+        // that ends while routing decides must not take the run's own list away from it.
+        let catalog = model_list.read().ok();
+        let catalog_serves =
+            move |id: &str| catalog.is_some_and(|catalog| catalog.serves_provider(id));
         replay_saved_admission(
             &routing,
             &saved.admission,

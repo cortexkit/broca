@@ -38,6 +38,9 @@ struct Routing {
     /// Whether a scoped session gets a route of its own.
     scoped: AtomicBool,
     remove_logins_before_reply: Mutex<Option<Arc<ListingCache>>>,
+    /// Becomes the process's model list before the next reply, as a refresh that ends while
+    /// routing decides would leave it.
+    replace_list_before_reply: Mutex<Option<Arc<broca_catalog::CatalogCache>>>,
 }
 
 impl Routing {
@@ -86,6 +89,15 @@ impl RoutingTransport for Route {
             .lock()
             .unwrap()
             .push((self.scope.clone(), request["params"].clone()));
+        if let Some(next) = self
+            .routing
+            .replace_list_before_reply
+            .lock()
+            .unwrap()
+            .take()
+        {
+            broca_catalog::install_global_catalog_cache(next);
+        }
         if let Some(cache) = self
             .routing
             .remove_logins_before_reply
@@ -1438,6 +1450,34 @@ async fn an_approved_lower_level_is_read_only_from_the_runs_own_list() {
     let sent = body(&rig.http.requests.lock().unwrap()[0]);
     assert_eq!(sent["service_tier"], "priority");
     assert_eq!(rig.run_config().await.trust_id.as_deref(), Some("list-a"));
+    rig.close().await;
+}
+
+/// The recheck finds the run's own list, and another one replaces it while routing decides. The
+/// lower level is still applied from the run's own list, the one the recheck began with.
+#[tokio::test]
+async fn a_list_replaced_during_a_recheck_leaves_the_runs_own_list_to_it() {
+    if !run_catalog_drift_child(
+        "saved_admission::a_list_replaced_during_a_recheck_leaves_the_runs_own_list_to_it",
+    ) {
+        return;
+    }
+    let _own = install_tier_catalog_under(false, Some("list-a"));
+    let mut rig = Rig::start("saved-admission-replaced").await;
+    rig.refused_fresh(None).await;
+
+    let other = tier_catalog_under(false, Some("list-b"), |_| {});
+    *rig.routing.replace_list_before_reply.lock().unwrap() = Some(other);
+    rig.routing.answer(approved(OPENAI_ALIAS_KEY, "fast", None));
+    let end = rig.recheck(None).await;
+    assert_eq!(end.result.unwrap().reason, RunFinishReason::Completed);
+    let loaded = broca_catalog::catalog().unwrap();
+    assert_eq!(loaded.trust_id(), Some("list-b"));
+    let sent = body(&rig.http.requests.lock().unwrap()[0]);
+    assert_eq!(sent["service_tier"], "priority");
+    let config = rig.run_config().await;
+    assert_eq!(config.trust_id.as_deref(), Some("list-a"));
+    assert_eq!(config.frozen_render_config["service_tier_applied"], "fast");
     rig.close().await;
 }
 

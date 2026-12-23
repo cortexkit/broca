@@ -944,6 +944,8 @@ fn resolve_provider_inner(
             if recorded.service_tier_applied == Some(broca_protocol::LogicalServiceTier::Standard) {
                 service_tier::check_frozen_standard(route, recorded)?;
             } else {
+                // The newest list, not `opts.catalog`: whether the provider still sells the level
+                // is a fact about now, and this check can only refuse the recorded settings.
                 let catalog = crate::catalog().map_err(|error| error.to_string())?;
                 recheck_frozen_service_tier(&catalog, route, vendor, model_id, recorded)?;
             }

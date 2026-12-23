@@ -2570,7 +2570,7 @@ impl LiveLoopExecutor {
             (Some(offer), _) => Ok(offer.clone()),
             // A recheck whose pause saved its request asks exactly that request again.
             (None, Some(saved)) => {
-                Box::pin(self.replay_saved(job.req, saved, job.spend_budget)).await
+                Box::pin(self.replay_saved(job.req, saved, job.spend_budget, &model_list)).await
             }
             (None, None) => {
                 // A fresh run applies the queued send's level. A readmission asks for the
@@ -4071,17 +4071,15 @@ impl LiveLoopExecutor {
             if opaque && req.cache.as_ref().and_then(|cache| cache.ttl).is_none() {
                 None
             } else if fresh_episode {
-                let family_for_cache = family_override.or_else(|| {
-                    model_list
-                        .read()
-                        .ok()
-                        .and_then(|list| list.wire_family(provider, req.model.model_id.as_str()))
-                });
+                let model = req.model.model_id.as_str();
+                let list = model_list.read().ok();
+                let family_for_cache =
+                    family_override.or_else(|| list?.wire_family(provider, model));
                 family_for_cache.and_then(|family| {
                     let policy = broca_module_serve::resolve_cache_policy(
                         family,
                         provider,
-                        on_moonshot_paid_api(family_override, provider, &req.model),
+                        on_moonshot_paid_api(list, family_override, provider, model),
                         req.cache.as_ref(),
                         &self.cache_table,
                         &req.session,
