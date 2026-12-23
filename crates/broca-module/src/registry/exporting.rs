@@ -181,11 +181,12 @@ impl LineageRegistry {
             return Err(not_frozen);
         };
         let addr = SessionAddr(broca_core::session_addr(key));
-        runtime.refuse_left(&addr)?;
+        // Before anything else, so that nobody else learns even that the chat went on elsewhere.
         let ownership = self.owner_ownership(key).await?;
         if !may_move(&ownership, principal, scope) {
             return Err(PackageError::NotPermitted);
         }
+        runtime.refuse_left(&addr)?;
         let view = self.package_view(&runtime, key).await?;
         let view = view.ok_or_else(|| not_frozen.clone())?;
         let freeze = view.operations.harness_freeze.as_ref();
@@ -412,6 +413,11 @@ impl LineageRegistry {
         let packages = &self.inner.packages;
         if runtime.left_mark(&addr)?.is_some() {
             packages.forget(&addr.0, None);
+            // Its packages are gone, which only their readers and the session's owner hear.
+            let view = runtime.current_view(key).await?;
+            if let Some(export) = view.as_ref().and_then(|view| exported(view, package_id)) {
+                self.admit(key, principal, scope, &export.receipt).await?;
+            }
             return Err(PackageError::Gone);
         }
         let position = stored_position(&runtime, key, &addr).await?;

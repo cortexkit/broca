@@ -19,7 +19,7 @@ async fn freeze_as(side: &Side, name: &str) -> FreezeAnswer {
     let request = FreezeRequest::new(format!("move-{name}"), format!("freeze-{name}"));
     match ask(side, MoveRequest::Freeze(request)).await {
         MoveAnswer::Freeze(answer) => answer,
-        MoveAnswer::Aborted => panic!("a freeze is answered as one"),
+        _ => panic!("a freeze is answered as one"),
     }
 }
 

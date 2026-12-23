@@ -15,34 +15,23 @@ fn import() -> Value {
     })
 }
 
-/// The operations aren't released yet, so they are answered as any unknown method is.
+/// Every operation that the module declares is one it decodes, and checks the caller of itself.
 #[test]
-fn the_operations_are_unknown_until_they_are_served() {
-    const { assert!(!SERVED) }
-    for (method, params) in [
-        (ops::HARNESS_MOVE_IMPORT, import()),
-        (
-            ops::SEALED_HISTORY_LEAVE,
-            json!({"move_id": "m", "request_key": "k"}),
-        ),
-        (
-            ops::SEALED_HISTORY_RELEASE_PART,
-            json!({"part": part(), "request_key": "k"}),
-        ),
-        (ops::SEALED_HISTORY_LEAVE, json!({"wrong": true})),
-        (
-            ops::HARNESS_MOVE_FREEZE,
-            json!({"move_id": "m", "request_key": "k"}),
-        ),
-        (
-            ops::HARNESS_MOVE_ABORT,
-            json!({"move_id": "m", "request_key": "k"}),
-        ),
-    ] {
-        assert!(decode(method, &params, false).is_none(), "{method}");
-        assert!(decode(method, &params, true).is_some(), "{method}");
+fn every_declared_operation_is_answered() {
+    let declared: Vec<_> = offer::operations().collect();
+    assert_eq!(declared.len(), 9, "{declared:?}");
+    for method in declared {
+        assert!(decode(method, &json!({})).is_some(), "{method}");
+        assert!(checks_its_caller(method), "{method}");
     }
-    assert!(decode("sealed_history.other", &json!({}), true).is_none());
+    for method in [
+        "sealed_history.other",
+        "harness_move.list_page",
+        "session.send",
+    ] {
+        assert!(decode(method, &json!({})).is_none(), "{method}");
+        assert!(!checks_its_caller(method), "{method}");
+    }
 }
 
 #[test]
@@ -50,8 +39,7 @@ fn requests_decode_strictly_and_a_refusal_names_the_member() {
     assert_eq!(
         decode(
             ops::SEALED_HISTORY_LEAVE,
-            &json!({"move_id": "m", "request_key": "k"}),
-            true
+            &json!({"move_id": "m", "request_key": "k"})
         )
         .unwrap()
         .unwrap(),
@@ -60,8 +48,7 @@ fn requests_decode_strictly_and_a_refusal_names_the_member() {
     assert_eq!(
         decode(
             ops::SEALED_HISTORY_RELEASE_PART,
-            &json!({"part": part(), "request_key": "k"}),
-            true
+            &json!({"part": part(), "request_key": "k"})
         )
         .unwrap()
         .unwrap(),
@@ -72,9 +59,7 @@ fn requests_decode_strictly_and_a_refusal_names_the_member() {
     );
     let abort = json!({"move_id": "m", "request_key": "k"});
     assert_eq!(
-        decode(ops::HARNESS_MOVE_ABORT, &abort, true)
-            .unwrap()
-            .unwrap(),
+        decode(ops::HARNESS_MOVE_ABORT, &abort).unwrap().unwrap(),
         Operation::Abort(AbortRequest {
             move_id: "m".into(),
             request_key: "k".into(),
@@ -84,14 +69,12 @@ fn requests_decode_strictly_and_a_refusal_names_the_member() {
         "to": {"harness": "opencode2", "model": {"provider": "p", "model": "m"}},
         "input_limit": 5,
     }});
-    let Operation::Freeze(request) = decode(ops::HARNESS_MOVE_FREEZE, &freeze, true)
-        .unwrap()
-        .unwrap()
+    let Operation::Freeze(request) = decode(ops::HARNESS_MOVE_FREEZE, &freeze).unwrap().unwrap()
     else {
         panic!("a freeze decodes as one")
     };
     assert_eq!(serde_json::to_value(request).unwrap(), freeze);
-    let Operation::Import(request) = decode(ops::HARNESS_MOVE_IMPORT, &import(), true)
+    let Operation::Import(request) = decode(ops::HARNESS_MOVE_IMPORT, &import())
         .unwrap()
         .unwrap()
     else {
@@ -123,7 +106,7 @@ fn requests_decode_strictly_and_a_refusal_names_the_member() {
             "request_key",
         ),
     ] {
-        let error = decode(method, &params, true).unwrap().unwrap_err();
+        let error = decode(method, &params).unwrap().unwrap_err();
         assert_eq!(error.code(), "invalid_params");
         assert_eq!(error.detail(), Some(json!({"field": field})), "{params}");
     }

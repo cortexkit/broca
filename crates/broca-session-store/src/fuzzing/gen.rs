@@ -651,6 +651,7 @@ mod records {
         imported_messages,
         dropped_system_messages,
         sealed_move,
+        move_id,
     });
     crate::fuzzing::gen::fields!(SealedMove {
         reader,

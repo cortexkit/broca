@@ -1374,6 +1374,7 @@ impl LineageRegistry {
                 late_results: std::sync::OnceLock::new(),
                 forks: std::sync::OnceLock::new(),
                 package_sources: moving_in::Sources::default(),
+                harness_switch: std::sync::OnceLock::new(),
                 owners: Mutex::new(HashMap::new()),
                 restore_fences: Default::default(),
                 store_restorer: std::sync::OnceLock::new(),
@@ -3800,6 +3801,9 @@ struct Inner {
     forks: std::sync::OnceLock<Arc<crate::fork_answer::ForkManager>>,
     /// Where the packages of chats that move here are read.
     package_sources: moving_in::Sources,
+    /// What this module declares about moving chats between harnesses, once its settings say that
+    /// it offers it.
+    harness_switch: std::sync::OnceLock<crate::sealed_history::offer::HarnessSwitch>,
     /// Who owns each session whose ownership was read lately, for the reader census, which
     /// must not read storage itself. Bounded: emptied when it reaches [`OWNERS_CACHED`].
     owners: Mutex<HashMap<LineageKey, OwnerFacts>>,

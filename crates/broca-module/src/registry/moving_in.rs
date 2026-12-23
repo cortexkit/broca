@@ -7,8 +7,9 @@ use broca_protocol::{BindPrincipal, SendScope};
 use cortexkit_role_llm_runner::sealed::{ImportReply, ImportRequest};
 
 use super::exporting::PackageError;
-use super::leaving::SealedHistoryError;
-use super::{LineageKey, LineageRegistry};
+use super::leaving::{may_move_in, SealedHistoryError};
+use super::{LineageKey, LineageRegistry, OpenError};
+use crate::harness_move::MoveRefusal;
 use crate::move_in::{
     self, MoveInCommand, MoveInError, PackageSource, PackageSources, Page, PageError, PageRead,
     Project,
@@ -120,7 +121,18 @@ impl LineageRegistry {
             packages,
             parts: runtime,
         }));
-        match Box::pin(self.route_store_command(key, command)).await? {
+        let taken = match Box::pin(self.route_store_command(key, command)).await {
+            Err(OpenError::SessionLeft) => {
+                // Whether a session was left is its owner's business too.
+                let ownership = self.owner_ownership(key).await?;
+                return Err(match may_move_in(&ownership, Some(principal), scope) {
+                    true => SealedHistoryError::Move(MoveRefusal::Left),
+                    false => SealedHistoryError::NotPermitted,
+                });
+            }
+            taken => taken?,
+        };
+        match taken {
             StoreOutcome::MovedIn(reply) => Ok(reply),
             StoreOutcome::Refused(refusal) => Err(match refusal.code {
                 "owner_required" | "scope_required" => SealedHistoryError::NotPermitted,

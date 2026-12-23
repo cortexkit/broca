@@ -373,6 +373,16 @@ nothing on Linux or Windows.
 - Default: off
 - Takes effect: restart
 
+### `/harness_switch`
+
+Lets a chat move between the Model Runner and another harness, such as Claude Code or OpenCode,
+without copying its older messages. This setting is temporary: it goes away once moving chats is
+offered to everyone. Don't turn it off while a chat is moving, because the move then stops (see
+[settings](../settings.md#harness_switch)).
+
+- Default: off
+- Takes effect: restart
+
 ### `/chatgpt_force_https`
 
 Sends ChatGPT requests over HTTPS instead of the WebSocket the Model Runner normally keeps open.

@@ -65,7 +65,7 @@ async fn try_freeze(
 ) -> Result<FreezeAnswer, MoveRefusal> {
     match ask_as(commands, coordinator(), MoveRequest::Freeze(request)).await? {
         MoveAnswer::Freeze(answer) => Ok(answer),
-        MoveAnswer::Aborted => panic!("a freeze is answered as one"),
+        _ => panic!("a freeze is answered as one"),
     }
 }
 

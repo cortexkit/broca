@@ -19,7 +19,8 @@ use crate::record::{
     CallFacts, EntryFacts, Placement, Record, RideNotice, Stream, TurnFacts, Unanswered,
 };
 use crate::session::{
-    AppendSource, Carry, Recovery, Session, SessionError, StoredLedger, GRACE_MS,
+    AppendSource, Carry, Recovery, RevertRefusal, Reverted, Session, SessionError, StoredLedger,
+    GRACE_MS,
 };
 
 cipher_tests!(
@@ -27,6 +28,8 @@ cipher_tests!(
     a_log_with_displays_is_replayed_and_recovered,
     a_display_is_checked_with_its_own_rows_facts,
     only_a_prepared_import_of_an_archive_stores_a_display,
+    a_chat_that_goes_on_seals_the_displays_it_came_with,
+    a_chat_that_goes_on_is_reverted_after_the_rows_it_came_with,
     the_seal_checks_stored_displays_again,
 );
 
@@ -446,6 +449,132 @@ fn only_a_prepared_import_of_an_archive_stores_a_display(cipher: Cipher) {
         unsupported(session.cold(u64::MAX, 0, &carry).await);
         assert_eq!(snapshot(&backend).await, before);
         session.seal_import_end(1).await.unwrap();
+    });
+}
+
+/// The replacement of an empty session in which a chat goes on with the rows of `one`, naming a
+/// part before them when it has `earlier` messages.
+async fn goes_on<'a>(
+    backend: &'a MemoryBackend,
+    cipher: Cipher,
+    one: &Import,
+    earlier: bool,
+) -> Archive<'a> {
+    use crate::head::{EarlierPart, SessionBeginning};
+    use crate::session::{PartRef, PartThrough};
+    let live = MemoryBackend::default();
+    let session = Session::create(&live, addr(), triple(), &deployment(cipher), false)
+        .await
+        .unwrap();
+    let part = EarlierPart {
+        store: "other".into(),
+        part: PartRef {
+            locator: "p1.a.b".into(),
+            incarnation: "c".into(),
+            position: "s1.1".into(),
+            first: 1,
+            tag_before: 0,
+            through: PartThrough {
+                ordinal: START.first_ordinal - 1,
+                mid: "before".into(),
+                tag_checkpoint: START.tag_before,
+            },
+        },
+    };
+    let beginning = SessionBeginning {
+        start: START,
+        earlier: earlier.then_some(part).into_iter().collect(),
+    };
+    let staged = session.stage_replacement(backend, 7, Some(beginning)).await;
+    let mut staged = staged.unwrap();
+    write(&mut staged, one, ids(&[one])).await.unwrap();
+    staged.close().await.unwrap();
+    load(backend, cipher).await.unwrap()
+}
+
+/// A chat that came from another runner seals its messages like any other once a cut leaves them
+/// behind, and every reader still gets their display facts. Naming earlier parts, a freeze and a
+/// run of its own each tell its session from an archive.
+fn a_chat_that_goes_on_seals_the_displays_it_came_with(cipher: Cipher) {
+    use crate::record::HarnessFrozen;
+    block_on(async {
+        let (one, displays) = displayed("one", 901);
+        let rows: &[(&Import, &[Value])] = &[(&one, &displays)];
+        let frozen = Record::HarnessFrozen(HarnessFrozen {
+            move_id: "move".into(),
+            request_key: "freeze".into(),
+        });
+        let Record::RunStart(mut ran) = start("own") else {
+            unreachable!("`start` builds a run's start");
+        };
+        ran.seeded = None;
+        let ran = vec![Record::RunStart(ran), end("own")];
+        for (earlier, own) in [(true, vec![]), (false, vec![frozen]), (false, ran)] {
+            let backend = MemoryBackend::default();
+            let mut session = goes_on(&backend, cipher, &one, earlier).await;
+            if !own.is_empty() {
+                session.append(&own, true).await.unwrap();
+            }
+            let sealed = session.seal_at_entry(903, &Carry::default(), 1).await;
+            assert!(sealed.unwrap().is_some());
+            assert_eq!(session.conversation.window_start(), 903);
+            reads(&session, cipher, rows).await;
+            session.seal(None, 2).await.unwrap();
+            session.close().await.unwrap();
+            reads(&load(&backend, cipher).await.unwrap(), cipher, rows).await;
+        }
+    });
+}
+
+/// An undo names a message of the chat's own runs. One that names a row the chat came with is
+/// refused as such, also before anything ran, and one that is carried out keeps those rows.
+fn a_chat_that_goes_on_is_reverted_after_the_rows_it_came_with(cipher: Cipher) {
+    fn asks(run: &str, ordinal: u64, mid: String) -> Vec<Record> {
+        let Record::RunStart(mut begun) = start(run) else {
+            unreachable!("`start` builds a run's start");
+        };
+        begun.seeded = None;
+        begun.send_id = Some(format!("send-{run}"));
+        let mut asked = input(vec![text(run)]);
+        if let Record::Input(asked) = &mut asked {
+            asked.run_id = run.into();
+        }
+        let facts = super::facts(ordinal, mid, START.tag_before + 1_000, None);
+        vec![Record::RunStart(begun), asked, facts]
+    }
+    block_on(async {
+        let (one, displays) = displayed("one", 901);
+        for earlier in [true, false] {
+            let backend = MemoryBackend::default();
+            let mut session = goes_on(&backend, cipher, &one, earlier).await;
+            let high = Some(START.tag_before + 1_000);
+            let resend = asks("again", 0, String::new());
+            let refused = session.revert(&one.ids[2].0, resend, high, 1).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(SessionError::RevertRefused(RevertRefusal::NotRunInput))
+                ),
+                "{refused:?}"
+            );
+
+            let mid = session.message_id(2);
+            let mut own = asks("own", 905, mid.clone());
+            own.push(end("own"));
+            session.append(&own, true).await.unwrap();
+            let resend = asks("again", 0, String::new());
+            let reverted = session.revert(&mid, resend, high, 1).await;
+            assert!(
+                matches!(reverted, Ok(Reverted::Applied { ordinal: 905, .. })),
+                "{reverted:?}"
+            );
+            let entries = session.entries(0, 100).await.unwrap();
+            assert_eq!(entries.len(), 5);
+            for (entry, display) in entries.iter().zip(&displays) {
+                let facts = entry.state.facts.as_ref().unwrap();
+                assert_eq!(facts.imported_display.as_ref().unwrap().parse(), *display);
+            }
+        }
     });
 }
 

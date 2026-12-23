@@ -18,6 +18,18 @@ The routing module broca asks which account a run uses. When it's empty, broca u
 
 The folders broca may read when it imports sessions from another tool (Claude Code, Codex, OpenCode, Pi). When it's empty, broca reads only from its own import folder (`import-sources/` in its state root).
 
+## `harness_switch`
+
+Lets a chat move between broca and another harness (Claude Code, OpenCode, and so on) without copying its older messages. broca reads it once at start. With it on, `role.describe` declares the `harness_move` and `sealed_history` groups and broca answers their operations. The setting is temporary: it goes away once moving chats is offered to everyone.
+
+Don't turn it off while a chat is moving. broca then answers the next step of the move, such as reading the exported package, as `unknown_method`, so the move can't finish. The module that moves the chat has to abort it, which still works. Turning the setting off strands no chat, because broca still answers what ends a move that had already begun:
+
+- `harness_move.abort` for a chat that a move has frozen, or that a move has brought to broca. The chat takes messages again, or the new session is deleted.
+- `sealed_history.leave` for a chat that a move has frozen, after it has gone on elsewhere.
+- `sealed_history.release_part` for the closed messages of a session that was left.
+
+Every other operation of the two groups is an unknown method then, and so are these three for any other chat and for any caller who may not use them. Chats that moved while the setting was on keep reading and running as before.
+
 ## Updating an older settings file
 
 Remove `bus_run_events_enabled`, `service_tier.enabled`, `llm_tools.advertise_tags`,

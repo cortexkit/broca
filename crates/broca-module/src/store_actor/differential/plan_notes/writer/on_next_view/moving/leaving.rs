@@ -171,7 +171,7 @@ async fn an_idle_answer_an_export_and_a_leave_agree_in_every_state() {
                 .route_harness_move(&module.key, coordinator(), request);
             match answer.await.unwrap() {
                 MoveAnswer::Freeze(answer) => answer,
-                MoveAnswer::Aborted => panic!("a freeze is answered as one"),
+                _ => panic!("a freeze is answered as one"),
             }
         };
         if !state.becomes_idle() {

@@ -1233,6 +1233,7 @@ pub(crate) fn seed_with_source_map(
         imported_messages: history.messages.len() as u64,
         dropped_system_messages: history.dropped_system_messages as u64,
         sealed_move: None,
+        move_id: None,
     };
     Ok(Seed {
         records,

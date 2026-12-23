@@ -20,6 +20,7 @@ use crate::move_in::{
     check_request, invalid_package, numbering_differs, request_digest, MoveInCommand, MoveInError,
     RECEIPT_SHAPE,
 };
+use crate::registry::leaving::may_move_in;
 use crate::store_import::{ImportRefusal, MoveSetup, StoreOutcome};
 use crate::store_import_stage::ImportStaging;
 
@@ -55,6 +56,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let request = &command.request;
         check_request(request, &self.key).map_err(|refusal| (refusal.into(), false))?;
         let digest = request_digest(request);
+        if !self.empty() {
+            // The session is somebody's. Only its owner hears what became of its import, or that
+            // it can't take one.
+            let ownership = self.ownership().map_err(|error| {
+                stays(MoveInError::Transient(format!(
+                    "the session's owner could not be read: {error:?}"
+                )))
+            })?;
+            if !may_move_in(&ownership, Some(&command.principal), command.scope.as_ref()) {
+                return Err(stays(MoveInError::Refused(ImportRefusal::new(
+                    "owner_required",
+                    "only the session's owner may do this",
+                ))));
+            }
+        }
         if let Some(receipt) = self.kept_receipt().await.map_err(stays)? {
             if receipt.import_id == request.request_key {
                 if receipt.digest != digest {
@@ -253,6 +269,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             imported_messages: converted.rows.len() as u64,
             dropped_system_messages: 0,
             sealed_move,
+            move_id: Some(command.request.move_id.clone()),
         };
         staged
             .store_import_receipt(&receipt, list.as_deref())

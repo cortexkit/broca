@@ -7,10 +7,10 @@ use subc_protocol::scope::{
 };
 use subc_protocol::Principal;
 
-const OWNER: &str = "prefrontal-core";
-const REFERENCE: &str = "routing-account-scope";
+pub(super) const OWNER: &str = "prefrontal-core";
+pub(super) const REFERENCE: &str = "routing-account-scope";
 const AGENT: &str = "routing-test-alfonso";
-const EPOCH: u64 = 7;
+pub(super) const EPOCH: u64 = 7;
 
 type Caller = (Option<Principal>, Option<ScopeStamp>);
 
@@ -106,6 +106,45 @@ pub(super) fn add_scope_owner(root: &Path, config: &mut Value) {
     });
 }
 
+/// A connection of the module that owns the rig's scope, once the daemon has taken the scope in.
+pub(super) async fn connect_owner(rig: &Rig) -> SubcConnection {
+    let nonce = broca_test_support::wait_until("owner synced and published its nonce", || async {
+        let events =
+            std::fs::read_to_string(rig.root.join("owner-events.jsonl")).unwrap_or_default();
+        let accepted = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|event| {
+                event["kind"] == "scope_sync_response"
+                    && event["corr"] == 1_000_001
+                    && event["body_json"]["results"]
+                        .as_array()
+                        .is_some_and(|results| {
+                            results.len() == 1 && results[0]["outcome"] != "refused"
+                        })
+            });
+        if !accepted {
+            return Err(events);
+        }
+        std::fs::read_to_string(rig.root.join("owner.nonce")).map_err(|error| error.to_string())
+    })
+    .await;
+    connect_module(rig, OWNER, nonce.trim()).await
+}
+
+/// A connection that the daemon attests as the supervised module `id`, by the nonce it gave it.
+pub(super) async fn connect_module(rig: &Rig, id: &str, nonce: &str) -> SubcConnection {
+    SubcConnection::connect_with_consumer_identity(
+        &rig.connection_file,
+        Some(subc_control::ConsumerIdentity {
+            module_id: id.into(),
+            launch_nonce: nonce.into(),
+        }),
+    )
+    .await
+    .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn routing_account_calls_arrive_with_the_sessions_daemon_stamp() {
     use cortexkit_role_routing::account_continue::{ContinueAnswer, ContinueOffer};
@@ -132,42 +171,13 @@ async fn routing_account_calls_arrive_with_the_sessions_daemon_stamp() {
     )
     .await
     .expect("stamped routing requires the real daemon");
-    let nonce = broca_test_support::wait_until("owner synced and published its nonce", || async {
-        let events =
-            std::fs::read_to_string(rig.root.join("owner-events.jsonl")).unwrap_or_default();
-        let accepted = events
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .any(|event| {
-                event["kind"] == "scope_sync_response"
-                    && event["corr"] == 1_000_001
-                    && event["body_json"]["results"]
-                        .as_array()
-                        .is_some_and(|results| {
-                            results.len() == 1 && results[0]["outcome"] != "refused"
-                        })
-            });
-        if !accepted {
-            return Err(events);
-        }
-        std::fs::read_to_string(rig.root.join("owner.nonce")).map_err(|error| error.to_string())
-    })
-    .await;
     let owner = Principal::Reserved {
         module_id: OWNER.into(),
     };
     let broca = Principal::Reserved {
         module_id: "broca".into(),
     };
-    let conn = SubcConnection::connect_with_consumer_identity(
-        &rig.connection_file,
-        Some(subc_control::ConsumerIdentity {
-            module_id: OWNER.into(),
-            launch_nonce: nonce.trim().into(),
-        }),
-    )
-    .await
-    .unwrap();
+    let conn = connect_owner(&rig).await;
     let route = conn
         .route_open_management_scoped_within(
             "broca",

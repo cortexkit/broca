@@ -308,6 +308,7 @@ async fn import(session: &mut Archive<'_>, group: &Group) {
         imported_messages: group.expected.len() as u64,
         dropped_system_messages: 0,
         sealed_move: None,
+        move_id: None,
     };
     session
         .append_import(&group.records, Vec::new(), group.ids.clone(), &receipt)

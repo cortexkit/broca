@@ -322,7 +322,9 @@ impl<B: SessionBackend> Session<B> {
         {
             return refuse(RevertRefusal::BeforeEnrollment);
         }
-        let (records, batches, checkpoint) = self.read_open_log().await?;
+        // Only a chat that runs is reverted; an archive is cut back to one of its imports. So rows
+        // with display facts are read here, and an undo that names one is refused for what it is.
+        let (records, batches, checkpoint) = self.read_imported_log().await?;
         let located = if ordinal >= self.conversation.window_start() {
             locate(
                 checkpoint.conversation.clone(),
