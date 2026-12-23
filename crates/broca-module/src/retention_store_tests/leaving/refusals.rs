@@ -328,3 +328,28 @@ async fn an_unreadable_mark_refuses_the_session_instead_of_letting_it_run() {
     assert!(rig.release(&key).await.is_err());
     assert_eq!(rig.files(), before);
 }
+
+/// Whether the mark is this session's is decided by its head. While that can't be read, the
+/// session is still taken for the one that was left.
+#[tokio::test]
+async fn a_left_session_whose_head_is_unreadable_stays_left() {
+    let rig = Rig::new("left-damaged-head", Duration::from_secs(600)).await;
+    let key = rig.key("chat");
+    seed_chat(&rig, &key, &[freeze()]).await;
+    rig.leave(&key).await.unwrap();
+    let head =
+        broca_records::session_storage::session_storage_head(&rig.root, CLASS, &addr(&key).0);
+    std::fs::write(&head, b"not a head").unwrap();
+    let before = rig.files();
+    for write in [false, true] {
+        assert!(matches!(
+            rig.registry.check_move(&key, write),
+            Err(OpenError::SessionLeft)
+        ));
+    }
+    assert!(matches!(
+        rig.registry.actor_for(&key).await,
+        Err(OpenError::SessionLeft)
+    ));
+    assert_eq!(rig.files(), before);
+}
