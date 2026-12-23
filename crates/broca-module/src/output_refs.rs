@@ -160,6 +160,8 @@ impl<H: ServeHandler + ?Sized> Messages<'_, H> {
             Some(limit),
         );
         request.history_version = Some(self.history_version);
+        // A reply can name an output that an earlier part of the chat holds.
+        request.include_sealed = true;
         Ok(self
             .handler
             .read(request)
@@ -322,6 +324,12 @@ fn target_of(
         ContentBlock::ToolResult(result) => {
             let id = &result.tool_call_id.0;
             let occurrence = entry.message.content[..index].iter().filter(|block| matches!(block, ContentBlock::ToolResult(result) if result.tool_call_id.0 == *id)).count();
+            // Some runners store a result beside its call.
+            let calls = |block: &ContentBlock| matches!(block, ContentBlock::ToolCall(call) if call.tool_call_id.0 == *id);
+            let call_entry = match entry.message.content.iter().any(calls) {
+                true => Some(entry),
+                false => call_entry,
+            };
             let tool = call_entry.and_then(|call| {
                 call.message
                     .content
@@ -565,14 +573,12 @@ pub async fn message_output_refs<H: ServeHandler + ?Sized>(
     ordinal: u64,
     lineage: Option<&str>,
 ) -> Result<Option<(String, MessageOutputRefs)>, ServeError> {
-    let page = handler
-        .read(SessionReadRequest::new(
-            session.clone(),
-            Some(ordinal.saturating_add(1)),
-            Some(1),
-        ))
-        .await?;
-    if page.incarnation == "unwritten" {
+    let mut request =
+        SessionReadRequest::new(session.clone(), Some(ordinal.saturating_add(1)), Some(1));
+    request.include_sealed = true;
+    let page = handler.read(request).await?;
+    // Another runner's sets aren't in the rows it left behind.
+    if page.incarnation == "unwritten" || page.row_shape.is_some() {
         return Ok(None);
     }
     let namespace = handler

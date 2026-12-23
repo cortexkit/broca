@@ -705,6 +705,7 @@ mod tests {
     #[test]
     fn typed_read_matches_legacy_double_parse() {
         let read = ReadResult {
+            row_shape: None,
             history_version: 1,
             incarnation: "00112233445566778899aabbccddeeff".into(),
             next_late_after: None,
@@ -732,6 +733,10 @@ mod tests {
                 delivered_as: None,
                 part_keys: None,
                 part_orders: Vec::new(),
+                host_parts: Vec::new(),
+                host_frames: None,
+                runner_entry: None,
+                file_names: Vec::new(),
                 run: None,
                 ordinal: 7,
                 mid: "m7".into(),

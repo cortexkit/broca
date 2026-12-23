@@ -8,7 +8,11 @@ use broca_core::compaction_provider::view::CompactionView;
 use broca_session_loop::parts::Parts;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::record::Record;
-use broca_session_store::session::Session;
+use broca_session_store::session::{PageDirection, Session, StoredEntry};
+
+use crate::chat_parts::{closed_rows, Earlier, PartRows, Rows};
+use crate::serve::ServeError;
+use crate::store_open::StoreRuntime;
 
 /// The type name a first-protocol compaction view keeps as a ledger event on a session converted
 /// from the old log format (`CompactionViewApplied` record).
@@ -190,24 +194,42 @@ const RUN_RULES_KEPT: usize = 16_384;
 /// refresh is the refreshed plan's, not the session's first. A run the session holds no start
 /// for (an import's seeded messages) reads under the first run's manifest. `None` for a run
 /// admitted without a plan.
-pub async fn run_manifest<B: SessionBackend>(
+pub(crate) async fn run_manifest<B: SessionBackend>(
     session: &Session<B>,
     parts: &dyn Parts,
+    store: Option<&StoreRuntime>,
     run_id: &str,
-) -> Result<Option<std::sync::Arc<broca_records::record::PlanManifest>>, String> {
+) -> Result<Option<std::sync::Arc<broca_records::record::PlanManifest>>, ServeError> {
     use broca_session_loop::writer::Writer;
-    let start = match Writer::run_start(session, run_id)
-        .await
-        .map_err(|error| format!("run {run_id}'s start: {error:?}"))?
-    {
-        Some(start) => start,
-        None => match session.operations.owner.first_start.clone() {
-            Some(first) => first,
-            None => return Ok(None),
-        },
+    let frozen = |start: &broca_session_store::record::RunStart, parts: &dyn Parts| {
+        broca_session_loop::run::frozen_manifest(start, parts)
+            .map_err(|error| failed(format!("run {run_id}'s plan manifest: {error:?}")))
     };
-    broca_session_loop::run::frozen_manifest(&start, parts)
-        .map_err(|error| format!("run {run_id}'s plan manifest: {error:?}"))
+    let own = Writer::run_start(session, run_id)
+        .await
+        .map_err(|error| failed(format!("run {run_id}'s start: {error:?}")))?;
+    if let Some(start) = own {
+        return frozen(&start, parts);
+    }
+    let earlier = Earlier::of(session, store)
+        .map_err(|error| failed(format!("run {run_id}'s start: {error:?}")))?;
+    if let Some(earlier) = earlier {
+        let found = crate::chat_parts::ask_parts!(earlier, rows => {
+            let start = rows.run_start(run_id).await;
+            start.map(|start| start.zip(earlier.setup(&rows)))
+        })?;
+        if let Some((start, parts)) = found {
+            return frozen(&start, parts);
+        }
+    }
+    match &session.operations.owner.first_start {
+        Some(first) => frozen(first, parts),
+        None => Ok(None),
+    }
+}
+
+fn failed(error: String) -> ServeError {
+    crate::store_reads::output_refs_failed(error)
 }
 
 type RulesKey = (broca_session_store::codec::Id128, String);
@@ -250,20 +272,76 @@ impl KeptRules {
 /// recorded base, and the part that takes `tag`, as `(zero-based ordinal, block index)`. `found`
 /// is `None` when no part takes the number. The store answers for every message it holds, so the
 /// location says it covers them all (`indexed_through`), and a caller never scans the transcript
-/// for a number the store doesn't hold.
-pub async fn tag_location<B: SessionBackend>(
+/// for a number the store doesn't hold. A number that a message of an earlier part of the chat
+/// took is found there.
+pub(crate) async fn tag_location<B: SessionBackend>(
     session: &Session<B>,
     parts: &dyn Parts,
+    store: Option<&StoreRuntime>,
     tag: u64,
-) -> Result<broca_core::TagLocation, String> {
+) -> Result<broca_core::TagLocation, ServeError> {
+    let finding = |error| failed(format!("finding part number {tag}: {error:?}"));
+    let own = crate::chat_border::entry_by_shown_number(session, tag);
+    let own = own.await.map_err(finding)?;
+    let mut location = shown_by_run(own, tag, |run| async move {
+        run_rules(session, parts, &run).await
+    })
+    .await
+    .map_err(failed)?;
+    if location.found.is_some() || tag > session.tag_before() {
+        return Ok(location);
+    }
+    let Some(earlier) = Earlier::of(session, store).map_err(finding)? else {
+        return Ok(location);
+    };
+    let Some(named) = earlier.numbering(tag) else {
+        return Ok(location);
+    };
+    let rows = earlier.open(named).await?;
+    let found = shown_in_part(&rows, earlier.setup(&rows), tag).await;
+    location.found = found.map_err(|_| rows.refused())?;
+    Ok(location)
+}
+
+/// Where a message of an earlier part showed `tag`, as [`tag_location`] says it.
+async fn shown_in_part(
+    rows: &PartRows,
+    setup: Option<&dyn Parts>,
+    tag: u64,
+) -> Result<Option<(u64, usize)>, String> {
+    if let Some(setup) = setup {
+        let entry = rows
+            .by_shown_number(tag)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let rules = |run: String| async move {
+            run_rules_from(rows.session_id(), setup, &run, rows.run_start(&run)).await
+        };
+        if let Some(found) = shown_by_run(entry, tag, rules).await?.found {
+            return Ok(Some(found));
+        }
+    }
+    // Not numbered by a run of this module: a row another one wrote, here or in its own part.
+    let found = closed_rows::shown_at(rows, tag).await;
+    let found = found.map_err(|error| format!("{error:?}"))?;
+    Ok(found.map(|(ordinal, block)| (ordinal - 1, block)))
+}
+
+/// Where `entry`, which `tag` falls into, shows it, numbered under the rules that `rules` gives
+/// for the run that wrote it.
+async fn shown_by_run<F>(
+    entry: Option<StoredEntry>,
+    tag: u64,
+    rules: impl FnOnce(String) -> F,
+) -> Result<broca_core::TagLocation, String>
+where
+    F: std::future::Future<Output = Result<Option<broca_protocol::tags::ComputedRules>, String>>,
+{
     let mut location = broca_core::TagLocation {
         found: None,
         indexed_through: u64::MAX,
     };
-    let Some(entry) = crate::chat_border::entry_by_shown_number(session, tag)
-        .await
-        .map_err(|error| format!("finding part number {tag}: {error:?}"))?
-    else {
+    let Some(entry) = entry else {
         return Ok(location);
     };
     let Some(facts) = entry.state.facts.as_ref() else {
@@ -272,7 +350,7 @@ pub async fn tag_location<B: SessionBackend>(
     let (Some(run_id), Some(base)) = (facts.run_id.as_deref(), facts.runner_tag_base) else {
         return Ok(location);
     };
-    let Some(rules) = run_rules(session, parts, run_id).await? else {
+    let Some(rules) = rules(run_id.to_owned()).await? else {
         return Ok(location);
     };
     let mut message = broca_protocol::Message::clone(&entry.message);
@@ -291,11 +369,32 @@ pub async fn tag_location<B: SessionBackend>(
 /// (`EntryFacts::legacy_view_seq`), read by its seq (`Session::ledger_record`). `None` when they
 /// name none: no such view had applied, as on every session the run loop writes, which never
 /// applies a first-protocol view.
-pub async fn writing_view<B: SessionBackend>(
+pub(crate) async fn writing_view<B: SessionBackend>(
     session: &Session<B>,
+    store: Option<&StoreRuntime>,
+    ordinal: u64,
+) -> Result<Option<CompactionView>, ServeError> {
+    if ordinal + 1 < session.first_ordinal() {
+        let earlier = Earlier::of(session, store)
+            .map_err(|error| failed(format!("message {}: {error:?}", ordinal + 1)))?;
+        if let Some((earlier, named)) =
+            earlier.and_then(|earlier| Some((earlier, earlier.holding(ordinal + 1)?)))
+        {
+            let rows = earlier.open(named).await?;
+            let view = view_written_under(&rows, ordinal).await;
+            return view.map_err(|error| rows.refusal().unwrap_or_else(|| failed(error)));
+        }
+    }
+    view_written_under(session, ordinal).await.map_err(failed)
+}
+
+/// [`writing_view`] over the rows that hold the message.
+async fn view_written_under(
+    rows: &impl Rows,
     ordinal: u64,
 ) -> Result<Option<CompactionView>, String> {
-    let entries = crate::store_read::served_entries(session, ordinal + 1, 1)
+    let entries = rows
+        .entries(ordinal + 1, PageDirection::Forward, 1)
         .await
         .map_err(|error| format!("message {}: {error:?}", ordinal + 1))?;
     let Some(seq) = entries
@@ -307,8 +406,8 @@ pub async fn writing_view<B: SessionBackend>(
         return Ok(None);
     };
     let damaged = |what: &str| format!("the view event at seq {seq} {what}");
-    let record = session
-        .ledger_record(seq)
+    let record = rows
+        .record(seq)
         .await
         .map_err(|error| damaged(&format!("can't be read: {error:?}")))?
         .ok_or_else(|| damaged("is missing"))?;

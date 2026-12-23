@@ -24,6 +24,7 @@ use broca_session_store::fold::conversation::BlockKind;
 use broca_session_store::record::{Record, RunStart};
 use broca_session_store::session::{Session, SessionError, StoredEntry};
 
+mod earlier;
 mod model_fallback;
 pub(crate) mod parked_page;
 use parked_page::PageSource;
@@ -190,6 +191,8 @@ pub struct StorePage {
     /// The zero-based ordinals of the page's assistant messages that a served read shows cleaned
     /// (`crate::store_exposure::clean_entry`).
     pub clean_replies: std::collections::BTreeSet<u64>,
+    /// The page's messages as another module's rows are served, when they are such rows.
+    pub(crate) closed: Vec<crate::chat_parts::closed_rows::ClosedMessage>,
 }
 
 /// A `session.read` page: up to `limit` messages from position `from_ordinal` (a message's number
@@ -248,11 +251,19 @@ async fn read_page_with_facts<B: SessionBackend>(
     let mut stamps = BTreeMap::new();
     let mut reply_methods = BTreeMap::new();
     let mut numbering = BTreeMap::new();
-    let clean_imports = source.clean_imports();
+    let clean_imports = source.cleans_imported_rows();
     let mut clean_replies = std::collections::BTreeSet::new();
     for (index, entry) in entries.iter().enumerate() {
         let next = entries.get(index + 1).or(after.as_ref());
-        messages.push(page_message(entry, next, latest)?);
+        let next_run = match next {
+            Some(next) => next
+                .state
+                .facts
+                .as_ref()
+                .and_then(|facts| facts.run_id.as_deref()),
+            None => source.next_run(),
+        };
+        messages.push(page_message(entry, next_run, latest)?);
         turns.push(crate::store_calls::TurnOf::of(entry));
         let mut served = display_facts(entry).served();
         served.notices.extend(
@@ -331,7 +342,13 @@ async fn read_page_with_facts<B: SessionBackend>(
                 .unwrap_or_default(),
         );
     }
-    let next_from_ordinal = (end < served_range.newest).then_some(end);
+    let next_from_ordinal = (end < source.chat_newest()).then_some(end);
+    let closed = match source {
+        PageSource::Part { rows, .. } if rows.closed => {
+            crate::chat_parts::closed_rows::read(rows, &entries).await?
+        }
+        _ => Vec::new(),
+    };
     let page = SessionReadPage {
         messages,
         next_from_ordinal,
@@ -350,6 +367,7 @@ async fn read_page_with_facts<B: SessionBackend>(
         reply_methods,
         numbering,
         clean_replies,
+        closed,
     })
 }
 
@@ -498,6 +516,7 @@ async fn serve_view_with_head<B: SessionBackend>(
     let answer = page(
         session,
         parts,
+        None,
         &crate::store_reads::PageRequest::of(req),
         stream_head,
     )
@@ -675,13 +694,19 @@ pub(crate) async fn stream_head<B: SessionBackend>(
 /// each opt-in adds, from the page's own entry and turn facts and the session's folds. The
 /// session's actor runs this over the session it holds, so all of it reads from memory or none of
 /// it is served there. What doesn't depend on the session (media mode, the byte cap) is the
-/// caller's.
+/// caller's. A page that starts before the session's first message is one of an earlier part of
+/// its chat, which `store` finds.
 pub(crate) async fn page<B: SessionBackend>(
     session: &Session<B>,
     parts: &dyn broca_session_loop::parts::Parts,
+    store: Option<&crate::store_open::StoreRuntime>,
     request: &crate::store_reads::PageRequest,
     stream_head: Option<Option<broca_core::Cursor>>,
 ) -> Result<crate::store_reads::PageAnswer, crate::serve::ServeError> {
+    if !session.earlier().is_empty() {
+        let page = earlier::page(session, parts, store, request, stream_head);
+        return Box::pin(page).await;
+    }
     Box::pin(page_from(
         &PageSource::Folded(session),
         parts,
@@ -689,6 +714,20 @@ pub(crate) async fn page<B: SessionBackend>(
         stream_head,
     ))
     .await
+}
+
+/// Refuses a read pinned to another history version than `served`.
+fn check_history_version(
+    request: &crate::store_reads::PageRequest,
+    served: u64,
+) -> Result<(), crate::serve::ServeError> {
+    if request
+        .history_version
+        .is_some_and(|requested| requested != served)
+    {
+        return Err(crate::serve::ServeError::HistoryChanged);
+    }
+    Ok(())
 }
 
 async fn page_from<B: SessionBackend>(
@@ -715,12 +754,7 @@ async fn page_from<B: SessionBackend>(
         head.history_version,
         source.clean_imports(),
     );
-    if request
-        .history_version
-        .is_some_and(|requested| requested != served_version)
-    {
-        return Err(ServeError::HistoryChanged);
-    }
+    check_history_version(request, served_version)?;
     let from_ordinal = match &request.after_mid {
         Some(mid) => match source.find_message(mid).await.map_err(read_failed)? {
             // The 1-based ordinal of the message named, which is the 0-based start after it.
@@ -740,6 +774,7 @@ async fn page_from<B: SessionBackend>(
         reply_methods,
         numbering,
         clean_replies,
+        closed,
     } = read_page_with_facts(source, from_ordinal, request.limit)
         .await
         .map_err(refused)?;
@@ -823,6 +858,12 @@ async fn page_from<B: SessionBackend>(
     crate::store_calls::attribute_tool_calls(source, &mut response, &turns)
         .await
         .map_err(read_failed)?;
+    if let PageSource::Part { rows, .. } = source {
+        if rows.closed {
+            crate::chat_parts::closed_rows::serve(rows, &mut response, closed, request)
+                .map_err(read_failed)?;
+        }
+    }
     Ok(crate::store_reads::PageAnswer {
         response,
         from_ordinal,
@@ -1112,11 +1153,11 @@ fn latest_tools_from(
     }))
 }
 
-/// One page message from its entry. `next` is the entry after it, if any; `latest` is the
-/// session's latest run.
+/// One page message from its entry. `next_run` is the run that placed the entry after it, if one
+/// did; `latest` is the session's latest run.
 fn page_message(
     entry: &StoredEntry,
-    next: Option<&StoredEntry>,
+    next_run: Option<&str>,
     latest: Option<(&str, bool)>,
 ) -> Result<SessionReadMessage, StoreReadError> {
     let facts = entry.state.facts.as_ref().ok_or(StoreReadError::NoFacts {
@@ -1134,7 +1175,6 @@ fn page_message(
     );
     let delivery = delivery(facts)?;
     let run = facts.run_id.as_deref().map(|run_id| {
-        let next_run = next.and_then(|next| next.state.facts.as_ref()?.run_id.as_deref());
         // A run's messages are contiguous, so its last one is the one the next message doesn't
         // share. It is final once the run has ended: every run before the latest one has, since
         // a run starts only after the one before it ends.

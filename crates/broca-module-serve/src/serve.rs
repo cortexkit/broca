@@ -3680,6 +3680,12 @@ fn refused_send_code(error: &ServeError) -> String {
         ServeError::HistoryChanged => broca_wire::HISTORY_CHANGED.into(),
         ServeError::CursorExpired => "cursor_expired".into(),
         ServeError::UnknownMid(_) => broca_wire::UNKNOWN_MID.into(),
+        ServeError::SealedHistoryNotRequested { .. } => {
+            cortexkit_role_llm_runner::errors::SEALED_HISTORY_NOT_REQUESTED.into()
+        }
+        ServeError::SealedPartUnreadable { .. } => {
+            cortexkit_role_llm_runner::errors::SEALED_PART_UNREADABLE.into()
+        }
         ServeError::UnknownRun(_) => broca_wire::UNKNOWN_RUN.into(),
         ServeError::ScopeRefused(_)
         | ServeError::ScopeFreezeBusy { .. }
@@ -4036,6 +4042,14 @@ async fn send_serve_error(
         ServeError::HistoryChanged => broca_wire::HISTORY_CHANGED,
         ServeError::CursorExpired => "cursor_expired",
         ServeError::UnknownMid(_) => broca_wire::UNKNOWN_MID,
+        ServeError::SealedHistoryNotRequested { .. } | ServeError::SealedPartUnreadable { .. } => {
+            let refusal = err.sealed_refusal().expect("one of the sealed refusals");
+            let mut body = ErrorBody::new(refusal.code, refusal.message);
+            if let Some(detail) = refusal.detail {
+                body = body.with_detail(detail);
+            }
+            return send_error_body(writer, ver, channel, epoch, corr, body).await;
+        }
         ServeError::UnknownSend => cortexkit_role_llm_runner::errors::UNKNOWN_SEND,
         ServeError::UnknownSession => cortexkit_role_llm_runner::errors::UNKNOWN_SESSION,
         ServeError::UnknownRun(_) => broca_wire::UNKNOWN_RUN,

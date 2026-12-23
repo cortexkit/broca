@@ -64,37 +64,7 @@ pub(super) async fn noted_session(more: Vec<Vec<NormalizedEvent>>) -> Side {
     ];
     steps.extend(more);
     let side = side(steps, false, true).await;
-    let first = side
-        .send_request(
-            "r1",
-            owned("first"),
-            Some(planned("plan-1", Some(noting_manifest()))),
-        )
-        .await;
-    assert!(matches!(first, SendOutcome::Active { .. }), "{first:?}");
-    side.settled("r1").await;
-    side.assert_completed("r1").await;
-    // Delivered only on a tool result, the note waits for the next run's tool batch.
-    let noted = side
-        .send_ordered(
-            "q1",
-            note("a note for the tool"),
-            json!({"modes": ["tool_result"]}),
-        )
-        .await;
-    assert!(matches!(noted, SendOutcome::Pending { .. }), "{noted:?}");
-    let second = side
-        .send_request("r2", owned("read a"), Some(planned("plan-1", None)))
-        .await;
-    assert!(
-        matches!(
-            second,
-            SendOutcome::Active { .. } | SendOutcome::Pending { .. }
-        ),
-        "{second:?}"
-    );
-    side.settled("r2").await;
-    side.assert_completed("r2").await;
+    note_a_tool(&side, ["r1", "q1", "r2"]).await;
     let entries = side
         .compaction(
             Some(PROVIDER),
@@ -108,6 +78,43 @@ pub(super) async fn noted_session(more: Vec<Vec<NormalizedEvent>>) -> Side {
         "the note rode the tool's result: {entries}"
     );
     side
+}
+
+/// Starts the session of `side`'s key with [`noted_session`]'s two runs, over its first three
+/// steps. `sends` are the ids of the first run, of the note and of the second run.
+pub(super) async fn note_a_tool(side: &Side, sends: [&str; 3]) {
+    let [first_run, note_id, second_run] = sends;
+    let first = side
+        .send_request(
+            first_run,
+            owned("first"),
+            Some(planned("plan-1", Some(noting_manifest()))),
+        )
+        .await;
+    assert!(matches!(first, SendOutcome::Active { .. }), "{first:?}");
+    side.settled(first_run).await;
+    side.assert_completed(first_run).await;
+    // Delivered only on a tool result, the note waits for the next run's tool batch.
+    let noted = side
+        .send_ordered(
+            note_id,
+            note("a note for the tool"),
+            json!({"modes": ["tool_result"]}),
+        )
+        .await;
+    assert!(matches!(noted, SendOutcome::Pending { .. }), "{noted:?}");
+    let second = side
+        .send_request(second_run, owned("read a"), Some(planned("plan-1", None)))
+        .await;
+    assert!(
+        matches!(
+            second,
+            SendOutcome::Active { .. } | SendOutcome::Pending { .. }
+        ),
+        "{second:?}"
+    );
+    side.settled(second_run).await;
+    side.assert_completed(second_run).await;
 }
 
 /// One page of the session's tag map, as the registry serves `session.tag_map`.
@@ -382,10 +389,16 @@ async fn input_of(session: &Session<LocalBackend>, run: &str) -> u64 {
 
 /// Writes a compaction cut that keeps r2's input and seals everything before it.
 pub(super) async fn seal_before_second_run(side: &Side) -> u64 {
+    chat_start::ordinal(seal_before(side, "r2", "read a").await)
+}
+
+/// Writes a compaction cut that keeps the input `text` of run `run`, and seals everything before
+/// it. The number of the message kept first.
+pub(super) async fn seal_before(side: &Side, run: &str, text: &str) -> u64 {
     closed(side).await;
     let mut session = writer(side).await;
-    let cut = input_of(&session, "r2").await;
-    let (kept, mid, checkpoint) = entry_of(&session, "read a").await;
+    let cut = input_of(&session, run).await;
+    let (kept, mid, checkpoint) = entry_of(&session, text).await;
     session
         .append(
             &[Record::Marker(Marker {
@@ -407,7 +420,7 @@ pub(super) async fn seal_before_second_run(side: &Side) -> u64 {
         "the messages before the cut are sealed"
     );
     session.close().await.unwrap();
-    chat_start::ordinal(kept)
+    kept
 }
 
 /// Reverts to the input of run r3, whose text is `third`: r9 takes its place, left unfinished as
