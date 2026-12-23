@@ -54,8 +54,6 @@ pub enum LeftOutKind {
     /// A notice that a text went out with a call's result, where the call doesn't have that text.
     /// A row tells both by the notice alone, and a notice must not add to what a model was sent.
     Notice,
-    /// The runner that minted a call's key, of a call that has no key.
-    CallCarrier,
     /// The call with whose result the message went out, where that call isn't in the page. That it
     /// went out with a result stays. The part is the message's first.
     CarryingCall,
@@ -279,9 +277,6 @@ fn details(message: &mut NeutralMessage, left_out: &mut Vec<LeftOut>) {
                     report(None, LeftOutKind::Denied);
                 }
                 respell(tool);
-                if keyless_carrier(&mut message.facts, tool, calls) {
-                    report(None, LeftOutKind::CallCarrier);
-                }
                 let nth = calls;
                 calls += 1;
                 if let Some(time) = time_of(&mut message.facts, tool, nth) {
@@ -322,27 +317,6 @@ fn respell(tool: &mut ToolPart) {
             tool.input = ToolInput::from_text(json.text()).unwrap_or_else(|_| tool.input.clone());
         }
     }
-}
-
-/// Take the carrier off the facts of a message's `nth` call if they have no key that it could have
-/// minted. Answers whether they had one.
-fn keyless_carrier(
-    facts: &mut serde_json::Map<String, Value>,
-    tool: &ToolPart,
-    nth: usize,
-) -> bool {
-    let lists = ["tool_calls", "tool_times"];
-    if lists.iter().any(|list| {
-        fact_of(facts, list, tool, nth).is_some_and(|item| item.contains_key("call_key"))
-    }) {
-        return false;
-    }
-    let mut had = false;
-    for list in lists {
-        let item = fact_of(facts, list, tool, nth);
-        had |= item.is_some_and(|item| item.remove("call_carrier").is_some());
-    }
-    had
 }
 
 /// What the facts say about the times and the end of a message's `nth` call.
