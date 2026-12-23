@@ -3837,6 +3837,46 @@ fn install_list_to_replace(path: &Path, trust_id: Option<&str>) -> CatalogCache 
     cache
 }
 
+/// An earlier list only fills in a name that the new one lacks.
+#[test]
+fn a_renamed_model_takes_its_new_name_at_the_same_version() {
+    let path = temp_lkg("renamed-model");
+    let cache = install_list_to_replace(&path, None);
+    let mut renamed = response(200);
+    let row = renamed.models.get_mut(SONNET).unwrap();
+    row.insert("model.name".into(), "New name".into());
+    renamed
+        .models
+        .insert("openai/gpt-chat".into(), chat_row(400_000));
+    cache.refresh(renamed).unwrap();
+    for snapshot in [
+        cache.snapshot().unwrap(),
+        CatalogCache::open(&path).snapshot().unwrap(),
+    ] {
+        let name = snapshot.model_batch_row(SONNET).unwrap().model_name;
+        assert_eq!(name.as_deref(), Some("New name"));
+    }
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// A row kept from the saved copy is written into the new one, so one that a start couldn't
+/// read there must not get in: the whole list would be lost at the next start.
+#[test]
+fn a_kept_row_with_an_unknown_state_is_not_saved_again() {
+    let path = temp_lkg("kept-row-unknown-state");
+    let cache = install_list_to_replace(&path, None);
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["models"]["openai/gpt-chat"]["existence"] = "paused".into();
+    fs::write(&path, saved.to_string()).unwrap();
+    let before = fs::read(&path).unwrap();
+    assert!(cache
+        .refresh(nameless_list_with_an_unusable_row(None))
+        .is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(cache.snapshot().unwrap().resolved_at_ms(), 100);
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
 /// The same list without its name, and with a row that can't be used.
 fn nameless_list_with_an_unusable_row(trust_id: Option<&str>) -> FusiformCatalogResponse {
     let mut list = response(200);
