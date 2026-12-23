@@ -5989,6 +5989,15 @@ fn conformance_call_outcomes_declares_and_pins_all_cases() {
     assert_eq!(pins, cases);
 }
 
+/// A case of the kit that no runner declaring `block_order` can pass, and how its failure begins.
+/// Kit 0.19.66 compares a read without display facts with one with them and demands the same
+/// `part_orders`, which the contract serves only with display facts. Once a later kit ends the
+/// case another way, the check fails and asks for this entry to go.
+const KIT_FAULT: (&str, &str) = (
+    "read_display_facts_display_reasoning_identity",
+    "display_reasoning changed digest, part digests, part keys or part orders on ",
+);
+
 fn check_native_case_pins(
     cases: &[cortexkit_role_llm_runner_conformance::CaseReport],
     no_crash_kills: bool,
@@ -6012,6 +6021,13 @@ fn check_native_case_pins(
         }
     }
     for case in cases {
+        if case.case == KIT_FAULT.0 {
+            match &case.outcome {
+                CaseOutcome::Failed { reason } if reason.starts_with(KIT_FAULT.1) => {}
+                other => mismatches.push(format!("{}: {other:?}, remove KIT_FAULT", case.case)),
+            }
+            continue;
+        }
         if let CaseOutcome::Failed { reason } = &case.outcome {
             // Pinned cases were already matched against the complete outcome above.
             if !pins.iter().any(|(name, _)| *name == case.case) {
@@ -6230,6 +6246,35 @@ fn native_pin_check_reports_every_mismatch_and_missing_case() {
     assert!(lines[1].starts_with(&format!("{first}: Failed")));
     assert!(lines[2].starts_with(&format!("{second}: Failed")));
     assert!(lines[1..].iter().all(|line| line.contains(", expected ")));
+}
+
+/// Only the kit's own failure is let through, by its text: another failure of the case, or its
+/// end once the kit is right, is reported.
+#[test]
+fn native_pin_check_lets_only_the_kits_own_fault_through() {
+    use cortexkit_role_llm_runner_conformance::CaseReport;
+    let failed = |reason: String| CaseOutcome::Failed { reason };
+    for (outcome, let_through) in [
+        (failed(format!("{}m-1", KIT_FAULT.1)), true),
+        (failed("another reason".into()), false),
+        (CaseOutcome::Passed, false),
+    ] {
+        let mut cases: Vec<_> = expected_native_case_pins()
+            .into_iter()
+            .map(|(case, outcome)| CaseReport {
+                case,
+                requires: vec![],
+                outcome,
+            })
+            .collect();
+        cases.push(CaseReport {
+            case: KIT_FAULT.0,
+            requires: vec![],
+            outcome: outcome.clone(),
+        });
+        let checked = check_native_case_pins(&cases, false);
+        assert_eq!(checked.is_ok(), let_through, "{outcome:?}: {checked:?}");
+    }
 }
 
 #[test]
