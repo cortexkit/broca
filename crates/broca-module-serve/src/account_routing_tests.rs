@@ -4016,7 +4016,7 @@ async fn an_antigravity_run_with_two_accounts_asks_routing_for_one() {
 fn continue_wall<'a>(
     selection: &'a broca_records::record::AuthSelection,
     config: &'a broca_records::record::RunConfig,
-    refused: &'a [String],
+    refusals: &'a [broca_session_loop::account_move::Refusal],
     reask: bool,
 ) -> broca_session_loop::account_move::Wall<'a> {
     broca_session_loop::account_move::Wall {
@@ -4031,12 +4031,13 @@ fn continue_wall<'a>(
         retry_after_s: None,
         observed_at_ms: NOW as u64,
         attempt_seq: 41,
-        refused_accounts: refused,
+        refusals,
         renderer_version: config.renderer_version,
         render_config: &config.frozen_render_config,
         run_config: config,
         routed_limits: false,
         reask,
+        waited: 0,
         head_turn: false,
     }
 }
@@ -4077,7 +4078,9 @@ fn continue_config() -> broca_records::record::RunConfig {
 fn a_continue_request_is_built_from_the_wall_and_the_runs_selection() {
     let selection = continue_selection();
     let config = continue_config();
-    let refused = vec!["acct-a".to_owned()];
+    let refused = vec![broca_session_loop::account_move::Refusal::usage_limit(
+        "acct-a",
+    )];
     let wall = continue_wall(&selection, &config, &refused, false);
     let request = continue_request(&wall).unwrap();
     let id = continue_selection_id(&wall);
@@ -4104,6 +4107,15 @@ fn a_continue_request_is_built_from_the_wall_and_the_runs_selection() {
     assert!(id.len() <= cortexkit_role_routing::account::ADMISSION_ID_MAX_CHARS);
     let again = continue_wall(&selection, &config, &refused, true);
     assert_ne!(continue_selection_id(&again), id);
+    // Each question after a wait for a saved reset is new, too, also one repeated after it.
+    let mut ids = vec![id.clone(), continue_selection_id(&again)];
+    for (waited, reask) in [(1, false), (1, true), (2, false), (11, false)] {
+        let mut after_a_wait = continue_wall(&selection, &config, &refused, reask);
+        after_a_wait.waited = waited;
+        let new = continue_selection_id(&after_a_wait);
+        assert!(!ids.contains(&new), "{waited} {reask}");
+        ids.push(new);
+    }
     // Routing's own parser reads the request back as the same question.
     let describe = cortexkit_role_routing::describe::RoleDescribe::new(Vec::new(), false)
         .with_capability(cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE);
@@ -4954,7 +4966,9 @@ async fn a_heads_continue_is_marked_only_for_a_router_that_declares_it() {
     use cortexkit_role_routing::capabilities::{ACCOUNT_CONTINUE, ACCOUNT_HEAD_TURN};
     let selection = continue_selection();
     let config = continue_config();
-    let refused = vec!["acct-a".to_owned()];
+    let refused = vec![broca_session_loop::account_move::Refusal::usage_limit(
+        "acct-a",
+    )];
     let mut wall = continue_wall(&selection, &config, &refused, false);
     wall.head_turn = true;
     let request = continue_request(&wall).unwrap();

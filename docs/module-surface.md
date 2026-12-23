@@ -2031,6 +2031,27 @@ keep their existing behavior and omit this diagnostic.
   pool, an account hold, or a quota-related `no_route` or `pin_unavailable`), the run error
   reports routing's wait as `error.retry_after_secs` when available, not as `error.resets_at_ms`.
   Routing's recheck time does not tell callers when the provider's usage window refills.
+- **Waiting while a saved reset is used:** when every account a request may use has reached the
+  provider's limit, routing can have one of the person's saved resets used, and meanwhile
+  answers with `detail.waiting_for: saved_reset` and a time to ask again. Broca waits for it in
+  two places. A send in the queue whose run is refused with `no_route`,
+  `detail.reason: concurrency_full` and that member stays queued: its sender hears `pending`,
+  `session.send_status` keeps saying `pending`, and its run is asked for again under the same
+  run id. The session stays open and takes every command. Later sends queue behind it, an
+  interrupting send goes ahead at once, `session.retract` takes it back, and `run.cancel`
+  answers `not_active`, as for any queued send. A step at a quota wall waits in place when the
+  continuation's `hold` or its `concurrency_full` refusal carries the member; `run.status` stays
+  `active` with `step.phase: retrying`, and a cancel or a shutdown ends the wait at once. Broca
+  asks again at the time routing names, no sooner than 1 second and no later than 15 seconds
+  from the answer. An answer 90 seconds after the first one, any other value of `waiting_for`
+  and an answer without a time have the effect described above. Nothing about the wait is
+  recorded: after a restart a queued send asks again by itself, and an interrupted step is sent
+  again. A send started directly, whose caller waits for the answer, is refused at once with
+  `resets_at_ms`.
+- **The run's own account after a quota wall:** routing may offer an account that already
+  refused the step, once it has seen the account open again. The step takes such an account
+  once more. An account that refused the step twice, or that lost its sign-in during the step,
+  is not taken, also after a restart.
 - **Run ids survive restart:** run-keyed ops find a run through the session store's id index,
   and a resumed run keeps its original `run_id`.
 - **Busy-vs-stale:** `session.send` on a live-active lineage returns `session_busy{run_id,

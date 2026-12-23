@@ -307,6 +307,7 @@ async fn a_chatgpt_wall_offered_b_after(
             frozen: broca_provider::families::openai_responses_chatgpt_frozen_config("gpt-6.1"),
             offered_credential: "chatgpt:openai:second",
             offered_account: "chatgpt-b",
+            refusals: 1,
         },
         vault_account,
         answer_after,
@@ -330,6 +331,8 @@ struct WalledRun {
     /// What routing offers: a credential the vault lists, for another account.
     offered_credential: &'static str,
     offered_account: &'static str,
+    /// How often the run's own account refused the step.
+    refusals: usize,
 }
 
 /// `run` hits its weekly wall and routing offers its other account, which the vault serves for
@@ -410,7 +413,10 @@ async fn a_wall_offered(
     // As in a live run: a fresh run's admission moves the send's model out of its request,
     // so the request the move sees names none. The run's own model is in its config.
     req.model = broca_protocol::request::ModelHandle::new("", "");
-    let refused = vec![run.account.to_owned()];
+    let refusals = vec![
+        broca_session_loop::account_move::Refusal::usage_limit(run.account);
+        run.refusals
+    ];
     let now = epoch_millis().max(0) as u64;
     let wall = broca_session_loop::account_move::Wall {
         run_id: "walled-run",
@@ -424,12 +430,13 @@ async fn a_wall_offered(
         retry_after_s: None,
         observed_at_ms: now,
         attempt_seq: 7,
-        refused_accounts: &refused,
+        refusals: &refusals,
         renderer_version: config.renderer_version,
         render_config: &config.frozen_render_config,
         run_config: &config,
         routed_limits: false,
         reask: false,
+        waited: 0,
         head_turn: false,
     };
     let moves = AccountMoves::new(&executor, &req, None, None);
@@ -449,6 +456,18 @@ async fn a_claude_run_with_a_refusal_fallback_offered_b(
     label: &str,
     model: &'static str,
     records_method: bool,
+) -> broca_session_loop::account_move::Answer<Box<dyn broca_core::provider::Provider>> {
+    a_claude_run_offered(label, model, records_method, ("second", "claude-b"), 1).await
+}
+
+/// The same run, offered the credential and account `offered` after its own account refused the
+/// step `refusals` times.
+async fn a_claude_run_offered(
+    label: &str,
+    model: &'static str,
+    records_method: bool,
+    offered: (&str, &'static str),
+    refusals: usize,
 ) -> broca_session_loop::account_move::Answer<Box<dyn broca_core::provider::Provider>> {
     let session = broca_protocol::BindIdentity::new("/project", "harness", "s1");
     let persona = broca_module_serve::claude_code_identity::fresh_persona(
@@ -485,10 +504,19 @@ async fn a_claude_run_with_a_refusal_fallback_offered_b(
             credential: "oauth:anthropic:first",
             account: "claude-a",
             frozen,
-            offered_credential: "oauth:anthropic:second",
-            offered_account: "claude-b",
+            offered_credential: if offered.0 == "first" {
+                "oauth:anthropic:first"
+            } else {
+                "oauth:anthropic:second"
+            },
+            offered_account: offered.1,
+            refusals,
         },
-        "claude-b:org",
+        if offered.1 == "claude-a" {
+            "claude-a:org"
+        } else {
+            "claude-b:org"
+        },
         Duration::ZERO,
     )
     .await;
@@ -518,6 +546,27 @@ async fn a_claude_run_with_a_refusal_fallback_moves_to_the_offered_account() {
         );
         assert_eq!(moved.selection.credential_id, "oauth:anthropic:second", "{label}");
     }
+}
+
+/// Through the executor: a Claude subscription run is offered its own account once a saved reset
+/// opened it. The credential is read again, the provider and the persona are built again for
+/// the account, and the move is made. After a second refusal the same offer isn't taken.
+#[tokio::test]
+async fn a_claude_run_goes_on_with_its_own_account_once() {
+    use broca_session_loop::account_move::Answer;
+    let offered = |label, refusals| {
+        a_claude_run_offered(label, "claude-opus-5-5", true, ("first", "claude-a"), refusals)
+    };
+    let Answer::Move(moved) = offered("own-claude-once", 1).await else {
+        panic!("the run's own account is taken once more");
+    };
+    assert_eq!(moved.selection.credential_id, "oauth:anthropic:first");
+    assert_eq!(moved.selection.account_ref.as_deref(), Some("claude-a:org"));
+    let decision = moved.selection.account_decision.as_ref().unwrap();
+    assert_eq!(decision.decision_id.as_deref(), Some("decision-b"));
+    let (_, render) = moved.render.as_ref().expect("the persona is frozen again");
+    assert!(!render["claude_code_persona"].is_null());
+    assert!(matches!(offered("own-claude-twice", 2).await, Answer::Ignored));
 }
 
 /// Through the executor: an offer whose credential the vault serves for the offered account is

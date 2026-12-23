@@ -23,7 +23,7 @@ use broca_protocol::{
     BindIdentity, MessageId, ModelAttempt, NormalizedEvent, ProviderControl, RunFinishReason,
     RunId, StepId, SubmissionRequest, ToolCallId, Usage,
 };
-use broca_session_loop::account_move::{AccountContinue, Answer, Move, Wall};
+use broca_session_loop::account_move::{AccountContinue, Answer, Move, Refusal, Wall};
 use broca_session_loop::parts::MemoryParts;
 use broca_session_loop::run::{AccountReports, Seams};
 use broca_session_loop::writer::Writer;
@@ -36,6 +36,9 @@ use broca_session_store::record::Record;
 use broca_session_store::session::{Session, SessionError};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
+
+#[path = "account_move/saved_reset.rs"]
+mod saved_reset;
 
 /// The time every test runs at.
 const NOW: u64 = 1_000_000;
@@ -369,6 +372,12 @@ enum Scripted {
     },
     Hold(&'static str, Option<u64>),
     Refuse(&'static str),
+    /// Routing has a saved reset used: ask again this long after now, by the test's clock.
+    /// `refusal` says which of its two forms the answer has.
+    AskAgain {
+        in_ms: i64,
+        refusal: bool,
+    },
     /// No usable answer: routing unreachable, or not declaring the operation.
     Nothing,
     /// The runner is asked to stop while routing is asked, and routing never answers.
@@ -389,9 +398,38 @@ struct Asked {
     decision_id: Option<String>,
     refused: Vec<String>,
     reask: bool,
+    waited: u32,
+    /// The step's phase as `run.status` shows it while the question is asked.
+    phase: Option<String>,
+    /// When it was asked, after the run began, by tokio's clock.
+    after: std::time::Duration,
     attempt_seq: u64,
     /// Whether the question names the run as a head's turn.
     head_turn: bool,
+}
+
+/// The accounts `refusals` name, one for each refusal.
+fn accounts(refusals: &[Refusal]) -> Vec<String> {
+    refusals
+        .iter()
+        .map(|refusal| refusal.account.clone())
+        .collect()
+}
+
+/// The phase `run.status` shows for the run's step.
+fn phase(progress: &broca_core::provider::LiveStepProgress) -> Option<String> {
+    let step = progress.lock().unwrap();
+    let phase = step.as_ref()?.liveness.phase.as_ref()?;
+    Some(phase.as_str().to_owned())
+}
+
+impl Routing {
+    /// How long the run has been going, by tokio's clock; nothing when the test keeps no time.
+    fn elapsed(&self) -> std::time::Duration {
+        self.live
+            .as_ref()
+            .map_or_else(Default::default, |(_, began)| began.elapsed())
+    }
 }
 
 /// The executor's side of a move, scripted.
@@ -400,6 +438,8 @@ struct Routing {
     providers: Mutex<HashMap<String, Box<dyn Provider>>>,
     asked: Mutex<Vec<Asked>>,
     adopted: Mutex<Vec<broca_records::record::AuthSelection>>,
+    /// The run's live progress, and when the run began.
+    live: Option<(broca_core::provider::LiveStepProgress, tokio::time::Instant)>,
 }
 
 #[async_trait::async_trait]
@@ -411,8 +451,11 @@ impl AccountContinue<Box<dyn Provider>> for Routing {
             limit_window: wall.limit_window.into(),
             resets_at_ms: wall.resets_at_ms,
             decision_id: Some(wall.predecessor.to_owned()),
-            refused: wall.refused_accounts.to_vec(),
+            refused: accounts(wall.refusals),
             reask: wall.reask,
+            waited: wall.waited,
+            phase: self.live.as_ref().and_then(|(progress, _)| phase(progress)),
+            after: self.elapsed(),
             attempt_seq: wall.attempt_seq,
             head_turn: wall.head_turn,
         });
@@ -426,11 +469,11 @@ impl AccountContinue<Box<dyn Provider>> for Routing {
                      selection: broca_records::record::AuthSelection,
                      valid_until_ms: u64,
                      persona: bool| {
-            let provider = self
-                .providers
-                .lock()
-                .unwrap()
-                .remove(account)
+            let mut providers = self.providers.lock().unwrap();
+            let provider = providers
+                .remove_entry(account)
+                .or_else(|| providers.remove_entry(&format!("{account} again")))
+                .map(|(_, provider)| provider)
                 .unwrap_or_else(|| panic!("no provider for {account}"));
             let render =
                 persona.then(|| (provider.renderer_version(), provider.render_config_blob()));
@@ -472,6 +515,25 @@ impl AccountContinue<Box<dyn Provider>> for Routing {
                 reason: None,
                 spend_limit: None,
             })),
+            Scripted::AskAgain { in_ms, refusal } => {
+                let now = NOW + self.elapsed().as_millis() as u64;
+                let at_ms = now.saturating_add_signed(in_ms);
+                Answer::AskAgain {
+                    at_ms,
+                    answer: AccountContinueAnswer {
+                        routing_code: if refusal {
+                            "no_route"
+                        } else {
+                            "account_pool_exhausted"
+                        }
+                        .into(),
+                        until_ms: Some(at_ms),
+                        reason: refusal.then(|| "concurrency_full".into()),
+                        spend_limit: None,
+                    },
+                    refusal,
+                }
+            }
             Scripted::Nothing => Answer::Stay(None),
             Scripted::StopWhileAsked(stop) => {
                 stop.cancel();
@@ -826,6 +888,13 @@ struct Case {
     head_turn: bool,
     /// The account a second run of the session is admitted on, once the first has ended.
     next: Option<&'static str>,
+    /// The run's clock moves with tokio's, which a paused test moves without waiting.
+    /// Otherwise every moment is `NOW`.
+    time_passes: bool,
+    cancel: tokio_util::sync::CancellationToken,
+    stop: tokio_util::sync::CancellationToken,
+    /// Where the run's output goes, for a test that reads it.
+    out: Option<mpsc::Sender<broca_core::OutputEvent>>,
 }
 
 impl Case {
@@ -845,6 +914,10 @@ impl Case {
             next: None,
             route_decision: None,
             head_turn: false,
+            time_passes: false,
+            cancel: Default::default(),
+            stop: Default::default(),
+            out: None,
         }
     }
 }
@@ -951,23 +1024,27 @@ async fn run_case(case: Case) -> Ran {
     first_account.output_limits = case.output_limits;
     let output_limits = case.output_limits;
     let provider: Box<dyn Provider> = Box::new(first_account);
+    let progress = broca_core::provider::LiveStepProgress::default();
+    let began = tokio::time::Instant::now();
     let routing = Routing {
         answers: Mutex::new(case.answers.into()),
-        providers: Mutex::new(
-            accounts
-                .map(|(name, replies)| {
-                    (
-                        name.to_owned(),
-                        Box::new(Account {
-                            output_limits,
-                            ..Account::new(name, replies, &sent, &log)
-                        }) as Box<dyn Provider>,
-                    )
-                })
-                .collect(),
-        ),
+        providers: Mutex::new(accounts.fold(HashMap::new(), |mut built, (name, replies)| {
+            let provider: Box<dyn Provider> = Box::new(Account {
+                output_limits,
+                ..Account::new(name, replies, &sent, &log)
+            });
+            // An account listed twice is offered twice, in that order.
+            let key = if built.contains_key(name) {
+                format!("{name} again")
+            } else {
+                name.to_owned()
+            };
+            assert!(built.insert(key, provider).is_none());
+            built
+        })),
         asked: Default::default(),
         adopted: Default::default(),
+        live: case.time_passes.then(|| (Arc::clone(&progress), began)),
     };
     let selection = case
         .selection
@@ -988,7 +1065,14 @@ async fn run_case(case: Case) -> Ran {
             .then_some(cortexkit_compaction_view::PLAN_VERSION),
         ..Default::default()
     };
-    let now = || NOW;
+    let time_passes = case.time_passes;
+    let now = move || {
+        if time_passes {
+            NOW + began.elapsed().as_millis() as u64
+        } else {
+            NOW
+        }
+    };
     let admission = broca_session_loop::admit::admission(
         &mut request,
         &control,
@@ -1006,8 +1090,11 @@ async fn run_case(case: Case) -> Ran {
         &log,
         selection,
         case.wait,
-        Default::default(),
+        case.stop.clone(),
     );
+    seams.cancel = case.cancel.clone();
+    seams.step_progress = Some(progress);
+    seams.out = case.out.as_ref();
     if let Some(compactor) = &case.compaction {
         seams.session_address = Some(broca_core::session_refs::session_addr(&bind()));
         seams.compaction_plane = Some(&**compactor as &dyn broca_core::CompactionPlane);
@@ -1462,11 +1549,25 @@ async fn an_expired_offer_followed_by_a_valid_one_moves() {
     assert!(ran.sent_on("B").is_empty());
 }
 
+/// Routing may offer the walled account itself, once it has seen the account open again. The
+/// step takes it once more, and not a second time.
 #[tokio::test]
-async fn an_offer_of_the_walled_account_ends_the_run() {
-    let today = todays_ending().await;
-    let (_, error) = ends_without_moving(vec![offer("A")]).await;
-    is_todays_with(&error, None, &today);
+async fn the_walled_account_is_taken_once_more_and_then_ends_the_run() {
+    let ran = run_case(Case::new(
+        vec![
+            ("A", vec![Reply::Tool, wall()]),
+            ("A", vec![wall()]),
+            ("A", vec![Reply::Answer]),
+        ],
+        vec![offer("A"), offer("A")],
+    ))
+    .await;
+    assert_eq!(ran.reason(), RunFinishReason::Error);
+    assert_eq!(ran.end_error()["provider_code"], "account_limit_exhausted");
+    assert_eq!(ran.auth_refreezes(), vec![routed("A", "decision-A")]);
+    assert_eq!(ran.sent.len(), 3, "step 2 went to A twice");
+    assert_eq!(ran.asked[0].refused, vec!["A".to_owned()]);
+    assert_eq!(ran.asked[1].refused, vec!["A".to_owned(), "A".to_owned()]);
 }
 
 #[tokio::test]
@@ -1880,21 +1981,31 @@ async fn a_selection_backed_run_names_its_selection_first_and_then_the_offer() {
     assert_eq!(named, [Some("dec-select"), Some("decision-B")]);
 }
 
-/// A second wall in the step is never answered by going back to an account that refused it.
+/// Later walls in the step go back to an account that refused it once, and never to one that
+/// refused it twice, whatever accounts came between.
 #[tokio::test]
-async fn a_second_wall_never_moves_back_to_the_first_account() {
+async fn a_step_never_moves_back_to_an_account_that_refused_it_twice() {
     let ran = run_case(Case::new(
         vec![
             ("A", vec![Reply::Tool, wall()]),
             ("B", vec![wall()]),
+            ("A", vec![wall()]),
+            ("B", vec![wall()]),
             ("A", vec![Reply::Answer]),
         ],
-        vec![offer("B"), offer("A")],
+        vec![offer("B"), offer("A"), offer("B"), offer("A")],
     ))
     .await;
     assert_eq!(ran.reason(), RunFinishReason::Error);
-    assert_eq!(ran.auth_refreezes(), vec![routed("B", "decision-B")]);
-    assert_eq!(ran.sent.len(), 3, "A twice and B once");
+    assert_eq!(
+        ran.auth_refreezes(),
+        vec![
+            routed("B", "decision-B"),
+            routed("A", "decision-A"),
+            routed("B", "decision-B")
+        ]
+    );
+    assert_eq!(ran.sent.len(), 5, "one accepted step, then A, B, A and B");
 }
 
 /// A run that moved pauses for a restart, and its resume continues on the account it moved
@@ -1926,6 +2037,7 @@ async fn a_moved_run_resumes_on_the_account_it_moved_to() {
         )])),
         asked: Default::default(),
         adopted: Default::default(),
+        live: None,
     };
     let a = routed("A", "decision-A");
     let mut request = request();
@@ -2384,6 +2496,7 @@ fn moving_routing(sent: &Arc<Mutex<Vec<Sent>>>, log: &Log) -> Routing {
         )])),
         asked: Default::default(),
         adopted: Default::default(),
+        live: None,
     }
 }
 
@@ -2769,6 +2882,7 @@ async fn stopped_at_a_wall(
         )])),
         asked: Default::default(),
         adopted: Default::default(),
+        live: None,
     };
     let a = routed("A", "decision-A");
     let mut request = request();
@@ -2891,11 +3005,12 @@ async fn a_stop_while_the_move_is_written_pauses_before_the_new_account_is_sent_
     );
 }
 
-/// A run that moved from A to B at step 2 and paused for a restart before sending there resumes
-/// with that step's refusals read from its log: when B walls too and routing offers A, the offer
-/// is refused, so the step never goes back to an account that already refused it.
+/// A run that A refused twice at step 2 moved to B and paused for a restart before sending
+/// there. It resumes with that step's refusals read from its log: when B walls too and routing
+/// offers A, the offer is refused, so the step never goes back to an account that already
+/// refused it twice.
 #[tokio::test]
-async fn a_resumed_step_never_moves_back_to_an_account_that_refused_it() {
+async fn a_resumed_step_never_moves_back_to_an_account_that_refused_it_twice() {
     let backend = MemoryBackend::default();
     let mut session = session(&backend).await;
     let mut parts = MemoryParts::default();
@@ -2905,13 +3020,20 @@ async fn a_resumed_step_never_moves_back_to_an_account_that_refused_it() {
     let provider: Box<dyn Provider> =
         Box::new(Account::new("A", vec![Reply::Tool, wall()], &sent, &log));
     let first_routing = Routing {
-        answers: Mutex::new(vec![Scripted::OfferThenStop("B", stop.clone())].into()),
-        providers: Mutex::new(HashMap::from([(
-            "B".to_owned(),
-            Box::new(Account::new("B", Vec::new(), &sent, &log)) as Box<dyn Provider>,
-        )])),
+        answers: Mutex::new(vec![offer("A"), Scripted::OfferThenStop("B", stop.clone())].into()),
+        providers: Mutex::new(HashMap::from([
+            (
+                "A".to_owned(),
+                Box::new(Account::new("A", vec![wall()], &sent, &log)) as Box<dyn Provider>,
+            ),
+            (
+                "B".to_owned(),
+                Box::new(Account::new("B", Vec::new(), &sent, &log)) as Box<dyn Provider>,
+            ),
+        ])),
         asked: Default::default(),
         adopted: Default::default(),
+        live: None,
     };
     let a = routed("A", "decision-A");
     let mut request = request();
@@ -2961,7 +3083,7 @@ async fn a_resumed_step_never_moves_back_to_an_account_that_refused_it() {
             RUN,
             2
         ),
-        vec!["A".to_owned()]
+        vec![Refusal::usage_limit("A"), Refusal::usage_limit("A")]
     );
 
     // The resume sends step 2 on B, which walls too; routing offers A.
@@ -2981,6 +3103,7 @@ async fn a_resumed_step_never_moves_back_to_an_account_that_refused_it() {
         )])),
         asked: Default::default(),
         adopted: Default::default(),
+        live: None,
     };
     let second = seams(
         &on_b,
@@ -2999,7 +3122,10 @@ async fn a_resumed_step_never_moves_back_to_an_account_that_refused_it() {
     assert_eq!(finished.reason, RunFinishReason::Error);
     let asked = second_routing.asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 1);
-    assert_eq!(asked[0].refused, vec!["A".to_owned(), "B".to_owned()]);
+    assert_eq!(
+        asked[0].refused,
+        vec!["A".to_owned(), "A".to_owned(), "B".to_owned()]
+    );
     let steps: Vec<_> = sent
         .lock()
         .unwrap()
@@ -3008,7 +3134,12 @@ async fn a_resumed_step_never_moves_back_to_an_account_that_refused_it() {
         .collect();
     assert_eq!(
         steps,
-        vec![("A".into(), 1), ("A".into(), 2), ("B".into(), 2)],
+        vec![
+            ("A".into(), 1),
+            ("A".into(), 2),
+            ("A".into(), 2),
+            ("B".into(), 2)
+        ],
         "step 2 never went back to A"
     );
 }
