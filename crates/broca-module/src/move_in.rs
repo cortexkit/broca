@@ -30,6 +30,7 @@ pub mod package;
 pub mod parts;
 pub(crate) mod seed;
 
+pub use broca_neutral::SignatureForm;
 pub use package::{PackageSource, Page, PageError, PageRead};
 pub use parts::PartStores;
 
