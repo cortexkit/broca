@@ -966,3 +966,55 @@ async fn saved_held_fidelity_matches_ordinary_result_cut_media_order_and_hooks()
     assert_eq!(outcomes[0], outcomes[1]);
     assert!(source.registry.stop_and_seal().await);
 }
+
+/// A saved answer whose resume was refused waits for the next sign that the module is ready. A
+/// freeze and its thaw are a new start: the thawed chat tries again at once.
+#[tokio::test]
+async fn saved_held_thaw_tries_again_after_an_earlier_refusal() {
+    let source = parked().await;
+    let side = source.restarted().await;
+    let saved = saved_record(&source, 0, answer("c1")).await;
+    seed(&side, &[freeze(), saved, thaw()]).await;
+    let actor = side.registry.actor_for(&side.key).await.unwrap();
+    *side.executor.saved_resume_refusal.lock().unwrap() =
+        Some(RunError::Transient("dependency waiting".into()));
+    side.registry.enable_restart_resumes();
+    broca_test_support::wait_until("the first attempt is refused", || async {
+        match attempts(&side) {
+            1 => Ok(()),
+            actual => Err(format!("{actual} attempts")),
+        }
+    })
+    .await;
+    assert_parked(&side).await;
+
+    transition(&side, &actor, freeze()).await;
+    assert_parked(&side).await;
+    assert_eq!(attempts(&side), 1);
+    thaw_parked(&side, &actor).await;
+    assert_completed(&side).await;
+    assert_eq!(attempts(&side), 2);
+    assert!(side.registry.stop_and_seal().await);
+    assert!(source.registry.stop_and_seal().await);
+}
+
+/// A saved answer keeps a chat open only while it can still resume its run. Under a freeze it
+/// can't, so the chat may close when it is idle.
+#[tokio::test]
+async fn saved_held_answer_keeps_no_frozen_chat_open() {
+    let source = parked().await;
+    let side = source.restarted().await;
+    let saved = saved_record(&source, 0, answer("c1")).await;
+    seed(&side, &[freeze(), saved]).await;
+    let actor = side.registry.actor_for(&side.key).await.unwrap();
+    assert_parked(&side).await;
+    assert!(side.registry.idle_holds(&side.key).is_empty());
+
+    // The module isn't ready for resumes yet, so the thawed chat waits for that.
+    thaw_parked(&side, &actor).await;
+    assert_parked(&side).await;
+    assert_eq!(side.registry.idle_holds(&side.key), ["saved_held_result"]);
+    assert_eq!(attempts(&side), 0);
+    assert!(side.registry.stop_and_seal().await);
+    assert!(source.registry.stop_and_seal().await);
+}

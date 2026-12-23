@@ -759,6 +759,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     entry.ordinal <= cut && entry.parts.iter().any(|p| p.tag.is_some())
                 })
             {
+                #[cfg(test)]
+                LOOKBACKS.with(|reads| reads.set(reads.get() + 1));
                 let from = before.saturating_sub(NUMBERED_LOOKBACK).max(first);
                 let read = self
                     .session
@@ -794,6 +796,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 /// How many entries [`StoreActor::fits_history`] reads back at a time from a cut whose own
 /// entry has no numbered part.
 const NUMBERED_LOOKBACK: u64 = 64;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`StoreActor::fits_history`] read back from a cut on this thread.
+    pub(super) static LOOKBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// The marker of `view`'s cut over `entries`, the session's compaction entries in order: the
 /// entry after the one the cut goes through is the first kept, and the provider's numbering

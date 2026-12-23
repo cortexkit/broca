@@ -12,7 +12,8 @@ use crate::backend::{MemoryBackend, SessionBackend as _};
 use crate::codec::Message as _;
 use crate::keys::Cipher;
 use crate::record::{
-    CallFacts, EntryFacts, ImportedIdMap, Placement, Record, SealedMove, TurnFacts, Unanswered,
+    CallFacts, EntryFacts, ImportedId, ImportedIdMap, Placement, Record, SealedMove, TurnFacts,
+    Unanswered,
 };
 use crate::session::import::id_map_name;
 use crate::session::{AppendSource, Carry, NewInputMedia, PreparedImport, Session, SessionError};
@@ -445,6 +446,8 @@ fn a_second_import_stopped_between_batches_leaves_the_sealed_one_readable(cipher
 fn the_seal_checks_the_open_log_again(cipher: Cipher) {
     /// Changes the import of two groups' second one before it is written.
     type Planted = (fn(&mut Vec<Record>), &'static str);
+    /// Changes the stored id map.
+    type Changed = (fn(&mut Vec<ImportedId>), &'static str);
     const PLANTED: [Planted; 8] = [
         (
             // The rows after the call, up to the end.
@@ -522,22 +525,39 @@ fn the_seal_checks_the_open_log_again(cipher: Cipher) {
             seal_refused(&mut session, reason).await;
         }
 
-        // The stored id map changes under the writer: it lost an id of the first import.
-        let backend = MemoryBackend::default();
-        let (mut session, _, _, prepared) = prepared(&backend, cipher).await;
-        let records = &prepared.records;
-        session
-            .append_import_batch(&prepared, records)
-            .await
-            .unwrap();
-        let name = id_map_name(session.operations.imported_ids.as_ref().unwrap());
-        let key = session.key.frame_key();
-        let stored = backend.get_object(session.address(), &name).await;
-        let body = key.open_unit(name.as_bytes(), &stored.unwrap().unwrap());
-        let mut map = ImportedIdMap::decode(&body.unwrap()).unwrap();
-        map.ids.retain(|id| id.mid != "one-2");
-        let sealed = key.seal_unit(name.as_bytes(), &map.encode());
-        backend.set_object(session.address(), &name, sealed);
-        seal_refused(&mut session, "the id map drops one-2").await;
+        // The stored id map changes under the writer: it lost an id of the first import, or it
+        // names a message before the archive's first one, which only another session can hold.
+        let changes: [Changed; 2] = [
+            (
+                |ids| ids.retain(|id| id.mid != "one-2"),
+                "the id map drops one-2",
+            ),
+            (
+                |ids| {
+                    let mid = "a-older".into();
+                    ids.insert(0, ImportedId { mid, ordinal: 900 })
+                },
+                "the id map gives a-older message 900, which no row holds",
+            ),
+        ];
+        for (change, reason) in changes {
+            let backend = MemoryBackend::default();
+            let (mut session, _, _, prepared) = prepared(&backend, cipher).await;
+            let records = &prepared.records;
+            session
+                .append_import_batch(&prepared, records)
+                .await
+                .unwrap();
+            assert_eq!(session.first_ordinal(), 901);
+            let name = id_map_name(session.operations.imported_ids.as_ref().unwrap());
+            let key = session.key.frame_key();
+            let stored = backend.get_object(session.address(), &name).await;
+            let body = key.open_unit(name.as_bytes(), &stored.unwrap().unwrap());
+            let mut map = ImportedIdMap::decode(&body.unwrap()).unwrap();
+            change(&mut map.ids);
+            let sealed = key.seal_unit(name.as_bytes(), &map.encode());
+            backend.set_object(session.address(), &name, sealed);
+            seal_refused(&mut session, reason).await;
+        }
     });
 }

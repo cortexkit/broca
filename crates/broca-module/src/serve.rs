@@ -1736,6 +1736,17 @@ pub enum ServeError {
 
 impl ServeError {
     /// The answer to a keyed send that ended undelivered for `reason`.
+    /// The queued send `submission_id` waits in a session whose chat went on in another one, so
+    /// it is never delivered. The same words may be sent again, to that other session.
+    pub(crate) fn send_moved(submission_id: String) -> Self {
+        use cortexkit_role_llm_runner::send;
+        Self::SendEnded {
+            submission_id,
+            outcome: send::states::NOT_DELIVERED,
+            reason: Some(send::REASON_SESSION_MOVED),
+        }
+    }
+
     fn send_ended(
         submission_id: broca_protocol::SubmissionId,
         reason: &broca_records::record::SendEndReason,

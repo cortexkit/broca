@@ -446,9 +446,10 @@ async fn a_queued_note_without_a_run_of_its_own_does_not_hold_the_leave() {
     assert_eq!(unfinished(&send).await, Some("send_queued"));
     assert_eq!(unfinished(&note).await, None);
     rig.registry.actor_for(&note).await.unwrap();
-    let status = async |rig: &Rig| {
-        ServeHandler::send_status(&rig.registry, &note, "waiting", Some(&owner())).await
+    let status_of = async |rig: &Rig, key: &BindIdentity| {
+        ServeHandler::send_status(&rig.registry, key, "waiting", Some(&owner())).await
     };
+    let status = async |rig: &Rig| status_of(rig, &note).await;
     assert!(matches!(
         status(&rig).await.unwrap().result,
         broca_wire::SendResult::Pending { .. }
@@ -475,6 +476,31 @@ async fn a_queued_note_without_a_run_of_its_own_does_not_hold_the_leave() {
         }
     }
     assert_eq!(rig.files(), before);
+
+    // A chat that moved as a whole copy releases its old session instead. Only a released
+    // session that is also frozen has lost its chat: any other still delivers what waits.
+    records.push(Record::Retention(broca_session_store::record::Retention {
+        event: broca_session_store::record::RetentionEvent::Released,
+        at_ms: ENDED_MS,
+        policy: None,
+    }));
+    let copied = rig.key("copied");
+    rig.seed_in(CLASS, &copied, &records, false).await;
+    assert!(matches!(
+        status_of(&rig, &copied).await,
+        Err(ServeError::SendEnded {
+            outcome: "not_delivered",
+            reason: Some("session_moved"),
+            ..
+        })
+    ));
+    let released = rig.key("released");
+    records.retain(|record| !matches!(record, Record::HarnessFrozen(_)));
+    rig.seed_in(CLASS, &released, &records, false).await;
+    assert!(matches!(
+        status_of(&rig, &released).await.unwrap().result,
+        broca_wire::SendResult::Pending { .. }
+    ));
 }
 
 /// What a run spent is known only to its session until it is exported, so the session is opened

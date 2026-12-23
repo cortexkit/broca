@@ -67,6 +67,8 @@ async fn harness_freeze_refuses_real_prepare_even_when_closed_or_sealed() {
             error["detail"]["refs"][0]["reason_code"], "moving",
             "{name}: {error}"
         );
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("harness"), "{name}: {error}");
         assert!(!source.fence(&session).with_extension("moving").exists());
         assert!(!source
             .root

@@ -236,8 +236,8 @@ in the store that holds them, and its own messages start at the number after the
   request, and retention gives it no deadline. It still answers what became of its messages and
   runs; everything else is refused `session_left`. A send that was still queued is answered as
   `not_delivered` with the reason `session_moved`. That is computed from the mark, because the log
-  still says that the send waits. A mark this build can't read refuses the
-  session as well. Marks aren't backed up: a session restored without one is still frozen by its
+  still says that the send waits. A frozen session that was released, as after a move by a whole
+  copy, answers the same. A mark this build can't read refuses the session as well. Marks aren't backed up: a session restored without one is still frozen by its
   move, so it runs nothing, and leaving it again marks it again.
 - **Who needs a part.** `part-names/<address of the part's session>/<address of the session that
   needs it>` is an empty file, written before the session that needs the part exists. A part is

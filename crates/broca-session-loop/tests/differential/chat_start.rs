@@ -340,8 +340,9 @@ fn walk(value: &mut Value) {
                     continue;
                 }
                 let by = match key.as_str() {
-                    "ordinal" | "first_kept_ordinal" | "first_ordinal" | "last_ordinal"
-                    | "through_ordinal" | "result_ordinal" | "from_ordinal"
+                    // `entry` is a number only in a move list, whose rows name what they became.
+                    "ordinal" | "entry" | "first_kept_ordinal" | "first_ordinal"
+                    | "last_ordinal" | "through_ordinal" | "result_ordinal" | "from_ordinal"
                     | "next_from_ordinal" | "next_after" | "next_after_ordinal" | "anchor" => {
                         current().first - 1
                     }

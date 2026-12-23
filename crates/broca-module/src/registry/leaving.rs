@@ -25,11 +25,6 @@ use crate::store_open::StoreRuntime;
 const MAX_MOVE_ID: usize = 128;
 const MAX_REQUEST_KEY: usize = 256;
 
-/// Why a send that a session still held when it was left was never delivered. The same words may
-/// be sent again, to the session the chat runs in now. To be replaced by the constant of the
-/// runner contract's crate once a version of it has one.
-pub const REASON_SESSION_MOVED: &str = "session_moved";
-
 /// How often a leave starts again after opening the session to settle what it still owed.
 const LEAVE_TRIES: usize = 3;
 
@@ -401,7 +396,7 @@ impl LineageRegistry {
     /// between the two.
     ///
     /// Refused unless `principal` owns the session, the session was left, and no session here
-    /// names the part. Chats of other runners that name it are the caller's to know.
+    /// names the part. Chats of other runners aren't checked here: the caller knows whether one names it.
     pub async fn release_part(
         &self,
         principal: Option<&BindPrincipal>,
@@ -514,11 +509,7 @@ pub(crate) fn send_status_when_left(
     };
     match left? {
         None => Ok(reply),
-        Some(_) => Err(ServeError::SendEnded {
-            submission_id: submission_id.clone(),
-            outcome: cortexkit_role_llm_runner::send::states::NOT_DELIVERED,
-            reason: Some(REASON_SESSION_MOVED),
-        }),
+        Some(_) => Err(ServeError::send_moved(submission_id.clone())),
     }
 }
 

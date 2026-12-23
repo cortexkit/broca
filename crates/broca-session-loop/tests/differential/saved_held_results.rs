@@ -7,6 +7,28 @@ use broca_session_store::record::{
 
 const SAVED: &str = "saved result for c2";
 
+tokio::task_local! {
+    /// Records the session's actor appends just before the resumed run's first own batch.
+    static MEANWHILE: Vec<Record>;
+}
+
+pub(super) fn meanwhile() -> Arc<Mutex<Vec<Record>>> {
+    Arc::new(Mutex::new(
+        MEANWHILE.try_with(Clone::clone).unwrap_or_default(),
+    ))
+}
+
+pub(super) fn froze_meanwhile() -> bool {
+    MEANWHILE.try_with(|_| ()).is_ok()
+}
+
+fn freeze_record() -> Record {
+    Record::HarnessFrozen(HarnessFrozen {
+        move_id: "move".into(),
+        request_key: "freeze".into(),
+    })
+}
+
 async fn parked_batch() -> (Scenario, Source) {
     let tools = vec![tool("hold", ExecutionMode::Parallel)];
     let scenario = Scenario {
@@ -91,10 +113,7 @@ async fn seed(source: &Source, thawed: bool) -> Start {
     let run = session.operations.run.as_ref().unwrap();
     let held = run.open_batch.as_ref().unwrap().held_reply(1).unwrap();
     let mut records = vec![
-        Record::HarnessFrozen(HarnessFrozen {
-            move_id: "move".into(),
-            request_key: "freeze".into(),
-        }),
+        freeze_record(),
         Record::HarnessHeldResult(Arc::new(HarnessHeldResult {
             run_id: run.run_id.clone(),
             batch_id: held.batch_id.clone(),
@@ -416,4 +435,71 @@ async fn frozen_saved_held_result_refuses_resume_before_touching_the_batch() {
         "the frozen run touched its tools: {:?}",
         plane.log()
     );
+}
+
+/// A second freeze can arrive when a thawed run has just begun to resume. The run stops before it
+/// takes the saved answer, which stays saved and is taken once after the next thaw.
+#[tokio::test]
+async fn a_freeze_during_the_resume_leaves_the_saved_answer_for_the_next_thaw() {
+    let (scenario, source) = parked_batch().await;
+    let start = seed(&source, true).await;
+    let mut held = start.records.clone();
+    let plane = scenario.plane();
+    let stopped = MEANWHILE
+        .scope(
+            vec![freeze_record()],
+            EXPECT_UNSUPPORTED.scope(
+                true,
+                Box::pin(new_source_with_plane(
+                    &scenario,
+                    Some(start),
+                    vec![],
+                    &plane,
+                )),
+            ),
+        )
+        .await;
+    let written = &stopped.records;
+    assert!(
+        written
+            .iter()
+            .any(|record| matches!(record, Record::HarnessFrozen(_))),
+        "{written:?}"
+    );
+    assert!(
+        written.iter().all(|record| !matches!(
+            record,
+            Record::ToolReply(_) | Record::ToolOutcome(_) | Record::StepStart(_)
+        )),
+        "{written:?}"
+    );
+    let log = plane.log();
+    assert_no_dispatch(&log);
+    assert!(
+        !log.iter().any(|entry| entry.starts_with("held_wait")),
+        "{log:?}"
+    );
+
+    held.extend(stopped.records);
+    held.push(thaw_record());
+    let cut = Start {
+        records: held,
+        parts: stopped.parts,
+        converted: false,
+        snapshot: stopped.snapshots.last().map(MemoryBackend::snapshot),
+    };
+    let mut session = reopen(&cut).await;
+    let run = session.operations.run.as_ref().unwrap();
+    let batch = run.open_batch.as_ref().unwrap();
+    assert!(batch.saved_held_result(1).is_some());
+    session.append(&[thaw_record()], true).await.unwrap();
+    drop(session);
+    let plane = scenario.plane();
+    let settled = Box::pin(new_source_with_plane(&scenario, Some(cut), vec![], &plane)).await;
+    assert_no_dispatch(&plane.log());
+    assert_eq!(
+        outcome_of(&settled.records, "c2"),
+        Some(CallOutcome::Completed)
+    );
+    result_of(&settled.records, "c2");
 }
