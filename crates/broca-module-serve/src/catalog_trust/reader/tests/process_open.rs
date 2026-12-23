@@ -272,9 +272,19 @@ async fn a_clean_shutdown_clears_the_marker_while_an_abandoned_file_call_is_stuc
         },
         |_| ready(Some(observations::legacy_status())),
     );
-    let r = starting(DiskStore::new(disk_root.clone()), &Clock::new(), source);
+    let file_slot = source.file_slot.clone();
+    {
+        // An earlier check started this call and gave up on it. Its 100 ms are not waited out
+        // here, because a busy computer could use them up before the call even begins.
+        let mut abandoned = Box::pin(source.read_file(Instant::now() + EVENT_HANG_GUARD));
+        assert!(poll!(abandoned.as_mut()).is_pending());
+        wait_for("the file call to start", entered.notified(), String::new).await;
+    }
+    let disk = DiskStore::new(disk_root.clone());
+    let loaded = disk.load();
+    let r = CatalogTrustReader::new(Arc::new(disk), loaded, Instant::now);
+    r.install_source(source);
     assert_eq!(r.check().await.decision, TrustDecision::Legacy);
-    wait_for("the file call to start", entered.notified(), String::new).await;
 
     let registry = LineageRegistry::new(Arc::new(NeverOpen));
     assert!(!r.close_after(&registry).await, "admission is still open");
@@ -282,6 +292,7 @@ async fn a_clean_shutdown_clears_the_marker_while_an_abandoned_file_call_is_stuc
     assert!(registry.stop_and_seal().await);
     assert!(r.close_after(&registry).await);
     assert!(!on_disk(&disk_root).process_open);
+    assert_eq!(file_slot.available_permits(), 0, "the call is still stuck");
     drop(release);
 
     for (observation, expected) in [

@@ -43,12 +43,24 @@ fn status_record(record: &CatalogTrust) -> Value {
     status_with(trust)
 }
 
-fn from_file(record: CatalogTrust) -> CatalogTrustSource {
-    observations::source(
+/// Read `record` as the trust file. A check allows the file only 100 ms, which a busy computer
+/// can miss, so these tests read it first and then start with what was read.
+async fn file_observation(record: CatalogTrust) -> TrustObservation {
+    let source = observations::source(
         Some("injected-file".into()),
         move |_| Ok(record.clone()),
-        |_| async { panic!("a readable file must not ask status") },
-    )
+        |_| async { panic!("reading the file must not ask status") },
+    );
+    let read = source.read_file(Instant::now() + EVENT_HANG_GUARD).await;
+    TrustObservation::Record(read.expect("the injected file is readable"))
+}
+
+fn observed(observation: TrustObservation) -> impl Observe {
+    move |_| ready(observation.clone())
+}
+
+async fn from_file(record: CatalogTrust) -> impl Observe {
+    observed(file_observation(record).await)
 }
 
 fn from_status(body: Value) -> CatalogTrustSource {
@@ -158,7 +170,7 @@ async fn a_valid_record_from_file_or_status_gives_its_own_state() {
     ] {
         let record = record(state, ID_A);
         let file = root(&format!("trust-own-state-file-{name}"));
-        assert_eq!(boot(&file, from_file(record.clone())).await, expected);
+        assert_eq!(boot(&file, from_file(record.clone()).await).await, expected);
         let status = root(&format!("trust-own-state-status-{name}"));
         let reply = from_status(status_record(&record));
         assert_eq!(boot(&status, reply).await, expected);
@@ -226,10 +238,9 @@ async fn unmarked_data_from_before_the_upgrade_is_current_until_trust_first_chan
     .unwrap();
     let live = boot(&disk_root, from_status(status_record(&upgraded))).await;
     permits_only_unmarked(&live);
-    // The service is down here: asking status would panic.
-    permits_only_unmarked(&boot(&disk_root, from_file(upgraded)).await);
+    permits_only_unmarked(&boot(&disk_root, from_file(upgraded).await).await);
 
-    let changed = boot(&disk_root, from_file(record_since(Verified, ID_A, 1))).await;
+    let changed = boot(&disk_root, from_file(record_since(Verified, ID_A, 1)).await).await;
     assert_eq!(changed.data_use(SavedCopy(None)), DataUse::Refresh);
     assert_eq!(changed.data_use(Frozen(None)), REPLACED);
 }
@@ -241,7 +252,7 @@ async fn only_a_saved_verified_record_ends_a_withdrawal() {
         // The computer worked with an older Model Catalog before, so a confirmation exists.
         boot(&disk_root, from_status(observations::legacy_status())).await;
         blocks_all(
-            &boot(&disk_root, from_file(record(Withdrawn, ID_A))).await,
+            &boot(&disk_root, from_file(record(Withdrawn, ID_A)).await).await,
             WITHDRAWN,
         );
 
@@ -275,13 +286,15 @@ async fn only_a_saved_verified_record_ends_a_withdrawal() {
         assert!(held_on_disk(&disk_root));
 
         let verified = record(Verified, ID_B);
-        let source = if by_file {
-            from_file(verified.clone())
+        let observation = if by_file {
+            file_observation(verified.clone()).await
         } else {
             from_status(status_record(&verified))
+                .observe(Instant::now())
+                .await
         };
         assert_eq!(
-            boot(&disk_root, source).await,
+            boot(&disk_root, observed(observation)).await,
             TrustDecision::Verified(verified)
         );
         assert!(!held_on_disk(&disk_root));
@@ -293,10 +306,10 @@ async fn only_a_saved_verified_record_ends_a_withdrawal() {
 async fn pending_permits_nothing_and_neither_creates_nor_clears_a_hold() {
     for earlier in [Verified, Withdrawn] {
         let disk_root = root(&format!("trust-pending-after-{earlier:?}"));
-        boot(&disk_root, from_file(record(earlier, ID_A))).await;
+        boot(&disk_root, from_file(record(earlier, ID_A)).await).await;
         let pending = record(FirstReleasePending, ID_B);
         assert_eq!(
-            boot(&disk_root, from_file(pending)).await,
+            boot(&disk_root, from_file(pending).await).await,
             TrustDecision::Pending
         );
         assert_eq!(held_on_disk(&disk_root), earlier == Withdrawn);
@@ -312,7 +325,7 @@ async fn pending_permits_nothing_and_neither_creates_nor_clears_a_hold() {
 #[tokio::test]
 async fn legacy_after_a_verified_record_is_permitted_only_while_it_answers() {
     let disk_root = root("trust-verified-then-legacy");
-    boot(&disk_root, from_file(record(Verified, ID_A))).await;
+    boot(&disk_root, from_file(record(Verified, ID_A)).await).await;
     let live = boot(&disk_root, from_status(observations::legacy_status())).await;
     permits_only_unmarked(&live);
     assert_eq!(live.data_use(SavedCopy(Some(ID_A))), DataUse::Refresh);
@@ -390,12 +403,18 @@ async fn a_crash_right_after_a_withdrawal_is_saved_still_blocks_after_a_downgrad
         let disk_root = root(&format!("trust-crash-by-file-{by_file}"));
         boot(&disk_root, from_status(observations::legacy_status())).await;
         let withdrawn = record(Withdrawn, ID_A);
-        let source = if by_file {
-            from_file(withdrawn)
+        let observation = if by_file {
+            file_observation(withdrawn).await
         } else {
             from_status(status_record(&withdrawn))
+                .observe(Instant::now())
+                .await
         };
-        let r = reader(DiskStore::new(disk_root.clone()), &Clock::new(), source);
+        let r = reader(
+            DiskStore::new(disk_root.clone()),
+            &Clock::new(),
+            observed(observation),
+        );
         blocks_all(&r.check().await.decision, WITHDRAWN);
 
         // Copy what is on disk while the first process still runs, so nothing it does later
