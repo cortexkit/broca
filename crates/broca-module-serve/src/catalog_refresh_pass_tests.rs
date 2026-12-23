@@ -1086,3 +1086,64 @@ async fn an_install_that_outlives_its_refresh_writes_nothing() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_whose_time_runs_out_while_it_replaces_the_old_list_reports_success() {
+    let old = OldCopy::install();
+    let a = verified(5);
+    let trust_id = a.id.clone();
+    let route = scripted_route(vec![
+        Ok(serde_json::to_value(marked_response(7, 10, &a)).unwrap()),
+        Ok(wrapped_refusal("no_coverage")),
+    ]);
+    let poller = trusted_poller(&old.dir, route, old.cache.clone(), move || {
+        TrustObservation::Record(a.clone())
+    });
+    let (allowed, last_step_allowed) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    *poller.while_replacing.lock().unwrap() = Some(Box::new(move || {
+        allowed.send(()).unwrap();
+        released.recv_timeout(EVENT_HANG_GUARD).unwrap();
+    }));
+    let started = Instant::now();
+    let poll = tokio::spawn(async move { poller.poll_background().await });
+    last_step_allowed.await.unwrap();
+    tokio::time::advance(BACKGROUND_REFRESH_BUDGET).await;
+    // The held thread stops paused time, so let the refresh notice its deadline by yielding.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !poll.is_finished(),
+        "the refresh ended while the old list was being replaced"
+    );
+    old.assert_untouched("the old list is not replaced yet");
+    release.send(()).unwrap();
+
+    poll.await.unwrap().unwrap();
+    assert!(started.elapsed() >= BACKGROUND_REFRESH_BUDGET);
+    for snapshot in old.live_and_reopened() {
+        assert_eq!(snapshot.catalog_version(), 7);
+        assert_eq!(snapshot.trust_id(), Some(trust_id.as_str()));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_withdrawal_whose_save_uses_up_the_refresh_time_is_still_reported_as_withdrawn() {
+    let old = OldCopy::install();
+    let a = verified(5);
+    let route = scripted_route(vec![Ok(wrapped_refusal(CODE_CATALOG_WITHDRAWN))]);
+    // The refusal arrives two seconds before the deadline, and a caller waits three for the save.
+    *route.delay.lock().unwrap() = Some(BACKGROUND_REFRESH_BUDGET - Duration::from_secs(2));
+    let poller = trusted_poller(&old.dir, route.clone(), old.cache.clone(), move || {
+        TrustObservation::Record(a.clone())
+    });
+    // A folder in place of the trust-state file makes every save fail.
+    std::fs::create_dir(old.dir.join("catalog-trust-state.json")).unwrap();
+    let started = Instant::now();
+
+    assert_eq!(poller.poll_background().await, Err(PollError::Withdrawn));
+    assert_eq!(started.elapsed(), BACKGROUND_REFRESH_BUDGET);
+    assert_eq!(route.arguments.lock().unwrap().len(), 1);
+    old.assert_untouched("withdrawn");
+}

@@ -146,6 +146,8 @@ pub struct CatalogPoller {
     before_refresh_key: Mutex<Option<BeforeRefreshKey>>,
     #[cfg(test)]
     before_replace: Mutex<Option<BeforeReplace>>,
+    #[cfg(test)]
+    while_replacing: Mutex<Option<WhileReplacing>>,
 }
 
 /// Work that needs a loaded catalog and cannot run at boot because none is loaded yet.
@@ -155,6 +157,8 @@ type RefreshReceiver = watch::Receiver<Option<Result<(), PollError>>>;
 type BeforeRefreshKey = Box<dyn FnOnce(&CatalogTrustReader) + Send>;
 #[cfg(test)]
 type BeforeReplace = Pin<Box<dyn Future<Output = ()> + Send>>;
+#[cfg(test)]
+type WhileReplacing = Box<dyn FnOnce() + Send>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RefreshKey {
@@ -244,6 +248,8 @@ impl CatalogPoller {
             before_refresh_key: Mutex::new(None),
             #[cfg(test)]
             before_replace: Mutex::new(None),
+            #[cfg(test)]
+            while_replacing: Mutex::new(None),
         }
     }
 
@@ -429,6 +435,8 @@ impl CatalogPoller {
             .is_none_or(|key| key.matches(response.trust_id.as_deref())));
         let (ask, mut asked) = mpsc::channel::<(InstallStep, oneshot::Sender<_>)>(1);
         let trust = self.trust.clone();
+        #[cfg(test)]
+        let mut while_replacing = self.while_replacing.lock().unwrap().take();
         let may_install = move |step| loop {
             let (answer, answered) = oneshot::channel::<Option<TrustCheck>>();
             if ask.blocking_send((step, answer)).is_err() {
@@ -445,6 +453,13 @@ impl CatalogPoller {
                     .zip(check.as_ref())
                     .is_none_or(|(trust, check)| trust.is_current(check))
             {
+                // Let tests hold the thread after its last question, as a slow disk would.
+                #[cfg(test)]
+                if step == InstallStep::Replace {
+                    if let Some(hold) = while_replacing.take() {
+                        hold();
+                    }
+                }
                 return true;
             }
         };
