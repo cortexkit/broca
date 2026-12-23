@@ -6,7 +6,10 @@
 
 use std::collections::BTreeMap;
 
+use cortexkit_role_compaction::part::Opaque;
+
 use super::*;
+use crate::{ResultCut, ResultForm, ResultItem};
 
 /// A small generator of repeatable choices (xorshift).
 pub(super) struct Dice(pub(super) u64);
@@ -59,6 +62,46 @@ pub(super) fn chat(dice: &mut Dice, odd: bool) -> Vec<NeutralMessage> {
         }
     }
     chat
+}
+
+/// Give some results of `chat` a cut and an order of texts around their files, and some messages an
+/// opaque part at their end.
+pub(super) fn with_forms(dice: &mut Dice, chat: &mut [NeutralMessage]) {
+    for message in chat {
+        for part in &mut message.entry.parts {
+            let PartBody::Tool(tool) = &mut part.body else {
+                continue;
+            };
+            let Some(output) = tool.output.as_ref().map(|output| output.to_string()) else {
+                continue;
+            };
+            let mut form = ResultForm {
+                part: part.id.clone(),
+                cut: dice.one_in(3).then(|| ResultCut::new(2, 30)),
+                order: Vec::new(),
+            };
+            if tool.output_format == OutputFormat::Text && dice.one_in(3) {
+                form.order.push(ResultItem::Text(output.as_str().into()));
+                let files = tool.attachments().iter();
+                form.order
+                    .extend(files.map(|file| ResultItem::File(file.id.clone())));
+                form.order.push(ResultItem::Text("the end".into()));
+                let output = format!("{output}\nthe end");
+                tool.output_bytes = Some(output.len() as u64);
+                tool.output = Some(output.into());
+            }
+            if form.cut.is_some() || !form.order.is_empty() {
+                message.result_forms.push(form);
+            }
+            part.digest = body_digest(part.seal.clone(), &part.body);
+        }
+        let orders = message.facts.contains_key("part_orders");
+        if message.entry.role == Role::Assistant && !orders && dice.one_in(4) {
+            let marker = Opaque::new("provider.marker").with_size(dice.roll(9));
+            let part = Part::new("marker", PartBody::Opaque(marker));
+            message.entry.parts.push(part);
+        }
+    }
 }
 
 fn reply(dice: &mut Dice, ordinal: u64, inline: bool, odd: bool) -> NeutralMessage {
@@ -436,6 +479,7 @@ fn a_generated_chat_comes_back_or_is_refused_by_name() {
         match encode_page(chat.clone()) {
             Ok(rows) => {
                 let read = decode_page(&rows).unwrap();
+                assert_reads_closed(&rows, &read);
                 for (read, chat) in seen(&read).iter().zip(seen(&chat)) {
                     let fields = read.as_array().unwrap().iter();
                     for (at, (read, chat)) in fields.zip(chat.as_array().unwrap()).enumerate() {

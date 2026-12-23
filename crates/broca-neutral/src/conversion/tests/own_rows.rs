@@ -25,6 +25,7 @@ pub(super) fn own_rows(
             id: &mut |row, mid| format!("results-{row}-{mid}"),
         },
         signatures: Signatures::Drop,
+        unstored: Unstored::Refuse,
     };
     convert(messages, options)
 }
@@ -49,7 +50,7 @@ fn at(row: u64, block: usize) -> BlockPlace {
 }
 
 /// The list by which a compaction provider follows its edits into the new session.
-fn move_list(page: &Converted) -> MoveList {
+pub(super) fn move_list(page: &Converted) -> MoveList {
     let places = &page.places.messages;
     let rows = restore(&page.rows).unwrap().into_iter().map(|row| {
         let listed = places
@@ -57,8 +58,12 @@ fn move_list(page: &Converted) -> MoveList {
             .filter(|place| place.listed_with == row.entry.ordinal);
         let sources = listed.map(|place| {
             let parts = place.parts.iter().map(|part| {
-                assert_eq!(part.block.row, row.entry.ordinal);
-                SourcePart::new(&part.part, vec![part.block.block.to_string()])
+                // A part that was left out is named with nothing to point to.
+                let block = part.block.map(|block| {
+                    assert_eq!(block.row, row.entry.ordinal);
+                    block.block.to_string()
+                });
+                SourcePart::new(&part.part, Vec::from_iter(block))
             });
             SourceEntry::new(EntryRef::new(place.source, &place.mid), parts.collect())
         });
@@ -152,7 +157,7 @@ fn a_reply_gives_its_results_to_the_row_after_it() {
     let places: Vec<_> = reply
         .parts
         .iter()
-        .map(|part| (part.block, part.result, part.tag))
+        .map(|part| (part.block.unwrap(), part.result, part.tag))
         .collect();
     assert_eq!(
         places,
@@ -190,6 +195,12 @@ fn a_reply_gives_its_results_to_the_row_after_it() {
         json!({"run_id": "run-1", "episode": "1", "final": true})
     );
     assert_eq!(results.facts.written_at_ms, Some(501));
+    // They were there when the host was done with the reply, if that was later.
+    let mut slow = reply_with_results();
+    set(&mut slow, json!({"completed_at": 640}));
+    let slow = back(vec![slow]);
+    let times = slow.rows.iter().map(|row| row.facts.written_at_ms);
+    assert_eq!(times.collect::<Vec<_>>(), [Some(501), Some(640)]);
 
     // From the rows alone, the results are those of an earlier message.
     let read = restore(&page.rows).unwrap();
@@ -232,10 +243,13 @@ fn texts_that_rode_on_a_result_are_answered_for_the_model() {
         ]
     );
     assert_eq!(page.rides[0].sent, sent);
-    assert_eq!(page.rides[0].notice["send_id"], "s-1");
-    assert_eq!(page.rides[0].notice["call_key"], "k-1");
+    assert_eq!(page.rides[0].notice.as_ref().unwrap()["send_id"], "s-1");
+    assert_eq!(page.rides[0].notice.as_ref().unwrap()["call_key"], "k-1");
     assert_eq!(page.rides[1].sent.text.as_ref().unwrap().as_str(), "a note");
-    assert_eq!(page.rides[1].notice["delivered_as"], "turn_system");
+    assert_eq!(
+        page.rides[1].notice.as_ref().unwrap()["delivered_as"],
+        "turn_system"
+    );
 }
 
 /// Two calls, a person's words around the second one's result, and the first one's result after
@@ -259,7 +273,8 @@ fn words_wait_for_every_result_of_their_turn() {
     mixed.results = vec![place(1, "b", 1)];
     set(
         &mut mixed,
-        json!({"sender": "example-module", "send_id": "s", "part_keys": ["0", "1", "2"]}),
+        json!({"sender": "example-module", "send_id": "s", "part_keys": ["0", "1", "2"],
+            "run": {"run_id": "run-1", "episode": "1", "final": true}}),
     );
     let mut later = row(3, 7, Role::User, Vec::new());
     later.results = vec![place(1, "a", 0)];
@@ -314,6 +329,10 @@ fn words_wait_for_every_result_of_their_turn() {
     assert_eq!(places[2].results[0].block, at(3, 0));
     assert_eq!(places[0].parts[0].result, Some(at(3, 0)));
     assert_eq!(places[2].tag_base, Some(7));
+    // The words end the run, and not the results that now stand before them.
+    let ends = |row: &Row| marks(row)["run"]["final"].clone();
+    assert_eq!(ends(&page.rows[1]), json!(false));
+    assert_eq!(ends(&page.rows[3]), json!(true));
     // The person's facts stay with the person's words.
     assert_eq!(page.rows[1].facts.sender, None);
     assert_eq!(page.rows[3].facts.send_id.as_deref(), Some("s"));
@@ -422,6 +441,7 @@ fn an_added_row_needs_an_id_of_its_own() {
             id: &mut |_, mid| mid.to_owned(),
         },
         signatures: Signatures::Drop,
+        unstored: Unstored::Refuse,
     };
     let refused = convert(vec![full_reply()], options)
         .unwrap_err()
@@ -614,7 +634,7 @@ fn same_call_ids(message: &mut NeutralMessage) {
 
 /// Each answered call finds its result in the rows of results that directly follow its message,
 /// and no other row has one.
-fn found_by_a_request(page: &Converted) {
+pub(super) fn found_by_a_request(page: &Converted) {
     for (at, row) in page.rows.iter().enumerate() {
         assert_eq!(row.facts.ordinal, 1 + at as u64);
         let results = |row: &Row| {
@@ -654,10 +674,10 @@ fn found_by_a_request(page: &Converted) {
         let answered = place.parts.iter().filter(|part| part.result.is_some());
         assert_eq!(answered.count(), answers);
         for part in &place.parts {
-            let (Some(result), block) = (part.result, part.block.block) else {
+            let (Some(result), Some(block)) = (part.result, part.block) else {
                 continue;
             };
-            let ContentBlock::ToolCall(call) = &row.message.content[block] else {
+            let ContentBlock::ToolCall(call) = &row.message.content[block.block] else {
                 panic!("only a call has a result");
             };
             let holds = &page.rows[(result.row - 1) as usize].message.content[result.block];

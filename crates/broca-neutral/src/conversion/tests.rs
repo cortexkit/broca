@@ -1,7 +1,10 @@
 //! What a page holds is what comes back, and what can't come back is refused by name.
 
 mod generated;
+mod left_out;
 mod own_rows;
+mod package;
+mod received;
 mod samples;
 mod sessions;
 mod signed;
@@ -19,7 +22,7 @@ use cortexkit_role_compaction::view::AppliedView;
 use serde_json::json;
 
 use super::*;
-use crate::{convert, Medium, Options, Results};
+use crate::{convert, Medium, Options, Results, Unstored};
 
 fn row(ordinal: u64, base: u64, role: Role, parts: Vec<Part>) -> NeutralMessage {
     NeutralMessage {
@@ -28,9 +31,32 @@ fn row(ordinal: u64, base: u64, role: Role, parts: Vec<Part>) -> NeutralMessage 
         facts: Map::new(),
         results: Vec::new(),
         results_inline: false,
+        result_forms: Vec::new(),
         media: Vec::new(),
         signatures: Vec::new(),
         listed: true,
+    }
+}
+
+/// A reader without the files' bytes gets the entries and facts of `messages`, which are what
+/// `rows` give with them.
+fn assert_reads_closed(rows: &[Row], messages: &[NeutralMessage]) {
+    let closed: Vec<_> = rows
+        .iter()
+        .map(|row| ClosedRow {
+            message: &row.message,
+            facts: &row.facts,
+            turn: row.turn.as_deref(),
+        })
+        .collect();
+    let read = read_closed(&closed).unwrap();
+    assert_eq!(read.len(), messages.len());
+    for (read, message) in read.into_iter().zip(messages) {
+        assert_eq!(read.entry, message.entry);
+        assert_eq!(
+            (read.facts, read.listed),
+            (message.facts.clone(), message.listed)
+        );
     }
 }
 
@@ -41,6 +67,7 @@ fn encode_page(messages: Vec<NeutralMessage>) -> Result<Vec<Row>, ConvertError> 
         tag_before: 0,
         results: Results::Inline,
         signatures: Signatures::Drop,
+        unstored: Unstored::Refuse,
     };
     convert(messages, options).map(|page| page.rows)
 }

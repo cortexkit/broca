@@ -12,9 +12,9 @@ use cortexkit_role_compaction::part::{
 use serde_json::{json, Value};
 
 use super::marks::Marks;
-use super::RowMedium;
+use super::{Row, RowMedium};
 use crate::normalize::unsupported;
-use crate::{signatures, ConvertError, Medium};
+use crate::{signatures, ConvertError, Medium, NeutralMessage, ResultItem};
 
 pub(super) fn encode_part(
     ordinal: u64,
@@ -100,11 +100,14 @@ pub(super) fn encode_result(
     ordinal: u64,
     part: &Part,
     tool: &ToolPart,
-    media: &[Medium],
+    caller: &NeutralMessage,
     block: usize,
     marks: &mut Marks,
 ) -> Result<(ToolResult, Vec<RowMedium>), ConvertError> {
     let refuse = |why: &str| unsupported(ordinal, why);
+    let mut forms = caller.result_forms.iter();
+    let form = forms.find(|form| form.part == part.id);
+    let order = form.map_or(&[][..], |form| &form.order);
     if tool.approval().is_some() {
         return Err(refuse("a person's approval of a call has no stored form"));
     }
@@ -123,22 +126,35 @@ pub(super) fn encode_result(
         OutputFormat::Json => true,
         _ => return Err(refuse("unknown tool result format")),
     };
-    let json_value = (is_json && !is_error && tool.attachments().is_empty())
+    let has_parts = !order.is_empty() || !tool.attachments().is_empty();
+    let json_value = (is_json && !is_error && !has_parts)
         .then(|| canonical_json(text))
         .flatten();
     if is_json && json_value.is_none() {
         marks.set_tool(block, "output_format", json!("json"));
     }
     let mut attachments = Vec::new();
-    let output = if !tool.attachments().is_empty() {
+    let output = if has_parts {
         if tool.status == ToolStatus::Denied {
             return Err(refuse("a denied result with files has no stored form"));
         }
         let mut parts = Vec::new();
-        if !text.is_empty() {
+        let mut attached = tool.attachments().iter();
+        let mut texts = order.iter();
+        if order.is_empty() && !text.is_empty() {
             parts.push(ToolOutputPart::Text { text: text.into() });
         }
-        for attachment in tool.attachments() {
+        loop {
+            // Normalizing has checked that the order names every file, in the attachments' order.
+            if let Some(ResultItem::Text(text)) = texts.next() {
+                parts.push(ToolOutputPart::Text {
+                    text: text.as_str().into(),
+                });
+                continue;
+            }
+            let Some(attachment) = attached.next() else {
+                break;
+            };
             let AttachmentItem::File(file) = &attachment.item else {
                 return Err(refuse("tool result attachment is not a file"));
             };
@@ -147,7 +163,7 @@ pub(super) fn encode_result(
                 &part.id,
                 Some(&attachment.id),
                 file,
-                media,
+                &caller.media,
                 block,
                 Some(parts.len()),
             )?;
@@ -171,7 +187,7 @@ pub(super) fn encode_result(
             tool_call_id: ToolCallId(tool.call_id.clone()),
             output,
             is_error,
-            cut: None,
+            cut: form.and_then(|form| form.cut),
             provider_error_code: None,
         },
         attachments,
@@ -278,17 +294,16 @@ pub(super) fn decode_call(ordinal: u64, call: &ToolCall) -> Result<ToolPart, Con
     ))
 }
 
-/// `tool` with its result. `format` is the stored format, where the result doesn't say it itself.
+/// `tool` with its result, which stands in the row and block `place`. `format` is the stored format, where the result doesn't say it itself.
 pub(super) fn decode_result(
     ordinal: u64,
     id: &str,
     mut tool: ToolPart,
     result: &ToolResult,
-    index: usize,
-    bytes: &[RowMedium],
+    place: (usize, usize),
     format: Option<String>,
-) -> Result<(ToolPart, Vec<Medium>), ConvertError> {
-    let mut media = Vec::new();
+) -> Result<(ToolPart, Vec<NamedFile>), ConvertError> {
+    let mut files = Vec::new();
     let mut attachments = Vec::new();
     tool.output_format = format.map_or(OutputFormat::Text, OutputFormat::from);
     tool.status = if result.is_error {
@@ -331,14 +346,7 @@ pub(super) fn decode_result(
                 match part {
                     ToolOutputPart::Text { text: part } => text.push(part.as_str()),
                     ToolOutputPart::Media { media: reference } => {
-                        media.push(decode_medium(
-                            ordinal,
-                            id,
-                            index,
-                            Some(at),
-                            reference,
-                            bytes,
-                        )?);
+                        files.push(NamedFile::new(id, place, Some(at), reference));
                         attachments.push(Attachment::new(
                             at.to_string(),
                             AttachmentItem::File(project_file(reference)),
@@ -353,27 +361,53 @@ pub(super) fn decode_result(
         .with_output_bytes(output.len() as u64)
         .with_output(output)
         .with_attachments(attachments);
-    Ok((tool, media))
+    Ok((tool, files))
 }
 
-pub(super) fn decode_medium(
-    ordinal: u64,
-    id: &str,
+/// A picture or file of a decoded message, before its bytes are looked up.
+pub(super) struct NamedFile {
+    /// The id of the message's part.
+    id: String,
+    mime: String,
+    /// Its place in the page: the row, the block and, in a result, the position there.
+    row: usize,
     block: usize,
     part: Option<usize>,
-    reference: &MediaRef,
-    bytes: &[RowMedium],
-) -> Result<Medium, ConvertError> {
-    let medium = bytes
-        .iter()
-        .find(|bytes| bytes.block as usize == block && bytes.part.map(|p| p as usize) == part)
-        .ok_or_else(|| unsupported(ordinal, "stored medium was not read"))?;
-    Ok(Medium {
-        part: id.to_owned(),
-        attachment: part.map(|part| part.to_string()),
-        mime: reference.mime.clone(),
-        bytes: medium.bytes.clone(),
-    })
+}
+
+impl NamedFile {
+    pub fn new(
+        id: &str,
+        (row, block): (usize, usize),
+        part: Option<usize>,
+        reference: &MediaRef,
+    ) -> Self {
+        Self {
+            id: id.to_owned(),
+            mime: reference.mime.clone(),
+            row,
+            block,
+            part,
+        }
+    }
+
+    /// The file with its bytes, for the message with the number `ordinal`.
+    pub fn medium(self, ordinal: u64, rows: &[Row]) -> Result<Medium, ConvertError> {
+        let mut media = rows[self.row].media.iter();
+        let is_its = |medium: &&RowMedium| {
+            medium.block as usize == self.block
+                && medium.part.map(|part| part as usize) == self.part
+        };
+        let medium = media
+            .find(is_its)
+            .ok_or_else(|| unsupported(ordinal, "stored medium was not read"))?;
+        Ok(Medium {
+            part: self.id,
+            attachment: self.part.map(|part| part.to_string()),
+            mime: self.mime,
+            bytes: medium.bytes.clone(),
+        })
+    }
 }
 
 pub(super) fn project_file(reference: &MediaRef) -> FileMedia {

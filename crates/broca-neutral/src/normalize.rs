@@ -15,9 +15,12 @@ use cortexkit_role_compaction::part::{
 };
 use cortexkit_role_compaction::read::{entry_digest, Role};
 
-use crate::{ConvertError, Medium, NeutralMessage, PartSignature, Signatures};
+use crate::result_form::is_plain;
+use crate::{
+    ConvertError, Medium, NeutralMessage, PartSignature, ResultItem, Signatures, Unstored,
+};
 
-pub(crate) use facts::{edges_of_frames, frames, host_parts};
+pub(crate) use facts::{frames, host_parts, is_edge, with_edges};
 
 pub(crate) fn unsupported(ordinal: u64, reason: impl Into<String>) -> ConvertError {
     ConvertError::Unsupported {
@@ -33,8 +36,18 @@ pub(crate) fn unsupported(ordinal: u64, reason: impl Into<String>) -> ConvertErr
 /// A message whose results stand right after its calls counts those results among its positions,
 /// wherever they are stored later.
 pub fn normalize(
+    message: NeutralMessage,
+    signatures: &Signatures,
+) -> Result<NeutralMessage, ConvertError> {
+    normalize_for(message, signatures, Unstored::Refuse)
+}
+
+/// [`normalize`] for a page whose message with a part that no row can hold is treated as `unstored`
+/// says.
+pub(crate) fn normalize_for(
     mut message: NeutralMessage,
     signatures: &Signatures,
+    unstored: Unstored,
 ) -> Result<NeutralMessage, ConvertError> {
     let ordinal = message.entry.ordinal;
     let refuse = |why: &str| unsupported(ordinal, why);
@@ -45,6 +58,7 @@ pub fn normalize(
             return Err(refuse("media repeats a part or attachment"));
         }
     }
+    let mut forms = std::mem::take(&mut message.result_forms);
     let mut places = message.results.iter().peekable();
     let mut block = 0;
     let mut answered_inline = false;
@@ -63,6 +77,13 @@ pub fn normalize(
                 // skips it.
                 part.tag = None;
             }
+            PartBody::Reasoning {
+                text: text @ Some(_),
+                text_bytes: bytes @ (None | Some(0)),
+            } if text.as_ref().is_some_and(|text| text.is_empty()) => {
+                // A row holds no words and empty words in the same way.
+                (*text, *bytes) = (None, Some(0));
+            }
             PartBody::File(file) => {
                 let mut medium = media
                     .remove(&(old.clone(), None))
@@ -77,7 +98,25 @@ pub fn normalize(
                     .output
                     .as_ref()
                     .is_some_and(|output| !output.is_empty());
-                let first = usize::from(has_text);
+                let form = forms.iter().position(|form| form.part == old);
+                let mut form = form.map(|at| forms.remove(at));
+                if let Some(form) = &mut form {
+                    form.part.clone_from(&part.id);
+                    check_order(ordinal, tool, &form.order)?;
+                    if is_plain(&form.order) {
+                        form.order.clear();
+                    }
+                }
+                let order = form.as_ref().map_or(&[][..], |form| &form.order);
+                let positions: Vec<_> = if order.is_empty() {
+                    (usize::from(has_text)..).take(attachments.len()).collect()
+                } else {
+                    let items = order.iter().enumerate();
+                    items
+                        .filter(|(_, item)| matches!(item, ResultItem::File(_)))
+                        .map(|(at, _)| at)
+                        .collect()
+                };
                 for (offset, attachment) in attachments.iter_mut().enumerate() {
                     let AttachmentItem::File(file) = &mut attachment.item else {
                         return Err(refuse("tool result attachment is not a file"));
@@ -86,12 +125,20 @@ pub fn normalize(
                         .remove(&(old.clone(), Some(attachment.id.clone())))
                         .ok_or_else(|| refuse("tool result attachment has no bytes"))?;
                     normalize_file(ordinal, file, &medium)?;
-                    attachment.id = (first + offset).to_string();
+                    attachment.id = positions[offset].to_string();
                     medium.part.clone_from(&part.id);
                     medium.attachment = Some(attachment.id.clone());
                     message.media.push(medium);
                 }
                 tool.set_attachments(attachments);
+                if let Some(mut form) = form.filter(|form| !form.is_empty()) {
+                    for (at, item) in form.order.iter_mut().enumerate() {
+                        if let ResultItem::File(id) = item {
+                            *id = at.to_string();
+                        }
+                    }
+                    message.result_forms.push(form);
+                }
                 normalize_delivered(ordinal, tool)?;
                 if tool.output.is_none() && tool.status == ToolStatus::Running {
                     // The turn is over, so a call without a result will never get one. A
@@ -128,6 +175,9 @@ pub fn normalize(
         }
         block += 1;
     }
+    if !forms.is_empty() {
+        return Err(refuse("a cut or an order of a result names no call"));
+    }
     if !media.is_empty() {
         return Err(refuse("media bytes name no part or attachment"));
     }
@@ -139,15 +189,17 @@ pub fn normalize(
         return Err(refuse("a result does not name an earlier message"));
     }
     message.entry.reasoning_tokens = None;
+    completed_at(&mut message)?;
     // Says nothing about a message without an answered call.
     message.results_inline = answered_inline;
 
+    facts::name_summaries(&mut message, &ids)?;
     // The parts have their final form without a seal. A kept signature gives them one.
     keep_signatures(&mut message, signatures, &ids)?;
 
     ids.results = message.results.iter().map(|place| place.index).collect();
     ids.blocks = block;
-    facts::normalize(&mut message, &ids)?;
+    facts::normalize(&mut message, &ids, unstored)?;
     normalize_host_facts(&mut message, &ids)?;
     message.entry.digest = entry_digest(
         message.entry.role.clone(),
@@ -155,6 +207,53 @@ pub fn normalize(
         &message.entry.parts,
     );
     Ok(message)
+}
+
+/// Check that `order` has the texts and files of `tool`'s result, once each and in its order.
+fn check_order(ordinal: u64, tool: &ToolPart, order: &[ResultItem]) -> Result<(), ConvertError> {
+    let Some(output) = &tool.output else {
+        return Err(unsupported(
+            ordinal,
+            "a call without a result has a cut or an order",
+        ));
+    };
+    if order.is_empty() {
+        return Ok(());
+    }
+    let mut texts = Vec::new();
+    let mut files = Vec::new();
+    for item in order {
+        match item {
+            ResultItem::Text(text) => texts.push(text.as_str()),
+            ResultItem::File(id) => files.push(id.as_str()),
+        }
+    }
+    let attached = tool.attachments().iter().map(|item| item.id.as_str());
+    if texts.join("\n") != output.as_str() || !attached.eq(files) {
+        return Err(unsupported(
+            ordinal,
+            "the order of a result names other texts or files than the result",
+        ));
+    }
+    Ok(())
+}
+
+/// One place for the time at which the host finished the message: the facts, which `session.read`
+/// serves. `session.entries` says the same of a runner's own messages.
+fn completed_at(message: &mut NeutralMessage) -> Result<(), ConvertError> {
+    let Some(at) = message.entry.completed_at.filter(|_| message.listed) else {
+        return Ok(());
+    };
+    let facts = &mut message.facts;
+    if facts.get("completed_at").is_some_and(|fact| *fact != at) {
+        return Err(unsupported(
+            message.entry.ordinal,
+            "entry.completed_at differs from the read facts",
+        ));
+    }
+    facts.insert("completed_at".into(), at.into());
+    message.entry.completed_at = None;
+    Ok(())
 }
 
 /// Drop the signatures that aren't stored and name the others by their parts' new ids, in part
