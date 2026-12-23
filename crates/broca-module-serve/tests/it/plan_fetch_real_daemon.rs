@@ -461,7 +461,8 @@ async fn a_plan_is_fetched_through_the_real_daemon_on_v1_routes() {
         let record = seen[id].lock().unwrap();
         let request = record.catalogs.last().unwrap();
         assert_eq!(request["composition"], expected_composition);
-        assert!(request.get("preset").is_none());
+        // Asked for its text again, a provider is told which of its tools the text is about.
+        assert_eq!(request["preset"], "reader");
     }
     let counts: HashMap<_, _> = seen
         .iter()
