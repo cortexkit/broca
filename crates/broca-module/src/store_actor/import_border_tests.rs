@@ -679,8 +679,8 @@ async fn moved_back(
     chat_start::beginning_at(start, async { as_read(&chat_start::request(sent)) }).await
 }
 
-/// Requests under a view at the border, under a cut of the session's own messages after it, and
-/// before any view, are those of a session that holds only the same messages, with nothing cut
+/// Requests under a view at the border, under a cut of the session's own messages after it, under
+/// a view that goes back to the border, and before any view, are those of a session that holds only the same messages, with nothing cut
 /// where the other cuts at the border. The compaction provider never hears of a message before
 /// the border, and a request rebuilt later from the records is the one that was sent.
 #[tokio::test]
@@ -715,7 +715,14 @@ async fn requests_at_the_border_are_those_of_a_session_of_its_own() {
             let compactor = Compactor::default();
             let mut sent = Vec::new();
             // Each run changes the model, so the provider is asked for a view at its start.
-            let views = [None, Some(first_view(2)), Some(cut(3, "msg_a2")), None];
+            let views = [
+                None,
+                Some(first_view(2)),
+                Some(cut(3, "msg_a2")),
+                None,
+                Some(first_view(4)),
+                None,
+            ];
             for (at, view) in views.into_iter().enumerate() {
                 let version = view.as_ref().map(|view| view.version);
                 if let Some(view) = view {
@@ -760,13 +767,11 @@ async fn requests_at_the_border_are_those_of_a_session_of_its_own() {
     }
 }
 
-/// A provider may go back from a cut of the session's own messages to the border: the view is
-/// accepted and applied. The messages between the two cuts are sealed by then, and the request
-/// lacks them, in this session as in any other whose cut goes back. That loses messages the view
-/// keeps, so once a request holds them again, this one has to hold every message from the
-/// session's first one on.
+/// A provider may go back from a cut of the session's own messages to the border. The messages
+/// between the two cuts are sealed by then, and the request holds them again: every message from
+/// the session's first one on.
 #[tokio::test]
-async fn a_cut_that_goes_back_to_the_border_is_accepted() {
+async fn a_cut_that_goes_back_to_the_border_brings_every_own_message_back() {
     let older = nowhere();
     let border = older.border().mid.clone();
     let first = older.start().first;
@@ -791,7 +796,12 @@ async fn a_cut_that_goes_back_to_the_border_is_accepted() {
         assert_eq!(applied.unwrap().view.version, version);
     }
     // A message's position in the request counts from 0.
-    assert!(!held.contains(&(first - 1)), "{held:?}");
+    let all: Vec<u64> = (first - 1..session.conversation.placed).collect();
+    held.dedup();
+    assert!(
+        held.len() > 5 && all.starts_with(&held),
+        "{held:?} of {all:?}"
+    );
 }
 
 /// A view that a provider answers a step with is held to the border too. The run goes on under the
