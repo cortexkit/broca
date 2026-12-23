@@ -53,6 +53,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const MODEL: &str = "claude-opus-4-8";
 #[cfg(feature = "test-clock")]
 mod harness_switch;
+#[cfg(feature = "test-clock")]
 mod head_fallback;
 mod openai_platform_media;
 const ROUTING: &str = "routing-stand-in";
