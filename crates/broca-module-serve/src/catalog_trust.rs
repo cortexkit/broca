@@ -202,3 +202,4 @@ mod tests;
 
 pub(crate) use decision::TrustDecision;
 pub use reader::CatalogTrustReader;
+pub(crate) use reader::TrustCheck;

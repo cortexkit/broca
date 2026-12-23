@@ -170,16 +170,15 @@ pub struct CatalogTrustReader {
 }
 
 impl CatalogTrustReader {
+    /// Opens the state saved under `state_root`, as a restart does.
     #[cfg(test)]
     pub(crate) fn with_test_source(
         state_root: &Path,
         observe: impl Fn() -> TrustObservation + Send + Sync + 'static,
     ) -> Arc<Self> {
-        let reader = Self::new(
-            Arc::new(DiskStore::new(state_root.to_owned())),
-            Ok(SavedTrust::default()),
-            Instant::now,
-        );
+        let disk = DiskStore::new(state_root.to_owned());
+        let loaded = disk.load();
+        let reader = Self::new(Arc::new(disk), loaded, Instant::now);
         reader.install_source(TestSource(observe));
         reader
     }

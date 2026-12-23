@@ -6,16 +6,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use broca_catalog::{
-    CatalogCache, CatalogSnapshot, FusiformCatalogResponse, FUSIFORM_FACT_PREFIXES,
+    CatalogCache, CatalogSnapshot, FusiformCatalogResponse, InstallStep, FUSIFORM_FACT_PREFIXES,
 };
 use broca_protocol::BindIdentity;
 use broca_subc::{ConnError, RouteHandle, SubcConnection};
 use fusiform_protocol::CODE_CATALOG_WITHDRAWN;
 use serde::Deserialize;
-use tokio::sync::watch;
-use tokio::time::{timeout_at, Instant};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{sleep_until, timeout_at, Instant};
 
-use crate::catalog_trust::{CatalogTrustReader, TrustDecision};
+use crate::catalog_trust::{CatalogTrustReader, TrustCheck, TrustDecision};
 
 mod chatgpt;
 
@@ -144,6 +144,8 @@ pub struct CatalogPoller {
     flight: Mutex<Option<(RefreshKey, RefreshReceiver)>>,
     #[cfg(test)]
     before_refresh_key: Mutex<Option<BeforeRefreshKey>>,
+    #[cfg(test)]
+    before_replace: Mutex<Option<BeforeReplace>>,
 }
 
 /// Work that needs a loaded catalog and cannot run at boot because none is loaded yet.
@@ -151,6 +153,8 @@ type FirstRefreshHook = Box<dyn FnOnce(&CatalogSnapshot) + Send>;
 type RefreshReceiver = watch::Receiver<Option<Result<(), PollError>>>;
 #[cfg(test)]
 type BeforeRefreshKey = Box<dyn FnOnce(&CatalogTrustReader) + Send>;
+#[cfg(test)]
+type BeforeReplace = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RefreshKey {
@@ -159,6 +163,18 @@ enum RefreshKey {
 }
 
 impl RefreshKey {
+    /// The key a list must be read under for `decision` to permit it.
+    fn of(decision: &TrustDecision) -> Result<Self, PollError> {
+        match decision {
+            TrustDecision::Verified(record) => Ok(Self::Verified(record.id.clone())),
+            TrustDecision::Legacy => Ok(Self::LiveLegacy),
+            TrustDecision::Withdrawn => Err(PollError::Withdrawn),
+            TrustDecision::Pending | TrustDecision::SavedLegacy | TrustDecision::Unreadable => {
+                Err(no_current_trust())
+            }
+        }
+    }
+
     fn matches(&self, id: Option<&str>) -> bool {
         match self {
             Self::Verified(expected) => id == Some(expected),
@@ -171,13 +187,14 @@ struct FinishedPass {
     response: FusiformCatalogResponse,
     overlays: broca_catalog::runtime::AuthMethodContextLimits,
     page_count: usize,
-    /// The key checked against every reply. Before replacing disk or memory, the installer
-    /// must check it again against the newest usable trust result.
+    /// The key checked against every reply. The pass may replace disk and memory only while the
+    /// newest usable trust result still gives this key.
     key: Option<RefreshKey>,
 }
 
 struct ReadBudget {
     deadline: Instant,
+    passes_left: usize,
     pages_left: usize,
     bytes_left: usize,
     transport_retried: bool,
@@ -225,6 +242,8 @@ impl CatalogPoller {
             flight: Mutex::new(None),
             #[cfg(test)]
             before_refresh_key: Mutex::new(None),
+            #[cfg(test)]
+            before_replace: Mutex::new(None),
         }
     }
 
@@ -258,6 +277,7 @@ impl CatalogPoller {
         let deadline = started + kind.budget();
         let budget = ReadBudget {
             deadline,
+            passes_left: MAX_CATALOG_PASSES,
             pages_left: max_pages,
             bytes_left: max_bytes,
             transport_retried: false,
@@ -325,22 +345,11 @@ impl CatalogPoller {
         if let Some(before_key) = self.before_refresh_key.lock().unwrap().take() {
             before_key(trust);
         }
-        if check.decision == TrustDecision::Withdrawn {
-            return Err(PollError::Withdrawn);
+        let key = RefreshKey::of(&check.decision)?;
+        if !trust.is_current(&check) {
+            return Err(no_current_trust());
         }
-        if trust.is_current(&check) {
-            match check.decision {
-                TrustDecision::Verified(record) => {
-                    return Ok(Some(RefreshKey::Verified(record.id)))
-                }
-                TrustDecision::Legacy => return Ok(Some(RefreshKey::LiveLegacy)),
-                _ => {}
-            }
-        }
-        Err(PollError::Refused {
-            code: None,
-            reason: "no current trust result for catalog refresh".into(),
-        })
+        Ok(Some(key))
     }
 
     fn record_outcome(result: Result<(), PollError>) -> Result<(), PollError> {
@@ -365,19 +374,50 @@ impl CatalogPoller {
 
     async fn run_poll(
         &self,
-        key: Option<RefreshKey>,
-        budget: ReadBudget,
+        mut key: Option<RefreshKey>,
+        mut budget: ReadBudget,
         started: Instant,
     ) -> Result<(), PollError> {
-        let pass = within_refresh(budget.deadline, self.read_passes(key, budget)).await?;
-        self.install_pass(pass, started.into_std()).await
+        loop {
+            let pass = within_refresh(budget.deadline, self.read_passes(key, &mut budget)).await?;
+            match self
+                .install_pass(pass, budget.deadline, started.into_std())
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(ReadError::Changed(reason)) => key = self.restart_key(&budget, reason).await?,
+                Err(ReadError::Failed(error)) => return Err(error),
+            }
+        }
     }
 
+    /// The key for another pass after one was discarded for `reason`, if the limits allow one.
+    async fn restart_key(
+        &self,
+        budget: &ReadBudget,
+        reason: String,
+    ) -> Result<Option<RefreshKey>, PollError> {
+        if budget.passes_left == 0 {
+            return Err(PollError::Refused {
+                code: None,
+                reason: format!("catalog.get snapshot restart limit exceeded: {reason}"),
+            });
+        }
+        within_refresh(budget.deadline, self.refresh_key()).await
+    }
+
+    /// Install a complete pass, unless trust or time runs out before it replaces anything.
+    /// [`ReadError::Changed`] means that the list is now another one, so the pass is discarded.
+    ///
+    /// The install waits for other writers and for the disk on a blocking thread, which cannot be
+    /// cancelled. So that thread asks here before each step, and once this function has given up,
+    /// it finds nobody to answer and writes nothing.
     async fn install_pass(
         &self,
         pass: FinishedPass,
+        deadline: Instant,
         poll_started: std::time::Instant,
-    ) -> Result<(), PollError> {
+    ) -> Result<(), ReadError> {
         let FinishedPass {
             response,
             overlays,
@@ -387,17 +427,62 @@ impl CatalogPoller {
         debug_assert!(key
             .as_ref()
             .is_none_or(|key| key.matches(response.trust_id.as_deref())));
-        // Only a complete, pinned read reaches the existing parser and durable cache path. The
-        // install waits for the disk under a standard mutex, so it must not hold up a Tokio
-        // worker.
+        let (ask, mut asked) = mpsc::channel::<(InstallStep, oneshot::Sender<_>)>(1);
+        let trust = self.trust.clone();
+        let may_install = move |step| loop {
+            let (answer, answered) = oneshot::channel::<Option<TrustCheck>>();
+            if ask.blocking_send((step, answer)).is_err() {
+                return false;
+            }
+            let Ok(check) = answered.blocking_recv() else {
+                return false;
+            };
+            // The answer may have expired or been overtaken on its way to this thread. Then ask
+            // for a newer one instead of losing a pass that may still be right.
+            if Instant::now() < deadline
+                && trust
+                    .as_ref()
+                    .zip(check.as_ref())
+                    .is_none_or(|(trust, check)| trust.is_current(check))
+            {
+                return true;
+            }
+        };
         let cache = self.cache.clone();
         let span = tracing::Span::current();
-        broca_diagnostics::spawn_blocking(broca_diagnostics::JobKind::StoreWrite, move || {
-            span.in_scope(|| cache.refresh_polled(response, overlays, page_count, poll_started))
-        })
-        .await
-        .map_err(|error| PollError::Cache(format!("catalog install stopped: {error}")))?
-        .map_err(|error| PollError::Cache(error.to_string()))?;
+        let mut install =
+            broca_diagnostics::spawn_blocking(broca_diagnostics::JobKind::StoreWrite, move || {
+                span.in_scope(|| {
+                    cache.refresh_polled(response, overlays, page_count, poll_started, may_install)
+                })
+            });
+        // Once the last step is allowed, the pass may already be replacing the old list. Wait for
+        // that to end rather than report a time-out for a list that was installed.
+        let mut replacing = false;
+        let installed = loop {
+            tokio::select! {
+                installed = &mut install => break installed,
+                Some((step, answer)) = asked.recv() => {
+                    // Let tests hold a pass whose new copy is on disk beside the old one.
+                    #[cfg(test)]
+                    if step == InstallStep::Replace {
+                        let hold = self.before_replace.lock().unwrap().take();
+                        if let Some(hold) = hold {
+                            hold.await;
+                        }
+                    }
+                    let check = self.confirm_key(key.as_ref(), deadline).await?;
+                    replacing = step == InstallStep::Replace;
+                    let _ = answer.send(check);
+                }
+                () = sleep_until(deadline), if !replacing => {
+                    return Err(PollError::TimedOut.into());
+                }
+            }
+        };
+        installed
+            .map_err(|error| PollError::Cache(format!("catalog install stopped: {error}")))?
+            .map_err(|error| PollError::Cache(error.to_string()))?;
         if let Ok(catalog) = self.cache.snapshot() {
             let hook = self.first_refresh.lock().unwrap().take();
             if let Some(hook) = hook {
@@ -407,10 +492,44 @@ impl CatalogPoller {
         Ok(())
     }
 
+    /// A trust check under which a list read under `key` may still be installed. The check is
+    /// read again if the last one has expired. `None` means that trust is not checked at all.
+    async fn confirm_key(
+        &self,
+        key: Option<&RefreshKey>,
+        deadline: Instant,
+    ) -> Result<Option<TrustCheck>, ReadError> {
+        within_refresh(deadline, async {
+            let Some(trust) = &self.trust else {
+                return Ok(Ok(None));
+            };
+            let check = trust.check().await;
+            let current = RefreshKey::of(&check.decision)?;
+            Ok(if key == Some(&current) {
+                Ok(Some(check))
+            } else {
+                Err(ReadError::Changed(
+                    "the catalog trust id changed before the list was installed".into(),
+                ))
+            })
+        })
+        .await?
+    }
+
+    /// Remember that Model Catalog refused a read as withdrawn, and wait until that is saved.
+    /// A write that fails or stalls holds the caller for a bounded time only; the refusal then
+    /// stays in memory while the write is retried.
+    async fn remember_withdrawal(&self, deadline: Instant) {
+        if let Some(trust) = &self.trust {
+            trust.note_withdrawal();
+            let _ = timeout_at(deadline, trust.check()).await;
+        }
+    }
+
     async fn read_passes(
         &self,
         mut key: Option<RefreshKey>,
-        mut budget: ReadBudget,
+        budget: &mut ReadBudget,
     ) -> Result<FinishedPass, PollError> {
         let filters = serde_json::json!({
             "fact_prefixes": FUSIFORM_FACT_PREFIXES,
@@ -442,9 +561,10 @@ impl CatalogPoller {
         }
         let mut handle = handle.expect("route was opened above");
         // Keep one budget across all passes, including discarded pages and transport attempts.
-        for pass in 1..=MAX_CATALOG_PASSES {
+        loop {
+            budget.passes_left -= 1;
             let result = self
-                .read_pass(&mut handle, filters.clone(), key.as_ref(), &mut budget)
+                .read_pass(&mut handle, filters.clone(), key.as_ref(), budget)
                 .await;
             match result {
                 Ok((response, overlays, page_count)) => {
@@ -455,19 +575,15 @@ impl CatalogPoller {
                         key,
                     });
                 }
-                Err(ReadError::Changed(reason)) if pass == MAX_CATALOG_PASSES => {
-                    return Err(PollError::Refused {
-                        code: None,
-                        reason: format!("catalog.get snapshot restart limit exceeded: {reason}"),
-                    });
+                Err(ReadError::Changed(reason)) => key = self.restart_key(budget, reason).await?,
+                Err(ReadError::Failed(error)) => {
+                    if error == PollError::Withdrawn {
+                        self.remember_withdrawal(budget.deadline).await;
+                    }
+                    return Err(error);
                 }
-                Err(ReadError::Changed(_)) => {
-                    key = within_refresh(budget.deadline, self.refresh_key()).await?
-                }
-                Err(ReadError::Failed(error)) => return Err(error),
             }
         }
-        unreachable!("the last pass either completes or refuses")
     }
 
     async fn read_pass(
@@ -667,10 +783,18 @@ async fn within_refresh<T>(
         return Err(PollError::TimedOut);
     }
     let result = timeout_at(deadline, work).await;
-    if Instant::now() >= deadline {
+    // A withdrawal stays the answer even if saving it used up the time.
+    if Instant::now() >= deadline && !matches!(result, Ok(Err(PollError::Withdrawn))) {
         return Err(PollError::TimedOut);
     }
     result.map_err(|_| PollError::TimedOut)?
+}
+
+fn no_current_trust() -> PollError {
+    PollError::Refused {
+        code: None,
+        reason: "no current trust result for catalog refresh".into(),
+    }
 }
 
 /// Which poll failures the LOOP counts toward the refusal streak.
@@ -951,8 +1075,9 @@ mod tests {
             let pass = self
                 .read_passes(
                     None,
-                    ReadBudget {
+                    &mut ReadBudget {
                         deadline: Instant::now() + REQUESTED_REFRESH_BUDGET,
+                        passes_left: MAX_CATALOG_PASSES,
                         pages_left,
                         bytes_left,
                         transport_retried: false,
@@ -970,10 +1095,10 @@ mod tests {
         last_arguments: Mutex<Option<serde_json::Value>>,
         arguments: Mutex<Vec<serde_json::Value>>,
         responses: Mutex<VecDeque<Result<serde_json::Value, ConnError>>>,
-        first_call_gate: Mutex<Option<Arc<FirstCallGate>>>,
+        next_call_gate: Mutex<Option<Arc<CallGate>>>,
     }
 
-    struct FirstCallGate {
+    struct CallGate {
         entered: tokio::sync::Notify,
         release: tokio::sync::Semaphore,
     }
@@ -1000,7 +1125,7 @@ mod tests {
             Box::pin(async move {
                 *self.last_arguments.lock().unwrap() = Some(arguments.clone());
                 self.arguments.lock().unwrap().push(arguments.clone());
-                let gate = self.first_call_gate.lock().unwrap().take();
+                let gate = self.next_call_gate.lock().unwrap().take();
                 let held_reply = gate
                     .as_ref()
                     .map(|_| self.responses.lock().unwrap().pop_front());

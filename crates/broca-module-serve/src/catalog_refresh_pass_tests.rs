@@ -1,4 +1,6 @@
 use crate::catalog_trust::TrustObservation;
+use broca_catalog::CatalogRefreshError;
+use broca_test_support::{wait_for, wait_until_sync, EVENT_HANG_GUARD};
 use fusiform_protocol::{CatalogTrust, CatalogUse};
 use serde_json::{json, Value};
 
@@ -14,6 +16,13 @@ fn verified(since_ms: i64) -> CatalogTrust {
 fn replacement_trust() -> CatalogTrust {
     serde_json::from_str(include_str!(
         "../tests/fixtures/catalog-trust/recovered-file.json"
+    ))
+    .unwrap()
+}
+
+fn withdrawn() -> CatalogTrust {
+    serde_json::from_str(include_str!(
+        "../tests/fixtures/catalog-trust/withdrawn-file.json"
     ))
     .unwrap()
 }
@@ -104,10 +113,7 @@ async fn a_superseded_check_cannot_start_a_catalog_refresh() {
 async fn withdrawn_trust_refuses_the_poll_without_a_catalog_call() {
     let dir = test_dir();
     let cache = test_pass_cache(&dir);
-    let record: CatalogTrust = serde_json::from_str(include_str!(
-        "../tests/fixtures/catalog-trust/withdrawn-file.json"
-    ))
-    .unwrap();
+    let record = withdrawn();
     let route = scripted_route(vec![]);
     let poller = trusted_poller(&dir, route.clone(), cache.clone(), move || {
         TrustObservation::Record(record.clone())
@@ -314,35 +320,89 @@ async fn background_refresh_times_out_at_sixty_seconds_across_passes() {
 }
 
 #[tokio::test]
-async fn withdrawal_is_terminal_even_outside_the_remaining_byte_budget() {
+async fn a_withdrawal_reply_is_saved_reported_to_every_caller_and_outlives_a_restart() {
     let record = verified(5);
-    let ordinary = serde_json::to_value(marked_response(7, 10, &record)).unwrap();
-    let refusal = json!({"code": CODE_CATALOG_WITHDRAWN, "message": "list withdrawn"});
-    for (replies, bytes) in [
-        (vec![Ok(refusal.clone())], 1),
-        (vec![Ok(tool_reply(refusal.clone(), true))], 1),
+    let page = marked_response(7, 10, &record);
+    let whole = serde_json::to_value(&page).unwrap();
+    let [first, _] = split_pages(&page);
+    let refusal: Value = serde_json::from_str(include_str!(
+        "../tests/fixtures/catalog-trust/withdrawn-catalog-get.json"
+    ))
+    .unwrap();
+    let first_page_bytes = serde_json::to_vec(&first).unwrap().len();
+    let refused_call = || {
+        Err(ConnError::Rejected(
+            broca_subc::connection::RejectedMessage::from_error_frame_body_for_test(
+                &serde_json::to_vec(&refusal).unwrap(),
+            ),
+        ))
+    };
+    let enveloped = tool_reply(refusal.clone(), true);
+    // A refused page always goes past the byte limit. The overlay has no byte limit.
+    for (case, replies, bytes) in [
+        ("page", vec![Ok(refusal.clone())], 1),
+        ("enveloped page", vec![Ok(enveloped.clone())], 1),
         (
-            vec![Ok(ordinary.clone()), Ok(tool_reply(refusal, true))],
-            serde_json::to_vec(&ordinary).unwrap().len(),
+            "second page",
+            vec![Ok(first.clone()), Ok(refusal.clone())],
+            first_page_bytes,
+        ),
+        (
+            "enveloped second page",
+            vec![Ok(first), Ok(enveloped.clone())],
+            first_page_bytes,
+        ),
+        ("page call", vec![refused_call()], 1),
+        (
+            "overlay",
+            vec![Ok(whole.clone()), Ok(refusal.clone())],
+            MAX_CATALOG_BYTES,
+        ),
+        (
+            "enveloped overlay",
+            vec![Ok(whole.clone()), Ok(enveloped)],
+            MAX_CATALOG_BYTES,
+        ),
+        (
+            "overlay call",
+            vec![Ok(whole), refused_call()],
+            MAX_CATALOG_BYTES,
         ),
     ] {
         let calls = replies.len();
         let dir = test_dir();
         let cache = test_pass_cache(&dir);
         let route = scripted_route(replies);
-        let record = record.clone();
+        let gate = hold_next_call(&route);
+        let observed = record.clone();
         let poller = trusted_poller(&dir, route.clone(), cache.clone(), move || {
-            TrustObservation::Record(record.clone())
+            TrustObservation::Record(observed.clone())
         });
-        assert_eq!(
-            poller
-                .poll_with_limits(MAX_CATALOG_PAGES, bytes, RefreshKind::Requested)
-                .await,
-            Err(PollError::Withdrawn)
-        );
-        assert_eq!(route.arguments.lock().unwrap().len(), calls);
-        assert!(cache.snapshot().is_err());
-        assert!(!dir.join("lkg.json").exists());
+        let first = tokio::spawn({
+            let poller = poller.clone();
+            async move {
+                poller
+                    .poll_with_limits(MAX_CATALOG_PAGES, bytes, RefreshKind::Requested)
+                    .await
+            }
+        });
+        wait_for("catalog page", gate.entered.notified(), String::new).await;
+        let mut joined = Box::pin(poller.poll());
+        assert!(futures::poll!(&mut joined).is_pending());
+        gate.release.add_permits(1);
+        assert_eq!(joined.await, Err(PollError::Withdrawn), "{case}");
+        // A caller hears of the withdrawal only once it is on disk. Opening the saved state again
+        // stands for a restart, after which the trust file is gone and status serves no trust.
+        let route_after = scripted_route(vec![]);
+        let restarted = trusted_poller(&dir, route_after.clone(), cache.clone(), || {
+            TrustObservation::Legacy
+        });
+        assert_eq!(first.await.unwrap(), Err(PollError::Withdrawn), "{case}");
+        assert_eq!(restarted.poll().await, Err(PollError::Withdrawn), "{case}");
+        assert_eq!(route_after.opens.load(Ordering::Relaxed), 0, "{case}");
+        assert_eq!(route.arguments.lock().unwrap().len(), calls, "{case}");
+        assert!(cache.snapshot().is_err(), "{case}");
+        assert!(!dir.join("lkg.json").exists(), "{case}");
     }
 }
 
@@ -409,12 +469,12 @@ async fn overlay_no_coverage_only_clears_same_id_limits_if_the_refusal_is_bound_
     }
 }
 
-fn hold_first_call(route: &FakeRoute) -> Arc<FirstCallGate> {
-    let gate = Arc::new(FirstCallGate {
+fn hold_next_call(route: &FakeRoute) -> Arc<CallGate> {
+    let gate = Arc::new(CallGate {
         entered: tokio::sync::Notify::new(),
         release: tokio::sync::Semaphore::new(0),
     });
-    *route.first_call_gate.lock().unwrap() = Some(gate.clone());
+    *route.next_call_gate.lock().unwrap() = Some(gate.clone());
     gate
 }
 
@@ -434,7 +494,7 @@ async fn a_request_joins_a_background_refresh_but_only_waits_ten_seconds() {
     let page = serde_json::to_value(marked_response(7, 10, &record)).unwrap();
     let route = scripted_route(vec![Ok(page), Ok(wrapped_refusal("no_coverage"))]);
     *route.delay.lock().unwrap() = Some(Duration::from_millis(7500));
-    let gate = hold_first_call(&route);
+    let gate = hold_next_call(&route);
     let poller = trusted_poller(&dir, route.clone(), cache.clone(), move || {
         TrustObservation::Record(record.clone())
     });
@@ -442,7 +502,7 @@ async fn a_request_joins_a_background_refresh_but_only_waits_ten_seconds() {
         let poller = poller.clone();
         async move { poller.poll_background().await }
     });
-    broca_test_support::wait_for(
+    wait_for(
         "background catalog page",
         gate.entered.notified(),
         String::new,
@@ -478,7 +538,7 @@ async fn the_startup_poll_joins_a_requested_refresh_and_retries_after_its_deadli
         Ok(page),
         Ok(wrapped_refusal("no_coverage")),
     ]);
-    let gate = hold_first_call(&route);
+    let gate = hold_next_call(&route);
     let poller = trusted_poller(&dir, route.clone(), cache.clone(), move || {
         TrustObservation::Record(record.clone())
     });
@@ -488,7 +548,7 @@ async fn the_startup_poll_joins_a_requested_refresh_and_retries_after_its_deadli
         let poller = poller.clone();
         async move { poller.poll().await }
     });
-    broca_test_support::wait_for(
+    wait_for(
         "requested catalog page",
         gate.entered.notified(),
         String::new,
@@ -507,7 +567,7 @@ async fn the_startup_poll_joins_a_requested_refresh_and_retries_after_its_deadli
     assert_eq!(cache.total_refusals(), 1, "the shared flight expired");
     assert!(!dir.join("lkg.json").exists());
 
-    broca_test_support::wait_for("successful startup retry", installed, String::new)
+    wait_for("successful startup retry", installed, String::new)
         .await
         .unwrap();
     assert!(
@@ -535,7 +595,7 @@ async fn a_first_start_installs_after_fifteen_seconds_of_catalog_replies() {
     let started = Instant::now();
     let task = spawn_catalog_poll(poller);
 
-    broca_test_support::wait_for("first catalog install", installed, String::new)
+    wait_for("first catalog install", installed, String::new)
         .await
         .unwrap();
     assert!(started.elapsed() >= Duration::from_secs(15));
@@ -558,7 +618,7 @@ async fn callers_with_the_same_key_share_a_refresh_even_if_the_first_stops_waiti
     let record = verified(5);
     let reply = serde_json::to_value(marked_response(7, 10, &record)).unwrap();
     let route = scripted_route(vec![Ok(reply), Ok(wrapped_refusal("no_coverage"))]);
-    let gate = hold_first_call(&route);
+    let gate = hold_next_call(&route);
     let poller = trusted_poller(&dir, route.clone(), cache.clone(), move || {
         TrustObservation::Record(record.clone())
     });
@@ -566,7 +626,7 @@ async fn callers_with_the_same_key_share_a_refresh_even_if_the_first_stops_waiti
         let poller = poller.clone();
         async move { poller.poll().await }
     });
-    broca_test_support::wait_for("first catalog page", gate.entered.notified(), String::new).await;
+    wait_for("first catalog page", gate.entered.notified(), String::new).await;
     let mut second = Box::pin(poller.poll());
     assert!(futures::poll!(&mut second).is_pending());
     first.abort();
@@ -589,7 +649,7 @@ async fn a_caller_needing_another_id_does_not_join_the_old_refresh() {
         Ok(reply),
         Ok(wrapped_refusal("no_coverage")),
     ]);
-    let gate = hold_first_call(&route);
+    let gate = hold_next_call(&route);
     let trust = Arc::new(Mutex::new(a));
     let poller = trusted_poller(&dir, route.clone(), cache.clone(), {
         let trust = trust.clone();
@@ -599,7 +659,7 @@ async fn a_caller_needing_another_id_does_not_join_the_old_refresh() {
         let poller = poller.clone();
         async move { poller.poll().await }
     });
-    broca_test_support::wait_for("first catalog page", gate.entered.notified(), String::new).await;
+    wait_for("first catalog page", gate.entered.notified(), String::new).await;
     *trust.lock().unwrap() = b.clone();
     tokio::time::advance(Duration::from_secs(1)).await;
     let second = poller.poll().await;
@@ -627,18 +687,402 @@ async fn a_restart_can_choose_a_new_trust_key_within_the_original_refresh() {
         Ok(reply),
         Ok(wrapped_refusal("no_coverage")),
     ]);
-    let gate = hold_first_call(&route);
+    let gate = hold_next_call(&route);
     let trust = Arc::new(Mutex::new(a));
     let poller = trusted_poller(&dir, route.clone(), cache.clone(), {
         let trust = trust.clone();
         move || TrustObservation::Record(trust.lock().unwrap().clone())
     });
     let first = tokio::spawn(async move { poller.poll().await });
-    broca_test_support::wait_for("first catalog page", gate.entered.notified(), String::new).await;
+    wait_for("first catalog page", gate.entered.notified(), String::new).await;
     *trust.lock().unwrap() = b.clone();
     tokio::time::advance(Duration::from_secs(1)).await;
     gate.release.add_permits(1);
     first.await.unwrap().unwrap();
     assert_eq!(route.arguments.lock().unwrap().len(), 4);
     assert_eq!(cache.snapshot().unwrap().trust_id(), Some(b.id.as_str()));
+}
+
+/// An installed copy without an id, so that any write for a list with an id would show: in the
+/// copy itself, and in the feature floor that has to be raised before such a list is saved.
+struct OldCopy {
+    dir: std::path::PathBuf,
+    cache: Arc<CatalogCache>,
+    saved: Vec<u8>,
+}
+
+impl OldCopy {
+    fn install() -> Self {
+        let dir = test_dir();
+        let cache = test_pass_cache(&dir);
+        cache.refresh(full_response(6, 9)).unwrap();
+        let saved = std::fs::read(dir.join("lkg.json")).unwrap();
+        Self { dir, cache, saved }
+    }
+
+    fn assert_untouched(&self, case: &str) {
+        assert_eq!(
+            std::fs::read(self.dir.join("lkg.json")).unwrap(),
+            self.saved,
+            "{case}"
+        );
+        for snapshot in self.live_and_reopened() {
+            assert_eq!(snapshot.catalog_version(), 6, "{case}");
+            assert_eq!(snapshot.trust_id(), None, "{case}");
+        }
+    }
+
+    fn live_and_reopened(&self) -> [CatalogSnapshot; 2] {
+        [
+            self.cache.snapshot().unwrap(),
+            test_pass_cache(&self.dir).snapshot().unwrap(),
+        ]
+    }
+
+    fn floor_is_raised(&self) -> bool {
+        self.dir
+            .join(broca_records::FEATURE_FLOOR_FILENAME)
+            .exists()
+    }
+
+    fn new_copy_is_staged(&self) -> bool {
+        std::fs::read_dir(&self.dir).unwrap().any(|entry| {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            name.contains("lkg") && name.ends_with(".tmp")
+        })
+    }
+}
+
+/// Another refresh that holds the writer lock until [`Self::release`] and then installs nothing.
+struct WriterLock {
+    release: std::sync::mpsc::Sender<()>,
+    holder: std::thread::JoinHandle<()>,
+}
+
+impl WriterLock {
+    fn hold(cache: &Arc<CatalogCache>) -> Self {
+        let cache = cache.clone();
+        let (release, released) = std::sync::mpsc::channel();
+        let (locked, held) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let result = cache.refresh_polled(
+                response(1),
+                Default::default(),
+                1,
+                std::time::Instant::now(),
+                |_| {
+                    locked.send(()).unwrap();
+                    released.recv_timeout(EVENT_HANG_GUARD).unwrap();
+                    false
+                },
+            );
+            assert!(matches!(result, Err(CatalogRefreshError::Discarded)));
+        });
+        held.recv_timeout(EVENT_HANG_GUARD).unwrap();
+        Self { release, holder }
+    }
+
+    fn release(self) {
+        self.release.send(()).unwrap();
+        self.holder.join().unwrap();
+    }
+}
+
+/// Wait until both scripted replies of the first pass are read. The replies are ready at once and
+/// the test runtime has one thread, so by then the pass has also gone to a blocking thread to be
+/// installed. Paused time stands still while that thread runs, so a timer can't guard this wait.
+async fn first_pass_read(route: &FakeRoute) {
+    while route.arguments.lock().unwrap().len() < 2 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Hold the next pass that is about to replace the old copy, with its new copy already on disk.
+fn hold_replace(poller: &CatalogPoller) -> Arc<CallGate> {
+    let gate = Arc::new(CallGate {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let held = gate.clone();
+    *poller.before_replace.lock().unwrap() = Some(Box::pin(async move {
+        held.entered.notify_one();
+        held.release.acquire().await.unwrap().forget();
+    }));
+    gate
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HeldAt {
+    LastOverlay,
+    WriterLock,
+    DiskWork,
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_whole_pass_is_discarded_once_another_list_or_a_withdrawal_is_known() {
+    let a = verified(5);
+    for held_at in [HeldAt::LastOverlay, HeldAt::WriterLock, HeldAt::DiskWork] {
+        for newer in [replacement_trust(), withdrawn()] {
+            let case = format!("{held_at:?}, {:?}", newer.state);
+            let is_withdrawn = newer.state == withdrawn().state;
+            let old = OldCopy::install();
+            let route = scripted_route(vec![
+                Ok(serde_json::to_value(marked_response(7, 10, &a)).unwrap()),
+                Ok(wrapped_refusal("no_coverage")),
+                Ok(wrapped_refusal("unavailable")),
+            ]);
+            let trust = Arc::new(Mutex::new(a.clone()));
+            let poller = trusted_poller(&old.dir, route.clone(), old.cache.clone(), {
+                let trust = trust.clone();
+                move || TrustObservation::Record(trust.lock().unwrap().clone())
+            });
+            let page = hold_next_call(&route);
+            let poll = tokio::spawn({
+                let poller = poller.clone();
+                async move { poller.poll().await }
+            });
+            wait_for("catalog page", page.entered.notified(), String::new).await;
+            let (mut gate, mut lock) = (None, None);
+            match held_at {
+                HeldAt::LastOverlay => {
+                    let overlay = gate.insert(hold_next_call(&route));
+                    page.release.add_permits(1);
+                    wait_for("overlay", overlay.entered.notified(), String::new).await;
+                }
+                HeldAt::WriterLock => {
+                    lock = Some(WriterLock::hold(&old.cache));
+                    page.release.add_permits(1);
+                    first_pass_read(&route).await;
+                }
+                HeldAt::DiskWork => {
+                    let replace = gate.insert(hold_replace(&poller));
+                    page.release.add_permits(1);
+                    replace.entered.notified().await;
+                    assert!(old.new_copy_is_staged(), "{case}");
+                }
+            }
+
+            *trust.lock().unwrap() = newer;
+            tokio::time::advance(Duration::from_secs(1)).await;
+            if let Some(gate) = gate {
+                gate.release.add_permits(1);
+            }
+            if let Some(lock) = lock {
+                lock.release();
+            }
+            let result = poll.await.unwrap();
+            let calls = route.arguments.lock().unwrap().len();
+            if is_withdrawn {
+                assert_eq!(result, Err(PollError::Withdrawn), "{case}");
+                assert_eq!(calls, 2, "{case}");
+            } else {
+                // The next pass is read under the new id. The catalog refuses it here, so the
+                // old copy is still the one to compare with.
+                assert!(
+                    matches!(&result, Err(PollError::Refused { code: Some(code), .. }) if code == "unavailable"),
+                    "{case}: {result:?}"
+                );
+                assert_eq!(calls, 3, "{case}");
+            }
+            old.assert_untouched(&case);
+            assert_eq!(
+                old.floor_is_raised(),
+                held_at == HeldAt::DiskWork,
+                "{case}: only a pass still current at the writer lock may start disk work"
+            );
+            assert_eq!(
+                old.cache.total_refusals(),
+                0,
+                "{case}: a discarded pass is not a refused document"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pass_is_discarded_when_trust_is_pending_unreadable_or_no_longer_served() {
+    let mut pending = verified(5);
+    pending.state = fusiform_protocol::CatalogTrustState::FirstReleasePending;
+    for (newer, calls) in [
+        (TrustObservation::Record(pending), 2),
+        (TrustObservation::InvalidStatus, 2),
+        (TrustObservation::NoAnswer, 2),
+        // A catalog that no longer serves trust can still be read, but not under the old id.
+        (TrustObservation::Legacy, 3),
+    ] {
+        let case = format!("{newer:?}");
+        let old = OldCopy::install();
+        let a = verified(5);
+        let route = scripted_route(vec![
+            Ok(serde_json::to_value(marked_response(7, 10, &a)).unwrap()),
+            Ok(wrapped_refusal("no_coverage")),
+            Ok(wrapped_refusal("unavailable")),
+        ]);
+        let trust = Arc::new(Mutex::new(TrustObservation::Record(a)));
+        let poller = trusted_poller(&old.dir, route.clone(), old.cache.clone(), {
+            let trust = trust.clone();
+            move || trust.lock().unwrap().clone()
+        });
+        let replace = hold_replace(&poller);
+        let poll = tokio::spawn(async move { poller.poll().await });
+        replace.entered.notified().await;
+        *trust.lock().unwrap() = newer;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        replace.release.add_permits(1);
+        let result = poll.await.unwrap();
+        assert!(
+            matches!(result, Err(PollError::Refused { .. })),
+            "{case}: {result:?}"
+        );
+        assert_eq!(route.arguments.lock().unwrap().len(), calls, "{case}");
+        old.assert_untouched(&case);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pass_discarded_at_the_install_counts_toward_the_three_pass_limit() {
+    let a = verified(5);
+    let b = replacement_trust();
+    for changed_before in [1, 2] {
+        let old = OldCopy::install();
+        let mut replies: Vec<_> = (0..changed_before)
+            .map(|_| Ok(wrapped_refusal("catalog_changed")))
+            .collect();
+        for reply in [marked_response(7, 10, &a), marked_response(8, 20, &b)] {
+            replies.push(Ok(serde_json::to_value(reply).unwrap()));
+            replies.push(Ok(wrapped_refusal("no_coverage")));
+        }
+        let route = scripted_route(replies);
+        let trust = Arc::new(Mutex::new(a.clone()));
+        let poller = trusted_poller(&old.dir, route.clone(), old.cache.clone(), {
+            let trust = trust.clone();
+            move || TrustObservation::Record(trust.lock().unwrap().clone())
+        });
+        let replace = hold_replace(&poller);
+        let poll = tokio::spawn(async move { poller.poll().await });
+        replace.entered.notified().await;
+        *trust.lock().unwrap() = b.clone();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        replace.release.add_permits(1);
+        let result = poll.await.unwrap();
+        let calls = route.arguments.lock().unwrap().len();
+        if changed_before == 1 {
+            result.unwrap();
+            assert_eq!(calls, 5);
+            for snapshot in old.live_and_reopened() {
+                assert_eq!(snapshot.catalog_version(), 8);
+                assert_eq!(snapshot.trust_id(), Some(b.id.as_str()));
+            }
+        } else {
+            assert!(
+                matches!(&result, Err(PollError::Refused { reason, .. }) if reason.contains("restart limit")),
+                "{result:?}"
+            );
+            assert_eq!(calls, 4);
+            old.assert_untouched("three passes discarded");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pass_that_outwaits_its_trust_result_is_checked_again_and_installs() {
+    for observation in [
+        TrustObservation::Record(verified(5)),
+        TrustObservation::Legacy,
+    ] {
+        let old = OldCopy::install();
+        let mut page = full_response(7, 10);
+        if let TrustObservation::Record(record) = &observation {
+            page.trust_id = Some(record.id.clone());
+        }
+        let trust_id = page.trust_id.clone();
+        let route = scripted_route(vec![
+            Ok(serde_json::to_value(page).unwrap()),
+            Ok(wrapped_refusal("no_coverage")),
+        ]);
+        let checks = Arc::new(AtomicUsize::new(0));
+        let poller = trusted_poller(&old.dir, route.clone(), old.cache.clone(), {
+            let checks = checks.clone();
+            move || {
+                checks.fetch_add(1, Ordering::Relaxed);
+                observation.clone()
+            }
+        });
+        let lock = WriterLock::hold(&old.cache);
+        let replace = hold_replace(&poller);
+        let poll = tokio::spawn(async move { poller.poll().await });
+        first_pass_read(&route).await;
+        assert_eq!(checks.load(Ordering::Relaxed), 1);
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        lock.release();
+        replace.entered.notified().await;
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
+        old.assert_untouched("waiting to replace the old copy");
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        replace.release.add_permits(1);
+
+        poll.await.unwrap().unwrap();
+        assert_eq!(checks.load(Ordering::Relaxed), 3);
+        assert_eq!(route.arguments.lock().unwrap().len(), 2, "one pass");
+        for snapshot in old.live_and_reopened() {
+            assert_eq!(snapshot.catalog_version(), 7);
+            assert_eq!(snapshot.trust_id(), trust_id.as_deref());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_install_that_outlives_its_refresh_writes_nothing() {
+    for at_writer_lock in [true, false] {
+        let case = format!("at the writer lock: {at_writer_lock}");
+        let old = OldCopy::install();
+        let a = verified(5);
+        let route = scripted_route(vec![
+            Ok(serde_json::to_value(marked_response(7, 10, &a)).unwrap()),
+            Ok(wrapped_refusal("no_coverage")),
+        ]);
+        let poller = trusted_poller(&old.dir, route.clone(), old.cache.clone(), move || {
+            TrustObservation::Record(a.clone())
+        });
+        let cache_users = Arc::strong_count(&old.cache);
+        let writer = at_writer_lock.then(|| WriterLock::hold(&old.cache));
+        // Without the writer lock, the pass waits in its disk work, for the lock on the floor.
+        let floor = (!at_writer_lock).then(|| {
+            let floor = old.dir.join(broca_records::FEATURE_FLOOR_FILENAME);
+            let lock = broca_owner_only::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(floor.with_extension("lock"))
+                .unwrap();
+            lock.lock().unwrap();
+            lock
+        });
+        let poll = tokio::spawn({
+            let poller = poller.clone();
+            async move { poller.poll_background().await }
+        });
+        first_pass_read(&route).await;
+        tokio::time::advance(BACKGROUND_REFRESH_BUDGET).await;
+        assert_eq!(poll.await.unwrap(), Err(PollError::TimedOut), "{case}");
+
+        drop(floor);
+        if let Some(writer) = writer {
+            writer.release();
+        }
+        wait_until_sync("the abandoned install to end", || {
+            let users = Arc::strong_count(&old.cache);
+            if users == cache_users {
+                Ok(())
+            } else {
+                Err(format!("{users} users of the cache, not {cache_users}"))
+            }
+        });
+        old.assert_untouched(&case);
+        assert!(!old.new_copy_is_staged(), "{case}");
+        if at_writer_lock {
+            assert!(!old.floor_is_raised(), "{case}");
+        }
+    }
 }
