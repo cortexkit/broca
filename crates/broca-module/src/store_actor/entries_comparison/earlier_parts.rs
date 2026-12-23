@@ -10,6 +10,7 @@ use super::*;
 use crate::serve::{ServeError, ServeHandler, SessionReadRequest};
 
 mod chat;
+mod cuts;
 mod named;
 mod opened;
 mod recorded;
