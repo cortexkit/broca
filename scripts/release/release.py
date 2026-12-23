@@ -174,10 +174,13 @@ def check_draft_text(tag, title_path, text_path, release):
     """Refuse to publish a draft whose title or text changed since `release-text` wrote it."""
     if release.get("tag_name") != tag or release.get("draft") is not True:
         raise ValueError(f"expected the draft for {tag}")
-    title = Path(title_path).read_text(encoding="utf-8").rstrip("\n")
-    body = Path(text_path).read_text(encoding="utf-8").rstrip("\n")
-    draft_body = (release.get("body") or "").replace("\r\n", "\n").rstrip("\n")
-    if release.get("title") != title or draft_body != body:
+    # GitHub's REST release names the title `name` (not `title`) and may change line
+    # endings or trim whitespace around the stored body.
+    title = Path(title_path).read_text(encoding="utf-8").strip()
+    body = Path(text_path).read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n").strip()
+    name = (release.get("name") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    draft_body = (release.get("body") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if name != title or draft_body != body:
         raise ValueError("draft title or text differs from release-text; leaving draft unpublished")
 
 

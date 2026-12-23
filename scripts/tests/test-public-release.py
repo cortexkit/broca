@@ -417,13 +417,26 @@ elif args == ['api', 'repos/cortexkit/broca/releases/42']:
     assets = json.loads(pathlib.Path('fixture-inventory.json').read_text())
     if os.getenv('REPLACE_ASSET'):
         assets[0]['id'] += 100
-    title = os.getenv('DRAFT_TITLE')
-    if title is None:
-        title = pathlib.Path('release-text/title.txt').read_text(encoding='utf-8').rstrip('\\n')
+    name = os.getenv('DRAFT_NAME')
+    if name is None:
+        name = pathlib.Path('release-text/title.txt').read_text(encoding='utf-8').strip()
     body = os.getenv('DRAFT_BODY')
     if body is None:
         body = pathlib.Path('release-text/text.md').read_text(encoding='utf-8')
-    print(json.dumps({'tag_name': os.environ['TAG'], 'draft': True, 'assets': assets, 'title': title, 'body': body}))
+    # Mirrors GET /repos/{owner}/{repo}/releases/{id} (REST calls the title `name`, not `title`).
+    print(json.dumps({
+        'id': 4201, 'node_id': 'RE_fixture', 'tag_name': os.environ['TAG'], 'name': name,
+        'body': body, 'draft': True, 'prerelease': False, 'immutable': False,
+        'target_commitish': 'master', 'mentions_count': 0, 'assets': assets,
+        'html_url': f"https://github.com/cortexkit/broca/releases/tag/{os.environ['TAG']}",
+        'url': 'https://api.github.com/repos/cortexkit/broca/releases/4201',
+        'assets_url': 'https://api.github.com/repos/cortexkit/broca/releases/4201/assets',
+        'upload_url': 'https://uploads.github.com/repos/cortexkit/broca/releases/4201/assets{?name,label}',
+        'tarball_url': None, 'zipball_url': None,
+        'created_at': '2026-12-23T00:00:00Z', 'published_at': None,
+        'updated_at': '2026-12-23T00:00:00Z', 'author': {'login': 'octocat', 'id': 1},
+        'reactions': {},
+    }))
 elif args[:3] == ['api', '-H', 'Accept: application/octet-stream']:
     asset_id = int(args[-1].split('/')[-1])
     asset = next(a for a in json.loads(pathlib.Path('fixture-inventory.json').read_text()) if a['id'] == asset_id)
@@ -829,11 +842,35 @@ print(hashlib.sha256(pathlib.Path(args[0]).read_bytes()).hexdigest() + '  ' + ar
         self.assertIn('assets changed after verification', run.stderr)
         self.assertNotIn('PATCH', [arg for call in self.events('gh') for arg in call])
 
-    def test_check_docs_retries_a_transient_failure_and_stops_after_three_dead_answers(self):
+    def release_module(self):
         spec = importlib.util.spec_from_file_location(
             'release_helper', ROOT / 'scripts/release/release.py')
         release = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(release)
+        return release
+
+    def test_check_draft_text_reads_rest_name_and_normalizes_body(self):
+        release = self.release_module()
+        title_file = self.root / 'release-text/title.txt'
+        text_file = self.root / 'release-text/text.md'
+        title = title_file.read_text(encoding='utf-8').strip()
+        body = text_file.read_text(encoding='utf-8')
+        # A real GET /repos/{owner}/{repo}/releases/{id} answer has `name`, never `title`.
+        rest = {'id': 42, 'tag_name': TAG, 'name': title, 'body': body,
+                'draft': True, 'prerelease': False, 'assets': []}
+        self.assertNotIn('title', rest)
+        for stored in (body, body.rstrip('\n'), body.replace('\n', '\r\n'),
+                       body.replace('\n', '\r'), f'\n  {body}  \n'):
+            with self.subTest(body=stored[:30]):
+                release.check_draft_text(TAG, title_file, text_file, {**rest, 'body': stored})
+        for change in ({'name': title + '!'}, {'body': body.replace('CortexKit', 'OtherKit')},
+                       {'name': None}, {'body': None}, {'draft': False}, {'tag_name': 'v9.9.9'}):
+            with self.subTest(change=change):
+                with self.assertRaises(ValueError):
+                    release.check_draft_text(TAG, title_file, text_file, {**rest, **change})
+
+    def test_check_docs_retries_a_transient_failure_and_stops_after_three_dead_answers(self):
+        release = self.release_module()
 
         def reply(status):
             response = mock.MagicMock()
@@ -858,16 +895,31 @@ print(hashlib.sha256(pathlib.Path(args[0]).read_bytes()).hexdigest() + '  ' + ar
         verify = self.run_step('github-assets', 'verify')
         self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
         self.stub_publish_git()
-        for env in ({'DRAFT_TITLE': 'Changed title'}, {'DRAFT_BODY': 'Changed body'}):
+        for env in ({'DRAFT_NAME': 'Changed title'},
+                    {'DRAFT_BODY': 'Changed body'},
+                    {'DRAFT_BODY': SHARED_TEXT.replace('It needs', 'It requires')}):
             with self.subTest(env=env):
                 run = self.run_step('github-assets', 'publish', **env)
                 self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertIn('draft title or text differs from release-text', run.stderr)
                 self.assertNotIn('PATCH', [arg for call in self.events('gh') for arg in call])
-        # Control: the unchanged draft publishes, without touching the docs URL before text is checked.
+        # Control: the unchanged draft publishes.
         run = self.run_step('github-assets', 'publish')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(self.events('gh')[-1][:3], ['api', '--method', 'PATCH'])
+
+    def test_publish_accepts_github_line_end_and_outer_whitespace_changes(self):
+        self.prepare_assets()
+        verify = self.run_step('github-assets', 'verify')
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        self.stub_publish_git()
+        for stored in (SHARED_TEXT.replace('\n', '\r\n'), SHARED_TEXT.rstrip('\n'),
+                       SHARED_TEXT.replace('\n', '\r'), f'\n\n{SHARED_TEXT.rstrip()}  \n'):
+            with self.subTest(stored=stored[:20]):
+                run = self.run_step('github-assets', 'publish', DRAFT_BODY=stored)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        patches = [call for call in self.events('gh') if call[:3] == ['api', '--method', 'PATCH']]
+        self.assertEqual(len(patches), 4)
 
     def test_publish_refuses_missing_release_text_files(self):
         self.prepare_assets()
