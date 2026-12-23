@@ -93,19 +93,68 @@ impl RoutingCredentials for ToolKeys {
     }
 }
 
-struct ToolRig {
+pub(super) struct ToolRig {
     router: Arc<Router>,
     tools: Arc<LlmTools>,
     credentials: Arc<Mutex<Vec<String>>>,
-    provider: Arc<StandIn>,
+    pub(super) provider: Arc<StandIn>,
     grants: Arc<GrantsStore>,
+    pub(super) store: Arc<SystemOneStore>,
+    pub(super) catalog: Arc<FrozenCatalog>,
     io: Arc<Io>,
     consent: Arc<Consent>,
     billing: Billing,
 }
 
 impl ToolRig {
+    /// The call held for the person's consent under `key`.
+    pub(super) fn held(&self, key: &str) -> broca_store::grants::HeldCall {
+        self.grants
+            .recovering(self.router.now() as i64)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.call_key == key)
+            .expect("call held")
+    }
+
+    /// Approves a held call and waits until its approved run settles.
+    pub(super) async fn approve(&self, row: &broca_store::grants::HeldCall) {
+        *self.io.answer.lock().unwrap() = Some(ConsentRecord {
+            elicitation_id: "card".into(),
+            state: ConsentState::Answered,
+            fields: BTreeMap::from([
+                ("requester_ref".into(), json!(row.dedup_key)),
+                ("answered_choice_id".into(), json!("allow_run")),
+            ]),
+        });
+        self.consent
+            .wait_once(&row.dedup_key, self.router.now() as i64)
+            .await
+            .unwrap();
+        self.tools.recover_authorized().unwrap();
+        wait_for("approved classifier settles", || {
+            self.grants
+                .lookup(&row.batch_id, self.router.now() as i64)
+                .unwrap()
+                .is_some_and(|row| row.state == HeldState::Final)
+        })
+        .await;
+    }
+
     fn new(asks: Arc<dyn Asks>) -> Self {
+        Self::with_stores(
+            asks,
+            SystemOneStore::open_in_memory().unwrap(),
+            GrantsStore::open_in_memory().unwrap(),
+        )
+    }
+
+    pub(super) fn with_stores(
+        asks: Arc<dyn Asks>,
+        store: SystemOneStore,
+        grants: GrantsStore,
+    ) -> Self {
+        let store = Arc::new(store);
         let router = Router::new(true, true);
         let provider = Arc::new(StandIn::default());
         provider.script("sample", vec![Script::Answer(answered(Some(19)))]);
@@ -122,10 +171,11 @@ impl ToolRig {
         let jev = rows.get_mut(JEV).unwrap();
         jev.model_name = Some("Jev".into());
         jev.provider_name = Some("TypeSafe".into());
+        let catalog = Arc::new(FrozenCatalog::new(rows));
         let service = SystemOne::new(
-            Arc::new(SystemOneStore::open_in_memory().unwrap()),
+            store.clone(),
             "tool-process",
-            Arc::new(Rows(rows)),
+            catalog.clone(),
             vec![ModelPin::jev(pin)],
             Config::default(),
             Arc::default(),
@@ -137,7 +187,7 @@ impl ToolRig {
             module_id: "broca".into(),
         })
         .with_tool_billing(billing.lookup());
-        let grants = Arc::new(GrantsStore::open_in_memory().unwrap());
+        let grants = Arc::new(grants);
         let held = Arc::new(HeldCalls::new(grants.clone(), "tool-process".into()));
         let io = Arc::new(Io::default());
         let clock = router.clone();
@@ -165,13 +215,15 @@ impl ToolRig {
             credentials,
             provider,
             grants,
+            store,
+            catalog,
             io,
             consent,
             billing,
         }
     }
 
-    async fn call(
+    pub(super) async fn call(
         &self,
         scope: &SendScope,
         key: &str,
@@ -291,13 +343,7 @@ async fn classify_tool_private_content_holds_before_account_admission_and_resume
         serde_json::from_str::<Value>(held.get()).unwrap()["held"]["reason"],
         "consent"
     );
-    let row = rig
-        .grants
-        .recovering(rig.router.now() as i64)
-        .unwrap()
-        .into_iter()
-        .find(|row| row.call_key == key)
-        .expect("routed call held");
+    let row = rig.held(key);
     assert_eq!(row.provider, JEV.split_once('/').unwrap().0);
     assert_eq!(row.model, JEV);
     assert_eq!(rig.call(&scope, key, None).await.unwrap().get(), held.get());
@@ -306,26 +352,7 @@ async fn classify_tool_private_content_holds_before_account_admission_and_resume
     assert!(rig.router.bodies("route.report").is_empty());
     assert_eq!(rig.provider.calls("sample"), 0);
 
-    *rig.io.answer.lock().unwrap() = Some(ConsentRecord {
-        elicitation_id: "card".into(),
-        state: ConsentState::Answered,
-        fields: BTreeMap::from([
-            ("requester_ref".into(), json!(row.dedup_key)),
-            ("answered_choice_id".into(), json!("allow_run")),
-        ]),
-    });
-    rig.consent
-        .wait_once(&row.dedup_key, rig.router.now() as i64)
-        .await
-        .unwrap();
-    rig.tools.recover_authorized().unwrap();
-    wait_for("approved classifier settles", || {
-        rig.grants
-            .lookup(&row.batch_id, rig.router.now() as i64)
-            .unwrap()
-            .is_some_and(|row| row.state == HeldState::Final)
-    })
-    .await;
+    rig.approve(&row).await;
     let reply = rig.call(&scope, key, None).await.unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(reply.get()).unwrap()["model"],

@@ -31,7 +31,7 @@ use super::{
     classify::{self, blocking, Hold},
     error_body, images, internal_refusal, refusal_body,
     workers_ai::WorkersAi,
-    ClassifierProvider, SystemOne, BATCH_IN_PROGRESS_RETRY_AFTER_MS, INTERNAL_ERROR,
+    ClassifierProvider, ListedRow, SystemOne, BATCH_IN_PROGRESS_RETRY_AFTER_MS, INTERNAL_ERROR,
     OP_EXTRACT_RUN, OP_ROLE_DESCRIBE,
 };
 
@@ -330,7 +330,7 @@ impl Extractor {
                 snapshot = self.snapshot(&request.batch_id).await?;
             }
         }
-        let row = if let Some(stored) = &snapshot {
+        let listed = if let Some(stored) = &snapshot {
             if stored.scope.as_ref() != Some(scope) {
                 return Err(scope_mismatch());
             }
@@ -350,7 +350,7 @@ impl Extractor {
         } else {
             Some(self.live_row(&request.model)?)
         };
-        let model = self.model_entry(row.as_ref());
+        let model = self.model_entry(listed.as_ref().map(|listed| &listed.row));
         check_request_limits(request, &model, limits)?;
         let identity =
             BatchIdentity::of(request).map_err(|e| Refusal::invalid_params("items", e.0))?;
@@ -374,12 +374,14 @@ impl Extractor {
             .collect::<Result<Vec<_>, _>>()?;
 
         service.publish_facts().await?;
-        let admission_rate = if let Some(tool) = &tool {
-            serde_json::from_str(&tool.admission.frozen_row)
-                .map_err(|_| internal_refusal("the admitted Clairic price does not decode"))?
+        let (admission_rate, trust_id) = if let Some(tool) = &tool {
+            let rate = serde_json::from_str(&tool.admission.frozen_row)
+                .map_err(|_| internal_refusal("the admitted Clairic price does not decode"))?;
+            (rate, tool.admission.trust_id.clone())
+        } else if let Some(ListedRow { row, trust_id }) = listed {
+            (row.input_rate_nanos.filter(|rate| *rate >= 0), trust_id)
         } else {
-            row.and_then(|r| r.input_rate_nanos)
-                .filter(|rate| *rate >= 0)
+            (None, None)
         };
         let sent_ceiling = request.max_cost_usd.as_ref().map(|usd| {
             usd_to_nanos(usd, Rounding::Down)
@@ -411,6 +413,7 @@ impl Extractor {
                     identity: &identity,
                     body_digest: &digest,
                     frozen_row: &frozen,
+                    trust_id: trust_id.as_deref(),
                     scope: &scope,
                     ceiling_nanos: sent_ceiling,
                     owner: &owner,
@@ -572,11 +575,12 @@ impl Extractor {
         ))
     }
 
-    fn live_row(&self, model: &str) -> Result<ModelBatchRow, Refusal> {
-        let row = self.service.catalog.row(model);
-        let kind = match &row {
+    fn live_row(&self, model: &str) -> Result<ListedRow, Refusal> {
+        let listed = self.service.catalog.listed(model);
+        let kind = match &listed {
             None => CatalogRow::Absent,
-            Some(row) => row
+            Some(listed) => listed
+                .row
                 .kind
                 .as_deref()
                 .map_or(CatalogRow::Kindless, CatalogRow::Kind),
@@ -598,7 +602,7 @@ impl Extractor {
             );
             return Err(refusal);
         }
-        Ok(row.expect("catalog admission checked the row"))
+        Ok(listed.expect("catalog admission checked the row"))
     }
 
     async fn discard_fresh(&self, hold: &mut Hold<'_>) -> Result<(), Refusal> {

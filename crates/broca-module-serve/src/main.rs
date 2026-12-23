@@ -898,7 +898,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let system_one = {
         let store = Arc::new(
             broca_store::SystemOneStore::open(state_root.join("system-one.db"))
-                .map_err(|e| ServeIoError(format!("open System One batch store: {e}")))?,
+                .map_err(|e| ServeIoError(format!("open System One batch store: {e}")))?
+                .with_feature_floor(state_root.join(broca_records::FEATURE_FLOOR_FILENAME)),
         );
         startup.finished("classifier_store_open");
         let config = broca_module_serve::system_one::Config::default();
@@ -1010,7 +1011,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     ));
     let grants_store = Arc::new(
         broca_store::grants::GrantsStore::open(state_root.join("grants.db"))
-            .map_err(|error| ServeIoError(format!("open grants store: {error}")))?,
+            .map_err(|error| ServeIoError(format!("open grants store: {error}")))?
+            .with_feature_floor(state_root.join(broca_records::FEATURE_FLOOR_FILENAME)),
     );
     startup.finished("llm_tools_store_open");
     let revoke_drain = Arc::new(broca_module_serve::grant_revokes::InitialDrain::default());
@@ -1291,6 +1293,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             // The ambiguity ran in the reassuring direction, which is why it had to go: a
             // decorative handler and a working one were indistinguishable from outside forever.
             log_signal_shutdown(sealed, in_flight_at_signal, &report);
+            catalog_trust.close_after(&registry).await;
             // Stop the sweep supervisor so it cannot start another deletion. Interrupted
             // blocking deletions are recoverable from their durable tombstones on next boot;
             // joining this supervisor is not a blocking-pool drain.
@@ -1316,6 +1319,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             // Wait for final actor log syncs and lease release before dropping the runtime.
             let sealed = registry.stop_and_seal().await;
             let report = registry.shutdown_report().expect("stop records its outcome");
+            catalog_trust.close_after(&registry).await;
             // Stop the sweep supervisor; incomplete deletions recover from durable tombstones.
             if let Some(sweep) = retention_sweep {
                 let _ = sweep.await;

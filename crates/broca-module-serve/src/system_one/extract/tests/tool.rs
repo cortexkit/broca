@@ -518,3 +518,59 @@ async fn llm_extract_sends_only_with_a_sign_in_billed_per_token() {
     assert_eq!(rig.billing.lookups(row), seen + 3);
     assert_eq!((rig.cloudflare.calls(STATE), charges()), (1, 1));
 }
+
+/// The extraction tool freezes the rate at admission, with the id of the list it came from. An
+/// admission for a recorded call takes both from the record, not from the list of the moment.
+#[tokio::test]
+async fn an_extraction_tool_call_keeps_the_id_of_the_list_that_priced_it() {
+    const FIRST: &str = "b5c5d3e41310b47d2bf2e7e3663c8c4f";
+    const NEXT: &str = "c6d6e4f52421c58e3c03f8f4774d9d50";
+    for trust_id in [None, Some(FIRST)] {
+        let root = broca_test_support::scratch_root().join(format!(
+            "extract-tool-trust-id-{}-{}",
+            trust_id.is_some(),
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("system-one.db");
+        let store = SystemOneStore::open(&path)
+            .unwrap()
+            .with_feature_floor(root.join(broca_records::FEATURE_FLOOR_FILENAME));
+        let rig = Rig::with_store(store).await;
+        *rig.rows.1.lock().unwrap() = trust_id.map(str::to_owned);
+        rig.script_ok(
+            "sample",
+            r#"{"total":{"type":"number","value":2}}"#,
+            r#","usage":{"input_tokens":10}"#,
+        );
+        call(&tools(&rig), "listed", arguments("sample", 0.02))
+            .await
+            .unwrap();
+        let batch_id: String = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT batch_id FROM batch", [], |row| row.get(0))
+            .unwrap();
+        let service = rig.service.fork_for_tools();
+        let extractor = service.tool_extractor().unwrap();
+        let stored = extractor
+            .service
+            .store
+            .lookup("llm.extract", &batch_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.trust_id.as_deref(), trust_id);
+        assert_eq!(stored.frozen_row, RATE.to_string());
+
+        *rig.rows.1.lock().unwrap() = Some(NEXT.into());
+        let params = json!({
+            "batch_id": batch_id, "model": CLAIRIC, "fields": {"total": {"type": "number"}},
+            "items": [{"state": "sample"}], "max_cost_usd": 0.02
+        })
+        .to_string();
+        for (recorded, expected) in [(Some(&stored), trust_id), (None, Some(NEXT))] {
+            let admission = extractor.admit_tool(&params, recorded).unwrap();
+            assert_eq!(admission.trust_id.as_deref(), expected);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

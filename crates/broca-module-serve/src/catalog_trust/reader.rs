@@ -4,7 +4,10 @@ use super::decision::TrustDecision;
 use super::store::{DiskStore, LastTrust, SavedTrust, StoreWriter};
 use super::*;
 
-use fusiform_protocol::CatalogTrustState;
+use std::future::Future;
+
+use broca_module::LineageRegistry;
+use fusiform_protocol::{CatalogTrustState, CatalogUse};
 use tokio::sync::watch;
 
 const SAVE_BUDGET: Duration = Duration::from_secs(3);
@@ -38,6 +41,10 @@ struct Ticket {
     started_at: Instant,
 }
 
+/// The trust id of the model list saved on this computer: `None` without a saved list, and
+/// `Some(None)` for a list read from a Model Catalog that served no trust record.
+type SavedListId = dyn Fn() -> Option<Option<String>> + Send + Sync;
+
 /// A decision is not a permanent permission. Check that it is still current at the point of use.
 pub(crate) struct TrustCheck {
     pub decision: TrustDecision,
@@ -54,12 +61,37 @@ struct State {
     recent: Option<(Ticket, TrustObservation)>,
     saved: SavedTrust,
     save_revision: u64,
-    corrupt_at_open: bool,
     confirm_after: u64,
     clear_withdrawal_after: Option<u64>,
+    /// The save that marks this process open. No check starts until it is durable.
+    open_revision: Option<u64>,
+    /// The shutdown has begun, so nothing is checked or permitted any more.
+    closing: bool,
+    /// Work running under [`CatalogTrustReader::while_open`].
+    active_reads: usize,
 }
 
 impl State {
+    /// The state a start continues from. An unreadable store is not an empty one: it may have
+    /// held a withdrawal, so it asks for the same proof as a crash does.
+    fn opened(loaded: io::Result<SavedTrust>) -> Self {
+        let mut saved = loaded.unwrap_or_else(|error| {
+            tracing::warn!(target: "catalog", %error, "could not load saved catalog trust state");
+            SavedTrust::after_unreadable_store()
+        });
+        saved.verification_required |= saved.process_open;
+        Self {
+            saved,
+            ..Default::default()
+        }
+    }
+
+    fn save(&mut self, revision: u64, next: SavedTrust, writer: &StoreWriter) {
+        self.save_revision = revision;
+        self.saved = next.clone();
+        writer.save(revision, next);
+    }
+
     fn next_ticket(&mut self, started_at: Instant) -> Ticket {
         self.generation += 1;
         Ticket {
@@ -75,10 +107,19 @@ impl State {
                 .is_some_and(|revision| durable < revision)
     }
 
-    fn observe(&mut self, ticket: Ticket, observation: TrustObservation, writer: &StoreWriter) {
+    fn observe(
+        &mut self,
+        ticket: Ticket,
+        observation: TrustObservation,
+        writer: &StoreWriter,
+        saved_list: Option<&SavedListId>,
+    ) {
         let durable = writer.durable_revision();
         let withdrawal_held = self.withdrawal_held(durable);
         let mut next = self.saved.clone();
+        // Should anything still be observed after a clean shutdown was recorded, that record no
+        // longer holds.
+        next.process_open = true;
         match &observation {
             TrustObservation::Record(record) => {
                 next.ever_observed = true;
@@ -91,7 +132,9 @@ impl State {
                     CatalogTrustState::Verified => {
                         next.remembered_withdrawal = false;
                         next.last_trust = LastTrust::Record(record.clone());
-                        self.corrupt_at_open = false;
+                        if permits_saved_list(record, saved_list) {
+                            next.verification_required = false;
+                        }
                         if withdrawal_held && next != self.saved {
                             self.clear_withdrawal_after = Some(ticket.generation);
                         }
@@ -113,9 +156,10 @@ impl State {
                 next.remembered_withdrawal = true;
                 self.clear_withdrawal_after = None;
             }
-            TrustObservation::Legacy
-                if !withdrawal_held && !self.corrupt_at_open && !next.ever_observed =>
-            {
+            // Saving a confirmation is harmless even while verification is required. Only a
+            // verified record ends that requirement, and it sets `ever_observed`, after which no
+            // saved confirmation permits offline use.
+            TrustObservation::Legacy if !withdrawal_held && !next.ever_observed => {
                 if !next.legacy_confirmed {
                     self.confirm_after = ticket.generation;
                     next.legacy_confirmed = true;
@@ -125,11 +169,9 @@ impl State {
             | TrustObservation::InvalidStatus
             | TrustObservation::NoAnswer => {}
         }
-        if next != self.saved && (!self.corrupt_at_open || next.remembered_withdrawal) {
-            self.save_revision = ticket.generation;
-            writer.save(self.save_revision, next.clone());
+        if next != self.saved {
+            self.save(ticket.generation, next, writer);
         }
-        self.saved = next;
         self.recent = Some((ticket, observation));
         self.flight = None;
     }
@@ -146,10 +188,10 @@ impl State {
             },
             TrustObservation::WithdrawalRefusal => TrustDecision::Withdrawn,
             TrustObservation::Legacy if held => TrustDecision::Withdrawn,
-            TrustObservation::Legacy if !self.corrupt_at_open => TrustDecision::Legacy,
+            TrustObservation::Legacy if !self.saved.verification_required => TrustDecision::Legacy,
             TrustObservation::NoAnswer
                 if !held
-                    && !self.corrupt_at_open
+                    && !self.saved.verification_required
                     && !self.saved.ever_observed
                     && self.saved.legacy_confirmed
                     && durable >= self.confirm_after =>
@@ -163,30 +205,62 @@ impl State {
     }
 }
 
+/// Whether `record` makes the saved list current. `permits` answers that only for a verified
+/// record, so a caller need not check the state as well.
+fn permits_saved_list(record: &CatalogTrust, saved_list: Option<&SavedListId>) -> bool {
+    saved_list
+        .and_then(|id| id())
+        .is_some_and(|id| record.permits(id.as_deref()) == CatalogUse::Current)
+}
+
 /// Shared by the serving process, independently of the model catalog copy and refresher.
 pub struct CatalogTrustReader {
     state: Mutex<State>,
     source: OnceLock<Arc<dyn Observe>>,
+    saved_list: OnceLock<Box<SavedListId>>,
     now: Box<dyn Fn() -> Instant + Send + Sync>,
     changed: watch::Sender<()>,
     writer: StoreWriter,
 }
 
 impl CatalogTrustReader {
-    /// Opens the state saved under `state_root`, as a restart does.
+    /// Opens the state saved under `state_root` as a restart does, with this process already
+    /// marked open on disk.
     #[cfg(test)]
     pub(crate) fn with_test_source(
         state_root: &Path,
         observe: impl Fn() -> TrustObservation + Send + Sync + 'static,
     ) -> Arc<Self> {
         let disk = DiskStore::new(state_root.to_owned());
+        Self::already_marked(disk, Instant::now, TestSource(observe))
+    }
+
+    /// A reader whose process-open marker is on disk before it starts, for tests that are not
+    /// about writing the marker.
+    #[cfg(test)]
+    fn already_marked(
+        disk: DiskStore,
+        now: impl Fn() -> Instant + Send + Sync + 'static,
+        source: impl Observe + 'static,
+    ) -> Arc<Self> {
+        let mut opened = State::opened(disk.load()).saved;
+        let required = opened.verification_required;
+        opened.process_open = true;
+        disk.save_before_start(opened);
         let loaded = disk.load();
-        let reader = Self::new(Arc::new(disk), loaded, Instant::now);
-        reader.install_source(TestSource(observe));
+        let reader = Self::new(Arc::new(disk), loaded, now);
+        {
+            let mut state = reader.state.lock().unwrap();
+            // The marker just loaded is this process's own, not one left by a crash.
+            state.saved.verification_required = required;
+            state.open_revision = Some(0);
+        }
+        assert!(reader.source.set(Arc::new(source)).is_ok());
         reader
     }
 
-    /// Load after acquiring the serving process's state-root lock. Loading is read-only.
+    /// Load after acquiring the serving process's state-root lock. Loading writes nothing, so a
+    /// start that ends before trust is needed leaves no trace of an unclean shutdown.
     pub async fn open_locked(state_root: &Path) -> Arc<Self> {
         let disk = Arc::new(DiskStore::new(state_root.to_owned()));
         let read_disk = disk.clone();
@@ -198,7 +272,7 @@ impl CatalogTrustReader {
     }
 
     /// The connection is available later in startup than the state-root lock. Setting the
-    /// source does not open a catalog route or check trust.
+    /// source marks the process open, but does not open a catalog route or check trust.
     pub fn attach_status(&self, connection: Arc<SubcConnection>, identity: BindIdentity) {
         self.install_source(CatalogTrustSource::new(connection, identity));
     }
@@ -208,17 +282,10 @@ impl CatalogTrustReader {
         loaded: io::Result<SavedTrust>,
         now: impl Fn() -> Instant + Send + Sync + 'static,
     ) -> Arc<Self> {
-        let mut state = State::default();
-        match loaded {
-            Ok(saved) => state.saved = saved,
-            Err(error) => {
-                state.corrupt_at_open = true;
-                tracing::warn!(target: "catalog", %error, "could not load saved catalog trust state");
-            }
-        }
         Arc::new(Self {
-            state: Mutex::new(state),
+            state: Mutex::new(State::opened(loaded)),
             source: OnceLock::new(),
+            saved_list: OnceLock::new(),
             now: Box::new(now),
             changed: watch::channel(()).0,
             writer: StoreWriter::start(disk),
@@ -230,19 +297,71 @@ impl CatalogTrustReader {
             self.source.set(Arc::new(source)).is_ok(),
             "catalog trust source already set"
         );
+        let mut state = self.state.lock().unwrap();
+        let revision = state.next_ticket((self.now)()).generation;
+        let mut next = state.saved.clone();
+        next.process_open = true;
+        state.open_revision = Some(revision);
+        state.save(revision, next, &self.writer);
     }
 
-    fn begin(self: &Arc<Self>) -> Ticket {
+    /// Set how to read the id of the installed list, which is also the one saved on disk. A
+    /// verified record that permits it ends the requirement left by an unclean shutdown.
+    pub(crate) fn follow_saved_list(
+        &self,
+        id: impl Fn() -> Option<Option<String>> + Send + Sync + 'static,
+    ) {
+        assert!(
+            self.saved_list.set(Box::new(id)).is_ok(),
+            "catalog trust already follows a saved list"
+        );
+    }
+
+    fn saved_list(&self) -> Option<&SavedListId> {
+        self.saved_list.get().map(|id| id.as_ref())
+    }
+
+    /// A list was just installed and saved. Judge it by the record in force if verification is
+    /// still required, reading that record again when the last result has expired.
+    pub(crate) fn saved_list_replaced(self: &Arc<Self>) {
+        {
+            let mut state = self.state.lock().unwrap();
+            if !state.saved.verification_required {
+                return;
+            }
+            let now = (self.now)();
+            let permitted = state.recent.as_ref().is_some_and(|(ticket, observation)| {
+                now < ticket.started_at + CHECK_WINDOW
+                    && matches!(observation, TrustObservation::Record(record)
+                        if permits_saved_list(record, self.saved_list()))
+            });
+            if permitted {
+                let mut next = state.saved.clone();
+                next.verification_required = false;
+                let revision = state.next_ticket(now).generation;
+                state.save(revision, next, &self.writer);
+                return;
+            }
+        }
+        self.begin();
+    }
+
+    /// The ticket of the read that answers a check now, starting one if needed. `None` once the
+    /// shutdown has begun.
+    fn begin(self: &Arc<Self>) -> Option<Ticket> {
         let mut state = self.state.lock().unwrap();
+        if state.closing {
+            return None;
+        }
         let now = (self.now)();
         if let Some((ticket, _)) = &state.recent {
             if now < ticket.started_at + CHECK_WINDOW {
-                return *ticket;
+                return Some(*ticket);
             }
         }
         if let Some(ticket) = state.flight {
             if now < ticket.started_at + CHECK_WINDOW {
-                return ticket;
+                return Some(ticket);
             }
         }
         let ticket = state.next_ticket(now);
@@ -262,7 +381,7 @@ impl CatalogTrustReader {
                 reader.finish(ticket, observation);
             }
         });
-        ticket
+        Some(ticket)
     }
 
     fn finish(&self, ticket: Ticket, observation: Option<TrustObservation>) {
@@ -273,7 +392,7 @@ impl CatalogTrustReader {
         state.flight = None;
         if (self.now)() < ticket.started_at + CHECK_WINDOW {
             if let Some(observation) = observation {
-                state.observe(ticket, observation, &self.writer);
+                state.observe(ticket, observation, &self.writer, self.saved_list());
             }
         }
         self.changed.send_replace(());
@@ -283,8 +402,36 @@ impl CatalogTrustReader {
     pub(crate) fn note_withdrawal(&self) {
         let mut state = self.state.lock().unwrap();
         let ticket = state.next_ticket((self.now)());
-        state.observe(ticket, TrustObservation::WithdrawalRefusal, &self.writer);
+        let refusal = TrustObservation::WithdrawalRefusal;
+        state.observe(ticket, refusal, &self.writer, self.saved_list());
         self.changed.send_replace(());
+    }
+
+    /// Wait until this process is durably marked open. Without that, a crash could lose a
+    /// withdrawal that only this process saw, so there is no decision at all.
+    async fn wait_until_open(&self, deadline: Instant) -> bool {
+        let mut changes = self.changed.subscribe();
+        let mut saves = self.writer.completions();
+        loop {
+            {
+                let state = self.state.lock().unwrap();
+                if state.closing {
+                    return false;
+                }
+                let durable = self.writer.durable_revision();
+                if state.open_revision.is_some_and(|open| open <= durable) {
+                    return true;
+                }
+            }
+            if (self.now)() >= deadline {
+                return false;
+            }
+            tokio::select! {
+                _ = changes.changed() => {},
+                _ = saves.changed() => {},
+                () = sleep_until(deadline) => {},
+            }
+        }
     }
 
     /// Share a source read, then wait for a withdrawal or its replacement to become durable.
@@ -292,11 +439,29 @@ impl CatalogTrustReader {
     pub(crate) async fn check(self: &Arc<Self>) -> TrustCheck {
         let mut changes = self.changed.subscribe();
         let mut saves = self.writer.completions();
-        let ticket = self.begin();
-        let deadline = (self.now)() + SAVE_BUDGET;
+        let started_at = (self.now)();
+        let deadline = started_at + SAVE_BUDGET;
+        // No observation has generation 0, so this result never counts as current.
+        let refused = TrustCheck {
+            decision: TrustDecision::Unreadable,
+            answered: false,
+            ticket: Ticket {
+                generation: 0,
+                started_at,
+            },
+        };
+        if !self.wait_until_open(deadline).await {
+            return refused;
+        }
+        let Some(ticket) = self.begin() else {
+            return refused;
+        };
         loop {
             let until = {
                 let state = self.state.lock().unwrap();
+                if state.closing {
+                    return refused;
+                }
                 let now = (self.now)();
                 let durable = self.writer.durable_revision();
                 if let Some((latest, observation)) = &state.recent {
@@ -341,11 +506,112 @@ impl CatalogTrustReader {
     /// No waiting: permission must still come from the newest unexpired observation.
     pub(crate) fn is_current(&self, check: &TrustCheck) -> bool {
         let state = self.state.lock().unwrap();
-        state.recent.as_ref().is_some_and(|(ticket, observation)| {
-            *ticket == check.ticket
-                && (self.now)() < ticket.started_at + CHECK_WINDOW
-                && state.decide(observation, self.writer.durable_revision()) == check.decision
-        })
+        !state.closing
+            && state.recent.as_ref().is_some_and(|(ticket, observation)| {
+                *ticket == check.ticket
+                    && (self.now)() < ticket.started_at + CHECK_WINDOW
+                    && state.decide(observation, self.writer.durable_revision()) == check.decision
+            })
+    }
+
+    /// Run work that may learn of a withdrawal, such as a catalog read. The shutdown stops the
+    /// work, and does not record a clean stop until it has ended. `None` means that it was
+    /// stopped or never began.
+    pub(crate) async fn while_open<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        let mut changes = self.changed.subscribe();
+        let _active = ActiveRead::start(self)?;
+        let closing = async {
+            loop {
+                let closing = self.state.lock().unwrap().closing;
+                if closing || changes.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = closing => None,
+            done = work => Some(done),
+        }
+    }
+
+    /// Record a clean shutdown, so that the next start needs no verified record. Call this once
+    /// `registry` has stopped: a stop that left sessions unsealed is not a clean one.
+    ///
+    /// Returns whether the stop was recorded. Otherwise the process stays marked open, as after
+    /// a crash.
+    pub async fn close_after(&self, registry: &LineageRegistry) -> bool {
+        let admission_closed = registry
+            .shutdown_report()
+            .is_some_and(|report| report.complete);
+        let closed = admission_closed && self.close().await;
+        if !closed {
+            tracing::warn!(target: "catalog", admission_closed,
+                "catalog trust did not stop cleanly; the next start needs a verified model list");
+        }
+        closed
+    }
+
+    /// Stop every trust read, then clear the process-open marker if everything observed is
+    /// durable and no write is still running. A file call that an earlier check abandoned is
+    /// not waited for, because nothing takes its result.
+    pub(crate) async fn close(&self) -> bool {
+        let mut changes = self.changed.subscribe();
+        let mut saves = self.writer.completions();
+        let mut writes = self.writer.running();
+        let deadline = Instant::now() + SAVE_BUDGET;
+        self.state.lock().unwrap().closing = true;
+        self.changed.send_replace(());
+        let cleared = loop {
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.open_revision.is_none() {
+                    // This process never marked itself open, so there is nothing to clear.
+                    return true;
+                }
+                if state.flight.is_none()
+                    && state.active_reads == 0
+                    && state.save_revision <= self.writer.durable_revision()
+                    && *writes.borrow_and_update() == 0
+                {
+                    let mut next = state.saved.clone();
+                    next.process_open = false;
+                    let revision = state.next_ticket((self.now)()).generation;
+                    state.save(revision, next, &self.writer);
+                    break revision;
+                }
+            }
+            tokio::select! {
+                _ = changes.changed() => {},
+                _ = saves.changed() => {},
+                _ = writes.changed() => {},
+                () = sleep_until(deadline) => return false,
+            }
+        };
+        timeout_at(deadline, saves.wait_for(|durable| *durable >= cleared))
+            .await
+            .is_ok_and(|saved| saved.is_ok())
+    }
+}
+
+/// Counts one piece of work under [`CatalogTrustReader::while_open`], also when it is dropped.
+struct ActiveRead<'a>(&'a CatalogTrustReader);
+
+impl<'a> ActiveRead<'a> {
+    fn start(reader: &'a CatalogTrustReader) -> Option<Self> {
+        let mut state = reader.state.lock().unwrap();
+        if state.closing {
+            return None;
+        }
+        state.active_reads += 1;
+        Some(Self(reader))
+    }
+}
+
+impl Drop for ActiveRead<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().active_reads -= 1;
+        self.0.changed.send_replace(());
     }
 }
 

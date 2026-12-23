@@ -715,6 +715,7 @@ async fn unknown_liveness_cannot_mint_or_use_run_grants() {
                 request: "{}".into(),
                 args_digest: "digest".into(),
                 frozen_row: "{}".into(),
+                trust_id: None,
                 dedup_key: key.clone(),
                 admitted_at_ms: now(),
             },
@@ -768,6 +769,7 @@ async fn revoke_restart_changes_the_next_card_key_and_leaves_held_calls_waiting(
             request: "{}".into(),
             args_digest: "digest".into(),
             frozen_row: "{}".into(),
+            trust_id: None,
             dedup_key: "pending-card".into(),
             admitted_at_ms: at,
         };
@@ -834,6 +836,7 @@ async fn revoke_restart_changes_the_next_card_key_and_leaves_held_calls_waiting(
                 request: "{}".into(),
                 args_digest: "next-digest".into(),
                 frozen_row: "{}".into(),
+                trust_id: None,
                 dedup_key: new_key.clone(),
                 admitted_at_ms: now(),
             },

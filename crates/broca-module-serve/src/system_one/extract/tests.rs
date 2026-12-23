@@ -19,11 +19,19 @@ mod tool;
 
 const RATE: i64 = 110_000_000;
 
-struct Rows(Mutex<HashMap<String, ModelBatchRow>>);
+/// The rows of a model list, and the list's trust id.
+struct Rows(Mutex<HashMap<String, ModelBatchRow>>, Mutex<Option<String>>);
 
 impl BatchCatalog for Rows {
     fn row(&self, catalog_id: &str) -> Option<ModelBatchRow> {
         self.0.lock().unwrap().get(catalog_id).cloned()
+    }
+
+    fn listed(&self, catalog_id: &str) -> Option<ListedRow> {
+        Some(ListedRow {
+            row: self.row(catalog_id)?,
+            trust_id: self.1.lock().unwrap().clone(),
+        })
     }
 }
 
@@ -66,10 +74,8 @@ impl Rig {
             config.attempt_timeout,
         )
         .unwrap();
-        let rows = Arc::new(Rows(Mutex::new(HashMap::from([(
-            CLAIRIC.into(),
-            row(Some("extraction".into())),
-        )]))));
+        let rows = HashMap::from([(CLAIRIC.into(), row(Some("extraction".into())))]);
+        let rows = Arc::new(Rows(Mutex::new(rows), Mutex::new(None)));
         let export = Arc::new(SqliteStore::open_in_memory().unwrap());
         let billing =
             crate::system_one::test_sign_in::Billing::metered(&[workers_ai_tests::VAULTED_ROW]);
@@ -658,6 +664,7 @@ async fn extract_resend_recovers_a_batch_held_past_startup() {
                 identity: &identity,
                 body_digest: &classify::sha256_hex(&identity),
                 frozen_row: &RATE.to_string(),
+                trust_id: None,
                 scope: &rig.scope,
                 ceiling_nanos: None,
                 owner: "previous-extractor",
@@ -722,6 +729,7 @@ async fn runtime_admission_vectors_apply_to_held_batches_and_provider_refusals()
                         identity: "{}",
                         body_digest: "held",
                         frozen_row: "null",
+                        trust_id: None,
                         scope: &rig.scope,
                         ceiling_nanos: None,
                         owner: "another-process",
@@ -778,4 +786,71 @@ async fn runtime_admission_vectors_apply_to_held_batches_and_provider_refusals()
         .unwrap()
         .facts
         .is_empty());
+}
+
+/// Extraction stores the id of the list its rate came from, and a later list changes neither.
+#[tokio::test]
+async fn an_extraction_keeps_the_id_of_the_list_that_priced_it() {
+    const FIRST: &str = "b5c5d3e41310b47d2bf2e7e3663c8c4f";
+    for trust_id in [None, Some(FIRST)] {
+        let root = broca_test_support::scratch_root().join(format!(
+            "extract-trust-id-{}-{}",
+            trust_id.is_some(),
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let floor = root.join(broca_records::FEATURE_FLOOR_FILENAME);
+        let open = || {
+            SystemOneStore::open(root.join("system-one.db"))
+                .unwrap()
+                .with_feature_floor(&floor)
+        };
+        let params = json!({
+            "batch_id": "listed", "model": CLAIRIC, "fields": {"total": {"type": "number"}},
+            "items": [{"state": "x"}]
+        })
+        .to_string();
+        let row_of = |rig: &Rig| {
+            let store = &rig.extractor().service.store;
+            store.lookup(STORE_ROLE, "listed").unwrap().unwrap()
+        };
+
+        let rig = Rig::with_store(open()).await;
+        *rig.rows.1.lock().unwrap() = trust_id.map(str::to_owned);
+        rig.cloudflare.script(
+            "x",
+            vec![Answer::Error {
+                status: 500,
+                code: None,
+                retry_after_s: None,
+            }],
+        );
+        rig.run(&params).await.unwrap();
+        let live = row_of(&rig);
+        assert_eq!(live.trust_id.as_deref(), trust_id);
+        assert_eq!(live.frozen_row, RATE.to_string());
+        assert_eq!(
+            broca_records::read_floor(&floor)
+                .unwrap()
+                .contains(broca_records::floor::CATALOG_TRUST_FEATURE),
+            trust_id.is_some()
+        );
+        drop(rig);
+
+        // After a restart under another list, the item that was never answered is asked again.
+        let rig = Rig::with_store(open()).await;
+        *rig.rows.1.lock().unwrap() = Some("c6d6e4f52421c58e3c03f8f4774d9d50".into());
+        let mut dearer = row(Some("extraction".into()));
+        dearer.input_rate_nanos = Some(RATE * 2);
+        rig.rows.0.lock().unwrap().insert(CLAIRIC.into(), dearer);
+        assert_eq!(row_of(&rig), live);
+        rig.script_ok("x", r#"{"total":{"type":"number","value":2}}"#, "");
+        rig.run(&params).await.unwrap();
+        assert_eq!(rig.cloudflare.calls("x"), 1);
+        let resumed = row_of(&rig);
+        assert_eq!(resumed.trust_id.as_deref(), trust_id);
+        assert_eq!(resumed.frozen_row, live.frozen_row);
+        drop(rig);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
