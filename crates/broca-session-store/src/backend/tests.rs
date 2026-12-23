@@ -67,7 +67,7 @@ fn cold_log_reads_need_no_write_access_and_do_not_block_later_writes() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Every open of a session makes a backend of its own (`StoreRuntime::backend`), so what one
+/// Every open of a session makes a backend of its own (`StoreRuntime::backend`), so the locks one
 /// chat's backend holds over its disk work can't keep another chat waiting.
 #[test]
 fn a_backend_busy_with_one_chat_does_not_hold_up_another_backend_of_the_root() {
@@ -79,7 +79,6 @@ fn a_backend_busy_with_one_chat_does_not_hold_up_another_backend_of_the_root() {
         busy.write_head(&s, b"head", None, 1).await.unwrap();
         busy.create_log(&s, &log, 1).await.unwrap();
     });
-    let _dirs = busy.durable_dirs.lock().unwrap();
     let _fences = busy.fences.lock().unwrap();
     busy.with_log(&s, &log, |_| {
         assert!(busy.open_logs.try_lock().is_err());
@@ -451,17 +450,64 @@ mod namespace_barriers {
             object.is_empty(),
             "unexpected object directory syncs: {object:?}"
         );
+        // Nor does another backend of the process, such as the chat's next open.
+        assert_eq!(cold_head, [versions_dir(&root), backend.head_dir(&addr)]);
+    }
+
+    /// The chats of a root share its folders. A second chat's names need the sync of the two
+    /// folders that got a new name, and of nothing above them.
+    #[test]
+    fn a_second_chat_syncs_only_the_folders_its_names_are_new_in() {
+        use crate::codec::Id128;
+
+        let root = root();
+        let open = |s: &SessionAddr| {
+            let backend = LocalBackend::new(&root);
+            let calls = synced_directories(&root, || {
+                block_on(async {
+                    backend.write_head(s, b"head", None, 1).await.unwrap();
+                    backend.create_log(s, &Id128([1; 16]), 1).await.unwrap();
+                });
+            });
+            (backend, calls)
+        };
+        let (_, first) = open(&addr());
+        let other = SessionAddr("fedcba9876543210".into());
+        let (backend, second) = open(&other);
+        let state_root = root.parent().unwrap().to_owned();
+        assert!(first.contains(&root) && first.contains(&state_root));
+        let heads = backend.head_dir(&other);
         assert_eq!(
-            cold_head,
+            second,
             [
-                backend.head_dir(&addr),
+                heads.clone(),
                 root.join("heads"),
-                root.clone(),
-                root.parent().unwrap().to_owned(),
-                versions_dir(&root),
-                backend.head_dir(&addr),
+                heads.join("v"),
+                heads,
+                root.join("logs"),
+                backend.log_dir(&other),
             ]
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A folder that someone else removed and made again under the same name has a new name to
+    /// make durable, though this process synced the first one.
+    #[test]
+    fn a_folder_made_anew_outside_this_process_is_synced_again() {
+        let root = root();
+        let backend = LocalBackend::new(&root);
+        block_on(backend.write_head(&addr(), b"head", None, 1)).unwrap();
+        let heads = root.join("heads");
+        // Kept, so that the new folder can't get the old one's inode.
+        let kept = root.join("kept");
+        std::fs::rename(&heads, &kept).unwrap();
+        std::fs::create_dir(&heads).unwrap();
+        let calls = synced_directories(&root, || {
+            block_on(LocalBackend::new(&root).write_head(&addr(), b"head", None, 1)).unwrap();
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(calls.contains(&heads) && calls.contains(&root), "{calls:?}");
     }
 
     #[test]

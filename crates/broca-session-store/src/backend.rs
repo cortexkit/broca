@@ -17,7 +17,7 @@
 //! `setup`). It isn't fenced: a part is named by its content, so two writers storing the same
 //! name store the same bytes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
@@ -861,9 +861,6 @@ pub struct LocalBackend {
     feature_floor: Option<PathBuf>,
     fences: Mutex<HashMap<SessionAddr, Version>>,
     open_logs: Mutex<HashMap<(SessionAddr, Id128), OpenLog>>,
-    /// Directory names whose parent barriers have completed in this backend. A new writer
-    /// does not assume the previous one finished those barriers.
-    durable_dirs: Mutex<HashSet<PathBuf>>,
     /// Counts of actual file reads, for tests: reads of a log, and reads of only a log's
     /// checkpoint frame (see [`crate::log::reads_checkpoint_frame_only`]).
     #[cfg(feature = "fs-override")]
@@ -916,7 +913,6 @@ impl LocalBackend {
             feature_floor,
             fences: Mutex::new(HashMap::new()),
             open_logs: Mutex::new(HashMap::new()),
-            durable_dirs: Mutex::new(HashSet::new()),
             #[cfg(feature = "fs-override")]
             log_reads: None,
             #[cfg(feature = "fs-override")]
@@ -980,10 +976,6 @@ impl LocalBackend {
 
     fn open_logs(&self) -> MutexGuard<'_, HashMap<(SessionAddr, Id128), OpenLog>> {
         step(Step::LogLock, || self.open_logs.lock().unwrap())
-    }
-
-    fn durable_dirs(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
-        step(Step::FolderLock, || self.durable_dirs.lock().unwrap())
     }
 
     fn head_dir(&self, s: &SessionAddr) -> PathBuf {
@@ -1135,7 +1127,7 @@ impl LocalBackend {
     /// deletion mark, so a crash part way leaves it to be found again.
     fn remove_session_folders(&self, s: &SessionAddr) -> Result<(), BackendError> {
         for dir in [self.log_dir(s), self.object_dir(s), self.head_dir(s)] {
-            match self.remove_cached_subtree(&dir) {
+            match folders::remove(&dir) {
                 Ok(()) => {
                     if let Some(parent) = dir.parent() {
                         sync_dir(parent)?;
@@ -1375,60 +1367,8 @@ impl LocalBackend {
         self.create_dirs_durably(&[dir])
     }
 
-    /// Create every directory before syncing their parents, so siblings share a barrier.
     fn create_dirs_durably(&self, dirs: &[&Path]) -> io::Result<()> {
-        let mut durable = self.durable_dirs();
-        let mut parents = Vec::new();
-        let mut entries = Vec::new();
-        for &dir in dirs {
-            debug_assert!(dir.starts_with(&self.root));
-            if durable.contains(dir) {
-                continue;
-            }
-            let existing = step(Step::Lookup, || {
-                dir.ancestors()
-                    .find(|path| path.as_os_str().is_empty() || path.exists())
-            });
-            // Include the store root's name and any ancestors created above it.
-            let mut stop = match (self.root.parent(), existing) {
-                (Some(parent), Some(existing)) if parent.starts_with(existing) => Some(existing),
-                (parent, _) => parent,
-            };
-            if existing != Some(dir) {
-                step(Step::Mkdir, || broca_owner_only::create_dir_all(dir))?;
-                #[cfg(test)]
-                crate::session::after_creation_path_io("mkdir", dir);
-                // The known ancestor's own name is durable, but not the new child inside it.
-                if let Some(known) = dir.ancestors().skip(1).find(|path| durable.contains(*path)) {
-                    stop = Some(known);
-                }
-            }
-            for parent in dir.ancestors().skip(1) {
-                if !parents.contains(&parent) {
-                    parents.push(parent);
-                }
-                if Some(parent) == stop {
-                    break;
-                }
-            }
-            // A directory sync covers its children's names, not its own name.
-            entries.extend(
-                dir.ancestors()
-                    .take_while(|path| Some(*path) != stop && path.starts_with(&self.root)),
-            );
-        }
-        for parent in parents {
-            sync_dir(parent)?;
-        }
-        durable.extend(entries.into_iter().map(Path::to_owned));
-        Ok(())
-    }
-
-    fn remove_cached_subtree(&self, dir: &Path) -> io::Result<()> {
-        let mut durable = self.durable_dirs();
-        // Even a failed recursive removal may already have removed some children.
-        durable.retain(|path| !path.starts_with(dir));
-        step(Step::Remove, || std::fs::remove_dir_all(dir))
+        folders::create_durably(&self.root, dirs)
     }
 }
 
@@ -1933,7 +1873,7 @@ impl SessionBackend for LocalBackend {
         at: Version,
     ) -> Result<(), BackendError> {
         self.fence(s, at)?;
-        match self.remove_cached_subtree(&self.object_dir(s).join(hex(&change.0))) {
+        match folders::remove(&self.object_dir(s).join(hex(&change.0))) {
             Ok(()) => sync_dir(&self.object_dir(s))?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -2015,4 +1955,5 @@ impl SessionBackend for LocalBackend {
 #[cfg(test)]
 mod tests;
 
+mod folders;
 pub mod unpublished;
