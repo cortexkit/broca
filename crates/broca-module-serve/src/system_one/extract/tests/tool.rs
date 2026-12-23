@@ -571,6 +571,7 @@ async fn an_extraction_tool_call_keeps_the_id_of_the_list_that_priced_it() {
             let admission = extractor.admit_tool(&params, recorded).unwrap();
             assert_eq!(admission.trust_id.as_deref(), expected);
         }
+        drop((extractor, service, rig));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
