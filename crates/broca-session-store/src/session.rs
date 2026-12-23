@@ -1246,6 +1246,14 @@ impl<B: SessionBackend> Session<B> {
             self.require_record_feature(broca_records::floor::PERSISTENT_REASONING_FEATURE)
                 .await?;
         }
+        // A build that can't read the freeze would run what the freeze holds back.
+        if records
+            .iter()
+            .any(|record| matches!(record, Record::HarnessFrozen(_)))
+        {
+            self.require_record_feature(broca_records::floor::HARNESS_FREEZE_FEATURE)
+                .await?;
+        }
         let timing = crate::metrics::Phase::Append
             .start()
             .with_session(|| Some(self.addr.0.clone()));

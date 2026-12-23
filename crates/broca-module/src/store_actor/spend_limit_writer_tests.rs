@@ -1053,9 +1053,9 @@ async fn paused_after(
     fixture
 }
 
-/// The stored bytes `backend` has read so far, from sealed history and the open log.
-fn stored_bytes_read(backend: &MemoryBackend) -> usize {
-    backend.object_bytes_read() + backend.log_bytes_read()
+/// The stored bytes `backend` has read so far, from sealed history and from the open log.
+fn stored_bytes_read(backend: &MemoryBackend) -> [usize; 2] {
+    [backend.object_bytes_read(), backend.log_bytes_read()]
 }
 
 /// A run can wait at a spending limit for as long as the limit's period lasts, and its actor
@@ -1097,7 +1097,8 @@ async fn spend_limit_check_of_a_waiting_run_reads_nothing_stored() {
             assert_eq!(fixture.executor.rechecks.load(Ordering::SeqCst), 1);
             let before = stored_bytes_read(fixture.backend);
             fixture.tick(START + 60_000).await;
-            let bytes = stored_bytes_read(fixture.backend) - before;
+            let after = stored_bytes_read(fixture.backend);
+            let bytes = [after[0] - before[0], after[1] - before[1]];
             read.push((lane as u8, sealed, records, bytes));
             assert_eq!(fixture.executor.rechecks.load(Ordering::SeqCst), 2);
             assert_eq!(*fixture.executor.recheck_waited.lock().unwrap(), Some(true));
@@ -1106,8 +1107,8 @@ async fn spend_limit_check_of_a_waiting_run_reads_nothing_stored() {
         }
     }
     assert!(
-        read.iter().all(|(_, _, _, bytes)| *bytes == 0),
-        "stored bytes read by one check, by (lane, sealed, records): {read:?}"
+        read.iter().all(|(_, _, _, bytes)| *bytes == [0, 0]),
+        "[sealed, log] bytes read by one check, by (lane, sealed, records): {read:?}"
     );
 }
 
@@ -1127,13 +1128,14 @@ async fn account_pauses_of_a_long_run_are_found_without_reading_the_run() {
                     _ => fixture.actor.current_sign_in().await,
                 };
                 assert!(pause.unwrap().is_some());
-                let bytes = stored_bytes_read(fixture.backend) - before;
+                let after = stored_bytes_read(fixture.backend);
+                let bytes = [after[0] - before[0], after[1] - before[1]];
                 read.push((lane as u8, sealed, records, bytes));
                 let _ = std::fs::remove_dir_all(&fixture.root);
             }
         }
     }
-    println!("stored bytes read, by (lane, sealed, records): {read:?}");
+    println!("[sealed, log] bytes read, by (lane, sealed, records): {read:?}");
     for (lane, sealed, _, bytes) in &read {
         let bound = if *lane == Lane::AccountLimit as u8 && *sealed {
             32 * 1024
@@ -1141,8 +1143,8 @@ async fn account_pauses_of_a_long_run_are_found_without_reading_the_run() {
             0
         };
         assert!(
-            *bytes <= bound,
-            "stored bytes read, by (lane, sealed, records): {read:?}"
+            bytes[0] + bytes[1] <= bound,
+            "[sealed, log] bytes read, by (lane, sealed, records): {read:?}"
         );
     }
 }

@@ -115,7 +115,7 @@ async fn a_part_is_released_once_and_only_by_its_owner_after_the_session_was_lef
     foreign.part.store = "thalamus-harness".into();
     let error = rig
         .registry
-        .release_part(Some(&owner()), &foreign)
+        .release_part(Some(&owner()), &SendScope::Internal, &foreign)
         .await
         .unwrap_err();
     assert_eq!(
@@ -196,6 +196,25 @@ async fn a_part_stays_while_a_session_here_names_it() {
         Some(Vec::new())
     );
     assert!(!rig.stored(&first) && rig.mark(&first).is_none());
+}
+
+/// Between the request's checks and the deletion another session may have taken the address. The
+/// deletion looks again under the lease, and leaves any but the one that was named alone.
+#[tokio::test]
+async fn a_deletion_leaves_another_incarnation_alone() {
+    let rig = Rig::new("part-other-incarnation", Duration::from_secs(600)).await;
+    let key = rig.key("chat");
+    let part = left_chat(&rig, &key).await;
+    let before = rig.files();
+    let delete = async |incarnation: &str| {
+        rig.service
+            .delete_left_session(&rig.runtime, &key, incarnation, DEADLINE_MS)
+            .await
+    };
+    assert!(delete(&"0".repeat(32)).await.is_err());
+    assert_eq!(rig.files(), before);
+    delete(&part.incarnation).await.unwrap();
+    assert!(!rig.stored(&key));
 }
 
 /// A session that was left itself still names its earlier parts while its files are here.

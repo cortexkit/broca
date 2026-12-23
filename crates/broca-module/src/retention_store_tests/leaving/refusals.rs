@@ -328,3 +328,71 @@ async fn an_unreadable_mark_refuses_the_session_instead_of_letting_it_run() {
     assert!(rig.release(&key).await.is_err());
     assert_eq!(rig.files(), before);
 }
+
+/// Whether the mark is this session's is decided by its head. While that can't be read, the
+/// session is still taken for the one that was left.
+#[tokio::test]
+async fn a_left_session_whose_head_is_unreadable_stays_left() {
+    let rig = Rig::new("left-damaged-head", Duration::from_secs(600)).await;
+    let key = rig.key("chat");
+    seed_chat(&rig, &key, &[freeze()]).await;
+    rig.leave(&key).await.unwrap();
+    let head =
+        broca_records::session_storage::session_storage_head(&rig.root, CLASS, &addr(&key).0);
+    std::fs::write(&head, b"not a head").unwrap();
+    let before = rig.files();
+    for write in [false, true] {
+        assert!(matches!(
+            rig.registry.check_move(&key, write),
+            Err(OpenError::SessionLeft)
+        ));
+    }
+    assert!(matches!(
+        rig.registry.actor_for(&key).await,
+        Err(OpenError::SessionLeft)
+    ));
+    assert_eq!(rig.files(), before);
+}
+
+/// Once the session was left, its move can't be given up and it can't be frozen again, whatever
+/// move asks and also after a restart. Whether it was left is told only to its owner.
+#[tokio::test]
+async fn a_left_session_is_neither_frozen_again_nor_released_from_its_freeze() {
+    use crate::harness_move::{AbortRequest, MoveCaller, MoveRefusal, MoveRequest};
+    use cortexkit_role_llm_runner::sealed::FreezeRequest;
+    let rig = Rig::new("left-freeze", Duration::from_secs(600)).await;
+    let key = rig.key("chat");
+    seed_chat(&rig, &key, &[freeze()]).await;
+    // An actor that is open when the session is left closes.
+    rig.registry.actor_for(&key).await.unwrap();
+    rig.leave(&key).await.unwrap();
+    let before = rig.files();
+    for rig in [&rig, &rig.restarted().await] {
+        for (principal, refusal) in [
+            (Some(owner()), MoveRefusal::Left),
+            (Some(module("somebody-else")), MoveRefusal::NotPermitted),
+            (None, MoveRefusal::NotPermitted),
+        ] {
+            for (move_id, request_key) in [(MOVE, "freeze-one"), (MOVE, "k"), ("move-two", "k")] {
+                let abort = AbortRequest {
+                    move_id: move_id.into(),
+                    request_key: request_key.into(),
+                };
+                for request in [
+                    MoveRequest::Freeze(FreezeRequest::new(move_id, request_key)),
+                    MoveRequest::Abort(abort),
+                ] {
+                    let caller = MoveCaller {
+                        principal: principal.clone(),
+                        scope: SendScope::Internal,
+                    };
+                    assert_eq!(
+                        rig.registry.route_harness_move(&key, caller, request).await,
+                        Err(refusal.clone())
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(rig.files(), before);
+}

@@ -234,3 +234,50 @@ async fn a_view_that_needs_no_sealed_history_never_overtakes_one_that_waits_for_
         );
     }
 }
+
+/// A freeze that comes while a view's check still reads the sealed history waits for that view: the
+/// chat isn't idle before the provider has its answer and the view applies.
+#[tokio::test]
+async fn harness_freeze_waits_for_a_view_whose_check_still_reads() {
+    use cortexkit_role_llm_runner::harness_move::Model;
+    use cortexkit_role_llm_runner::sealed::{
+        FreezeAnswer, FreezeDestination, FreezeRequest, FreezeSealedRequest,
+    };
+    let long = Long {
+        window: 100,
+        ..Long::new(1_500)
+    };
+    let (backend, parts, session) = chat(&long, Some("ck-mc")).await;
+    let edits = next_edits_in(&session, 20).await;
+    session.close().await.unwrap();
+    let gate = BuildGate::default();
+    let mut actor =
+        actor(reopen(backend).await, parts, None, None).with_summary_build_gate(gate.held());
+    let (reply, answer) = oneshot::channel();
+    let command = ApplyViewCommand {
+        view: to_raw_value(&View::seal(2, edits)).unwrap(),
+        caller: Some("ck-mc".into()),
+    };
+    actor.apply_view_or_wait(command, reply).await;
+
+    let mut request = FreezeRequest::new("move-one", "freeze-one");
+    let model = Model::new("openai".into(), "gpt".into());
+    let to = FreezeDestination::new("opencode2", model);
+    request.sealed = Some(FreezeSealedRequest::new(to, None));
+    let waits = actor.freeze_for_move(request.clone()).await.unwrap();
+    assert_eq!(waits, FreezeAnswer::new(false, 0));
+
+    gate.open();
+    let build = crate::store_actor::apply_view::summary_built(&mut actor.summary_build);
+    let built = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, build)
+        .await
+        .unwrap();
+    actor.take_summary(built);
+    let (_, mailbox) = mpsc::unbounded_channel();
+    actor.retry_views(&mailbox.into()).await;
+    let outcome = answer.await.unwrap();
+    assert!(accepted(&outcome), "{outcome:?}");
+    assert!(actor.freeze_for_move(request).await.unwrap().idle);
+    let applied = actor.session.operations.view_applied.as_ref().unwrap();
+    assert_eq!(applied.view.version, 2);
+}

@@ -110,10 +110,11 @@ pub enum LineageCmd {
         entry: Box<crate::held_slots::HeldIntake>,
         reply: oneshot::Sender<Result<crate::held_slots::HeldIntakeDecision, String>>,
     },
-    #[cfg(test)]
-    HarnessTransitionForTest {
-        record: Box<broca_session_store::record::Record>,
-        reply: oneshot::Sender<Result<(), String>>,
+    /// Freeze the session for a move to another harness, or lift such a freeze.
+    HarnessMove {
+        caller: crate::harness_move::MoveCaller,
+        request: Box<crate::harness_move::MoveRequest>,
+        reply: oneshot::Sender<crate::harness_move::MoveOutcome>,
     },
     /// Start a run now (idle) or durably queue it (active). The submission payload stays
     /// boxed because it is much larger than the other command variants.

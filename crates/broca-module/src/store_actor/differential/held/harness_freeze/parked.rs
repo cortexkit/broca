@@ -82,7 +82,7 @@ async fn cut(from: &Side, name: &str, records: &[Record]) -> Side {
     side.key.session = name.into();
     let runtime = side.registry.store_runtime().unwrap();
     let mut session = Session::create(
-        LocalBackend::new(class.store_root(&side.dir)),
+        LocalBackend::for_state_root(class.store_root(&side.dir), &side.dir),
         SessionAddr(broca_core::session_addr(&side.key)),
         crate::store_open::triple(&side.key),
         runtime.deployment(),

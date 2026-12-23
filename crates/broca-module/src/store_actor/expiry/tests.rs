@@ -476,10 +476,11 @@ async fn a_calls_end_keeps_the_heads_time_and_the_deadline_together() {
     }
 }
 
-/// A chat frozen for a move to another harness has no deadline, whether its older retention
-/// seconds or its owner's release would end it. The thaw brings the same deadline back.
+/// A chat frozen for a move to another harness has no deadline from its older retention seconds,
+/// and the thaw brings the same deadline back. Its owner's release ends the frozen session: that
+/// is how the old session of a chat that moved as a copy goes.
 #[tokio::test]
-async fn harness_freeze_suspends_the_deadline_of_an_open_session() {
+async fn harness_freeze_suspends_the_deadline_of_an_open_session_until_its_release() {
     use broca_session_store::record::{HarnessFrozen, HarnessThawed};
     for released in [false, true] {
         let backend: &'static MemoryBackend = Box::leak(Box::default());
@@ -510,8 +511,13 @@ async fn harness_freeze_suspends_the_deadline_of_an_open_session() {
             .append(&[Record::HarnessFrozen(freeze)], true)
             .await
             .unwrap();
-        assert_eq!(timer.deadline(&session, false, Some(&clock)).await, None);
-        assert_eq!(timer.known(&session), Some(None));
+        let frozen = due.filter(|_| released);
+        assert_eq!(
+            timer.deadline(&session, false, Some(&clock)).await,
+            frozen,
+            "released: {released}"
+        );
+        assert_eq!(timer.known(&session), Some(frozen));
 
         let thaw = HarnessThawed {
             move_id: "move-one".into(),
