@@ -23,6 +23,11 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
+# On Apple silicon, sha2 uses the chip's own SHA-256 only with this feature: about six times as
+# fast. Every program links this crate, so asking here turns it on in all of them.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 
