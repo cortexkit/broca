@@ -34,6 +34,27 @@ pub struct Row {
     pub media: Vec<RowMedium>,
 }
 
+/// A stored row without the bytes of its files. Its message names each by digest, size and type.
+#[derive(Clone, Copy, Debug)]
+pub struct ClosedRow<'a> {
+    pub message: &'a Message,
+    pub facts: &'a EntryFacts,
+    /// The facts of the message's calls, if it makes any.
+    pub turn: Option<&'a TurnFacts>,
+}
+
+/// What a reader is served of a stored message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClosedMessage {
+    /// The message as `session.entries` serves it in full.
+    pub entry: Entry,
+    /// What `session.read` serves beside it when every display fact is asked for. Empty for a
+    /// message that isn't listed.
+    pub facts: Map<String, Value>,
+    /// Whether `session.read` lists the message.
+    pub listed: bool,
+}
+
 /// The bytes of a picture or file that a row's message names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowMedium {
@@ -45,6 +66,14 @@ pub struct RowMedium {
 }
 
 impl Row {
+    fn closed(&self) -> ClosedRow<'_> {
+        ClosedRow {
+            message: &self.message,
+            facts: &self.facts,
+            turn: self.turn.as_deref(),
+        }
+    }
+
     /// Add the row's records to `records` and its media to `media`, as an import of the session
     /// store takes them. Media that aren't in memory are fetched here, so a caller that turns
     /// one page of rows after the other into records holds one page's media at a time.
@@ -259,22 +288,61 @@ fn encode_row<'a>(
 
 /// Project a range beginning at a tool group's first row and ending at its last row or later.
 pub(crate) fn decode_page(rows: &[Row]) -> Result<Vec<NeutralMessage>, ConvertError> {
-    (0..rows.len()).map(|at| decode_row(rows, at)).collect()
+    let closed: Vec<_> = rows.iter().map(Row::closed).collect();
+    let messages = (0..rows.len()).map(|at| {
+        let read = decode_row(&closed, at)?;
+        let ordinal = read.message.entry.ordinal;
+        let media = read
+            .files
+            .into_iter()
+            .map(|file| file.medium(ordinal, rows));
+        Ok(NeutralMessage {
+            entry: read.message.entry,
+            tag_base: Some(rows[at].facts.tag_base),
+            facts: read.message.facts,
+            results: read.results,
+            results_inline: read.results_inline,
+            media: media.collect::<Result<_, _>>()?,
+            signatures: read.signatures,
+            listed: read.message.listed,
+        })
+    });
+    messages.collect()
 }
 
-fn decode_row(rows: &[Row], at: usize) -> Result<NeutralMessage, ConvertError> {
-    let row = &rows[at];
-    let facts = &row.facts;
+/// Read stored rows as a reader is served them, one message for each. `rows` must start at the
+/// first row of a tool turn and end at the last row of one. No file is fetched: a message shows
+/// of a file only what its row says.
+///
+/// The entry and the facts are those that [`crate::restore`] gives, which adds what a move needs.
+pub fn read_closed(rows: &[ClosedRow<'_>]) -> Result<Vec<ClosedMessage>, ConvertError> {
+    let messages = (0..rows.len()).map(|at| Ok(decode_row(rows, at)?.message));
+    messages.collect()
+}
+
+/// A decoded row.
+struct Decoded {
+    message: ClosedMessage,
+    results: Vec<ResultPlace>,
+    results_inline: bool,
+    signatures: Vec<PartSignature>,
+    /// The files of the message's parts and of its calls' results.
+    files: Vec<content::NamedFile>,
+}
+
+fn decode_row(rows: &[ClosedRow<'_>], at: usize) -> Result<Decoded, ConvertError> {
+    let row = rows[at];
+    let facts = row.facts;
     let ordinal = facts.ordinal;
     let role = match row.message.role {
         StoredRole::User | StoredRole::Tool => Role::User,
         StoredRole::Assistant => Role::Assistant,
         StoredRole::System => Role::System,
     };
-    let marks = Marks::read(ordinal, &row.message, row.turn.as_deref(), facts)?;
-    let numbers = numbers(ordinal, &row.message, facts)?;
+    let marks = Marks::read(ordinal, row.message, row.turn, facts)?;
+    let numbers = numbers(ordinal, row.message, facts)?;
     let mut parts = Vec::new();
-    let mut media = Vec::new();
+    let mut files = Vec::new();
     let mut places = Vec::new();
     let mut signed = Vec::new();
     let mut results_inline = false;
@@ -290,25 +358,29 @@ fn decode_row(rows: &[Row], at: usize) -> Result<NeutralMessage, ConvertError> {
                 let answer = match inline {
                     Some((index, ContentBlock::ToolResult(result))) => {
                         results_inline = true;
-                        Some(Answer { row, index, result })
+                        Some(Answer {
+                            at,
+                            row,
+                            index,
+                            result,
+                        })
                     }
                     _ => later_result(rows, at, call_id)?,
                 };
                 let mut tool = content::decode_call(ordinal, call)?
                     .with_provider_executed(marks.provider_executed(index));
                 if let Some(answer) = answer {
-                    let format = Marks::format_of(answer.row, answer.index)?;
+                    let format = Marks::format_of(&answer.row, answer.index)?;
                     let (answered, attachments) = content::decode_result(
                         ordinal,
                         &id,
                         tool,
                         answer.result,
-                        answer.index,
-                        &answer.row.media,
+                        (answer.at, answer.index),
                         format,
                     )?;
-                    tool = answered.with_delivered(facts::delivered(row, index, &answer));
-                    media.extend(attachments);
+                    tool = answered.with_delivered(facts::delivered(&row, index, &answer));
+                    files.extend(attachments);
                 }
                 PartBody::Tool(tool)
             }
@@ -328,9 +400,7 @@ fn decode_row(rows: &[Row], at: usize) -> Result<NeutralMessage, ConvertError> {
                 continue;
             }
             ContentBlock::Media(reference) => {
-                media.push(content::decode_medium(
-                    ordinal, &id, index, None, reference, &row.media,
-                )?);
+                files.push(content::NamedFile::new(&id, (at, index), None, reference));
                 let mut file = content::project_file(reference);
                 file.name = marks.file_name(index).map(str::to_owned);
                 PartBody::File(file)
@@ -341,7 +411,7 @@ fn decode_row(rows: &[Row], at: usize) -> Result<NeutralMessage, ConvertError> {
                 content::decode_part(ordinal, block, words.map(|words| words.text.as_str()))?
             }
         };
-        let signature = of_block(&row.message, block).map_err(|why| unsupported(ordinal, why))?;
+        let signature = of_block(row.message, block).map_err(|why| unsupported(ordinal, why))?;
         if let Some(signature) = signature {
             signed.push(PartSignature {
                 part: id.clone(),
@@ -363,21 +433,24 @@ fn decode_row(rows: &[Row], at: usize) -> Result<NeutralMessage, ConvertError> {
     let mut served = Map::new();
     facts::decode(&mut entry, &mut served, rows, at, &marks)?;
     entry.digest = entry_digest(entry.role.clone(), entry.notice.as_ref(), &entry.parts);
-    Ok(NeutralMessage {
-        entry,
-        tag_base: Some(facts.tag_base),
-        facts: served,
+    Ok(Decoded {
+        message: ClosedMessage {
+            entry,
+            facts: served,
+            listed: marks.listed(),
+        },
         results: places,
         results_inline,
-        media,
         signatures: signed,
-        listed: marks.listed(),
+        files,
     })
 }
 
 /// A call's result and where it stands.
 struct Answer<'a> {
-    row: &'a Row,
+    /// The row's position in the page.
+    at: usize,
+    row: ClosedRow<'a>,
     index: usize,
     result: &'a ToolResult,
 }
@@ -391,18 +464,25 @@ pub fn carries_results(message: &Message) -> bool {
 
 /// The result of row `at`'s call among the rows that answer it, which follow it directly.
 fn later_result<'a>(
-    rows: &'a [Row],
+    rows: &[ClosedRow<'a>],
     at: usize,
     call_id: &str,
 ) -> Result<Option<Answer<'a>>, ConvertError> {
-    let mut found = rows[at + 1..]
+    let mut found = rows
         .iter()
-        .take_while(|row| carries_results(&row.message))
-        .flat_map(|row| {
+        .enumerate()
+        .skip(at + 1)
+        .take_while(|(_, row)| carries_results(row.message))
+        .flat_map(|(at, row)| {
             let blocks = row.message.content.iter().enumerate();
             blocks.filter_map(move |(index, block)| match block {
                 ContentBlock::ToolResult(result) if result.tool_call_id.0 == call_id => {
-                    Some(Answer { row, index, result })
+                    Some(Answer {
+                        at,
+                        row: *row,
+                        index,
+                        result,
+                    })
                 }
                 _ => None,
             })
@@ -418,9 +498,9 @@ fn later_result<'a>(
 }
 
 /// The message whose calls row `at` answers, or the row itself when it answers none.
-fn caller(rows: &[Row], at: usize) -> Option<&Row> {
+fn caller<'a>(rows: &[ClosedRow<'a>], at: usize) -> Option<ClosedRow<'a>> {
     let mut before = rows[..=at].iter().rev();
-    before.find(|row| !carries_results(&row.message))
+    before.find(|row| !carries_results(row.message)).copied()
 }
 
 /// The part number of each stored block. Without stored numbers every text and call takes the next

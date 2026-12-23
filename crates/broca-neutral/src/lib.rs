@@ -8,7 +8,8 @@
 //! both, so that a message never depends on which of them stored it.
 //!
 //! [`convert`] turns messages into rows. [`restore`] turns rows into messages, and
-//! [`restore_source`] into the very messages they were made from. None of them opens a session:
+//! [`restore_source`] into the very messages they were made from. [`read_closed`] reads rows without
+//! the bytes of their files, for somebody who only shows them. None of them opens a session:
 //! the caller reads and writes the store. `convert` reads back what it made and compares
 //! it with what it was given, so a message that the rows can't hold in full is refused by its
 //! number and by what would change, and nothing is lost without a word.
@@ -33,7 +34,9 @@ mod normalize;
 mod own_row;
 mod signatures;
 
-pub use conversion::{carries_results, is_minted, tag_through, Row, RowMedium};
+pub use conversion::{
+    carries_results, is_minted, read_closed, tag_through, ClosedMessage, ClosedRow, Row, RowMedium,
+};
 pub use convert::{
     convert, restore, restore_source, BlockPlace, CarriedPlace, Converted, MessagePlace, NewCallId,
     Options, PartPlace, Places, Results, Ride,

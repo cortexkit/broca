@@ -14,7 +14,7 @@ use cortexkit_role_compaction::view::AppliedView;
 use serde_json::{json, Map, Value};
 
 use super::marks::Marks;
-use super::{counted, Answer, Row};
+use super::{counted, Answer, ClosedRow};
 use crate::normalize::{edges_of_frames, frames, host_parts, unsupported};
 use crate::signatures::hides_words;
 use crate::{ConvertError, NeutralMessage};
@@ -321,11 +321,11 @@ fn encode_marks(
 pub(super) fn decode(
     entry: &mut Entry,
     served: &mut Map<String, Value>,
-    rows: &[Row],
+    rows: &[ClosedRow<'_>],
     at: usize,
     marks: &Marks,
 ) -> Result<(), ConvertError> {
-    let stored = &*rows[at].facts;
+    let stored = rows[at].facts;
     let ordinal = entry.ordinal;
     if let Some(notice) = &stored.notice {
         entry.notice = Some(serde_json::from_value::<NoticeOrigin>(json!({
@@ -421,26 +421,26 @@ pub(super) fn decode(
 }
 
 /// The facts of the first call in `row` that `wanted` picks.
-fn facts_of(row: &Row, wanted: impl Fn(&CallFacts) -> bool) -> Option<&CallFacts> {
-    row.turn.as_deref()?.calls.iter().find(|call| wanted(call))
+fn facts_of<'a>(row: &ClosedRow<'a>, wanted: impl Fn(&CallFacts) -> bool) -> Option<&'a CallFacts> {
+    row.turn?.calls.iter().find(|call| wanted(call))
 }
 
 /// The facts of the call in block `block`. An id can stand twice in a message whose facts list
 /// every call, so the call's place goes first.
-fn facts_at(row: &Row, block: usize) -> Option<&CallFacts> {
+fn facts_at<'a>(row: &ClosedRow<'a>, block: usize) -> Option<&'a CallFacts> {
     let call_id = |block: &ContentBlock| match block {
         ContentBlock::ToolCall(call) => Some(call.tool_call_id.clone()),
         _ => None,
     };
     let id = call_id(row.message.content.get(block)?)?;
     let before = row.message.content[..block].iter().filter_map(call_id);
-    let placed = row.turn.as_deref()?.calls.get(before.count());
+    let placed = row.turn?.calls.get(before.count());
     placed
         .filter(|call| call.tool_call_id == id)
         .or_else(|| facts_of(row, |call| call.tool_call_id == id))
 }
 
-fn decode_notices(rows: &[Row], at: usize, marks: &Marks) -> Vec<Value> {
+fn decode_notices(rows: &[ClosedRow<'_>], at: usize, marks: &Marks) -> Vec<Value> {
     let modes = marks.get(Member::NoticeModes).and_then(Value::as_array);
     let caller = super::caller(rows, at);
     let notices = rows[at].facts.notices.iter().enumerate();
@@ -460,7 +460,7 @@ fn decode_notices(rows: &[Row], at: usize, marks: &Marks) -> Vec<Value> {
             ]);
             add(&mut shown, "speaks_for", notice.speaks_for.as_ref());
             // A notice names the runner that minted the key of the call it rode on.
-            let call = caller.and_then(|row| facts_of(row, |c| c.call_key == notice.call_key));
+            let call = caller.and_then(|row| facts_of(&row, |c| c.call_key == notice.call_key));
             add(
                 &mut shown,
                 "call_carrier",
@@ -472,7 +472,7 @@ fn decode_notices(rows: &[Row], at: usize, marks: &Marks) -> Vec<Value> {
 }
 
 /// The sends that rode on a call's result: the notices of the message that holds the result.
-pub(super) fn delivered(row: &Row, block: usize, answer: &Answer<'_>) -> Vec<Delivered> {
+pub(super) fn delivered(row: &ClosedRow<'_>, block: usize, answer: &Answer<'_>) -> Vec<Delivered> {
     let Some(call) = facts_at(row, block) else {
         return Vec::new();
     };
@@ -606,7 +606,12 @@ pub(super) fn encode_calls(
     Ok((!calls.is_empty()).then_some(TurnFacts { ordinal, calls }))
 }
 
-fn decode_calls(entry: &Entry, served: &mut Map<String, Value>, row: &Row, marks: &Marks) {
+fn decode_calls(
+    entry: &Entry,
+    served: &mut Map<String, Value>,
+    row: &ClosedRow<'_>,
+    marks: &Marks,
+) {
     let mut attributes = Vec::new();
     let mut times = Vec::new();
     let blocks = row.message.content.iter().enumerate();

@@ -436,6 +436,7 @@ fn a_generated_chat_comes_back_or_is_refused_by_name() {
         match encode_page(chat.clone()) {
             Ok(rows) => {
                 let read = decode_page(&rows).unwrap();
+                assert_reads_closed(&rows, &read);
                 for (read, chat) in seen(&read).iter().zip(seen(&chat)) {
                     let fields = read.as_array().unwrap().iter();
                     for (at, (read, chat)) in fields.zip(chat.as_array().unwrap()).enumerate() {

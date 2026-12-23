@@ -12,7 +12,7 @@ use cortexkit_role_compaction::part::{
 use serde_json::{json, Value};
 
 use super::marks::Marks;
-use super::RowMedium;
+use super::{Row, RowMedium};
 use crate::normalize::unsupported;
 use crate::{signatures, ConvertError, Medium};
 
@@ -278,17 +278,16 @@ pub(super) fn decode_call(ordinal: u64, call: &ToolCall) -> Result<ToolPart, Con
     ))
 }
 
-/// `tool` with its result. `format` is the stored format, where the result doesn't say it itself.
+/// `tool` with its result, which stands in the row and block `place`. `format` is the stored format, where the result doesn't say it itself.
 pub(super) fn decode_result(
     ordinal: u64,
     id: &str,
     mut tool: ToolPart,
     result: &ToolResult,
-    index: usize,
-    bytes: &[RowMedium],
+    place: (usize, usize),
     format: Option<String>,
-) -> Result<(ToolPart, Vec<Medium>), ConvertError> {
-    let mut media = Vec::new();
+) -> Result<(ToolPart, Vec<NamedFile>), ConvertError> {
+    let mut files = Vec::new();
     let mut attachments = Vec::new();
     tool.output_format = format.map_or(OutputFormat::Text, OutputFormat::from);
     tool.status = if result.is_error {
@@ -331,14 +330,7 @@ pub(super) fn decode_result(
                 match part {
                     ToolOutputPart::Text { text: part } => text.push(part.as_str()),
                     ToolOutputPart::Media { media: reference } => {
-                        media.push(decode_medium(
-                            ordinal,
-                            id,
-                            index,
-                            Some(at),
-                            reference,
-                            bytes,
-                        )?);
+                        files.push(NamedFile::new(id, place, Some(at), reference));
                         attachments.push(Attachment::new(
                             at.to_string(),
                             AttachmentItem::File(project_file(reference)),
@@ -353,27 +345,53 @@ pub(super) fn decode_result(
         .with_output_bytes(output.len() as u64)
         .with_output(output)
         .with_attachments(attachments);
-    Ok((tool, media))
+    Ok((tool, files))
 }
 
-pub(super) fn decode_medium(
-    ordinal: u64,
-    id: &str,
+/// A picture or file of a decoded message, before its bytes are looked up.
+pub(super) struct NamedFile {
+    /// The id of the message's part.
+    id: String,
+    mime: String,
+    /// Its place in the page: the row, the block and, in a result, the position there.
+    row: usize,
     block: usize,
     part: Option<usize>,
-    reference: &MediaRef,
-    bytes: &[RowMedium],
-) -> Result<Medium, ConvertError> {
-    let medium = bytes
-        .iter()
-        .find(|bytes| bytes.block as usize == block && bytes.part.map(|p| p as usize) == part)
-        .ok_or_else(|| unsupported(ordinal, "stored medium was not read"))?;
-    Ok(Medium {
-        part: id.to_owned(),
-        attachment: part.map(|part| part.to_string()),
-        mime: reference.mime.clone(),
-        bytes: medium.bytes.clone(),
-    })
+}
+
+impl NamedFile {
+    pub fn new(
+        id: &str,
+        (row, block): (usize, usize),
+        part: Option<usize>,
+        reference: &MediaRef,
+    ) -> Self {
+        Self {
+            id: id.to_owned(),
+            mime: reference.mime.clone(),
+            row,
+            block,
+            part,
+        }
+    }
+
+    /// The file with its bytes, for the message with the number `ordinal`.
+    pub fn medium(self, ordinal: u64, rows: &[Row]) -> Result<Medium, ConvertError> {
+        let mut media = rows[self.row].media.iter();
+        let is_its = |medium: &&RowMedium| {
+            medium.block as usize == self.block
+                && medium.part.map(|part| part as usize) == self.part
+        };
+        let medium = media
+            .find(is_its)
+            .ok_or_else(|| unsupported(ordinal, "stored medium was not read"))?;
+        Ok(Medium {
+            part: self.id,
+            attachment: self.part.map(|part| part.to_string()),
+            mime: self.mime,
+            bytes: medium.bytes.clone(),
+        })
+    }
 }
 
 pub(super) fn project_file(reference: &MediaRef) -> FileMedia {
