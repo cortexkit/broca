@@ -3121,16 +3121,20 @@ where
                 // Without a same-account wait, routing may move the run at a quota wall or tell
                 // it when capacity will be back. Its answer stays on the pause or terminal error.
                 if let Some(limited) = limited.as_deref() {
-                    // The accounts that already refused this step: carried across a move in
-                    // this process, else read from the run's records, since a run paused or
-                    // crashed after a move resumes the step with nothing in memory.
+                    // The step's earlier refusals: carried across a move in this process, else
+                    // read from the run's records, since a run paused or crashed at a wall
+                    // resumes the step with nothing in memory.
                     let mut refused = match entering.as_ref() {
                         Some(entering) => entering.refused.clone(),
-                        None => crate::account_move::refused_in_step(
-                            &writer.open_log_records().await?,
-                            &admission.run_id,
-                            step_id,
-                        ),
+                        None => {
+                            let mut records = writer.open_log_records().await?;
+                            records.retain(|(seq, _)| *seq < limited.seq);
+                            crate::account_move::refused_in_step(
+                                &records,
+                                &admission.run_id,
+                                step_id,
+                            )
+                        }
                     };
                     match crate::account_move::at_wall(
                         writer,

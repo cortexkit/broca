@@ -21,7 +21,8 @@
 //! A run asks only where it would otherwise end: a wall that calls for a timed pause on the same
 //! account keeps that pause, and a hold, a refusal, an answer that doesn't arrive or an offer
 //! the loop can't accept all end the run, with routing's answer on the error where there was
-//! one.
+//! one. One answer doesn't end it: while routing has a saved reset used, the step waits where
+//! it is and asks again (see `reset_wait`).
 //!
 //! Sign-in failures reuse the offer checks and durable move. Without an offer they retain
 //! the auth pause; a typed in-memory outcome tells the run loop when that pause may ask again.
@@ -34,9 +35,15 @@ use serde_json::Value;
 use crate::run::{Admission, LoopError, Seams};
 use crate::writer::Writer;
 
+mod refusals;
+mod reset_wait;
+pub use refusals::{refused_in_step, Refusal, RefusalCause};
+
 /// The quota windows routing's continue request takes. A credit wall (the account has no money
 /// left) and any other window are never continued.
 const CONTINUED_WINDOWS: [&str; 2] = ["five_hour", "seven_day"];
+/// What a [`Wall`] names in place of a window when the account needs sign-in.
+const SIGNED_OUT: &str = "signed_out";
 
 /// One wall, as the refused attempt's own record and the run's current selection state it.
 pub struct Wall<'a> {
@@ -60,9 +67,9 @@ pub struct Wall<'a> {
     /// The seq of the refused attempt's record: it names this wall, so an id derived from it is
     /// the same however often the question is sent.
     pub attempt_seq: u64,
-    /// Every account that already refused this step, the one above included. An offer of any of
-    /// them is not taken.
-    pub refused_accounts: &'a [String],
+    /// Every refusal of this step so far, oldest first, the one of the account above included.
+    /// They decide which offers are not taken (see [`Wall::excludes`]).
+    pub refusals: &'a [Refusal],
     /// The render config the run renders under now, for a provider that must render the same
     /// request on the new account.
     pub renderer_version: u32,
@@ -79,6 +86,18 @@ pub struct Wall<'a> {
     /// first was no longer reserved when the run could take it. The question is the same, under
     /// a new selection id, and shares the first ask's budget.
     pub reask: bool,
+    /// How often the step waited for a saved reset at this wall and asked again. Each time is a
+    /// question of its own, with its own selection id and budget.
+    pub waited: u32,
+}
+
+impl Wall<'_> {
+    /// Whether an offer of the account that `is_it` recognises is not taken: at a usage limit
+    /// when it refused this step twice or needed sign-in, at a lost sign-in when it refused the
+    /// step at all.
+    pub fn excludes(&self, is_it: impl Fn(&str) -> bool) -> bool {
+        refusals::exclude(self.refusals, self.limit_window != SIGNED_OUT, is_it)
+    }
 }
 
 /// What the executor answers.
@@ -91,6 +110,13 @@ pub enum Answer<P> {
     Stay(Option<AccountContinueAnswer>),
     /// Routing has no compatible account yet; an absent deadline waits for a credential re-check.
     Hold(AccountContinueAnswer),
+    /// Routing is having a saved reset used and wants to be asked again at `at_ms`. `answer` is
+    /// what the same words mean to a caller that doesn't wait: a refusal, or else a hold.
+    AskAgain {
+        at_ms: u64,
+        answer: AccountContinueAnswer,
+        refusal: bool,
+    },
     /// No authoritative continuation answer: no exchange, or an offer refused locally.
     Ignored,
 }
@@ -166,6 +192,11 @@ pub trait AccountContinue<P>: Send + Sync {
     fn probe_only(&self) -> bool {
         false
     }
+    /// The clock a wait for a saved reset is measured on. Without it the wait sleeps for the
+    /// time left by the run's own timestamps.
+    fn clock(&self) -> Option<&broca_core::Clock> {
+        None
+    }
     fn spend_budget(&self) -> Option<&crate::spend_limit::RunBudget> {
         None
     }
@@ -219,8 +250,8 @@ pub(crate) enum AtWall<P> {
 /// is prepared again, on the new account or after an `over_limit` ride.
 pub(crate) struct Reentry {
     pub step_id: u64,
-    /// The accounts that refused this step so far.
-    pub refused: Vec<String>,
+    /// The refusals of this step so far.
+    pub refused: Vec<Refusal>,
     /// The retries the step's refused attempts used, which the step's count includes.
     pub retries: u32,
     /// The ordinal the next attempt is recorded with, after the refused one.
@@ -247,8 +278,7 @@ pub(crate) struct Moving<P> {
 /// Asks at a wall when the run may: the refused attempt is a quota wall on a window routing
 /// continues, the run's selection came from routing (a fixed key or a single candidate has no
 /// decision to continue), and the session's executor can ask. `None` when it may not, so the
-/// run ends exactly as before. `refused` gains the walled account; an offer of any account in
-/// it is refused here.
+/// run ends exactly as before. `refused` gains this refusal of the walled account.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn at_wall<W: Writer, P, T>(
     writer: &mut W,
@@ -258,7 +288,7 @@ pub(crate) async fn at_wall<W: Writer, P, T>(
     step_id: u64,
     limited: &FailedAccountLimitAttempt,
     retry_after_secs: Option<f64>,
-    refused: &mut Vec<String>,
+    refused: &mut Vec<Refusal>,
 ) -> Result<Option<AtWall<P>>, LoopError> {
     let Some(limit) = limited.attempt.account_observation.limit.as_ref() else {
         return Ok(None);
@@ -266,7 +296,17 @@ pub(crate) async fn at_wall<W: Writer, P, T>(
     let Some(wall) = QuotaWall::new(limited, limit, retry_after_secs) else {
         return Ok(None);
     };
-    let answer = prepare_quota(writer, parts, seams, admission, step_id, &wall, refused).await?;
+    let answer = prepare_quota(
+        writer,
+        parts,
+        seams,
+        admission,
+        step_id,
+        &wall,
+        refused,
+        Some(limited.attempt.attempt.saturating_add(1)),
+    )
+    .await?;
     if let Some(AtWall::Moved(moved)) = &answer {
         record_move(writer, seams, admission, moved).await?;
     }
@@ -315,6 +355,10 @@ impl QuotaWall {
     }
 }
 
+/// Asks routing for another account at the usage limit `evidence` describes. `next_attempt` is
+/// the ordinal of the step's next attempt when the step may wait here for a saved reset; `None`
+/// when the run is paused already and its own timer asks again.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_quota<W: Writer, P, T>(
     writer: &W,
     parts: &dyn crate::parts::Parts,
@@ -322,7 +366,8 @@ pub(crate) async fn prepare_quota<W: Writer, P, T>(
     admission: &Admission,
     step_id: u64,
     evidence: &QuotaWall,
-    refused: &mut Vec<String>,
+    refused: &mut Vec<Refusal>,
+    next_attempt: Option<u32>,
 ) -> Result<Option<AtWall<P>>, LoopError> {
     if seams.account_continue.is_none()
         || !CONTINUED_WINDOWS.contains(&evidence.limit_window.as_str())
@@ -356,9 +401,7 @@ pub(crate) async fn prepare_quota<W: Writer, P, T>(
     else {
         return Ok(None);
     };
-    if !refused.contains(&account) {
-        refused.push(account.clone());
-    }
+    refused.push(Refusal::usage_limit(&*account));
     let run_config = crate::run::run_config_of_run(crate::run::run_state(writer), parts)?;
     let wall = Wall {
         run_id: &admission.run_id,
@@ -372,24 +415,30 @@ pub(crate) async fn prepare_quota<W: Writer, P, T>(
         retry_after_s: evidence.retry_after_s,
         observed_at_ms: evidence.observed_at_ms,
         attempt_seq: evidence.attempt_seq,
-        refused_accounts: refused,
+        refusals: refused,
         renderer_version: admission.renderer_version,
         render_config: &admission.render_config,
         run_config: &run_config,
         routed_limits: admission.routed_limits,
         head_turn: admission.head_turn,
         reask: false,
+        waited: 0,
     };
     // An offer is taken only while routing still reserves its account. One that lapsed before
     // the move could be written is dead: routing is asked once more, under a new selection id,
     // within what is left of the wall's budget, and a second unusable answer ends the run.
-    Ok(Some(prepare(seams, wall).await))
+    Ok(Some(prepare(seams, wall, next_attempt).await))
 }
 
-async fn prepare<P, T>(seams: &Seams<'_, P, T>, mut wall: Wall<'_>) -> AtWall<P> {
+async fn prepare<P, T>(
+    seams: &Seams<'_, P, T>,
+    mut wall: Wall<'_>,
+    next_attempt: Option<u32>,
+) -> AtWall<P> {
     let continuer = seams
         .account_continue
         .expect("the caller checked continuation");
+    let mut waiting: Option<reset_wait::ResetWait<'_, P, T>> = None;
     let moved = loop {
         // A cancel or a stop does not wait for routing: an answer that arrives after either
         // would move a run that must end or pause.
@@ -402,12 +451,39 @@ async fn prepare<P, T>(seams: &Seams<'_, P, T>, mut wall: Wall<'_>) -> AtWall<P>
             Answer::Stay(answer) => return AtWall::Stayed(answer),
             Answer::Hold(answer) => return AtWall::Held(answer),
             Answer::Ignored => return AtWall::Ignored,
+            Answer::AskAgain {
+                at_ms,
+                answer,
+                refusal,
+            } => {
+                let now = (seams.now_ms)();
+                let again = next_attempt.and_then(|attempt| {
+                    let waiting = waiting.get_or_insert_with(|| {
+                        reset_wait::ResetWait::start(seams, wall.run_id, wall.step_id, attempt, now)
+                    });
+                    Some((waiting.ask_again_at(now, at_ms)?, waiting))
+                });
+                let Some((at_ms, waiting)) = again else {
+                    return if refusal {
+                        AtWall::Stayed(Some(answer))
+                    } else {
+                        AtWall::Held(answer)
+                    };
+                };
+                // Boxed: a step's future carries this only while it waits.
+                if !Box::pin(waiting.until(at_ms, continuer.clock())).await {
+                    return AtWall::Stopped;
+                }
+                wall.waited += 1;
+                wall.reask = false;
+                continue;
+            }
             Answer::Move(moved) => moved,
         };
         // The executor checks these too, before it reads the offered credential, and logs what
         // it refuses; they are checked again here because the loop is what must never send on
-        // an account that refused this step already (the walled one included). Check both the
-        // offer and the served spelling, and make sure they still name the same account.
+        // an account this step can't go back to. Check both the offer and the served spelling,
+        // and make sure they still name the same account.
         let account_matches = |left: &str, right: &str| {
             left == right
                 || (broca_records::account_identity::selection_uses_oauth(wall.selection)
@@ -416,7 +492,7 @@ async fn prepare<P, T>(seams: &Seams<'_, P, T>, mut wall: Wall<'_>) -> AtWall<P>
         let Some(served) = moved.selection.account_ref.as_deref() else {
             return AtWall::Ignored;
         };
-        if wall.refused_accounts.iter().any(|account| {
+        if wall.excludes(|account| {
             account_matches(account, &moved.account) || account_matches(account, served)
         }) || !account_matches(served, &moved.account)
         {
@@ -431,6 +507,9 @@ async fn prepare<P, T>(seams: &Seams<'_, P, T>, mut wall: Wall<'_>) -> AtWall<P>
         }
         wall.reask = true;
     };
+    if let Some(waiting) = waiting {
+        Box::pin(waiting.finish()).await;
+    }
     AtWall::Moved(moved)
 }
 
@@ -444,7 +523,7 @@ pub(crate) async fn signed_out<W: Writer, P: broca_core::Provider, T>(
     admission: &Admission,
     step_id: u64,
     error: &broca_protocol::ProviderError,
-    refused: &mut Vec<String>,
+    refused: &mut Vec<Refusal>,
 ) -> Result<Option<AtWall<P>>, LoopError> {
     let Some(selection) = signed_out_selection(seams, admission, error, step_id) else {
         return Ok(None);
@@ -460,8 +539,9 @@ pub(crate) async fn signed_out<W: Writer, P: broca_core::Provider, T>(
     ) else {
         return Ok(None);
     };
-    if !refused.iter().any(|id| id == account) {
-        refused.push(account.to_owned());
+    let refusal = Refusal::signed_out(account);
+    if !refused.contains(&refusal) {
+        refused.push(refusal);
     }
     let run_config = crate::run::run_config_of_run(crate::run::run_state(writer), parts)?;
     Ok(Some(
@@ -474,19 +554,21 @@ pub(crate) async fn signed_out<W: Writer, P: broca_core::Provider, T>(
                 predecessor: &predecessor,
                 credential_id: &selection.credential_id,
                 account,
-                limit_window: "signed_out",
+                limit_window: SIGNED_OUT,
                 resets_at_ms: None,
                 retry_after_s: None,
                 observed_at_ms: (seams.now_ms)(),
                 attempt_seq: writer.next_seq(),
-                refused_accounts: refused,
+                refusals: refused,
                 renderer_version: admission.renderer_version,
                 render_config: &admission.render_config,
                 run_config: &run_config,
                 routed_limits: admission.routed_limits,
                 head_turn: admission.head_turn,
                 reask: false,
+                waited: 0,
             },
+            None,
         )
         .await,
     ))
@@ -641,57 +723,6 @@ pub fn moved_at_a_wall(run_id: &str, records: &[(u64, Record)]) -> bool {
                 .iter()
                 .any(|(from, resumed)| from < seq && seq < resumed)
     })
-}
-
-/// Accounts this unfinished step moved away from, including a move that lifts a sign-in
-/// pause. A resume does not erase the account that already proved unusable for the step.
-pub fn refused_in_step(records: &[(u64, Record)], run_id: &str, step_id: u64) -> Vec<String> {
-    let mut refused = Vec::new();
-    let mut current_account: Option<String> = None;
-    let mut current_step = 1;
-    for (_, record) in records {
-        match record {
-            Record::RunStart(start) if start.run_id == run_id => {
-                current_account = start
-                    .auth_selection
-                    .as_ref()
-                    .and_then(|selection| selection.get("account_ref"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                current_step = 1;
-            }
-            Record::StepStart(start) if start.run_id == run_id => current_step = start.step_id,
-            Record::StepEnd(end) if end.run_id == run_id => {
-                current_step = end.step_id.saturating_add(1)
-            }
-            Record::Attempt(attempt) if attempt.run_id == run_id => {
-                current_step = attempt.step_id;
-                if let Some(account) = &attempt.served_account_ref {
-                    current_account = Some(account.clone());
-                }
-            }
-            Record::AuthRefrozen(refrozen) if refrozen.run_id == run_id => {
-                let next = refrozen
-                    .auth_selection
-                    .get("account_ref")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                if current_step == step_id {
-                    if let Some(account) = &current_account {
-                        if !next.as_deref().is_some_and(|next| {
-                            broca_records::account_identity::same_account(account, next)
-                        }) && !refused.contains(account)
-                        {
-                            refused.push(account.clone());
-                        }
-                    }
-                }
-                current_account = next;
-            }
-            _ => {}
-        }
-    }
-    refused
 }
 
 /// Whether a resume of `run` can durably record a change of account before it calls the

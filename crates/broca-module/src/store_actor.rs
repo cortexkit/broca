@@ -209,6 +209,7 @@ pub struct StoreActor<B: SessionBackend> {
     restart_waiters: Vec<oneshot::Sender<Result<RestartRecovery, String>>>,
     account_limit_timer: Option<account_limit_pause::TimedPause>,
     spend_limit_timer: Option<spend_limit_pause::Timer>,
+    saved_reset_wait: Option<saved_reset_wait::SavedResetWait>,
     #[cfg(all(test, feature = "test-clock"))]
     spend_boundary_fault: std::sync::atomic::AtomicBool,
     #[cfg(all(test, feature = "test-clock"))]
@@ -514,6 +515,7 @@ enum Event {
     Collect,
     AccountLimit(account_limit_pause::TimedPause),
     SpendLimit,
+    SavedReset,
 }
 
 /// The next record of a warm the active run's keep-warm sent, or never when it keeps none.
@@ -622,6 +624,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             restart_waiters: Vec::new(),
             account_limit_timer: None,
             spend_limit_timer: None,
+            saved_reset_wait: None,
             #[cfg(all(test, feature = "test-clock"))]
             spend_boundary_fault: Default::default(),
             #[cfg(all(test, feature = "test-clock"))]
@@ -1067,6 +1070,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             let spend_deadline = self.spend_deadline();
             let spend_due = spend_deadline.is_some_and(|deadline| deadline <= (self.now_ms)());
+            let saved_reset_deadline = self.saved_reset_deadline();
             let wait_for_saved_readiness = self.saved_held_ready();
             let built = media_built(&mut self.media_build);
             let summarized = apply_view::summary_built(&mut self.summary_build);
@@ -1137,6 +1141,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     _ = expiry::wait(account_deadline, &clock) => {
                         Event::AccountLimit(timed_pause.expect("an account-limit timer is armed"))
                     },
+                    _ = expiry::wait(saved_reset_deadline, &clock) => Event::SavedReset,
                     _ = tokio::time::sleep(std::time::Duration::from_millis(250)), if spend_waiting_for_startup => continue,
                     // Only once no command is waiting: the session is idle.
                     () = std::future::ready(()), if collect_due => Event::Collect,
@@ -1185,6 +1190,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     }
                 }
                 Event::SpendLimit => self.wake_spend_limit().await,
+                Event::SavedReset => self.wake_saved_reset().await,
                 Event::Command(None) => return Exit::Closed,
                 Event::Command(Some(command)) => {
                     idle_deadline = idle_after(tokio::time::Instant::now());
@@ -1269,6 +1275,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
             }
             self.release_held_after_steer().await;
+            self.settle_saved_reset_wait().await;
             self.retry_views(commands).await;
             if worked {
                 idle_since = tokio::time::Instant::now();
@@ -1331,7 +1338,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 | Event::IdleDeadline
                 | Event::Collect
                 | Event::AccountLimit(_)
-                | Event::SpendLimit => {
+                | Event::SpendLimit
+                | Event::SavedReset => {
                     unreachable!("no command is read here, and no idle deadline is waited on")
                 }
             }
@@ -3683,10 +3691,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 StoreRunError::Admission(error) => error.clone(),
                 StoreRunError::Loop(error) => broca_core::RunError::Config(format!("{error:?}")),
             };
-            if let Err(error) = self
-                .end_refused_drain(submission, &active.run_id, error)
-                .await
-            {
+            let settled = if self.waits_for_saved_reset(submission, &error) {
+                Ok(())
+            } else {
+                self.end_refused_drain(submission, &active.run_id, error)
+                    .await
+            };
+            if let Err(error) = settled {
                 // The send stays queued, and the queue behind it waits: the failed append left
                 // the writer poisoned, so a drain now would start a queued send whose start can't
                 // be written either, and end up here again, in a loop. The rest of the run's end
@@ -3704,7 +3715,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 drain = false;
             } else if let Some(reply) = active.admitting {
                 // A send whose sender waited on the run it drained into was queued first: it
-                // remains answered `pending`, now ended with the refusal.
+                // remains answered `pending`, waiting for a saved reset or ended with the refusal.
                 let _ = reply.send(SendOutcome::Pending {
                     submission_id: submission.clone(),
                     send_awaits: None,
@@ -4013,6 +4024,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     .await
             }
         };
+        if self.saved_reset_holds(&first) {
+            return;
+        }
         // An interrupt is first in the queue (`Operations::queue` keeps interrupts ahead of every
         // plain send), so it drains first.
         let own_admission = waiting.as_ref().is_some_and(|(id, _)| id.0 == first);
@@ -4863,6 +4877,7 @@ pub(crate) mod restart_shapes;
 mod retention;
 mod retries;
 mod run_start;
+mod saved_reset_wait;
 mod scopes;
 mod send_preview;
 mod service_tier;
@@ -4927,6 +4942,8 @@ mod reads;
 mod reads_tests;
 #[cfg(test)]
 mod run_events_tests;
+#[cfg(all(test, feature = "test-clock"))]
+mod saved_reset_wait_tests;
 #[cfg(test)]
 mod send_disabled_tools_tests;
 #[cfg(test)]

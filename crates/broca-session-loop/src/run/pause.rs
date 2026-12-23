@@ -9,7 +9,7 @@ pub(super) async fn sign_in_refused<W: Writer, P: Provider, T>(
     admission: &Admission,
     error: &ProviderError,
     step_id: u64,
-) -> Result<Vec<String>, LoopError> {
+) -> Result<Vec<crate::account_move::Refusal>, LoopError> {
     if crate::account_move::signed_out_selection(seams, admission, error, step_id).is_none() {
         return Ok(Vec::new());
     }

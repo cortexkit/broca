@@ -4083,20 +4083,22 @@ pub fn continue_request(
 
 /// The `selection_id` of a continue request: derived from the run, the step and the refused
 /// attempt's record, so it names this wall and is the same for every transport retry of one
-/// question, and from whether this is the wall's second question (asked after an offer lapsed),
-/// which routing must check afresh. 32 hex digits keep it far inside routing's length bound.
+/// question, and from whether this is the wall's second question (asked after an offer lapsed)
+/// and how often the run waited for a saved reset, since routing must check each of those
+/// afresh. 32 hex digits keep it far inside routing's length bound.
 pub fn continue_selection_id(wall: &broca_session_loop::account_move::Wall<'_>) -> String {
     use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(
-        format!(
-            "broca-account-continue-v1\0{}\0{}\0{}\0{}",
-            wall.run_id,
-            wall.step_id,
-            wall.attempt_seq,
-            u8::from(wall.reask)
-        )
-        .as_bytes(),
+    let mut question = format!(
+        "broca-account-continue-v1\0{}\0{}\0{}\0{}",
+        wall.run_id,
+        wall.step_id,
+        wall.attempt_seq,
+        u8::from(wall.reask)
     );
+    if wall.waited > 0 {
+        question.push_str(&format!("\0waited\0{}", wall.waited));
+    }
+    let digest = sha2::Sha256::digest(question.as_bytes());
     let hex: String = digest[..16]
         .iter()
         .map(|byte| format!("{byte:02x}"))

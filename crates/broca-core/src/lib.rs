@@ -61,6 +61,7 @@ pub use context::state_for_terminal;
 pub use replay::RunAttribution;
 pub mod resume;
 pub mod run;
+pub mod saved_reset_wait;
 pub mod scope_admission;
 pub mod session_refs;
 pub mod shutdown_seal;
