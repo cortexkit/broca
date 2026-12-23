@@ -1,5 +1,19 @@
+/// Routing's own answers, recorded at [`RECORDED_MS`]: each says to ask again five seconds later.
+macro_rules! recorded {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            "../tests/fixtures/route-saved-reset-wait-v1/",
+            $name,
+            ".reply.json"
+        ))
+        .to_vec()
+    };
+}
+
+const RECORDED_MS: u64 = 1_798_000_000_000;
+
 /// The real executor and actor, with stand-ins for routing, the vault and ChatGPT, on a clock
-/// that the test moves.
+/// that the test moves. It starts when routing's answers were recorded.
 struct SavedResetRun {
     rig: SignedOutRig,
     clock: broca_core::Clock,
@@ -12,7 +26,7 @@ impl SavedResetRun {
     async fn new(label: &str) -> Self {
         let rig = SignedOutRig::new(label, false, None, vec![]).await;
         rig.script_a(vec![token(A, false); 4]);
-        let began = now_ms() as u64;
+        let began = RECORDED_MS;
         std::fs::write(
             rig.root.join("test-clock"),
             json!({"now_ms": began}).to_string(),
@@ -74,7 +88,7 @@ async fn a_run_waits_for_a_saved_reset_and_goes_on_with_its_own_account() {
             "detail":{"waiting_for":"saved_reset"}, "until_ms":run.after(secs)}))
     };
     run.rig.routing.replies.lock().unwrap().extend([
-        hold(5),
+        Ok(Ok(recorded!("account-continue"))),
         hold(10),
         answer(json!({"kind":"offer", "credential_id":CRED_A, "account":A,
             "decision_id":"decision-again", "valid_until_ms":run.after(70)})),
@@ -172,7 +186,7 @@ async fn a_queued_message_waits_for_a_saved_reset_and_its_turn_runs_once() {
         .admissions
         .lock()
         .unwrap()
-        .extend([refusal(5), refusal(10)]);
+        .extend([Ok(Err(recorded!("account-for"))), refusal(10)]);
     run.rig.status_a.store(200, Ordering::SeqCst);
     let (_, session) = run.rig.session().await;
     let (commands, task) = run.actor(session);
