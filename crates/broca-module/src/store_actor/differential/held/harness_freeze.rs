@@ -246,8 +246,12 @@ async fn harness_freeze_refuses_a_wake_for_a_held_call() {
             let runtime = side.registry.store_runtime().unwrap();
             let view = runtime.current_view(&side.key).await.unwrap().unwrap();
             let records = view.records_from(0).await.unwrap();
-            let kinds = records.iter().map(|(_, record)| record.kind());
-            kinds.collect::<Vec<_>>()
+            // An idle chat closes after a moment, and the next question opens it again. That
+            // leaves a record of its own, which says nothing about the wake.
+            let written = records
+                .iter()
+                .filter(|(_, record)| !matches!(record, Record::WriterOpened(_)));
+            written.map(|(_, record)| record.kind()).collect::<Vec<_>>()
         };
         let before = story().await;
         let call = ToolCallId("c1".into());
