@@ -498,6 +498,7 @@ async fn llm_complete_approved_before_a_restart_runs_once_the_key_loads() {
                     "input_rate": 3_000_000_000_u64, "output_rate": 15_000_000_000_u64,
                 })
                 .to_string(),
+                trust_id: None,
                 dedup_key: "card-key".into(),
                 admitted_at_ms: now(),
             },
