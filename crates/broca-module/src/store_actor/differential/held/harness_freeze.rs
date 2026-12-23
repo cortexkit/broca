@@ -1,8 +1,11 @@
 use super::*;
 use crate::actor::LineageCmd;
+use crate::harness_move::{AbortRequest, MoveAnswer, MoveCaller, MoveRequest};
 use broca_session_store::backend::{LocalBackend, SessionAddr};
 use broca_session_store::record::{HarnessFrozen, HarnessThawed, Record};
+use cortexkit_role_llm_runner::sealed::{FreezeAnswer, FreezeRequest};
 
+mod live;
 mod parked;
 mod saved;
 
@@ -20,21 +23,58 @@ pub(super) fn thaw() -> Record {
     })
 }
 
-pub(super) async fn thaw_parked(side: &Side, actor: &crate::registry::ActorHandle) {
-    transition(side, actor, thaw()).await;
+/// Freezes the chat as its coordinator does, with the names [`freeze`] uses.
+pub(super) async fn freeze_live(actor: &crate::registry::ActorHandle) -> FreezeAnswer {
+    freeze_for(actor, "one").await
 }
 
-async fn transition(side: &Side, actor: &crate::registry::ActorHandle, record: Record) {
-    let (reply, result) = tokio::sync::oneshot::channel();
-    assert!(actor
-        .send(LineageCmd::HarnessTransitionForTest {
-            record: Box::new(record),
-            reply
-        })
-        .await
-        .is_ok());
-    result.await.unwrap().unwrap();
+/// Freezes the chat for the move `name`.
+async fn freeze_for(actor: &crate::registry::ActorHandle, name: &str) -> FreezeAnswer {
+    let request = FreezeRequest::new(format!("move-{name}"), format!("freeze-{name}"));
+    match move_request(actor, owner(), MoveRequest::Freeze(request)).await {
+        MoveAnswer::Freeze(answer) => answer,
+        MoveAnswer::Aborted => panic!("a freeze is answered as one"),
+    }
+}
+
+/// Lifts the freeze of [`freeze_live`] as the coordinator does.
+pub(super) async fn thaw_parked(side: &Side, actor: &crate::registry::ActorHandle) {
+    abort(side, actor, "one").await;
+}
+
+/// Lifts the freeze of the move `name`.
+async fn abort(side: &Side, actor: &crate::registry::ActorHandle, name: &str) {
+    let request = AbortRequest {
+        move_id: format!("move-{name}"),
+        request_key: format!("abort-{name}"),
+    };
+    // Some of the comparisons' chats were started by another module than the usual one.
+    let runtime = side.registry.store_runtime().unwrap();
+    let view = runtime.current_view(&side.key).await.unwrap().unwrap();
+    let owner = view.operations.owner.first_principal.clone().unwrap();
+    let owner = serde_json::from_value(owner).unwrap();
+    let answer = move_request(actor, owner, MoveRequest::Abort(request)).await;
+    assert_eq!(answer, MoveAnswer::Aborted);
     assert_eq!(side.registry.slot_state(&side.key), Some("open"));
+}
+
+async fn move_request(
+    actor: &crate::registry::ActorHandle,
+    principal: broca_protocol::BindPrincipal,
+    request: MoveRequest,
+) -> MoveAnswer {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    let caller = MoveCaller {
+        principal: Some(principal),
+        scope: broca_protocol::SendScope::Unstamped,
+    };
+    let command = LineageCmd::HarnessMove {
+        caller,
+        request: Box::new(request),
+        reply,
+    };
+    assert!(actor.send(command).await.is_ok());
+    result.await.unwrap().expect("the actor is open").unwrap()
 }
 
 /// Append at the crash boundary, before the replacement actor takes the writer lease.
@@ -92,7 +132,7 @@ async fn harness_freeze_held_batch_without_a_pause_record_parks_twice() {
     side.key.session = "cut-before-pause".into();
     let runtime = side.registry.store_runtime().unwrap();
     let mut session = Session::create(
-        LocalBackend::new(class.store_root(&side.dir)),
+        LocalBackend::for_state_root(class.store_root(&side.dir), &side.dir),
         SessionAddr(broca_core::session_addr(&side.key)),
         crate::store_open::triple(&side.key),
         runtime.deployment(),

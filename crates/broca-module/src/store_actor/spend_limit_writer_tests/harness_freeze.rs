@@ -160,3 +160,49 @@ async fn harness_freeze_parks_a_spend_limit_even_when_a_verdict_would_release_it
         assert_eq!(fixture.count_sends(), 2);
     }
 }
+
+/// The coordinator freezes a chat that waits for a spending limit and then gives the move up. The
+/// limit's timer stops and comes back, and the run goes on as if nobody had asked.
+#[tokio::test]
+async fn harness_freeze_and_its_abort_give_a_spend_timer_back() {
+    for frozen in [false, true] {
+        let allowance =
+            || BudgetReply::answer(Verdict::allow_with_hold("example-hold", RESET + 600_000));
+        let mut fixture = Fixture::new(
+            &format!("spend-abort-{frozen}"),
+            Lane::Continuation,
+            vec![allowance(), allowance()],
+        )
+        .await;
+        fixture.start().await;
+        let deadline = fixture.actor.spend_deadline();
+        assert!(deadline.is_some());
+        if frozen {
+            let request = cortexkit_role_llm_runner::sealed::FreezeRequest::new("m", "freeze");
+            let answer = fixture.actor.freeze_for_move(request).await.unwrap();
+            assert_eq!(answer.paused.as_deref(), Some("spend_limit"));
+            assert_eq!(fixture.actor.spend_deadline(), None);
+            let abort = crate::harness_move::AbortRequest {
+                move_id: "m".into(),
+                request_key: "abort".into(),
+            };
+            assert!(fixture.actor.thaw(abort).await.unwrap());
+            fixture.actor.go_on_after_thaw().await;
+            assert!(fixture.actor.spend_deadline().is_some());
+        }
+        fixture
+            .executor
+            .budget
+            .release_lookups
+            .lock()
+            .unwrap()
+            .push_back(allowance());
+        fixture.tick(RESET).await;
+        assert_eq!(fixture.count_sends(), 2);
+        let run = fixture.actor.session.operations().run.as_ref().unwrap();
+        assert_eq!(
+            run.finished,
+            Some(broca_protocol::RunFinishReason::Completed)
+        );
+    }
+}

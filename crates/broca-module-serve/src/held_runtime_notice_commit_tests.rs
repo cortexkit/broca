@@ -315,7 +315,10 @@ async fn late_notice_with_failed_commit(frozen: bool) {
         session: bind.session.clone(),
     };
     let deployment = DeploymentKey::new(1, &[7; 32]).creating(Cipher::None);
-    let (backend, address) = (LocalBackend::new(&store_root), addr.clone());
+    let (backend, address) = (
+        LocalBackend::for_state_root(&store_root, &root),
+        addr.clone(),
+    );
     let mut session = Session::create(backend, address, triple.clone(), &deployment, false)
         .await
         .unwrap();
@@ -428,9 +431,14 @@ async fn late_notice_with_failed_commit(frozen: bool) {
     assert!(reopened.stop_and_seal().await);
     drop(reopened);
     if frozen {
-        let mut session = Session::load(LocalBackend::new(&store_root), addr, &triple, &deployment)
-            .await
-            .unwrap();
+        let mut session = Session::load(
+            LocalBackend::for_state_root(&store_root, &root),
+            addr,
+            &triple,
+            &deployment,
+        )
+        .await
+        .unwrap();
         session
             .append(
                 &[Record::HarnessThawed(HarnessThawed {

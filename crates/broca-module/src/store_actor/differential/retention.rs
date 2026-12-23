@@ -1052,7 +1052,7 @@ async fn harness_freeze_keeps_a_closed_retained_session_past_its_deadline() {
     let append = |record: Record| async {
         let class = new.runtime.class_of(key).unwrap().unwrap();
         let mut session = Session::load(
-            LocalBackend::new(class.store_root(&new.module.dir)),
+            LocalBackend::for_state_root(class.store_root(&new.module.dir), &new.module.dir),
             SessionAddr(broca_core::session_addr(key)),
             &crate::store_open::triple(key),
             new.runtime.deployment(),

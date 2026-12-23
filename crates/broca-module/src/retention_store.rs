@@ -191,11 +191,7 @@ pub(crate) fn session_deadline(
         .map(cortexkit_role_llm_runner::session_retention::RetentionPolicy::from_value)
         .transpose()
         .map_err(|field| format!("the session's frozen retention policy is damaged at {field}"))?;
-    let busy = operations
-        .run
-        .as_ref()
-        .is_some_and(|run| run.finished.is_none())
-        || !operations.queue.is_empty();
+    let busy = has_work(operations);
     let activity = records
         .iter()
         .filter_map(|(_, record)| record.activity_ms())
@@ -1162,11 +1158,27 @@ struct StoredNotice {
 #[path = "retention_store_tests.rs"]
 mod tests;
 
-fn harness_freeze_blocks_deletion(operations: &Operations) -> Option<&'static str> {
+/// Why a session frozen for a move to another harness is kept. Its owner releases it once the chat
+/// goes on elsewhere as a copy. From then on it goes as any other released session does, though its
+/// freeze was never lifted.
+pub(crate) fn harness_freeze_blocks_deletion(operations: &Operations) -> Option<&'static str> {
+    (operations.harness_freeze.is_some() && operations.released_at_ms.is_none())
+        .then_some("the session is frozen for a harness move")
+}
+
+/// Whether the session still has something to do, which keeps it from coming due. A frozen
+/// session starts no run by itself, so a queued send that waits for one will wait forever there,
+/// and holds nothing.
+pub(crate) fn has_work(operations: &Operations) -> bool {
+    let frozen = operations.harness_freeze.is_some();
     operations
-        .harness_freeze
+        .run
         .as_ref()
-        .map(|_| "the session is frozen for a harness move")
+        .is_some_and(|run| run.finished.is_none())
+        || operations
+            .queue
+            .iter()
+            .any(|pending| !frozen || crate::store_open::left::starts_a_run(pending))
 }
 
 /// Checks the machine-move fence before loading the view. A retained moved head refuses new
