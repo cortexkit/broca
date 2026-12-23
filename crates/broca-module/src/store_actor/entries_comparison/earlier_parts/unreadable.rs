@@ -9,6 +9,7 @@ use broca_session_store::session::PartError;
 
 use super::super::tag_map_tests::note_a_tool;
 use super::named::{picture, tag_read};
+use super::references::first_run;
 use super::*;
 
 /// Every file under `root`, with its bytes.
@@ -226,6 +227,128 @@ fn a_part_that_cannot_be_read_says_so() {
     });
 }
 
+/// Asks for the message with id `mid` in every way that names one. The refusals that are a
+/// part's, each with the number the part ends at. Any other answer has to say that nobody has the
+/// message.
+async fn refused_by_id(side: &Side, key: &BindIdentity, mid: &str) -> Vec<(u64, PartError)> {
+    let mut request = SessionReadRequest::new(key.clone(), None, Some(1));
+    request.after_mid = Some(mid.into());
+    request.include_sealed = true;
+    let mut told = Vec::new();
+    match side.registry.read(request).await {
+        Err(ServeError::UnknownMid(_)) => {}
+        Err(ServeError::SealedPartUnreadable { through, reason }) => {
+            told.push((through.ordinal, reason));
+        }
+        other => panic!("after {mid}: {other:?}"),
+    }
+    let request = json!({"from_mid": mid, "include_sealed": true});
+    let request = serde_json::from_value(request).unwrap();
+    use crate::history::HistoryError;
+    match crate::history::read(&side.registry, key, &request).await {
+        Err(HistoryError::Refused { code, .. }) => assert_eq!(code, "unknown_mid"),
+        Err(HistoryError::Serve(ServeError::SealedPartUnreadable { through, reason })) => {
+            told.push((through.ordinal, reason));
+        }
+        other => panic!("from {mid}: {other:?}"),
+    }
+    match entries(side, key, json!({"by": "mids", "mids": [mid]})).await {
+        Ok(page) => assert_eq!(page["entries"], json!([])),
+        Err(refusal) => {
+            assert_eq!(refusal["code"], "sealed_part_unreadable");
+            let ends = refusal["detail"]["through"]["ordinal"].as_u64().unwrap();
+            let same = |(at, reason): &&(u64, PartError)| {
+                *at == ends && refusal["detail"]["reason"] == reason.reason()
+            };
+            told.push(
+                *told
+                    .iter()
+                    .find(same)
+                    .unwrap_or_else(|| panic!("{refusal}")),
+            );
+        }
+    }
+    told
+}
+
+/// Nobody is told that a message is unknown while one part can't be read, wherever in the chat
+/// that part is. What the others hold is found.
+#[test]
+fn one_unreadable_part_leaves_no_id_unknown() {
+    on_a_large_stack("one_unreadable_part_leaves_no_id_unknown", || async {
+        let steps = ["c1", "c2", "c3"].map(|id| text_step(id, "Done."));
+        let mut chat = chat(steps.into()).await;
+        for lost in 0..chat.parts.len() {
+            let mut parts = chat.parts.clone();
+            parts[lost].store = "a-later-store".into();
+            let name = format!("lost-{lost}");
+            chat.side.key = chat::continuing(&chat.side, &parts, &name).await;
+            let (side, key) = (&chat.side, chat.side.key.clone());
+            first_run(side, &name, "go on", compacting_manifest(true)).await;
+            let ends = parts[lost].part.through.ordinal;
+            let asked = refused_by_id(side, &key, "nobody has this").await;
+            assert_eq!(asked, [(ends, PartError::Unsupported); 3], "{lost}");
+            for (at, part) in chat.parts.iter().enumerate() {
+                let mid = part.part.through.mid.as_str();
+                if at == lost {
+                    let asked = refused_by_id(side, &key, mid).await;
+                    assert_eq!(asked, [(ends, PartError::Unsupported); 3], "{lost}");
+                    continue;
+                }
+                let page = entries(side, &key, json!({"by": "mids", "mids": [mid]})).await;
+                let found = by_number(&page.unwrap(), "entries")[0].0;
+                assert_eq!(found, part.part.through.ordinal);
+            }
+        }
+        chat.side.key = chat.old.clone();
+    });
+}
+
+/// A session is in one root of the store, and its part has to be found there. When it is damaged,
+/// the refusal says that, and not what the other roots say, which don't have it.
+#[test]
+fn a_damaged_part_is_damaged_in_any_root() {
+    use broca_records::session_storage::StorageClass;
+    on_a_large_stack("a_damaged_part_is_damaged_in_any_root", || async {
+        let chat = chat(vec![]).await;
+        let side = &chat.side;
+        let part = chat.parts[0].clone();
+        let key = chat::continuing(side, std::slice::from_ref(&part), "s3").await;
+        let addr = broca_core::session_addr(&chat.old);
+        let mut root = StorageClass::Ordinary.store_root(&side.dir);
+        let written: Vec<_> = files(&root)
+            .into_iter()
+            .map(|(path, _)| path)
+            .filter(|path| path.components().any(|name| name.as_os_str() == &*addr))
+            .collect();
+        let head = written.iter().find(|path| path.ends_with("head")).unwrap();
+        let length = std::fs::metadata(head).unwrap().len() as usize;
+        change_a_byte(head, length / 2);
+        let names = written.iter().map(|path| path.strip_prefix(&root).unwrap());
+        let names: Vec<PathBuf> = names.map(Path::to_owned).collect();
+        let reason = async || {
+            let request = SessionReadRequest::new(key.clone(), Some(1), Some(1));
+            match side.registry.read(request).await {
+                Err(ServeError::SealedPartUnreadable { reason, .. }) => reason,
+                other => panic!("{other:?}"),
+            }
+        };
+        for class in StorageClass::ALL {
+            let to = class.store_root(&side.dir);
+            for name in names.iter().filter(|_| to != root) {
+                std::fs::create_dir_all(to.join(name).parent().unwrap()).unwrap();
+                std::fs::rename(root.join(name), to.join(name)).unwrap();
+            }
+            root = to;
+            assert_eq!(reason().await, PartError::Damaged, "{class}");
+        }
+        for name in &names {
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        assert_eq!(reason().await, PartError::Missing);
+    });
+}
+
 /// One damaged block takes only its own messages, and a part that was repaired is read at the
 /// next question.
 #[test]
@@ -237,7 +360,7 @@ fn a_damaged_block_takes_only_its_own_messages() {
         let part = chat::archive_locked(&chat.archives(), "long", (1, 0), imports, &key).await;
         let written = files(&chat.archives());
         let parts = [part.clone()];
-        chat.side.key = chat::continuing(&chat.side, &parts, "long").await;
+        chat.side.key = chat::started(&mut chat, &parts, "long").await;
         let (side, key) = (&chat.side, &chat.side.key);
         let page = |from: u64| {
             let mut request = SessionReadRequest::new(key.clone(), Some(from), Some(1));
@@ -272,6 +395,10 @@ fn a_damaged_block_takes_only_its_own_messages() {
         let first: Vec<u64> = (1..=500).step_by(50).take(lost.len()).collect();
         assert_eq!(lost, first);
         assert!(!lost.is_empty() && lost.len() < 10, "{lost:?}");
+        // The part is open, and its index says where the message is. Only the message can't be read.
+        let asked = refused_by_id(side, key, "plain/1").await;
+        assert_eq!(asked, [(2_000, PartError::Damaged); 3]);
+        assert!(refused_by_id(side, key, "nobody has this").await.is_empty());
         std::fs::write(path, whole).unwrap();
         for ordinal in lost {
             page(ordinal).await.unwrap();

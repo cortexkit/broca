@@ -482,6 +482,8 @@ Imported or adopted messages without one omit `model` (unknown); the projection
 never guesses or copies the session's current model. Messages written by a run keep theirs.
 Display rows alone expose the output-reference descriptors from §9.13: the reply
 set on `row.output_refs`, and each opted-in call's set on its tool-call part.
+A reply's row has none of them while a reference in it leads into an earlier part of the chat that
+can't be read; `session.output_refs` then refuses that reply's set as `sealed_part_unreadable`.
 Default `session.read`, `run.status`, stored messages and subscribe bytes are unchanged.
 
 Read-entry `written_at` is an optional Unix-millisecond time in the **entry envelope**, never

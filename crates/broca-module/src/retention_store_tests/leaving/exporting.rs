@@ -767,7 +767,15 @@ async fn the_wire_forms_are_the_contracts() {
     let ask = async |method: &str, principal: &BindPrincipal, params: serde_json::Value| {
         let operation = decode(method, &params, true).unwrap()?;
         let scope = SendScope::Internal;
-        run(&rig.registry, &key, Some(principal), &scope, operation).await
+        run(
+            &rig.registry,
+            &key,
+            Some(principal),
+            &scope,
+            None,
+            operation,
+        )
+        .await
     };
     let exported = json!({"move_id": MOVE, "through_mid": "m4", "reader": READER,
         "request_key": "k", "sealed": true});

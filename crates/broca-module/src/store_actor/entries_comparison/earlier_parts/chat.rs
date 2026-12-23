@@ -163,6 +163,33 @@ pub async fn continuing_locked(
     key
 }
 
+/// [`continuing`], with a run of the chat's owner that was stopped before it had a message. The
+/// session has a plan and a compaction provider then, as one that a move created has, and still
+/// no message.
+pub async fn started(chat: &mut Chat, parts: &[EarlierPart], name: &str) -> BindIdentity {
+    let mut start = first_start(chat).await;
+    start.run_id = format!("{name}-run");
+    start.submission_id = None;
+    start.send_id = None;
+    start.request_identity_digest = None;
+    let end = Record::RunEnd(RunEnd {
+        run_id: start.run_id.clone(),
+        reason: broca_protocol::RunFinishReason::Cancelled,
+        usage: None,
+        ts_ms: None,
+        retries_used: 0,
+        interrupt_reason: None,
+        error: None,
+    });
+    let key = continuing(&chat.side, parts, name).await;
+    let before = std::mem::replace(&mut chat.side.key, key);
+    let mut session = writer(&chat.side).await;
+    let records = [Record::RunStart(start), end];
+    session.append(&records, true).await.unwrap();
+    session.close().await.unwrap();
+    std::mem::replace(&mut chat.side.key, before)
+}
+
 /// Adds a message with a picture to the session of `side`'s key, as a run of its own that was
 /// stopped before its first step.
 async fn add_a_picture(side: &Side) {
@@ -240,7 +267,7 @@ async fn add_a_picture(side: &Side) {
 }
 
 /// The start of a session's run `r1`.
-async fn start_of_first_run(
+pub async fn start_of_first_run(
     session: &Session<LocalBackend>,
 ) -> Box<broca_session_store::record::RunStart> {
     let start = session.find_id(IdKind::RunId, "r1").await.unwrap();
