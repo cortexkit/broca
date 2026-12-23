@@ -3,12 +3,16 @@ use std::{
     time::Duration,
 };
 
-use async_nats::{ClientError, ConnectErrorKind, Event};
+use async_nats::{ClientError, ConnectErrorKind, Event, ServerError};
 use cortexkit_bus_nats::NatsConnectionEvent;
 use tokio::time::Instant;
 
 const OUTAGE_ERROR_AFTER: Duration = Duration::from_secs(5 * 60);
 const OUTAGE_DEGRADED_AFTER: Duration = Duration::from_secs(60);
+/// What async-nats says when the login couldn't be signed.
+const NO_SIGNATURE: &str = "failed signing nonce";
+/// What the broker says, in lower case, before it closes a connection whose login ran out.
+const LOGIN_ENDED: &str = "user authentication expired";
 
 /// Tracks one outage across credential issue, automatic retries, and explicit redials.
 #[derive(Default)]
@@ -18,6 +22,8 @@ pub(super) struct ReconnectLog(Mutex<State>);
 struct State {
     dial: u64,
     outage: Option<Outage>,
+    /// The broker said that this connection's login ran out, so it closes the connection next.
+    login_ended: bool,
 }
 
 #[derive(Default)]
@@ -30,6 +36,9 @@ struct Outage {
 struct TransportOutage {
     started: Instant,
     failed_attempts: u64,
+    /// The login ran out, as it does every ten minutes, and no attempt to connect with a new
+    /// one has failed.
+    planned: bool,
     alarm: tokio::task::AbortHandle,
 }
 
@@ -110,7 +119,9 @@ impl ReconnectLog {
                 ]
                 .into_iter()
                 .find(|kind| kind.to_string() == *reason);
-                if kind.is_some() {
+                // Credential Vault signs the login. While it restarts there is no signature, and
+                // nothing was refused.
+                if kind.is_some() || reason.contains(NO_SIGNATURE) {
                     if dial == state.dial {
                         self.failed_attempt(&mut state, reason);
                     }
@@ -122,22 +133,40 @@ impl ReconnectLog {
                             .and_then(|outage| outage.transport.as_mut())
                         {
                             outage.failed_attempts += 1;
+                            outage.planned = false;
                         }
                     }
                     tracing::error!(target: "bus", %reason, "ck-bus reconnect attempt refused or failed");
                 }
             }
+            NatsConnectionEvent::Event(Event::ServerError(ServerError::Other(reason)))
+                if reason.to_ascii_lowercase().contains(LOGIN_ENDED) =>
+            {
+                if dial == state.dial {
+                    state.login_ended = true;
+                }
+                tracing::debug!(target: "bus", %reason, "ck-bus login ran out; connecting with a new one");
+            }
             NatsConnectionEvent::Event(Event::Disconnected) if dial == state.dial => {
+                let planned = std::mem::take(&mut state.login_ended);
                 let outage = state.outage.get_or_insert_with(Outage::default);
                 if outage.transport.is_none() {
-                    tracing::warn!(target: "bus", "ck-bus connection lost; reconnecting");
-                    outage.transport = Some(self.start_transport_outage(0));
+                    if !planned {
+                        tracing::warn!(target: "bus", "ck-bus connection lost; reconnecting");
+                    }
+                    outage.transport = Some(self.start_transport_outage(0, planned));
                 }
             }
             NatsConnectionEvent::Event(Event::Connected) if dial == state.dial => {
+                state.login_ended = false;
                 if let Some(outage) = state.outage.take().and_then(|outage| outage.transport) {
-                    tracing::info!(target: "bus", downtime_ms = outage.started.elapsed().as_millis() as u64,
-                        attempts = outage.failed_attempts + 1, "ck-bus connection restored");
+                    let downtime_ms = outage.started.elapsed().as_millis() as u64;
+                    if outage.planned {
+                        tracing::debug!(target: "bus", downtime_ms, "ck-bus connected with its new login");
+                    } else {
+                        tracing::info!(target: "bus", downtime_ms,
+                            attempts = outage.failed_attempts + 1, "ck-bus connection restored");
+                    }
                 }
             }
             // Preserve other client diagnostics hidden by the async-nats log ceiling.
@@ -157,15 +186,23 @@ impl ReconnectLog {
         let outage = state.outage.get_or_insert_with(Outage::default);
         if let Some(transport) = &mut outage.transport {
             transport.failed_attempts += 1;
+            if std::mem::take(&mut transport.planned) {
+                tracing::warn!(target: "bus", reason, "ck-bus connection attempt failed; reconnecting");
+                return;
+            }
             tracing::debug!(target: "bus", reason, attempts = transport.failed_attempts,
                 "ck-bus connection retry failed");
         } else {
             tracing::warn!(target: "bus", reason, "ck-bus connection attempt failed; reconnecting");
-            outage.transport = Some(self.start_transport_outage(1));
+            outage.transport = Some(self.start_transport_outage(1, false));
         }
     }
 
-    fn start_transport_outage(self: &Arc<Self>, failed_attempts: u64) -> TransportOutage {
+    fn start_transport_outage(
+        self: &Arc<Self>,
+        failed_attempts: u64,
+        planned: bool,
+    ) -> TransportOutage {
         let started = Instant::now();
         let log = Arc::downgrade(self);
         // A quiet publisher may have no more callers to check the outage deadline.
@@ -184,6 +221,7 @@ impl ReconnectLog {
         TransportOutage {
             started,
             failed_attempts,
+            planned,
             alarm,
         }
     }
@@ -258,6 +296,48 @@ mod tests {
         assert_eq!(fields.0["message"], "ck-bus connection restored");
         assert_eq!(fields.0["attempts"], "3");
         assert_eq!(fields.0["downtime_ms"], "20000");
+    }
+
+    /// The bus login lasts about ten minutes. Connecting again with a new one is no news, but a
+    /// new login that doesn't get through is an outage like any other.
+    #[tokio::test(start_paused = true)]
+    async fn a_login_that_ran_out_is_logged_only_when_the_new_one_fails() {
+        let capture = Capture::default();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+        let log = Arc::new(ReconnectLog::default());
+        let observe = log.observe_dial();
+        let ended = Event::ServerError(ServerError::Other(
+            "nats: User Authentication Expired".into(),
+        ));
+        let failed = Event::ClientError(ClientError::Other(ConnectErrorKind::Io.to_string()));
+        let logged = || {
+            let mut captured = capture.0.lock().unwrap();
+            let levels = captured.drain(..).map(|(level, _)| level);
+            levels.filter(|level| *level != Level::DEBUG).collect()
+        };
+        let none: Vec<Level> = Vec::new();
+
+        observe(NatsConnectionEvent::Event(&ended));
+        observe(NatsConnectionEvent::Event(&Event::Disconnected));
+        observe(NatsConnectionEvent::Event(&Event::Connected));
+        assert_eq!(logged(), none);
+
+        observe(NatsConnectionEvent::Event(&ended));
+        observe(NatsConnectionEvent::Event(&Event::Disconnected));
+        observe(NatsConnectionEvent::Event(&failed));
+        observe(NatsConnectionEvent::Event(&failed));
+        assert_eq!(logged(), [Level::WARN]);
+        observe(NatsConnectionEvent::Event(&Event::Connected));
+        assert_eq!(logged(), [Level::INFO]);
+
+        // The next loss has nothing to do with the login. The vault restarts with the service,
+        // so it can't sign the first new logins.
+        observe(NatsConnectionEvent::Event(&Event::Disconnected));
+        let unsigned = Event::ClientError(ClientError::Other("failed signing nonce".into()));
+        observe(NatsConnectionEvent::Event(&unsigned));
+        observe(NatsConnectionEvent::Event(&unsigned));
+        assert_eq!(logged(), [Level::WARN]);
     }
 
     #[tokio::test(start_paused = true)]
