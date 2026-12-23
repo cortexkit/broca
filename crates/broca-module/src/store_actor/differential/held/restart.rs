@@ -119,7 +119,7 @@ async fn seed_queued_delivery(side: &Side, delivery: Option<broca_protocol::Deli
     }
 }
 
-async fn resume_command(side: &Side) {
+pub(super) async fn resume_command(side: &Side) {
     let actor = side.registry.actor_for(&side.key).await.unwrap();
     let (reply, answer) = tokio::sync::oneshot::channel();
     assert!(actor

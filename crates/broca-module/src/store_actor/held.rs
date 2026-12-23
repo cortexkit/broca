@@ -192,9 +192,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .run
             .as_ref()
             .filter(|active| active.run_id.0 == run.run_id);
-        let live_step_boundary = !kept
-            && run.paused.is_none()
-            && live.is_some_and(|active| !active.cancel.is_cancelled());
+        let live_step_boundary =
+            run.paused.is_none() && live.is_some_and(|active| !active.cancel.is_cancelled());
         if (self.run.is_some() && live.is_none())
             || live.is_some_and(|active| active.cancel.is_cancelled())
             || run
