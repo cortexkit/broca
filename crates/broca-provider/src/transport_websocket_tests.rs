@@ -333,7 +333,7 @@ fn provider(mock: &Mock) -> LiveProvider<OpenAiResponsesChatgpt> {
     provider_at_url(mock.url.clone())
 }
 
-fn provider_at_url(url: String) -> LiveProvider<OpenAiResponsesChatgpt> {
+pub(super) fn provider_at_url(url: String) -> LiveProvider<OpenAiResponsesChatgpt> {
     let mut frozen = openai_responses_chatgpt_frozen_config("m");
     frozen.base_url = Some(url);
     LiveProvider::new(

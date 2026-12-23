@@ -22,6 +22,12 @@ use tungstenite::{
 
 #[path = "transport_websocket_pool.rs"]
 mod pool;
+#[path = "transport/queued_request.rs"]
+mod queued_request;
+use queued_request::{FrameClaim, QueuedRequest, SendFailure};
+#[cfg(test)]
+#[path = "transport/tests/websocket_send_check.rs"]
+mod send_check_tests;
 pub use pool::Connections;
 pub(super) use pool::Lease;
 
@@ -374,6 +380,8 @@ enum UpgradeFailure {
     Refused(u16, Box<ProviderError>),
     /// No socket for this attempt: send it over HTTPS instead.
     Transport,
+    /// The run's check refused, so no connection was made and nothing goes over HTTPS either.
+    NotAllowed(Box<ProviderError>),
 }
 
 type HttpsPolicy = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -592,6 +600,7 @@ impl Session {
 
     async fn connection(
         &self,
+        client: &ProviderHttpClient,
         request: &PreparedHttpRequest,
     ) -> Result<(Arc<Socket>, bool), UpgradeFailure> {
         let now = self.now();
@@ -630,6 +639,11 @@ impl Session {
                 }
             }
         }
+        client
+            .send_check
+            .ask()
+            .await
+            .map_err(|error| UpgradeFailure::NotAllowed(Box::new(error)))?;
         let generation = {
             let mut state = self.state.lock().unwrap();
             state.generation += 1;
@@ -739,7 +753,10 @@ struct SendCommand {
     quota_observer: Option<Arc<dyn crate::quota::QuotaObserver>>,
     text: String,
     response_create: bool,
-    result: oneshot::Sender<Result<Instant, std::io::Error>>,
+    /// Asked by the pump right before the write, however long the command was queued.
+    check: super::send_check::SendCheck,
+    claim: Arc<FrameClaim>,
+    result: oneshot::Sender<Result<Instant, SendFailure>>,
 }
 
 struct Socket {
@@ -999,10 +1016,22 @@ where
                 let message = tokio::select! {
                     biased;
                     command = commands.recv() => {
-                        let Some(command) = command else { break };
+                        let Some(mut command) = command else { break };
+                        let allowed = tokio::select! {
+                            biased;
+                            // The attempt stopped waiting for this command, and so revoked it.
+                            _ = command.result.closed() => continue,
+                            allowed = command.check.ask() => allowed,
+                        };
+                        if let Err(error) = allowed {
+                            let _ = command.result.send(Err(SendFailure::NotAllowed(Box::new(error))));
+                            continue;
+                        }
+                        // Nothing may be awaited between the check's yes and the write.
+                        if !command.claim.begin_write() { continue; }
                         let result = stream.send(Message::Text(command.text.into())).await
                             .map(|()| Instant::now())
-                            .map_err(|_| std::io::Error::other("Responses socket send failed"));
+                            .map_err(|_| SendFailure::Write);
                         let failed = result.is_err();
                          if !failed {
                              // A kept socket can serve another run, including one without a
@@ -1198,8 +1227,9 @@ async fn drive_socket(
     trace: &mut AttemptTrace,
 ) -> Result<Vec<NormalizedEvent>, AttemptFailure> {
     trace.transport = Some("websocket".into());
-    let (socket, reused) = match session.connection(request).await {
+    let (socket, reused) = match session.connection(client, request).await {
         Ok(connection) => connection,
+        Err(UpgradeFailure::NotAllowed(error)) => return Err(trace.withhold(*error)),
         Err(UpgradeFailure::AuthRejected(status)) => {
             trace.http_status = Some(status);
             let mut error = transport_error(
@@ -1408,6 +1438,7 @@ async fn drive_socket(
         }
     }
     trace.ask_before_attempt(request).await?;
+    trace.ask_send_check(client).await?;
     // Reserve the actual response.create bytes, including continuation metadata, before
     // enqueueing the command. The pump cannot write a model request ahead of this receipt.
     if trace.attempt_hook.is_some() {
@@ -1427,30 +1458,37 @@ async fn drive_socket(
         STREAM_IDLE_TIMEOUT,
         normalizer.content_deadline(),
     );
+    let claim = Arc::new(FrameClaim::default());
+    let queued = QueuedRequest::new(trace, client, &claim);
     let sent = before_expiry!(deadlines, async {
-        // The pump may write a frame before reporting that the send failed. The upgrade
-        // handshake above carries no model input and does not set this fact.
-        trace.model_request_may_be_written = true;
         socket
             .send
             .send(SendCommand {
                 quota_observer: request.quota_observer.clone(),
                 text,
                 response_create: true,
+                check: client.send_check.clone(),
+                claim,
                 result,
             })
             .await
-            .map_err(|_| ())?;
-        if let Some(observation) = trace.websocket_observation.upgrade() {
+            .map_err(|_| None)?;
+        if let Some(observation) = queued.trace.websocket_observation.upgrade() {
             observation.lock().unwrap().response_create_enqueued += 1;
         }
-        receive.await.map_err(|_| ())?.map_err(|_| ())
+        // The pump may have begun the write even when its answer never arrives.
+        receive.await.map_err(|_| None)?.map_err(Some)
     });
-    let Some(Ok(sent_at)) = sent else {
-        return Err(AttemptFailure::transport(
-            transport_error("Responses socket send failed"),
-            AttemptOutcome::ChunkError,
-        ));
+    drop(queued);
+    let sent_at = match sent {
+        Some(Ok(sent_at)) => sent_at,
+        Some(Err(Some(SendFailure::NotAllowed(error)))) => return Err(trace.withhold(*error)),
+        Some(Err(_)) | None => {
+            return Err(AttemptFailure::transport(
+                transport_error("Responses socket send failed"),
+                AttemptOutcome::ChunkError,
+            ))
+        }
     };
     trace.note_reached_server();
     trace.cache_work.start(request);
@@ -2087,6 +2125,8 @@ mod pump_tests {
             quota_observer: None,
             text: "test-payload".repeat(4),
             response_create: false,
+            check: Default::default(),
+            claim: Default::default(),
             result,
         })
         .await
@@ -2210,6 +2250,8 @@ mod pump_tests {
                 quota_observer: None,
                 text: "other".into(),
                 response_create: false,
+                check: Default::default(),
+                claim: Default::default(),
                 result,
             })
             .await
@@ -2427,6 +2469,8 @@ mod pump_tests {
             quota_observer: None,
             text: "next".into(),
             response_create: false,
+            check: Default::default(),
+            claim: Default::default(),
             result,
         })
         .await
@@ -2844,6 +2888,8 @@ async fn quota_websocket_reuse_updates_or_removes_run_attribution() {
                 quota_observer: observer,
                 text: "{}".into(),
                 response_create: true,
+                check: Default::default(),
+                claim: Default::default(),
                 result,
             })
             .await

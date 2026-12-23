@@ -28,7 +28,10 @@ impl AttemptTrace {
         billing_outcome: Option<BillingAttemptOutcome>,
     ) -> Result<(), ProviderError> {
         if let (Some(hook), Some(id)) = (&self.attempt_hook, self.attempt_id.take()) {
+            let never_sent = self.never_sent();
             let billing_outcome = billing_outcome.unwrap_or_else(|| match outcome {
+                // A request that never left has no answer to fail, whatever ended its attempt.
+                _ if never_sent => BillingAttemptOutcome::Cancelled,
                 AttemptOutcome::SocketSilent => BillingAttemptOutcome::IdleTimeout,
                 // Unfamiliar attempt outcomes remain unknown for billing.
                 _ => serde_json::from_value(serde_json::Value::String(outcome.as_str().into()))
@@ -47,7 +50,7 @@ impl AttemptTrace {
                     .unwrap_or_default(),
                 self.vendor_request_id.take(),
             );
-            if self.withheld {
+            if never_sent {
                 // Said outright, so that no reader takes the reservation for a possible send.
                 response.sent = AttemptSent::No;
                 response.outcome = billing_outcome;

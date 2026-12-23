@@ -1,10 +1,11 @@
 //! The check a run puts on its own clone of the HTTP client. It is asked right before every
-//! model request and cache warm that goes out over HTTP, whichever retry, client or fallback
-//! sends it, so no caller has to remember to ask.
+//! model request and cache warm that goes out, over HTTP or a Responses websocket, whichever
+//! retry, client or fallback sends it, so no caller has to remember to ask.
 //!
 //! `StepRuntime::before_attempt` is asked once per attempt of one step. This check is also asked
 //! before the uncompressed resend inside an attempt, and once more after a journal reservation,
-//! which can take long enough for the first answer to be out of date.
+//! which can take long enough for the first answer to be out of date. A websocket is also checked
+//! before it connects, and its requests by the task that writes them, right before the write.
 
 use super::*;
 use broca_core::provider::BeforeAttempt;
@@ -21,25 +22,33 @@ impl std::fmt::Debug for SendCheck {
     }
 }
 
+impl SendCheck {
+    pub(super) fn is_set(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(super) async fn ask(&self) -> Result<(), ProviderError> {
+        match &self.0 {
+            Some(check) => check.check().await,
+            None => Ok(()),
+        }
+    }
+}
+
 impl ProviderHttpClient {
     /// This client, asking `check` right before each model request and cache warm it sends over
-    /// HTTP. A refusal ends the call with exactly the check's error: nothing is sent and nothing
-    /// is retried. A request that is already on its way is never asked about again. Requests over
-    /// a Responses websocket and requests sent through [`Self::for_host`] are not asked about.
+    /// HTTP or a Responses websocket, and before it opens such a websocket. A refusal ends the
+    /// call with exactly the check's error: nothing is sent and nothing is retried. A request
+    /// that is already on its way is never asked about again. Requests sent through
+    /// [`Self::for_host`] are not asked about.
     pub fn with_send_check(mut self, check: Arc<dyn BeforeAttempt>) -> Self {
         self.send_check = SendCheck(Some(check));
         self
     }
 
-    async fn ask(&self) -> Result<(), ProviderError> {
-        match &self.send_check.0 {
-            Some(check) => check.check().await,
-            None => Ok(()),
-        }
-    }
-
     pub(super) async fn ask_warm_check(&self) -> Result<(), broca_core::WarmFailure> {
-        self.ask()
+        self.send_check
+            .ask()
             .await
             .map_err(|error| broca_core::WarmFailure::Provider(Box::new(error)))
     }
@@ -50,10 +59,24 @@ impl AttemptTrace {
         &mut self,
         client: &ProviderHttpClient,
     ) -> Result<(), AttemptFailure> {
-        client.ask().await.map_err(|error| {
-            self.withheld = true;
-            AttemptFailure::transport_without_reissue(error, AttemptOutcome::Cancelled)
-        })
+        client
+            .send_check
+            .ask()
+            .await
+            .map_err(|error| self.withhold(error))
+    }
+
+    /// End this attempt with the check's `error`: it is neither recorded as sent nor retried.
+    pub(super) fn withhold(&mut self, error: ProviderError) -> AttemptFailure {
+        self.withheld = true;
+        AttemptFailure::transport_without_reissue(error, AttemptOutcome::Cancelled)
+    }
+
+    /// Whether a reserved request is known never to have been sent: the check held it back, or
+    /// the socket pump had not begun to write it when the attempt ended.
+    pub(super) fn never_sent(&self) -> bool {
+        self.withheld
+            || self.transport.as_deref() == Some("websocket") && !self.model_request_may_be_written
     }
 
     /// End the step whose attempt was held back, and return its error with the retries sent. A

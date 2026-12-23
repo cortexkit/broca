@@ -1,5 +1,6 @@
 //! A run's check on its HTTP client: asked right before every request, again after a journal
-//! reservation, and never about a request that is already on its way.
+//! reservation, and never about a request that is already on its way. `websocket_send_check.rs`
+//! tests the same check on Responses websockets.
 
 use super::*;
 use crate::families::anthropic_frozen_config;
@@ -10,9 +11,9 @@ use broca_core::{
 };
 use broca_records::record::AttemptSent;
 
-type Order = Arc<Mutex<Vec<&'static str>>>;
+pub(in crate::transport) type Order = Arc<Mutex<Vec<&'static str>>>;
 
-fn withdrawn() -> ProviderError {
+pub(in crate::transport) fn withdrawn() -> ProviderError {
     serde_json::from_value(serde_json::json!({
         "class": "transient",
         "message": "The model list was withdrawn. The next request was not sent.",
@@ -23,14 +24,14 @@ fn withdrawn() -> ProviderError {
 }
 
 /// Says yes to the first `yes` questions and no to every later one.
-struct YesFor {
+pub(in crate::transport) struct YesFor {
     yes: usize,
     asked: AtomicUsize,
     order: Order,
 }
 
 impl YesFor {
-    fn new(yes: usize, order: &Order) -> Arc<Self> {
+    pub(in crate::transport) fn new(yes: usize, order: &Order) -> Arc<Self> {
         Arc::new(Self {
             yes,
             asked: AtomicUsize::new(0),
@@ -56,13 +57,13 @@ impl BeforeAttempt for YesFor {
 type Entry = (AttemptId, PhysicalSend, Option<AttemptEnvelope>);
 
 /// Journals steps and warms alike, as a reader would find them: an entry without a close is open.
-struct Journal {
+pub(in crate::transport) struct Journal {
     order: Order,
     entries: Mutex<Vec<Entry>>,
 }
 
 impl Journal {
-    fn new(order: &Order) -> Arc<Self> {
+    pub(in crate::transport) fn new(order: &Order) -> Arc<Self> {
         Arc::new(Self {
             order: order.clone(),
             entries: Default::default(),
@@ -78,7 +79,7 @@ impl Journal {
     }
 
     /// The closes in reservation order, read back from their serialized records.
-    fn closes(&self) -> Vec<AttemptEnvelope> {
+    pub(in crate::transport) fn closes(&self) -> Vec<AttemptEnvelope> {
         let entries = self.entries.lock().unwrap();
         entries
             .iter()
@@ -147,7 +148,7 @@ impl AttemptHook for Journal {
 }
 
 /// Closed as never sent: nothing a reader could take for a request that may have been billed.
-fn assert_never_sent(close: &AttemptEnvelope) {
+pub(in crate::transport) fn assert_never_sent(close: &AttemptEnvelope) {
     let finished_at_ms = close.finished_at_ms;
     assert_eq!(
         *close,
@@ -168,7 +169,7 @@ fn answer(status: u16, body: &'static [u8]) -> ScriptResponse {
     }
 }
 
-async fn step<F: WireFamily + 'static>(
+pub(in crate::transport) async fn step<F: WireFamily + 'static>(
     provider: &LiveProvider<F>,
     opts: CallOptions,
     journal: Option<Arc<Journal>>,
@@ -204,7 +205,7 @@ async fn sealed_step<F: WireFamily + 'static>(
 }
 
 /// The step ended with exactly the check's error, after `retries` retries.
-fn assert_blocked(events: &[NormalizedEvent], retries: u32) {
+pub(in crate::transport) fn assert_blocked(events: &[NormalizedEvent], retries: u32) {
     let errors: Vec<_> = events
         .iter()
         .filter_map(|event| match event {

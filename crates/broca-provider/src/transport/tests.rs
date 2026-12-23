@@ -2077,7 +2077,7 @@ async fn chatgpt_response_deadline_http_errors_still_retry() {
 
 /// Make one test provider's retry waits virtual: they return at once and count as elapsed
 /// retry time. Returns the waits the step asked for, in order.
-fn use_virtual_retry_waits<F: WireFamily + 'static>(
+pub(super) fn use_virtual_retry_waits<F: WireFamily + 'static>(
     provider: &mut LiveProvider<F>,
 ) -> Arc<Mutex<Vec<Duration>>> {
     let waits = Arc::new(Mutex::new(Vec::new()));
@@ -5507,7 +5507,7 @@ async fn codex_cancel_during_a_long_server_wait_stops_before_resend() {
 #[path = "tests/network_retry.rs"]
 mod network_retry;
 #[path = "tests/send_check.rs"]
-mod send_check;
+pub(super) mod send_check;
 
 /// Every family other than the two OpenAI Responses families uses this retry schedule: a
 /// `Retry-After` is capped at 120 s, and a 429 without one is still retried on the 2 s
@@ -5592,7 +5592,7 @@ fn retry_test_provider_at(url: String) -> LiveProvider<RetryTestFamily> {
     provider
 }
 
-fn attempt_records(events: &[NormalizedEvent]) -> Vec<&ModelAttempt> {
+pub(super) fn attempt_records(events: &[NormalizedEvent]) -> Vec<&ModelAttempt> {
     events
         .iter()
         .filter_map(|event| match event {
@@ -6024,7 +6024,7 @@ async fn deterministic_decode_failure_is_capped_at_one_retry() {
     assert_eq!(server.request_bodies().len(), 2);
 }
 
-fn terminal_error_if_any(events: &[NormalizedEvent]) -> Option<&ProviderError> {
+pub(super) fn terminal_error_if_any(events: &[NormalizedEvent]) -> Option<&ProviderError> {
     events.iter().find_map(|event| match event {
         NormalizedEvent::Control(ProviderControl::Error { error, .. }) => Some(error),
         _ => None,
