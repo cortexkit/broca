@@ -558,6 +558,7 @@ impl Side {
     async fn send_run(&self, run_id: &str) {
         self.send_run_to(&self.key, run_id).await;
     }
+    #[cfg(feature = "test-clock")]
     async fn send_to(&self, key: &BindIdentity) {
         self.send_run_to(key, "r1").await;
     }
