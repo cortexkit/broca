@@ -178,15 +178,24 @@ enum RefreshKey {
 }
 
 impl RefreshKey {
-    /// The key a list must be read under for `decision` to permit it.
-    fn of(decision: &TrustDecision) -> Result<Self, PollError> {
-        match decision {
+    /// The key a list must be read under for `check` to permit it.
+    ///
+    /// The first refreshes on a new computer often come before Model Catalog can answer, or
+    /// before it has a list. Their errors say so in the same words as a list read that fails for
+    /// that reason, so the refresh loop takes both for a start that isn't finished yet.
+    fn of(check: &TrustCheck) -> Result<Self, PollError> {
+        match &check.decision {
             TrustDecision::Verified(record) => Ok(Self::Verified(record.id.clone())),
             TrustDecision::Legacy => Ok(Self::LiveLegacy),
             TrustDecision::Withdrawn => Err(PollError::Withdrawn),
-            TrustDecision::Pending | TrustDecision::SavedLegacy | TrustDecision::Unreadable => {
-                Err(no_current_trust())
-            }
+            TrustDecision::Pending => Err(PollError::Refused {
+                code: Some(CATALOG_UNAVAILABLE.into()),
+                reason: "Model Catalog has no checked release yet".into(),
+            }),
+            TrustDecision::SavedLegacy | TrustDecision::Unreadable if !check.answered => Err(
+                PollError::Transport("Model Catalog didn't answer the trust check".into()),
+            ),
+            TrustDecision::SavedLegacy | TrustDecision::Unreadable => Err(no_current_trust()),
         }
     }
 
@@ -396,7 +405,7 @@ impl CatalogPoller {
         if let Some(before_key) = self.before_refresh_key.lock().unwrap().take() {
             before_key(trust);
         }
-        let key = RefreshKey::of(&check.decision)?;
+        let key = RefreshKey::of(&check)?;
         if !trust.is_current(&check) {
             return Err(no_current_trust());
         }
@@ -563,7 +572,7 @@ impl CatalogPoller {
                 return Ok(Ok(None));
             };
             let check = trust.check().await;
-            let current = RefreshKey::of(&check.decision)?;
+            let current = RefreshKey::of(&check)?;
             Ok(if key == Some(&current) {
                 Ok(Some(check))
             } else {
@@ -895,6 +904,9 @@ const CATALOG_RETRY_FIRST: Duration = Duration::from_secs(5);
 /// The longest wait between retries of a failing poll.
 const CATALOG_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 
+/// The code with which Model Catalog refuses a read while it has no list yet.
+const CATALOG_UNAVAILABLE: &str = "unavailable";
+
 /// How often to poll, and for how long after the first success, on a computer that started
 /// without a saved catalog. A newly installed fusiform serves the current models before it has
 /// loaded its price history. Rows it derives from the history, such as aliases and the prices of
@@ -953,7 +965,7 @@ pub fn spawn_catalog_poll(poller: Arc<CatalogPoller>) -> tokio::task::JoinHandle
                         .is_some_and(|until| tokio::time::Instant::now() < until)
                         && poller.cache.snapshot().is_err();
                     let unavailable = warming_up
-                        && matches!(&error, PollError::Refused { code: Some(code), .. } if code == "unavailable");
+                        && matches!(&error, PollError::Refused { code: Some(code), .. } if code == CATALOG_UNAVAILABLE);
                     if warming_up {
                         // A transport failure can be routine before Model Catalog starts, but it
                         // still counts. Only the explicit warm-up refusal is exempt.

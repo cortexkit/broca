@@ -54,6 +54,37 @@ fn trusted_poller(
     ))
 }
 
+/// On a new computer the first refreshes often come before Model Catalog answers, or before it has
+/// a checked release. Health says that the start isn't finished yet then, and names no fault. A
+/// trust answer that can't be read is a fault from the first refresh on.
+#[tokio::test(start_paused = true)]
+async fn a_start_without_a_trust_answer_reads_as_warm_up() {
+    let pending: CatalogTrust = serde_json::from_str(include_str!(
+        "../tests/fixtures/catalog-trust/first-release-pending-file.json"
+    ))
+    .unwrap();
+    for (observation, waiting, counted) in [
+        (TrustObservation::NoAnswer, Some("didn't answer"), true),
+        (TrustObservation::Record(pending), Some("no checked release"), false),
+        (TrustObservation::InvalidStatus, None, true),
+    ] {
+        let case = format!("{observation:?}");
+        let dir = test_dir();
+        let cache = Arc::new(CatalogCache::empty());
+        let route = Arc::new(FakeRoute::default());
+        let observe = move || observation.clone();
+        let task = spawn_catalog_poll(trusted_poller(&dir, route.clone(), cache.clone(), observe));
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        match waiting {
+            Some(outcome) => assert_waiting(startup_health(&cache), outcome),
+            None => assert_eq!(startup_health(&cache).0, HealthStatus::Degraded, "{case}"),
+        }
+        assert_eq!(cache.consecutive_refusals().0 > 0, counted, "{case}");
+        assert!(route.arguments.lock().unwrap().is_empty(), "{case}");
+        task.abort();
+    }
+}
+
 #[tokio::test]
 async fn refresh_rejects_unmarked_pages_even_at_since_zero() {
     for since_ms in [0, 5] {

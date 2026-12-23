@@ -41,6 +41,9 @@ struct Ticket {
 /// A decision is not a permanent permission. Check that it is still current at the point of use.
 pub(crate) struct TrustCheck {
     pub decision: TrustDecision,
+    /// Whether anything answered this check. A decision made without an answer rests on the saved
+    /// state alone, as at the start of a computer whose Model Catalog isn't up yet.
+    pub answered: bool,
     ticket: Ticket,
 }
 
@@ -309,6 +312,7 @@ impl CatalogTrustReader {
                     {
                         return TrustCheck {
                             decision,
+                            answered: *observation != TrustObservation::NoAnswer,
                             ticket: *latest,
                         };
                     }
@@ -321,6 +325,7 @@ impl CatalogTrustReader {
                 } else {
                     return TrustCheck {
                         decision: TrustDecision::Unreadable,
+                        answered: false,
                         ticket,
                     };
                 }
