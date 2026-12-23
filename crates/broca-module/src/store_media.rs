@@ -225,6 +225,26 @@ impl SessionIndex {
         self.slot().broken.clone()
     }
 
+    /// The index as it stood after `session`'s record `through`, for rendering a request sent
+    /// then, reading the records and the images' bytes over `reader`. It feeds on nothing after.
+    /// It starts from the index the log holding `through` started from, as an open does, and reads
+    /// the session's whole history only when no index was saved there.
+    pub async fn as_of<B: SessionBackend, R: SessionBackend + Send + Sync + 'static>(
+        session: &Session<B>,
+        reader: impl Fn() -> R,
+        through: u64,
+        parts: &dyn Parts,
+    ) -> Result<Self, broca_session_store::session::SessionError> {
+        let records = session.stored_records(reader());
+        let mut index = Self::new(session, Some(reader()));
+        index.start_from(records.media_at(through).await?, through, parts);
+        if let Some(before) = index.start_build() {
+            let history = records.media_history(before).await?;
+            index.built(Ok(history), through, parts);
+        }
+        Ok(index)
+    }
+
     /// The index `history` builds, which the media fold handed over for `session`'s records
     /// through `last` (see `Session::media_history`), reading bytes over `reader`. It feeds on
     /// nothing after: for rendering a session as it stands.
@@ -311,6 +331,12 @@ impl SessionIndex {
                 return;
             }
         };
+        self.start_from(loaded, last, parts);
+    }
+
+    /// Starts the index from `loaded`, whose feed ends at record `last`: from the saved index,
+    /// or waiting for a build when no saved index carries it there.
+    fn start_from(&mut self, loaded: LoadedMedia, last: u64, parts: &dyn Parts) {
         let LoadedMedia {
             saved,
             through,
@@ -1114,6 +1140,13 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         entries: &broca_session_store::record::EnrolledEntries,
     ) -> Result<broca_session_store::record::EnrollmentOverlayRef, SessionError> {
         broca_session_loop::Writer::put_enrollment(&mut *self.session, entries).await
+    }
+
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        broca_session_loop::Writer::run_starts(&*self.session, run_ids).await
     }
 
     async fn run_start(

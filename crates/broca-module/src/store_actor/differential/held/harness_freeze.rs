@@ -3,6 +3,7 @@ use crate::actor::LineageCmd;
 use broca_session_store::backend::{LocalBackend, SessionAddr};
 use broca_session_store::record::{HarnessFrozen, HarnessThawed, Record};
 
+mod parked;
 mod saved;
 
 pub(super) fn freeze() -> Record {
@@ -20,10 +21,14 @@ pub(super) fn thaw() -> Record {
 }
 
 pub(super) async fn thaw_parked(side: &Side, actor: &crate::registry::ActorHandle) {
+    transition(side, actor, thaw()).await;
+}
+
+async fn transition(side: &Side, actor: &crate::registry::ActorHandle, record: Record) {
     let (reply, result) = tokio::sync::oneshot::channel();
     assert!(actor
         .send(LineageCmd::HarnessTransitionForTest {
-            record: Box::new(thaw()),
+            record: Box::new(record),
             reply
         })
         .await

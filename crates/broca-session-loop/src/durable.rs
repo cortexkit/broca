@@ -304,6 +304,13 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.put_enrollment(entries).await
     }
 
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        self.writer.run_starts(run_ids).await
+    }
+
     async fn run_start(
         &self,
         run_id: &str,

@@ -17,6 +17,49 @@ const ADDRESS_LEN: usize = 16;
 const IDENTITY_LEN: usize = 64;
 const INCARNATION_LEN: usize = 32;
 
+/// The session a reference is into, without which state of it: what the reference's locator and
+/// incarnation say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartSession {
+    addr: SessionAddr,
+    /// The digest of the session's whole identity, as [`identity`] makes it.
+    identity: String,
+    incarnation: String,
+}
+
+impl PartSession {
+    /// Reads the two texts. The address becomes part of a file path, so only text this library
+    /// could have written gets that far.
+    pub fn of(locator: &str, incarnation: &str) -> Result<Self, PartError> {
+        let (addr, identity) = versioned(locator, LOCATOR)?
+            .split_once('.')
+            .filter(|(addr, identity)| is_hex(addr, ADDRESS_LEN) && is_hex(identity, IDENTITY_LEN))
+            .ok_or(PartError::Mismatch)?;
+        if !is_hex(incarnation, INCARNATION_LEN) {
+            return Err(PartError::Mismatch);
+        }
+        Ok(Self {
+            addr: SessionAddr(addr.to_owned()),
+            identity: identity.to_owned(),
+            incarnation: incarnation.to_owned(),
+        })
+    }
+
+    pub fn addr(&self) -> &SessionAddr {
+        &self.addr
+    }
+
+    /// The session's incarnation in lowercase hex.
+    pub fn incarnation(&self) -> &str {
+        &self.incarnation
+    }
+
+    /// Whether the session is `triple`'s, not another one whose address collides with it.
+    pub fn is_of(&self, triple: &SessionTriple) -> bool {
+        self.identity == identity(triple)
+    }
+}
+
 /// What a reference's texts name.
 pub(super) struct Names {
     pub(super) addr: SessionAddr,
@@ -28,22 +71,19 @@ pub(super) struct Names {
 }
 
 impl Names {
-    /// Reads the three texts. The address becomes part of a file path, so only text this library
-    /// could have written gets that far.
+    /// Reads the three texts.
     pub(super) fn of(part: &PartRef) -> Result<Self, PartError> {
-        let (addr, identity) = versioned(&part.locator, LOCATOR)?
-            .split_once('.')
-            .filter(|(addr, identity)| is_hex(addr, ADDRESS_LEN) && is_hex(identity, IDENTITY_LEN))
-            .ok_or(PartError::Mismatch)?;
+        let PartSession {
+            addr,
+            identity,
+            incarnation,
+        } = PartSession::of(&part.locator, &part.incarnation)?;
         let seq = super::super::read::canonical_u64(versioned(&part.position, POSITION)?)
             .ok_or(PartError::Mismatch)?;
-        if !is_hex(&part.incarnation, INCARNATION_LEN) {
-            return Err(PartError::Mismatch);
-        }
         Ok(Self {
-            addr: SessionAddr(addr.to_owned()),
-            identity: identity.to_owned(),
-            incarnation: part.incarnation.clone(),
+            addr,
+            identity,
+            incarnation,
             seq,
         })
     }

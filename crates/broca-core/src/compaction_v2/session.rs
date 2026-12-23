@@ -1,6 +1,12 @@
 //! Session-owned memory shared by run boundaries and pushed-view admission.
 
-use super::{runtime::Runtime, state::State};
+use std::sync::Arc;
+
+use super::{
+    between_runs::{KeptWindow, RunFacts, WindowBudget},
+    runtime::Runtime,
+    state::State,
+};
 
 #[async_trait::async_trait]
 pub trait Changes: Send + Sync {
@@ -16,9 +22,22 @@ pub struct Session {
     /// The last cut this session's history was sealed at, and the ordinal the window started at
     /// after that seal (see `broca_session_loop::compaction::cut_to_seal`).
     sealed_at: std::sync::Mutex<Option<(u64, u64)>>,
+    /// The facts of the session's runs its run starts read (see `between_runs`).
+    pub run_facts: Arc<RunFacts>,
+    /// The run loop's projection of the window, while no run holds it (see `between_runs`).
+    pub window: KeptWindow,
 }
 
 impl Session {
+    /// A session whose window between runs counts against `budget`, not the one all open
+    /// sessions share.
+    pub fn with_window_budget(budget: Arc<WindowBudget>) -> Self {
+        Self {
+            window: KeptWindow::under(budget),
+            ..Self::default()
+        }
+    }
+
     /// Whether sealing at the cut `target` with the window starting at `start` is worth asking
     /// the store for: not when this session last sealed at that cut and the window started there
     /// afterwards, since the store would find nothing more to move.

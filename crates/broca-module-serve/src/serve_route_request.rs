@@ -2111,6 +2111,29 @@ where
             .await
         }
         other => {
+            if let Some(answer) = handler
+                .sealed_history(
+                    session,
+                    bind.principal.as_ref(),
+                    &bind.scope,
+                    other,
+                    &req.params,
+                )
+                .await
+            {
+                return match answer {
+                    Ok(reply) => {
+                        send_json_response(writer, ver, channel, epoch, corr, &reply).await
+                    }
+                    Err(error) => {
+                        let mut body = ErrorBody::new(error.code(), error.message());
+                        if let Some(detail) = error.detail() {
+                            body = body.with_detail(detail);
+                        }
+                        send_error_body(writer, ver, channel, epoch, corr, body).await
+                    }
+                };
+            }
             send_error(
                 writer,
                 ver,

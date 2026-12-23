@@ -1133,6 +1133,70 @@ async fn cancel_now_in_a_frozen_chat_pins_the_held_answer_until_the_thaw() {
     assert_eq!(rig.feed.acks(), vec![cursor(1)]);
 }
 
+/// The chat went on in another session, so an answer for a call of this one is acknowledged and
+/// dropped, and its registration goes. An answer that arrives just before is still delivered.
+#[tokio::test]
+async fn an_answer_for_a_session_that_was_left_is_acked_and_dropped() {
+    use broca_records::move_fence::left::{write_left, Left, LeftSession};
+    use broca_session_store::backend::SessionAddr;
+    let call_key = "lineage:4";
+    let bind = session("left");
+    let rig = Rig::new(
+        "left",
+        Some((call_key, "tools", bind.clone())),
+        vec![registration(call_key, "tools", &bind)],
+    )
+    .await;
+    let _puller = rig.puller("tools");
+    *rig.delivery.refuse.lock().unwrap() = Some("the session is being left".into());
+    let answer = || reply(vec![entry(kinds::RESULT, call_key, "ev-1")], 1, false);
+    rig.feed.replies(vec![answer()]);
+    let _ = rig.intake.tick("tools").await;
+    assert!(rig.feed.acks().is_empty(), "the session still waits for it");
+
+    let addr = SessionAddr(broca_core::session_addr(&bind));
+    let incarnation = rig.runtime.stored_incarnation(&addr).unwrap().unwrap();
+    let before = rig.records(&bind).await;
+    write_left(
+        &rig.root,
+        &addr.0,
+        &Left::new(
+            LeftSession {
+                project_root: bind.project_root.display().to_string(),
+                harness: bind.harness.clone(),
+                session: bind.session.clone(),
+            },
+            "move-one",
+            "leave-one",
+            1,
+            incarnation,
+            true,
+        ),
+    )
+    .unwrap();
+    *rig.delivery.refuse.lock().unwrap() = None;
+    rig.feed.replies(vec![answer()]);
+    rig.intake.tick("tools").await.unwrap();
+    assert!(rig.delivery.delivered.lock().unwrap().is_empty());
+    assert_eq!(rig.feed.acks(), vec![cursor(1)]);
+    assert_eq!(rig.records(&bind).await, before);
+    rig.intake.sweep_registrations().await.unwrap();
+    assert!(rig.store.registration_rows().unwrap().is_empty());
+    // Nor does a store rebuilt from the sessions wait for the call again.
+    let rebuilt = LateResultsStore::open(&rig.root.join("rebuilt.db")).unwrap();
+    let mut report = RebuildReport::default();
+    rebuild_store_from_sessions_with_progress(
+        &rebuilt,
+        &rig.root,
+        Some(&rig.runtime),
+        &mut report,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!((report.sessions, report.registered), (1, 0));
+}
+
 #[tokio::test]
 async fn nothing_is_acked_before_its_delivery_is_durable() {
     let call_key = "lineage:4";

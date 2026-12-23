@@ -51,6 +51,8 @@ mod expiry;
 mod parked_status;
 pub use crate::closed_view_load::view as load_stored_view;
 mod held_calls;
+pub(crate) mod left;
+pub use left::{MoveAccess, NotCarried, PartsNamed, PART_STORE};
 mod plan_reads;
 pub(crate) use expiry::ExpiryRead;
 
@@ -115,7 +117,8 @@ pub struct StoreRuntime {
     /// The facts of runs that have ended, which `run.status` and `run.result` serve again
     /// without reading the runs' records. Shared with each store actor, which serves them too.
     settled: Arc<crate::store_status::SettledRuns>,
-    /// Cut validation facts retained while sessions are parked without actors.
+    /// Cut validation facts retained while sessions are parked without actors, and on disk for
+    /// the next start.
     sealed_view_summaries: Arc<crate::store_actor::SealedSummaryCache>,
     /// Views of sessions no actor holds, kept by position (see `store_reads`).
     views: crate::store_reads::ViewCache<crate::store_read::StoredView<LocalBackend>>,
@@ -127,6 +130,9 @@ pub struct StoreRuntime {
     parked_pages: crate::store_read::parked_page::ParkedPages,
     parked_status: parked_status::ParkedStatus,
     startup_shapes: recovery::StartupShapes,
+    /// Held shared while a session that names other sessions' parts comes into being, and alone
+    /// while such a part is deleted (see [`StoreRuntime::name_parts`]).
+    part_names: tokio::sync::RwLock<()>,
     pub(crate) restart_shapes: Arc<crate::store_actor::restart_shapes::RestartShapes>,
     /// Where each session's run events go once their records are durable; none in tests and
     /// while run events are off.
@@ -382,7 +388,9 @@ impl StoreRuntime {
                 .with_scratch(crate::store_import_stage::import_staging_root(state_root)),
             ),
             settled: Arc::default(),
-            sealed_view_summaries: Arc::default(),
+            sealed_view_summaries: Arc::new(crate::store_actor::SealedSummaryCache::kept_under(
+                state_root,
+            )),
             views: crate::store_reads::ViewCache::new(
                 crate::store_reads::ViewCache::MAX_ENTRIES,
                 crate::store_reads::ViewCache::MAX_BYTES,
@@ -394,6 +402,7 @@ impl StoreRuntime {
             parked_pages: Default::default(),
             parked_status: Default::default(),
             startup_shapes: Default::default(),
+            part_names: Default::default(),
             restart_shapes: Arc::new(crate::store_actor::restart_shapes::RestartShapes::new(
                 state_root,
             )),
@@ -553,8 +562,17 @@ impl StoreRuntime {
         &self.settled
     }
 
+    /// Forgets what the checks of the session at `address` kept of its sealed history, on disk
+    /// too: it was deleted, moved away or archived.
     pub(crate) fn forget_sealed_view_summary(&self, address: &SessionAddr) {
-        self.sealed_view_summaries.remove(address);
+        self.sealed_view_summaries.forget(address);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sealed_view_summaries_for_test(
+        &self,
+    ) -> &Arc<crate::store_actor::SealedSummaryCache> {
+        &self.sealed_view_summaries
     }
 
     /// The state root whose new storage this runtime serves.
@@ -599,6 +617,24 @@ impl StoreRuntime {
     }
 
     pub fn check_move(&self, key: &BindIdentity, write: bool) -> Result<(), OpenError> {
+        self.check_move_for(
+            key,
+            if write {
+                MoveAccess::Write
+            } else {
+                MoveAccess::Read
+            },
+        )
+    }
+
+    /// Refuses the session `key` when it was left, is moving or has moved away, as far as
+    /// `access` is affected by that. A session that was left refuses first: nothing lifts that,
+    /// while the freeze it still carries would answer that it moves.
+    pub fn check_move_for(&self, key: &BindIdentity, access: MoveAccess) -> Result<(), OpenError> {
+        if access != MoveAccess::Fate {
+            self.refuse_left(&SessionAddr(broca_core::session_addr(key)))?;
+        }
+        let write = access == MoveAccess::Write;
         let reference = broca_wire::agent_data::session_ref(
             &key.harness,
             &key.project_root.to_string_lossy(),
@@ -888,6 +924,10 @@ impl StoreRuntime {
         }
         let class = self.class_of(key).ok()??;
         let addr = SessionAddr(broca_core::session_addr(key));
+        // Left to the full read, which refuses it.
+        if self.keeps_off(&addr) {
+            return None;
+        }
         let position = Session::stored_position(&self.backend(class), &addr, self.deployment())
             .await
             .ok()??;
@@ -1082,6 +1122,9 @@ impl StoreRuntime {
     > {
         use crate::store_reads::media_timing::Phase;
         use crate::store_reads::StoreReadRequest;
+        if !request.answers_when_left() {
+            self.refuse_left(&SessionAddr(broca_core::session_addr(key)))?;
+        }
         let head = matches!(&request, StoreReadRequest::Head);
         let status_poll = matches!(
             &request,

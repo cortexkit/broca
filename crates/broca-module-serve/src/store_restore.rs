@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use broca_module::registry::store_move::{FenceRefusal, MoveRefusal};
 use broca_module::registry::store_restore::StoreRestorer;
-use broca_module::registry::LineageKey;
+use broca_module::registry::{LineageKey, OpenError};
 use broca_module::store_open::StoreSlot;
 use broca_module::LineageRegistry;
 use broca_protocol::BindIdentity;
@@ -121,6 +121,18 @@ impl StoreRestore {
         report.session(&bind);
         if broca_core::session_addr(&bind) != addr.0 {
             return report.refused("its head names another session than its address");
+        }
+        // Its bytes are a part of a chat that goes on elsewhere, so nothing repairs them here.
+        let left = self
+            .slot
+            .runtime()
+            .map_or(Ok(()), |runtime| runtime.refuse_left(addr));
+        match left {
+            Ok(()) => {}
+            Err(OpenError::SessionLeft) => {
+                return report.refused("its chat went on in another session")
+            }
+            Err(error) => return report.failed(error.to_string()),
         }
         match restore::check(&store, addr, deployment).await {
             Ok(None) => {

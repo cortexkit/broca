@@ -1188,11 +1188,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             Some("cache_warm")
                         } else if self.media_build.is_some() || self.media_waiting.is_some() {
                             Some("send_queued")
+                        } else if mode == crate::registry::CutLockMode::Leave {
+                            crate::store_open::left::unfinished(self.session.operations())
                         } else {
                             crate::move_files::store::store_busy(&self.session)
                         };
                         if busy.is_none()
-                            && matches!(mode, crate::registry::CutLockMode::Mutate)
+                            && matches!(
+                                mode,
+                                crate::registry::CutLockMode::Mutate
+                                    | crate::registry::CutLockMode::Leave
+                            )
                             && slot.is_some()
                         {
                             if self.session.sync().await.is_ok() {

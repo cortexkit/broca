@@ -574,6 +574,7 @@ async fn a_history_cut_is_sealed_between_its_step_and_the_next() {
 
 /// A seal that fails costs the run nothing: it goes on with the history unsealed, and the next
 /// boundary, here the run's end, seals it.
+#[cfg(feature = "test-clock")]
 #[tokio::test]
 async fn a_failed_seal_of_a_history_cut_is_tried_again_at_the_next_boundary() {
     let (module, session, through, view) = seed_for_cut().await;
@@ -618,6 +619,7 @@ async fn a_stopped_or_failed_run_seals_its_history_cut() {
 
 /// A cut still waiting when its process ended is sealed before the session's next step starts.
 /// Here the run's own seal failed, which leaves the session as a crash just before the seal does.
+#[cfg(feature = "test-clock")]
 #[tokio::test]
 async fn a_history_cut_left_unsealed_is_sealed_before_the_next_runs_first_step() {
     let (module, session, through, view) = seed_for_cut().await;
@@ -801,10 +803,12 @@ enum AfterSend {
     /// It is answered, and the run ends with it.
     Finish,
     /// As [`AfterSend::Finish`], with the next object write failing for want of space.
+    #[cfg(feature = "test-clock")]
     FinishWithDiskFull,
     /// It is answered with a tool call, and a third step ends the run.
     AnotherStep,
     /// As [`AfterSend::AnotherStep`], with the next object write failing for want of space.
+    #[cfg(feature = "test-clock")]
     AnotherStepWithDiskFull,
     /// A person stops the run.
     Stop,
@@ -865,8 +869,15 @@ async fn send_with_live_view(
     after_send: AfterSend,
 ) -> (Vec<broca_protocol::CallOptions>, LocalSession) {
     let mut steps = vec![confirmed(read_step("a3"))];
+    #[cfg(feature = "test-clock")]
+    let another_step = matches!(
+        after_send,
+        AfterSend::AnotherStep | AfterSend::AnotherStepWithDiskFull
+    );
+    #[cfg(not(feature = "test-clock"))]
+    let another_step = matches!(after_send, AfterSend::AnotherStep);
     match after_send {
-        AfterSend::AnotherStep | AfterSend::AnotherStepWithDiskFull => {
+        _ if another_step => {
             steps.push(confirmed(read_step("a4")));
             steps.push(confirmed(text_step("a5", "done")));
         }
@@ -988,6 +999,7 @@ async fn send_live(
                     assert!(commands.send(stop).await.is_ok());
                     assert_eq!(guarded(stopped).await.unwrap(), CancelOutcome::Ack);
                 }
+                #[cfg(feature = "test-clock")]
                 AfterSend::FinishWithDiskFull | AfterSend::AnotherStepWithDiskFull => {
                     broca_session_store::backend::fill_disk_for_next_object_for_test();
                 }

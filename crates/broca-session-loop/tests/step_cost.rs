@@ -186,6 +186,16 @@ impl Writer for Counting<'_, '_> {
         self.session.open_log_records().await
     }
 
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        self.reads
+            .run_start
+            .fetch_add(run_ids.len(), Ordering::SeqCst);
+        Writer::run_starts(&*self.session, run_ids).await
+    }
+
     async fn run_start(
         &self,
         run_id: &str,

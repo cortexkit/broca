@@ -19,6 +19,8 @@
 //! | a send that names a part number | `a_keyed_template…`, `a_template_on_a_sealed_session…` |
 //! | revert, seal, reopen | here; `numbers_before_a_cut…`, `history_resolves_a_tag…` |
 //! | recovery of a damaged log | here |
+//! | an import, its repeat, the view it installs | here; `import_move_edits_tests` (the sealed move list), `an_installed_cut_is_looked_back_from…` |
+//! | what a read of a short chat costs | here; `a_short_chat_costs_a_check…` |
 //! | runs, their requests, notices and records, and a crash after each record | `broca-session-loop`'s `differential` tests |
 //! | the session's head, its earlier parts, and what keeps them | `broca-session-store`'s `archive_tests` |
 
@@ -30,7 +32,9 @@ use super::tag_map_tests::{
     closed, later_run, map_page, noted_session, revert_third_run, seal_before_second_run, writer,
     OWNER,
 };
-use super::tag_read_tests::{refusal_code, tag_read, the_call};
+use super::tag_read_tests::{
+    mover, movers_run, plain_export, refusal_code, session_to_import, tag_read, the_call,
+};
 use super::*;
 use crate::serve::{ServeHandler, SessionReadRequest};
 use crate::store_reads::{StoreReadReply, StoreReadRequest};
@@ -55,8 +59,16 @@ impl Answers {
         let named = 5 + chat_start::current().tag_before;
         let text = text.replace(&format!("$$tc({named})"), "$$tc(5)");
         // A refusal names the number it was asked for in its message.
-        let refused = 99 + chat_start::current().tag_before;
-        let text = text.replace(&format!("part number {refused}"), "part number 99");
+        const NUMBER: &str = "part number ";
+        let mut parts = text.split(NUMBER);
+        let mut text = parts.next().unwrap().to_owned();
+        for part in parts {
+            let digits = part.len() - part.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let (number, rest) = part.split_at(digits);
+            let number = number.parse().map(chat_start::tag);
+            let number = number.map_or(String::new(), |number: u64| number.to_string());
+            text.push_str(&format!("{NUMBER}{number}{rest}"));
+        }
         let answer = serde_json::from_str(&text).unwrap();
         self.kept.push((label, answer));
     }
@@ -70,6 +82,12 @@ impl Answers {
                     members.insert("digest".into(), json!("<of its text>"));
                 }
                 for (key, member) in members.iter_mut() {
+                    // An output reference keeps its number as text.
+                    if let ("tag", Some(Ok(tag))) = (key.as_str(), member.as_str().map(str::parse))
+                    {
+                        *member = json!(chat_start::tag(tag).to_string());
+                        continue;
+                    }
                     let cursor = matches!(key.as_str(), "older" | "newer" | "next")
                         && member.is_string()
                         || member.get("wal_seq").is_some();
@@ -179,7 +197,7 @@ async fn ask(side: &Side, when: &str, runs: &[&str], answers: &mut Answers) {
             answers.keep(side, label, page).await;
         }
     }
-    let mut set = None;
+    let mut sets: Vec<String> = Vec::new();
     for request in [
         json!({}),
         json!({"limit": 2}),
@@ -190,7 +208,11 @@ async fn ask(side: &Side, when: &str, runs: &[&str], answers: &mut Answers) {
     ] {
         let page = side.history(request.clone()).await;
         let page = page.unwrap_or_else(|error| panic!("{when}: {request}: {error:?}"));
-        set = set.or(ids(&page, "set_id").into_iter().next());
+        for set in ids(&page, "set_id") {
+            if !sets.contains(&set) {
+                sets.push(set);
+            }
+        }
         if let Some(older) = page["older"].as_str() {
             let older = side.history(json!({"cursor": older, "limit": 1})).await;
             let label = format!("{when}: session.history before {request}");
@@ -243,17 +265,20 @@ async fn ask(side: &Side, when: &str, runs: &[&str], answers: &mut Answers) {
         let label = format!("{when}: where part number {tag} is");
         answers.keep(side, label, json!(place)).await;
     }
-    let (set, owner) = (set.expect("a reply names an output"), owner());
-    let list = cortexkit_role_llm_runner::output_refs::ListRequest::new(set);
-    let list = told(registry.output_refs(&side.key, &list).await.unwrap());
-    for named in ids(&list, "ref_id") {
-        let read = cortexkit_role_llm_runner::output_refs::ReadRequest::new(named, 0, 100);
-        let read = told(registry.output_ref_read(&side.key, &read).await.unwrap());
-        let label = format!("{when}: session.output_ref_read");
-        answers.keep(side, label, read).await;
+    let owner = owner();
+    // Each reply and call has a set of the outputs it names, most of them empty.
+    for set in sets {
+        let list = cortexkit_role_llm_runner::output_refs::ListRequest::new(set);
+        let list = told(registry.output_refs(&side.key, &list).await.unwrap());
+        for named in ids(&list, "ref_id") {
+            let read = cortexkit_role_llm_runner::output_refs::ReadRequest::new(named, 0, 100);
+            let read = told(registry.output_ref_read(&side.key, &read).await.unwrap());
+            let label = format!("{when}: session.output_ref_read");
+            answers.keep(side, label, read).await;
+        }
+        let label = format!("{when}: session.output_refs");
+        answers.keep(side, label, list).await;
     }
-    let label = format!("{when}: session.output_refs");
-    answers.keep(side, label, list).await;
     let plain = broca_protocol::SendScope::Unstamped;
     let head = told(registry.head_for(&side.key, Some(&owner), &plain).await);
     let label = format!("{when}: session.head");
@@ -340,6 +365,72 @@ async fn a_chats_answers() -> Vec<(String, Value)> {
 
     damage_the_logs_end(&side).await;
     Box::pin(ask(&side, "repaired", &["r1", "r2", "r9"], &mut answers)).await;
+    let read = |(label, _): &(String, Value)| label.contains("output_ref_read");
+    assert!(answers.kept.iter().any(read), "a reply names an output");
+    answers.kept
+}
+
+/// A chat imported into the session: the import's reply and its repeat, before and after the view
+/// that comes with it cuts and seals the beginning, a run that shows imported numbers, and a
+/// revert of the run after it.
+async fn an_imported_chats_answers() -> Vec<(String, Value)> {
+    use crate::store_import::{InstallViewCommand, StoreCommand, StoreOutcome};
+    use broca_core::compaction_v2::protocol::view::{Edit, EditOp, View};
+    let (side, import) = session_to_import(
+        vec![
+            tool_step("b1"),
+            text_step("b2", "Read it."),
+            text_step("b3", "Third."),
+        ],
+        plain_export(),
+    )
+    .await;
+    let mut answers = Answers::default();
+    let serve = |command: StoreCommand| async {
+        let outcome = side.registry.route_store_command(&side.key, command);
+        outcome.await.unwrap()
+    };
+    let reply = |outcome: StoreOutcome| match outcome {
+        StoreOutcome::Imported(reply) => reply,
+        other => panic!("not imported: {other:?}"),
+    };
+    let first = reply(serve(import()).await);
+    let again = reply(serve(import()).await);
+    assert_eq!(first, again);
+    answers.keep(&side, "the import".into(), json!(first)).await;
+    let mut other = import();
+    if let StoreCommand::Import(command) = &mut other {
+        command.params.import_id = "imp-2".into();
+    }
+    let refused = format!("{:?}", serve(other).await);
+    assert!(refused.contains("session_exists"), "{refused}");
+
+    let second = first.moves.rows.iter().filter(|row| row.entry.is_some());
+    let through = second.map(|row| row.mid.clone()).nth(1).unwrap();
+    let view = View::seal(1, vec![Edit::new(1, EditOp::Cut { through })]);
+    let installed = serve(StoreCommand::InstallView(Box::new(InstallViewCommand {
+        tag_checkpoint: None,
+        view: serde_json::value::to_raw_value(&view).unwrap(),
+        principal: mover().0,
+    })))
+    .await;
+    let StoreOutcome::ViewInstalled(installed) = installed else {
+        panic!("not installed: {installed:?}");
+    };
+    let label = "the installed view".into();
+    answers.keep(&side, label, json!(installed)).await;
+    let sealed = reply(serve(import()).await);
+    let label = "the import, once its beginning is sealed".into();
+    answers.keep(&side, label, json!(sealed)).await;
+
+    movers_run(&side, "r1", "read a", Some(compacting_manifest(true))).await;
+    let sent = serde_json::to_value(&side.sent()[0].prompt).unwrap();
+    let label = "the first run's request".into();
+    answers.keep_moved(&side, label, sent).await;
+    Box::pin(ask(&side, "imported", &["r1"], &mut answers)).await;
+    movers_run(&side, "r3", "third", None).await;
+    revert_third_run(&side).await;
+    Box::pin(ask(&side, "undone", &["r1", "r9"], &mut answers)).await;
     answers.kept
 }
 
@@ -380,24 +471,39 @@ async fn damage_the_logs_end(side: &Side) {
 
 #[test]
 fn every_read_answers_alike_wherever_the_chat_begins() {
-    // One future asks every operation, too large in a test build for a test thread's stack.
-    let test = std::thread::Builder::new().stack_size(16 << 20);
-    // `broca_test_support::pins` refuses to run on a thread without a name.
-    let test = test.name("every_read_answers_alike".into());
-    let test = test.spawn(|| {
+    on_a_large_stack(|| answers_alike(a_chats_answers, 200));
+}
+
+#[test]
+fn an_imported_chat_answers_alike_wherever_it_begins() {
+    on_a_large_stack(|| answers_alike(an_imported_chats_answers, 60));
+}
+
+/// Runs `test` on a thread of its own: one future asks every operation, too large in a test build
+/// for a test thread's stack.
+fn on_a_large_stack<F: std::future::Future<Output = ()> + 'static>(test: fn() -> F) {
+    let thread = std::thread::Builder::new().stack_size(16 << 20);
+    // `broca_test_support::pins` knows a test by its thread's name.
+    let thread = thread.name(std::thread::current().name().unwrap().to_owned());
+    let ran = thread.spawn(move || {
         let mut runtime = tokio::runtime::Builder::new_current_thread();
         let runtime = runtime.enable_all().build().unwrap();
-        runtime.block_on(every_read_answers_alike());
+        runtime.block_on(test());
     });
-    if let Err(failure) = test.unwrap().join() {
+    if let Err(failure) = ran.unwrap().join() {
         std::panic::resume_unwind(failure);
     }
 }
 
-async fn every_read_answers_alike() {
+/// Holds every answer `chat` gathers at the later start against the one it gathers at message 1.
+/// It has to gather more than `least`.
+async fn answers_alike<F>(chat: fn() -> F, least: usize)
+where
+    F: std::future::Future<Output = Vec<(String, Value)>>,
+{
     let all = RefCell::new(Vec::new());
     chat_start::at_each_start(|| async {
-        let answers = a_chats_answers().await;
+        let answers = chat().await;
         all.borrow_mut().push(answers);
     })
     .await;
@@ -429,7 +535,7 @@ async fn every_read_answers_alike() {
         ));
     }
     assert!(differing.is_empty(), "{}", differing.join("\n\n"));
-    assert!(asked.len() > 200, "{} answers", asked.len());
+    assert!(asked.len() > least, "{} answers", asked.len());
 }
 
 /// A read of what is before the session's first message, which another session's sealed parts
@@ -522,6 +628,38 @@ async fn a_read_before_the_first_message_starts_at_it_or_finds_nothing() {
         };
         let head = head.unwrap();
         assert_eq!((head.first_ordinal, head.mid_ordinal), (first, None));
+    })
+    .await;
+}
+
+/// A chat with nothing sealed is held whole in memory, wherever it begins. A template that names a
+/// part reads the messages there, without looking up any that its views name, and the closed
+/// session leaves nothing behind for reads of sealed pages.
+#[tokio::test]
+async fn a_chat_with_nothing_sealed_is_read_as_one_wherever_it_begins() {
+    use crate::store_entries::WHOLE_READS;
+    chat_start::at_each_start(|| {
+        Box::pin(async {
+            let side = pointer_session(vec![text_step("a4", "seen")]).await;
+            let (mid, part, _) = numbered_part(&side, 2).await;
+            let order = pointer_order(json!(["idle_start"]), &mid, &part);
+            WHOLE_READS.with(|reads| reads.set(0));
+            let sent = side.send_ordered("t1", untexted(), order).await;
+            assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+            assert_ne!(WHOLE_READS.with(std::cell::Cell::get), 0);
+
+            let side = noted_session(vec![text_step("a4", "Third.")]).await;
+            let kept = || {
+                let runtime = side.registry.store_runtime().unwrap();
+                runtime.parked_pages().memory().held.entries
+            };
+            closed(&side).await;
+            assert_eq!(kept(), 0, "nothing is sealed");
+            seal_before_second_run(&side).await;
+            later_run(&side, "r3", "third").await;
+            closed(&side).await;
+            assert_eq!(kept(), 1, "the first run is sealed");
+        })
     })
     .await;
 }

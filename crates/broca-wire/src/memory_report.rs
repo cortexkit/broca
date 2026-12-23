@@ -162,6 +162,10 @@ pub struct MemoryHolders {
     /// compaction provider's entries for the window's messages, and the message states they were
     /// built from.
     pub compaction_entries: u64,
+    /// The same, left by the session's last run for its next one: counted here only while no
+    /// run is in progress. All open sessions together keep a bounded number of these bytes.
+    #[serde(default)]
+    pub kept_window: u64,
     /// The session's image index: what the session's actor keeps to render the media its
     /// records name, such as the media it captured, their aging, and where each medium is
     /// stored. The member keeps the name it had when a per-run media fold held this, so the
@@ -186,6 +190,7 @@ impl MemoryHolders {
             + self.id_index
             + self.sealed_entries
             + self.compaction_entries
+            + self.kept_window
             + self.media_fold
             + self.request_in_flight
             + self.rest;
@@ -201,6 +206,7 @@ impl MemoryHolders {
         self.id_index += other.id_index;
         self.sealed_entries += other.sealed_entries;
         self.compaction_entries += other.compaction_entries;
+        self.kept_window += other.kept_window;
         self.media_fold += other.media_fold;
         self.request_in_flight += other.request_in_flight;
         self.rest += other.rest;

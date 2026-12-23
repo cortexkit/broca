@@ -39,6 +39,8 @@ pub(crate) mod counters;
 mod held;
 #[path = "retention_store_deadlines.rs"]
 mod kept;
+#[path = "retention_store_left.rs"]
+mod left;
 #[path = "retention_store_marks.rs"]
 pub(crate) mod marks;
 
@@ -220,6 +222,13 @@ pub(crate) enum OperatorDeletion {
     Held,
 }
 
+/// Whether the session reads as never there once it is deleted: its starter sent a retention
+/// policy, or released it. The runner contract's per-session retention promises the starter that
+/// its data is gone.
+fn policy_deleted(operations: &Operations) -> bool {
+    operations.retention_policy.is_some() || operations.released_at_ms.is_some()
+}
+
 fn described(error: impl std::fmt::Debug) -> String {
     format!("{error:?}")
 }
@@ -366,6 +375,7 @@ impl RetentionService {
                     "a deletion a crash cut short is left to finish on the next pass");
             }
         }
+        self.finish_left_deletions(runtime);
         self.expire_each(runtime, &root, sessions, now_ms, startup)
             .await
     }
@@ -420,7 +430,18 @@ impl RetentionService {
     ) -> Vec<BindIdentity> {
         use std::sync::atomic::Ordering;
         let mut deleted = Vec::new();
+        // Listed once, so that the many sessions without a mark cost nothing. When the marks
+        // can't be listed, each session is asked for its own.
+        let left: Option<HashSet<String>> =
+            broca_records::move_fence::left::left_addresses(runtime.state_root())
+                .ok()
+                .map(|marked| marked.into_iter().collect());
         for (class, addr) in sessions {
+            // A session that was left has no deadline, whatever its policy says: its messages
+            // are a part of a chat that goes on elsewhere.
+            if left.as_ref().is_none_or(|left| left.contains(&addr.0)) && runtime.keeps_off(&addr) {
+                continue;
+            }
             let mut memory =
                 startup.then(|| crate::startup_memory::Pass::FullRetention.session(&addr.0));
             // A backend of its own for each session: a backend keeps every log it opens open
@@ -897,6 +918,7 @@ impl RetentionService {
             &records,
             position.version,
             deadline,
+            policy_deleted(&view.operations),
         )
         .await?;
         tracing::info!(target: "retention", session = %addr.0, expired_at_ms = deadline,
@@ -993,6 +1015,7 @@ impl RetentionService {
             &records,
             position.version,
             now_ms,
+            policy_deleted(&view.operations),
         )
         .await?;
         // The session left no work, but the set of sessions to recover at startup may still name
@@ -1007,7 +1030,8 @@ impl RetentionService {
 
     /// Deletes the session `key` at `addr` in the root of `class`, read as `view` and `records`
     /// at head version `version`, under its lease: the expiry marker dated `deleted_at_ms`, then
-    /// any artifacts left by a move, then the session, then what the module caches of it.
+    /// any artifacts left by a move, then the session, then what the module caches of it. With
+    /// `policy_deleted` the session reads as never there afterwards, not as expired.
     #[allow(clippy::too_many_arguments)]
     async fn remove_read_session(
         &self,
@@ -1021,6 +1045,7 @@ impl RetentionService {
         records: &[(u64, Record)],
         version: broca_session_store::backend::Version,
         deleted_at_ms: u64,
+        policy_deleted: bool,
     ) -> Result<(), String> {
         let state_root = runtime.state_root();
         let deployment = runtime.deployment();
@@ -1048,11 +1073,6 @@ impl RetentionService {
             .filter_map(|notice| notice.seq?.checked_add(1))
             .max()
             .unwrap_or(1);
-        // A session whose starter sent a retention policy, or released it, reads as never
-        // there once deleted, not as expired: the runner contract's per-session retention
-        // promises the starter that its data is gone.
-        let policy_deleted =
-            view.operations.retention_policy.is_some() || view.operations.released_at_ms.is_some();
         broca_session_store::expired::write(
             &StorageClass::Ephemeral.store_root(state_root),
             addr,
@@ -1164,6 +1184,9 @@ fn machine_residence_blocks_deletion(
             crate::registry::OpenError::SessionMoved { .. }
             | crate::registry::OpenError::SessionArchived { .. },
         ) => Ok(Some("the session moved to another computer")),
+        Err(crate::registry::OpenError::SessionLeft) => Ok(Some(
+            "the session's chat went on in another session, which may still need its messages",
+        )),
         Err(error) => Err(format!("{error:?}")),
     }
 }

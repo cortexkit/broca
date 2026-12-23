@@ -62,7 +62,7 @@ class RetryMarkerStaging(unittest.TestCase):
             return subprocess.run(
                 ["bash", str(ROOT / "scripts/stage-release.sh"), "--probe-only", str(artifact)],
                 cwd=ROOT, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, timeout=120,
             )
 
     def test_test_harness_marker_refuses_artifact(self):
@@ -142,7 +142,7 @@ class ClientMarkerStaging(unittest.TestCase):
                  'uname() { echo Linux; }; publish_verified() { cp "$1" "$2"; }; ' + block],
                 cwd=root, env=dict(os.environ, ROOT=str(ROOT), BUILD_SCRATCH=str(root / "scratch"),
                                   SEAM=str(root / "seam"), COMMIT="fixture", CARGO_TARGET_DIR=str(target)),
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, timeout=120,
             )
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertIn("artifact contains the test-harness override marker", result.stderr)

@@ -399,6 +399,27 @@ fn a_call_without_a_result_keeps_what_the_harness_knew() {
     assert!(refusal(vec![reply]).contains("reserved"));
 }
 
+/// OpenCode and Pi record calls without a key, and a chat with parts of two runners still has to
+/// say which of them recorded each call.
+#[test]
+fn a_call_without_a_key_names_the_runner_that_recorded_it() {
+    let mut reply = row(
+        1,
+        0,
+        Role::Assistant,
+        vec![call("a", done("a", "x")).with_tag(1)],
+    );
+    reply.results_inline = true;
+    set(
+        &mut reply,
+        json!({"tool_calls": [item("a", json!({"call_carrier": "example-runner"}))]}),
+    );
+    let rows = round_trip(vec![reply]);
+    let turn = rows[0].turn.as_ref().unwrap();
+    assert_eq!(turn.calls[0].carrier.as_deref(), Some("example-runner"));
+    assert!(crate::is_minted(&turn.calls[0].call_key));
+}
+
 #[test]
 fn a_refused_call_keeps_its_reason_beside_the_text_the_model_got() {
     let mut reply = row(

@@ -44,6 +44,7 @@ mod reader;
 use backend::ReadOnly;
 use last::{LastMessage, SealedState};
 use names::Names;
+pub use names::PartSession;
 use reader::{Attempt, CallMap, Pinned};
 
 crate::message! {
@@ -376,11 +377,11 @@ async fn name_part<B: SessionBackend>(
     enrolled: Option<&Option<Enrollment>>,
 ) -> Result<Option<PartRef>, NoPartRef> {
     let head = place.head;
+    // A directory names a last message only when a segment of it places one.
     let last = head
         .transcript_dir
         .as_ref()
-        .and_then(|root| root.last_ordinal)
-        .filter(|last| *last >= head.first_ordinal());
+        .and_then(|root| root.last_ordinal);
     let Some(last) = last else {
         return Ok(None);
     };

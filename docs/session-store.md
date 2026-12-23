@@ -29,6 +29,12 @@ of the triple addresses a different session.
 | `setup/`, `setup-plain/` | Setup parts (tool definitions, system text), named by their content and shared by every session that uses them. `setup-plain/` holds the parts of plain sessions. |
 | `recovery-candidates/` | The sessions that may need recovery when broca starts (see Resume). |
 
+Beside these roots, `restart-cache/` holds small files per session address that only spare a
+restarted broca some work. `restart-cache/sealed-summaries/` keeps what the check of a compaction
+view needs of a long sealed history, so the first view after a start reads only what was sealed
+since. Each file counts only for the history it was made of, and a missing or damaged one is made
+again by reading that history once.
+
 ## The head
 
 A head holds pointers: the open log, the roots of the transcript and ledger directories, the
@@ -223,6 +229,31 @@ from its input.
   continuing a run, exporting billing or restoring a cache warming timer. Retention and startup
   can also retire a registration when an expiry marker proves deletion by a storage policy or
   release and no storage root has a live head for the session.
+
+## Chats in more than one session
+
+A chat can go on in another session, or in another harness, without its older messages being
+copied. The new session's head lists the chat's earlier parts, each a reference to sealed messages
+in the store that holds them, and its own messages start at the number after them.
+
+- **Left sessions.** The session the chat ran in is then left for good. The mark
+  `session-store-moves/fences/<address>.left` beside the store's roots says so, and not one byte
+  of the session changes afterwards: nothing opens it to write, at start, on a timer or for a
+  request, and retention gives it no deadline. It still answers what became of its messages and
+  runs; everything else is refused `session_left`. A send that was still queued is answered as
+  `not_delivered` with the reason `session_moved`. That is computed from the mark, because the log
+  still says that the send waits. A frozen session that was released, as after a move by a whole
+  copy, answers the same. A mark this build can't read refuses the session as well. Marks aren't backed up: a session restored without one is still frozen by its
+  move, so it runs nothing, and leaving it again marks it again.
+- **Who needs a part.** `part-names/<address of the part's session>/<address of the session that
+  needs it>` is an empty file, written before the session that needs the part exists. A part is
+  deleted only when none of these sessions has a head any more. The folder is only an index of the
+  heads, and its existence says that it is complete. When it is missing, as after a restore from a
+  backup, broca reads the durable sessions' heads once after it starts and creates it. While a head
+  can't be read the folder isn't created, and no part is released.
+- **What isn't carried yet.** A session with earlier parts, or one that was left, is refused
+  `sealed_history_not_carried` by moves to another computer, archives and restores, because the
+  copy would lose the older messages.
 
 ## Tests that hold these rules
 

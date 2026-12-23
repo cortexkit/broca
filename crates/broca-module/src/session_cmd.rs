@@ -568,6 +568,8 @@ pub enum ReleaseOutcome {
     Unowned,
     RevisionChanged(Box<broca_wire::HeadResponse>),
     RunActive(cortexkit_role_llm_runner::session_retention::RunActiveState),
+    /// The session was left, and a reference to its messages may be held elsewhere.
+    PartInUse,
     Reopen,
     Error(String),
 }

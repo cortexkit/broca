@@ -1,4 +1,5 @@
-//! Disposable diagnostics; neither session history nor recovery depends on these files.
+//! Disposable files, one per session and kind, that spare a restarted broca some work; neither
+//! session history nor recovery depends on them.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -49,15 +50,27 @@ impl Header {
 pub enum Kind {
     Evidence,
     Shapes,
+    /// What a view's check needs of a long sealed history (`broca_module`'s `summary_files`).
+    SealedSummaries,
 }
 
 impl Kind {
-    const ALL: [Self; 2] = [Self::Evidence, Self::Shapes];
+    const ALL: [Self; 3] = [Self::Evidence, Self::Shapes, Self::SealedSummaries];
+
+    /// How old a file may get before a start removes it, for a kind that is of no use later. A
+    /// sealed summary stands for as long as its session does.
+    fn max_age(self) -> Option<Duration> {
+        match self {
+            Self::Evidence | Self::Shapes => Some(MAX_AGE),
+            Self::SealedSummaries => None,
+        }
+    }
 
     fn dir(self, root: &Path) -> PathBuf {
         root.join("restart-cache").join(match self {
             Self::Evidence => "evidence",
             Self::Shapes => "shapes",
+            Self::SealedSummaries => "sealed-summaries",
         })
     }
 
@@ -118,11 +131,16 @@ pub fn sweep(root: &Path, now: SystemTime, exists: impl Fn(&str) -> bool) -> io:
         Err(error) => return Err(error),
     }
     // An unreadable directory shouldn't keep the other kind from being swept.
-    let results = Kind::ALL.map(|kind| sweep_dir(&kind.dir(root), now, &exists));
+    let results = Kind::ALL.map(|kind| sweep_dir(&kind.dir(root), now, kind.max_age(), &exists));
     results.into_iter().collect()
 }
 
-fn sweep_dir(dir: &Path, now: SystemTime, exists: &impl Fn(&str) -> bool) -> io::Result<()> {
+fn sweep_dir(
+    dir: &Path,
+    now: SystemTime,
+    max_age: Option<Duration>,
+    exists: &impl Fn(&str) -> bool,
+) -> io::Result<()> {
     match private_dir(dir) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -139,7 +157,7 @@ fn sweep_dir(dir: &Path, now: SystemTime, exists: &impl Fn(&str) -> bool) -> io:
             .modified()
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age >= MAX_AGE);
+            .is_some_and(|age| max_age.is_some_and(|max| age >= max));
         if stale || !entry.file_name().to_str().is_some_and(exists) {
             unlink(&entry.path());
         }
@@ -171,7 +189,14 @@ pub fn take_file<T: DeserializeOwned>(path: &Path) -> Option<(Header, T)> {
     result
 }
 
-fn read<T: DeserializeOwned>(path: &Path) -> Option<(Header, T)> {
+/// What [`save`] wrote at `path`, header and payload, leaving the file; `None` when there is
+/// none, or it isn't whole.
+pub fn read_file<H: DeserializeOwned, T: DeserializeOwned>(path: &Path) -> Option<(H, T)> {
+    private_parents(path).ok()?;
+    read(path)
+}
+
+fn read<H: DeserializeOwned, T: DeserializeOwned>(path: &Path) -> Option<(H, T)> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.is_file()
         || broca_owner_only::is_reparse(&metadata)
@@ -195,9 +220,9 @@ fn read<T: DeserializeOwned>(path: &Path) -> Option<(Header, T)> {
     serde_json::from_slice(json).ok()
 }
 
-pub fn save<T: Serialize>(
+pub fn save<H: Serialize, T: Serialize>(
     path: &Path,
-    header: &Header,
+    header: &H,
     payload: &T,
     deadline: Instant,
     publish: impl FnOnce(&Path) -> io::Result<()>,

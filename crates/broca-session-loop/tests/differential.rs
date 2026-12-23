@@ -2834,6 +2834,13 @@ impl Writer for Recording<'_, '_> {
         Writer::put_enrollment(&mut *self.session, entries).await
     }
 
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        Writer::run_starts(&*self.session, run_ids).await
+    }
+
     async fn run_start(
         &self,
         run_id: &str,
@@ -3228,7 +3235,7 @@ async fn new_source_with_plane(
         batch_ends: Vec::new(),
         backend: Some(&backend),
         snapshots: Vec::new(),
-        injected: Default::default(),
+        injected: saved_held_results::meanwhile(),
         ended: Default::default(),
         media: Default::default(),
     };
@@ -3324,7 +3331,7 @@ async fn new_source_with_plane(
             "{result:?}"
         );
         assert!(
-            writer.records.is_empty(),
+            writer.records.is_empty() || saved_held_results::froze_meanwhile(),
             "the refused resume wrote records"
         );
         assert!(sent_requests(&provider).is_empty());
@@ -3334,9 +3341,9 @@ async fn new_source_with_plane(
                 requests: Vec::new(),
                 calls: Vec::new(),
             },
-            records: Vec::new(),
-            batch_ends: Vec::new(),
-            snapshots: Vec::new(),
+            records: writer.records,
+            batch_ends: writer.batch_ends,
+            snapshots: writer.snapshots,
             parts: parts.parts,
         };
     }

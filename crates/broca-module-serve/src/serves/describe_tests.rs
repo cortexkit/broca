@@ -49,3 +49,13 @@ fn only_a_missing_provider_map_falls_back_to_the_older_speeds() {
         .all(|level| [Standard, Fast, Ultrafast].contains(level)));
     assert_eq!(offered(&empty, "openai-platform"), [Standard]);
 }
+
+/// The served reply is the older reply plus the provider map, byte for byte.
+#[test]
+fn the_provider_map_is_all_the_served_description_adds() {
+    let served = include_str!("../../tests/golden/served_role_describe.json");
+    let older = include_str!("../../../broca-wire/tests/golden/role_describe.json");
+    let map = served.find(r#""service_tiers_by_provider":"#).unwrap();
+    let after = map + served[map..].find(r#""session_class":"#).unwrap();
+    assert_eq!(format!("{}{}", &served[..map], &served[after..]), older);
+}

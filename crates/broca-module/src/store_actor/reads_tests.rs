@@ -911,6 +911,7 @@ async fn real_actor_work_publishes_nonzero_phase_timings() {
         "sync",
         "seal",
         "media_wait",
+        "run_prepare",
         "request_prepare",
         "media_fold",
         "read",
@@ -1127,8 +1128,12 @@ async fn input_of(session: &Session<LocalBackend>, run: &str) -> u64 {
 /// and after a revert, closed and open.
 #[test]
 fn every_read_equals_a_fresh_views_at_every_step() {
-    // In a debug build on Linux these reads take a little more stack than a test thread's 2 MiB.
-    let reads = std::thread::Builder::new().stack_size(8 * 1024 * 1024);
+    // In a debug build these reads take a little more stack than a test thread's 2 MiB. The
+    // recorded values are looked up by the test's name, which is its thread's name.
+    let test = std::thread::current().name().unwrap().to_owned();
+    let reads = std::thread::Builder::new()
+        .name(test)
+        .stack_size(8 * 1024 * 1024);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

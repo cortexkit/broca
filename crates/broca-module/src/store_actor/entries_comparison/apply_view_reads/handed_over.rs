@@ -5,89 +5,19 @@
 
 use super::beside::BuildGate;
 use super::long_chat::{grow, mid};
+use super::on_disk::{deployment, OnDisk};
 use super::*;
-use crate::actor::SendPlan;
-use crate::opener::DefaultOpener;
-use crate::registry::{CutLockMode, LineageRegistry};
-use crate::store_actor::tests::Caller;
-use crate::store_open::{StoreRuntime, StoreSlot};
+use crate::registry::CutLockMode;
 use broca_core::compaction_v2::received::ReceivedView;
 use broca_session_loop::compaction::{restore_live, view_record};
-use broca_session_store::backend::LocalBackend;
-use broca_session_store::keys::{Cipher, DeploymentKey};
 use broca_session_store::session::moves::Export;
 use broca_session_store::synthetic::Long;
 
 #[tokio::test]
 async fn a_chat_handed_to_a_move_or_an_archive_takes_a_waiting_view_with_it() {
-    let dir =
-        broca_test_support::scratch_root().join(format!("view-handed-over-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let deployment = || DeploymentKey::new(1, &[7; 32]).creating(Cipher::XChaCha20Poly1305);
-    let executor: Arc<dyn RunExecutor> = Arc::new(Loops {
-        store: Gated {
-            inner: broca_core::provider::StubProvider::new(vec![text_step("a1", "Done.")]),
-            gate: None,
-            render_config: None,
-            notes_sends: false,
-            hold: None,
-            attempt_digest: None,
-            draft_shape: None,
-        },
-        compaction: Some(Arc::new(ReadyProvider)),
-        hooks: None,
-    });
     let gate = BuildGate::default();
-    let idle_ttl = std::time::Duration::from_millis(100);
-    let runtime = StoreRuntime::open(&dir, deployment(), Arc::clone(&executor), idle_ttl)
-        .await
-        .unwrap()
-        .with_summary_build_gate(gate.held());
-    let opener = DefaultOpener::new(
-        Arc::new(broca_core::FileLeaseStore::new(dir.join("leases"))),
-        executor,
-        Arc::new(StoreSlot::loaded(Arc::new(runtime))),
-    )
-    .with_idle_ttl(idle_ttl);
-    let registry = LineageRegistry::new(Arc::new(opener));
-    let key = bind();
-    let addr = SessionAddr(broca_core::session_addr(&key));
-    let sent = registry
-        .route_submission_with_order(
-            &key,
-            RunId("seed".into()),
-            Caller::default().shape("seed", &SendKey::Minted, untooled("start")),
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            Some(SendPlan {
-                identity: "plan-1".into(),
-                manifest: Some(Arc::new(compacting_manifest(false))),
-                model_check: None,
-            }),
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
-    broca_test_support::wait_until("the seeded chat to close", || async {
-        match registry.slot_state(&key) {
-            None => Ok(()),
-            Some(state) => Err(format!("{state:?}")),
-        }
-    })
-    .await;
-
-    let store = || LocalBackend::for_state_root(dir.join(broca_records::SESSION_STORAGE_DIR), &dir);
-    let mut session = Session::load(store(), addr.clone(), &triple(), &deployment())
-        .await
-        .unwrap();
+    let chat = OnDisk::seeded("view-handed-over", Some(&gate)).await;
+    let mut session = chat.load().await;
     let long = Long {
         window: 100,
         ..Long::new(1_500)
@@ -96,27 +26,16 @@ async fn a_chat_handed_to_a_move_or_an_archive_takes_a_waiting_view_with_it() {
     let start = session.conversation.window_start();
     let through = mid(&session, start + 19).await;
     let view = View::seal(2, vec![Edit::new(2, EditOp::Cut { through })]);
-    let previous = restore_live(&session, &key)
+    let previous = restore_live(&session, &chat.key)
         .await
         .unwrap()
         .latest_received()
         .cloned();
     session.close().await.unwrap();
 
-    let handle = registry.actor_for(&key).await.unwrap();
+    let handle = chat.registry.actor_for(&chat.key).await.unwrap();
     let holders = gate.holders();
-    let (reply, mut answer) = oneshot::channel();
-    handle
-        .tx
-        .send(LineageCmd::Store {
-            command: StoreCommand::ApplyView(Box::new(ApplyViewCommand {
-                view: to_raw_value(&view).unwrap(),
-                caller: Some("ck-mc".into()),
-            })),
-            reply,
-        })
-        .await
-        .unwrap();
+    let mut answer = chat.send_view(&view).await;
     broca_test_support::wait_until("the summary's build to start", || async {
         match gate.holders() - holders {
             0 => Err("no build holds the gate".into()),
@@ -125,9 +44,12 @@ async fn a_chat_handed_to_a_move_or_an_archive_takes_a_waiting_view_with_it() {
     })
     .await;
 
-    let chats = [key.clone()];
-    let mut lock =
-        std::pin::pin!(registry.lock_move_sessions_with_mode(&chats, false, CutLockMode::Mutate));
+    let chats = [chat.key.clone()];
+    let mut lock = std::pin::pin!(chat.registry.lock_move_sessions_with_mode(
+        &chats,
+        false,
+        CutLockMode::Mutate
+    ));
     let queued = || handle.tx.max_capacity() - handle.tx.capacity();
     assert!(futures::poll!(lock.as_mut()).is_pending());
     assert_eq!(queued(), 1, "the lock was asked for, behind the view");
@@ -148,20 +70,24 @@ async fn a_chat_handed_to_a_move_or_an_archive_takes_a_waiting_view_with_it() {
         .unwrap()
         .unwrap();
     assert!(guard.busy.iter().all(|(_, busy)| busy.is_none()));
-    assert!(guard.holds_tenure(&key), "the actor closed for the move");
+    assert!(
+        guard.holds_tenure(&chat.key),
+        "the actor closed for the move"
+    );
     let outcome = answer.try_recv().expect("the view was answered first");
     assert!(
         matches!(&outcome, StoreOutcome::ViewApplied(answer) if answer == r#"{"answer":"accepted"}"#),
         "{outcome:?}"
     );
 
-    let (_, version) = store().read_head(&addr).await.unwrap().unwrap();
-    let export = Export::pinned(&store(), &addr, version, "ordinary", &deployment())
+    let (store, addr, deployment) = (chat.store(), &chat.addr, deployment());
+    let (_, version) = store.read_head(addr).await.unwrap().unwrap();
+    let export = Export::pinned(&store, addr, version, "ordinary", &deployment)
         .await
         .unwrap();
-    let export = Export::decode(&export.encode(), &addr, &deployment()).unwrap();
-    let memory = export.memory(&addr, &deployment()).await.unwrap();
-    let exported = Session::view(&memory, addr, &export.header.triple, &deployment())
+    let export = Export::decode(&export.encode(), addr, &deployment).unwrap();
+    let memory = export.memory(addr, &deployment).await.unwrap();
+    let exported = Session::view(&memory, addr.clone(), &export.header.triple, &deployment)
         .await
         .unwrap();
     let expected =
@@ -177,5 +103,5 @@ async fn a_chat_handed_to_a_move_or_an_archive_takes_a_waiting_view_with_it() {
         .1;
     assert!(newest == expected, "the export holds the view: {newest:?}");
     drop(guard);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&chat.dir);
 }

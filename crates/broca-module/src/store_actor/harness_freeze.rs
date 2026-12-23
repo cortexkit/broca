@@ -30,10 +30,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         use broca_session_store::record::Record;
         match record {
             Record::HarnessFrozen(_)
-                if self.run.is_some()
-                    && self.paused().is_some_and(|(_, reason)| {
-                        reason == broca_protocol::PauseReason::ToolHeld
-                    })
+                if self
+                    .paused()
+                    .is_some_and(|(_, reason)| reason == broca_protocol::PauseReason::ToolHeld)
                     && !self.harness_frozen() =>
             {
                 self.append_own(record).await
@@ -42,7 +41,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 self.append_own(record).await
             }
             _ => Err(
-                "the test transition requires a held handoff to freeze or a parked actor to thaw"
+                "the test transition requires a held pause to freeze or a parked actor to thaw"
                     .into(),
             ),
         }

@@ -465,7 +465,7 @@ async fn a_call_a_revert_removed_is_unknown_call_at() {
 }
 
 /// The principal and scope Prefrontal moves a head under.
-fn mover() -> (broca_protocol::BindPrincipal, broca_protocol::SessionScope) {
+pub(super) fn mover() -> (broca_protocol::BindPrincipal, broca_protocol::SessionScope) {
     let owner = broca_protocol::BindPrincipal::Reserved {
         module_id: "prefrontal-core".into(),
     };
@@ -482,75 +482,97 @@ fn mover() -> (broca_protocol::BindPrincipal, broca_protocol::SessionScope) {
     (owner, scope)
 }
 
-/// A session that imported Thalamus's published OpenCode 2 export, then ran one turn on the
-/// compaction contract, rendering part numbers, whose model called a tool. The number of
-/// messages the import placed.
-async fn imported_session() -> (Side, u64) {
+/// Thalamus's published OpenCode 2 export, its side file, and the part number its import starts
+/// above.
+fn published_export() -> (Value, Option<Vec<u8>>, u64) {
+    let folder = super::head_import_input().join("opencode2");
+    let read = |name: &str| std::fs::read(folder.join(name)).unwrap();
+    let reply: Value = serde_json::from_slice(&read("reply.json")).unwrap();
+    (
+        serde_json::from_slice(&read("export.json")).unwrap(),
+        Some(read("export.sends.json")),
+        reply["tag_floor"].as_u64().unwrap(),
+    )
+}
+
+/// An OpenCode 2 export of questions and answers. A session whose chat begins above message 1
+/// takes it from an import. It doesn't take [`published_export`], where a message holds its own
+/// tool results: their row would need an id that broca mints.
+pub(super) fn plain_export() -> (Value, Option<Vec<u8>>, u64) {
+    let said = |at: u64| {
+        let (id, times) = (format!("msg_{at}"), json!({"created": 1_000 * at}));
+        if at % 2 == 1 {
+            return json!({"id": id, "type": "user", "time": times, "text": format!("Ask {at}.")});
+        }
+        let content = json!([{"type": "text", "text": format!("Answer {at}.")}]);
+        json!({"id": id, "type": "assistant", "time": times, "content": content})
+    };
+    let messages: Vec<Value> = (1..=6).map(said).collect();
+    let export = json!({"info": {"id": "ses_plain"}, "messages": messages});
+    (export, None, 40)
+}
+
+/// An empty session, and the command that imports `export` into it, with its side file and the
+/// part number it starts above, which can be given again. The session's runs answer with `steps`.
+pub(super) async fn session_to_import(
+    steps: Vec<Vec<NormalizedEvent>>,
+    (export, sends, floor): (Value, Option<Vec<u8>>, u64),
+) -> (Side, impl Fn() -> crate::store_import::StoreCommand) {
     use broca_wire::head_import::{FileImportParams, ImportHarness, ImportOrigin, ImportSource};
     use sha2::Digest as _;
-    let folder = super::head_import_input().join("opencode2");
-    let export = std::fs::read(folder.join("export.json")).unwrap();
-    let session_id = serde_json::from_slice::<Value>(&export).unwrap()["info"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let floor: Value =
-        serde_json::from_slice(&std::fs::read(folder.join("reply.json")).unwrap()).unwrap();
-    let side = side(
-        vec![tool_step("b1"), text_step("b2", "Read it.")],
-        false,
-        true,
-    )
-    .await;
+    let session_id = export["info"]["id"].as_str().unwrap().to_owned();
+    let export = serde_json::to_vec(&export).unwrap();
+    let side = side(steps, false, true).await;
     let source = side.dir.join("import-source");
     std::fs::create_dir_all(&source).unwrap();
     let path = source.join("head.json");
     std::fs::write(&path, &export).unwrap();
-    std::fs::copy(
-        folder.join("export.sends.json"),
-        source.join("head.sends.json"),
-    )
-    .unwrap();
-    let (owner, scope) = mover();
-    let command =
-        crate::store_import::StoreCommand::Import(Box::new(crate::store_import::ImportCommand {
-            params: FileImportParams {
-                import_id: "imp-1".into(),
-                source: ImportSource {
-                    harness: ImportHarness::OpenCode2,
-                    path: path.display().to_string(),
-                    session: session_id.clone(),
-                    sha256: format!("{:x}", sha2::Sha256::digest(&export)),
-                },
-                origin: ImportOrigin {
-                    kind: "import".into(),
-                    source_ref: format!("thalamus:{session_id}"),
-                },
-                tag_floor: floor["tag_floor"].as_u64(),
-                retention: None,
-                moves_from: None,
-                move_list: None,
-            },
-            principal: owner.clone(),
-            scope: Some(scope.clone()),
-            roots: Arc::new(crate::store_import::ImportRoots::new(
-                vec![source.clone()],
-                Some(source.clone()),
-            )),
-            now_ms: 9_000,
-        }));
-    match side
-        .registry
-        .route_store_command(&side.key, command)
-        .await
-        .unwrap()
-    {
-        crate::store_import::StoreOutcome::Imported(_) => {}
-        other => panic!("the import was refused: {other:?}"),
+    if let Some(sends) = sends {
+        std::fs::write(source.join("head.sends.json"), sends).unwrap();
     }
-    let imported = side.registry.store_holding(&side.key).unwrap().is_some();
-    assert!(imported, "the imported session is kept in the new storage");
-    let mut request = untooled("read a");
+    let (principal, scope) = mover();
+    let params = FileImportParams {
+        import_id: "imp-1".into(),
+        source: ImportSource {
+            harness: ImportHarness::OpenCode2,
+            path: path.display().to_string(),
+            session: session_id.clone(),
+            sha256: format!("{:x}", sha2::Sha256::digest(&export)),
+        },
+        origin: ImportOrigin {
+            kind: "import".into(),
+            source_ref: format!("thalamus:{session_id}"),
+        },
+        tag_floor: Some(floor + chat_start::current().tag_before),
+        retention: None,
+        moves_from: None,
+        move_list: None,
+    };
+    let roots = Arc::new(crate::store_import::ImportRoots::new(
+        vec![source.clone()],
+        Some(source),
+    ));
+    let command = move || {
+        crate::store_import::StoreCommand::Import(Box::new(crate::store_import::ImportCommand {
+            params: params.clone(),
+            principal: principal.clone(),
+            scope: Some(scope.clone()),
+            roots: Arc::clone(&roots),
+            now_ms: 9_000,
+        }))
+    };
+    (side, command)
+}
+
+/// Runs `text` as `run_id` for the owner of an imported session, whose first run carries `plan`.
+pub(super) async fn movers_run(
+    side: &Side,
+    run_id: &str,
+    text: &str,
+    plan: Option<broca_records::record::PlanManifest>,
+) {
+    let (owner, scope) = mover();
+    let mut request = untooled(text);
     request.principal = Some(owner);
     request.scope = broca_protocol::SendScope::Stamped(broca_protocol::BindScope {
         scope,
@@ -560,11 +582,7 @@ async fn imported_session() -> (Side, u64) {
         parent_state: None,
     });
     let outcome = side
-        .send_request(
-            "r1",
-            request,
-            Some(planned("plan-1", Some(compacting_manifest(true)))),
-        )
+        .send_request(run_id, request, Some(planned("plan-1", plan)))
         .await;
     assert!(
         matches!(
@@ -573,8 +591,28 @@ async fn imported_session() -> (Side, u64) {
         ),
         "{outcome:?}"
     );
-    side.settled("r1").await;
-    side.assert_completed("r1").await;
+    side.settled(run_id).await;
+    side.assert_completed(run_id).await;
+}
+
+/// A session that imported `export`, then ran one turn on the
+/// compaction contract, rendering part numbers, whose model called a tool. The number of
+/// messages the import placed.
+async fn imported_session(export: (Value, Option<Vec<u8>>, u64)) -> (Side, u64) {
+    let steps = vec![tool_step("b1"), text_step("b2", "Read it.")];
+    let (side, import) = session_to_import(steps, export).await;
+    match side
+        .registry
+        .route_store_command(&side.key, import())
+        .await
+        .unwrap()
+    {
+        crate::store_import::StoreOutcome::Imported(_) => {}
+        other => panic!("the import was refused: {other:?}"),
+    }
+    let imported = side.registry.store_holding(&side.key).unwrap().is_some();
+    assert!(imported, "the imported session is kept in the new storage");
+    movers_run(&side, "r1", "read a", Some(compacting_manifest(true))).await;
     let placed = stored(&side)
         .await
         .import_receipt()
@@ -589,7 +627,16 @@ async fn imported_session() -> (Side, u64) {
 /// a number the request showed on a message this runner placed after the import resolves.
 #[tokio::test]
 async fn a_number_on_an_imported_message_is_unknown_tag() {
-    let (side, placed) = imported_session().await;
+    Box::pin(a_number_on_an_imported_message_is_unknown_tag_in(
+        published_export(),
+    ))
+    .await;
+    chat_start::at_each_start(|| a_number_on_an_imported_message_is_unknown_tag_in(plain_export()))
+        .await;
+}
+
+async fn a_number_on_an_imported_message_is_unknown_tag_in(export: (Value, Option<Vec<u8>>, u64)) {
+    let (side, placed) = imported_session(export).await;
     let (key, shown) = the_call(&side).await;
     let rows = map_rows(&side).await;
     let ordinal_of = |tag: u64| {

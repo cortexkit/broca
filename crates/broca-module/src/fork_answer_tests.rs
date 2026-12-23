@@ -112,3 +112,112 @@ fn note_free_fork_matches_the_0149_primary_and_actual_fallback_bytes() {
     let fallback_pin = br#"{"max_tokens":2048,"messages":[{"content":[{"text":"fork question","type":"text"}],"role":"user"}],"model":"claude-opus-4-8","stream":true,"system":[]}"#;
     assert_eq!(render(&config(&primary), &opts).unwrap(), fallback_pin);
 }
+
+/// A fork's session names the parts its head's chat depends on, before it exists; and a head
+/// that was left has no forks any more.
+#[tokio::test]
+async fn a_fork_names_its_heads_earlier_parts() {
+    use broca_records::move_fence::left::{write_left, Left, LeftSession};
+    use broca_session_store::head::{EarlierPart, SessionBeginning, SessionStart};
+    use broca_session_store::keys::DeploymentKey;
+    use broca_session_store::session::{PartRef, PartThrough};
+
+    struct NoRuns;
+    #[async_trait::async_trait]
+    impl crate::executor::RunExecutor for NoRuns {}
+
+    let root =
+        broca_test_support::scratch_root().join(format!("fork-part-names-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let deployment = || DeploymentKey::new(1, &[7; 32]);
+    let head = BindIdentity::new(root.join("project"), "runner", "head");
+    let addr = SessionAddr(broca_core::session_addr(&head));
+    let live = LocalBackend::new(root.join("empty"));
+    let empty = Session::create(
+        &live,
+        addr.clone(),
+        crate::store_open::triple(&head),
+        &deployment(),
+        false,
+    )
+    .await
+    .unwrap();
+    let part = |store: &str, address: &str, first: u64| EarlierPart {
+        store: store.into(),
+        part: PartRef {
+            locator: format!("p1.{address}.{}", "a".repeat(64)),
+            incarnation: "b".repeat(32),
+            position: "s1.9".into(),
+            first,
+            tag_before: 0,
+            through: PartThrough {
+                ordinal: first,
+                mid: format!("m{first}"),
+                tag_checkpoint: 0,
+            },
+        },
+    };
+    let ours = "0123456789abcdef";
+    let session = empty
+        .stage_replacement(
+            LocalBackend::for_state_root(StorageClass::Durable.store_root(&root), &root),
+            1,
+            Some(SessionBeginning {
+                start: SessionStart {
+                    first_ordinal: 3,
+                    tag_before: 0,
+                },
+                earlier: vec![
+                    part("thalamus-harness", "fedcba9876543210", 1),
+                    part("broca", ours, 2),
+                ],
+            }),
+        )
+        .await
+        .unwrap();
+    let incarnation = broca_session_store::codec::hex(&session.head().incarnation.0);
+    session.close().await.unwrap();
+    let runtime = Arc::new(
+        StoreRuntime::open(
+            &root,
+            deployment(),
+            Arc::new(NoRuns),
+            std::time::Duration::from_secs(600),
+        )
+        .await
+        .unwrap(),
+    );
+    broca_records::part_names::finish(&root).unwrap();
+    let forks = ForkManager::new(runtime, broca_core::Clock::default());
+    let read = forks.head(&head).await.unwrap().unwrap();
+    let fork = fork_session(&head, "fork-0123456789abcdef0123456789abcdef");
+    drop(forks.create_session(&read, &fork, "run").await.unwrap());
+    let names = |part: &str| {
+        broca_records::part_names::list(&root, part)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(names(ours), [broca_core::session_addr(&fork)]);
+    assert!(names("fedcba9876543210").is_empty());
+
+    write_left(
+        &root,
+        &addr.0,
+        &Left::new(
+            LeftSession {
+                project_root: head.project_root.display().to_string(),
+                harness: head.harness.clone(),
+                session: head.session.clone(),
+            },
+            "move-one",
+            "leave-one",
+            1,
+            incarnation,
+            false,
+        ),
+    )
+    .unwrap();
+    assert_eq!(forks.head(&head).await.err(), Some(ForkError::SessionLeft));
+    std::fs::remove_dir_all(&root).unwrap();
+}

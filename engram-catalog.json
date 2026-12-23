@@ -29,6 +29,12 @@
       "path": "session-store-moves"
     },
     {
+      "entry_id": "broca/part-names",
+      "class": "rebuild",
+      "mechanism": "filetree",
+      "path": "part-names"
+    },
+    {
       "entry_id": "broca/media-uploads",
       "class": "excluded",
       "mechanism": "filetree",

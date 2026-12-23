@@ -159,6 +159,7 @@ fn request_kind(request: &broca_session_loop::shared::Request) -> &'static str {
         Request::RidingRefresh { .. } => "riding refresh",
         Request::CommitRidingRefresh { .. } => "commit riding refresh",
         Request::RunStart { .. } => "run start",
+        Request::RunStarts { .. } => "run starts",
         Request::MidRunApplies { .. } => "mid-run applies",
         Request::WindowMessageWhole { .. } => "window message whole",
         Request::Release { .. } => "release",

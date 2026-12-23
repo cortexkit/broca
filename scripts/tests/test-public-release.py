@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Check the workflow gate graph and exercise its helpers with no GitHub or Apple calls."""
+import importlib.util
+import io
 from contextlib import contextmanager
 import hashlib
 import json
@@ -33,7 +35,10 @@ TARGETS = {
     'windows-x64': 'x86_64-pc-windows-msvc',
     'windows-arm64': 'aarch64-pc-windows-msvc',
 }
-WINDOWS_RUSTFLAGS = {
+TARGET_RUSTFLAGS = {
+    'darwin-arm64': 'CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS',
+    'linux-x64': 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS',
+    'linux-arm64': 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS',
     'windows-x64': 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS',
     'windows-arm64': 'CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS',
 }
@@ -65,6 +70,18 @@ BINARIES = ('ck-broca', 'broca-session')
 NOTICES = 'THIRD-PARTY-NOTICES.md'
 NOTICES_ACTION = ('cortexkit/commons/.github/actions/third-party-notices'
                   '@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0')
+RELEASE_TEXT_ACTION = ('cortexkit/commons/.github/actions/release-text'
+                       '@fb38d47a94ec9b57926f247efc2aab981f929244')
+RELEASE_TEXT_WITH = {
+    'module-id': 'broca',
+    'module-name': 'Broca',
+    'version': '${{ inputs.version }}',
+    'page': 'docs/module/broca.md',
+    'manifest': 'release-manifest.json',
+    'changes': '.cortexkit/release-notes/v${{ inputs.version }}.md',
+    'first-version': '${{ steps.check.outputs.first-version }}',
+    'check-docs': 'false',
+}
 
 
 def executable_name(binary, platform):
@@ -167,6 +184,32 @@ class Workflow(unittest.TestCase):
                          {'licenses'})
         self.assertIsInstance(json.loads((ROOT / 'licenses/components.json').read_text()), list)
 
+    def test_windows_gets_a_short_cargo_home_after_the_toolchain_and_before_the_build(self):
+        steps = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']['steps']
+        home, = [i for i, step in enumerate(steps) if 'CARGO_HOME' in step.get('run', '')]
+        self.assertEqual(steps[home]['if'], "runner.os == 'Windows'")
+        self.assertEqual(steps[home]['run'], 'echo \'CARGO_HOME=C:\\cargo\' >> "$GITHUB_ENV"')
+        # The toolchain step writes CARGO_HOME too, and the later value wins.
+        toolchain, = [i for i, step in enumerate(steps)
+                      if step.get('uses', '').startswith('dtolnay/rust-toolchain@')]
+        compiled, = [i for i, step in enumerate(steps) if 'build-binaries.sh' in step.get('run', '')]
+        self.assertLess(toolchain, home)
+        self.assertLess(home, compiled)
+
+    def test_every_platform_checks_its_finished_zips_for_folder_names_before_upload(self):
+        steps = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']['steps']
+        check, = [i for i, step in enumerate(steps) if 'check-paths' in step.get('run', '')]
+        # No condition: a skipped platform would publish unchecked programs.
+        self.assertEqual(set(steps[check]), {'name', 'run'})
+        self.assertEqual(steps[check]['run'], 'python scripts/release/release.py check-paths '
+                         '"dist/ck-broca-$PLATFORM.zip" "dist/broca-session-$PLATFORM.zip"')
+        packaging = [i for i, step in enumerate(steps)
+                     if 'macos-sign-notarize.sh' in step.get('run', '') or '7z a -tzip' in step.get('run', '')]
+        upload, = [i for i, step in enumerate(steps)
+                   if step.get('uses', '').startswith('actions/upload-artifact@')]
+        self.assertLess(max(packaging), check)
+        self.assertLess(check, upload)
+
     def test_linux_uses_pinned_zigbuild_before_checking_glibc(self):
         build = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']
         linux = {row['platform']: row for row in build['strategy']['matrix']['include']
@@ -204,11 +247,75 @@ class Workflow(unittest.TestCase):
         self.assertLess(steps.index(compile_step), steps.index(floor))
         self.assertLess(steps.index(floor), steps.index(package))
 
+    def assert_release_text_steps(self, steps):
+        shared = [i for i, step in enumerate(steps) if 'release-text' in step.get('uses', '')]
+        self.assertEqual(len(shared), 1)
+        index = shared[0]
+        step = steps[index]
+        self.assertEqual(step['uses'], RELEASE_TEXT_ACTION)
+        # A branch or tag ref would float; only a full commit SHA pins the wording.
+        self.assertRegex(step['uses'].split('@', 1)[1], r'^[0-9a-f]{40}$')
+        self.assertEqual(step['id'], 'release-text')
+        self.assertNotIn('if', step)
+        self.assertNotIn('continue-on-error', step)
+        self.assertEqual(step['with'], RELEASE_TEXT_WITH)
+
+        check, = [i for i, s in enumerate(steps) if s.get('id') == 'check']
+        self.assertLess(check, index)
+        self.assertNotIn('if', steps[check])
+        self.assertNotIn('continue-on-error', steps[check])
+        self.assertEqual(steps[check]['env']['GH_TOKEN'], '${{ github.token }}')
+
+        upload, = [i for i, s in enumerate(steps)
+                   if s.get('uses', '').startswith('actions/upload-artifact@')
+                   and s['with'].get('name') == 'release-text']
+        self.assertLess(index, upload)
+        self.assertEqual(steps[upload]['with'],
+                         {'name': 'release-text', 'path': 'release-text/', 'if-no-files-found': 'error'})
+
+    def test_release_text_uses_pinned_shared_step_and_its_outputs(self):
+        jobs = self.workflow('release.yml')['jobs']
+        draft_steps = jobs['draft']['steps']
+        self.assert_release_text_steps(draft_steps)
+        check, = [i for i, step in enumerate(draft_steps) if step.get('id') == 'check']
+        self.assertEqual(draft_steps[check]['run'], 'bash scripts/release/github-assets.sh check')
+        create, = [i for i, step in enumerate(draft_steps)
+                   if 'github-assets.sh draft' in step.get('run', '')]
+        shared_index, = [i for i, step in enumerate(draft_steps) if step.get('id') == 'release-text']
+        self.assertLess(check, shared_index)
+        self.assertLess(shared_index, create)
+        self.assertEqual(draft_steps[create]['env']['TITLE'], '${{ steps.release-text.outputs.title }}')
+        self.assertEqual(draft_steps[create]['env']['TEXT_FILE'],
+                         '${{ steps.release-text.outputs.text-file }}')
+        self.assertNotIn('if', draft_steps[create])
+        self.assertNotIn('continue-on-error', draft_steps[create])
+
+        publish_steps = jobs['publish']['steps']
+        download, = [i for i, step in enumerate(publish_steps)
+                     if 'download-ci-artifact.py release-text' in step.get('run', '')]
+        publish, = [i for i, step in enumerate(publish_steps)
+                    if 'github-assets.sh publish' in step.get('run', '')]
+        self.assertLess(download, publish)
+        self.assertEqual(publish_steps[download]['run'],
+                         'python3 -B scripts/download-ci-artifact.py release-text release-text')
+
+        rehearsal = self.workflow('release-rehearsal.yml')
+        rehearsal_steps = rehearsal['jobs']['release-text']['steps']
+        self.assertEqual(rehearsal['jobs']['release-text']['needs'], 'verify-version')
+        self.assert_release_text_steps(rehearsal_steps)
+        for job in rehearsal['jobs'].values():
+            for step in job.get('steps', []):
+                self.assertNotIn('gh release', step.get('run', ''))
+                self.assertNotIn('docs.cortexkit.io', step.get('run', ''))
+        script = (ROOT / 'scripts/release/github-assets.sh').read_text(encoding='utf-8')
+        self.assertNotIn('--generate-notes', script)
+        self.assertNotIn('release_text.py', script)
+
     def test_rehearsal_checks_version_and_uses_the_release_build(self):
         workflow = self.workflow('release-rehearsal.yml')
         self.assert_version_input(workflow, 'workflow_dispatch')
         jobs = workflow['jobs']
-        self.assertEqual(set(jobs), {'verify-version', 'build'})
+        self.assertEqual(set(jobs), {'verify-version', 'build', 'release-text'})
         self.assert_build_call(jobs['build'], 'verify-version')
         self.assertEqual(jobs['build']['uses'], self.workflow('release.yml')['jobs']['build']['uses'])
         verify = jobs['verify-version']
@@ -239,7 +346,6 @@ class ReleaseSteps(unittest.TestCase):
         self.root = Path(tmp.name)
         for name in ('scripts/release/github-assets.sh', 'scripts/release/macos-sign-notarize.sh',
                      'scripts/release/wait-workflow.sh', 'scripts/release/release.py',
-                     'scripts/release/release_text.py',
                      'scripts/release/build-binaries.sh', 'scripts/release/check-glibc-floor.sh',
                      'scripts/lib/exit-guard.sh'):
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -247,6 +353,11 @@ class ReleaseSteps(unittest.TestCase):
         self.notes = self.root / '.cortexkit/release-notes' / (TAG + '.md')
         self.notes.parent.mkdir(parents=True)
         self.notes.write_text('- Fixed a crash.\n- Added a tool.\n')
+        # Stands in for the release-text folder produced by the shared step (or its artifact).
+        self.fixture_title = f'Model Runner (Broca) {VERSION}'
+        (self.root / 'release-text').mkdir()
+        (self.root / 'release-text/title.txt').write_text(self.fixture_title + '\n', encoding='utf-8')
+        (self.root / 'release-text/text.md').write_text(SHARED_TEXT, encoding='utf-8')
         self.page = self.root / 'docs/module/broca.md'
         self.page.parent.mkdir(parents=True)
         self.page.write_text(FIXTURE_PAGE)
@@ -305,6 +416,7 @@ urllib.request.urlopen = _fake_urlopen
                         PYTHONDONTWRITEBYTECODE='1', DOCS_LOG=str(self.docs_log), DOCS_STATUS='200',
                         RELEASES=json.dumps([[EARLIER_RELEASE]]),
                         CALLS=str(self.calls), TAG=TAG,
+                        TITLE=self.fixture_title, TEXT_FILE='release-text/text.md',
                         GITHUB_REPOSITORY='cortexkit/broca', GITHUB_OUTPUT=str(self.root / 'output'), RELEASE_ID='42',
                         RUNNER_TEMP=str(self.root))
 
@@ -323,7 +435,8 @@ if args[:3] == ['api', '--paginate', '--slurp']:
 elif args[:2] == ['release', 'create']:
     assert args[2] == os.environ['TAG'] and '--verify-tag' in args and '--draft' in args
     assert '--generate-notes' not in args
-    assert args[args.index('--title') + 1].strip()
+    assert args[args.index('--title') + 1] == os.environ['TITLE']
+    assert args[args.index('--notes-file') + 1] == os.environ['TEXT_FILE']
     pathlib.Path(args[args.index('--notes-file') + 1]).read_text()
 elif args[:2] == ['release', 'view']:
     print(42)
@@ -333,7 +446,26 @@ elif args == ['api', 'repos/cortexkit/broca/releases/42']:
     assets = json.loads(pathlib.Path('fixture-inventory.json').read_text())
     if os.getenv('REPLACE_ASSET'):
         assets[0]['id'] += 100
-    print(json.dumps({'tag_name': os.environ['TAG'], 'draft': True, 'assets': assets}))
+    name = os.getenv('DRAFT_NAME')
+    if name is None:
+        name = pathlib.Path('release-text/title.txt').read_text(encoding='utf-8').strip()
+    body = os.getenv('DRAFT_BODY')
+    if body is None:
+        body = pathlib.Path('release-text/text.md').read_text(encoding='utf-8')
+    # Mirrors GET /repos/{owner}/{repo}/releases/{id} (REST calls the title `name`, not `title`).
+    print(json.dumps({
+        'id': 4201, 'node_id': 'RE_fixture', 'tag_name': os.environ['TAG'], 'name': name,
+        'body': body, 'draft': True, 'prerelease': False, 'immutable': False,
+        'target_commitish': 'master', 'mentions_count': 0, 'assets': assets,
+        'html_url': f"https://github.com/cortexkit/broca/releases/tag/{os.environ['TAG']}",
+        'url': 'https://api.github.com/repos/cortexkit/broca/releases/4201',
+        'assets_url': 'https://api.github.com/repos/cortexkit/broca/releases/4201/assets',
+        'upload_url': 'https://uploads.github.com/repos/cortexkit/broca/releases/4201/assets{?name,label}',
+        'tarball_url': None, 'zipball_url': None,
+        'created_at': '2026-12-23T00:00:00Z', 'published_at': None,
+        'updated_at': '2026-12-23T00:00:00Z', 'author': {'login': 'octocat', 'id': 1},
+        'reactions': {},
+    }))
 elif args[:3] == ['api', '-H', 'Accept: application/octet-stream']:
     asset_id = int(args[-1].split('/')[-1])
     asset = next(a for a in json.loads(pathlib.Path('fixture-inventory.json').read_text()) if a['id'] == asset_id)
@@ -412,10 +544,16 @@ with open(os.environ['CALLS'], 'a') as log:
                     self.notes.unlink()
                 else:
                     self.notes.write_text(content)
-                run = self.run_step('github-assets', 'draft')
+                run = self.run_step('github-assets', 'check')
                 self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertIn('missing or empty release notes', run.stderr)
                 self.assert_no_draft_created()
+
+    def test_check_refuses_unreadable_release_list(self):
+        run = self.run_step('github-assets', 'check', RELEASES='{"message": "Bad credentials"}')
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('cannot read the GitHub release list', run.stderr)
+        self.assert_no_draft_created()
 
     def test_draft_refuses_a_windows_manifest_other_than_complete_before_github(self):
         for windows in ({'status': 'release incomplete', 'native_suite_passed': False},
@@ -425,9 +563,10 @@ with open(os.environ['CALLS'], 'a') as log:
             with self.subTest(windows=windows):
                 manifest = {'requires_core': '2.3.4', 'windows': windows}
                 (self.root / 'release-manifest.json').write_text(json.dumps(manifest))
-                run = self.run_step('github-assets', 'draft')
-                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
-                self.assertIn('release-manifest.json must set windows to', run.stderr)
+                for mode in ('check', 'draft'):
+                    run = self.run_step('github-assets', mode)
+                    self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                    self.assertIn('release-manifest.json must set windows to', run.stderr)
         self.assertEqual(self.events('gh'), [])
 
     def test_draft_refuses_malformed_stores_and_formats_before_github(self):
@@ -459,11 +598,21 @@ with open(os.environ['CALLS'], 'a') as log:
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_draft_creates_unpublished_release_and_emits_id(self):
+        check = self.run_step('github-assets', 'check')
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertEqual((self.root / 'output').read_text(), 'first-version=\n')
+        # Each workflow step gets its own output file.
+        (self.root / 'output').unlink()
         run = self.run_step('github-assets', 'draft')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual((self.root / 'output').read_text(), 'release_id=42\n')
         self.assertEqual([cmd[:2] for cmd in self.events('gh')],
                          [['api', '--paginate'], ['release', 'create'], ['release', 'view']])
+        title, text, create = self.draft_create_call()
+        self.assertEqual(title, self.fixture_title)
+        self.assertEqual(text, SHARED_TEXT)
+        self.assertNotIn('--generate-notes', create)
+        self.assertFalse(self.docs_log.exists())
 
     def draft_create_call(self):
         create, = [call for call in self.events('gh') if call[:2] == ['release', 'create']]
@@ -472,29 +621,49 @@ with open(os.environ['CALLS'], 'a') as log:
         self.assertEqual(notes_file, 'release-text/text.md')
         return title, (self.root / notes_file).read_text(encoding='utf-8'), create
 
-    def test_first_release_title_and_text_without_whats_new(self):
-        self.notes.unlink()
-        run = self.run_step('github-assets', 'draft', RELEASES='[[]]')
+    def test_first_public_release_check_outputs_first_version_without_whats_new(self):
+        for releases in (
+                '[[]]',
+                json.dumps([[{'tag_name': 'v1.2.0', 'draft': True, 'prerelease': False}]]),
+                json.dumps([[{'tag_name': 'v1.2.1', 'draft': False, 'prerelease': True}]])):
+            with self.subTest(releases=releases):
+                self.notes.unlink(missing_ok=True)
+                (self.root / 'output').unlink(missing_ok=True)
+                run = self.run_step('github-assets', 'check', RELEASES=releases)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual((self.root / 'output').read_text(), f'first-version={VERSION}\n')
+                self.assertFalse(self.docs_log.exists())
+        (self.root / 'output').unlink()
+        run = self.run_step('github-assets', 'draft')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        title, text, create = self.draft_create_call()
-        self.assertEqual(title, 'Model Runner (Broca) 1.2.3')
+        _, text, _ = self.draft_create_call()
         self.assertEqual(text, SHARED_TEXT)
         self.assertNotIn("What's new", text)
-        self.assertNotIn('--generate-notes', create)
-        # The docs address is checked only when publishing, never at draft time.
         self.assertFalse(self.docs_log.exists())
 
-    def test_later_release_text_ends_with_whats_new_lines(self):
-        self.notes.write_text('- Fixed a crash.\n- Added a tool.\n')
+    def test_later_release_check_outputs_empty_first_version_and_uses_notes(self):
+        run = self.run_step('github-assets', 'check')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual((self.root / 'output').read_text(), 'first-version=\n')
+        (self.root / 'output').unlink()
+        expected = SHARED_TEXT + "\n## What's new\n\n- Fixed a crash.\n- Added a tool.\n"
+        (self.root / 'release-text/text.md').write_text(expected, encoding='utf-8')
         run = self.run_step('github-assets', 'draft')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         title, text, _ = self.draft_create_call()
         self.assertEqual(title, 'Model Runner (Broca) 1.2.3')
-        self.assertEqual(text, SHARED_TEXT + "\n## What's new\n\n- Fixed a crash.\n- Added a tool.\n")
+        self.assertEqual(text, expected)
+
+    def test_draft_refuses_missing_title_or_text_file_from_release_text(self):
+        for env in ({'TITLE': ''}, {'TEXT_FILE': 'release-text/missing.md'}):
+            with self.subTest(env=env):
+                run = self.run_step('github-assets', 'draft', **env)
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertNotIn(['release', 'create'], [call[:2] for call in self.events('gh')])
 
     def test_later_release_missing_notes_file_is_refused(self):
         self.notes.unlink()
-        run = self.run_step('github-assets', 'draft')
+        run = self.run_step('github-assets', 'check')
         self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('missing or empty release notes', run.stderr)
         self.assert_no_draft_created()
@@ -505,21 +674,10 @@ with open(os.environ['CALLS'], 'a') as log:
                 json.dumps([[{'tag_name': 'v1.2.2', 'draft': True, 'prerelease': False}]]),
                 json.dumps([[{'tag_name': 'v1.2.2', 'draft': False, 'prerelease': True}]])):
             with self.subTest(releases=releases):
-                run = self.run_step('github-assets', 'draft', RELEASES=releases)
+                run = self.run_step('github-assets', 'check', RELEASES=releases)
                 self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertIn('must not exist for the first public release', run.stderr)
                 self.assert_no_draft_created()
-        # Drafts and prereleases don't count as published: without a notes file this is
-        # still the first public release and drafts fine, without What's new.
-        releases = json.dumps([[
-            {'tag_name': 'v1.2.0', 'draft': True, 'prerelease': False},
-            {'tag_name': 'v1.2.1', 'draft': False, 'prerelease': True},
-        ]])
-        self.notes.unlink()
-        run = self.run_step('github-assets', 'draft', RELEASES=releases)
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        _, text, _ = self.draft_create_call()
-        self.assertEqual(text, SHARED_TEXT)
 
     def test_draft_refuses_a_missing_or_blank_module_page_before_github(self):
         for content in (None, ' \n'):
@@ -528,9 +686,10 @@ with open(os.environ['CALLS'], 'a') as log:
                     self.page.unlink()
                 else:
                     self.page.write_text(content)
-                run = self.run_step('github-assets', 'draft')
-                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
-                self.assertIn('missing or empty module page: docs/module/broca.md', run.stderr)
+                for mode in ('check', 'draft'):
+                    run = self.run_step('github-assets', mode)
+                    self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                    self.assertIn('missing or empty module page: docs/module/broca.md', run.stderr)
         self.assertEqual(self.events('gh'), [])
 
     def test_verify_attaches_the_module_page_with_a_sha256_sidecar(self):
@@ -638,6 +797,51 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
         run = self.run_step('github-assets', 'verify')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def check_paths(self, *archives, **env):
+        return subprocess.run([sys.executable, 'scripts/release/release.py', 'check-paths', *archives],
+                              cwd=self.root, env={**self.env, **env}, text=True, capture_output=True, timeout=20)
+
+    def test_a_program_that_names_a_build_folder_is_refused(self):
+        folders = {'HOME': '/fixture/home', 'CARGO_HOME': '/fixture/cargo'}
+        checkout = str(self.root.resolve())
+        renamed = b'/broca/crates/x.rs /cargo\\registry\\src /rust/library /rustc/0123/library '
+        for platform in TARGETS:
+            paths = [f'{binary}-{platform}.zip' for binary in BINARIES]
+            for binary, path in zip(BINARIES, paths):
+                # Only the program is searched, not its notices.
+                self.write_archive(self.root / path, [(executable_name(binary, platform), renamed),
+                                                      (NOTICES, '/fixture/home')])
+            run = self.check_paths(*paths, **folders)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            program = executable_name(BINARIES[1], platform)
+            for text, name, count in (
+                    (f'{checkout}/target/a.rs {checkout}/b.rs', checkout, 2),
+                    ('/fixture/cargo/registry/a.rs', '/fixture/cargo', 1),
+                    ('/fixture/home/.rustup/a.rs', '/fixture/home', 1),
+                    (r'C:\Users\RUNNER~1\registry', 'RUNNER~1', 1),
+                    (r'D:\CARGO~1\a D:\cargo~1\b D:/CARGO~1/c', 'CARGO~1', 3)):
+                with self.subTest(platform=platform, name=name):
+                    self.write_archive(self.root / paths[1], [(program, renamed + text.encode()),
+                                                              (NOTICES, 'notices')])
+                    run = self.check_paths(*paths, **folders)
+                    self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+                    self.assertIn(f'{program} in {paths[1]} contains {name} {count} times', run.stderr)
+                    self.assertNotIn(paths[0], run.stderr)
+
+    def test_a_windows_cargo_home_is_found_with_either_separator_and_any_case(self):
+        path = 'ck-broca-windows-x64.zip'
+        self.write_archive(self.root / path, [
+            ('ck-broca.exe', rb'C:\cargo\registry\a.c C:/cargo/registry/b.c c:\Cargo/registry\c.c'),
+            (NOTICES, 'notices')])
+        run = self.check_paths(path, CARGO_HOME=r'C:\cargo')
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn(rf'ck-broca.exe in {path} contains C:\cargo 3 times', run.stderr)
+
+    def test_path_check_refuses_missing_and_unknown_archives(self):
+        for archives in ((), ('ck-broca-linux-x64.zip',), ('other.zip',)):
+            with self.subTest(archives=archives):
+                self.assertEqual(self.check_paths(*archives).returncode, 2)
+
     def prepare_package_step(self, platform):
         build = Workflow.workflow(Path(RELEASE_BUILD).name)['jobs']['build']
         step, = [step for step in build['steps'] if '7z a -tzip' in step.get('run', '')]
@@ -712,6 +916,96 @@ print(hashlib.sha256(pathlib.Path(args[0]).read_bytes()).hexdigest() + '  ' + ar
         self.assertIn('assets changed after verification', run.stderr)
         self.assertNotIn('PATCH', [arg for call in self.events('gh') for arg in call])
 
+    def release_module(self):
+        spec = importlib.util.spec_from_file_location(
+            'release_helper', ROOT / 'scripts/release/release.py')
+        release = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release)
+        return release
+
+    def test_check_draft_text_reads_rest_name_and_normalizes_body(self):
+        release = self.release_module()
+        title_file = self.root / 'release-text/title.txt'
+        text_file = self.root / 'release-text/text.md'
+        title = title_file.read_text(encoding='utf-8').strip()
+        body = text_file.read_text(encoding='utf-8')
+        # A real GET /repos/{owner}/{repo}/releases/{id} answer has `name`, never `title`.
+        rest = {'id': 42, 'tag_name': TAG, 'name': title, 'body': body,
+                'draft': True, 'prerelease': False, 'assets': []}
+        self.assertNotIn('title', rest)
+        for stored in (body, body.rstrip('\n'), body.replace('\n', '\r\n'),
+                       body.replace('\n', '\r'), f'\n  {body}  \n'):
+            with self.subTest(body=stored[:30]):
+                release.check_draft_text(TAG, title_file, text_file, {**rest, 'body': stored})
+        for change in ({'name': title + '!'}, {'body': body.replace('CortexKit', 'OtherKit')},
+                       {'name': None}, {'body': None}, {'draft': False}, {'tag_name': 'v9.9.9'}):
+            with self.subTest(change=change):
+                with self.assertRaises(ValueError):
+                    release.check_draft_text(TAG, title_file, text_file, {**rest, **change})
+
+    def test_check_docs_retries_a_transient_failure_and_stops_after_three_dead_answers(self):
+        release = self.release_module()
+
+        def reply(status):
+            response = mock.MagicMock()
+            response.__enter__.return_value.status = status
+            return response
+
+        with mock.patch.object(release.time, 'sleep') as sleep:
+            answers = [urllib.error.HTTPError(DOCS_URL, 503, '', {}, io.BytesIO()), reply(200)]
+            with mock.patch.object(release.urllib.request, 'urlopen', side_effect=answers) as opened:
+                release.check_docs(DOCS_URL)
+            self.assertEqual(opened.call_count, 2)
+            sleep.assert_called_once_with(5)
+
+            with mock.patch.object(release.urllib.request, 'urlopen',
+                                   side_effect=lambda *a, **k: reply(404)) as opened:
+                with self.assertRaisesRegex(ValueError, 'answers 404, not 200'):
+                    release.check_docs(DOCS_URL)
+            self.assertEqual(opened.call_count, 3)
+
+    def test_publish_refuses_a_draft_whose_text_changed(self):
+        self.prepare_assets()
+        verify = self.run_step('github-assets', 'verify')
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        self.stub_publish_git()
+        for env in ({'DRAFT_NAME': 'Changed title'},
+                    {'DRAFT_BODY': 'Changed body'},
+                    {'DRAFT_BODY': SHARED_TEXT.replace('It needs', 'It requires')}):
+            with self.subTest(env=env):
+                run = self.run_step('github-assets', 'publish', **env)
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn('draft title or text differs from release-text', run.stderr)
+                self.assertNotIn('PATCH', [arg for call in self.events('gh') for arg in call])
+        # Control: the unchanged draft publishes.
+        run = self.run_step('github-assets', 'publish')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(self.events('gh')[-1][:3], ['api', '--method', 'PATCH'])
+
+    def test_publish_accepts_github_line_end_and_outer_whitespace_changes(self):
+        self.prepare_assets()
+        verify = self.run_step('github-assets', 'verify')
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        self.stub_publish_git()
+        for stored in (SHARED_TEXT.replace('\n', '\r\n'), SHARED_TEXT.rstrip('\n'),
+                       SHARED_TEXT.replace('\n', '\r'), f'\n\n{SHARED_TEXT.rstrip()}  \n'):
+            with self.subTest(stored=stored[:20]):
+                run = self.run_step('github-assets', 'publish', DRAFT_BODY=stored)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        patches = [call for call in self.events('gh') if call[:3] == ['api', '--method', 'PATCH']]
+        self.assertEqual(len(patches), 4)
+
+    def test_publish_refuses_missing_release_text_files(self):
+        self.prepare_assets()
+        verify = self.run_step('github-assets', 'verify')
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        self.stub_publish_git()
+        (self.root / 'release-text/text.md').unlink()
+        run = self.run_step('github-assets', 'publish')
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertNotIn('PATCH', [arg for call in self.events('gh') for arg in call])
+        self.assertFalse(self.docs_log.exists())
+
     def test_publish_refuses_a_docs_address_that_does_not_answer_200(self):
         self.prepare_assets()
         verify = self.run_step('github-assets', 'verify')
@@ -745,6 +1039,9 @@ print(hashlib.sha256(pathlib.Path(args[0]).read_bytes()).hexdigest() + '  ' + ar
         self.assertIn('network access is forbidden in release tests', child.stderr)
         # Full draft + verify + publish flow completes against the local mocks alone.
         self.notes.unlink()
+        check = self.run_step('github-assets', 'check', RELEASES='[[]]')
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        (self.root / 'output').unlink()
         draft = self.run_step('github-assets', 'draft', RELEASES='[[]]')
         self.assertEqual(draft.returncode, 0, draft.stdout + draft.stderr)
         self.assertFalse(self.docs_log.exists())
@@ -807,6 +1104,7 @@ print(json.dumps({'id': 'fixture', 'status': os.getenv('NOTARY_RESULT', 'Accepte
 
     def test_standalone_checks_precede_linux_zigbuild_or_native_release_build(self):
         self.stub('cargo', 'pass\n')
+        self.stub_toolchain()
         for platform, target in TARGETS.items():
             with self.subTest(platform=platform):
                 self.calls.unlink(missing_ok=True)
@@ -821,57 +1119,103 @@ print(json.dumps({'id': 'fixture', 'status': os.getenv('NOTARY_RESULT', 'Accepte
                 ] + [[*release_command, '--locked', '--release', *package,
                       '--bin', 'ck-broca', '--bin', 'broca-session']])
 
-    def assert_build_rustflags(self, platform, before, after):
+    def stub_toolchain(self):
+        self.stub('rustc', '''
+assert args == ['--print', 'sysroot']
+print(os.environ.get('SYSROOT', '/fixture/toolchain'))
+''')
+        # Git Bash's converter: `/d/a/broca` becomes `D:\a\broca`, a Windows name stays as it is.
+        self.stub('cygpath', r'''
+assert args[0] == '-w' and len(args) == 2
+path = args[1]
+if path.startswith('/'):
+    drive, _, rest = path[1:].partition('/')
+    path = drive.upper() + ':\\' + rest.replace('/', '\\')
+print(path)
+''')
+
+    def build_flags(self, platform, before):
+        """Return the flag variables that every Cargo call of the build saw."""
         for name in tuple(self.env):
-            if name in ('CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS') or (
+            if name in ('CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS', 'CFLAGS') or (
                     name.startswith('CARGO_TARGET_') and name.endswith('_RUSTFLAGS')):
                 del self.env[name]
         self.calls.unlink(missing_ok=True)
+        self.stub_toolchain()
         self.stub('cargo', '''
 flags = {name: value for name, value in os.environ.items()
-         if name in ('CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS')
+         if name in ('CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS', 'CFLAGS')
          or (name.startswith('CARGO_TARGET_') and name.endswith('_RUSTFLAGS'))}
 with open(os.environ['CALLS'], 'a') as log:
-    log.write(json.dumps(['cargo-rustflags', flags]) + '\\n')
+    log.write(json.dumps(['cargo-flags', flags]) + '\\n')
 ''')
-        run = self.run_step('build-binaries', TARGET=TARGETS[platform], **before)
+        windows = platform.startswith('windows-')
+        folders = {'HOME': '/fixture/home',
+                   'CARGO_HOME': r'C:\cargo' if windows else '/fixture/cargo',
+                   'SYSROOT': r'C:\rustup\stable' if windows else '/fixture/toolchain'}
+        run = self.run_step('build-binaries', TARGET=TARGETS[platform], **{**folders, **before})
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertEqual(self.events('cargo-rustflags'), [after] * 3)
+        seen = self.events('cargo-flags')
+        self.assertEqual(seen, seen[:1] * 3)
+        return seen[0]
 
-    def test_windows_build_adds_static_crt_for_the_selected_target(self):
-        for platform, name in WINDOWS_RUSTFLAGS.items():
-            other, = set(WINDOWS_RUSTFLAGS.values()) - {name}
+    def release_rustflags(self, platform):
+        checkout = str(self.root.resolve())
+        if not platform.startswith('windows-'):
+            return [f'--remap-path-prefix={checkout}=/broca',
+                    '--remap-path-prefix=/fixture/cargo=/cargo',
+                    '--remap-path-prefix=/fixture/toolchain=/rust']
+        drive, _, rest = checkout[1:].partition('/')
+        checkout = drive.upper() + ':\\' + rest.replace('/', '\\')
+        return [f'--remap-path-prefix={checkout}=/broca',
+                r'--remap-path-prefix=C:\cargo=/cargo',
+                r'--remap-path-prefix=C:\rustup\stable=/rust',
+                STATIC_CRT]
+
+    def test_build_adds_its_rustflags_for_the_selected_target(self):
+        for platform, name in TARGET_RUSTFLAGS.items():
+            other = TARGET_RUSTFLAGS['windows-arm64' if platform == 'windows-x64' else 'windows-x64']
             for existing in (None, '-C debuginfo=1 -C target-feature=-crt-static'):
                 with self.subTest(platform=platform, existing=existing):
                     before = {other: '--cfg other_target'}
                     if existing is not None:
                         before[name] = existing
-                    expected = f'{existing} {STATIC_CRT}' if existing else STATIC_CRT
-                    self.assert_build_rustflags(platform, before, {**before, name: expected})
+                    added = ' '.join(self.release_rustflags(platform))
+                    seen = self.build_flags(platform, before)
+                    seen.pop('CFLAGS', None)
+                    self.assertEqual(seen, {**before, name: f'{existing} {added}' if existing else added})
 
-    def test_windows_build_preserves_cargo_rustflag_precedence(self):
-        platform = 'windows-x64'
-        target_flags = {WINDOWS_RUSTFLAGS[platform]: '--cfg target_fixture'}
+    def test_build_preserves_cargo_rustflag_precedence(self):
         plain = '-C debuginfo=1 --cfg plain_fixture'
         encoded = '-Clink-arg=fixture path\x1f--cfg\x1fencoded_fixture'
-        for name, separator, value, shadowed in (
-                ('RUSTFLAGS', ' ', plain, {}),
-                ('RUSTFLAGS', ' ', '', {}),
-                ('CARGO_ENCODED_RUSTFLAGS', '\x1f', encoded, {}),
-                ('CARGO_ENCODED_RUSTFLAGS', '\x1f', encoded, {'RUSTFLAGS': plain}),
-                ('CARGO_ENCODED_RUSTFLAGS', '\x1f', '', {'RUSTFLAGS': plain})):
-            with self.subTest(name=name, value=value, shadowed=shadowed):
-                before = {**target_flags, **shadowed, name: value}
-                expected = f'{value}{separator}{STATIC_CRT}' if value else STATIC_CRT
-                self.assert_build_rustflags(platform, before, {**before, name: expected})
+        for platform in ('linux-x64', 'windows-x64'):
+            target_name = TARGET_RUSTFLAGS[platform]
+            for name, separator, value, shadowed in (
+                    ('RUSTFLAGS', ' ', plain, {}),
+                    ('RUSTFLAGS', ' ', '', {}),
+                    ('CARGO_ENCODED_RUSTFLAGS', '\x1f', encoded, {}),
+                    ('CARGO_ENCODED_RUSTFLAGS', '\x1f', encoded, {'RUSTFLAGS': plain}),
+                    ('CARGO_ENCODED_RUSTFLAGS', '\x1f', '', {'RUSTFLAGS': plain})):
+                with self.subTest(platform=platform, name=name, value=value, shadowed=shadowed):
+                    before = {target_name: '--cfg target_fixture', **shadowed, name: value}
+                    added = separator.join(self.release_rustflags(platform))
+                    seen = self.build_flags(platform, before)
+                    seen.pop('CFLAGS', None)
+                    self.assertEqual(seen, {**before, name: f'{value}{separator}{added}' if value else added})
 
-    def test_non_windows_build_leaves_rustflags_untouched(self):
-        for platform in ('linux-x64', 'linux-arm64', 'darwin-arm64'):
-            for before in ({}, {'RUSTFLAGS': '--cfg plain_fixture',
-                                'CARGO_ENCODED_RUSTFLAGS': '--cfg\x1fencoded_fixture',
-                                WINDOWS_RUSTFLAGS['windows-x64']: '--cfg windows_fixture'}):
-                with self.subTest(platform=platform, before=before):
-                    self.assert_build_rustflags(platform, before, before)
+    def test_build_renames_the_default_cargo_home_when_none_is_set(self):
+        flags = self.build_flags('linux-x64', {'CARGO_HOME': ''})[TARGET_RUSTFLAGS['linux-x64']]
+        self.assertIn('--remap-path-prefix=/fixture/home/.cargo=/cargo', flags.split())
+
+    def test_only_windows_builds_get_c_flags(self):
+        added = {'windows-x64': r'-d1trimfile:C:\cargo',
+                 'windows-arm64': r'-Xclang -fmacro-prefix-map=C:\cargo='}
+        for platform in TARGETS:
+            for existing in (None, '-DFIXTURE'):
+                with self.subTest(platform=platform, existing=existing):
+                    before = {'CFLAGS': existing} if existing else {}
+                    expected = ' '.join(filter(None, (existing, added.get(platform)))) or None
+                    self.assertEqual(self.build_flags(platform, before).get('CFLAGS'), expected)
 
     def test_glibc_floor_admits_2_28_and_refuses_2_29(self):
         executable = self.root / 'ck-broca'
