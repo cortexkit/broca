@@ -1817,6 +1817,7 @@ async fn a_not_applied_report_with_an_unchanged_version_pauses_without_re_sendin
     assert_eq!(recovery.reported, Some(1));
     assert_eq!(methods(&recovery.requests), REPORT_THEN_REREAD);
     assert_eq!(recovery.logs.len(), 1);
+    assert!(recovery.logs[0].starts_with("message=credential reread "), "{}", recovery.logs[0]);
     assert!(recovery.logs[0].contains("outcome=same_version") && recovery.logs[0].contains("rejected_version=1") && recovery.logs[0].contains("served_version=1") && recovery.logs[0].contains("expires_at_ms=none"), "{}", recovery.logs[0]);
     assert!(!recovery.logs[0].contains("stand-in-token"));
 }
@@ -2244,7 +2245,15 @@ async fn capture_credential_logs<F: std::future::Future>(future: F) -> (F::Outpu
     let logs = events
         .into_iter()
         .filter(|event| event.target == "credentials")
-        .map(|event| event.message().to_owned())
+        .map(|event| {
+            let mut line = format!("message={} ", event.message());
+            for (key, value) in &event.fields {
+                if key != "message" {
+                    line.push_str(&format!("{key}={value} "));
+                }
+            }
+            line
+        })
         .collect();
     (output, logs)
 }

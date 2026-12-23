@@ -195,23 +195,34 @@ fn context_limit_precedence_is_caller_then_catalog_then_none() {
 
 #[test]
 fn cache_markers_warn_only_when_the_run_cannot_read_them_back() {
+    use super::cache_markers::single_call_cache_marker_ttl;
     let ttl = broca_provider::wire::CacheTtl::FiveMinutes;
+    let policy = Some(marker_policy(ttl));
 
     // The reportable shape: paid breakpoints on a run that makes one provider call.
-    let warning = single_call_cache_marker_warning(&Some(marker_policy(ttl)), &[])
-        .expect("markers with no tools are paid for without an in-run read");
+    assert_eq!(single_call_cache_marker_ttl(&policy, &[]), Some(ttl));
+    let capture = broca_test_support::LogCapture::new();
+    capture.in_scope(|| warn_single_call_cache_markers(&policy, &[]));
+    let warnings: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|event| event.target == "cache" && event.level == tracing::Level::WARN)
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = warnings[0].message();
+    assert_eq!(
+        warnings[0].fields.get("ttl").map(String::as_str),
+        Some("FiveMinutes")
+    );
     assert!(warning.contains("no tools"), "warning names the cause");
 
-    // THE CLAIM THE OLD TEXT GOT WRONG, pinned so it cannot come back. The scope is this
-    // run, not this prefix: a later request re-sending the same leading bytes reads the
-    // cache within its ttl, because the provider keys on content and not on a session.
-    // Asserting on absence rather than presence -- the failure being guarded is a
-    // confident sentence about the future, and any spelling of it is wrong.
+    // THE CLAIM THE OLD TEXT GOT WRONG, pinned so it cannot come back: any claim that the
+    // write cannot be read back later is wrong, whatever spelling it uses.
     for forbidden in ["cannot be read back", "unreadable", "wasted write"] {
         assert!(
             !warning.contains(forbidden),
             "the warning must not claim the write is unrecoverable, found {forbidden:?} \
-                     in {warning:?}"
+             in {warning:?}"
         );
     }
     assert!(
@@ -220,10 +231,7 @@ fn cache_markers_warn_only_when_the_run_cannot_read_them_back() {
     );
 
     // A run that can dispatch may reach a second step, so the write may be read back.
-    assert!(
-        single_call_cache_marker_warning(&Some(marker_policy(ttl)), &[a_tool()]).is_none(),
-        "a tool-bearing run can read its own cache write"
-    );
+    assert_eq!(single_call_cache_marker_ttl(&policy, &[a_tool()]), None);
 
     // Hints carry a cache key rather than paid breakpoints, so a single-step run is free.
     let hints = broca_provider::wire::CachePolicy {
@@ -233,13 +241,17 @@ fn cache_markers_warn_only_when_the_run_cannot_read_them_back() {
             retention: None,
         },
     };
-    assert!(
-        single_call_cache_marker_warning(&Some(hints), &[]).is_none(),
-        "hint policies cost nothing extra on a single-step run"
-    );
+    let hints_policy = Some(hints);
+    assert_eq!(single_call_cache_marker_ttl(&hints_policy, &[]), None);
+    assert_eq!(single_call_cache_marker_ttl(&None, &[]), None);
 
-    // No policy at all is the common case and must stay silent.
-    assert!(single_call_cache_marker_warning(&None, &[]).is_none());
+    let quiet_capture = broca_test_support::LogCapture::new();
+    quiet_capture.in_scope(|| {
+        warn_single_call_cache_markers(&policy, &[a_tool()]);
+        warn_single_call_cache_markers(&hints_policy, &[]);
+        warn_single_call_cache_markers(&None, &[]);
+    });
+    assert!(quiet_capture.events().is_empty());
 }
 
 /// A mock launch must not read the developer's auth-methods config.

@@ -1396,9 +1396,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-log"
-version = "0.3.7"
+version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a57138f104249fb102f9844a24eeefe434bfb0665269028f4e207cea850f9be"
+checksum = "33b6f152f5c453153247747d774d360a6a99ea14b27855598fde4f48ad65eee0"
 dependencies = [
  "chrono",
  "cortexkit-lease",

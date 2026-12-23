@@ -240,8 +240,12 @@ impl KeyLoader {
                 tracing::info!(target: "session_storage", session = %session.session,
                     "a session refused before its deployment key loaded waits for the next start: the module is stopping");
             } else {
-                tracing::warn!(target: "session_storage", session = %session.session,
-                    "a session refused before its deployment key loaded could not be opened: {error}");
+                tracing::warn!(
+                    target: "session_storage",
+                    session = %session.session,
+                    error = %error,
+                    "a session refused before its deployment key loaded could not be opened",
+                )
             }
         }
     }
@@ -252,8 +256,11 @@ fn log_selection_change(previous: &mut Option<u16>, selected: Option<u16>) {
         return;
     }
     if let Some(key_id) = selected {
-        tracing::info!(target: "session_storage", key_id,
-            "new encrypted storage uses deployment key {key_id}");
+        tracing::info!(
+            target: "session_storage",
+            key_id,
+            "new encrypted storage uses deployment key",
+        )
     } else {
         tracing::info!(target: "session_storage", previous_key_id = *previous,
             "no deployment key is selected for new encrypted storage");

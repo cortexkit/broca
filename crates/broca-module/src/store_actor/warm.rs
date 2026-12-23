@@ -91,8 +91,12 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
                     // The stop line names only the outcome; what refused the warm is here.
                     if let (WarmOutcome::Refused(refusal), false) = (outcome.as_ref(), retired_echo)
                     {
-                        tracing::info!(session = %broca_core::session_addr(&self.key),
-                            code = %refusal.code, "idle cache warm refused: {}", refusal.message);
+                        tracing::info!(
+                            session = %broca_core::session_addr(&self.key),
+                            code = %refusal.code,
+                            refusal_message = %refusal.message,
+                            "idle cache warm refused",
+                        )
                     }
                     if let Some(registry) = &self.registry {
                         let reason = if retired_echo {
@@ -482,7 +486,8 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
             tracing::warn!(
                 target: "cache",
                 session = %self.key.session,
-                "a warm was sent but not recorded: {error:?}",
+                error = ?error,
+                "a warm was sent but not recorded",
             );
             let _ = pending.reply.send(WarmOutcome::Error(format!(
                 "the warm was sent, but its record could not be written: {error:?}"

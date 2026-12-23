@@ -184,7 +184,7 @@ async fn write_loop(
             Some((revision, result)) = writes.next() => match result {
                 Ok(_) => {} // Either committed or superseded before publication.
                 Err(error) if attempted == revision => {
-                    tracing::warn!(target: "catalog", %error, "could not save catalog trust state; retrying");
+                    log_catalog_trust_save_failed(&error);
                     retry_at = Some(Instant::now() + RETRY_DELAY);
                 }
                 Err(_) => {}
@@ -213,4 +213,9 @@ async fn write_once(
         Err(error) => Err(error),
     };
     (revision, result)
+}
+
+/// Kept outside `tokio::select!` because the log-manifest scanner skips macro token streams.
+fn log_catalog_trust_save_failed(error: &std::io::Error) {
+    tracing::warn!(target: "catalog", %error, "could not save catalog trust state; retrying");
 }

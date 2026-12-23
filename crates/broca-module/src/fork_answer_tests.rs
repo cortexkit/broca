@@ -221,3 +221,32 @@ async fn a_fork_names_its_heads_earlier_parts() {
     assert_eq!(forks.head(&head).await.err(), Some(ForkError::SessionLeft));
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn transient_logs_fixed_sentence_with_operation_and_error_fields() {
+    let session = BindIdentity::new("project", "harness", "session");
+    let capture = broca_test_support::LogCapture::new();
+    let error = capture.in_scope(|| {
+        transient(
+            &session,
+            Some("run-1"),
+            "read the head",
+            "broca could not read this fork. Try again.",
+            "store read failed",
+        )
+    });
+    assert!(matches!(error, ForkError::Transient(_)));
+    let events = capture.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].target, "fork");
+    assert_eq!(events[0].level, tracing::Level::WARN);
+    assert_eq!(events[0].message(), "fork operation failed");
+    assert_eq!(
+        events[0].fields.get("operation").map(String::as_str),
+        Some("read the head")
+    );
+    assert!(events[0]
+        .fields
+        .get("error")
+        .is_some_and(|e| e.contains("store read failed")));
+}

@@ -25,10 +25,12 @@ use broca_module_serve::{cache_routing::on_moonshot_paid_api, AuthMethod, CacheT
 mod account_listing;
 mod account_persona;
 mod admission_list;
+mod cache_markers;
 pub use account_listing::refresh_listing;
 use account_listing::{latest_listing, vault_login_is_missing};
 use account_persona::{persona_for_resumed_account, refreeze_persona};
 use admission_list::AdmissionList;
+use cache_markers::warn_single_call_cache_markers;
 mod continuation_refusal;
 mod move_setup;
 mod persistent_admission;
@@ -278,9 +280,12 @@ impl SecretRefresher for VaultTokenRefresher {
                 // The re-read below still runs: a newer token may already exist.
                 tracing::warn!(
                     target: "credentials",
-                    "in-run {status} report for '{}' v{rejected} failed: {error}",
-                    self.vault_id
-                );
+                    vault_id = %self.vault_id,
+                    status = status,
+                    rejected_version = rejected,
+                    error = %error,
+                    "in-run auth failure report failed",
+                )
             }
             let min_ttl_ms = Some(VAULT_MIN_TTL_MS);
             let got = self
@@ -296,10 +301,25 @@ impl SecretRefresher for VaultTokenRefresher {
                     // is not staleness and sending the same token again cannot succeed.
                     // The run pauses as it did before in-step refresh existed.
                     if token.record_version <= rejected {
-                        tracing::warn!(target: "credentials", "credential reread outcome=same_version vault_id='{}' rejected_version={rejected} served_version={} expires_at_ms={}", self.vault_id, token.record_version, token.expires_at_ms.map_or_else(|| "none".to_string(), |value| value.to_string()));
+                        tracing::warn!(
+                            target: "credentials",
+                            outcome = "same_version",
+                            vault_id = %self.vault_id,
+                            rejected_version = rejected,
+                            served_version = token.record_version,
+                            expires_at_ms = %token.expires_at_ms.map_or_else(|| "none".to_string(), |value| value.to_string()),
+                            "credential reread",
+                        );
                         return RejectedRefresh::Unavailable;
                     }
-                    tracing::warn!(target: "credentials", "credential reread outcome=refreshed vault_id='{}' old_version={rejected} new_version={}", self.vault_id, token.record_version);
+                    tracing::warn!(
+                        target: "credentials",
+                        outcome = "refreshed",
+                        vault_id = %self.vault_id,
+                        old_version = rejected,
+                        new_version = token.record_version,
+                        "credential reread",
+                    );
                     self.vault
                         .cache
                         .insert(self.vault_id.clone(), token.clone());
@@ -328,7 +348,15 @@ impl SecretRefresher for VaultTokenRefresher {
                 // stays the run's error and the run pauses for sign-in as before.
                 Err(error) => {
                     self.note_read_failure(&error, got.vault_replied);
-                    tracing::warn!(target: "credentials", "credential reread outcome=reread_failed vault_id='{}' rejected_version={rejected} error_class={:?} vault_replied={}", self.vault_id, lkg_error_class(&error), got.vault_replied);
+                    tracing::warn!(
+                        target: "credentials",
+                        outcome = "reread_failed",
+                        vault_id = %self.vault_id,
+                        rejected_version = rejected,
+                        error_class = ?lkg_error_class(&error),
+                        vault_replied = got.vault_replied,
+                        "credential reread",
+                    );
                     if matches!(error, VaultError::NeedsReauth) {
                         RejectedRefresh::NeedsReauth
                     } else {
@@ -364,7 +392,11 @@ impl SecretRefresher for VaultTokenRefresher {
                     .no_expiry_logged
                     .swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
-                    tracing::info!(target: "credentials", "held credential for '{}' has no expiry; pre-send refresh cannot fire", self.vault_id);
+                    tracing::info!(
+                        target: "credentials",
+                        vault_id = %self.vault_id,
+                        "held credential has no expiry; pre-send refresh cannot fire",
+                    )
                 }
                 return ExpiringRefresh::Unavailable;
             }
@@ -393,7 +425,14 @@ impl SecretRefresher for VaultTokenRefresher {
                     // the vault's answer above, so the check is not repeated on stale data,
                     // but there is nothing new to send.
                     if token.record_version == held {
-                        tracing::info!(target: "credentials", "credential reread outcome=same_version vault_id='{}' served_version={} expires_at_ms={}", self.vault_id, token.record_version, token.expires_at_ms.map_or_else(|| "none".to_string(), |value| value.to_string()));
+                        tracing::info!(
+                            target: "credentials",
+                            outcome = "same_version",
+                            vault_id = %self.vault_id,
+                            served_version = token.record_version,
+                            expires_at_ms = %token.expires_at_ms.map_or_else(|| "none".to_string(), |value| value.to_string()),
+                            "credential reread",
+                        );
                         return ExpiringRefresh::Unavailable;
                     }
                     self.served_version
@@ -428,10 +467,11 @@ impl SecretRefresher for VaultTokenRefresher {
                     {
                         tracing::warn!(
                             target: "credentials",
-                            "pre-send refresh of expiring token for '{}' v{held} failed; \
-                             sending with the held token: {error}",
-                            self.vault_id
-                        );
+                            vault_id = %self.vault_id,
+                            held_version = held,
+                            error = %error,
+                            "pre-send refresh of expiring token failed; sending with the held token",
+                        )
                     }
                     ExpiringRefresh::Unavailable
                 }
@@ -1663,8 +1703,8 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
                 step_id = wall.step_id,
                 offered = %offer.account,
                 limit_window = wall.limit_window,
-                "routing offered an account for continuation, and the run does not take it: \
-                 {reason}"
+                reason = %reason,
+                "routing offered an account for continuation, and the run does not take it",
             );
             Answer::Ignored
         };
@@ -2180,61 +2220,6 @@ async fn report_rejection_after_run(
 /// The auth method for a provider with no configured default — the openai-compatible
 /// long tail (deepseek/cerebras/...) is api-key, so api-key is the safe fallback.
 const FALLBACK_METHOD: broca_module_serve::AuthMethod = broca_module_serve::AuthMethod::ApiKey;
-
-/// Report that THIS RUN pays a marker write premium it cannot itself read back.
-///
-/// Markers cost tokens to write and repay on a later request that re-sends the same prefix.
-/// A run declaring no tools makes exactly one provider call, so nothing later in THIS run
-/// can read what it wrote.
-///
-/// IT DOES NOT FOLLOW THAT THE WRITE IS WASTED, and the earlier wording of this warning said
-/// it was. Anthropic's prompt cache is server-side and keyed on the CONTENT PREFIX -- not on
-/// a session, a run, or a connection -- so a later run re-sending the same leading bytes hits
-/// the cache this run wrote, within its TTL. ALF's spec aggregator is exactly that shape: a
-/// fold header re-sent across rounds, each round a separate tool-less run, every round after
-/// the first reading the first one's write. The old text told them their intended use was
-/// impossible (2026-09-05).
-///
-/// So the honest scope is one run, and broca cannot see past it: whether a later request
-/// re-sends this prefix is the caller's plan, not a fact available here. Report the premium,
-/// name the condition that repays it, and let the caller decide.
-///
-/// This only reports. The cache shape is the caller's decision, and refusing the request
-/// here would trade a rare, recoverable waste for a permanent ambiguity about who decides
-/// it on a path where byte-stability matters. Hint policies are exempt -- they carry a
-/// cache key rather than paid breakpoints, so a single-step run costs nothing extra.
-fn single_call_cache_marker_warning(
-    policy: &Option<broca_provider::wire::CachePolicy>,
-    tools: &[broca_protocol::request::Tool],
-) -> Option<String> {
-    let policy = policy.as_ref()?;
-    if !tools.is_empty() {
-        return None;
-    }
-    let broca_provider::wire::CacheClass::Markers { ttl, omit_ttl, .. } = &policy.class else {
-        return None;
-    };
-    // Only the no-request Anthropic default sets `omit_ttl`. That policy is broca's own
-    // choice, applied to every such send, so a warning addressed to a caller about markers
-    // they "requested" would be both wrong and on nearly every tool-less send.
-    if *omit_ttl {
-        return None;
-    }
-    Some(format!(
-        "cache markers requested on a run with no tools (ttl={ttl:?}); this run makes \
-             one provider call, so it pays the write premium without reading it back -- expected \
-             if a later request re-sends the same prefix within the ttl, wasted if not"
-    ))
-}
-
-fn warn_single_call_cache_markers(
-    policy: &Option<broca_provider::wire::CachePolicy>,
-    tools: &[broca_protocol::request::Tool],
-) {
-    if let Some(message) = single_call_cache_marker_warning(policy, tools) {
-        tracing::warn!(target: "cache", "{message}");
-    }
-}
 
 struct EpisodeAccountPreference<'a> {
     pin: (Option<AuthMethod>, Option<&'a str>),

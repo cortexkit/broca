@@ -309,9 +309,9 @@ impl Drop for ObservationGuard<'_> {
             std::array::from_fn(|index| after[index].saturating_sub(before[index]))
         });
         let elapsed = self.started.elapsed();
-        macro_rules! emit {
-            ($($log:ident)::+ ! ($($prefix:tt)*)) => {
-                $($log)::+!($($prefix)*
+        if self.failed || elapsed > Duration::from_secs(120) {
+            tracing::info!(
+                target: "provider.websocket.attempt",
                     transport = "websocket", failed = self.failed, elapsed_ms = elapsed.as_millis() as u64,
                     outcome = self.outcome.as_ref().map(tracing::field::debug),
                     max_content_gap_ms = gaps.max_content_gap_ms, first_content_ms = gaps.first_content_ms,
@@ -332,14 +332,33 @@ impl Drop for ObservationGuard<'_> {
                     output_index_max = stats.output_index_max, argument_deltas = stats.argument_deltas,
                     argument_delta_bytes = stats.argument_delta_bytes, whitespace_deltas = stats.whitespace_deltas, empty_deltas = stats.empty_deltas,
                     distinct_deltas = stats.delta_hashes.hashes.len(), distinct_deltas_overflow = stats.delta_hashes.overflow,
-                    "Responses websocket attempt summary"
-                );
-            };
-        }
-        if self.failed || elapsed > Duration::from_secs(120) {
-            emit!(tracing::info!(target: "provider.websocket.attempt",));
+                "Responses websocket attempt summary"
+            );
         } else {
-            emit!(tracing::debug!(target: "provider.websocket.attempt",));
+            tracing::debug!(
+                target: "provider.websocket.attempt",
+                    transport = "websocket", failed = self.failed, elapsed_ms = elapsed.as_millis() as u64,
+                    outcome = self.outcome.as_ref().map(tracing::field::debug),
+                    max_content_gap_ms = gaps.max_content_gap_ms, first_content_ms = gaps.first_content_ms,
+                    tail_gap_ms = gaps.tail_gap_ms,
+                    max_gap_after_event = if self.trace.ephemeral_session { "private" } else { gaps.max_gap_after_event },
+                    socket_generation = stats.generation, socket_reused = stats.reused, socket_age_ms = stats.age_ms,
+                    continuation = stats.continuation, suffix_item_count = stats.suffix_item_count,
+                    frame_len = stats.frame_len, frame_sha256 = stats.frame_sha256.as_deref(), full_input_reason = stats.full_input_reason,
+                    response_create_enqueued = stats.response_create_enqueued, response_create_sent = frames[0],
+                    other_text_sent = frames[1], pongs_sent = frames[2], text_received = frames[3],
+                    pings_received = frames[4], pongs_received = frames[5], closes_received = frames[6],
+                    close_code = stats.close_code.as_ref().map(|code| code.load(Ordering::Acquire)).filter(|code| *code != 0),
+                    wrapped_error_code = stats.wrapped_error_code,
+                    sequence_count = stats.sequence_count, sequence_min = stats.sequence_min, sequence_max = stats.sequence_max,
+                    sequence_repeated_or_backwards = stats.sequence_repeated_or_backwards,
+                    distinct_response_ids = stats.response_ids.hashes.len(), response_ids_overflow = stats.response_ids.overflow,
+                    distinct_item_ids = stats.item_ids.hashes.len(), item_ids_overflow = stats.item_ids.overflow,
+                    output_index_max = stats.output_index_max, argument_deltas = stats.argument_deltas,
+                    argument_delta_bytes = stats.argument_delta_bytes, whitespace_deltas = stats.whitespace_deltas, empty_deltas = stats.empty_deltas,
+                    distinct_deltas = stats.delta_hashes.hashes.len(), distinct_deltas_overflow = stats.delta_hashes.overflow,
+                "Responses websocket attempt summary"
+            );
         }
     }
 }
@@ -1531,14 +1550,7 @@ pub(super) fn warn_failure_decision(
     decision: &str,
     reason: &str,
 ) {
-    super::retry_warn::warn_stream_failure(
-        failure,
-        trace,
-        decision,
-        reason,
-        "websocket",
-        "model websocket attempt failed",
-    );
+    super::retry_warn::warn_stream_failure(failure, trace, decision, reason, "websocket");
 }
 
 // Responses sockets can wrap an HTTP refusal in an error event. This is transport

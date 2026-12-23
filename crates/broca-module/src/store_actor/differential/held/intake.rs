@@ -896,10 +896,10 @@ async fn encrypted_cancelled_held_run_settles_late_feed_without_delivery_alike()
                 logs.iter().any(|event| {
                     event.target == "late_results"
                         && event.fields.get("call_key") == Some(&rig.key)
+                        && event.message() == "late-results entry settled without delivery"
                         && matches!(
-                            event.message(),
-                            "late-results entry settled without delivery: run_cancelling"
-                                | "late-results entry settled without delivery: already_terminal"
+                            event.fields.get("reason").map(String::as_str),
+                            Some("run_cancelling" | "already_terminal")
                         )
                 }),
                 "{logs:?}"

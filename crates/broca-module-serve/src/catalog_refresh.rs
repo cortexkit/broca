@@ -917,10 +917,10 @@ pub fn spawn_catalog_poll(poller: Arc<CatalogPoller>) -> tokio::task::JoinHandle
                     }
                     tracing::warn!(
                         target: "catalog",
-                        "fusiform catalog refresh failed; retaining last-known-good memory, \
-                         retrying in {}s: {error}",
-                        next_poll_delay(consecutive_failures, false).as_secs()
-                    );
+                        retry_in_s = next_poll_delay(consecutive_failures, false).as_secs(),
+                        error = %error,
+                        "fusiform catalog refresh failed; retaining last-known-good memory and retrying",
+                    )
                 }
             }
             let settling = settled_at.is_some_and(|at| tokio::time::Instant::now() < at);
@@ -1520,12 +1520,14 @@ mod tests {
         })
     }
 
-    async fn capture_catalog_info<F: std::future::Future>(future: F) -> (F::Output, Vec<String>) {
+    async fn capture_catalog_info<F: std::future::Future>(
+        future: F,
+    ) -> (F::Output, Vec<std::collections::BTreeMap<String, String>>) {
         let (output, events) = broca_test_support::capture_logs(future).await;
         let logs = events
             .into_iter()
             .filter(|event| event.target == "catalog" && event.level == tracing::Level::INFO)
-            .map(|event| event.message().to_owned())
+            .map(|event| event.fields)
             .collect();
         (output, logs)
     }
@@ -1568,7 +1570,7 @@ mod tests {
         let poller = overrides.report_unserved(
             &cache,
             CatalogPoller::from_route(route, identity(), cache.clone(), None),
-            move |notice| sink.lock().unwrap().push(notice),
+            move |notice| sink.lock().unwrap().push(notice.to_owned()),
         );
         assert!(
             reported.lock().unwrap().is_empty(),
@@ -1579,10 +1581,7 @@ mod tests {
         poller.poll().await.unwrap();
         assert!(cache.snapshot().unwrap().contains_provider("openai"));
         poller.poll().await.unwrap();
-        assert_eq!(
-            *reported.lock().unwrap(),
-            vec!["provider base_url override for 'not-served' is unused: the loaded catalog does not serve this provider; new runs use the override once a catalog refresh serves it".to_owned()]
-        );
+        assert_eq!(*reported.lock().unwrap(), vec!["not-served".to_owned()]);
     }
 
     #[tokio::test]
@@ -1604,17 +1603,15 @@ mod tests {
         poll_result.unwrap();
         assert_eq!(logs.len(), 1, "one success record per refresh: {logs:?}");
         let success = &logs[0];
-        assert!(success.contains("pages=2"), "{success}");
-        assert!(success.contains("catalog_version=7"), "{success}");
-        assert!(success.contains("resolved_at_ms=10"), "{success}");
-        assert!(success.contains("models=3"), "{success}");
-        let elapsed_ms = success
-            .split_once("elapsed_ms=")
-            .expect("success record includes elapsed time")
-            .1
+        assert_eq!(success["message"], "fusiform catalog refresh succeeded");
+        assert_eq!(success["pages"], "2");
+        assert_eq!(success["catalog_version"], "7");
+        assert_eq!(success["resolved_at_ms"], "10");
+        assert_eq!(success["models"], "3");
+        let elapsed_ms = success["elapsed_ms"]
             .parse::<u64>()
             .expect("elapsed time is an integer number of milliseconds");
-        assert!(elapsed_ms < 10_000, "unexpected poll duration: {success}");
+        assert!(elapsed_ms < 10_000, "unexpected poll duration: {success:?}");
 
         let unpaged_path = dir.join("unpaged.json");
         let unpaged = Arc::new(CatalogCache::open(&unpaged_path));

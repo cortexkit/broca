@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
-use broca_wire::import_list_sources::{Chat, ListSourcesReply, Subagent, Unsupported, OP};
+use broca_wire::import_list_sources::{Chat, ListSourcesReply, Subagent, Unsupported};
 use ck_session_import::head::omp;
 use sha2::{Digest, Sha256};
 
@@ -52,7 +52,12 @@ pub fn list_sources(
             Ok(Some(row)) => row,
             Ok(None) => continue,
             Err(error) => {
-                tracing::warn!(target: OP, %path, %error, "skipped an unreadable Oh My Pi journal");
+                tracing::warn!(
+                    target: "import.list_sources",
+                    %path,
+                    %error,
+                    "skipped an unreadable Oh My Pi journal",
+                );
                 continue;
             }
         };
@@ -100,7 +105,12 @@ fn candidates(
                 let (canonical, agent) = match folders.admit_session(&path) {
                     Ok(admitted) => admitted,
                     Err(error) => {
-                        tracing::debug!(target: OP, path = %path.display(), code = error.code, "skipped an inadmissible Oh My Pi journal");
+                        tracing::debug!(
+                            target: "import.list_sources",
+                            path = %path.display(),
+                            code = error.code,
+                            "skipped an inadmissible Oh My Pi journal",
+                        );
                         continue;
                     }
                 };
@@ -120,12 +130,21 @@ fn candidates(
 
 fn entries(path: &Path) -> impl Iterator<Item = fs::DirEntry> {
     let directory = fs::read_dir(path).inspect_err(|error| {
-        tracing::warn!(target: OP, path = %path.display(), %error, "could not read an Oh My Pi session directory");
+        tracing::warn!(
+            target: "import.list_sources",
+            path = %path.display(),
+            %error,
+            "could not read an Oh My Pi session directory",
+        )
     });
     directory.into_iter().flatten().filter_map(|entry| {
         entry
             .inspect_err(|error| {
-                tracing::warn!(target: OP, %error, "could not read an Oh My Pi directory entry");
+                tracing::warn!(
+                    target: "import.list_sources",
+                    %error,
+                    "could not read an Oh My Pi directory entry",
+                )
             })
             .ok()
     })
@@ -208,7 +227,11 @@ fn survey(path: &str, bytes: &[u8], blobs: &Path) -> Chat {
         },
     );
     if result.malformed_lines != 0 {
-        tracing::info!(target: OP, malformed_lines = result.malformed_lines, "Oh My Pi survey skipped malformed journal lines");
+        tracing::info!(
+            target: "import.list_sources",
+            malformed_lines = result.malformed_lines,
+            "Oh My Pi survey skipped malformed journal lines",
+        )
     }
 
     let mut row = chat(path, bytes.len() as u64, result.metadata);

@@ -1434,8 +1434,11 @@ async fn discard_fresh(service: &Arc<SystemOne>, batch_id: &str) {
         service.owner.clone(),
     );
     if let Err(refusal) = blocking(move || store.discard_fresh(&role, &batch_id, &owner)).await {
-        tracing::warn!(target: "system_one", message = %refusal.message,
-            "could not remove a refused batch's record");
+        tracing::warn!(
+            target: "system_one",
+            error_message = %refusal.message,
+            "could not remove a refused batch's record",
+        )
     }
 }
 

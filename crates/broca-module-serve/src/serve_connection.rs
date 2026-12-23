@@ -285,10 +285,7 @@ where
                     // answered as a transient refusal. Reaching here means the task failed
                     // outside it; that is still this bind's failure, not the connection's. Its
                     // pending entry is replaced by a rebind or removed by its GOODBYE.
-                    Err(error) => tracing::error!(
-                        target: "wire.ingress",
-                        "bind authorization task failed; refusing only that bind: {error}"
-                    ),
+                    Err(error) => log_bind_task_failed(&error),
                 }
             }
             joined = request_tasks.join_next(), if !request_tasks.is_empty() => {
@@ -302,10 +299,7 @@ where
                     // Reaching here means the task failed outside that guard. It is still
                     // confined to its own request: ending the loop would cut every session's
                     // streams and in-flight sends on this connection for one request's bug.
-                    Err(e) => tracing::error!(
-                        target: "wire.ingress",
-                        "route request task failed; dropping only that request: {e}"
-                    ),
+                    Err(e) => log_request_task_failed(&e),
                 }
             }
             (frame, reader) = &mut pending_read => {
@@ -329,12 +323,7 @@ where
                 stall::frame_context(0, frame.header.channel);
                 // Log before route validation: a stale-epoch frame is discarded before its
                 // method is decoded, so describe milestones alone cannot show that it arrived.
-                tracing::debug!(
-                    target: "wire.ingress",
-                    channel = frame.header.channel, epoch = frame.header.epoch,
-                    corr = frame.header.corr, ty = ?frame.header.ty,
-                    "module frame received"
-                );
+                log_module_frame_received(&frame);
                 // A reply to the describer's own request is its alone; every other frame is
                 // handled as before.
                 let describe_reply = scope_describer.is_some_and(|describer| describer.on_frame(&frame))
@@ -387,4 +376,31 @@ where
 {
     let frame = read_frame(reader).await;
     (frame, reader)
+}
+
+fn log_bind_task_failed(error: &tokio::task::JoinError) {
+    tracing::error!(
+        target: "wire.ingress",
+        error = %error,
+        "bind authorization task failed; refusing only that bind"
+    );
+}
+
+fn log_request_task_failed(error: &tokio::task::JoinError) {
+    tracing::error!(
+        target: "wire.ingress",
+        error = %error,
+        "route request task failed; dropping only that request"
+    );
+}
+
+fn log_module_frame_received(frame: &Frame) {
+    tracing::debug!(
+        target: "wire.ingress",
+        channel = frame.header.channel,
+        epoch = frame.header.epoch,
+        corr = frame.header.corr,
+        ty = ?frame.header.ty,
+        "module frame received"
+    );
 }

@@ -1698,7 +1698,8 @@ fn resolve_provider_inner(
                 target: "broca::refusal_fallback",
                 source = %format!("{provider_id}/{model_id}"),
                 fallback = %format!("{provider_id}/{fallback_model}"),
-                "refusal fallback not frozen for this episode: {reason}"
+                reason = %reason,
+                "refusal fallback not frozen for this episode",
             ),
         }
     }

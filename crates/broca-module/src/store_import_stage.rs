@@ -180,7 +180,8 @@ impl ImportStaging<LocalBackend> for FsImportStaging {
             Err(error) => tracing::warn!(
                 target: "store_import",
                 attempt,
-                "an import's staging folder couldn't be removed: {error}"
+                error = %error,
+                "an import's staging folder couldn't be removed",
             ),
         }
     }

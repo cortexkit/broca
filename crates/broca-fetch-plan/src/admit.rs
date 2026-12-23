@@ -203,8 +203,12 @@ impl FetchMiss {
         match (&self.unanswered, &self.detail) {
             (Unanswered::InvalidReply { tool, member }, _) => tracing::warn!(
                 target: "admission",
-                "invalid catalog reply session={} provider={} op={} tool={} member={}",
-                session.session, provider, op, tool, member,
+                session = %session.session,
+                provider = %provider,
+                op = %op,
+                tool = %tool,
+                member = %member,
+                "invalid catalog reply",
             ),
             (
                 Unanswered::Refused { code },
@@ -213,12 +217,12 @@ impl FetchMiss {
                 }),
             ) if code == INVALID_ANSWER => tracing::warn!(
                 target: "admission",
-                "unanswered provider fetch session={} provider={} op={} code={} serde_error_kind={}",
-                session.session,
-                provider,
-                op,
-                code,
-                serde_error_kind,
+                session = %session.session,
+                provider = %provider,
+                op = %op,
+                code = %code,
+                serde_error_kind = %serde_error_kind,
+                "unanswered provider fetch",
             ),
             (
                 Unanswered::Refused { code },
@@ -227,11 +231,11 @@ impl FetchMiss {
                 }),
             ) if code == INVALID_ANSWER => tracing::warn!(
                 target: "admission",
-                "unanswered provider fetch session={} provider={} op={} code={}",
-                session.session,
-                provider,
-                op,
-                code,
+                session = %session.session,
+                provider = %provider,
+                op = %op,
+                code = %code,
+                "unanswered provider fetch",
             ),
             (
                 Unanswered::Refused { code },
@@ -243,47 +247,49 @@ impl FetchMiss {
                 }),
             ) if code == ITEM_DIGEST_MISMATCH => tracing::warn!(
                 target: "admission",
-                "unanswered provider fetch session={} provider={} op={} code={} item_digest={} computed_sha256={} text_present={} text_bytes={}",
-                session.session,
-                provider,
-                op,
-                code,
-                item_digest,
-                computed_sha256,
-                text_present,
-                text_bytes,
+                session = %session.session,
+                provider = %provider,
+                op = %op,
+                code = %code,
+                item_digest = %item_digest,
+                computed_sha256 = %computed_sha256,
+                text_present = %text_present,
+                text_bytes = %text_bytes,
+                "unanswered provider fetch",
             ),
             (
                 Unanswered::Refused { code },
                 Some(FetchMissDetail::ProviderRefusal { message, field, .. }),
             ) if op == CATALOG_OP => tracing::warn!(
                 target: "admission",
-                "unanswered provider fetch session={} plan_identity={} provider={} op={} code=refused provider_code={} retryable={} refusal_message={:?} refusal_field={:?}",
-                bounded_diagnostic_text(&session.session),
-                bounded_diagnostic_text(plan_identity),
-                bounded_diagnostic_text(provider),
-                op,
-                bounded_diagnostic_text(code),
-                self.retryable.unwrap_or(false),
-                message,
-                field,
+                session = %bounded_diagnostic_text(&session.session),
+                plan_identity = %bounded_diagnostic_text(plan_identity),
+                provider = %bounded_diagnostic_text(provider),
+                op = %op,
+                code = "refused",
+                provider_code = %bounded_diagnostic_text(code),
+                retryable = self.retryable.unwrap_or(false),
+                refusal_message = ?message,
+                refusal_field = ?field,
+                "unanswered provider fetch",
             ),
             (Unanswered::Refused { code }, _) => tracing::warn!(
                 target: "admission",
-                "unanswered provider fetch session={} provider={} op={} code=refused provider_code={} retryable={}",
-                session.session,
-                provider,
-                op,
-                code,
-                self.retryable.unwrap_or(false),
+                session = %session.session,
+                provider = %provider,
+                op = %op,
+                code = "refused",
+                provider_code = %code,
+                retryable = self.retryable.unwrap_or(false),
+                "unanswered provider fetch",
             ),
             (unanswered, _) => tracing::warn!(
                 target: "admission",
-                "unanswered provider fetch session={} provider={} op={} code={}",
-                session.session,
-                provider,
-                op,
-                unanswered.reason(),
+                session = %session.session,
+                provider = %provider,
+                op = %op,
+                code = %unanswered.reason(),
+                "unanswered provider fetch",
             ),
         }
     }
@@ -2109,7 +2115,15 @@ mod tests {
         let logs = events
             .into_iter()
             .filter(|event| event.target == "admission" && event.level == tracing::Level::WARN)
-            .map(|event| event.message().to_owned())
+            .map(|event| {
+                let mut line = format!("message={} ", event.message());
+                for (key, value) in &event.fields {
+                    if key != "message" {
+                        line.push_str(&format!("{key}={value} "));
+                    }
+                }
+                line
+            })
             .collect();
         (output, logs)
     }
@@ -2793,6 +2807,12 @@ mod tests {
         .await;
 
         assert_eq!(lines.len(), 5, "one warning per unanswered provider fetch");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.starts_with("message=unanswered provider fetch ")),
+            "{lines:?}"
+        );
         let present = lines
             .iter()
             .find(|line| line.contains("provider=text-present"))
@@ -2906,6 +2926,11 @@ mod tests {
         let (_, lines) = capture_admission_logs(run_fetch(&plan, Err(error), "session-long")).await;
 
         assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].starts_with("message=unanswered provider fetch "),
+            "{}",
+            lines[0]
+        );
         let expected_message = "é".repeat(256);
         let expected_field = "f".repeat(512);
         assert!(

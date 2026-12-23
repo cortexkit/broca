@@ -96,7 +96,14 @@ fn warn_refusal(
     operation: &str,
     error: impl std::fmt::Debug,
 ) {
-    tracing::warn!(target: "broca.store_actor", ?session, ?run_id, ?error, "{operation}");
+    tracing::warn!(
+        target: "broca.store_actor",
+        ?session,
+        ?run_id,
+        ?error,
+        operation,
+        "store actor operation failed",
+    )
 }
 
 /// One INFO line when a send's admission records a scope at another epoch than the one its

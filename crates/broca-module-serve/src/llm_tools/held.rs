@@ -272,7 +272,7 @@ impl HeldCalls {
                     _ = stop.cancelled() => return,
                     _ = interval.tick() => {
                         if let Err(error) = service.expire_due(epoch_ms()) {
-                            tracing::warn!(%error, "held-call deadline sweep failed; persisted deadlines will be retried");
+                            log_held_deadline_sweep_failed(&error);
                         }
                     }
                 }
@@ -529,6 +529,10 @@ fn lost(error: impl std::fmt::Display) -> Vec<u8> {
     crate::system_one::refusal_body(&Spend::Unknown.mark(crate::system_one::internal_refusal(
         &format!("held-call result: {error}"),
     )))
+}
+
+fn log_held_deadline_sweep_failed(error: &broca_store::grants::GrantsError) {
+    tracing::warn!(%error, "held-call deadline sweep failed; persisted deadlines will be retried");
 }
 
 #[cfg(test)]

@@ -149,7 +149,11 @@ impl Settings {
     /// file.
     pub fn log_conversion(&self) {
         for note in &self.notes {
-            tracing::warn!(target: "config", "broca.jsonc in an older shape: {note}");
+            tracing::warn!(
+                target: "config",
+                note = %note,
+                "broca.jsonc in an older shape",
+            )
         }
     }
 
@@ -282,5 +286,24 @@ mod tests {
         let refused = Settings::read(&dir.join("broken.jsonc")).unwrap_err();
         assert!(refused.contains("broken.jsonc"), "{refused}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn conversion_warnings_have_fixed_message_and_note_field() {
+        let settings = Settings::parse(r#"{"tool_results": {"cut": true}}"#).unwrap();
+        let capture = broca_test_support::LogCapture::new();
+        capture.in_scope(|| settings.log_conversion());
+        let events: Vec<_> = capture
+            .events()
+            .into_iter()
+            .filter(|event| event.target == "config")
+            .collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].level, tracing::Level::WARN);
+        assert_eq!(events[0].message(), "broca.jsonc in an older shape");
+        assert_eq!(
+            events[0].fields.get("note").map(String::as_str),
+            Some("removed tool_results: oversized tool results are always cut")
+        );
     }
 }

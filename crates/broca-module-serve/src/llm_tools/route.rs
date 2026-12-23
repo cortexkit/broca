@@ -1406,9 +1406,12 @@ impl LlmTools {
         if let Err(error) =
             self.persist_held_answer(&row.batch_id, &answer, Spend::Unknown, recorded)
         {
-            tracing::warn!(target: "llm_tools", batch = %row.batch_id,
-                "an approved completion's answer was not stored: {}",
-                String::from_utf8_lossy(&error));
+            tracing::warn!(
+                target: "llm_tools",
+                batch = %row.batch_id,
+                error = %String::from_utf8_lossy(&error),
+                "an approved completion's answer was not stored",
+            )
         }
         self.schedule_unsettled(&row, &answer);
     }

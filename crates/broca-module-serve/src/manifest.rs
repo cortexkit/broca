@@ -115,9 +115,8 @@ fn build_provenance() -> Option<ManifestProvenance> {
         Err(error) => {
             tracing::warn!(
                 target: "lifecycle",
-                "build provenance omitted, the stamp is malformed: {error}. \
-                 scripts/stage-release.sh sets CK_BUILD_REV and CK_BUILD_LOCK_DIGEST; a full \
-                 `git rev-parse HEAD` and a sha256 of Cargo.lock are the conforming forms."
+                error = %error,
+                "build provenance omitted, the stamp is malformed; scripts/stage-release.sh sets CK_BUILD_REV and CK_BUILD_LOCK_DIGEST, a full `git rev-parse HEAD` and a sha256 of Cargo.lock are the conforming forms",
             );
             None
         }
