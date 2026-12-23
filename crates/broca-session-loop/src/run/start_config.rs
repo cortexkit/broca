@@ -467,6 +467,23 @@ mod tests {
         start
     }
 
+    /// An admission read back from a start names the model list the run was frozen under, as the
+    /// run config does.
+    #[test]
+    fn an_admission_read_back_from_its_start_keeps_the_list_id() {
+        let mut parts = Noting::default();
+        let mut start = without_manifest(&planned_start(&mut parts));
+        for trust_id in [None, Some("list-a")] {
+            if let Some(trust_id) = trust_id {
+                start.run_choices.as_mut().unwrap()["config"]["trust_id"] = json!(trust_id);
+            }
+            let admission = crate::run::admission_of_start(&start, &parts).unwrap();
+            assert_eq!(admission.trust_id.as_deref(), trust_id);
+            let config = run_config_of_start(&start, &parts).unwrap();
+            assert_eq!(config.trust_id, admission.trust_id);
+        }
+    }
+
     /// A start that keeps its identity beside a shared render config part reads, through every
     /// reader, the same whole config as a start whose part holds all of it.
     #[test]

@@ -1412,6 +1412,37 @@ async fn only_the_latest_pause_decides_and_invalid_evidence_never_reaches_routin
     rig.close().await;
 }
 
+/// Routing approves Fast for a run that froze Ultrafast. The run reads what Fast needs only from
+/// the list it was frozen under: it keeps waiting while another list is loaded, although that one
+/// prices Fast too, and runs at Fast once its own list is back.
+#[tokio::test]
+async fn an_approved_lower_level_is_read_only_from_the_runs_own_list() {
+    if !run_catalog_drift_child(
+        "saved_admission::an_approved_lower_level_is_read_only_from_the_runs_own_list",
+    ) {
+        return;
+    }
+    let _own = install_tier_catalog_under(false, Some("list-a"));
+    let mut rig = Rig::start("saved-admission-list").await;
+    rig.refused_fresh(None).await;
+    assert_eq!(rig.run_config().await.trust_id.as_deref(), Some("list-a"));
+
+    let _other = install_tier_catalog_under(false, Some("list-b"));
+    rig.routing.answer(approved(OPENAI_ALIAS_KEY, "fast", None));
+    let end = rig.recheck(None).await;
+    rig.assert_still_waiting(end, "another list").await;
+    assert_eq!(rig.routing.asked().len(), 2, "routing approved the level");
+
+    let _own = install_tier_catalog_under(false, Some("list-a"));
+    rig.routing.answer(approved(OPENAI_ALIAS_KEY, "fast", None));
+    let end = rig.recheck(None).await;
+    assert_eq!(end.result.unwrap().reason, RunFinishReason::Completed);
+    let sent = body(&rig.http.requests.lock().unwrap()[0]);
+    assert_eq!(sent["service_tier"], "priority");
+    assert_eq!(rig.run_config().await.trust_id.as_deref(), Some("list-a"));
+    rig.close().await;
+}
+
 /// A recheck uses the run's own route, including after a restart or an epoch refresh for
 /// the same owner and scope reference. A missing, changed or stale scope, or a scope
 /// without its own route, never reaches routing.

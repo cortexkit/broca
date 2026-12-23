@@ -17,10 +17,15 @@ const V16: &str = broca_records::floor::CATALOG_TRUST_FEATURE;
 
 /// A list whose one model takes `output` tokens, so a request shows which list it came from.
 fn list(trust_id: Option<&str>, output: u64) -> Arc<CatalogCache> {
+    list_of(trust_id, "deepseek", "@ai-sdk/openai-compatible", output)
+}
+
+/// [`list`] with its model under `provider`, on the wire that `npm` names.
+fn list_of(trust_id: Option<&str>, provider: &str, npm: &str, output: u64) -> Arc<CatalogCache> {
     let row = json!({
         "existence": "present",
-        "wire.npm": {"value": "@ai-sdk/openai-compatible", "from": "test"},
-        "wire.api": {"value": "https://deepseek.invalid/v1", "from": "test"},
+        "wire.npm": {"value": npm, "from": "test"},
+        "wire.api": {"value": "https://provider.invalid/v1", "from": "test"},
         "limit.context": 32_000,
         "limit.output": output,
         "capability.attachment": false,
@@ -36,7 +41,7 @@ fn list(trust_id: Option<&str>, output: u64) -> Arc<CatalogCache> {
                 resolved_at_ms: 1,
                 catalog_version: 1,
                 models: [(
-                    "deepseek/listed".to_owned(),
+                    format!("{provider}/listed"),
                     serde_json::from_value(row).unwrap(),
                 )]
                 .into(),
@@ -50,8 +55,8 @@ fn list(trust_id: Option<&str>, output: u64) -> Arc<CatalogCache> {
     cache
 }
 
-/// Routing that chooses the DeepSeek API key for every run. When it holds a model list, it first
-/// makes that the process's list, as a refresh that ends while an admission waits would.
+/// Routing that chooses its provider's API key for every run. When it holds a model list, it
+/// first makes that the process's list, as a refresh that ends while an admission waits would.
 #[derive(Default)]
 struct RefreshingRouting(Mutex<Option<Arc<CatalogCache>>>);
 
@@ -65,9 +70,10 @@ impl RoutingTransport for RefreshingRouting {
         if let Some(next) = self.0.lock().unwrap().take() {
             broca_catalog::install_global_catalog_cache(next);
         }
+        let provider = request["params"]["provider"].as_str().unwrap();
+        let key = format!("apikey:{provider}");
         Ok(Ok(serde_json::to_vec(&json!({"result": {"account": {
-            "provider": "deepseek", "account_id": "apikey:deepseek",
-            "credential_id": "apikey:deepseek", "method": "apikey",
+            "provider": provider, "account_id": key, "credential_id": key, "method": "apikey",
         }}}))
         .unwrap()))
     }
@@ -88,13 +94,19 @@ impl Rig {
         let vault = CapturingVaultDaemon::start(&root).await;
         let server = resume_http_fixture().await;
         let routing = Arc::new(RefreshingRouting::default());
-        let executor = executor_with_capturing_vault(&root, &vault)
-            .await
-            .with_provider_overrides(runtime_overrides(&server.url))
-            .with_routing(Arc::new(RoutingClient::new(
-                routing.clone(),
-                Default::default(),
-            )));
+        let executor = executor_with_vault_addressing(
+            &root,
+            &vault,
+            Duration::from_secs(2),
+            listed_credentials([("apikey:anthropic", "apikey:anthropic")]),
+            supervised_broca_identity(),
+        )
+        .await
+        .with_provider_overrides(runtime_overrides(&server.url))
+        .with_routing(Arc::new(RoutingClient::new(
+            routing.clone(),
+            Default::default(),
+        )));
         Self {
             root,
             vault,
@@ -267,6 +279,52 @@ async fn a_list_replaced_during_admission_leaves_settings_and_id_together() {
     assert_eq!(ids, [Some(A.to_owned()), Some(B.to_owned())]);
     let limits: Vec<_> = rig.sent().iter().map(|body| max_tokens(body)).collect();
     assert_eq!(limits, [1111, 2222]);
+    rig.close().await;
+}
+
+/// The prompt cache lifetime a run freezes follows its own list's wire, also when the next list
+/// serves the model on a wire without cache markers.
+#[tokio::test]
+async fn a_list_replaced_during_admission_leaves_the_cache_lifetime() {
+    if !run_catalog_drift_child(
+        "model_list_id::a_list_replaced_during_admission_leaves_the_cache_lifetime",
+    ) {
+        return;
+    }
+    let rig = Rig::start("list-id-cache").await;
+    let mut frozen = Vec::new();
+    for replaced in [false, true] {
+        let _list = install_catalog(list_of(Some(A), "anthropic", "@ai-sdk/anthropic", 4096));
+        let chat = list_of(Some(B), "anthropic", "@ai-sdk/openai-compatible", 4096);
+        *rig.routing.0.lock().unwrap() = replaced.then_some(chat);
+        let mut session = store_session().await;
+        let mut req = rig.request("cached");
+        req.model = broca_protocol::ModelHandle::new("anthropic", "listed");
+        let auth = broca_protocol::AuthRequest {
+            method: "apikey".into(),
+            account: None,
+            pool: None,
+            credential_id: None,
+        };
+        let end = serve_store_run_with_control(
+            &rig.executor,
+            &mut session,
+            &rig.parts,
+            req,
+            StoreRunMode::Fresh,
+            Default::default(),
+            Some(auth),
+        )
+        .await;
+        assert_eq!(end.result.unwrap().reason, RunFinishReason::Completed);
+        assert!(rig.routing.0.lock().unwrap().is_none());
+        let start = starts(&session).await.remove(0);
+        let config = broca_session_loop::run::run_config_of_start(&start, &rig.parts).unwrap();
+        assert_eq!(config.trust_id.as_deref(), Some(A));
+        frozen.push(config.frozen_render_config["cache"].clone());
+    }
+    assert!(frozen[0].is_object(), "{}", frozen[0]);
+    assert_eq!(frozen[1], frozen[0]);
     rig.close().await;
 }
 

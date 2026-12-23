@@ -111,3 +111,60 @@ fn a_checkpoint_with_a_trust_id_raises_the_floor_again() {
         assert_eq!(kept["config"]["trust_id"], "list-a");
     });
 }
+
+/// Seals the session on a state root without the name, and returns the names its head then has.
+async fn seal_on_a_fresh_root(source: &Root, deployment: &DeploymentKey) -> Vec<String> {
+    let fresh = Root::new();
+    std::fs::create_dir_all(&fresh.0).unwrap();
+    let store = LocalBackend::for_state_root(&source.0, &fresh.0);
+    let mut session = Session::load(&store, addr(), &triple(), deployment)
+        .await
+        .unwrap();
+    session.seal(None, 100).await.unwrap();
+    let floor = read_floor(&fresh.0.join(FEATURE_FLOOR_FILENAME)).unwrap();
+    assert!(floor.contains(CATALOG_TRUST_FEATURE));
+    session.head().features.clone()
+}
+
+/// A later run without an id leaves nothing in the state to show that an earlier one had it. The
+/// earlier start is still in the session, so its head alone has to say so.
+#[test]
+fn a_checkpoint_after_an_unmarked_run_still_needs_catalog_trust() {
+    block_on(async {
+        let source = Root::new();
+        let deployment = DeploymentKey::new(7, &[4; 32]).creating(Cipher::None);
+        let store = LocalBackend::new(&source.0);
+        let mut session = history(&store, &deployment).await;
+        for start in [start("marked", Some("list-a")), start("plain", None)] {
+            session.append(&[start], true).await.unwrap();
+        }
+        drop(session);
+        let features = seal_on_a_fresh_root(&source, &deployment).await;
+        assert_eq!(features, [CATALOG_TRUST_FEATURE]);
+    });
+}
+
+/// A backup can hold a head older than the log it was copied with. A checkpoint of such a session
+/// puts the name back into the head, from the records alone.
+#[test]
+fn a_checkpoint_marks_a_head_that_lost_catalog_trust() {
+    block_on(async {
+        for record in [start("marked", Some("list-a")), retraction(true)] {
+            let source = Root::new();
+            let deployment = DeploymentKey::new(7, &[4; 32]).creating(Cipher::None);
+            let store = LocalBackend::new(&source.0);
+            let mut session = history(&store, &deployment).await;
+            let before = session.head_version();
+            session.append(&[record], true).await.unwrap();
+            drop(session);
+            let old = store.read_head_version(&addr(), before).unwrap().unwrap();
+            let (_, current) = store.read_head(&addr()).await.unwrap().unwrap();
+            store
+                .write_head(&addr(), &old, Some(current), current + 1)
+                .await
+                .unwrap();
+            let features = seal_on_a_fresh_root(&source, &deployment).await;
+            assert_eq!(features, [CATALOG_TRUST_FEATURE]);
+        }
+    });
+}

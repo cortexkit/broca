@@ -4,10 +4,10 @@ use std::sync::OnceLock;
 
 use broca_catalog::{CatalogSnapshot, CatalogUnavailable};
 
-/// Pins the model list that is loaded when an admission starts. Routing and the vault can hold an
-/// admission for seconds, and a refresh can replace the process's list meanwhile. A run freezes
-/// its settings together with the trust id of their list, so all of them must come from one list.
-/// An admission that is tried again starts with a new one of these.
+/// Pins the first model list an admission reads. Routing and the vault can hold an admission for
+/// seconds, and a refresh can replace the process's list meanwhile. A run freezes its settings
+/// together with the trust id of their list, so all of them must come from one list. An admission
+/// that is tried again starts with a new one of these.
 ///
 /// While no list is loaded, every reader still finds none, and the first list that one of them
 /// finds is pinned.

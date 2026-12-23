@@ -3,6 +3,9 @@ fn install_queued_ultrafast_catalog() -> TestCatalog {
 }
 
 fn install_tier_catalog(second_provider: bool) -> TestCatalog {
+    install_tier_catalog_under(second_provider, None)
+}
+fn install_tier_catalog_under(second_provider: bool, trust_id: Option<&str>) -> TestCatalog {
     let rate = |units: u64| {
         serde_json::json!({
             "currency": "USD", "exponent": 9, "state": "priced", "units": units
@@ -41,6 +44,7 @@ fn install_tier_catalog(second_provider: bool) -> TestCatalog {
             "wire.api":{"value":"https://api.anthropic.com/v1","from":"curated"},
         });
     }
+    value["trust_id"] = trust_id.into();
     let response = serde_json::from_value(value).unwrap();
     let cache = Arc::new(broca_catalog::CatalogCache::empty());
     cache

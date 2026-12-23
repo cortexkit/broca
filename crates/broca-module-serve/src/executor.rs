@@ -2479,10 +2479,10 @@ impl LiveLoopExecutor {
     ) -> Result<EpisodeAdmission, RunError> {
         use broca_session_loop::restart_timing::RestartTiming;
 
-        // The admission has waited its turn in the queue by now, so this is the list the run's
-        // settings come from, through every wait below.
+        // The admission has waited its turn in the queue by now. A fresh one reads the list for
+        // its provider before its first wait, and that read pins the list for all that follow.
+        // A resume takes its settings from its record, or through `for_run` from its own list.
         let model_list = AdmissionList::default();
-        let _ = model_list.read();
         // The run's model id is `<provider>/<model>` from the wire request. A base_url
         // override for the mock endpoint (`BROCA_PROVIDER_BASE_URL`) sends the model
         // verbatim as OpenAI-compatible.

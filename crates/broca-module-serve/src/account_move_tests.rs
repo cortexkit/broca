@@ -695,6 +695,8 @@ struct ChatgptResumeFixture {
     frozen_fast: bool,
     legacy_service_tier: Option<broca_protocol::request::ServiceTier>,
     recheck_spend_admission: bool,
+    /// The trust id of the model list the run froze Fast under, as a model id of its own.
+    fast_model_under: Option<&'static str>,
 }
 
 async fn admit_chatgpt_resume_capturing_requests(
@@ -754,6 +756,10 @@ async fn admit_chatgpt_resume_capturing_requests(
     if let Some(tier) = fixture.legacy_service_tier.or(abstract_fast) {
         broca_provider::service_tier::freeze_service_tier(&mut frozen, "openai", tier).unwrap();
     }
+    if fixture.fast_model_under.is_some() {
+        frozen.wire_mode = Some("fast".into());
+        frozen.wire_model_id = "gpt-6.1-fast".into();
+    }
     let config: broca_records::record::RunConfig = serde_json::from_value(serde_json::json!({
         "model": req.model,
         "tools": [],
@@ -763,6 +769,7 @@ async fn admit_chatgpt_resume_capturing_requests(
         "context_epoch": 0,
         "renderer_version": frozen.renderer_version,
         "frozen_render_config": frozen,
+        "trust_id": fixture.fast_model_under,
         "service_tier": fixture.legacy_service_tier,
         "context_limit": 400_000,
         "auth_selection": {
@@ -916,6 +923,60 @@ async fn a_moved_readmission_refused_at_its_spend_limit_keeps_the_refused_reques
             broca_records::record::ConversationKeySource::Inherited
         );
         assert_eq!(saved.pinned_credential_id, None);
+    }
+}
+
+/// A run frozen at Fast, which its model's provider serves as a model of its own, keeps on its
+/// pause the model id to send without Fast. It is read only from the list the run was frozen
+/// under, although another list says the same.
+#[tokio::test]
+async fn a_refused_readmission_reads_the_base_model_only_from_the_runs_own_list() {
+    if !run_catalog_drift_child(
+        "a_refused_readmission_reads_the_base_model_only_from_the_runs_own_list",
+    ) {
+        return;
+    }
+    for (loaded, base) in [("list-a", Some("gpt-6.1")), ("list-b", None)] {
+        let response = serde_json::from_value(serde_json::json!({
+            "trust_id": loaded, "source": "test", "resolved_at_ms": 0, "catalog_version": 1,
+            "models": {"openai/gpt-6.1": {
+                "existence": "present",
+                "wire.npm": {"value": "@ai-sdk/openai", "from": "provider"},
+                "wire.api": {"value": "https://api.openai.com/v1", "from": "curated"},
+                "limit.context": 400_000, "limit.output": 64_000,
+                "route.mode_wire_ids": {"fast": "gpt-6.1-fast"},
+            }},
+        }))
+        .unwrap();
+        let cache = Arc::new(broca_catalog::CatalogCache::empty());
+        cache.install_for_test(response, broca_catalog::CatalogSource::Fusiform).unwrap();
+        let _list = install_catalog(cache);
+        let (admitted, _) = admit_chatgpt_resume_capturing_requests(
+            "moved-refusal-list",
+            "chatgpt-a",
+            Err(serde_json::json!({"code":"spend_limit_reached", "message":"limit reached",
+                "detail": {"limit": {"scope":"overall", "period":"day", "limit_nanos":20,
+                    "spent_nanos":20, "resets_at_ms": 4_102_444_800_000_u64}}})),
+            ChatgptResumeFixture {
+                moved: true,
+                records_change: true,
+                fast_model_under: Some("list-a"),
+                ..Default::default()
+            },
+        )
+        .await;
+        let admitted = admitted.unwrap_or_else(|error| panic!("{loaded}: {error}"));
+        let pause = broca_session_store::record::Pause {
+            run_id: "chatgpt-run".into(),
+            reason: broca_protocol::PauseReason::SpendLimit,
+            ts_ms: None,
+            error: None,
+            account_limit: None,
+            spend_limit: admitted.spend_at_admission,
+            routing_admission: admitted.routing_admission,
+        };
+        let saved = pause.validated_routing_admission(true).unwrap().unwrap();
+        assert_eq!(saved.base_wire_model_id.as_deref(), base, "{loaded}");
     }
 }
 
