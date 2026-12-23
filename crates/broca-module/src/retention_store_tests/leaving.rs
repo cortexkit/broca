@@ -118,7 +118,7 @@ fn user_message(ordinal: u64, tag_base: u64) -> [Record; 2] {
 /// Creates the session `key` holding four messages of a finished run, the first three of them
 /// sealed, then `last`. Returns the reference to the sealed ones.
 async fn seed_chat(rig: &Rig, key: &BindIdentity, last: &[Record]) -> PartRef {
-    let backend = LocalBackend::new(CLASS.store_root(&rig.root));
+    let backend = LocalBackend::for_state_root(CLASS.store_root(&rig.root), &rig.root);
     let mut session = Session::create(&backend, addr(key), triple(key), &deployment(), false)
         .await
         .unwrap();

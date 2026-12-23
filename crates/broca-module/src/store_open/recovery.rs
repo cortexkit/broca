@@ -121,7 +121,7 @@ pub(crate) fn opening_drains(
     pending: &broca_session_store::fold::operations::Pending,
     now: Option<u64>,
 ) -> bool {
-    !pending.waits_for_run.unwrap_or(false)
+    super::left::starts_a_run(pending)
         || pending
             .expires_at_ms
             .is_some_and(|at| now.is_none_or(|now| at <= now))

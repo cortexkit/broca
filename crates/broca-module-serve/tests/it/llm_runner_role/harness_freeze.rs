@@ -10,7 +10,7 @@ async fn seed(rig: &Rig, record: Record) {
     let runtime = rig.registry().store_runtime().unwrap();
     let class = runtime.class_of(&rig.session).unwrap().unwrap();
     let mut session = Session::load(
-        LocalBackend::new(class.store_root(&rig.dir)),
+        LocalBackend::for_state_root(class.store_root(&rig.dir), &rig.dir),
         SessionAddr(broca_core::session_addr(&rig.session)),
         &SessionTriple {
             project_root: rig.session.project_root.display().to_string(),

@@ -139,7 +139,7 @@ impl Rig {
         records: &[Record],
         seal: bool,
     ) {
-        let backend = LocalBackend::new(class.store_root(&self.root));
+        let backend = LocalBackend::for_state_root(class.store_root(&self.root), &self.root);
         let mut session = Session::create(&backend, addr(key), triple(key), &deployment(), false)
             .await
             .unwrap();

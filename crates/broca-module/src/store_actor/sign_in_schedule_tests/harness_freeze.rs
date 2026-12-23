@@ -210,3 +210,29 @@ async fn harness_freeze_arms_no_timer_for_a_pause() {
         assert_eq!(fixture.actor.account_limit_timer.is_some(), !frozen);
     }
 }
+
+/// The coordinator freezes a chat that waits for a sign-in and then gives the move up. The next
+/// check of the sign-in is dropped by the freeze and comes back with the abort, at its old time.
+#[tokio::test]
+async fn harness_freeze_and_its_abort_give_a_sign_in_check_back() {
+    let mut fixture = Fixture::new("sign-in-abort", vec![RoutingReply::Hold(Some(2_000))]).await;
+    fixture.check().await;
+    let due = |fixture: &Fixture| {
+        let timer = fixture.actor.account_limit_timer.as_ref();
+        timer.map(|pause| pause.resume_not_before_ms)
+    };
+    let before = due(&fixture);
+    assert!(before.is_some());
+    let request = cortexkit_role_llm_runner::sealed::FreezeRequest::new("m", "freeze");
+    let answer = fixture.actor.freeze_for_move(request).await.unwrap();
+    assert_eq!(answer.paused.as_deref(), Some("auth_required"));
+    assert_eq!(due(&fixture), None);
+    let abort = crate::harness_move::AbortRequest {
+        move_id: "m".into(),
+        request_key: "abort".into(),
+    };
+    assert!(fixture.actor.thaw(abort).await.unwrap());
+    fixture.actor.go_on_after_thaw().await;
+    assert_eq!(due(&fixture), before);
+    assert_eq!(fixture.executor.asks.load(Ordering::SeqCst), 1);
+}

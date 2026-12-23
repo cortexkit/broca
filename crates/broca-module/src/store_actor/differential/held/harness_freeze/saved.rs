@@ -487,9 +487,12 @@ async fn saved_held_startup_sweep_retains_frozen_markers_and_continues_a_sealed_
     assert!(marked(&frozen));
     let mut session = load_at_crash(&frozen).await;
     let features = session.head().features.clone();
-    assert!(!features
-        .iter()
-        .any(|feature| feature == "record-fields/v17"));
+    assert!(
+        features
+            .iter()
+            .any(|feature| feature == "record-fields/v17"),
+        "a build that doesn't know freezes must not open the session, sealed or not"
+    );
     session.seal(None, 1_000).await.unwrap();
     assert!(session
         .open_log_records()
@@ -988,10 +991,10 @@ async fn saved_held_thaw_tries_again_after_an_earlier_refusal() {
     .await;
     assert_parked(&side).await;
 
-    transition(&side, &actor, freeze()).await;
+    freeze_for(&actor, "two").await;
     assert_parked(&side).await;
     assert_eq!(attempts(&side), 1);
-    thaw_parked(&side, &actor).await;
+    abort(&side, &actor, "two").await;
     assert_completed(&side).await;
     assert_eq!(attempts(&side), 2);
     assert!(side.registry.stop_and_seal().await);

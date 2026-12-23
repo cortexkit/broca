@@ -142,14 +142,18 @@ fn harness_freeze_reopens_from_hot_and_sealed_history() {
             .unwrap();
         let (log, freeze_at) = session.open_log();
         let conversation = session.conversation.encode();
-        let features = session.head().features.clone();
+        assert!(session.head().features.is_empty());
         let freeze = frozen("move-1", "freeze-1");
         let freeze_seq = session
             .append(std::slice::from_ref(&freeze), true)
             .await
             .unwrap();
         assert_eq!(session.conversation.encode(), conversation);
-        assert_eq!(session.head().features, features);
+        // A build that can't honor the freeze is kept out before the record is there to read.
+        assert_eq!(
+            session.head().features,
+            [broca_records::floor::HARNESS_FREEZE_FEATURE]
+        );
         assert_eq!(session.next_seq(), freeze_seq + 1);
         let bytes = backend
             .read_log(&addr(), &log, 0..session.open_log().1)

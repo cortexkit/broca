@@ -31,7 +31,7 @@ fn observe_withdrawals(
 
 async fn position(rig: &Rig, class: StorageClass, key: &BindIdentity) -> Position {
     Session::stored_position(
-        &LocalBackend::new(class.store_root(&rig.root)),
+        &LocalBackend::for_state_root(class.store_root(&rig.root), &rig.root),
         &addr(key),
         &deployment(),
     )
@@ -46,92 +46,132 @@ fn expiry_markers(rig: &Rig, key: &BindIdentity) -> Vec<broca_session_store::exp
 }
 
 #[tokio::test]
-async fn harness_freeze_keeps_ttl_due_and_released_sessions_without_taking_deletion_leases() {
-    for released in [false, true] {
-        let rig = Rig::new(
-            if released {
-                "freeze-released"
-            } else {
-                "freeze-ttl"
-            },
-            Duration::from_secs(600),
-        )
-        .await;
-        let class = if released {
-            StorageClass::Ordinary
-        } else {
-            StorageClass::Ephemeral
-        };
-        let frozen = rig.key("frozen");
-        let control = rig.key("control");
-        let mut records = finished_with_held_calls((!released).then_some(SECONDS)).to_vec();
-        if released {
-            records.push(Record::Retention(Retention {
-                event: RetentionEvent::Released,
-                at_ms: DEADLINE_MS,
-                policy: None,
-            }));
-            for key in [&frozen, &control] {
-                marks::mark(&class.store_root(&rig.root), &addr(key)).unwrap();
-            }
-        }
-        rig.seed_in(class, &control, &records, true).await;
-        records.push(freeze());
-        rig.seed_in(class, &frozen, &records, true).await;
-        let before = position(&rig, class, &frozen).await;
-        let view = rig.runtime.current_view(&frozen).await.unwrap().unwrap();
+async fn harness_freeze_keeps_ttl_due_sessions_without_taking_deletion_leases() {
+    let rig = Rig::new("freeze-ttl", Duration::from_secs(600)).await;
+    let class = StorageClass::Ephemeral;
+    let frozen = rig.key("frozen");
+    let control = rig.key("control");
+    let mut records = finished_with_held_calls(Some(SECONDS)).to_vec();
+    rig.seed_in(class, &control, &records, true).await;
+    records.push(freeze());
+    rig.seed_in(class, &frozen, &records, true).await;
+    let before = position(&rig, class, &frozen).await;
+    let view = rig.runtime.current_view(&frozen).await.unwrap().unwrap();
+    let records = view.records_from(0).await.unwrap();
+    assert_eq!(session_deadline(&records, &view.operations), Ok(None));
+
+    let mut service = RetentionService::new(
+        &rig.root,
+        Arc::new(FileLeaseStore::new(rig.root.join("leases"))),
+    )
+    .unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let acquire = Arc::clone(&service.acquire);
+    let count = Arc::clone(&attempts);
+    service.acquire = Arc::new(move |key| {
+        count.fetch_add(1, Ordering::SeqCst);
+        acquire(key)
+    });
+    let seen = observe_withdrawals(&service, &rig, &control);
+    assert_eq!(
+        service
+            .sweep_store(&rig.runtime, DEADLINE_MS, true)
+            .await
+            .as_slice(),
+        std::slice::from_ref(&control)
+    );
+    assert!(service
+        .sweep_due_store(&rig.runtime, DEADLINE_MS)
+        .await
+        .is_empty());
+    assert!(service
+        .sweep_store(&rig.runtime, DEADLINE_MS, false)
+        .await
+        .is_empty());
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "only the control needs a deletion lease"
+    );
+
+    let _lease = service.lease(&frozen).unwrap();
+    assert!(!service
+        .delete_store_under_lease(&rig.runtime, &frozen, DEADLINE_MS)
+        .await
+        .unwrap());
+    assert_eq!(
+        seen.seen.lock().unwrap().len(),
+        1,
+        "only the control's held call is withdrawn"
+    );
+    assert_eq!(position(&rig, class, &frozen).await, before);
+    assert!(expiry_markers(&rig, &frozen).is_empty());
+    assert!(rig.runtime.class_of(&control).unwrap().is_none());
+    assert_eq!(expiry_markers(&rig, &control).len(), 1);
+}
+
+/// A chat that moved as a whole copy leaves its old session frozen, and its owner then releases
+/// that session. It comes due as any released session does, also when a note that only rode along
+/// with other runs still waits in it: no run comes any more.
+#[tokio::test]
+async fn harness_freeze_lets_a_released_session_come_due_like_any_other() {
+    let rig = Rig::new("freeze-released", Duration::from_secs(600)).await;
+    let class = StorageClass::Ordinary;
+    let release = Record::Retention(Retention {
+        event: RetentionEvent::Released,
+        at_ms: DEADLINE_MS,
+        policy: None,
+    });
+    let finished = finished_with_held_calls(None).to_vec();
+    let note = [
+        Record::DeliveryOrdered(broca_session_store::record::DeliveryOrdered {
+            submission_id: "sub-note".into(),
+            order: serde_json::json!({"modes": ["tool_result"]}),
+            sent_by: None,
+        }),
+        {
+            let Record::QueuedSend(mut queued) = store_queued(None, ENDED_MS) else {
+                unreachable!("`store_queued` builds a queued send");
+            };
+            queued.submission_id = "sub-note".into();
+            Record::QueuedSend(queued)
+        },
+    ];
+    let mut due = Vec::new();
+    for (name, middle, goes) in [
+        ("plain", vec![], true),
+        ("frozen", vec![freeze()], true),
+        (
+            "frozen-with-note",
+            [note.to_vec(), vec![freeze()]].concat(),
+            true,
+        ),
+        ("with-note", note.to_vec(), false),
+    ] {
+        let key = rig.key(name);
+        let mut records = finished.clone();
+        records.extend(middle);
+        records.push(release.clone());
+        rig.seed_in(class, &key, &records, true).await;
+        marks::mark(&class.store_root(&rig.root), &addr(&key)).unwrap();
+        let view = rig.runtime.current_view(&key).await.unwrap().unwrap();
         let records = view.records_from(0).await.unwrap();
-        assert_eq!(session_deadline(&records, &view.operations), Ok(None));
-
-        let mut service = RetentionService::new(
-            &rig.root,
-            Arc::new(FileLeaseStore::new(rig.root.join("leases"))),
-        )
-        .unwrap();
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let acquire = Arc::clone(&service.acquire);
-        let count = Arc::clone(&attempts);
-        service.acquire = Arc::new(move |key| {
-            count.fetch_add(1, Ordering::SeqCst);
-            acquire(key)
-        });
-        let seen = observe_withdrawals(&service, &rig, &control);
+        let deadline = goes.then_some(DEADLINE_MS);
         assert_eq!(
-            service
-                .sweep_store(&rig.runtime, DEADLINE_MS, true)
-                .await
-                .as_slice(),
-            std::slice::from_ref(&control)
+            session_deadline(&records, &view.operations),
+            Ok(deadline),
+            "{name}"
         );
-        assert!(service
-            .sweep_due_store(&rig.runtime, DEADLINE_MS)
-            .await
-            .is_empty());
-        assert!(service
-            .sweep_store(&rig.runtime, DEADLINE_MS, false)
-            .await
-            .is_empty());
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            1,
-            "only the control needs a deletion lease"
-        );
-
-        let _lease = service.lease(&frozen).unwrap();
-        assert!(!service
-            .delete_store_under_lease(&rig.runtime, &frozen, DEADLINE_MS)
-            .await
-            .unwrap());
-        assert_eq!(
-            seen.seen.lock().unwrap().len(),
-            1,
-            "only the control's held call is withdrawn"
-        );
-        assert_eq!(position(&rig, class, &frozen).await, before);
-        assert!(expiry_markers(&rig, &frozen).is_empty());
-        assert!(rig.runtime.class_of(&control).unwrap().is_none());
-        assert_eq!(expiry_markers(&rig, &control).len(), 1);
+        if goes {
+            due.push(key);
+        }
     }
+    let swept = rig.service.sweep_store(&rig.runtime, DEADLINE_MS, true);
+    let mut swept: Vec<_> = swept.await.into_iter().map(|key| key.session).collect();
+    swept.sort();
+    let mut expected: Vec<_> = due.into_iter().map(|key| key.session).collect();
+    expected.sort();
+    assert_eq!(swept, expected);
 }
 
 #[tokio::test]
@@ -194,8 +234,10 @@ async fn harness_freeze_blocks_operator_deletion_of_idle_and_overridden_paused_s
     );
 }
 
+/// The owner ends a frozen session by releasing it, which deletes it at once when it is idle.
+/// Until then the freeze keeps it.
 #[tokio::test]
-async fn harness_freeze_allows_the_owner_to_record_a_release_without_deleting_the_session() {
+async fn harness_freeze_ends_when_the_owner_releases_the_session() {
     use crate::serve::ServeHandler;
     use cortexkit_role_llm_runner::session_retention::ReleaseState;
 
@@ -219,11 +261,9 @@ async fn harness_freeze_allows_the_owner_to_record_a_release_without_deleting_th
         .session_release(&key, None, &Default::default(), None)
         .await
         .unwrap();
-    assert_eq!(reply.state, ReleaseState::pending());
-    let view = rig.runtime.current_view(&key).await.unwrap().unwrap();
-    assert!(view.operations.released_at_ms.is_some());
-    assert!(view.operations.harness_freeze.is_some());
-    assert!(expiry_markers(&rig, &key).is_empty());
+    assert_eq!(reply.state, ReleaseState::deleted());
+    assert!(rig.runtime.class_of(&key).unwrap().is_none());
+    assert_eq!(expiry_markers(&rig, &key).len(), 1);
 }
 
 /// Writes a contradictory record below the writer fold, using a complete WAL batch so that
