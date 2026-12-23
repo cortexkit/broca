@@ -441,7 +441,9 @@ async fn classify_tool_failure_after_a_sent_attempt_ends_the_call() {
     assert_eq!(refused["detail"]["class"], "transient", "{refused}");
     assert!(refused["detail"].get("no_spend").is_none(), "{refused}");
     assert_eq!(rig.provider.calls("sample"), 1);
-    assert_eq!(rig.call(&scope, "broken", None).await.unwrap_err(), bytes);
+    let again = rig.call(&scope, "broken", None).await.unwrap_err();
+    let again: Value = serde_json::from_slice(&again).unwrap();
+    assert_eq!(again, refused);
     assert_eq!(rig.provider.calls("sample"), 1);
 }
 

@@ -443,6 +443,8 @@ pub(super) struct Planes {
     /// When set, `read`'s provider refuses each call because it now serves another major of
     /// the tool, with this refusal detail.
     pub(super) major_changed: Option<serde_json::Value>,
+    /// The request each fork question was asked on, in order. Every question is answered.
+    pub(super) fork_bases: Arc<std::sync::Mutex<Vec<broca_protocol::CallOptions>>>,
 }
 
 /// The test executors' tool plane: the stub plane answering the `read` tool with `text`, whose
@@ -589,6 +591,18 @@ impl RunExecutor for LoopExecutor {
         requested: f64,
     ) -> Option<Option<f64>> {
         super::differential::temperature::current_temperature(model, frozen, requested)
+    }
+
+    async fn fork_call(
+        &self,
+        job: crate::executor::ForkCallJob,
+    ) -> crate::executor::ForkCallOutcome {
+        self.planes.fork_bases.lock().unwrap().push(job.base.opts);
+        crate::executor::ForkCallOutcome::Answered {
+            answer: "the fork's answer".into(),
+            finish: "end_turn".into(),
+            usage: Default::default(),
+        }
     }
 
     fn hook_plane(&self) -> Option<Arc<dyn broca_core::HookPlane>> {

@@ -1436,10 +1436,15 @@ async fn run_facts_from<B: SessionBackend>(
         .run
         .as_ref()
         .filter(|run| run.run_id == run_id);
-    // Only an unfinished run is walked in stretches: an ended one is walked once and its facts
-    // are kept.
+    // Only a run that goes on or is paused is walked in stretches. An ended one is walked once and
+    // its facts are kept. One cut off with no end recorded is walked whole each time: the end its
+    // session's next open records is worked out below, and a completed one's final message needs
+    // the ids of the messages the run placed, which a kept walk leaves out.
     let walks = walks
-        .filter(|_| latest.is_some_and(|run| run.finished.is_none()) && source.walks_on())
+        .filter(|_| {
+            latest.is_some_and(|run| run.finished.is_none() && (live || run.paused.is_some()))
+                && source.unrecorded().is_some()
+        })
         .map(|(walks, addr)| (walks, key_at(addr)));
     let generation = source.head().generation;
     let next_seq = source.next_seq();
@@ -1457,6 +1462,8 @@ async fn run_facts_from<B: SessionBackend>(
             run_records(source, run_id, latest).await?,
         ),
     };
+    #[cfg(test)]
+    walks::WALKED.set(walks::WALKED.get() + records.len());
     for (seq, record) in &records {
         walked.record(*seq, record, parts)?;
     }
@@ -2784,6 +2791,10 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
 
     /// The run the steer at `seq` joined: the run whose start precedes it.
     async fn joined_run(&self, seq: u64) -> Result<Option<RunId>, StatusError> {
+        if let Some(session) = self.source.unrecorded() {
+            let start = session.run_start_before(seq).await?;
+            return Ok(start.map(|(_, start)| RunId(start.run_id)));
+        }
         let mut last = seq;
         while last > 1 {
             let first = last.saturating_sub(STEP_SPAN).max(1);
@@ -3305,3 +3316,5 @@ mod held;
 mod cap_tests;
 #[cfg(test)]
 mod liveness_tests;
+#[cfg(test)]
+mod walk_tests;

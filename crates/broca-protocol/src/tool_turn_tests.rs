@@ -138,3 +138,12 @@ fn the_common_path_shortcut_counts_as_feeding_every_row_does() {
         assert_eq!(result_rows(&call, &rows), fed(&call, &rows), "{rows:?}");
     }
 }
+
+#[test]
+fn a_repeated_call_id_counts_its_uses_and_skips_taken_ids() {
+    let ids = ["call", "call-2", "call-3", "call-3-2"];
+    let new = |count| super::repeated_call_id("call", count, |id| ids.contains(&id));
+    assert_eq!(new(2), "call-2-2");
+    assert_eq!(new(3), "call-3-3");
+    assert_eq!(new(4), "call-4");
+}

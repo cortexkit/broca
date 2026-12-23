@@ -68,7 +68,7 @@ pub fn warmable_config(
         ));
     }
     let frozen = frozen_render_config(config).map_err(WarmError::Unsupported)?;
-    crate::frozen_tier::check_run(config).map_err(WarmError::Unsupported)?;
+    crate::frozen_tier::check_run(config, used_fallback).map_err(WarmError::Unsupported)?;
     broca_provider::cache_warm::cache_declaration(
         &config.model.provider_module_id,
         &frozen,

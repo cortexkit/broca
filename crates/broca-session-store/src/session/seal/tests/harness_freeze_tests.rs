@@ -57,6 +57,7 @@ crate::message! {
         35 opt refusal_round_started_at_ms: u64,
         36 opt activity_watermark_ms: u64,
         37 opt undelivered: Undelivered,
+        39 opt [must] native_run: bool,
     }
 }
 

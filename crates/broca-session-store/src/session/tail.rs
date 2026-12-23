@@ -296,7 +296,7 @@ impl<B: SessionBackend> StoredLedger<B> {
             }
         }
         self.place()
-            .sealed_ledger_tail_until(&mut records, stop, project)
+            .sealed_ledger_tail_until(&mut records, |_, record| stop(record), project)
             .await?;
         Ok(records)
     }
@@ -567,6 +567,11 @@ impl<B: SessionBackend> ReplayedLedger<B> {
         self.open.confirmed_through
     }
 
+    /// Where the session stood when it was read.
+    pub fn position(&self) -> Position {
+        self.ledger.position
+    }
+
     pub fn session_id(&self) -> Id128 {
         self.ledger.head.session_id
     }
@@ -656,26 +661,38 @@ impl<B: SessionBackend> Session<B> {
         &self,
         mut stop: impl FnMut(&Record) -> bool,
     ) -> Result<Vec<(u64, Record)>, SessionError> {
-        let mut out = Vec::new();
+        self.ledger_tail_until_at(|_, record| stop(record)).await
+    }
+
+    /// [`Self::ledger_tail_until`] for a `stop` that also looks at each record's seq.
+    pub async fn ledger_tail_until_at(
+        &self,
+        mut stop: impl FnMut(u64, &Record) -> bool,
+    ) -> Result<Vec<(u64, Record)>, SessionError> {
         let (kept, whole) = self.kept.tail();
-        for (seq, record) in kept
-            .iter()
-            .rev()
-            .filter(|(_, r)| r.stream() == Stream::Ledger)
-        {
-            out.push((*seq, record.clone()));
-            if stop(record) {
-                return Ok(out);
-            }
+        let ledger = || {
+            kept.iter()
+                .rev()
+                .filter(|(_, r)| r.stream() == Stream::Ledger)
+        };
+        let found = ledger().position(|(seq, record)| stop(*seq, record));
+        if found.is_none() && (!whole || self.head.ledger_dir.is_some()) {
+            // Refused before the run's records are copied: a session's actor gives such a read up
+            // to storage, and the copy would hold it up for nothing.
+            self.storage_read()?;
+        }
+        let wanted = found.map_or(usize::MAX, |last| last + 1);
+        let mut out: Vec<_> = ledger().take(wanted).cloned().collect();
+        if found.is_some() {
+            return Ok(out);
         }
         if !whole {
-            self.storage_read()?;
             let first_kept = kept.first().map(|(seq, _)| *seq).unwrap_or(u64::MAX);
             for (seq, record) in self.place().open_log().await?.records.into_iter().rev() {
                 if seq >= first_kept || record.stream() != Stream::Ledger {
                     continue;
                 }
-                let done = stop(&record);
+                let done = stop(seq, &record);
                 out.push((seq, record));
                 if done {
                     return Ok(out);
@@ -683,7 +700,6 @@ impl<B: SessionBackend> Session<B> {
             }
         }
         if self.head.ledger_dir.is_some() {
-            self.storage_read()?;
             self.place()
                 .sealed_ledger_tail_until(&mut out, stop, Some)
                 .await?;
@@ -692,11 +708,106 @@ impl<B: SessionBackend> Session<B> {
     }
 }
 
+/// How many sealed blocks a search for a run's start reads while reads come from memory only (see
+/// `Session::in_memory`). A plan change taken at a run's start is written right after that start,
+/// so its search ends in the first block or the one before it.
+const RUN_START_BLOCKS_IN_MEMORY: usize = 4;
+
+impl<B: SessionBackend> Session<B> {
+    /// The start of the run the ledger record at `seq` was written in: the nearest run start
+    /// before it, with its seq. Read back from `seq`, so it costs what the run wrote until then,
+    /// however much the session has written since.
+    pub async fn run_start_before(
+        &self,
+        seq: u64,
+    ) -> Result<Option<(u64, RunStart)>, SessionError> {
+        // Every run start of the open log is in memory: held by the id index, or kept.
+        let (kept, _) = self.kept.tail();
+        let kept = kept[..kept.partition_point(|(at, _)| *at < seq)]
+            .iter()
+            .rev()
+            .find_map(|(at, record)| match record {
+                Record::RunStart(start) => Some((*at, &**start)),
+                _ => None,
+            });
+        let held = self.open_ids.held_run_start_before(seq);
+        let open = kept.into_iter().chain(held).max_by_key(|(at, _)| *at);
+        let floor = open.map_or(0, |(at, _)| at);
+        // The open log can hold copies of older records a seal carried over, so a start found
+        // there is the nearest only if none is sealed after it.
+        let sealed = match &self.head.ledger_dir {
+            Some(root) if root.last_seq.min(seq.saturating_sub(1)) > floor => {
+                Box::pin(self.sealed_run_start_between(floor, seq)).await?
+            }
+            _ => None,
+        };
+        Ok(sealed.or_else(|| open.map(|(at, start)| (at, start.clone()))))
+    }
+
+    /// The newest sealed run start after `floor` and before `seq`, its blocks read newest first.
+    async fn sealed_run_start_between(
+        &self,
+        floor: u64,
+        seq: u64,
+    ) -> Result<Option<(u64, RunStart)>, SessionError> {
+        let key = self.key.frame_key();
+        let pages = Pages {
+            backend: &self.backend,
+            addr: &self.addr,
+            session: self.head.session_id,
+            key: &key,
+            fanout: crate::directory::FANOUT,
+        };
+        let mut before = seq;
+        let mut read = 0;
+        while let Some(cursor) = before.checked_sub(1).filter(|cursor| *cursor > floor) {
+            let Some(entry) = pages
+                .last_at_or_before(self.head.ledger_dir.as_ref(), cursor)
+                .await
+                .map_err(SessionError::Directory)?
+            else {
+                break;
+            };
+            let segment = self
+                .sealed_layout(&entry.object, &key)
+                .await?
+                .ok_or_else(|| {
+                    SessionError::Fold(format!(
+                        "the directory names a missing segment {}",
+                        entry.object
+                    ))
+                })?;
+            let last = segment.block_for_seq(cursor).map_or(0, |last| last + 1);
+            for position in (0..last).rev() {
+                if read >= RUN_START_BLOCKS_IN_MEMORY {
+                    self.storage_read()?;
+                }
+                read += 1;
+                let block = self
+                    .sealed_block(&entry.object, &segment, position, &key)
+                    .await?;
+                for (at, record) in block.into_iter().rev() {
+                    if at <= floor {
+                        return Ok(None);
+                    }
+                    if let Record::RunStart(start) = record {
+                        if at <= cursor && entry.keeps(at) {
+                            return Ok(Some((at, *start)));
+                        }
+                    }
+                }
+            }
+            before = entry.first_seq;
+        }
+        Ok(None)
+    }
+}
+
 impl<B: SessionBackend> Place<'_, B> {
     async fn sealed_ledger_tail_until(
         &self,
         out: &mut Vec<(u64, Record)>,
-        mut stop: impl FnMut(&Record) -> bool,
+        mut stop: impl FnMut(u64, &Record) -> bool,
         project: fn(Record) -> Option<Record>,
     ) -> Result<(), SessionError> {
         let Some(root) = self.head.ledger_dir.as_ref() else {
@@ -749,7 +860,7 @@ impl<B: SessionBackend> Place<'_, B> {
                     let Some(record) = project(record) else {
                         continue;
                     };
-                    let done = stop(&record);
+                    let done = stop(seq, &record);
                     out.push((seq, record));
                     if done {
                         return Ok(());

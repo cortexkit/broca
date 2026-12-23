@@ -17,6 +17,21 @@ use std::collections::HashMap;
 
 use crate::content::{ContentBlock, Message, Role};
 
+/// The id for the `count`-th call that uses the model's id `source`, where a result in another row
+/// has to find its call by the id alone: `<source>-<count>`, or that with the first further
+/// number from 2 on that `taken` doesn't have. Every import of another runner's history gives the
+/// same new ids.
+pub fn repeated_call_id(source: &str, count: usize, taken: impl Fn(&str) -> bool) -> String {
+    let id = format!("{source}-{count}");
+    if !taken(&id) {
+        return id;
+    }
+    (2usize..)
+        .map(|further| format!("{id}-{further}"))
+        .find(|id| !taken(id))
+        .expect("only finitely many ids are taken")
+}
+
 /// The rows of one tool turn, fed one at a time in their physical order (see the module notes).
 #[derive(Debug, Clone)]
 pub struct TurnRows {

@@ -90,8 +90,8 @@ publishes nothing to GitHub Releases.
 For each of `darwin-arm64`, `linux-x64`, `linux-arm64`, `windows-x64`, and
 `windows-arm64`, the release has `ck-broca-<os>-<arch>.zip` and
 `broca-session-<os>-<arch>.zip`. Each archive contains exactly two files at
-its root: the executable (`.exe` on Windows) and `THIRD-PARTY-NOTICES.md`, which lists
-the licenses of the third-party code in that program. Each archive has a sibling
+its root: the executable (`.exe` on Windows) and `THIRD-PARTY-NOTICES.md`, which starts
+with Model Runner's own license and then lists those of the third-party code in that program. Each archive has a sibling
 `.zip.sha256` in `shasum -a 256` format.
 The build generates the notices with the pinned `third-party-notices` action from
 `cortexkit/commons`, before packaging and macOS notarization, and checks them again in the
@@ -100,7 +100,7 @@ finished ZIP. Third-party components that Cargo does not know about are listed i
 The release also has the exact tagged `release-manifest.json` with `requires_core`,
 `windows` status, `stores` and `formats`, and `module-broca.md`: the tagged `docs/module/broca.md`, the
 Model Runner's page for the public documentation site
-(<https://docs.cortexkit.io/modules/broca>). The page has a sibling
+(<https://docs.cortexkit.io/broca/>). The page has a sibling
 `module-broca.md.sha256` in the same `shasum -a 256` format as the archives. The build
 runs each Windows executable with `--version` and checks that it reports the expected
 release version, just as on other platforms. Separately, both the local preflight and

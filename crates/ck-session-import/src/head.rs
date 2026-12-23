@@ -18,6 +18,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
+use broca_protocol::tool_turn::repeated_call_id;
 use broca_protocol::{ContentBlock, MediaRef, Message, Role, ToolCallId};
 
 mod calls;
@@ -348,7 +349,11 @@ pub(crate) fn pair_calls(
                     let assigned = if used.insert(source.clone()) {
                         source.clone()
                     } else {
-                        unique(&format!("{source}-{count}"), &reserved, &mut used)
+                        let id = repeated_call_id(&source, *count, |id| {
+                            reserved.contains(id) || used.contains(id)
+                        });
+                        used.insert(id.clone());
+                        id
                     };
                     call.tool_call_id = ToolCallId(assigned.clone());
                     match keys.next().flatten() {
@@ -476,16 +481,6 @@ impl OpenTurn {
                 .collect()),
         }
     }
-}
-
-fn unique(candidate: &str, reserved: &HashSet<String>, used: &mut HashSet<String>) -> String {
-    let mut suffix = 1usize;
-    let mut value = candidate.to_owned();
-    while reserved.contains(&value) || !used.insert(value.clone()) {
-        suffix += 1;
-        value = format!("{candidate}-{suffix}");
-    }
-    value
 }
 
 /// Decodes standard base64, as both hosts store inline bytes.

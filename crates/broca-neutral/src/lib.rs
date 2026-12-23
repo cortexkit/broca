@@ -1,0 +1,106 @@
+//! Turns a chat's neutral messages into the rows of the session store, and back.
+//!
+//! A chat can run on several harnesses, one after the other. Each keeps messages in its own way,
+//! so between them a message has a *neutral* form: [`NeutralMessage`]. Two programs write that
+//! form into the session store. Thalamus, which runs other harnesses, keeps a chat's closed
+//! messages (those that no model is sent any more) in sealed files of the store's format. Model
+//! Runner takes in the messages a chat still works with. This crate is the one converter for
+//! both, so that a message never depends on which of them stored it.
+//!
+//! [`convert`] turns messages into rows. [`restore`] turns rows into messages, and
+//! [`restore_source`] into the very messages they were made from. None of them opens a session:
+//! the caller reads and writes the store. `convert` reads back what it made and compares
+//! it with what it was given, so a message that the rows can't hold in full is refused by its
+//! number and by what would change, and nothing is lost without a word.
+//!
+//! The programs differ in two things, which are [`Options`]:
+//!
+//! - **Where results stand** ([`Results`]). Some harnesses store a call's result inside the calling
+//!   message, others beside a person's words. A sealed file keeps it there. A chat that goes on
+//!   needs it in a row of its own, because every provider request takes results from there.
+//! - **What happens to provider signatures** ([`Signatures`]). A provider accepts a signature only
+//!   from the model that made it, and a closed message is never sent again.
+
+use std::io;
+
+use cortexkit_role_compaction::read::Entry;
+use serde_json::{Map, Value};
+
+mod conversion;
+mod convert;
+mod media;
+mod normalize;
+mod own_row;
+mod signatures;
+
+pub use conversion::{carries_results, is_minted, tag_through, Row, RowMedium};
+pub use convert::{
+    convert, restore, restore_source, BlockPlace, CarriedPlace, Converted, MessagePlace, NewCallId,
+    Options, PartPlace, Places, Results, Ride,
+};
+pub use cortexkit_role_llm_runner::harness_move::Signature;
+pub use media::{Fetch, Medium, MediumBytes};
+pub use normalize::normalize;
+pub use signatures::{PartSignature, SignatureForm, Signatures};
+
+/// One message in neutral form, with everything a reader can ask for later.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NeutralMessage {
+    /// The message as `session.entries` serves it in full: its number in the chat, id, role,
+    /// times and parts in order. A tool part holds its result.
+    ///
+    /// In a row a part's id is its position among the message's blocks. The producer gives the
+    /// harness's own ids. Converting replaces them, also where `facts`, `media` and `signatures`
+    /// name a part.
+    pub entry: Entry,
+    /// The highest `§N§` number given before this message. A message can have no numbered part,
+    /// and a chat can skip numbers, so this can't be derived from the parts.
+    ///
+    /// `None` when the source gave no numbers. Then no part has one either, and the parts are
+    /// counted on from the messages before.
+    pub tag_base: Option<u64>,
+    /// What `session.read` serves beside the message when every display fact is asked for:
+    /// the sender, notice marks, send ids, run, call keys, tool times and so on. The message
+    /// itself, its number, id, role and digests are left out, because `entry` holds them.
+    pub facts: Map<String, Value>,
+    /// The results of earlier calls that this message carries, in stored order. Pi, Claude Code
+    /// and Antigravity store a result apart from its call. `entry` shows the result on the
+    /// calling message's tool part, so this names only its place.
+    pub results: Vec<ResultPlace>,
+    /// Whether this message stores the results of its own calls, each right after its call, as
+    /// OpenCode does. `false` when later messages carry them. A call that never got a result
+    /// has none in either form.
+    pub results_inline: bool,
+    /// The bytes of every file part and tool-result attachment, each once.
+    pub media: Vec<Medium>,
+    /// What the provider signed or encrypted, at most one for each part. The parts themselves
+    /// hold only what a person can read.
+    pub signatures: Vec<PartSignature>,
+    /// Whether `session.read` lists the message. A restart can leave a message behind that has a
+    /// number but was never shown to the person. Such a message has no `facts`.
+    pub listed: bool,
+}
+
+/// Where a message carries the result of an earlier call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultPlace {
+    /// The message that made the call, and the call's id there. A harness that stores results
+    /// apart never repeats a call id within one message, so the two name one call.
+    pub call: u64,
+    pub call_id: String,
+    /// The result's position among all blocks of the message that carries it, counting the
+    /// message's own parts and the other results.
+    pub index: usize,
+}
+
+/// Why a message wasn't converted.
+#[derive(Debug, thiserror::Error)]
+pub enum ConvertError {
+    /// The message can't be converted without losing something. [`convert`] and [`normalize`] name
+    /// it by its number at the source, the functions that take rows by its row's.
+    #[error("message {ordinal} can't be converted: {reason}")]
+    Unsupported { ordinal: u64, reason: String },
+    /// The bytes of a picture or file of the message couldn't be fetched. Trying again can help.
+    #[error("a file of message {ordinal} can't be read: {error}")]
+    Media { ordinal: u64, error: io::Error },
+}

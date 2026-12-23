@@ -1231,6 +1231,16 @@ state! {
             reset: "harness_thawed",
             bound: Bound::Declared,
         },
+        /// In a session created at a chosen message number, and only there: whether it ever
+        /// started a run that wasn't an import. Such a session can't be cut back to an earlier
+        /// import (`Session::cut_import`), and only its whole ledger would say so otherwise. A
+        /// reader that dropped it would let a later cut take away a run's work, so it is
+        /// must-understand.
+        39 opt pub [must] native_run: bool => {
+            owner: "import",
+            reset: "never",
+            bound: Bound::Fixed,
+        },
     }
     runtime {
         /// A credited retry is only pending until its matching step commits. Reopening before
@@ -2473,6 +2483,9 @@ impl Operations {
         Plan::apply(&mut self.plan, record);
         if let Record::RunStart(start) = record {
             self.run = Some(Run::new(start));
+            if let Some(native) = &mut self.native_run {
+                *native |= start.seeded != Some(true);
+            }
             if self.refusal_schedule != start.refusal_schedule {
                 self.refusal_round_started_at_ms = None;
             }

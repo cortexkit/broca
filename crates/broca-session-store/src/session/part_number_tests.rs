@@ -356,7 +356,7 @@ fn a_row_that_lists_no_numbers_counts_its_omitted_blocks(cipher: Cipher) {
         }
         assert_eq!(ordinal(session.compaction_tagged_entry(5).await), None);
         // Both blocks count, so the next row starts at 7 or above.
-        let mut marks = session.placed_high_marks().await.unwrap();
+        let mut marks = session.placed_high_marks().unwrap();
         assert!(marks.place(&next(6, None)).is_err());
         marks.place(&next(7, None)).unwrap();
     });
@@ -432,7 +432,7 @@ fn listed_numbers_answer_both_lookups_in_the_window(cipher: Cipher) {
 
         // The rows are ones the order check accepts, and it continues from the last listed
         // number in both numberings.
-        let mut marks = session.placed_high_marks().await.unwrap();
+        let mut marks = session.placed_high_marks().unwrap();
         assert!(marks.place(&next(39, Some(40))).is_err());
         assert!(marks.place(&next(40, Some(39))).is_err());
         marks.place(&next(40, Some(40))).unwrap();
@@ -453,7 +453,7 @@ fn next(tag_base: u64, runner_tag_base: Option<u64>) -> NumberedRow<'static> {
 /// are: here the checkpoint is two rows back, in a block of its own.
 fn a_later_import_continues_from_the_last_placed_rows(cipher: Cipher) {
     async fn check(session: &Session<&MemoryBackend>) {
-        let marks = session.placed_high_marks().await.unwrap();
+        let marks = session.placed_high_marks().unwrap();
         assert_eq!(
             { marks }.place(&next(46, None)),
             Err(NumberError::BaseBelowEarlierNumber {
@@ -476,7 +476,7 @@ fn a_later_import_continues_from_the_last_placed_rows(cipher: Cipher) {
     block_on(async {
         let backend = MemoryBackend::default();
         let mut session = archive(&backend, cipher, 40).await;
-        let marks = session.placed_high_marks().await.unwrap();
+        let marks = session.placed_high_marks().unwrap();
         assert!({ marks }.place(&next(39, None)).is_err());
         assert_eq!({ marks }.place(&next(40, Some(0))), Ok(()));
 

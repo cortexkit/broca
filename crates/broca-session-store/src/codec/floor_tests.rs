@@ -114,6 +114,7 @@ const MESSAGES: &[MessageCoverage] = &[
         (33, "retention_policy", V1),
         (34, "released_at_ms", V1),
         (38, "harness_freeze", V17),
+        (39, "native_run", SEALED_IMPORT_FEATURE),
     ]),
     message::<Plan>(&[(13, "notes", V1)]),
     message::<crate::fold::operations::Run>(&[(36, "removals", V12)]),
@@ -125,6 +126,7 @@ const MESSAGES: &[MessageCoverage] = &[
     message::<crate::fold::conversation::Conversation>(&[
         (17, "persistent_notes", V8),
         (18, "latest_deadline", V8),
+        (19, "high_marks", SEALED_IMPORT_FEATURE),
     ]),
 ];
 
@@ -260,12 +262,6 @@ pub(crate) fn check_message<T: Message + 'static>() {
 }
 
 fn check_floor(floor: &str) {
-    // The store opens an archive, but can't yet read every form one may hold, so the build
-    // doesn't advertise the feature.
-    if floor == SEALED_IMPORT_FEATURE {
-        assert!(!KNOWN_FEATURES.contains(&floor));
-        return;
-    }
     assert!(
         KNOWN_FEATURES.contains(&floor),
         "codec coverage names an unknown floor: {floor}",
@@ -344,6 +340,13 @@ fn logical_service_tier_floor_is_reader_only() {
     assert_eq!(V15, "record-fields/v15");
     check_floor(V15);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V15));
+}
+
+#[test]
+fn sealed_import_floor_is_not_raised_on_open() {
+    assert_eq!(SEALED_IMPORT_FEATURE, "sealed-import/v1");
+    check_floor(SEALED_IMPORT_FEATURE);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&SEALED_IMPORT_FEATURE));
 }
 
 #[test]

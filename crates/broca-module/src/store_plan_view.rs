@@ -4,8 +4,9 @@
 use broca_protocol::BindIdentity;
 use broca_session_loop::parts::Parts;
 use broca_session_store::backend::SessionBackend;
-use broca_session_store::record::Record;
-use broca_session_store::session::Session;
+use broca_session_store::idindex::IdKind;
+use broca_session_store::record::{Record, RunStart};
+use broca_session_store::session::{Session, SessionError};
 use broca_wire::plan_view::*;
 
 use crate::serve::ServeError;
@@ -208,12 +209,27 @@ async fn times<B: SessionBackend>(
     session: &Session<B>,
     generation: u64,
 ) -> Result<(Option<u64>, Option<PlanViewStep>), Error> {
+    let failed = |error| crate::store_read::read_failed(&session.head().triple, None, error);
+    // Generation 0 is the plan the session began with; no record applies it.
+    let applied_in = match generation {
+        0 => None,
+        _ => applied_in(session, generation).await.map_err(failed)?,
+    };
+    // Only what was written since the plan was applied describes it, and of that only the newest
+    // dated request, so the ledger is read back to that request's step, and at most to the start
+    // of the run that applied the plan.
+    let by_index = generation == 0 || applied_in.is_some();
     let mut application = false;
     let mut chosen = None;
     let records = session
-        .ledger_tail_until(|record| {
+        .ledger_tail_until_at(|seq, record| {
+            if applied_in.as_ref().is_some_and(|(at, _)| seq <= *at) {
+                return true;
+            }
             match record {
-                Record::RefreshApplied(applied) if applied.generation == generation => {
+                Record::RefreshApplied(applied)
+                    if !by_index && applied.generation == generation =>
+                {
                     application = true;
                 }
                 Record::Attempt(attempt) if chosen.is_none() && dated(attempt) => {
@@ -221,7 +237,7 @@ async fn times<B: SessionBackend>(
                 }
                 Record::RunStart(_) if application => return true,
                 Record::StepStart(start)
-                    if generation == 0
+                    if by_index
                         && chosen.as_ref().is_some_and(|(run, step)| {
                             run == &start.run_id && *step == start.step_id
                         }) =>
@@ -233,8 +249,10 @@ async fn times<B: SessionBackend>(
             false
         })
         .await
-        .map_err(|error| crate::store_read::read_failed(&session.head().triple, None, error))?;
-    let applied_at_ms = if generation == 0 {
+        .map_err(failed)?;
+    let applied_at_ms = if let Some((_, start)) = &applied_in {
+        start.ts_ms
+    } else if generation == 0 {
         session
             .operations
             .owner
@@ -323,6 +341,26 @@ async fn times<B: SessionBackend>(
     ))
 }
 
+/// The start of the run that applied the plan of `generation`, with its seq, found through the id
+/// index. `None` when the index names no record of the application or no run start stands before
+/// it: the caller then looks for both in the ledger itself.
+async fn applied_in<B: SessionBackend>(
+    session: &Session<B>,
+    generation: u64,
+) -> Result<Option<(u64, RunStart)>, SessionError> {
+    let applied = session
+        .find_id(IdKind::AppliedGeneration, &generation.to_string())
+        .await?
+        .into_iter()
+        .rfind(|(_, record)| {
+            matches!(record, Record::RefreshApplied(applied) if applied.generation == generation)
+        });
+    let Some((seq, _)) = applied else {
+        return Ok(None);
+    };
+    session.run_start_before(seq).await
+}
+
 fn dated(attempt: &broca_session_store::record::Attempt) -> bool {
     attempt.sent_at_ms.is_some()
         && !attempt
@@ -338,3 +376,6 @@ fn damaged(message: String) -> Error {
     )
     .into()
 }
+
+#[cfg(test)]
+mod times_tests;

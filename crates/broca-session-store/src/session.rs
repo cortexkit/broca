@@ -77,6 +77,8 @@ pub enum SessionError {
     Index(crate::idindex::IndexError),
     /// A revert was refused; nothing was written.
     RevertRefused(revert::RevertRefusal),
+    /// A cut of an archive's last imports was refused; nothing was written.
+    CutRefused(archive_cut::CutRefusal),
     /// A medium's bytes couldn't be stored or read back.
     Media(media::MediaError),
     /// The open log holds debris, or a recovery a crash interrupted: run
@@ -1693,6 +1695,8 @@ mod recover;
 pub use recover::{Recovered, Recovery, REMOVED_KEEP_MS};
 mod revert;
 pub use revert::{RevertRefusal, Reverted};
+mod archive_cut;
+pub use archive_cut::CutRefusal;
 mod seal;
 pub use seal::{Carry, Sealed, GRACE_MS};
 mod collect;

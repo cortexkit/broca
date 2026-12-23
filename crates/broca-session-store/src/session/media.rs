@@ -573,6 +573,67 @@ pub(super) fn check_input_media(
 }
 
 impl<B: SessionBackend> Session<B> {
+    /// The first medium of `records`, an import's, whose bytes neither `media` brings, for any
+    /// of its messages, nor the open log names: the position of its record, and its digest.
+    /// Sealed messages aren't asked: only they themselves say which media they hold.
+    pub(super) fn medium_without_bytes(
+        &self,
+        records: &[Record],
+        media: &[super::NewInputMedia],
+    ) -> Result<Option<(usize, String)>, SessionError> {
+        let mut brought = std::collections::HashSet::new();
+        for new in media {
+            brought.insert(new_input_medium(records, new)?.sha256.as_str());
+        }
+        for (at, record) in records.iter().enumerate() {
+            let Record::Input(input) = record else {
+                continue;
+            };
+            for (_, _, medium) in message_media(&input.message) {
+                let digest = medium.sha256.as_str();
+                if !brought.contains(digest) && !self.window.media.contains_key(digest) {
+                    return Ok(Some((at, digest.to_owned())));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Points each medium of `records` that came without its bytes at the object that holds them,
+    /// stored for another message of the import or for one in the open log. A read of a message
+    /// finds its media only through what the message's own record says.
+    pub(super) fn point_at_stored_media(&self, records: &mut [Record]) {
+        let mut held: HashMap<String, MediaObject> = HashMap::new();
+        for (digest, object) in records.iter().flat_map(stored_media) {
+            held.entry(digest).or_insert(object);
+        }
+        for record in records {
+            let Record::Input(input) = record else {
+                continue;
+            };
+            let named = message_media(&input.message);
+            let missing: Vec<InputMedia> = named
+                .into_iter()
+                .filter(|(block, part, _)| {
+                    let stored = |at: &InputMedia| (at.block, at.part) == (*block, *part);
+                    !input.media.iter().any(stored)
+                })
+                .filter_map(|(block, part, medium)| {
+                    let digest = &medium.sha256;
+                    let object = self.window.media.get(digest).or_else(|| held.get(digest))?;
+                    Some(InputMedia {
+                        block,
+                        part,
+                        log: object.log,
+                        generation: object.generation,
+                        seq: object.seq,
+                    })
+                })
+                .collect();
+            input.media.extend(missing);
+        }
+    }
+
     /// This session's media objects, read over `backend`, a handle on the same storage that only
     /// reads.
     pub fn media_objects<R: SessionBackend>(&self, backend: R) -> MediaObjects<R> {

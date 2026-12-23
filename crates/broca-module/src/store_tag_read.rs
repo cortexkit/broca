@@ -112,9 +112,14 @@ async fn intent_of<B: SessionBackend>(
         .ok_or_else(|| refused(UNKNOWN_CALL, format!("no call has key {call_key}")))
 }
 
+/// How many seqs before a call's intent are read first for its batch's start and its step's. Both
+/// are normally among them, however long the call's run is.
+const REQUEST_SEQS: u64 = 64;
+
 /// The part numbers the request that produced `intent`'s call showed, and the id of the
-/// assistant message its answer made. Reads the records of the call's run up to the intent: the
-/// call's batch start recorded the numbers, and names the step whose start names the message.
+/// assistant message its answer made. Reads back from the intent, never past the start of the
+/// call's run: the call's batch start recorded the numbers, and names the step whose start names
+/// the message.
 async fn request_of<B: SessionBackend>(
     session: &Session<B>,
     intent_seq: u64,
@@ -129,12 +134,27 @@ async fn request_of<B: SessionBackend>(
         .into_iter()
         .find_map(|(seq, record)| matches!(record, Record::RunStart(_)).then_some(seq))
         .ok_or_else(|| damaged(format!("run {} has no start", intent.run_id)))?;
-    let records = session
-        .records_between(run_start, intent_seq)
-        .await
-        .map_err(|error| {
-            crate::store_read::read_failed(&session.head().triple, Some(&intent.run_id), error)
-        })?;
+    let mut span = REQUEST_SEQS;
+    loop {
+        let first = intent_seq.saturating_sub(span).max(run_start);
+        let records = session
+            .records_between(first, intent_seq)
+            .await
+            .map_err(|error| {
+                crate::store_read::read_failed(&session.head().triple, Some(&intent.run_id), error)
+            })?;
+        match request_in(records, intent) {
+            Err(_) if first > run_start => span = span.saturating_mul(8),
+            found => return found,
+        }
+    }
+}
+
+/// [`request_of`] from `records`, which end with the intent.
+fn request_in(
+    records: Vec<(u64, Record)>,
+    intent: &ToolIntent,
+) -> Result<(Vec<TagRange>, String), ServeError> {
     let mut records = records.into_iter().rev().map(|(_, record)| record);
     let batch = records
         .by_ref()
@@ -246,3 +266,6 @@ fn damaged(message: impl std::fmt::Display) -> ServeError {
         Some(broca_protocol::ErrorClass::Permanent),
     )
 }
+
+#[cfg(test)]
+mod request_tests;

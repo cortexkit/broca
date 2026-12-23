@@ -1522,6 +1522,7 @@ mod operations {
         activity_watermark_ms,
         undelivered,
         harness_freeze,
+        native_run,
     } runtime {
         pending_refusal_time,
     });

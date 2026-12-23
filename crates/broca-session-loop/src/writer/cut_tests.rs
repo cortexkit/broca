@@ -172,3 +172,77 @@ fn a_runs_cut_records_read_no_storage() {
         assert_eq!((backend.object_reads(), backend.log_reads()), before);
     });
 }
+
+/// The session holds a bounded number of these records. Past the bound it offers none, rather
+/// than ones that lack the newest: a run then finds them by walking the ledger, and the next
+/// model attempt starts a new tail.
+#[test]
+fn a_full_cut_tail_is_given_up_for_the_walk_until_the_next_attempt() {
+    futures::executor::block_on(async {
+        let backend = MemoryBackend::default();
+        let mut session = Session::create(&backend, addr(), triple(), &deployment(), false)
+            .await
+            .unwrap();
+        let long = Long {
+            window: 10_000,
+            ..Long::new(60)
+        };
+        write_long(&mut session, &long, |_| {}).await.unwrap();
+        let written = session.open_log_records().await.unwrap();
+        let last = |matches: fn(&Record) -> bool| {
+            let found = written.iter().rev().find(|(_, record)| matches(record));
+            found.unwrap().1.clone()
+        };
+        let start = last(|record| matches!(record, Record::RunStart(_)));
+        let attempt = last(is_floor_anchor);
+        let end = last(|record| matches!(record, Record::RunEnd(_)));
+        // A run that ends before its first request, or after one when `sends`.
+        let run = |at: usize, sends: bool| {
+            let mut records = vec![start.clone()];
+            records.extend(sends.then(|| attempt.clone()));
+            records.push(end.clone());
+            for record in &mut records {
+                let run_id = format!("short-{at}");
+                match record {
+                    Record::RunStart(start) => {
+                        start.run_id = run_id;
+                        // On older renderers the walk ends at the run before the latest.
+                        start.renderer_version = 4;
+                    }
+                    Record::Attempt(attempt) => attempt.run_id = run_id,
+                    Record::RunEnd(end) => end.run_id = run_id,
+                    _ => {}
+                }
+            }
+            records
+        };
+
+        assert!(compare(&session, "as written").await, "held at first");
+        let mut runs = 0;
+        while session.cut_tail().is_some() {
+            assert!(runs < 1_000, "the held records are bounded");
+            session.append(&run(runs, false), true).await.unwrap();
+            runs += 1;
+            compare(&session, &format!("after {runs} runs without an attempt")).await;
+        }
+        assert!(runs > 100, "given up after {runs} runs");
+        // Given up, it stays so while more boundaries come.
+        session.append(&run(runs, false), true).await.unwrap();
+        runs += 1;
+        assert!(!compare(&session, "past the bound").await, "none is held");
+        let found = Writer::cut_records(&session).await.unwrap();
+        let starts = found
+            .iter()
+            .filter(|record| matches!(record, Record::RunStart(_)))
+            .count();
+        assert_eq!(starts, runs, "the walk finds every run since the attempt");
+        assert!(is_floor_anchor(&found[0]));
+
+        session.append(&run(runs, true), true).await.unwrap();
+        assert!(compare(&session, "after a new attempt").await, "held again");
+        assert_eq!(session.cut_tail().unwrap().len(), 1);
+        session.append(&run(runs + 1, false), true).await.unwrap();
+        assert!(compare(&session, "and a run after it").await);
+        assert_eq!(session.cut_tail().unwrap().len(), 2);
+    });
+}

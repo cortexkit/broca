@@ -18,6 +18,8 @@ use super::super::StoreActor;
 mod beside;
 #[path = "apply_view_reads/broad.rs"]
 mod broad;
+#[path = "apply_view_reads/handed_over.rs"]
+mod handed_over;
 #[path = "apply_view_reads/long_chat.rs"]
 mod long_chat;
 #[path = "apply_view_reads/rebuilt.rs"]

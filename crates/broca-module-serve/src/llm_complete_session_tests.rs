@@ -145,7 +145,7 @@ async fn llm_complete_runs_one_tool_free_run_through_the_session_runtime() {
     // them go before the rig closes, or Windows refuses to remove the folder they are in.
     drop(complete);
     rig.close().await;
-    std::fs::remove_dir_all(root).unwrap();
+    broca_test_support::remove_rig_dir(root);
 }
 
 #[tokio::test]
@@ -219,7 +219,7 @@ async fn completion_after_partial_stream(retry_refused: bool) -> serde_json::Val
     assert_eq!(http.requests.lock().unwrap().len(), 2, "replay sends nothing");
     drop(complete);
     rig.close().await;
-    std::fs::remove_dir_all(root).unwrap();
+    broca_test_support::remove_rig_dir(root);
     serde_json::from_slice(&body).unwrap()
 }
 
@@ -297,7 +297,7 @@ async fn llm_complete_reports_no_spend_only_after_withdrawing_a_restart_queued_s
     );
     drop(complete);
     reopened.close().await;
-    std::fs::remove_dir_all(root).unwrap();
+    broca_test_support::remove_rig_dir(root);
 }
 
 /// A restarted broca whose deployment key hasn't loaded yet: until the vault answers, a session
@@ -431,7 +431,7 @@ async fn llm_complete_repeated_before_the_key_loads_still_gets_its_runs_answer()
     assert_eq!(sent(), 2, "the cut request and its one resend");
     drop(complete);
     second.close().await;
-    std::fs::remove_dir_all(root).unwrap();
+    broca_test_support::remove_rig_dir(root);
 }
 
 /// A person approved a held completion, and broca restarted before it ran. The start dispatches
@@ -582,7 +582,7 @@ async fn llm_complete_approved_before_a_restart_runs_once_the_key_loads() {
     assert_eq!(http.requests.lock().unwrap().len(), 1);
     drop((tools, held, records));
     restarted.close().await;
-    std::fs::remove_dir_all(root).unwrap();
+    broca_test_support::remove_rig_dir(root);
 }
 
 /// A completion's run asks routing for its account with the select's decision, so the account it
@@ -751,5 +751,5 @@ async fn llm_complete_asks_routing_for_the_account_its_decision_priced() {
     router.abort();
     let _ = router.await;
     drop(daemon);
-    std::fs::remove_dir_all(root).unwrap();
+    broca_test_support::remove_rig_dir(root);
 }

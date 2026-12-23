@@ -3,7 +3,7 @@
 use broca_protocol::tags::compaction::{numbered_parts, numbered_parts_of, NumberingKind};
 use broca_protocol::tags::{number_kinds, part_kind};
 
-use crate::fold::conversation::{BlockKind, Conversation, WindowMessage};
+use crate::fold::conversation::{BlockKind, Conversation, HighMarks, WindowMessage};
 use crate::fold::operations::Operations;
 use crate::record::{EntryFacts, Notice, Placement, Record};
 use crate::session::highest_after;
@@ -120,6 +120,21 @@ fn highest_shown(conversation: &Conversation, facts: &EntryFacts) -> u64 {
         .runner_tag_base
         .map_or(0, |base| base.saturating_add(own.max(runner)));
     highest_after(facts, || own).max(runner)
+}
+
+/// How far the part numbers of an archive have come once `conversation` holds `facts`, which it
+/// has just folded, when they had come to `marks` before.
+pub(crate) fn marks_after(
+    conversation: &Conversation,
+    marks: HighMarks,
+    facts: &EntryFacts,
+) -> HighMarks {
+    marks.after(facts, || match conversation.open_tool_turn() {
+        Some(message) if facts.ordinal == conversation.placed + 1 => numbered_parts(message),
+        _ => conversation
+            .window_message(facts.ordinal)
+            .map_or(0, window_numbered_parts),
+    })
 }
 
 /// Folds `record`, which `conversation` has just folded, into the highest part number an archive

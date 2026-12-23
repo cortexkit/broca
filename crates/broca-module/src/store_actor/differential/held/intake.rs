@@ -1053,14 +1053,23 @@ async fn new_storage_ended_run_does_not_deliver_into_later_run(cipher: Cipher) {
         .await
         .unwrap();
     let request = crate::store_reads::StoreReadRequest::HeldCalls { call_keys: keys };
-    let Some(crate::store_reads::StoreReadReply::HeldCalls(Ok(held))) = runtime
-        .read_own(Some(&side.registry), &side.key, &request)
-        .await
-        .unwrap()
-    else {
-        panic!("the earlier held call can be read at the actor's position");
+    let read = async || {
+        let Some(crate::store_reads::StoreReadReply::HeldCalls(Ok(held))) = runtime
+            .read_own(Some(&side.registry), &side.key, &request)
+            .await
+            .unwrap()
+        else {
+            panic!("the earlier held call can be read at the actor's position");
+        };
+        format!("{held:?}")
     };
-    assert_eq!(format!("{held:?}"), format!("{expected:?}"));
+    assert_eq!(read().await, format!("{expected:?}"));
+    // The run waits for its call and writes nothing, so asking again reads nothing again.
+    #[cfg(feature = "test-clock")]
+    let log_reads = runtime.log_reads.load(Ordering::Relaxed);
+    assert_eq!(read().await, format!("{expected:?}"));
+    #[cfg(feature = "test-clock")]
+    assert_eq!(runtime.log_reads.load(Ordering::Relaxed), log_reads);
     assert_eq!(
         loads(),
         before,

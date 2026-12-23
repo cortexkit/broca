@@ -22,7 +22,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use broca_protocol::content::Message;
-use broca_protocol::tags::compaction::numbered_parts;
 
 use crate::backend::SessionBackend;
 use crate::directory::Pages;
@@ -31,9 +30,7 @@ use crate::idindex::{self, IdKind, IndexPages, IndexRoot};
 use crate::record::{EntryFacts, Record, Stream};
 use crate::segment::SegmentLayout;
 
-use super::import::numbers::{
-    numbered_part, part_numbers, runner_checkpoint, HighMarks, NumberedPart, NumberedRow,
-};
+use super::import::numbers::{numbered_part, runner_checkpoint, HighMarks, NumberedPart};
 use super::{EnrollmentOverlay, Session, SessionError};
 
 mod range;
@@ -55,6 +52,13 @@ pub struct StoredEntry {
     pub state: EntryState,
     /// An assistant message still waiting for its tool results, at its reserved ordinal.
     pub open: bool,
+}
+
+/// How far the part numbers have come by the end of `conversation`, an archive's.
+pub(super) fn kept_marks(conversation: &Conversation) -> Result<HighMarks, SessionError> {
+    conversation.high_marks.ok_or_else(|| {
+        SessionError::Fold("the session doesn't keep how far its part numbers have come".into())
+    })
 }
 
 /// A decimal number as an id writes it: no sign, no leading zero, no overflow.
@@ -363,7 +367,7 @@ impl<B: SessionBackend> Session<B> {
     /// The layout of sealed segment `object`: its header and index, read by ranges (the leading
     /// bytes, the footer, then the index), never its blocks. Kept while the session is open, so
     /// later reads of the segment fetch only their blocks. `None` when no such object is stored.
-    async fn sealed_layout(
+    pub(super) async fn sealed_layout(
         &self,
         object: &str,
         key: &crate::frame::FrameKey,
@@ -397,7 +401,7 @@ impl<B: SessionBackend> Session<B> {
 
     /// The records of block `position` of sealed segment `object`, whose layout is `layout`:
     /// fetches that block's bytes alone.
-    async fn sealed_block(
+    pub(super) async fn sealed_block(
         &self,
         object: &str,
         layout: &SegmentLayout,
@@ -671,7 +675,7 @@ impl<B: SessionBackend> Session<B> {
         tag: u64,
         base: fn(&EntryFacts) -> Option<u64>,
     ) -> Result<Option<StoredEntry>, SessionError> {
-        let selected = self.last_entry_from(base, Some(tag), u64::MAX).await?;
+        let selected = self.last_entry_from(base, tag).await?;
         Ok(selected.filter(|entry| {
             entry
                 .state
@@ -682,51 +686,19 @@ impl<B: SessionBackend> Session<B> {
     }
 
     /// How far the part numbers of the rows already placed, sealed or open, have come: what the
-    /// first row of a later import continues from.
-    pub(super) async fn placed_high_marks(&self) -> Result<HighMarks, SessionError> {
-        let open = u64::from(self.conversation.open_entry().is_some());
-        let next = self.conversation.placed + open + 1;
-        self.high_marks_before(next).await
-    }
-
-    /// How far the part numbers of the rows before the message with ordinal `before` have come.
-    /// Reads the last of them, and the last one the runner's numbering places.
-    pub(super) async fn high_marks_before(&self, before: u64) -> Result<HighMarks, SessionError> {
-        let tag_before = self.head.start.map_or(0, |start| start.tag_before);
-        let last = before - 1;
-        let entries = self.entries(last, 1).await?;
-        let last = entries.into_iter().find(|entry| entry.ordinal == last);
-        let last = last.and_then(|entry| Some((entry.state.facts?, entry.message)));
-        let Some((facts, message)) = last else {
-            return Ok(HighMarks::before_the_first_row(tag_before));
-        };
-        let checkpointed = self
-            .last_entry_from(runner_checkpoint, None, before)
-            .await?;
-        let checkpointed = checkpointed.and_then(|entry| Some((entry.state.facts?, entry.message)));
-        let numbers = part_numbers(&facts);
-        let last = NumberedRow::new(&facts, &numbers, || numbered_parts(&message));
-        let numbers = checkpointed.as_ref().map(|(facts, _)| part_numbers(facts));
-        let checkpointed =
-            checkpointed
-                .as_ref()
-                .zip(numbers.as_ref())
-                .map(|((facts, message), numbers)| {
-                    NumberedRow::new(facts, numbers, || numbered_parts(message))
-                });
-        Ok(HighMarks::after(tag_before, &last, checkpointed.as_ref()))
+    /// first row of a later import continues from. Only an archive keeps it.
+    pub(super) fn placed_high_marks(&self) -> Result<HighMarks, SessionError> {
+        kept_marks(&self.conversation)
     }
 
     /// The last entry whose numbering base, as `base` reads it from the entry's facts, is below
-    /// `tag`, or the last one with a base at all when `tag` is `None` (see
-    /// [`Self::tagged_entry`]). Only entries before the ordinal `before`, at least 1, count.
+    /// `tag` (see [`Self::tagged_entry`]).
     async fn last_entry_from(
         &self,
         base: fn(&EntryFacts) -> Option<u64>,
-        tag: Option<u64>,
-        before: u64,
+        tag: u64,
     ) -> Result<Option<StoredEntry>, SessionError> {
-        let is_below = |base: u64| tag.is_none_or(|tag| base < tag);
+        let is_below = |base: u64| base < tag;
         let below = |entry: &StoredEntry| {
             entry
                 .state
@@ -743,12 +715,12 @@ impl<B: SessionBackend> Session<B> {
                 state: state.clone(),
                 open: true,
             };
-            if ordinal < before && below(&held) {
+            if below(&held) {
                 return Ok(Some(held));
             }
         }
         let window = self.conversation.window_start();
-        for ordinal in (window..=self.conversation.placed.min(before - 1)).rev() {
+        for ordinal in (window..=self.conversation.placed).rev() {
             let base = self
                 .conversation
                 .window_entry(ordinal)
@@ -759,13 +731,12 @@ impl<B: SessionBackend> Session<B> {
             }
         }
         let mut memo = self.take_pages();
-        let sealed = window.min(before);
         let searched = SealedRange::folded(self)
             .search_numbering(
                 tag,
                 |entry| entry.state.facts.as_ref().and_then(|facts| base(facts)),
                 &mut memo,
-                sealed,
+                window,
             )
             .await;
         self.keep_pages(memo);

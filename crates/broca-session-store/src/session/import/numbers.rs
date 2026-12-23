@@ -11,8 +11,8 @@
 //!
 //! The runner has a numbering of its own (`EntryFacts::runner_tag_base`), which a row may leave
 //! out. Both numberings are searched for the last row that starts below a number, so both must
-//! only ever grow with the message ordinals. [`HighMarks`] holds a new row to that. Everything
-//! here is pure: the callers read the rows.
+//! only ever grow with the message ordinals. [`HighMarks`] holds a new row to that. The
+//! conversation keeps the marks as it folds the rows, so no import reads an earlier row.
 //!
 //! What one row's list may look like is checked where the display's raw JSON is read, before any
 //! of this: the list has an item for every stored block, its numbers are positive and strictly
@@ -23,6 +23,7 @@ use std::fmt;
 
 use serde::Deserialize;
 
+pub(in crate::session) use crate::fold::conversation::HighMarks;
 use crate::record::EntryFacts;
 
 /// The numbers a row stores.
@@ -279,49 +280,36 @@ impl fmt::Display for NumberError {
 
 impl std::error::Error for NumberError {}
 
-/// How far both numberings have come: what the next row is held to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::session) struct HighMarks {
-    /// The highest number given so far, in the numbering `tag_base` checkpoints.
-    number: u64,
-    /// The lowest runner checkpoint the next row may have: the last row's that has one, or the
-    /// highest number that row or an earlier one lists.
-    runner: u64,
-}
-
 impl HighMarks {
     /// The marks before the first row of an archive whose earlier messages took numbers up to
     /// `tag_before`. That number is not one of the runner's, so the runner's numbering starts
     /// anywhere.
-    pub fn before_the_first_row(tag_before: u64) -> Self {
+    pub(in crate::session) fn before_the_first_row(tag_before: u64) -> Self {
         Self {
             number: tag_before,
             runner: 0,
         }
     }
 
-    /// The marks after the rows already placed, for a later import to continue from: `last` is
-    /// the last row, and `last_checkpointed` the last one with a runner checkpoint, if any has
-    /// one. No other row needs reading, because each row passed [`Self::place`]: the last one's
-    /// numbers are at or above all before them, and the last checkpoint is at or above every
-    /// number listed before it. A placed row's count can't overflow; if one did, no number
-    /// would be left for a later row.
-    pub fn after(
-        tag_before: u64,
-        last: &NumberedRow<'_>,
-        last_checkpointed: Option<&NumberedRow<'_>>,
-    ) -> Self {
+    /// The marks once the row with `facts` is placed, which may be one no import checked. `counted`
+    /// counts its numbered parts, and is asked only when the row lists no numbers.
+    pub(crate) fn after(self, facts: &EntryFacts, counted: impl FnOnce() -> u64) -> Self {
+        let numbers = part_numbers(facts);
+        self.after_row(&NumberedRow::new(facts, &numbers, counted))
+    }
+
+    /// The marks after `row`, whether or not it kept to them. A placed row's count can't
+    /// overflow; if one did, no number would be left for a later row.
+    fn after_row(self, row: &NumberedRow<'_>) -> Self {
         Self {
-            number: last.high().unwrap_or(u64::MAX).max(tag_before),
-            runner: last_checkpointed
-                .and_then(NumberedRow::runner_high)
-                .unwrap_or(0),
+            number: self.number.max(row.high().unwrap_or(u64::MAX)),
+            runner: self.runner.max(row.runner_high().unwrap_or(0)),
         }
     }
 
     /// Checks that `row` may follow the rows so far, and moves the marks past it. A refused row
     /// leaves them as they were.
-    pub fn place(&mut self, row: &NumberedRow<'_>) -> Result<(), NumberError> {
+    pub(in crate::session) fn place(&mut self, row: &NumberedRow<'_>) -> Result<(), NumberError> {
         let ordinal = row.ordinal;
         if row.tag_base < self.number {
             return Err(NumberError::BaseBelowEarlierNumber {
@@ -354,10 +342,8 @@ impl HighMarks {
                 highest: self.runner,
             });
         }
-        *self = Self {
-            number: row.high()?,
-            runner: row.runner_high().unwrap_or(self.runner),
-        };
+        row.high()?;
+        *self = self.after_row(row);
         Ok(())
     }
 }
