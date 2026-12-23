@@ -24,13 +24,16 @@ pub mod live;
 pub mod merge;
 pub mod routing;
 pub mod runtime;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_model_list;
 
 #[cfg(test)]
 pub(crate) use runtime::test_catalog_lock;
 pub use runtime::{
     catalog, global_catalog_cache, install_global_catalog_cache, CatalogCache, CatalogHealth,
     CatalogRefreshError, CatalogSnapshot, CatalogSource, CatalogUnavailable,
-    FusiformCatalogResponse, InstallStep, ModelBatchRow, FUSIFORM_FACT_PREFIXES,
+    FusiformCatalogResponse, InstallStep, ModelBatchRow, PackedCatalogResponse,
+    FUSIFORM_FACT_PREFIXES,
 };
 
 use std::collections::BTreeMap;

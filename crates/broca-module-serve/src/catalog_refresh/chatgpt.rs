@@ -1,14 +1,11 @@
 use std::collections::BTreeMap;
 
 use broca_catalog::runtime::AuthMethodContextLimits;
-use broca_catalog::FusiformCatalogResponse;
+use broca_catalog::PackedCatalogResponse;
 use broca_protocol::AuthMethod;
 use tokio::time::Instant;
 
-use super::{
-    decode_tool_body, reply_code, unwrap_tool_response, CatalogPoller, PollError, PollRouteHandle,
-    ReadError, RefreshKey, FUSIFORM_CATALOG_TOOL,
-};
+use super::{read_reply, CatalogPoller, PollError, PollRouteHandle, ReadError, RefreshKey};
 
 const PROVIDER: &str = "openai";
 const CONTEXT_FACT: &str = "limit.context";
@@ -22,7 +19,7 @@ impl CatalogPoller {
     pub(super) async fn read_chatgpt_context_limits(
         &self,
         handle: &mut PollRouteHandle,
-        ordinary: &FusiformCatalogResponse,
+        ordinary: &PackedCatalogResponse,
         key: Option<&RefreshKey>,
         deadline: Instant,
     ) -> Result<AuthMethodContextLimits, ReadError> {
@@ -48,14 +45,16 @@ impl CatalogPoller {
                 deadline,
             )
             .await
-            .and_then(|raw| {
-                let (body, is_error) = unwrap_tool_response(raw, FUSIFORM_CATALOG_TOOL)?;
-                if reply_code(&body) == Some("no_coverage")
-                    && (!verified || key.is_some_and(|key| key.matches(body["trust_id"].as_str())))
-                {
-                    return Ok(None);
-                }
-                decode_tool_body(body, is_error).map(Some)
+            .and_then(|reply| {
+                read_reply(&reply, |body| {
+                    let trust_id = body.string("trust_id");
+                    if body.string("code").as_deref() == Some("no_coverage")
+                        && (!verified || key.is_some_and(|key| key.matches(trust_id.as_deref())))
+                    {
+                        return Ok(None);
+                    }
+                    body.into_page().map(Some)
+                })
             });
         let page = match result {
             Ok(Some(page)) => page,
@@ -111,6 +110,7 @@ impl CatalogPoller {
                 ))
                 .into());
             };
+            let facts = facts.read();
             if let Some(value) = facts.get(CONTEXT_FACT).filter(|value| !value.is_null()) {
                 let limit = value.as_u64().ok_or_else(|| {
                     PollError::Protocol(format!(

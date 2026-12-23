@@ -1042,7 +1042,10 @@ impl SubcConnection {
     ) -> ConnResult<serde_json::Value> {
         let body =
             Self::raw_tool_call_body(name, args_jcs, tool_call_id, preset, call_key, None, None)?;
-        self.send_tool_call_body(route, deadline, name, body).await
+        let reply = self
+            .send_tool_call_body(route, deadline, name, body)
+            .await?;
+        decode_tool_result(&reply)
     }
 
     /// Send ONE unary request on `route_channel` with caller-encoded JSON bytes and await the
@@ -2502,7 +2505,10 @@ impl SubcConnection {
             output_refs: None,
         })
         .map_err(|e| ConnError::Transport(e.to_string()))?;
-        self.send_tool_call_body(route, deadline, name, body).await
+        let reply = self
+            .send_tool_call_body(route, deadline, name, body)
+            .await?;
+        decode_tool_result(&reply)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2581,17 +2587,10 @@ impl SubcConnection {
                 accepted: false,
                 settled: false,
             });
-        self.receive_tool_call_yieldable(
-            runtime,
-            route,
-            corr,
-            &mut rx,
-            wait,
-            Some(signals),
-            yielding,
-        )
-        .await
-        .map_err(ApprovedCallError::AfterPush)
+        self.receive_tool_call_body(runtime, route, corr, &mut rx, wait, Some(signals), yielding)
+            .await
+            .and_then(|reply| decode_tool_result(&reply))
+            .map_err(ApprovedCallError::AfterPush)
     }
 
     fn raw_tool_call_body(
@@ -2640,7 +2639,7 @@ impl SubcConnection {
         deadline: Duration,
         operation: &str,
         body: Vec<u8>,
-    ) -> ConnResult<serde_json::Value> {
+    ) -> ConnResult<Vec<u8>> {
         let corr = self.next_corr();
         let (runtime, _registration, mut rx) =
             self.register_route(route, (route.channel, route.epoch, corr))?;
@@ -2656,25 +2655,12 @@ impl SubcConnection {
         self.send(&runtime, frame).await?;
         let wait = ToolReplyWait::enqueued(deadline, false, route.call_keepalive);
         log_tool_dispatch(route.channel, corr, operation);
-        self.receive_tool_call(runtime, route, corr, &mut rx, wait, None)
-            .await
-    }
-
-    async fn receive_tool_call(
-        &self,
-        runtime: Arc<ConnectionRuntime>,
-        route: &RouteHandle,
-        corr: u64,
-        rx: &mut mpsc::UnboundedReceiver<Frame>,
-        wait: ToolReplyWait,
-        signals: Option<&broca_core::tool_plane::DispatchSignals>,
-    ) -> ConnResult<serde_json::Value> {
-        self.receive_tool_call_yieldable(runtime, route, corr, rx, wait, signals, None)
+        self.receive_tool_call_body(runtime, route, corr, &mut rx, wait, None, None)
             .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn receive_tool_call_yieldable(
+    async fn receive_tool_call_body(
         &self,
         runtime: Arc<ConnectionRuntime>,
         route: &RouteHandle,
@@ -2683,7 +2669,7 @@ impl SubcConnection {
         wait: ToolReplyWait,
         signals: Option<&broca_core::tool_plane::DispatchSignals>,
         mut yielding: Option<YieldWatch<'_>>,
-    ) -> ConnResult<serde_json::Value> {
+    ) -> ConnResult<Vec<u8>> {
         // Arm abandonment only after enqueue. A request canceled while reserving
         // writer capacity has no provider work to cancel.
         let mut abandon = CancelOnAbandon::arm(&runtime, route, corr);
@@ -2719,8 +2705,7 @@ impl SubcConnection {
         }
         let terminal = terminal?;
         match terminal.header.ty {
-            FrameType::Response => serde_json::from_slice::<serde_json::Value>(&terminal.body)
-                .map_err(|error| ConnError::Protocol(format!("decode tool result: {error}"))),
+            FrameType::Response => Ok(terminal.body),
             FrameType::Error => Err(ConnError::Rejected(decode_error_body(&terminal.body))),
             ty => Err(ConnError::Protocol(format!(
                 "unexpected tool-call frame {ty:?}"
@@ -4921,6 +4906,7 @@ mod late_open;
 mod probe;
 mod renamed;
 mod subscribe_terminal;
+mod tool_call_body;
 pub(crate) mod yield_log;
 pub use catalog_history::catalog_entry_is_present;
 pub(crate) use catalog_watch::CatalogGeneration;
@@ -4928,6 +4914,7 @@ use late_open::{retry_late_goodbye, OpenReply};
 use probe::{channel_zero_probe_blocker, request_liveness_probe};
 use renamed::{renamed_target, Renamed};
 pub use subscribe_terminal::SubscribeEvent;
+use tool_call_body::decode_tool_result;
 
 /// The far end of an in-process connection with no socket, for tests OUTSIDE this module that
 /// need the real request/terminal path (framing, pending waiters, reply deadlines) behind a

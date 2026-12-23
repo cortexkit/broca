@@ -1168,9 +1168,10 @@ mod saved_result {
         assert_eq!(empty.acks.load(Ordering::SeqCst), 0);
         assert_not_plaintext(&frozen.root);
         let events = logs.events();
-        assert!(events
-            .iter()
-            .any(|event| event.message().contains("another_event_was_saved")));
+        assert!(events.iter().any(|event| event
+            .fields
+            .values()
+            .any(|value| value.contains("another_event_was_saved"))));
         assert!(events
             .iter()
             .all(|event| event.fields.values().all(|value| !value.contains(SENTINEL))));
