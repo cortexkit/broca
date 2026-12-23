@@ -663,3 +663,103 @@ async fn a_chat_with_nothing_sealed_is_read_as_one_wherever_it_begins() {
     })
     .await;
 }
+
+/// A chat of which only the first message is sealed is read as one with sealed history, wherever it
+/// begins. A newer view that cuts through that message again is applied to the next request. A long
+/// read from the first message goes to storage, and a template that names a part reads only the
+/// window and what the views name. The closed session is kept for reads of its sealed page.
+#[tokio::test]
+async fn a_chat_with_only_its_first_message_sealed_is_read_as_one_wherever_it_begins() {
+    chat_start::at_each_start(|| {
+        Box::pin(a_chat_with_only_its_first_message_sealed_is_read_as_one_wherever_it_begins_at())
+    })
+    .await;
+}
+
+async fn a_chat_with_only_its_first_message_sealed_is_read_as_one_wherever_it_begins_at() {
+    use crate::store_entries::WHOLE_READS;
+    use broca_core::compaction_v2::protocol::read::Role;
+    use broca_core::compaction_v2::protocol::view::{
+        Edit, EditOp, InsertAt, InsertedMessage, View,
+    };
+    let steps = vec![text_step("a4", "Third."), text_step("a5", "Fourth.")];
+    let side = pointer_session(steps).await;
+    let mids = entry_mids(&side).await;
+    // The first run applies its view and seals the message as it starts. The second one finds it
+    // sealed, and applies a view that keeps the cut and replaces the summary.
+    let summaries = ["What came before.", "It was a greeting."];
+    for (at, (run, text)) in [("r3", "third"), ("r4", "fourth")].into_iter().enumerate() {
+        let version = at as u64 + 1;
+        let through = mids[&1].clone();
+        let id = format!("summary-{version}");
+        let summary = InsertedMessage::new(id, Role::User, vec![summaries[at].into()]);
+        let insert = EditOp::Insert {
+            at: InsertAt::Before(mids[&2].clone()),
+            message: summary,
+        };
+        let edits = vec![
+            Edit::new(1, EditOp::Cut { through }),
+            Edit::new(version, insert),
+        ];
+        let view = View::seal(version, edits);
+        let applied = side
+            .compaction(Some("ck-mc"), "session.apply_view", json!({ "view": view }))
+            .await;
+        assert_eq!(applied, Ok(json!({"answer": "accepted"})), "{run}");
+
+        let call = side.provider.calls().len();
+        let plan = Some(planned("plan-1", None));
+        side.send_request(run, owned(text), plan).await;
+        side.settled(run).await;
+        side.assert_completed(run).await;
+        let shown: Vec<String> = side.sent()[call]
+            .prompt
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                broca_protocol::content::ContentBlock::Text { text } => Some(text.to_string()),
+                _ => None,
+            })
+            .collect();
+        let has = |part: &str| shown.iter().any(|text| text.contains(part));
+        assert!(has(summaries[at]), "{run}: {shown:?}");
+        assert!(!has(summaries[1 - at]), "{run}: {shown:?}");
+        assert!(has("Done.") && has(text), "{run}: {shown:?}");
+        assert!(!has("first"), "{run}: {shown:?}");
+    }
+    let runtime = side.registry.store_runtime().unwrap();
+    let stored = runtime.current_view(&side.key).await.unwrap().unwrap();
+    let window = stored.conversation.window_start();
+    assert_eq!(chat_start::ordinal(window), 2, "only one message is sealed");
+
+    // More entries than an actor reads from storage itself.
+    let request = StoreReadRequest::Entries {
+        from: chat_start::asked_ordinal(1),
+        limit: 33,
+    };
+    let actor = side.registry.open_handle(&side.key).expect("an open actor");
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let command = crate::actor::LineageCmd::StoreRead {
+        request: Box::new(request),
+        reply,
+    };
+    assert!(actor.send(command).await.is_ok());
+    assert!(matches!(
+        answer.await.unwrap(),
+        crate::store_reads::StoreReadOutcome::Stored { .. }
+    ));
+
+    // The actor closes after a minute with nothing to do.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    closed(&side).await;
+    assert_eq!(runtime.parked_pages().memory().held.entries, 1);
+
+    let (mid, part, _) = numbered_part(&side, 2).await;
+    let order = pointer_order(json!(["tool_result"]), &mid, &part);
+    WHOLE_READS.with(|reads| reads.set(0));
+    let sent = side.send_ordered("t1", untexted(), order).await;
+    assert!(matches!(sent, SendOutcome::Pending { .. }), "{sent:?}");
+    assert_eq!(WHOLE_READS.with(std::cell::Cell::get), 0);
+}

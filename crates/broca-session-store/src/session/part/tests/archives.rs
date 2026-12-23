@@ -16,6 +16,7 @@ cipher_tests!(
     a_key_on_two_calls_is_never_answered_with_one_of_them,
     calls_settled_on_their_own_message_are_a_border,
     results_whose_call_an_earlier_part_holds_are_a_border,
+    a_call_on_the_first_message_is_looked_for_there,
     a_call_lookup_costs_the_same_at_any_length,
 );
 
@@ -341,6 +342,55 @@ fn results_whose_call_an_earlier_part_holds_are_a_border(cipher: Cipher) {
         let entries = opened.entries(0, PageDirection::Forward, ALL).await;
         assert_eq!(entries.unwrap().len(), 2);
     });
+}
+
+/// A part can't end at results while another call of their message is open. The search for that
+/// message includes the session's first one, wherever its messages begin.
+fn a_call_on_the_first_message_is_looked_for_there(cipher: Cipher) {
+    for (first, tag_before) in [(1, 0), (FIRST, TAG_BEFORE)] {
+        for answered in [false, true] {
+            let backend = MemoryBackend::default();
+            block_on(async {
+                let deployment = deployment(cipher);
+                let mut session = Session::create_at_ordinal(
+                    &backend,
+                    addr(),
+                    triple(),
+                    &deployment,
+                    false,
+                    first,
+                    tag_before,
+                )
+                .await
+                .unwrap();
+                let model = broca_protocol::request::ModelHandle::new("p", "m");
+                let calls = Message::assistant_from(vec![call("a"), call("b")], model);
+                let mut results = vec![result("a", "one", None)];
+                results.extend(answered.then(|| result("b", "two", None)));
+                let records = [
+                    input("import", Placement::Imported, calls),
+                    facts(first, source_id(first), tag_before, false),
+                    input(
+                        "import",
+                        Placement::Imported,
+                        Message::new(Role::Tool, results),
+                    ),
+                    facts(first + 1, source_id(first + 1), tag_before + 2, false),
+                ];
+                append_unchecked(&mut session, &records).await;
+                seal_unchecked(&mut session).await;
+                let part = session.sealed_part().await;
+                if answered {
+                    assert_eq!(part.unwrap().unwrap().through.ordinal, first + 1);
+                } else {
+                    assert!(
+                        matches!(&part, Err(NoPartRef::CallsUnanswered { ordinal }) if *ordinal == first + 1),
+                        "from {first}: {part:?}"
+                    );
+                }
+            });
+        }
+    }
 }
 
 fn a_call_lookup_costs_the_same_at_any_length(cipher: Cipher) {

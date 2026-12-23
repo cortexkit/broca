@@ -11,6 +11,7 @@ const OWN_CRATES: &[&str] = &[
     "broca_memory_relief",
     "broca_module",
     "broca_module_serve",
+    "broca_neutral",
     "broca_owner_only",
     "broca_protocol",
     "broca_provider",

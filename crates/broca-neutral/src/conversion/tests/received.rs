@@ -204,15 +204,6 @@ fn moved(
             }
         }
         // Either list has an item for each call, if only with the call's own names.
-        for name in ["tool_calls", "tool_times"] {
-            let items = facts.get_mut(name).and_then(Value::as_array_mut);
-            for item in items.into_iter().flatten() {
-                // Nobody minted a key that isn't there.
-                if item.get("call_key").is_none() {
-                    item.as_object_mut().unwrap().remove("call_carrier");
-                }
-            }
-        }
         let calls = parts.iter().filter(|part| part["kind"] == "tool");
         let calls: Vec<_> = calls.map(|call| call["call_id"].clone()).collect();
         if !calls.is_empty() {
@@ -327,7 +318,6 @@ fn the_contracts_sample_of_facts_comes_back() {
     );
     let expected = [
         (1, "p-words".into(), LeftOutKind::Attribution),
-        (4, "p-search".into(), LeftOutKind::CallCarrier),
         (6, "p-inline".into(), LeftOutKind::Ride),
     ];
     assert_eq!(left_out, expected);
