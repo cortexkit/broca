@@ -974,7 +974,7 @@ class ArchiveShards(unittest.TestCase):
         self.assertEqual(overrides, [('ci', {
             'filter': 'package(=broca-module-serve) and binary(=llm_runner_conformance) and '
                       'test(=ck_broca_passes_the_llm_runner_conformance_suite)',
-            'slow-timeout': {'period': '60s', 'terminate-after': 10},
+            'slow-timeout': {'period': '60s', 'terminate-after': 15},
         })])
 
     def test_missing_clock_pass_refuses_shard(self):
