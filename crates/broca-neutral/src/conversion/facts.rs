@@ -242,6 +242,7 @@ pub(super) fn written_by(source: &NeutralMessage) -> Result<Option<ModelHandle>,
 /// ones and closed rows alike. `None` when nobody recorded it, for an entry that a runner wrote
 /// itself, and for an id that the contract doesn't allow.
 pub fn reply_model(message: &Message, facts: &EntryFacts) -> Option<ReplyModel> {
+    // An import takes a person's message with whatever origin its caller gave it.
     if message.role != StoredRole::Assistant {
         return None;
     }
