@@ -50,7 +50,7 @@ pub(crate) fn seal(
         invalid_package("invalid_compaction")
     };
     let entries = stored.iter().map(crate::store_entries::project);
-    let entries: Vec<Entry> = entries.collect::<Result<_, _>>().map_err(&unmade)?;
+    let entries: Vec<Entry> = entries.collect::<Result<_, _>>().map_err(unmade)?;
     let tag_floor = context.package.tag_floor.max(converted.tag_through);
     let places = &converted.places.messages;
     let model = &context.request.model;
