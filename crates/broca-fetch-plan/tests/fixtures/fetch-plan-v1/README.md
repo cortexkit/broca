@@ -766,5 +766,5 @@ requests are also pinned as JSON, JCS and SHA-256.
 | `compositions/broca-worker-optional-tool-with-text-admitted` | `ae5f5d0a9238f443ea4676e31000c9233381a4c07ee962bd941c3d51fe933fb4` |
 | `compositions/optional-tool-two-phase-admitted` | `0856d31b85000103ca214234dfedc2a935733d1e5b887b4757f618f88c492ab4` |
 | `compositions/broca-worker-optional-tool-two-phase-admitted` | `ae5f5d0a9238f443ea4676e31000c9233381a4c07ee962bd941c3d51fe933fb4` |
-| `catalog-requests/optional-tool-two-phase-text` | `2d56610d57bed3401dc053dfab6a3ee71d541b83b3c54a5efc4fa4ae3112930d` |
-| `catalog-requests/optional-tool-two-phase-broca-text` | `b8a86db83398bcd744fa3b96bc3cc33e210bbc6ccdc92d73c6ac52addca2c795` |
+| `catalog-requests/optional-tool-two-phase-text` | `9360d00372aa253161b2b352a12dd1ea10ac120f017f0ee47407184ed75b3f8c` |
+| `catalog-requests/optional-tool-two-phase-broca-text` | `46aa883ce5a941f65d7af0c1c5e43f25d0954a15228c4814da0ab43a12db3af2` |

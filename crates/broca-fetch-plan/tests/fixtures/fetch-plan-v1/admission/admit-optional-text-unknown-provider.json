@@ -1,5 +1,5 @@
 {
-  "design": "D 4.5 'Optional items'; D 10.6 'The admission reply'",
+  "design": "'Optional items'; 'The admission reply'",
   "plan": "plans/broca-head-optional-text.json",
   "composition": "compositions/broca-head-optional-text.json",
   "fetches": [
@@ -18,7 +18,7 @@
       }
     ]
   },
-  "settled": "BROCA, room #881",
+  "settled": "the runner contract",
   "runner_declaration": {
     "hooks": false,
     "compaction": false

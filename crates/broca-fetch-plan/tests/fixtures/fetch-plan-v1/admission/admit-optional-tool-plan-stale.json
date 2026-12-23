@@ -7,7 +7,7 @@
       "phase": "tools",
       "budget_ms": 5000,
       "answer": {
-        "composition_digest": "cdf0ce9ad9c935be2dcc7cf59952388bf8622d94462b5d11826f140ab221c8a3",
+        "composition_digest": "dcaa55d3339b3317212be7c4d17d28910f2948ded66e506ae829df6dda5813c9",
         "tool_names": []
       },
       "differences": [
@@ -33,10 +33,10 @@
           "reason": "plan_stale"
         }
       ],
-      "composition_digest": "ae5f5d0a9238f443ea4676e31000c9233381a4c07ee962bd941c3d51fe933fb4"
+      "composition_digest": "c39930d6b85fdc167adf31d66ce8f5b00adc1dc697eb8428d70ce76e0ecd1788"
     }
   },
-  "settled": "BROCA, room #881",
+  "settled": "the runner contract",
   "runner_declaration": {
     "hooks": false,
     "compaction": false,

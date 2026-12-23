@@ -26,31 +26,31 @@ use serde_json::{json, Value};
 const PINNED_IDENTITIES: &[(&str, &str)] = &[
     (
         "compositions/broca-worker-optional-tool",
-        "cdf0ce9ad9c935be2dcc7cf59952388bf8622d94462b5d11826f140ab221c8a3",
+        "dcaa55d3339b3317212be7c4d17d28910f2948ded66e506ae829df6dda5813c9",
     ),
     (
         "compositions/broca-worker-optional-tool-admitted",
-        "ae5f5d0a9238f443ea4676e31000c9233381a4c07ee962bd941c3d51fe933fb4",
+        "c39930d6b85fdc167adf31d66ce8f5b00adc1dc697eb8428d70ce76e0ecd1788",
     ),
     (
         "compositions/broca-worker-optional-tool-two-phase-admitted",
-        "ae5f5d0a9238f443ea4676e31000c9233381a4c07ee962bd941c3d51fe933fb4",
+        "c39930d6b85fdc167adf31d66ce8f5b00adc1dc697eb8428d70ce76e0ecd1788",
     ),
     (
         "catalog-requests/optional-tool-two-phase-broca-text",
-        "b8a86db83398bcd744fa3b96bc3cc33e210bbc6ccdc92d73c6ac52addca2c795",
+        "d05128f21961fd5da7e52ff3ca198fef5ce0f9c4b86252c21da0bfaeb719e30b",
     ),
     (
         "plans/broca-worker-optional-tool",
-        "2b450f884acd8844a2e564aa926f576d26321be306acf2c7400762c9ef0ea005",
+        "d5e82d08512dc140c15b5255ba13908ee21ffec6a87795e598b1ade17f04f8cd",
     ),
     (
         "plans/broca-worker-optional-tool-with-text",
-        "7746b56b1973e0dddba047878465c37f5783043c9197fa51955ec071056afebc",
+        "95044db70dcd2f3559291aa6e1748939534ef7329584b207e69a172009bc5d94",
     ),
     (
         "plans/optional-tool-two-phase",
-        "9b5a011374f6b289dfd81af87a95649de1ab27c5b22a33a8874f42e772c1b4f0",
+        "1d3ca7fe7cd9f8c2a1371783c6c2180338c253f85ee196c85390c634c179a9fb",
     ),
     (
         "compositions/optional-tool-two-phase-admitted",
@@ -58,7 +58,7 @@ const PINNED_IDENTITIES: &[(&str, &str)] = &[
     ),
     (
         "catalog-requests/optional-tool-two-phase-text",
-        "2d56610d57bed3401dc053dfab6a3ee71d541b83b3c54a5efc4fa4ae3112930d",
+        "5daf0364c69eb6717e0fe225a77549c04bac430c3016bf5460b1e0cec1822667",
     ),
     (
         "plans/broca-head",
@@ -81,28 +81,24 @@ const PINNED_IDENTITIES: &[(&str, &str)] = &[
         "14531e80b0af6cc5340b03c5722a6499873cfe1fd31688ac39731c29986c8b92",
     ),
     (
-        "compositions/broca-head-text-reordered",
-        "e5d6c646c78f48fe16b1e3f3d1ee8a656f7bbd5447ba6b8b02a4837d44c4d3a7",
-    ),
-    (
         "plans/broca-worker",
-        "479ae0f6a1fc32bff6bf61fa703812ca0f8065a9f185daee3a8f500721bc176a",
+        "b43df613b0e80cff008a8067d79c489441755a8db968d8ef04d5255fdd72fbfc",
     ),
     (
         "plans/broca-worker-policy-absent",
-        "27ca6fc3b94dd5339a1838f38e60b4ebaa695762e883f4ce4634e1b93e915de8",
+        "c46920db8a1c43b6e578cb8540ff28f38a37138b39b2ca168089369d39f507aa",
     ),
     (
         "plans/broca-worker-policy-disabled",
-        "a2c73f3cffcd89490d7436ca5a07c59324ac6ea2ee1e1e7d9dfb8c5c6d8ded70",
+        "54f290fff4bef7e6c04f30c824f9195eefbe022fb5a07d896a2729ae5bbba4f3",
     ),
     (
         "compositions/broca-worker",
-        "ae5f5d0a9238f443ea4676e31000c9233381a4c07ee962bd941c3d51fe933fb4",
+        "c39930d6b85fdc167adf31d66ce8f5b00adc1dc697eb8428d70ce76e0ecd1788",
     ),
     (
         "plans/broca-reader",
-        "db88ab09d8fa1b168c25b44993adafa2e3f22b62014c337956ce0a9fafb000d2",
+        "91ddc383e4abf1ffb72339d674590ff0627d892e8d2740a281ec2165dea0668c",
     ),
     (
         "compositions/broca-reader",
@@ -110,7 +106,7 @@ const PINNED_IDENTITIES: &[(&str, &str)] = &[
     ),
     (
         "plans/text-only-and-hook-only",
-        "c46f61d81594b3dd7fbd5161a3ed6f5c2ea97c015bee3d6c530cee7d2b89d60b",
+        "0d49d4ce41feaf6ae99ccd0ff29bb1190b3f36b5121f20d20ec7292de59dcc12",
     ),
     (
         "compositions/text-only-and-hook-only",
@@ -142,11 +138,11 @@ const PINNED_IDENTITIES: &[(&str, &str)] = &[
     ),
     (
         "plans/broca-worker-unknown-provider",
-        "618d80714127e85fd6181a90d4ac4a07578c8d358c2479533cbdbb226a9b0f9c",
+        "0174d5171773124661ee296e522ce963c00bdb5eaacfb0708a468641e45fa3c5",
     ),
     (
         "compositions/broca-worker-unknown-provider",
-        "9255606990e8b29239d1920645b91078a9cb71d65076ede9f4b724b448cae376",
+        "40e7a83842d0bccd11b3670645fe42c32accae60c3761eac05b6302e6489d24f",
     ),
     (
         "plans/pre-tool-declared",
@@ -402,14 +398,7 @@ fn send_vectors_carry_admissible_plans() {
 #[tokio::test]
 async fn broca_worker_plans_and_send_resolve_the_vector_tool_list() {
     const WORKER_TOOLS: [&str; 8] = [
-        "bash",
-        "edit",
-        "read",
-        "ask",
-        "browser_use",
-        "computer_use",
-        "knowhow",
-        "sidekick",
+        "bash", "edit", "read", "write", "ask", "knowhow", "notify", "sidekick",
     ];
     let mut plans = vec![
         load("plans/broca-worker.json"),
@@ -445,28 +434,26 @@ struct Simulated {
     plan: Plan,
     fetches: BTreeMap<String, Value>,
     declarations: BTreeMap<String, Value>,
+    /// What the case's `provider_catalog` says that each provider provides.
+    provides: BTreeMap<String, Value>,
     requests: std::sync::Mutex<Vec<(String, Value)>>,
 }
 
 impl Simulated {
     fn new(plan: Plan, case: &Value) -> Self {
-        let by_provider = |key: &str| {
+        let by_name = |key: &str, name: &str| -> BTreeMap<String, Value> {
             case.get(key)
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .map(|entry| {
-                    (
-                        entry["provider"].as_str().unwrap().to_owned(),
-                        entry.clone(),
-                    )
-                })
+                .map(|entry| (entry[name].as_str().unwrap().to_owned(), entry.clone()))
                 .collect()
         };
         Self {
             plan,
-            fetches: by_provider("fetches"),
-            declarations: by_provider("declarations"),
+            fetches: by_name("fetches", "provider"),
+            declarations: by_name("declarations", "provider"),
+            provides: by_name("provider_catalog", "module_id"),
             requests: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -545,6 +532,16 @@ impl Simulated {
 
 #[async_trait]
 impl Fetcher for Simulated {
+    async fn system_text_default_supported(&self, provider: &str) -> Result<bool, FetchError> {
+        let provides = self.provides.get(provider);
+        let provides = provides.and_then(|entry| entry["capabilities"]["provides"].as_array());
+        Ok(provides.is_some_and(|provides| {
+            provides
+                .iter()
+                .any(|capability| capability == cortexkit_role_tool_provider::SYSTEM_TEXT_DEFAULT)
+        }))
+    }
+
     async fn catalog(&self, provider: &str, request: &CatalogRequest) -> Result<Value, FetchError> {
         self.requests
             .lock()
@@ -553,14 +550,10 @@ impl Fetcher for Simulated {
         let Some(fetch) = self.fetches.get(provider) else {
             return Ok(self.answer(provider, request, &json!({})));
         };
-        if fetch["phase"] == "tools" && request.preset.is_none() {
-            return Ok(self.answer(provider, request, &json!({})));
-        }
-        if fetch["phase"] == "text" && request.preset.is_some() {
-            return Ok(self.answer(provider, request, &json!({})));
-        }
-        if fetch["phase"] == "planned" && json!(request.composition) != json!(self.plan.composition)
-        {
+        // A request for the text alone carries the composition left over without the absent
+        // provider.
+        let planned = json!(request.composition) == json!(self.plan.composition);
+        if (fetch["phase"] == "text") == planned {
             return Ok(self.answer(provider, request, &json!({})));
         }
         if let Some(file) = fetch["request_file"].as_str() {
@@ -889,7 +882,7 @@ async fn optional_tool_baseline_uses_admitted_digest() {
     let admitted = run_first_send(&case).await.unwrap();
     assert_eq!(
         baseline_facts(&admitted.manifest).composition_digest,
-        "ae5f5d0a9238f443ea4676e31000c9233381a4c07ee962bd941c3d51fe933fb4"
+        "c39930d6b85fdc167adf31d66ce8f5b00adc1dc697eb8428d70ce76e0ecd1788"
     );
 }
 
@@ -914,7 +907,7 @@ async fn optional_tool_text_is_recomposed() {
     let fetcher = Simulated::new(plan.clone(), &case);
     let admitted = admit(&plan, &fetcher, ADMISSION_DEADLINE).await.unwrap();
     let composition = load("compositions/broca-worker-optional-tool-two-phase-admitted.json");
-    let digest = "ae5f5d0a9238f443ea4676e31000c9233381a4c07ee962bd941c3d51fe933fb4";
+    let digest = "c39930d6b85fdc167adf31d66ce8f5b00adc1dc697eb8428d70ce76e0ecd1788";
     let requests = fetcher.requests.lock().unwrap();
     assert_eq!(requests.iter().filter(|(p, _)| p == "plexus").count(), 1);
     for item in plan
@@ -927,7 +920,9 @@ async fn optional_tool_text_is_recomposed() {
             .filter(|(p, _)| p == &item.provider)
             .collect();
         assert_eq!(sent.len(), 2, "{}", item.provider);
-        let expected = json!({"params":{}, "system_text":{"preset":item.preset,"params":item.params},"composition":composition});
+        let tools = plan.tool_items.iter().find(|t| t.provider == item.provider);
+        let tools = tools.unwrap();
+        let expected = json!({"params":tools.params, "preset":tools.preset, "system_text":{"preset":item.preset,"params":item.params},"composition":composition});
         assert_eq!(sent[1].1, expected);
         assert_eq!(
             serde_jcs::to_vec(&sent[1].1["composition"]).unwrap(),

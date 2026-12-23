@@ -1347,7 +1347,9 @@ and optional persona text remain invalid. Optional tool fetches have a five-seco
 inside the shared admission deadline. An unavailable, invalid or stale optional provider
 is absent, not a launch refusal; its paired text is absent too. Broca removes that provider's
 whole composition entry and fetches surviving system text again against the admitted
-composition. When no optional tool provider is absent, tools and text are fetched in the
+composition. A provider with a tool item gets the same `params` and `preset` in that second
+request, because it writes its text for the tools it is asked for; it has to answer the planned
+tools again, and the tools of its first answer are the ones frozen. When no optional tool provider is absent, tools and text are fetched in the
 original single parallel round. The frozen baseline uses
 the admitted digest and one absence entry per removed item (`kind: "tool"` or
 `"system_text"`, a flat `reason`, and `provider_code` for provider refusals). Later sends

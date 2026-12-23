@@ -823,6 +823,10 @@ mod yield_discovery_tests;
 #[path = "system_text_facts_tests.rs"]
 mod system_text_facts_tests;
 
+#[cfg(test)]
+#[path = "text_round_tests.rs"]
+mod text_round_tests;
+
 /// A provider's decoded catalog answer.
 #[derive(Debug, Clone)]
 struct Fetched {
@@ -1487,7 +1491,9 @@ pub async fn admit(
             if absent_tools.contains(fetch.provider) {
                 return None;
             }
-            let request = fetch.request(&admitted_plan, None);
+            // The provider composes its text for the tools the request asks for. Without its tool
+            // item it would answer, and write about, its default tools.
+            let request = fetch.request(&admitted_plan, fetch.tool_item);
             Some(async move {
                 let asked = Instant::now();
                 let answer =
@@ -1500,17 +1506,15 @@ pub async fn admit(
             })
         }))
         .await;
-        // Text-only catalog requests must answer no tools, even when this provider also
-        // supplied tools in the first round. Validate them against the admitted digest.
-        let mut text_plan = admitted_plan.clone();
-        text_plan.composed.values_mut().for_each(Vec::clear);
+        // Each text must belong to the planned tools of its provider and to the admitted digest.
+        // The tools themselves stay those of the first round, which were checked there.
         for (provider, text) in texts {
             let optional_tool = catalog_fetches
                 .iter()
                 .any(|fetch| fetch.provider == provider && fetch.optional_tools());
             match text {
                 Ok(text) => {
-                    let stale = differences_of(&text_plan, provider, &text);
+                    let stale = differences_of(&admitted_plan, provider, &text);
                     if !stale.is_empty() {
                         if optional_tool {
                             absent_tools.insert(provider);
