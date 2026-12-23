@@ -89,7 +89,7 @@ async fn one_runs_stored_steps_keep_their_own_rich_ui_on_every_read_page() {
             .as_ref()
             .map(|stamp| stamp.catalog_digest().to_owned())
     };
-    let full = page(&restored, &parts, &request, Some(None))
+    let full = page(&restored, &parts, None, &request, Some(None))
         .await
         .unwrap()
         .response;
@@ -97,6 +97,7 @@ async fn one_runs_stored_steps_keep_their_own_rich_ui_on_every_read_page() {
         let single = page(
             &restored,
             &parts,
+            None,
             &crate::store_reads::PageRequest {
                 from_ordinal: Some(ordinal),
                 limit: Some(1),
@@ -123,6 +124,7 @@ async fn one_runs_stored_steps_keep_their_own_rich_ui_on_every_read_page() {
     let plain = page(
         &restored,
         &parts,
+        None,
         &crate::store_reads::PageRequest {
             include_rich_ui: false,
             ..request

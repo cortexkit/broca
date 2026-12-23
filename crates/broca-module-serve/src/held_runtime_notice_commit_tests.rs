@@ -291,6 +291,7 @@ async fn registry(root: &std::path::Path, executor: Arc<dyn RunExecutor>) -> Arc
         billing: None,
         run_events: None,
         send_states: None,
+        part_folders: Vec::new(),
     })
     .await
     .unwrap();

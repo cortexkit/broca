@@ -51,6 +51,7 @@ pub mod management_admission;
 pub mod manifest;
 pub mod module_connection;
 pub mod opencode_go_identity;
+pub mod part_folders;
 pub mod provider_overrides;
 pub mod route_facts;
 pub mod routing_capabilities;

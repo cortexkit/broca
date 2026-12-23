@@ -19,6 +19,7 @@ pub mod actor;
 pub mod adopt;
 pub mod cache;
 pub mod chat_border;
+pub mod chat_parts;
 /// The run loop's tests and this crate's lay their chats at a later first message alike.
 #[cfg(test)]
 #[allow(dead_code)]

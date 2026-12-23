@@ -29,13 +29,19 @@ use crate::registry::LineageRegistry;
 
 mod imported_replies;
 
+thread_local! {
+    /// What [`ReadyProvider`] declares to a read on this thread.
+    static PROVIDES: std::cell::Cell<&'static [&'static str]> = const { std::cell::Cell::new(&[]) };
+}
+
 /// A compaction provider that is always ready and never hands over a view.
 struct ReadyProvider;
 
 #[async_trait]
 impl broca_core::CompactionPlane for ReadyProvider {
     async fn provider_capabilities(&self, _: &str) -> broca_core::ProviderCapabilities {
-        broca_core::ProviderCapabilities::Declared(vec![])
+        let provides = PROVIDES.get().iter().map(|name| (*name).to_owned());
+        broca_core::ProviderCapabilities::Declared(provides.collect())
     }
 
     async fn setup(
@@ -309,7 +315,11 @@ async fn side_with_events(
     let runtime =
         crate::store_open::StoreRuntime::open(&dir, deployment, Arc::clone(&executor), idle)
             .await
-            .unwrap();
+            .unwrap()
+            .with_part_folders(vec![crate::chat_parts::PartFolder {
+                store: "thalamus-harness",
+                root: dir.join("closed-history"),
+            }]);
     let mut opener = crate::opener::DefaultOpener::new(
         Arc::new(FileLeaseStore::new(dir.join("leases"))),
         executor,
@@ -3256,6 +3266,8 @@ mod tag_map_tests;
 mod tag_read_tests;
 
 mod chat_starts;
+#[cfg(feature = "test-clock")]
+mod earlier_parts;
 
 #[path = "entries_comparison/message_ids.rs"]
 mod message_ids;

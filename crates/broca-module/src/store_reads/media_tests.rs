@@ -40,7 +40,7 @@ async fn read(
 ) -> Option<StoredMedia> {
     let generation = settled.media_generation(&addr().0);
     let kept = Some((settled, &*addr().0));
-    stored_media(session, &reference(n).sha256, kept, true, &generation)
+    stored_media(session, None, &reference(n).sha256, kept, true, &generation)
         .await
         .unwrap()
 }
@@ -265,6 +265,7 @@ async fn a_picture_in_the_open_log_reads_only_its_own_object_at() {
         stream_head: None,
         entry_speaks_for: crate::store_entries::EntryAttribution::Known(false),
         class: None,
+        store: None,
     };
     let request = StoreReadRequest::Media {
         sha256: reference(9).sha256,

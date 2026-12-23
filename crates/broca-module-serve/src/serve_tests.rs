@@ -971,6 +971,7 @@ fn result_envelope_preserves_legacy_json_shape() {
     use broca_wire::{CursorWire, SessionReadLineageState, SessionReadMessage};
 
     let response = SessionReadResponse {
+        row_shape: None,
         history_version: 1,
         incarnation: "00112233445566778899aabbccddeeff".into(),
         next_late_after: None,
@@ -1010,6 +1011,10 @@ fn result_envelope_preserves_legacy_json_shape() {
                 tool_calls: Vec::new(),
                 part_keys: None,
                 part_orders: Vec::new(),
+                host_parts: Vec::new(),
+                host_frames: None,
+                runner_entry: None,
+                file_names: Vec::new(),
                 described: None,
                 digest: None,
                 part_digests: None,
@@ -1043,6 +1048,10 @@ fn result_envelope_preserves_legacy_json_shape() {
                 tool_calls: Vec::new(),
                 part_keys: None,
                 part_orders: Vec::new(),
+                host_parts: Vec::new(),
+                host_frames: None,
+                runner_entry: None,
+                file_names: Vec::new(),
                 described: None,
                 digest: None,
                 part_digests: None,

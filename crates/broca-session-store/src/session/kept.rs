@@ -394,9 +394,10 @@ impl<B: SessionBackend> Session<B> {
     }
 
     /// Refuses a read that is about to touch the backend while reads come from memory only,
-    /// keeping where the first one refused.
+    /// keeping where the first one refused. A caller asks it too before it goes on to files that
+    /// aren't the session's own, such as an earlier part of its chat.
     #[track_caller]
-    pub(crate) fn storage_read(&self) -> Result<(), SessionError> {
+    pub fn storage_read(&self) -> Result<(), SessionError> {
         if self.memory_only.load(Ordering::SeqCst) {
             self.memory_refused
                 .lock()
