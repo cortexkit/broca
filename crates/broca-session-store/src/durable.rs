@@ -17,6 +17,8 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::metrics::{step, Step};
+
 /// Whether a sync on macOS also flushes the drive's write cache (`F_FULLFSYNC`).
 static FULL_FLUSH: AtomicBool = AtomicBool::new(false);
 
@@ -28,7 +30,7 @@ pub fn configure_full_flush(full: bool) {
 
 /// Makes what was written to `file` durable (see the module's note on macOS).
 pub fn sync(file: &File) -> io::Result<()> {
-    sync_handle(file)?;
+    step(Step::FileSync, || sync_handle(file))?;
     #[cfg(test)]
     crate::session::after_creation_file_sync();
     Ok(())
@@ -57,11 +59,11 @@ pub fn sync_dir(path: &Path) -> io::Result<()> {
 pub(crate) fn sync_dir_with_outcome(path: &Path) -> io::Result<bool> {
     #[cfg(unix)]
     let synced = {
-        sync_handle(&File::open(path)?)?;
+        step(Step::FolderSync, || sync_handle(&File::open(path)?))?;
         true
     };
     #[cfg(windows)]
-    let synced = broca_owner_only::flush_directory(path)?;
+    let synced = step(Step::FolderSync, || broca_owner_only::flush_directory(path))?;
     #[cfg(not(any(unix, windows)))]
     let synced = {
         let _ = path;

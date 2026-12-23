@@ -57,6 +57,7 @@ use crate::head::{self, Head, PendingDeletion, Residence, SessionTriple};
 use crate::idindex::{self, OpenIds};
 use crate::keys::{random_id, DataKey, DeploymentKey};
 use crate::log::{ChainBase, LogEncoder};
+use crate::metrics::{step, Step};
 use crate::placement::{entry_facts, lifetime_tag_high, runner_notice};
 use crate::record::{
     CallOutcome, ChangeAborted, ChangeIntent, ChangeKind, Input, OutcomeDisplayFact, Placement,
@@ -328,8 +329,9 @@ impl<B: SessionBackend> Session<B> {
         let bytes = backend.read_log(&addr, &open.change, 0..end).await?;
         let frame_key = key.frame_key();
         let bind = log_bind(&head.session_id, &open.change);
-        let verdict =
-            damage::analyse(&bytes, &frame_key, &bind, open.synced_len, chain_base, None)?;
+        let verdict = step(Step::Recovery, || {
+            damage::analyse(&bytes, &frame_key, &bind, open.synced_len, chain_base, None)
+        })?;
         let debris = match verdict {
             Verdict::Debris(debris) => debris,
             Verdict::Opens(_) => {
@@ -355,14 +357,16 @@ impl<B: SessionBackend> Session<B> {
                 // Analyse again from the rebuilt checkpoint's chain bases, so a damaged
                 // checkpoint alone reads as losing nothing.
                 let base = chain_base(&body).map_err(SessionError::Fold)?;
-                let verdict = damage::analyse(
-                    &bytes,
-                    &frame_key,
-                    &bind,
-                    open.synced_len,
-                    chain_base,
-                    Some(base),
-                )?;
+                let verdict = step(Step::Recovery, || {
+                    damage::analyse(
+                        &bytes,
+                        &frame_key,
+                        &bind,
+                        open.synced_len,
+                        chain_base,
+                        Some(base),
+                    )
+                })?;
                 match verdict {
                     Verdict::Debris(debris) => (debris, body),
                     Verdict::Corrupt { at, durable_bound } => {

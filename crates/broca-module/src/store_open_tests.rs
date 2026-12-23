@@ -22,6 +22,8 @@ use crate::LineageRegistry;
 #[cfg(feature = "test-clock")]
 #[path = "store_open_tests/head_fallback.rs"]
 mod head_fallback;
+#[path = "store_open_tests/open_waits.rs"]
+mod open_waits;
 
 /// An executor for sessions whose tests run nothing.
 struct NoRuns;

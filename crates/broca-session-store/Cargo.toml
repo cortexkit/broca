@@ -9,6 +9,8 @@ description = "broca's session storage format: typed records, their compact tagg
 publish = false
 
 [dependencies]
+# What a slow phase's thread computed and faulted in, for its log line.
+broca-memory-relief = { path = "../broca-memory-relief" }
 broca-owner-only = { path = "../broca-owner-only" }
 # Content types and renderer inputs only. This crate must never depend on broca-store or
 # broca-core: the session store is built standalone.

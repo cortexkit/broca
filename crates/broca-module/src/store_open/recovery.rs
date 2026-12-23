@@ -616,16 +616,17 @@ impl crate::registry::LineageRegistry {
                 let candidate = (inventory.class, addr.clone());
                 let writer_memory = Arc::clone(&writer_memory);
                 let task = recoveries.spawn(
-                    async move {
-                        Box::pin(registry.recover_store_candidate(
-                            &runtime,
-                            &inventory,
-                            &addr,
-                            &writer_memory,
-                            queued_at,
-                        ))
-                        .await
-                    }
+                    accounted(async move {
+                        registry
+                            .recover_store_candidate(
+                                &runtime,
+                                &inventory,
+                                &addr,
+                                &writer_memory,
+                                queued_at,
+                            )
+                            .await
+                    })
                     .in_current_span(),
                 );
                 in_flight.insert(task.id(), candidate);

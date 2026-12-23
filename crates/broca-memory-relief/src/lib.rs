@@ -9,7 +9,9 @@
 #![deny(unsafe_code)]
 
 mod process_memory;
+mod thread_usage;
 pub use process_memory::{process_memory, ProcessMemory};
+pub use thread_usage::{thread_usage, ThreadUsage};
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;

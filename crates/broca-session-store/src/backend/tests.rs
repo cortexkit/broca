@@ -67,6 +67,39 @@ fn cold_log_reads_need_no_write_access_and_do_not_block_later_writes() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Every open of a session makes a backend of its own (`StoreRuntime::backend`), so what one
+/// chat's backend holds over its disk work can't keep another chat waiting.
+#[test]
+fn a_backend_busy_with_one_chat_does_not_hold_up_another_backend_of_the_root() {
+    let root = root();
+    let s = addr();
+    let log = crate::keys::random_id();
+    let busy = LocalBackend::new(&root);
+    block_on(async {
+        busy.write_head(&s, b"head", None, 1).await.unwrap();
+        busy.create_log(&s, &log, 1).await.unwrap();
+    });
+    let _dirs = busy.durable_dirs.lock().unwrap();
+    let _fences = busy.fences.lock().unwrap();
+    busy.with_log(&s, &log, |_| {
+        assert!(busy.open_logs.try_lock().is_err());
+        let other = SessionAddr("fedcba9876543210".into());
+        let backend = LocalBackend::new(&root);
+        block_on(async {
+            backend.write_head(&other, b"head", None, 1).await.unwrap();
+            backend.create_log(&other, &log, 1).await.unwrap();
+            backend
+                .append_log(&other, &log, b"abc", 0, 1, true)
+                .await
+                .unwrap();
+            assert_eq!(backend.read_log(&other, &log, 0..3).await.unwrap(), b"abc");
+        });
+        Ok(())
+    })
+    .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn versions_dir(root: &std::path::Path) -> PathBuf {
     root.join("heads").join(&addr().0).join("v")
 }

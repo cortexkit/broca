@@ -700,6 +700,17 @@ A phase exceeding its budget emits one WARN on `session_storage`, with `phase`, 
 collection/sweep 1 s. Append and media wait have counters but no slow-line policy. Normal phases
 emit no lines.
 
+The line also says where the time went. `spent_ms` lists what took a millisecond or more, longest
+first, such as `folder_sync=57012 mkdir=40 other=12`: file operations by kind (`file_open`, `read`,
+`write`, `file_sync`, `folder_sync`, `mkdir`, `rename`, `remove`, `list`, `lookup`), waits for a
+lock (`fence_lock`, `log_lock`, `folder_lock`) or for a place to load a stored session
+(`read_slot`), and `decode`, `recovery`, `feature_floor` and `expiry_markers`. A step inside
+another counts for itself only. `suspended` is the time the task waited for another task or for its
+turn on a thread, and `other` is what no step covers. `cpu_ms` is the processor time of the
+thread and `major_faults` the page faults that read from disk (of the whole process on macOS, absent
+on Windows); both are absent when the phase was suspended in between. A long `other` with little
+`cpu_ms` waited for memory or for the processor.
+
 ### Repetition warnings
 
 Fresh admissions freeze `repetition_after_input` in the render config: repetition warnings start
