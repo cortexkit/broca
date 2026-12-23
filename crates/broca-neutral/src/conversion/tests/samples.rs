@@ -1,5 +1,5 @@
-//! Recorded messages of real harnesses, with the rows that Thalamus writes for them, if the
-//! folder `tests/samples` has any.
+//! Synthetic chats recorded through Thalamus's real readers of four harnesses, with the rows that
+//! it writes for them. Both runners must give the same rows, because each reads the other's.
 //!
 //! Each `tests/samples/<name>` holds two files.
 //!
@@ -92,11 +92,9 @@ fn check(name: &str, messages: Vec<NeutralMessage>, rows: &[Value]) {
 #[test]
 fn recorded_samples_give_the_rows_that_were_recorded_with_them() {
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/samples");
-    let Ok(samples) = std::fs::read_dir(&folder) else {
-        println!("there are no recorded samples");
-        return;
-    };
-    for sample in samples.map(|sample| sample.unwrap().path()) {
+    let samples: Vec<_> = std::fs::read_dir(&folder).unwrap().collect();
+    assert_eq!(samples.len(), 5, "every recorded sample is there");
+    for sample in samples.into_iter().map(|sample| sample.unwrap().path()) {
         let read = |file: &str| -> Vec<Value> {
             let text = std::fs::read(sample.join(file)).unwrap();
             serde_json::from_slice(&text).unwrap()
