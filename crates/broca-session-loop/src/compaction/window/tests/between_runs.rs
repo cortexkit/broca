@@ -14,10 +14,10 @@ use super::super::WindowTranscript;
 use super::step_cost::edited_window;
 use super::*;
 
-struct Picks(u64);
+pub(super) struct Picks(pub(super) u64);
 
 impl Picks {
-    fn below(&mut self, bound: usize) -> usize {
+    pub(super) fn below(&mut self, bound: usize) -> usize {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -26,11 +26,11 @@ impl Picks {
     }
 }
 
-fn addr() -> SessionAddr {
+pub(super) fn addr() -> SessionAddr {
     SessionAddr("0123456789abcdef".into())
 }
 
-fn triple() -> SessionTriple {
+pub(super) fn triple() -> SessionTriple {
     SessionTriple {
         project_root: "/project".into(),
         harness: "window".into(),
@@ -55,6 +55,8 @@ struct Happened {
     rides: usize,
     /// Views that named a sealed message.
     named_sealed: usize,
+    /// Those of them that named a message a text was delivered with.
+    named_carriers: usize,
     reloads: usize,
     /// Runs that started with released content in their window.
     released: usize,
@@ -97,8 +99,19 @@ async fn view(
         .collect();
     let mut edits = Vec::new();
     if window_start > 2 && picks.below(3) == 0 {
-        let sealed = 2 + picks.below(window_start as usize - 2) as u64;
-        let mid = mid(session, sealed).await;
+        // Mostly one that a text was delivered with: the transcript then holds its envelope.
+        let sealed = session.entries(2, window_start as usize - 2).await.unwrap();
+        let carriers: Vec<_> = sealed
+            .iter()
+            .filter(|entry| !entry.state.delivered.is_empty())
+            .collect();
+        let named = if carriers.is_empty() || picks.below(4) == 0 {
+            &sealed[picks.below(sealed.len())]
+        } else {
+            happened.named_carriers += 1;
+            carriers[picks.below(carriers.len())]
+        };
+        let mid = named.state.facts.as_ref().unwrap().mid.clone();
         edits.push(Edit::new(version, EditOp::Drop { mid, part: None }));
         happened.named_sealed += 1;
     }
@@ -248,7 +261,7 @@ async fn undo(
 }
 
 /// Text delivered with the result of `call`, under an envelope.
-fn ride(run: &str, call: &str) -> Record {
+pub(super) fn ride(run: &str, call: &str) -> Record {
     use broca_session_store::record::{Notice, ResultAppend, RideEnvelope, RideForm};
     Record::ResultAppend(ResultAppend {
         run_id: run.into(),
@@ -498,6 +511,7 @@ async fn runs_that_take_over_the_last_ones_window_send_and_store_the_same() {
         ("asked", taking.asked),
         ("rides", taking.rides),
         ("named sealed", taking.named_sealed),
+        ("named a sealed carrier", taking.named_carriers),
         ("reloads", taking.reloads),
         ("released", taking.released),
     ] {

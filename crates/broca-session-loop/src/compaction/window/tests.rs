@@ -665,4 +665,5 @@ async fn a_view_that_shows_a_sealed_message_again_hides_its_removed_reasoning() 
 }
 
 mod between_runs;
+mod changed_in_place;
 mod step_cost;
