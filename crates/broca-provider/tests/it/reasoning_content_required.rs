@@ -551,3 +551,25 @@ fn tool_call_content_enabled_renders_empty_string() {
         "opted-in provider must emit content: \"\" on a tool-call-only assistant turn"
     );
 }
+
+/// A reply that came with a chat from another harness keeps its reasoning for people. The request
+/// has the same form as for a reply that stored none, and the chat's own replies still echo.
+#[test]
+fn reasoning_that_is_only_shown_is_not_sent() {
+    let frozen = deepseek_config(true);
+    let mut opts = tool_loop();
+    let own = OpenAiChat.shape(&frozen, &opts);
+    opts.prompt[2].show_reasoning_only(Some(ModelHandle::new("anthropic", "claude-opus-5")));
+    let sent = OpenAiChat.shape(&frozen, &opts);
+    let mut expected = own.clone();
+    assert_eq!(
+        expected["messages"][2]["reasoning_content"],
+        "I should read main.rs first."
+    );
+    expected["messages"][2]["reasoning_content"] = json!("");
+    assert_eq!(sent, expected);
+    assert_eq!(
+        sent["messages"][4]["reasoning_content"],
+        "The file is empty; report it."
+    );
+}

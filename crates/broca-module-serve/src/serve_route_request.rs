@@ -2112,11 +2112,21 @@ where
             .await
         }
         other => {
+            let place = crate::scope_workdir::StampedProject::resolve(
+                bind.stamped_project.as_ref(),
+                &session.project_root,
+                bind.project_id.as_deref(),
+            );
+            let project = place.project_id.map(|id| broca_module::move_in::Project {
+                id: id.to_owned(),
+                root: place.workdir.to_string_lossy().into_owned(),
+            });
             if let Some(answer) = handler
                 .sealed_history(
                     session,
                     bind.principal.as_ref(),
                     &bind.scope,
+                    project,
                     other,
                     &req.params,
                 )

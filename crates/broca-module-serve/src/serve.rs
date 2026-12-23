@@ -3820,7 +3820,7 @@ async fn send_store_outcome<H: ServeHandler + ?Sized>(
     epoch: u32,
     corr: u64,
 ) -> Result<(), ServeIoError> {
-    use broca_module::store_import::StoreOutcome;
+    use broca_module::store_import::{StoreCommand, StoreOutcome};
     // `send_store_outcome` is the only way an import or install_view store refusal reaches
     // a caller in shipping code (the registry's `store_command` adapter serves only this
     // call site for those commands), so every store refusal logs once, here, with the
@@ -3828,21 +3828,22 @@ async fn send_store_outcome<H: ServeHandler + ?Sized>(
     // their WARN; this INFO line says what the caller was refused, not why the store
     // struggled. Successes stay silent.
     let operation = match &command {
-        broca_module::store_import::StoreCommand::Import(_) => OP_IMPORT,
-        broca_module::store_import::StoreCommand::InstallView(_) => OP_INSTALL_VIEW,
-        broca_module::store_import::StoreCommand::ApplyView(_) => "session.apply_view",
+        StoreCommand::Import(_) => OP_IMPORT,
+        StoreCommand::MoveIn(_) => cortexkit_role_llm_runner::ops::HARNESS_MOVE_IMPORT,
+        StoreCommand::InstallView(_) => OP_INSTALL_VIEW,
+        StoreCommand::ApplyView(_) => "session.apply_view",
     };
     let principal = match &command {
-        broca_module::store_import::StoreCommand::Import(command) => {
-            Some(command.principal.clone())
-        }
-        broca_module::store_import::StoreCommand::InstallView(command) => {
-            Some(command.principal.clone())
-        }
-        broca_module::store_import::StoreCommand::ApplyView(_) => None,
+        StoreCommand::Import(command) => Some(command.principal.clone()),
+        StoreCommand::MoveIn(command) => Some(command.principal.clone()),
+        StoreCommand::InstallView(command) => Some(command.principal.clone()),
+        StoreCommand::ApplyView(_) => None,
     };
     match handler.store_command(session, command).await {
         Ok(StoreOutcome::Imported(reply)) => {
+            send_json_response(writer, ver, channel, epoch, corr, &reply).await
+        }
+        Ok(StoreOutcome::MovedIn(reply)) => {
             send_json_response(writer, ver, channel, epoch, corr, &reply).await
         }
         Ok(StoreOutcome::ViewInstalled(reply)) => {

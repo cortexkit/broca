@@ -43,6 +43,8 @@ pub enum SealedHistoryError {
     NotPermitted,
     /// The part's session wasn't left, or a session here still names the part.
     PartInUse,
+    /// A chat wasn't taken in, for a reason that has its own code.
+    Import(Box<crate::store_import::ImportRefusal>),
     /// Something is in the way that passes; the same request may succeed later.
     Transient(String),
     /// A freeze or an abort was refused.
@@ -56,6 +58,7 @@ impl SealedHistoryError {
             Self::NotFrozen => errors::SESSION_NOT_FROZEN,
             Self::NotPermitted => errors::HARNESS_MOVE_NOT_PERMITTED,
             Self::PartInUse => errors::SEALED_PART_IN_USE,
+            Self::Import(refusal) => refusal.code,
             Self::Transient(_) => errors::TRANSIENT,
             Self::Move(refusal) => refusal.code(),
         }
@@ -68,6 +71,7 @@ impl SealedHistoryError {
             Self::NotPermitted => "only the session's owner may do this".into(),
             Self::PartInUse => "a session still needs the messages of this part".into(),
             Self::Move(refusal) => refusal.message(),
+            Self::Import(refusal) => refusal.message.clone(),
         }
     }
 
@@ -78,6 +82,7 @@ impl SealedHistoryError {
                 field: Some(field), ..
             } => Some(serde_json::json!({ "field": field })),
             Self::Move(refusal) => refusal.detail(),
+            Self::Import(refusal) => refusal.detail.clone(),
             _ => None,
         }
     }
@@ -318,7 +323,7 @@ impl LineageRegistry {
             .map_err(|error| crate::store_reads::open_error(error).into())
     }
 
-    fn now_ms(&self) -> u64 {
+    pub(super) fn now_ms(&self) -> u64 {
         self.inner
             .retention
             .get()

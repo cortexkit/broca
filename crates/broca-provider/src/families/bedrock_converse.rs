@@ -606,6 +606,16 @@ fn convert_messages_with_provenance<'a>(
         .collect()
 }
 
+fn has_signed_reasoning(content: &[ContentBlock]) -> bool {
+    content.iter().any(|block| match block {
+        ContentBlock::Reasoning { signature, .. } => signature.is_some(),
+        ContentBlock::RedactedReasoning {
+            provider_format, ..
+        } => provider_format.is_none(),
+        _ => false,
+    })
+}
+
 fn is_arrival_order_reply(
     episodes: &[broca_protocol::request::EpisodeRenderInput],
     message: &Message,
@@ -682,6 +692,7 @@ fn convert_content<'a>(
     echo_reasoning: bool,
     media: Option<&crate::media_render::MediaRender<'_>>,
 ) -> Vec<Node<'a>> {
+    let signs_reasoning = echo_reasoning && has_signed_reasoning(blocks);
     blocks
         .iter()
         .enumerate()
@@ -719,6 +730,12 @@ fn convert_content<'a>(
             // AWS ReasoningTextBlock, Contents/signature: multi-turn reasoning text and its
             // signature must be returned unmodified. Keep empty signed blocks and source order.
             // https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ReasoningTextBlock.html
+            // A model that signs its reasoning refuses a block without a signature. A reply can
+            // hold both kinds when it came with a chat from another harness. A model that never
+            // signs gets its blocks back as they are.
+            ContentBlock::Reasoning {
+                signature: None, ..
+            } if signs_reasoning => None,
             ContentBlock::Reasoning { text, signature } if echo_reasoning => {
                 let mut reasoning = text_block(Node::str(text));
                 if let Some(signature) = signature {

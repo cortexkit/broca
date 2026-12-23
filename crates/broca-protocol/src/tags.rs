@@ -626,7 +626,16 @@ pub fn exposed_message(message: &Message) -> std::borrow::Cow<'_, Message> {
 /// is the model's own (an assistant message), and otherwise unchanged. Only text parts change:
 /// reasoning, tool-call arguments and tool results never do. Cleaning is idempotent, so a reply
 /// already cleaned comes back byte for byte.
+///
+/// A reply whose reasoning no request may send names the model that wrote it here
+/// ([`Message::made_by`]), never the mark that it is stored with.
 pub fn exposed_reply(message: &Message, clean: bool) -> std::borrow::Cow<'_, Message> {
+    if message.reasoning_is_only_shown() {
+        let mut exposed = message.clone();
+        exposed.origin = message.made_by().map(std::borrow::Cow::into_owned);
+        let exposed = exposed_reply(&exposed, clean).into_owned();
+        return std::borrow::Cow::Owned(exposed);
+    }
     if !clean || message.role != Role::Assistant {
         return std::borrow::Cow::Borrowed(message);
     }

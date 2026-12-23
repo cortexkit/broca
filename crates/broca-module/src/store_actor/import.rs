@@ -60,6 +60,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 };
                 (outcome, retire)
             }
+            StoreCommand::MoveIn(command) => self.move_in(*command).await,
             StoreCommand::InstallView(command) => (self.install_view(*command).await, false),
             // Served by the command loop, which applies a view while a run runs too.
             StoreCommand::ApplyView(_) => {
@@ -124,6 +125,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             super::warn_refusal(&self.key, None, "check the sealed move's first send", error);
             SendOutcome::Transient("broca could not read this import's sealed settings".into())
         })?;
+        // A package's import doesn't say which variant the chat goes on with, so any may.
+        let any_variant = receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.shape == crate::move_in::RECEIPT_SHAPE);
         let Some(seal) = receipt.and_then(|receipt| receipt.sealed_move) else {
             return Ok(());
         };
@@ -134,7 +139,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let sent = &request.model;
         if sent.provider_module_id == seal.provider
             && sent.model_id == seal.model
-            && request.variant == seal.variant
+            && (any_variant || request.variant == seal.variant)
             && preset.as_deref() == Some(&seal.preset)
         {
             return Ok(());
@@ -202,6 +207,39 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 
+    /// Refuses an import that its caller may not make: only the owner of the route's scope brings
+    /// a session into being with it.
+    pub(super) async fn admit_importer(
+        &self,
+        principal: &broca_protocol::BindPrincipal,
+        scope: Option<&broca_protocol::SessionScope>,
+    ) -> Result<(), Box<StoreOutcome>> {
+        // The import makes its principal the session's first owner, so it meets the scope
+        // reservation as a first send does: only the scope whose stamped bind reserved the
+        // session's address may import into it. An unreadable reservation refuses, transiently.
+        let reservation = self
+            .scope_reservation()
+            .await
+            .map_err(|error| Box::new(StoreOutcome::Transient(error)))?;
+        let reserved = broca_core::SessionOwnershipV1 {
+            reservation,
+            ..Default::default()
+        };
+        broca_core::scope_admission::check_reserved_scope(&reserved, Some(principal), scope)
+            .map_err(|refused| Box::new(StoreOutcome::ScopeRefused(refused)))?;
+        // Only the session's would-be owner imports, on a route scoped to it: the import makes
+        // that principal the session's owner.
+        let refused = match scope {
+            Some(scope) if scope.owner == *principal => return Ok(()),
+            Some(_) => ImportRefusal::new(
+                "owner_required",
+                "only the owner of the route's scope may import into its session",
+            ),
+            None => ImportRefusal::new("scope_required", "an import arrives on a scoped route"),
+        };
+        Err(Box::new(StoreOutcome::Refused(refused)))
+    }
+
     async fn import(&mut self, command: ImportCommand) -> (StoreOutcome, bool) {
         let ImportCommand {
             params,
@@ -249,46 +287,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 false,
             );
         }
-        // The import makes its principal the session's first owner, so it meets the scope
-        // reservation as a first send does: only the scope whose stamped bind reserved the
-        // session's address may import into it. An unreadable reservation refuses, transiently.
-        let reservation = match self.scope_reservation().await {
-            Ok(reservation) => reservation,
-            Err(error) => return (StoreOutcome::Transient(error), false),
-        };
-        let reserved = broca_core::SessionOwnershipV1 {
-            reservation,
-            ..Default::default()
-        };
-        if let Err(refusal) = broca_core::scope_admission::check_reserved_scope(
-            &reserved,
-            Some(&principal),
-            scope.as_ref(),
-        ) {
-            return (StoreOutcome::ScopeRefused(refusal), false);
-        }
-        // Only the session's would-be owner imports, on a route scoped to it: the import makes
-        // that principal the session's owner.
-        match &scope {
-            Some(scope) if scope.owner == principal => {}
-            Some(_) => {
-                return (
-                    StoreOutcome::Refused(ImportRefusal::new(
-                        "owner_required",
-                        "only the owner of the route's scope may import into its session",
-                    )),
-                    false,
-                )
-            }
-            None => {
-                return (
-                    StoreOutcome::Refused(ImportRefusal::new(
-                        "scope_required",
-                        "an import arrives on a scoped route",
-                    )),
-                    false,
-                )
-            }
+        if let Err(refused) = self.admit_importer(&principal, scope.as_ref()).await {
+            return (*refused, false);
         }
         let read = {
             let params = params.clone();
@@ -392,10 +392,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let key = self.key.clone();
         let write_failed = |error: String| {
             super::warn_refusal(&key, None, "write an import", error);
-            ImportRefusal::new(
-                "import_write_failed",
-                "broca could not save this import. Try again.",
-            )
+            write_failed()
         };
         let refused = |error: SessionError| match error {
             SessionError::Media(media) => {
@@ -476,6 +473,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         self.import_step("after_last_batch").await;
         drop(staged);
+        self.publish_staged(staging, attempt).await?;
+        Ok(seed.receipt)
+    }
+
+    /// Publishes what `attempt` staged over this session and takes the published session in. An
+    /// error says whether the actor must go away: once publishing has begun, the session on disk
+    /// may be either one, and the next open reads which.
+    pub(super) async fn publish_staged(
+        &mut self,
+        staging: &dyn ImportStaging<B>,
+        attempt: &str,
+    ) -> Result<(), (ImportRefusal, bool)> {
         let addr = self.session.address().clone();
         if let Err(error) = staging
             .publish(attempt, &addr, self.session.head_version())
@@ -485,13 +494,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             // no longer be the stored one: the actor goes away, and the next open reads which
             // it is. Nor may its close delete the session as one it created and left untouched.
             self.created = None;
-            return Err((write_failed(error), true));
+            super::warn_refusal(&self.key, None, "write an import", error);
+            return Err((write_failed(), true));
         }
         self.import_step("after_publish").await;
         let triple = self.session.head().triple.clone();
         let published = staging.load(addr, &triple).await.map_err(|error| {
             self.created = None;
-            super::warn_refusal(&key, None, "load the published import", error);
+            super::warn_refusal(&self.key, None, "load the published import", error);
             (
                 ImportRefusal::new(
                     "session_needs_recovery",
@@ -504,11 +514,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // The published session is a new history, which the index of the empty one it replaced
         // never saw: the index starts again from what the published session's open hands over.
         self.reopen_media().await;
-        Ok(seed.receipt)
+        Ok(())
     }
 
     /// Where a test stops an import as a crash would; nothing outside tests.
-    async fn import_step(&self, _step: &'static str) {
+    pub(super) async fn import_step(&self, _step: &'static str) {
         #[cfg(test)]
         if let Some(cut) = &self.import_cut {
             cut.hold(_step).await;
@@ -816,6 +826,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             })?;
         Ok(entries)
     }
+}
+
+fn write_failed() -> ImportRefusal {
+    ImportRefusal::new(
+        "import_write_failed",
+        "broca could not save this import. Try again.",
+    )
 }
 
 /// How many entries [`StoreActor::fits_history`] reads back at a time from a cut whose own
