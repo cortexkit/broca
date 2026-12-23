@@ -24,9 +24,13 @@
             "default_demand": "linux"
           },
           "siblings": [
-            "/Users/worker/projects/commons",
-            "/Users/worker/projects/claustrum"
-          ]
+            "/Users/example/projects/commons",
+            "/Users/example/projects/claustrum"
+          ],
+          "model": {
+            "provider": "anthropic",
+            "model": "claude-opus-5"
+          }
         },
         "preset": "worker",
         "system_text": {
@@ -55,6 +59,12 @@
                   "capabilities": [
                     "code.read/v1"
                   ]
+                },
+                {
+                  "name": "write",
+                  "capabilities": [
+                    "code.edit/v1"
+                  ]
                 }
               ]
             },
@@ -68,23 +78,15 @@
                   ]
                 },
                 {
-                  "name": "browser_use",
-                  "capabilities": [
-                    "browser.use/v1",
-                    "cerebellum:browser.use/v1"
-                  ]
-                },
-                {
-                  "name": "computer_use",
-                  "capabilities": [
-                    "cerebellum:computer.use/v1",
-                    "computer.use/v1"
-                  ]
-                },
-                {
                   "name": "knowhow",
                   "capabilities": [
                     "prefrontal-core:knowhow.read/v1"
+                  ]
+                },
+                {
+                  "name": "notify",
+                  "capabilities": [
+                    "prefrontal-core:notify/v1"
                   ]
                 },
                 {
@@ -101,14 +103,15 @@
       },
       "request_file": "catalog-requests/optional-tool-two-phase-broca-text.json",
       "answer": {
-        "composition_digest": "ae5f5d0a9238f443ea4676e31000c9233381a4c07ee962bd941c3d51fe933fb4",
+        "composition_digest": "c39930d6b85fdc167adf31d66ce8f5b00adc1dc697eb8428d70ce76e0ecd1788",
         "tool_names": [
           "bash",
           "edit",
-          "read"
+          "read",
+          "write"
         ],
         "system_text": {
-          "composition_digest": "ae5f5d0a9238f443ea4676e31000c9233381a4c07ee962bd941c3d51fe933fb4"
+          "composition_digest": "c39930d6b85fdc167adf31d66ce8f5b00adc1dc697eb8428d70ce76e0ecd1788"
         }
       }
     }
@@ -130,10 +133,10 @@
           "provider_code": "catalog_refused"
         }
       ],
-      "composition_digest": "ae5f5d0a9238f443ea4676e31000c9233381a4c07ee962bd941c3d51fe933fb4"
+      "composition_digest": "c39930d6b85fdc167adf31d66ce8f5b00adc1dc697eb8428d70ce76e0ecd1788"
     }
   },
-  "settled": "BROCA, room #881",
+  "settled": "the runner contract",
   "runner_declaration": {
     "hooks": false,
     "compaction": false,

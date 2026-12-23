@@ -2,7 +2,7 @@
 
 `fetch-plan-v1/` contains payload files copied byte-for-byte from
 `test-vectors/fetch-plan-v1/` in the prefrontal repository at commit
-`65195cc3fbc437eb55950874b593a3d1eb319e60`. The local README describes fixture
+`61916e784b9cb30a1c158f41a7587f40bf936e14`. The local README describes fixture
 formats and reproduction; payloads and digest sidecars are not edited here.
 
 The admission tests (`tests/vectors.rs`) read every `admission/*.json` case and the plan,

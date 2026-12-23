@@ -24,8 +24,8 @@
             "default_demand": "linux"
           },
           "siblings": [
-            "/Users/worker/projects/commons",
-            "/Users/worker/projects/claustrum"
+            "/Users/example/projects/commons",
+            "/Users/example/projects/claustrum"
           ]
         },
         "preset": "worker",
@@ -153,5 +153,5 @@
       "fetch-plan-optional-tools/v1"
     ]
   },
-  "settled": "BROCA, room #881"
+  "settled": "the runner contract"
 }

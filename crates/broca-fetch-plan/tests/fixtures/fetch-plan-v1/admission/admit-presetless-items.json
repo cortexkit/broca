@@ -1,0 +1,81 @@
+{
+  "plan": "plans/presetless-items.json",
+  "composition": "compositions/presetless-items.json",
+  "declarations": [
+    {
+      "provider": "presetless-provider",
+      "params": {},
+      "answer": {
+        "subscriptions": [
+          {
+            "hook": "pre_user",
+            "ops": [
+              "append"
+            ],
+            "on_unavailable": "refuse",
+            "budget_ms": 1000
+          },
+          {
+            "hook": "post_tool",
+            "tools": [
+              "read"
+            ],
+            "ops": [
+              "append"
+            ],
+            "on_unavailable": "refuse",
+            "budget_ms": 1000
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "admitted": true,
+    "frozen_step_transform_items": [
+      {
+        "provider": "presetless-provider",
+        "params": {},
+        "subscriptions": [
+          {
+            "hook": "pre_user",
+            "ops": [
+              "append"
+            ],
+            "on_unavailable": "refuse",
+            "budget_ms": 1000
+          },
+          {
+            "hook": "post_tool",
+            "tools": [
+              "read"
+            ],
+            "ops": [
+              "append"
+            ],
+            "on_unavailable": "refuse",
+            "budget_ms": 1000
+          }
+        ]
+      }
+    ]
+  },
+  "runner_declaration": {
+    "hooks": true,
+    "compaction": true,
+    "capabilities": [
+      "system_text_default"
+    ]
+  },
+  "provider_catalog": [
+    {
+      "module_id": "presetless-provider",
+      "capabilities": {
+        "provides": [
+          "system-text-default/v1"
+        ]
+      }
+    }
+  ],
+  "settled": "the runner contract"
+}

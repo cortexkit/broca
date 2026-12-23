@@ -116,6 +116,7 @@ TOOLS = {
     "aft": {
         "read": ["code.read/v1"],
         "edit": ["code.edit/v1"],
+        "write": ["code.edit/v1"],
         "bash": ["shell.exec/v1"],
         "bash_status": ["shell.exec/v1"],
     },
@@ -127,6 +128,7 @@ TOOLS = {
     },
     "prefrontal-core": {
         "ask": ["prefrontal-core:parent.ask/v1"],
+        "notify": ["prefrontal-core:notify/v1"],
         "knowhow": ["prefrontal-core:knowhow.read/v1"],
         "sidekick": ["prefrontal-core:sidekick.research/v1"],
         "browser_use": ["browser.use/v1", "cerebellum:browser.use/v1"],
@@ -139,10 +141,9 @@ TOOLS = {
     },
 }
 
-# Magic Context's non-compacting head catalog, read from the sibling checkout:
-# magic-context/docs/designs/mc-tool-catalog-v1/tools-only.answer.json:201-204
-# and crates/mc-module/src/tool_catalog.rs:640-641. Workers and readers do not
-# receive this catalog unless Magic Context is the plan's compaction provider.
+# The tools Magic Context's catalog serves to a head that it does not compact.
+# Workers and readers do not receive this catalog unless Magic Context is the
+# plan's compaction provider.
 MC_NON_COMPACTING_TOOLS = ["ctx_memory", "ctx_note", "ctx_search"]
 
 
@@ -162,7 +163,10 @@ def composition(entries: dict[str, list[str]]) -> dict:
 
 
 def item(provider, preset, params=None, **extra):
-    value = {"provider": provider, "preset": preset, "params": params or {}}
+    value = {"provider": provider}
+    if preset is not None:
+        value["preset"] = preset
+    value["params"] = params or {}
     value.update(extra)
     return value
 
@@ -182,7 +186,7 @@ AFT_WORKER_PARAMS = {
         "enabled": True,
         "default_demand": "linux",
     },
-    "siblings": ["/Users/worker/projects/commons", "/Users/worker/projects/claustrum"],
+    "siblings": ["/Users/example/projects/commons", "/Users/example/projects/claustrum"],
 }
 AFT_READER_PARAMS = {
     "behavior": "autonomous",
@@ -196,6 +200,7 @@ CORE_BROCA_TOOL_PARAMS = {"exclude": ["web_search"]}
 # without it (`system_text_model_required`). The same model as the first
 # send's `model` below.
 CORE_PERSONA_PARAMS = {"model": {"provider": "anthropic", "id": "claude-opus-5", "variant": "max"}}
+BROCA_MODEL = {"provider": "anthropic", "model": "claude-opus-5"}
 MC_SUBSCRIPTIONS = [
     {"hook": "pre_user", "ops": ["append"], "on_unavailable": "refuse", "budget_ms": 1000},
     {"hook": "post_tool", "tools": ["read"], "ops": ["append"], "on_unavailable": "refuse", "budget_ms": 1000},
@@ -274,15 +279,18 @@ items[1], items[2] = items[2], items[1]
 plans["broca-head-text-reordered"] = ("broca-head", reordered)
 
 # A Broca worker: core's worker helpers and role text, and AFT tools and text.
-# Magic Context does not compact, so it
-# supplies neither tools nor text to this worker.
+# Magic Context does not compact, so it supplies neither tools nor text.
+# The tool set and AFT model params match the worker plan sample emitted by
+# worker_catalog_tracks_the_routed_model_on_launch_and_refresh.
+BROCA_WORKER_CORE_TOOLS = ["ask", "notify", "knowhow", "sidekick"]
+BROCA_WORKER_AFT_TOOLS = ["read", "edit", "write", "bash"]
 compositions["broca-worker"] = composition(
-    {"aft": ["read", "edit", "bash"], "prefrontal-core": ["ask", "browser_use", "computer_use", "knowhow", "sidekick"]}
+    {"aft": BROCA_WORKER_AFT_TOOLS, "prefrontal-core": BROCA_WORKER_CORE_TOOLS}
 )
 plans["broca-worker"] = (
     "broca-worker",
     plan(
-        [item("aft", "worker", AFT_WORKER_PARAMS),
+        [item("aft", "worker", {**AFT_WORKER_PARAMS, "model": BROCA_MODEL}),
          item("prefrontal-core", "worker", CORE_BROCA_TOOL_PARAMS)],
         [item("prefrontal-core", "worker", {"role": "mason"}),
          item("aft", "worker")],
@@ -310,7 +318,7 @@ compositions["broca-reader"] = composition(
 plans["broca-reader"] = (
     "broca-reader",
     plan(
-        [item("aft", "reader", AFT_READER_PARAMS)],
+        [item("aft", "reader", {**AFT_READER_PARAMS, "model": BROCA_MODEL})],
         [item("prefrontal-core", "reader", {"role": "reader"}),
          item("aft", "reader")],
         None,
@@ -411,8 +419,8 @@ plans["broca-head-optional-text"] = ("broca-head-optional-text", optional_text)
 
 # A worker whose required tool item names a module that is not installed.
 compositions["broca-worker-unknown-provider"] = composition(
-    {"aft": ["read", "edit", "bash"], "no-such-module": [],
-     "prefrontal-core": ["ask", "browser_use", "computer_use", "knowhow", "sidekick"]}
+    {"aft": BROCA_WORKER_AFT_TOOLS, "no-such-module": [],
+     "prefrontal-core": BROCA_WORKER_CORE_TOOLS}
 )
 unknown = copy.deepcopy(plans["broca-worker"][1])
 unknown["tool_items"].append(item("no-such-module", "worker"))
@@ -480,6 +488,17 @@ comp["providers"][0]["tools"][0]["extension"] = "keep tool member"
 compositions["optional-tool-two-phase"] = comp
 plans["optional-tool-two-phase"] = ("optional-tool-two-phase", value)
 
+# A synthetic provider with no preset variants can fill every item role.
+# Omitted presets are not null or empty strings, including on hook declarations.
+compositions["presetless-items"] = composition({"prefrontal-core": [], "presetless-provider": []})
+plans["presetless-items"] = ("presetless-items", plan(
+    [item("presetless-provider", None)],
+    [item("prefrontal-core", "worker", {"role": "mason"}), item("presetless-provider", None)],
+    item("presetless-provider", None),
+    [item("presetless-provider", None, subscriptions=MC_SUBSCRIPTIONS)],
+    compositions["presetless-items"],
+))
+
 # Include on_unavailable and budget_ms in the composition hash, not only
 # the plan identity. Core always serializes the step-transform list, as `[]`
 # when the session has none, in the composition as in the plan.
@@ -541,6 +560,7 @@ write_text(
         {
             "prompt": "Start the session.",
             "send_id": "snd_01JB3Y2W0QFZ7N5K8R4T6V9X1C",
+            "on_restart": "resume",
             "model": MODEL,
             "plan": plans["broca-head"][1],
         }
@@ -577,7 +597,7 @@ calls = {
         "call_key": "pf:01JB3Y6B2C3D4E5F6G7H8J9K0M",
         "origin": {
             "carrier": {"kind": "reserved", "module_id": "subc-mcp"},
-            "call_key": "cc:toolu_01A2B3C4D5E6F7G8H9J0K1L2M3",
+            "call_key": "cc:toolu_Example000000000000000000",
         },
     },
     "relayed-web-search-from-opencode-plugin": {
@@ -677,7 +697,7 @@ head_digest = plans["broca-head"][1]["composition_digest"]
 
 outcomes = {
     "refuse-required-unknown-provider": {
-        "design": "D 4.5 'One deadline covers all fetches'; D 10.6 Refusals",
+        "design": "'One deadline covers all fetches'; Refusals",
         **plan_ref("broca-worker-unknown-provider"),
         "fetches": [{"provider": "no-such-module", "route_open": "unknown_module"}],
         "expected": {
@@ -689,7 +709,7 @@ outcomes = {
         },
     },
     "admit-optional-text-unknown-provider": {
-        "design": "D 4.5 'Optional items'; D 10.6 'The admission reply'",
+        "design": "'Optional items'; 'The admission reply'",
         **plan_ref("broca-head-optional-text"),
         "fetches": [{"provider": "notes-provider", "route_open": "unknown_module"}],
         "expected": {
@@ -698,7 +718,7 @@ outcomes = {
         },
     },
     "refuse-plan-composition-digest-mismatch": {
-        "design": "errata 'Stage-2 plan wire' (composition_digest rule); this README 'Plan'",
+        "design": "composition_digest rule; this README 'Plan'",
         "plan_inline": {
             **plans["broca-head"][1],
             "composition_digest": "0" * 64,
@@ -712,7 +732,7 @@ outcomes = {
         },
     },
     "refuse-fetch-composition-digest-mismatch": {
-        "design": "D 4.5 'Staleness check'",
+        "design": "'Staleness check'",
         **plan_ref("broca-head"),
         "fetches": [
             catalog_reply(
@@ -739,7 +759,7 @@ outcomes = {
         },
     },
     "refuse-fetched-tools-differ-from-composition": {
-        "design": "D 4.5 'Staleness check'",
+        "design": "'Staleness check'",
         **plan_ref("broca-head"),
         "fetches": [
             catalog_reply(
@@ -763,7 +783,7 @@ outcomes = {
         },
     },
     "refuse-tool-name-collision": {
-        "design": "D 4.5 'Tool-name collisions refuse admission'; plan decision 5 (exclude)",
+        "design": "'Tool-name collisions refuse admission'",
         **plan_ref("broca-head-plexus-no-exclude"),
         "expected": {
             "admitted": False,
@@ -776,7 +796,7 @@ outcomes = {
         },
     },
     "refuse-later-send-with-different-plan": {
-        "design": "D 4.5 'The freeze covers the whole session'",
+        "design": "'The freeze covers the whole session'",
         "first_send": "sends/broca-head-first-send.json",
         "later_plan": "plans/broca-head-text-reordered.json",
         "expected": {
@@ -832,6 +852,12 @@ for case, name, admitted_name in [
                      "composition_digest": sha256_hex(jcs(admitted))}},
     }
 
+def planned_tools(composition: dict, provider: str) -> list[str]:
+    """The tools that `provider` has in `composition`: it answers them to the second request too."""
+    entry = next(e for e in composition["providers"] if e["provider"] == provider)
+    return [tool["name"] for tool in entry["tools"]]
+
+
 phase_two_request = {"params": AFT_WORKER_PARAMS, "preset": "worker",
                      "system_text": {"preset": "worker", "params": {}},
                      "composition": admitted_compositions["optional-tool-two-phase"]}
@@ -841,13 +867,14 @@ outcomes["admit-optional-tool-two-phase"]["fetches"].append({
     "provider": "aft", "phase": "text", "request": phase_two_request,
     "request_file": "catalog-requests/optional-tool-two-phase-text.json",
     "answer": {"composition_digest": sha256_hex(jcs(phase_two_request["composition"])),
-               "tool_names": ["bash", "edit", "read"], "system_text": {
+               "tool_names": planned_tools(phase_two_request["composition"], "aft"),
+               "system_text": {
                    "composition_digest": sha256_hex(jcs(phase_two_request["composition"])),
                 }},
 })
 
 phase_two_broca_request = {
-    "params": AFT_WORKER_PARAMS,
+    "params": {**AFT_WORKER_PARAMS, "model": BROCA_MODEL},
     "preset": "worker",
     "system_text": {"preset": "worker", "params": {}},
     "composition": admitted_compositions["broca-worker-optional-tool-two-phase"],
@@ -862,7 +889,7 @@ outcomes["admit-optional-tool-two-phase-broca"]["fetches"].append({
     "request_file": "catalog-requests/optional-tool-two-phase-broca-text.json",
     "answer": {
         "composition_digest": sha256_hex(jcs(phase_two_broca_request["composition"])),
-        "tool_names": ["bash", "edit", "read"],
+        "tool_names": planned_tools(phase_two_broca_request["composition"], "aft"),
         "system_text": {
             "composition_digest": sha256_hex(jcs(phase_two_broca_request["composition"])),
         },
@@ -950,15 +977,26 @@ outcomes["refuse-later-plan-after-planless-first-episode"] = {
 }
 
 def declaration_reply(subscriptions, preset="worker"):
-    return {"provider": "magic-context", "preset": preset, "params": {},
-            "answer": {"subscriptions": subscriptions}}
+    return item("magic-context", preset, answer={"subscriptions": subscriptions})
+
+outcomes["admit-presetless-items"] = {
+    **plan_ref("presetless-items"),
+    "declarations": [{"provider": "presetless-provider", "params": {},
+                      "answer": {"subscriptions": MC_SUBSCRIPTIONS}}],
+    "expected": {"admitted": True,
+                 "frozen_step_transform_items": plans["presetless-items"][1]["step_transform_items"]},
+    "runner_declaration": {"hooks": True, "compaction": True,
+                           "capabilities": ["system_text_default"]},
+    "provider_catalog": [{"module_id": "presetless-provider", "capabilities": {
+        "provides": ["system-text-default/v1"]}}],
+}
 
 for name in ["pre-tool-declared", "pre-tool-tightened"]:
     outcomes[f"admit-{name}"] = {
         **plan_ref(name), "declarations": [declaration_reply([DECLARED_PRE_TOOL])],
         "expected": {"admitted": True,
                      "frozen_step_transform_items": plans[name][1]["step_transform_items"]},
-        "settled": "Extensibility room, 2026-10-01 #912–#916; BROCA #915",
+        "settled": "the runner contract",
     }
 
 mutate_subscription = {**DECLARED_PRE_TOOL, "phase": "mutate"}
@@ -969,7 +1007,7 @@ outcomes["admit-pre-tool-two-phase"] = {
         "admitted": True,
         "frozen_step_transform_items": plans["pre-tool-two-phase"][1]["step_transform_items"],
     },
-    "settled": "Extensibility room, 2026-10-01 #912–#916; BROCA #915",
+    "settled": "the runner contract",
 }
 outcomes["admit-text-only-and-hook-only"] = {
     **plan_ref("text-only-and-hook-only"),
@@ -978,7 +1016,7 @@ outcomes["admit-text-only-and-hook-only"] = {
         "admitted": True,
         "frozen_step_transform_items": plans["text-only-and-hook-only"][1]["step_transform_items"],
     },
-    "settled": "Extensibility room, 2026-10-01 #912–#916; BROCA #915",
+    "settled": "the runner contract",
 }
 
 HOOK_PLAN_NAMES = [
@@ -992,7 +1030,7 @@ for name in HOOK_PLAN_NAMES:
         **plan_ref(name),
         "runner_declaration": {"hooks": False, "compaction": True},
         "expected": refusal("invalid_params", {"field": "plan.step_transform_items"}),
-        "settled": "BROCA, fleet #1684–#1685",
+        "settled": "the runner contract",
     }
 
 invalid = copy.deepcopy(plans["pre-tool-declared"][1])
@@ -1003,7 +1041,7 @@ outcomes["refuse-pre-tool-append"] = {
         "field": "plan.step_transform_items", "item": 0, "subscription": 0,
         "problem": "ops_on_pre_tool",
     }),
-    "settled": "Extensibility room, 2026-10-01 #912–#916; MC Q5/Q11",
+    "settled": "the runner contract",
 }
 
 for field, declaration in [
@@ -1015,7 +1053,7 @@ for field, declaration in [
         "expected": refusal("plan_stale", {"differences": [
             {"kind": "subscription_loosened", "provider": "magic-context", "hook": "pre_tool", "phase": "validate", "field": field},
         ]}),
-        "settled": "Extensibility room, 2026-10-01 #912–#916; BROCA #915",
+        "settled": "the runner contract",
     }
 for name, declarations, difference in [
     ("hook-gone", [declaration_reply([])], "subscription_missing"),
@@ -1028,7 +1066,7 @@ for name, declarations, difference in [
              if difference == "preset_missing" else
              {"kind": difference, "provider": "magic-context", "hook": "pre_tool", "phase": "validate"}),
         ]}),
-        "settled": "Extensibility room, 2026-10-01 #912–#916; BROCA #915",
+        "settled": "the runner contract",
     }
 
 for field in ["tools", "ops"]:
@@ -1096,7 +1134,7 @@ write_text(HERE / "catalog-requests.json", pretty({
 }))
 
 for name, value in outcomes.items():
-    value.setdefault("settled", "BROCA, room #881")
+    value.setdefault("settled", "the runner contract")
     if "runner_declaration" not in value:
         plan_path = value.get("plan")
         plan_name = Path(plan_path).stem if isinstance(plan_path, str) else None
