@@ -87,6 +87,10 @@ pub struct BatchClaim<'a> {
     pub body_digest: &'a str,
     /// The catalog facts the batch is priced and checked by, frozen at first admission.
     pub frozen_row: &'a str,
+    /// The trust id of the catalog `frozen_row` was taken from, or `None` when that catalog has
+    /// none or its id is not known. Stored only with a first admission: a resumed batch keeps the
+    /// prices and the id recorded for it.
+    pub trust_id: Option<&'a str>,
     pub scope: &'a BatchScope,
     /// The ceiling this call sent, in nanodollars (rounded down). `None` sends no ceiling.
     pub ceiling_nanos: Option<u64>,
@@ -213,13 +217,15 @@ pub struct SystemOneStore {
     fact_generation: AtomicU64,
     owner_dir: Option<PathBuf>,
     owner_prefix: String,
+    /// The state root's feature floor, raised before a trust id is first stored.
+    feature_floor: Option<PathBuf>,
     /// Each owner keeps its OS lock until the owning store is dropped. An executing call
     /// holds the store alive; killing its process releases the lock without requiring Drop.
     owner_lifetimes: Mutex<HashMap<String, File>>,
 }
 
 mod routing;
-pub use routing::RoutingRecord;
+pub use routing::{FrozenChoice, RoutingRecord};
 
 fn to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
@@ -282,8 +288,24 @@ impl SystemOneStore {
             fact_generation: AtomicU64::new(0),
             owner_dir,
             owner_prefix,
+            feature_floor: None,
             owner_lifetimes: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Name the feature floor of the state root that holds this store. Without one, a write that
+    /// carries a trust id is refused.
+    pub fn with_feature_floor(mut self, path: impl Into<PathBuf>) -> Self {
+        self.feature_floor = Some(path.into());
+        self
+    }
+
+    /// Raise the state root's feature floor for a write that carries a trust id. The writes that
+    /// take an id do this themselves; call it before storing opaque text that names one, such as
+    /// a routing journal. When this fails, nothing that names an id may be written.
+    pub fn raise_trust_id_floor(&self) -> Result<()> {
+        crate::trust_floor::raise_for_trust_id(self.feature_floor.as_deref())
+            .map_err(SystemOneStoreError)
     }
 
     fn initialize_schema(conn: &mut Connection) -> Result<()> {
@@ -642,11 +664,15 @@ impl SystemOneStore {
             trust_id,
         )) = existing
         else {
+            if claim.trust_id.is_some() {
+                self.raise_trust_id_floor()?;
+            }
             tx.execute(
                 "INSERT INTO batch (role, batch_id, model, identity, body_digest, frozen_row,
                                     ceiling_nanos, spent_nanos, state, owner, started_at_ms,
-                                     admitted_at_ms, scope_json, routing_choice, routing_runs, routing_pending)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 'running', ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                     admitted_at_ms, scope_json, routing_choice, routing_runs, routing_pending,
+                                     trust_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 'running', ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 rusqlite::params![
                     claim.role,
                     claim.batch_id,
@@ -662,6 +688,7 @@ impl SystemOneStore {
                     routed.then_some("null"),
                     routed.then_some("{}"),
                     routed.then_some(1),
+                    claim.trust_id,
                 ],
             )?;
             tx.commit()?;
@@ -1166,6 +1193,7 @@ mod lookup_tests {
             identity: r#"{"items":["x"]}"#,
             body_digest: "digest-1",
             frozen_row: r#"{"input_rate_nanos":42}"#,
+            trust_id: None,
             scope,
             ceiling_nanos: Some(7),
             owner: "p",
@@ -1275,6 +1303,7 @@ mod owner_lifetime_tests {
             identity: "{}",
             body_digest: "digest",
             frozen_row: "{}",
+            trust_id: None,
             scope,
             ceiling_nanos: Some(1),
             owner,

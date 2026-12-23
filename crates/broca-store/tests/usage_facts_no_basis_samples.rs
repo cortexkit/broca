@@ -305,6 +305,7 @@ fn capture(dir: &Path) -> BTreeMap<&'static str, Vec<u8>> {
                 identity: "{}",
                 body_digest: "synthetic-digest",
                 frozen_row: "{}",
+                trust_id: None,
                 scope: &scope,
                 ceiling_nanos: None,
                 owner: "synthetic-process",

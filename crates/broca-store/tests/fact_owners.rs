@@ -151,6 +151,7 @@ fn system_one_fact(
                 identity: "{}",
                 body_digest: "synthetic-digest",
                 frozen_row: "{}",
+                trust_id: None,
                 scope: &scope,
                 ceiling_nanos: None,
                 owner: "synthetic-process",

@@ -41,6 +41,7 @@ pub mod session_refs;
 mod sqlite_writer;
 pub use sqlite_writer::open_sqlite_writer;
 pub mod system_one;
+mod trust_floor;
 pub use state_marker::{refuse_marked_state_root, MarkedStateRoot, STATE_FORMAT_MARKER};
 
 /// Reserve a logical session's storage address and verify its history through

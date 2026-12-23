@@ -48,10 +48,10 @@ impl Extractor {
         stored: Option<&StoredBatch>,
     ) -> Result<ToolAdmission, Refusal> {
         let request = self.tool_request(params)?;
-        let frozen_row = if let Some(stored) = stored {
-            stored.frozen_row.clone()
+        let (frozen_row, trust_id) = if let Some(stored) = stored {
+            (stored.frozen_row.clone(), stored.trust_id.clone())
         } else {
-            let row = self.live_row(&request.model)?;
+            let ListedRow { row, trust_id } = self.live_row(&request.model)?;
             if row.input_rate_nanos.is_none_or(|rate| rate < 0)
                 || row.output_rate_nanos.is_some_and(|rate| rate > 0)
             {
@@ -61,12 +61,17 @@ impl Extractor {
                 )
                 .expect("the contract classifies cost_unpriceable"));
             }
-            serde_json::to_string(&row.input_rate_nanos).expect("the input rate encodes")
+            let rate =
+                serde_json::to_string(&row.input_rate_nanos).expect("the input rate encodes");
+            (rate, trust_id)
         };
         // Whether the sign-in Clairic would send with is billed per token is the vault's answer.
         // A stored batch reaching here has no outcome yet, so it would send again.
         self.tool_clairic()?;
-        Ok(ToolAdmission { frozen_row })
+        Ok(ToolAdmission {
+            frozen_row,
+            trust_id,
+        })
     }
 
     /// The Clairic client the extraction tool sends with (see `SystemOne::tool_provider`). It is

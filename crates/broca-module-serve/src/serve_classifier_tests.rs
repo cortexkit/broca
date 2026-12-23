@@ -897,6 +897,7 @@ async fn startup_replays_committed_measurement_intents_before_serving() {
                 identity: "{}",
                 body_digest: "digest",
                 frozen_row: "{}",
+                trust_id: None,
                 scope: &scope,
                 ceiling_nanos: None,
                 owner: "dead-process",
