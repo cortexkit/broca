@@ -402,8 +402,9 @@ impl<B: SessionBackend> SealedPart<B> {
     }
 
     /// The records of the part's session that `id` names, with their seqs, as
-    /// [`Session::find_id`] finds them in a session. Only sealed ones, and the messages they
-    /// belong to can lie after the part: ask for the message to tell. Reads a few index pages and
+    /// [`Session::find_id`] finds them in a session. Only sealed ones. The messages they belong to
+    /// can lie after the part, or an undo dropped them, which leaves these records: ask for the
+    /// message to tell. Reads a few index pages and
     /// one block for each record.
     pub async fn records_by_id(
         &self,
