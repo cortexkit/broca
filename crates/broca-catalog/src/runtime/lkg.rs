@@ -1,30 +1,55 @@
 //! The last-known-good catalog on disk: read at boot, written after each accepted refresh.
 
-use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read};
 use std::path::Path;
 
 use broca_owner_only::OpenOptions;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::{
-    AuthMethodContextLimits, CatalogRefreshError, FusiformCatalogResponse, RowExclusion,
-    ServingCatalog,
+    existence, AuthMethodContextLimits, CatalogRefreshError, PackedCatalogResponse, PackedFacts,
+    RowExclusion,
 };
 
-#[derive(Serialize, Deserialize)]
-pub(super) struct LkgDocument<'a> {
+/// The saved copy as it is written: the response's own fields, then the overlay.
+#[derive(Serialize)]
+struct LkgDocument<'a> {
     #[serde(flatten)]
-    pub(super) catalog: Cow<'a, FusiformCatalogResponse>,
-    #[serde(
-        default,
-        skip_serializing_if = "super::AuthMethodContextLimits::is_empty"
-    )]
-    pub(super) auth_method_context_limits: Cow<'a, AuthMethodContextLimits>,
+    catalog: &'a PackedCatalogResponse,
+    #[serde(skip_serializing_if = "AuthMethodContextLimits::is_empty")]
+    auth_method_context_limits: &'a AuthMethodContextLimits,
 }
 
-pub(super) fn load_lkg(path: &Path) -> Result<Option<LkgDocument<'static>>, String> {
+/// The saved copy as it is read. Its catalog fields are listed here, not flattened from
+/// [`PackedCatalogResponse`], because serde reads a flattened struct by first building a tree of
+/// the whole document.
+#[derive(Deserialize)]
+struct SavedDocument {
+    source: String,
+    #[serde(default)]
+    trust_id: Option<String>,
+    resolved_at_ms: i64,
+    catalog_version: i64,
+    models: BTreeMap<String, PackedFacts>,
+    #[serde(default)]
+    withheld: Vec<Value>,
+    #[serde(default)]
+    uncertain: Vec<Value>,
+    #[serde(default)]
+    wire_corrections: Vec<Value>,
+    #[serde(default)]
+    auth_method_context_limits: AuthMethodContextLimits,
+}
+
+pub(super) struct SavedCatalog {
+    pub(super) catalog: PackedCatalogResponse,
+    pub(super) auth_method_context_limits: AuthMethodContextLimits,
+}
+
+pub(super) fn load_lkg(path: &Path) -> Result<Option<SavedCatalog>, String> {
     let mut file = match OpenOptions::new().read(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -33,9 +58,21 @@ pub(super) fn load_lkg(path: &Path) -> Result<Option<LkgDocument<'static>>, Stri
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|error| format!("read {}: {error}", path.display()))?;
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|error| format!("decode {}: {error}", path.display()))
+    let document: SavedDocument = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("decode {}: {error}", path.display()))?;
+    Ok(Some(SavedCatalog {
+        catalog: PackedCatalogResponse {
+            source: document.source,
+            trust_id: document.trust_id,
+            resolved_at_ms: document.resolved_at_ms,
+            catalog_version: document.catalog_version,
+            models: document.models,
+            withheld: document.withheld,
+            uncertain: document.uncertain,
+            wire_corrections: document.wire_corrections,
+        },
+        auth_method_context_limits: document.auth_method_context_limits,
+    }))
 }
 
 /// Persists `response` as the LKG, as a restart would load it: each row `excluded` says is still
@@ -43,16 +80,20 @@ pub(super) fn load_lkg(path: &Path) -> Result<Option<LkgDocument<'static>>, Stri
 /// a document a restart couldn't load at all (one that `open` would refuse) is refused here and
 /// the earlier LKG stays.
 ///
+/// The caller has assembled a serving catalog from `response`, or holds one assembled from the
+/// same rows, so a restart can load those. Only the rows taken from the earlier LKG are checked
+/// here. Each replaces a present row of the same identity, so it adds no provider, and an
+/// `existence` state this build does not know is all that could refuse the document.
+///
 /// A response with a trust id is written only after `feature_floor` durably lists the format
 /// that covers the id, so no build that would ignore the id can be placed on this copy.
 pub(super) fn persist_bootable_lkg(
     path: &Path,
-    response: &FusiformCatalogResponse,
+    mut response: PackedCatalogResponse,
     auth_method_context_limits: &AuthMethodContextLimits,
     excluded: &[RowExclusion],
     feature_floor: Option<&Path>,
 ) -> Result<(), CatalogRefreshError> {
-    let mut persisted = Cow::Borrowed(response);
     let kept: Vec<&str> = excluded
         .iter()
         .filter(|row| row.kept_previous)
@@ -61,21 +102,20 @@ pub(super) fn persist_bootable_lkg(
     if !kept.is_empty() {
         // The file can be newer than memory when a write reached the disk and then failed, so
         // check that its rows are of the same trust period.
-        if let Some(previous) = load_lkg(path)
+        if let Some(mut previous) = load_lkg(path)
             .ok()
             .flatten()
             .filter(|previous| previous.catalog.trust_id == response.trust_id)
         {
-            let persisted = persisted.to_mut();
             for identity in kept {
-                if let Some(row) = previous.catalog.models.get(identity) {
-                    persisted.models.insert(identity.to_owned(), row.clone());
+                if let Some(row) = previous.catalog.models.remove(identity) {
+                    existence(identity, &row.read())?;
+                    response.models.insert(identity.to_owned(), row);
                 }
             }
         }
     }
-    ServingCatalog::from_fusiform(&persisted.models, None)?;
-    if persisted.trust_id.is_some() {
+    if response.trust_id.is_some() {
         let floor = feature_floor.ok_or_else(|| {
             CatalogRefreshError::FeatureFloor("no feature floor is configured".into())
         })?;
@@ -86,8 +126,8 @@ pub(super) fn persist_bootable_lkg(
     persist_lkg(
         path,
         &LkgDocument {
-            catalog: persisted,
-            auth_method_context_limits: Cow::Borrowed(auth_method_context_limits),
+            catalog: &response,
+            auth_method_context_limits,
         },
     )
 }
@@ -96,8 +136,6 @@ pub(super) fn persist_lkg(
     path: &Path,
     response: &impl Serialize,
 ) -> Result<(), CatalogRefreshError> {
-    let bytes = serde_json::to_vec(response)
-        .map_err(|error| CatalogRefreshError::Serialize(error.to_string()))?;
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -117,9 +155,12 @@ pub(super) fn persist_lkg(
     let write_result = (|| {
         let mut options = OpenOptions::new();
         options.create(true).truncate(true).write(true);
-        let mut file = options.open(&temp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+        // Written as it is serialized, so the whole text is never held beside the rows.
+        let mut file = BufWriter::with_capacity(64 * 1024, options.open(&temp)?);
+        serde_json::to_writer(&mut file, response)?;
+        file.into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?
+            .sync_all()?;
         fs::rename(&temp, path)?;
         broca_records::fs_ops::sync_dir(parent)
     })();

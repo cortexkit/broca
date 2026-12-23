@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use broca_catalog::runtime::AuthMethodContextLimits;
-use broca_catalog::FusiformCatalogResponse;
+use broca_catalog::PackedCatalogResponse;
 use broca_protocol::AuthMethod;
 
 use super::{decode_tool_response, CatalogPoller, PollError, ReadError};
@@ -17,7 +17,7 @@ impl CatalogPoller {
     /// pages, so neither may be installed. Any other failure costs only this overlay.
     pub(super) async fn read_chatgpt_context_limits(
         &self,
-        ordinary: &FusiformCatalogResponse,
+        ordinary: &PackedCatalogResponse,
     ) -> Result<AuthMethodContextLimits, ReadError> {
         let method = AuthMethod::Chatgpt.as_token();
         let mut handle =
@@ -41,7 +41,7 @@ impl CatalogPoller {
                 1,
             )
             .await
-            .and_then(decode_tool_response);
+            .and_then(|reply| decode_tool_response(&reply));
         let page = match result {
             Ok(page) => page,
             Err(ReadError::Failed(PollError::Refused {
@@ -93,6 +93,7 @@ impl CatalogPoller {
                 ))
                 .into());
             };
+            let facts = facts.read();
             if let Some(value) = facts.get(CONTEXT_FACT).filter(|value| !value.is_null()) {
                 let limit = value.as_u64().ok_or_else(|| {
                     PollError::Protocol(format!(

@@ -1,18 +1,22 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use broca_catalog::{
-    CatalogCache, CatalogSnapshot, FusiformCatalogResponse, FUSIFORM_FACT_PREFIXES,
-};
+use broca_catalog::{CatalogCache, CatalogSnapshot, PackedCatalogResponse, FUSIFORM_FACT_PREFIXES};
+use broca_diagnostics::JobKind;
 use broca_protocol::BindIdentity;
 use broca_subc::{ConnError, RouteHandle, SubcConnection};
+use serde::de::value::MapDeserializer;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
 mod chatgpt;
+mod list_thread;
+
+use list_thread::ListThread;
 
 pub const FUSIFORM_MODULE_ID: &str = "fusiform";
 pub const FUSIFORM_CATALOG_TOOL: &str = "catalog.get";
@@ -74,12 +78,13 @@ trait CatalogRoute: Send + Sync {
         identity: &'a BindIdentity,
     ) -> Pin<Box<dyn Future<Output = Result<PollRouteHandle, ConnError>> + Send + 'a>>;
 
+    /// The reply's undecoded JSON.
     fn call<'a>(
         &'a self,
         route: &'a PollRouteHandle,
         name: &'a str,
         arguments: &'a serde_json::Value,
-    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, ConnError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ConnError>> + Send + 'a>>;
 }
 
 impl CatalogRoute for SubcConnection {
@@ -100,14 +105,13 @@ impl CatalogRoute for SubcConnection {
         route: &'a PollRouteHandle,
         name: &'a str,
         arguments: &'a serde_json::Value,
-    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, ConnError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ConnError>> + Send + 'a>> {
         match route {
             PollRouteHandle::Subc(route) => {
-                // THE HONEST `None`. This borrows the tool-call envelope shape to reach a
-                // module operation; no model asked for it and no provider minted an id, so
-                // there is nothing to supply. Passing a synthesized id here would put a
-                // value on the wire that looks like a provider tool-call id and is not.
-                Box::pin(self.tool_call(route, name, arguments, None))
+                // This borrows the tool-call envelope shape to reach a module operation; no
+                // model asked for it and no provider minted an id, so the request carries none.
+                // The reply stays bytes until the list's own thread decodes it.
+                Box::pin(self.tool_call_body(route, name, arguments))
             }
             #[cfg(test)]
             PollRouteHandle::Fake => unreachable!("real subc connection received fake route"),
@@ -124,6 +128,11 @@ pub struct CatalogPoller {
     handle: Mutex<Option<PollRouteHandle>>,
     first_refresh: Mutex<Option<FirstRefreshHook>>,
     chatgpt_plane_failed: AtomicBool,
+    /// Whether the current poll has decoded a page, so that its end frees something worth
+    /// giving back.
+    page_read: AtomicBool,
+    /// Started by the first page read.
+    list_thread: Arc<OnceLock<ListThread>>,
 }
 
 /// Work that needs a loaded catalog and cannot run at boot because none is loaded yet.
@@ -150,7 +159,24 @@ impl CatalogPoller {
             handle: Mutex::new(None),
             first_refresh: Mutex::new(None),
             chatgpt_plane_failed: AtomicBool::new(false),
+            page_read: AtomicBool::new(false),
+            list_thread: Arc::default(),
         }
+    }
+
+    /// Runs `work` on the thread kept for the list, holding no async worker meanwhile. An error
+    /// means `work` panicked or the runtime is stopping.
+    async fn on_list_thread<R: Send + 'static>(
+        &self,
+        kind: JobKind,
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<R, tokio::task::JoinError> {
+        let thread = self.list_thread.clone();
+        // A blocking job waits for the thread, so the watchdog's job counts include this work.
+        broca_diagnostics::spawn_blocking(kind, move || {
+            thread.get_or_init(ListThread::start).run(work)
+        })
+        .await
     }
 
     /// Run `hook` once, with the cache's catalog, after the first poll that succeeds.
@@ -161,6 +187,11 @@ impl CatalogPoller {
 
     pub async fn poll(&self) -> Result<(), PollError> {
         let result = self.poll_inner().await;
+        // The list's pages and rows are freed by now, whether it was installed or refused, and
+        // the allocator would keep their memory.
+        if self.page_read.swap(false, Ordering::Relaxed) {
+            crate::memory_relief::give_back_freed().await;
+        }
         if let Err(error) = &result {
             let code = match error {
                 PollError::Transport(_) | PollError::RouteProtocol(_) => "catalog_transport",
@@ -202,7 +233,7 @@ impl CatalogPoller {
         // worker.
         let cache = self.cache.clone();
         let span = tracing::Span::current();
-        broca_diagnostics::spawn_blocking(broca_diagnostics::JobKind::StoreWrite, move || {
+        self.on_list_thread(JobKind::StoreWrite, move || {
             span.in_scope(|| {
                 cache.refresh_polled(response, overlay_updates, page_count, poll_started)
             })
@@ -223,7 +254,7 @@ impl CatalogPoller {
         &self,
         max_pages: usize,
         max_bytes: usize,
-    ) -> Result<(FusiformCatalogResponse, usize), PollError> {
+    ) -> Result<(PackedCatalogResponse, usize), PollError> {
         let arguments = serde_json::json!({
             "fact_prefixes": FUSIFORM_FACT_PREFIXES,
             // Preserve the known-negative state. With the default false, an upstream withdrawal
@@ -260,7 +291,7 @@ impl CatalogPoller {
         for restart in 0..=MAX_CATALOG_RESTARTS {
             let mut arguments = arguments.clone();
             let mut tokens = BTreeSet::new();
-            let mut assembled: Option<FusiformCatalogResponse> = None;
+            let mut assembled: Option<PackedCatalogResponse> = None;
             let mut snapshot_pages = 0;
             loop {
                 let result = self
@@ -272,41 +303,27 @@ impl CatalogPoller {
                         max_pages,
                     )
                     .await;
-                let page = match result {
+                let taken = match result {
                     Ok(value) => {
-                        bytes += serde_json::to_vec(&value)
-                            .map_err(|error| PollError::Protocol(error.to_string()))?
-                            .len();
-                        if bytes > max_bytes {
-                            return Err(PollError::Refused {
-                                code: None,
-                                reason: "catalog.get byte limit exceeded".into(),
-                            });
-                        }
-                        decode_tool_response(value)
+                        let list = assembled.take();
+                        self.on_list_thread(JobKind::Projection, move || {
+                            take_page(list, value, &mut bytes, max_bytes)
+                                .map(|(list, token)| (list, token, bytes))
+                                .map_err(|error| (error, bytes))
+                        })
+                        .await
+                        .map_err(decoding_stopped)?
                     }
-                    Err(error) => Err(error),
+                    Err(error) => Err((error, bytes)),
                 };
-                let page = match page.and_then(|page| {
-                    if let Some(first) = &assembled {
-                        if page.catalog.trust_id != first.trust_id {
-                            return Err(ReadError::Changed(
-                                "catalog.get trust id changed between pages".into(),
-                            ));
-                        }
-                        if page.catalog.catalog_version != first.catalog_version
-                            || page.catalog.resolved_at_ms != first.resolved_at_ms
-                        {
-                            return Err(ReadError::Changed(
-                                "catalog.get version or resolved instant changed between pages"
-                                    .into(),
-                            ));
-                        }
+                let next_page_token = match taken {
+                    Ok((list, token, total)) => {
+                        assembled = Some(list);
+                        bytes = total;
+                        token
                     }
-                    Ok(page)
-                }) {
-                    Ok(page) => page,
-                    Err(ReadError::Changed(reason)) => {
+                    Err((ReadError::Changed(reason), total)) => {
+                        bytes = total;
                         if restart == MAX_CATALOG_RESTARTS {
                             return Err(PollError::Refused {
                                 code: None,
@@ -317,17 +334,11 @@ impl CatalogPoller {
                         }
                         break;
                     }
-                    Err(ReadError::Failed(error)) => return Err(error),
+                    Err((ReadError::Failed(error), _)) => return Err(error),
                 };
-                match &mut assembled {
-                    Some(first) => merge_page(first, page.catalog)?,
-                    None => {
-                        validate_qualifications(&page.catalog)?;
-                        assembled = Some(page.catalog);
-                    }
-                }
+                self.page_read.store(true, Ordering::Relaxed);
                 snapshot_pages += 1;
-                match page.next_page_token {
+                match next_page_token {
                     Some(token) => {
                         if !tokens.insert(token.clone()) {
                             return Err(PollError::Protocol(
@@ -352,7 +363,7 @@ impl CatalogPoller {
         arguments: &serde_json::Value,
         pages: &mut usize,
         max_pages: usize,
-    ) -> Result<serde_json::Value, ReadError> {
+    ) -> Result<Vec<u8>, ReadError> {
         // EVICT AND RETRY ONCE, which is what every other route consumer here does.
         //
         // The tool plane and the vault client both re-open and retry on this class; this
@@ -373,11 +384,21 @@ impl CatalogPoller {
                 .into());
             }
             *pages += 1;
-            match self
+            let reply = match self
                 .route
                 .call(handle, FUSIFORM_CATALOG_TOOL, arguments)
                 .await
             {
+                // A reply that isn't JSON says the route is broken, like a lost connection.
+                Ok(body) => self
+                    .on_list_thread(JobKind::Projection, move || {
+                        check_json(&body).map(|()| body)
+                    })
+                    .await
+                    .map_err(decoding_stopped)?,
+                Err(error) => Err(error),
+            };
+            match reply {
                 Ok(response) => break response,
                 Err(error) => {
                     if let ConnError::Rejected(message) = &error {
@@ -558,8 +579,52 @@ impl From<PollError> for ReadError {
     }
 }
 
+/// Adds one reply to the `list` read so far, or starts the list with it, and returns the list
+/// with the next page's token. The reply is charged to `bytes` before it is decoded.
+fn take_page(
+    list: Option<PackedCatalogResponse>,
+    reply: Vec<u8>,
+    bytes: &mut usize,
+    max_bytes: usize,
+) -> Result<(PackedCatalogResponse, Option<String>), ReadError> {
+    *bytes += reply.len();
+    if *bytes > max_bytes {
+        return Err(PollError::Refused {
+            code: None,
+            reason: "catalog.get byte limit exceeded".into(),
+        }
+        .into());
+    }
+    let page = decode_tool_response(&reply)?;
+    let Some(mut list) = list else {
+        validate_qualifications(&page.catalog)?;
+        return Ok((page.catalog, page.next_page_token));
+    };
+    if page.catalog.trust_id != list.trust_id {
+        return Err(ReadError::Changed(
+            "catalog.get trust id changed between pages".into(),
+        ));
+    }
+    if page.catalog.catalog_version != list.catalog_version
+        || page.catalog.resolved_at_ms != list.resolved_at_ms
+    {
+        return Err(ReadError::Changed(
+            "catalog.get version or resolved instant changed between pages".into(),
+        ));
+    }
+    merge_page(&mut list, page.catalog)?;
+    Ok((list, page.next_page_token))
+}
+
+/// Whether a reply is JSON at all, without building anything from it.
+fn check_json(reply: &[u8]) -> Result<(), ConnError> {
+    serde_json::from_slice::<&RawValue>(reply)
+        .map(|_| ())
+        .map_err(|error| ConnError::Protocol(format!("decode tool result: {error}")))
+}
+
 struct CatalogPage {
-    catalog: FusiformCatalogResponse,
+    catalog: PackedCatalogResponse,
     plane: serde_json::Value,
     next_page_token: Option<String>,
 }
@@ -573,24 +638,55 @@ pub(crate) fn unwrap_tool_response(
     if value.get("content").is_none() {
         return Ok((value, false));
     }
-    let result: ToolResult = serde_json::from_value(value)
+    let (text, is_error) = tool_text(serde_json::from_value(value), tool)?;
+    let body = serde_json::from_str(&text)
+        .map_err(|error| PollError::Protocol(format!("decode {tool} text: {error}")))?;
+    Ok((body, is_error))
+}
+
+fn tool_text(
+    envelope: serde_json::Result<ToolResult>,
+    tool: &str,
+) -> Result<(String, bool), PollError> {
+    let result = envelope
         .map_err(|error| PollError::Protocol(format!("decode tool result envelope: {error}")))?;
     let text = result
         .content
-        .iter()
+        .into_iter()
         .find(|content| content.kind == "text")
-        .map(|content| content.text.as_str())
+        .map(|content| content.text)
         .ok_or_else(|| PollError::Protocol(format!("{tool} returned no text content")))?;
-    let body = serde_json::from_str(text)
-        .map_err(|error| PollError::Protocol(format!("decode {tool} text: {error}")))?;
-    Ok((body, result.is_error))
+    Ok((text, result.is_error))
 }
 
-fn decode_tool_response(value: serde_json::Value) -> Result<CatalogPage, ReadError> {
-    let (mut value, is_error) = unwrap_tool_response(value, FUSIFORM_CATALOG_TOOL)?;
-    if let Some(code) = value.get("code").and_then(|code| code.as_str()) {
-        let message = value
-            .get("message")
+/// Decodes a page from the reply's text. A parsed page would be a tree several times its size
+/// beside the rows read so far, so only one row is parsed at a time.
+fn decode_tool_response(reply: &[u8]) -> Result<CatalogPage, ReadError> {
+    // The members of an object, each still as text.
+    type Members<'a> = BTreeMap<String, &'a RawValue>;
+    let undecodable = |error| PollError::Protocol(format!("decode catalog.get response: {error}"));
+    let mut members: Members = serde_json::from_slice(reply).map_err(undecodable)?;
+    let mut is_error = false;
+    let text;
+    if members.contains_key("content") {
+        (text, is_error) = tool_text(serde_json::from_slice(reply), FUSIFORM_CATALOG_TOOL)?;
+        serde_json::from_str::<&RawValue>(&text).map_err(|error| {
+            PollError::Protocol(format!("decode {FUSIFORM_CATALOG_TOOL} text: {error}"))
+        })?;
+        members = serde_json::from_str(&text).map_err(undecodable)?;
+    }
+    let mut take = |name: &str| {
+        members
+            .remove(name)
+            .map(|member| serde_json::from_str::<serde_json::Value>(member.get()))
+            .transpose()
+            .map_err(undecodable)
+    };
+    let code = take("code")?;
+    if let Some(code) = code.as_ref().and_then(|code| code.as_str()) {
+        let message = take("message")?;
+        let message = message
+            .as_ref()
             .and_then(|message| message.as_str())
             .unwrap_or("");
         // Only the dedicated code identifies a stale pinned snapshot. Message text is diagnostic.
@@ -606,21 +702,18 @@ fn decode_tool_response(value: serde_json::Value) -> Result<CatalogPage, ReadErr
     if is_error {
         return Err(PollError::Protocol("catalog.get returned an application error".into()).into());
     }
-    let next_page_token = match value.get("next_page_token") {
+    let next_page_token = match take("next_page_token")? {
         None => None,
-        Some(serde_json::Value::String(token)) => Some(token.clone()),
+        Some(serde_json::Value::String(token)) => Some(token),
         Some(_) => {
             return Err(
                 PollError::Protocol("catalog.get next_page_token is not a string".into()).into(),
             )
         }
     };
-    let plane = value
-        .as_object_mut()
-        .and_then(|object| object.remove("plane"))
-        .unwrap_or_default();
-    let catalog = serde_json::from_value(value)
-        .map_err(|error| PollError::Protocol(format!("decode catalog.get response: {error}")))?;
+    let plane = take("plane")?.unwrap_or_default();
+    let catalog = PackedCatalogResponse::deserialize(MapDeserializer::new(members.into_iter()))
+        .map_err(undecodable)?;
     Ok(CatalogPage {
         catalog,
         plane,
@@ -628,7 +721,7 @@ fn decode_tool_response(value: serde_json::Value) -> Result<CatalogPage, ReadErr
     })
 }
 
-fn validate_qualifications(catalog: &FusiformCatalogResponse) -> Result<(), PollError> {
+fn validate_qualifications(catalog: &PackedCatalogResponse) -> Result<(), PollError> {
     for (name, rows) in [
         ("withheld", &catalog.withheld),
         ("uncertain", &catalog.uncertain),
@@ -646,8 +739,8 @@ fn validate_qualifications(catalog: &FusiformCatalogResponse) -> Result<(), Poll
 }
 
 fn merge_page(
-    assembled: &mut FusiformCatalogResponse,
-    page: FusiformCatalogResponse,
+    assembled: &mut PackedCatalogResponse,
+    page: PackedCatalogResponse,
 ) -> Result<(), PollError> {
     if assembled.source != page.source {
         return Err(PollError::Protocol(
@@ -667,6 +760,10 @@ fn merge_page(
     validate_qualifications(assembled)
 }
 
+fn decoding_stopped(error: tokio::task::JoinError) -> PollError {
+    PollError::Protocol(format!("catalog.get decoding stopped: {error}"))
+}
+
 fn conn_error(error: ConnError) -> PollError {
     // Distinguish a malformed route reply from startup unreachability without changing the
     // transport diagnostic code or message.
@@ -679,13 +776,15 @@ fn conn_error(error: ConnError) -> PollError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use broca_catalog::{catalog, CatalogSource};
-    use std::collections::{BTreeMap, VecDeque};
+    use broca_catalog::{catalog, CatalogSource, FusiformCatalogResponse};
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
     use subc_protocol::session::HealthStatus;
 
     include!("catalog_refresh_chatgpt_tests.rs");
+
+    mod memory;
 
     #[derive(Default)]
     struct FakeRoute {
@@ -713,8 +812,7 @@ mod tests {
             _route: &'a PollRouteHandle,
             _name: &'a str,
             arguments: &'a serde_json::Value,
-        ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, ConnError>> + Send + 'a>>
-        {
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ConnError>> + Send + 'a>> {
             Box::pin(async move {
                 *self.last_arguments.lock().unwrap() = Some(arguments.clone());
                 self.arguments.lock().unwrap().push(arguments.clone());
@@ -727,6 +825,7 @@ mod tests {
                     .unwrap()
                     .pop_front()
                     .unwrap_or_else(|| Err(ConnError::Transport("fusiform unreachable".into())))
+                    .map(|reply| serde_json::to_vec(&reply).unwrap())
             })
         }
     }
@@ -1471,10 +1570,14 @@ mod tests {
         ]);
         let cache = Arc::new(CatalogCache::open(dir.join("lkg.json")).with_feature_floor(&floor));
         let poller = CatalogPoller::with_route(route.clone(), identity(), cache.clone());
-        // The scripted replies are ready at once, so the first poll of this future reaches the
-        // install before the second future runs.
+        // After the second reply only the install is left. It has the worker to itself until the
+        // lock is released, or this future could not go on.
         let (polled, ()) = tokio::join!(poller.poll(), async {
-            assert_eq!(route.arguments.lock().unwrap().len(), 2);
+            broca_test_support::wait_until("both replies", || {
+                let calls = route.arguments.lock().unwrap().len();
+                std::future::ready((calls == 2).then_some(()).ok_or(format!("{calls} calls")))
+            })
+            .await;
             assert!(cache.snapshot().is_err(), "the install is still waiting");
             // The holder is gone if it already gave up; its own result reports that.
             let _ = progress.send(());

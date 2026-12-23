@@ -456,6 +456,12 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             "catalog LKG could not be loaded; admission will refuse until a poll succeeds: {error}"
         );
     }
+    if catalog_cache.snapshot().is_ok() || catalog_cache.lkg_load_error().is_some() {
+        // Reading the saved copy freed several times what its index holds. The first run of the
+        // relief hook, below, gives those pages back. A start without a copy leaves that turn to
+        // the first poll.
+        broca_memory_relief::note_freed();
+    }
     broca_catalog::install_global_catalog_cache(Arc::clone(&catalog_cache));
     let catalog_conn = Arc::new(
         SubcConnection::connect(&conn_path)
@@ -1159,23 +1165,19 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         })
     };
     // Return freed heap pages to the system after a peak. The hook wakes once per
-    // `MIN_INTERVAL` and does nothing unless a run finished or a session closed since its
-    // last release, so an idle daemon pays one timer wake a minute.
+    // `MIN_INTERVAL` and does nothing unless a run finished, a session closed or the model list
+    // was read since the last release, so an idle daemon pays one timer wake a minute.
     let _memory_relief = {
         let stopping = registry.stopping_signal();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(broca_memory_relief::MIN_INTERVAL);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
+                broca_module_serve::memory_relief::release_if_due().await;
+                // Counted from the end of this release. On a fixed schedule the next one could
+                // come a moment before the interval has passed and wait a whole further one.
                 tokio::select! {
                     biased;
                     _ = stopping.cancelled() => return,
-                    _ = tick.tick() => {}
-                }
-                let released =
-                    tokio::task::spawn_blocking(broca_memory_relief::release_if_due).await;
-                if let Ok(Some(released)) = released {
-                    tracing::info!(target: "lifecycle", "returned freed heap pages: {released:?}");
+                    _ = tokio::time::sleep(broca_memory_relief::MIN_INTERVAL) => {}
                 }
             }
         })

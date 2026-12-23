@@ -8,6 +8,13 @@
 //! (ai-provider-quota's quota-module is the template).
 #![forbid(unsafe_code)]
 
+// The model list's memory test counts what its threads allocate (see
+// `broca_test_support::alloc`). Only the test binary installs the counting allocator.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: broca_test_support::alloc::CountingAlloc =
+    broca_test_support::alloc::CountingAlloc;
+
 /// Production `role.describe` and the conformance subject share this retention writer switch.
 /// The released v0.3.193 daemon reads retained WALs and deletes expired content, so reverting
 /// to that reader after this daemon writes retained sessions preserves deletion promises.
@@ -49,6 +56,7 @@ pub mod listing_watch;
 pub mod llm_tools;
 pub mod management_admission;
 pub mod manifest;
+pub mod memory_relief;
 pub mod module_connection;
 pub mod opencode_go_identity;
 pub mod provider_overrides;
