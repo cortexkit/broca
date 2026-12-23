@@ -322,8 +322,14 @@ pub(crate) async fn dispatch(
     // The mover shows only a refusal's code, so the reason is kept here, on the computer that
     // refused: many codes (`unavailable` above all) stand for several causes.
     if let Err(refusal) = &result {
-        tracing::warn!(op = %rpc.method, cut_id = %observation.cut_id, code = ?refusal.code,
-            message = %refusal.message, detail = ?refusal.detail, "agent-data op refused");
+        tracing::warn!(
+            op = %rpc.method,
+            cut_id = %observation.cut_id,
+            code = ?refusal.code,
+            error_message = %refusal.message,
+            detail = ?refusal.detail,
+            "agent-data op refused",
+        )
     }
     result
 }

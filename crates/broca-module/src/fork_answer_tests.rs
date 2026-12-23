@@ -112,3 +112,32 @@ fn note_free_fork_matches_the_0149_primary_and_actual_fallback_bytes() {
     let fallback_pin = br#"{"max_tokens":2048,"messages":[{"content":[{"text":"fork question","type":"text"}],"role":"user"}],"model":"claude-opus-4-8","stream":true,"system":[]}"#;
     assert_eq!(render(&config(&primary), &opts).unwrap(), fallback_pin);
 }
+
+#[test]
+fn transient_logs_fixed_sentence_with_operation_and_error_fields() {
+    let session = BindIdentity::new("project", "harness", "session");
+    let capture = broca_test_support::LogCapture::new();
+    let error = capture.in_scope(|| {
+        transient(
+            &session,
+            Some("run-1"),
+            "read the head",
+            "broca could not read this fork. Try again.",
+            "store read failed",
+        )
+    });
+    assert!(matches!(error, ForkError::Transient(_)));
+    let events = capture.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].target, "fork");
+    assert_eq!(events[0].level, tracing::Level::WARN);
+    assert_eq!(events[0].message(), "fork operation failed");
+    assert_eq!(
+        events[0].fields.get("operation").map(String::as_str),
+        Some("read the head")
+    );
+    assert!(events[0]
+        .fields
+        .get("error")
+        .is_some_and(|e| e.contains("store read failed")));
+}

@@ -28,22 +28,6 @@ pub enum SendNotice {
     UnknownModelKey { key: String, harness: String },
 }
 
-impl SendNotice {
-    /// The warning text, naming the key and who sent it.
-    pub fn message(&self) -> String {
-        match self {
-            Self::UnknownSendKey { key, harness } => format!(
-                "session.send from harness '{harness}' carried unknown key '{key}'; it was \
-                 ignored (repeated notices are deduplicated while cached)"
-            ),
-            Self::UnknownModelKey { key, harness } => format!(
-                "session.send from harness '{harness}' carried unknown key 'model.{key}'; it \
-                 was ignored (repeated notices are deduplicated while cached)"
-            ),
-        }
-    }
-}
-
 /// Remembers a bounded set of recently reported notices; forgetting one only repeats a log line.
 #[derive(Debug, Default)]
 pub struct SendAuditor {
@@ -124,7 +108,24 @@ pub fn global_send_auditor() -> &'static SendAuditor {
 /// Report a send's first-seen notices at warn under the `wire` target (the fleet logger prefixes it as `broca.wire`).
 pub fn warn_send_notices(auditor: &SendAuditor, params: &Value, harness: &str) {
     for notice in auditor.first_seen(params, harness) {
-        tracing::warn!(target: "wire", "{}", notice.message());
+        match notice {
+            SendNotice::UnknownSendKey { key, harness } => {
+                tracing::warn!(
+                    target: "wire",
+                    key = %key,
+                    harness = %harness,
+                    "session.send carried an unknown key; it was ignored (repeated notices are deduplicated while cached)"
+                );
+            }
+            SendNotice::UnknownModelKey { key, harness } => {
+                tracing::warn!(
+                    target: "wire",
+                    key = %key,
+                    harness = %harness,
+                    "session.send carried an unknown model key; it was ignored (repeated notices are deduplicated while cached)"
+                );
+            }
+        }
     }
 }
 
@@ -225,5 +226,38 @@ mod tests {
             auditor.seen.lock().unwrap().oldest.len(),
             SEND_NOTICE_CACHE_ENTRIES
         );
+    }
+
+    #[test]
+    fn unknown_key_warnings_carry_fixed_messages_and_fields() {
+        let auditor = SendAuditor::default();
+        let send = json!({
+            "prompt": "private prompt",
+            "model": {"provider": "openai", "model": "gpt-6-astra", "effort": "xhigh"},
+            "reasoning": {"effort": "xhigh"}
+        });
+        let capture = broca_test_support::LogCapture::new();
+        capture.in_scope(|| warn_send_notices(&auditor, &send, "prefrontal"));
+        let mut events: Vec<_> = capture
+            .events()
+            .into_iter()
+            .filter(|event| event.target == "wire")
+            .collect();
+        events.sort_by(|a, b| a.fields["key"].cmp(&b.fields["key"]));
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0].level, tracing::Level::WARN);
+        assert_eq!(events[0].fields["key"], "effort");
+        assert_eq!(events[0].fields["harness"], "prefrontal");
+        assert_eq!(
+            events[0].message(),
+            "session.send carried an unknown model key; it was ignored (repeated notices are deduplicated while cached)"
+        );
+        assert_eq!(events[1].fields["key"], "reasoning");
+        assert_eq!(events[1].fields["harness"], "prefrontal");
+        assert_eq!(
+            events[1].message(),
+            "session.send carried an unknown key; it was ignored (repeated notices are deduplicated while cached)"
+        );
+        assert!(!format!("{events:?}").contains("private prompt"));
     }
 }

@@ -78,7 +78,10 @@ fn a_production_warning_carries_the_module_id_and_the_component_it_declared() {
     assert!(
         record
             .body
-            .starts_with("broca.jsonc in an older shape: removed wal_archive_idle_retention_days"),
+            .starts_with("broca.jsonc in an older shape note=")
+            && record
+                .body
+                .contains("removed wal_archive_idle_retention_days"),
         "the message begins with its own words: the attribution now lives in the logger name, \
          and a surviving `broca:` prefix would repeat it: {line}"
     );

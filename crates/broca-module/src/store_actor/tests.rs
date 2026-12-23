@@ -3611,3 +3611,25 @@ async fn a_run_refused_before_it_exists_lets_its_staged_media_go() {
     assert!(actor.run.is_none(), "no run started");
     assert!(actor.held.is_empty(), "the staged media is still held");
 }
+
+#[test]
+fn warn_refusal_logs_fixed_sentence_with_operation_field() {
+    let session = BindIdentity::new("/p", "harness", "s1");
+    let capture = broca_test_support::LogCapture::new();
+    capture.in_scope(|| {
+        super::warn_refusal(&session, Some("run-1"), "admit a queued send", "disk full");
+    });
+    let events = capture.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].target, "broca.store_actor");
+    assert_eq!(events[0].level, tracing::Level::WARN);
+    assert_eq!(events[0].message(), "store actor operation failed");
+    assert_eq!(
+        events[0].fields.get("operation").map(String::as_str),
+        Some("admit a queued send")
+    );
+    assert!(events[0]
+        .fields
+        .get("error")
+        .is_some_and(|e| e.contains("disk full")));
+}

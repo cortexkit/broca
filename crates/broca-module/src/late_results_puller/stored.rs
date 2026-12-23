@@ -72,7 +72,12 @@ pub async fn rebuild_store_from_sessions_with_progress(
         .await;
         report.sessions += 1;
         if let Err(error) = scanned {
-            tracing::warn!(target: "late_results", session_head = %head.display(), "late-results rebuild incomplete: {error}");
+            tracing::warn!(
+                target: "late_results",
+                session_head = %head.display(),
+                error = %error,
+                "late-results rebuild incomplete",
+            );
             report.unreadable.push(head);
         }
         progress(report);

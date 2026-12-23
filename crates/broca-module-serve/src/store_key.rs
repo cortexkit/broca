@@ -249,9 +249,8 @@ fn warn_missing(key_id: u16, reason: KeyUnavailable) {
         target: "session_storage",
         key_id,
         reason = reason.as_str(),
-        "deployment key {key_id} is not loaded; sessions wrapped with it are refused \
-         key_unavailable until it loads"
-    );
+        "deployment key is not loaded; sessions wrapped with it are refused key_unavailable until it loads",
+    )
 }
 
 fn warn_no_key(reason: KeyUnavailable) {

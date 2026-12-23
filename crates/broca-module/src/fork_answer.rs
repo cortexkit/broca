@@ -158,7 +158,7 @@ fn transient(
     message: &str,
     error: impl std::fmt::Debug,
 ) -> ForkError {
-    tracing::warn!(target: "fork", ?session, ?run_id, ?error, "{operation}");
+    tracing::warn!(target: "fork", ?session, ?run_id, ?error, operation, "fork operation failed");
     ForkError::Transient(message.into())
 }
 
@@ -794,7 +794,7 @@ impl ForkManager {
         let unbilled: Vec<(String, u64)> = fork.state.unbilled.iter().cloned().collect();
         for (ask_id, attempt) in unbilled {
             if let Err(error) = self.bill(fork, &ask_id, attempt, None).await {
-                tracing::warn!(target: "fork", fork = %fork.state.fork_id, "{error:?}");
+                tracing::warn!(target: "fork", fork = %fork.state.fork_id, ?error, "could not record a fork attempt's spend; it stays owed");
             }
         }
         let unreleased: Vec<String> = fork.state.unreleased.iter().cloned().collect();
@@ -819,7 +819,8 @@ impl ForkManager {
                 Err(error) => tracing::warn!(
                     target: "fork",
                     fork = %fork.state.fork_id,
-                    "a fork attempt's routing admission was not released: {error}"
+                    error = %error,
+                    "a fork attempt's routing admission was not released",
                 ),
             }
         }
@@ -1218,7 +1219,12 @@ impl ForkManager {
                     fact.usage = Some(usage_value(&usage));
                     fact.detail = spend_detail(&spent);
                     if let Err(error) = fork.append(vec![fact]).await {
-                        tracing::warn!(target: "fork", fork = %fork_id, "{error:?}");
+                        tracing::warn!(
+                            target: "fork",
+                            fork = %fork_id,
+                            ?error,
+                            "could not store fork usage facts; the attempt's spend stays owed"
+                        );
                     }
                 }
             })
@@ -1355,7 +1361,12 @@ impl ForkManager {
                 .bill(&mut fork, &request.ask_id, attempt, Some(seq))
                 .await
             {
-                tracing::warn!(target: "fork", fork = %fork_id, "{error:?}");
+                tracing::warn!(
+                    target: "fork",
+                    fork = %fork_id,
+                    ?error,
+                    "could not record a fork attempt's spend; it stays owed",
+                )
             }
         }
         // A caller revoked while its ask was in flight gets no answer, though it is stored.

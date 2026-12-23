@@ -445,9 +445,10 @@ fn warn_unknown_entry_type_once(catalog_model: &str, entry_type: &str) {
     if first {
         tracing::warn!(
             target: "catalog",
-            "model '{catalog_model}' publishes a reasoning option of unknown type \
-             '{entry_type}'; it contributes no variants (reported once per model and type)"
-        );
+            model = %catalog_model,
+            entry_type = %entry_type,
+            "model publishes a reasoning option of unknown type; it contributes no variants (reported once per model and type)",
+        )
     }
 }
 

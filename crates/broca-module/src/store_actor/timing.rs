@@ -116,43 +116,105 @@ impl<B: SessionBackend> StoreActor<B> {
         // preview awaited from inside admission can still hold it.
         let preview = &phases.preview;
         let occupied = elapsed.saturating_sub(preview.readable_wait);
-        let message = if occupied > SLOW_HOLD {
-            "slow store actor hold"
-        } else if kind == "Send" {
-            "slow send preparation"
-        } else {
-            "slow mid-run refresh preview"
-        };
         if kind == "RunRequest::RidingRefresh" {
-            tracing::warn!(target: "broca.store_actor", session_address = %self.session.address().0,
-                kind, hold_ms = millis(occupied), elapsed_ms = millis(elapsed),
-                queued_commands = commands.len(), preview_ms = millis(preview.total),
-                preview_wait_ms = millis(preview.wait), snapshot_ms = millis(preview.history.snapshot),
-                replay_ms = millis(preview.history.replay), render_ms = millis(preview.history.render),
-                "{message}");
+            if occupied > SLOW_HOLD {
+                tracing::warn!(
+                session_address = %self.session.address().0,
+                kind,
+                hold_ms = millis(occupied),
+                elapsed_ms = millis(elapsed),
+                queued_commands = commands.len(),
+                preview_ms = millis(preview.total),
+                preview_wait_ms = millis(preview.wait),
+                snapshot_ms = millis(preview.history.snapshot),
+                replay_ms = millis(preview.history.replay),
+                render_ms = millis(preview.history.render),
+                    "slow store actor hold"
+                );
+            } else {
+                tracing::warn!(
+                session_address = %self.session.address().0,
+                kind,
+                hold_ms = millis(occupied),
+                elapsed_ms = millis(elapsed),
+                queued_commands = commands.len(),
+                preview_ms = millis(preview.total),
+                preview_wait_ms = millis(preview.wait),
+                snapshot_ms = millis(preview.history.snapshot),
+                replay_ms = millis(preview.history.replay),
+                render_ms = millis(preview.history.render),
+                    "slow mid-run refresh preview"
+                );
+            }
             return;
         }
-        tracing::warn!(target: "broca.store_actor", session_address = %self.session.address().0,
-            kind, hold_ms = millis(occupied), elapsed_ms = millis(elapsed),
-            requested_delivery = phases.details.requested_delivery.unwrap_or("unknown"),
-            delivery = phases.details.delivery.unwrap_or("unknown"),
-            branch = phases.details.branch.unwrap_or("admission"),
-            phase_us = ?phases.details,
-            queued_commands = commands.len(), plan_ms = millis(phases.plan), preview_ms = millis(preview.total),
-            preview_wait_ms = millis(preview.wait), preview_readable_ms = millis(preview.readable_wait),
-            snapshot_ms = millis(preview.history.snapshot),
-            replay_ms = millis(preview.history.replay), render_ms = millis(preview.history.render),
-            history_comparisons = preview.history.comparisons,
-            previous_shape_warm = preview.history.previous_warm,
-            previous_shape_cold = preview.history.previous_cold,
-            route_family = preview.history.family.as_ref().map(broca_provider::spec::WireFamilyId::wire_name).unwrap_or("unknown"),
-            candidate_body_bytes = preview.history.candidate.bytes,
-            candidate_body_rows = preview.history.candidate.rows,
-            joined_body_bytes = preview.history.joined.bytes,
-            joined_body_rows = preview.history.joined.rows,
-            wire_render_ms = millis(preview.history.wire_render), shape_ms = millis(preview.history.shape),
-            hook_ms = millis(phases.hooks), recovery_ms = millis(phases.recovery),
-            run_setup_ms = millis(phases.setup), "{message}");
+        if occupied > SLOW_HOLD {
+            tracing::warn!(
+                session_address = %self.session.address().0,
+                kind,
+                hold_ms = millis(occupied),
+                elapsed_ms = millis(elapsed),
+                requested_delivery = phases.details.requested_delivery.unwrap_or("unknown"),
+                delivery = phases.details.delivery.unwrap_or("unknown"),
+                branch = phases.details.branch.unwrap_or("admission"),
+                phase_us = ?phases.details,
+                queued_commands = commands.len(),
+                plan_ms = millis(phases.plan),
+                preview_ms = millis(preview.total),
+                preview_wait_ms = millis(preview.wait),
+                preview_readable_ms = millis(preview.readable_wait),
+                snapshot_ms = millis(preview.history.snapshot),
+                replay_ms = millis(preview.history.replay),
+                render_ms = millis(preview.history.render),
+                history_comparisons = preview.history.comparisons,
+                previous_shape_warm = preview.history.previous_warm,
+                previous_shape_cold = preview.history.previous_cold,
+                route_family = preview.history.family.as_ref().map(broca_provider::spec::WireFamilyId::wire_name).unwrap_or("unknown"),
+                candidate_body_bytes = preview.history.candidate.bytes,
+                candidate_body_rows = preview.history.candidate.rows,
+                joined_body_bytes = preview.history.joined.bytes,
+                joined_body_rows = preview.history.joined.rows,
+                wire_render_ms = millis(preview.history.wire_render),
+                shape_ms = millis(preview.history.shape),
+                hook_ms = millis(phases.hooks),
+                recovery_ms = millis(phases.recovery),
+                run_setup_ms = millis(phases.setup),
+                "slow store actor hold"
+            );
+        } else {
+            tracing::warn!(
+                session_address = %self.session.address().0,
+                kind,
+                hold_ms = millis(occupied),
+                elapsed_ms = millis(elapsed),
+                requested_delivery = phases.details.requested_delivery.unwrap_or("unknown"),
+                delivery = phases.details.delivery.unwrap_or("unknown"),
+                branch = phases.details.branch.unwrap_or("admission"),
+                phase_us = ?phases.details,
+                queued_commands = commands.len(),
+                plan_ms = millis(phases.plan),
+                preview_ms = millis(preview.total),
+                preview_wait_ms = millis(preview.wait),
+                preview_readable_ms = millis(preview.readable_wait),
+                snapshot_ms = millis(preview.history.snapshot),
+                replay_ms = millis(preview.history.replay),
+                render_ms = millis(preview.history.render),
+                history_comparisons = preview.history.comparisons,
+                previous_shape_warm = preview.history.previous_warm,
+                previous_shape_cold = preview.history.previous_cold,
+                route_family = preview.history.family.as_ref().map(broca_provider::spec::WireFamilyId::wire_name).unwrap_or("unknown"),
+                candidate_body_bytes = preview.history.candidate.bytes,
+                candidate_body_rows = preview.history.candidate.rows,
+                joined_body_bytes = preview.history.joined.bytes,
+                joined_body_rows = preview.history.joined.rows,
+                wire_render_ms = millis(preview.history.wire_render),
+                shape_ms = millis(preview.history.shape),
+                hook_ms = millis(phases.hooks),
+                recovery_ms = millis(phases.recovery),
+                run_setup_ms = millis(phases.setup),
+                "slow send preparation"
+            );
+        }
     }
 
     /// Sample the mailbox only for slow handlers. Time spent selecting a new command, or

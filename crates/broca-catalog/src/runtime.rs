@@ -570,9 +570,8 @@ impl RowExclusion {
             fact = %self.fact,
             reason = %self.reason,
             last_known_good_kept = self.kept_previous,
-            "fusiform catalog row excluded: {}",
-            self.describe(),
-        );
+            "fusiform catalog row excluded",
+        )
     }
 }
 
@@ -2392,13 +2391,13 @@ impl CatalogCache {
                     u64::try_from(poll_started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 tracing::info!(
                     target: "catalog",
-                    "fusiform catalog refresh succeeded pages={} catalog_version={} resolved_at_ms={} models={} elapsed_ms={}",
-                    page_count,
-                    catalog_version,
-                    resolved_at_ms,
-                    model_count,
-                    elapsed_ms,
-                );
+                    pages = page_count,
+                    catalog_version = catalog_version,
+                    resolved_at_ms = resolved_at_ms,
+                    models = model_count,
+                    elapsed_ms = elapsed_ms,
+                    "fusiform catalog refresh succeeded",
+                )
             }
         }
         outcome

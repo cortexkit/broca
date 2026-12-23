@@ -215,7 +215,122 @@ impl Adapter for BrocaAdapter {
     }
 }
 
-/// The same comparison as `cargo run --example doctor-manifest -- --check`, run in this process.
+/// The workspace crates in `broca-module-serve`'s non-optional normal-dependency closure.
+/// Both shipped programs (`ck-broca` and `broca-session`) are binaries of `broca-module-serve`,
+/// so these are the crates whose log lines they can emit. Deriving the set from Cargo's own
+/// metadata means a workspace crate added as a normal dependency is scanned without anyone
+/// remembering to edit a list here.
+fn manifest_crate_dirs(metadata: &serde_json::Value) -> Vec<(String, PathBuf)> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let packages: BTreeMap<String, &serde_json::Value> = metadata["packages"]
+        .as_array()
+        .expect("cargo metadata packages")
+        .iter()
+        .map(|pkg| (pkg["id"].as_str().unwrap().to_owned(), pkg))
+        .collect();
+    let workspace_ids: BTreeSet<String> = metadata["workspace_members"]
+        .as_array()
+        .expect("cargo metadata workspace_members")
+        .iter()
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect();
+    let resolve: BTreeMap<String, &serde_json::Value> = metadata["resolve"]["nodes"]
+        .as_array()
+        .expect("cargo metadata resolve.nodes")
+        .iter()
+        .map(|node| (node["id"].as_str().unwrap().to_owned(), node))
+        .collect();
+
+    let root_id = packages
+        .values()
+        .find(|pkg| {
+            pkg["name"] == "broca-module-serve"
+                && workspace_ids.contains(pkg["id"].as_str().unwrap())
+        })
+        .expect("broca-module-serve is a workspace package")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root_id];
+    while let Some(current) = stack.pop() {
+        if !visited.insert(current.clone()) {
+            continue;
+        }
+        let pkg = packages[&current];
+        let node = resolve
+            .get(&current)
+            .expect("workspace package in resolve graph");
+        for dep in node["deps"].as_array().expect("resolve deps") {
+            let dep_id = dep["pkg"].as_str().unwrap();
+            if !workspace_ids.contains(dep_id) {
+                continue;
+            }
+            let extern_name = dep["name"].as_str().unwrap_or_default();
+            let normal_decl = pkg["dependencies"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|decl| {
+                    let lib_name = decl["rename"]
+                        .as_str()
+                        .or_else(|| decl["name"].as_str())
+                        .unwrap_or_default();
+                    lib_name.replace('-', "_") == extern_name
+                        && matches!(decl["kind"].as_str(), None | Some("normal"))
+                        && !decl["optional"].as_bool().unwrap_or(false)
+                });
+            let normal_kind = dep["dep_kinds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|kind| kind["kind"].is_null() || kind["kind"] == "normal");
+            if normal_decl && normal_kind {
+                stack.push(dep_id.to_owned());
+            }
+        }
+    }
+
+    let mut crates: Vec<(String, PathBuf)> = visited
+        .iter()
+        .map(|id| {
+            let pkg = &packages[id];
+            let manifest = PathBuf::from(pkg["manifest_path"].as_str().unwrap());
+            (
+                pkg["name"].as_str().unwrap().to_owned(),
+                manifest.parent().unwrap().to_path_buf(),
+            )
+        })
+        .collect();
+    crates.sort_by(|a, b| a.0.cmp(&b.0));
+    crates
+}
+
+/// Pinned sorted names of the normal-dependency closure of `broca-module-serve`.
+const EXPECTED_MANIFEST_CRATES: &[&str] = &[
+    "broca-catalog",
+    "broca-ck",
+    "broca-core",
+    "broca-diagnostics",
+    "broca-fetch-plan",
+    "broca-memory-relief",
+    "broca-module",
+    "broca-module-serve",
+    "broca-owner-only",
+    "broca-protocol",
+    "broca-provider",
+    "broca-records",
+    "broca-session-loop",
+    "broca-session-store",
+    "broca-store",
+    "broca-subc",
+    "broca-wire",
+    "ck-session-import",
+];
+
+/// The same comparison as `scripts/doctor-manifest.py --check`, run in this process.
 /// Launching that command from a test rebuilt the crate under another feature set, which took
 /// longer than the test timeout on a Windows CI runner. The generator itself only asks
 /// `cargo metadata` for the targets and scans their source.
@@ -238,16 +353,37 @@ fn doctor_log_manifest_passes_the_pinned_generators_check() {
         stored_metadata, metadata,
         "doctor-manifest.json names another module, repository or log glob"
     );
-    let (generated, diagnostics) = cortexkit_log_manifest::generate(crate_dir, &metadata)
+    let cargo_metadata = Command::new(env!("CARGO"))
+        .current_dir(crate_dir)
+        .args(["metadata", "--format-version", "1", "--locked", "--offline"])
+        .output()
+        .expect("run cargo metadata");
+    assert!(cargo_metadata.status.success(), "{cargo_metadata:?}");
+    let cargo_metadata: serde_json::Value = serde_json::from_slice(&cargo_metadata.stdout).unwrap();
+    let crate_list = manifest_crate_dirs(&cargo_metadata);
+    let crate_names: Vec<&str> = crate_list.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        crate_names,
+        EXPECTED_MANIFEST_CRATES,
+        "the workspace normal-dependency closure of broca-module-serve changed; update \
+         EXPECTED_MANIFEST_CRATES if intended and regenerate with `python3 scripts/doctor-manifest.py`"
+    );
+    let crate_dirs: Vec<PathBuf> = crate_list.into_iter().map(|(_, dir)| dir).collect();
+    let (generated, diagnostics) = cortexkit_log_manifest::generate_many(&crate_dirs, &metadata)
         .unwrap_or_else(|err| panic!("{err}: {:?}", err.diagnostics()));
     for diagnostic in &diagnostics {
         eprintln!("{diagnostic}");
     }
+    let generated_bytes = generated.to_canonical_bytes().unwrap();
     assert!(
-        generated.to_canonical_bytes().unwrap() == stored_bytes,
-        "doctor-manifest.json is stale or not canonical; regenerate it with \
-         `cargo run -p broca-module-serve --example doctor-manifest -- --crate \
-         crates/broca-module-serve --out crates/broca-module-serve/doctor-manifest.json`"
+        generated_bytes.len() < cortexkit_doctor::MAX_OUTPUT_BYTES,
+        "doctor-manifest.json exceeds the {}-byte output limit",
+        cortexkit_doctor::MAX_OUTPUT_BYTES
+    );
+    assert!(
+        generated_bytes == stored_bytes,
+        "doctor-manifest.json is stale, not canonical, or skipped call sites differ; from the \
+         repository root regenerate it with `python3 scripts/doctor-manifest.py`"
     );
 }
 

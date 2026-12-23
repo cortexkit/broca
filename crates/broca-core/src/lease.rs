@@ -136,8 +136,12 @@ impl Drop for SessionLease {
         }
         if let Err(error) = held.remove() {
             // The lock is released either way; the file stays, as it did before removal existed.
-            tracing::debug!(target: "lease", session = %self.addr,
-                "could not remove the lease file of a session that is gone: {error}");
+            tracing::debug!(
+                target: "lease",
+                session = %self.addr,
+                error = %error,
+                "could not remove the lease file of a session that is gone",
+            )
         }
     }
 }

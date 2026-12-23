@@ -697,7 +697,8 @@ impl LateResultsIntake {
                     tracing::warn!(
                         target: "late_results",
                         module,
-                        "late-results feed unavailable while a call is held: {reason}"
+                        reason = %reason,
+                        "late-results feed unavailable while a call is held",
                     );
                     puller.back_off();
                 }
@@ -705,7 +706,8 @@ impl LateResultsIntake {
                     tracing::info!(
                         target: "late_results",
                         module,
-                        "late-results feed abandoned; clearing the owed ack: {reason}"
+                        reason = %reason,
+                        "late-results feed abandoned; clearing the owed ack",
                     );
                     let _ = self.store.set_ack_owed(module, false);
                     let _ = self.store.forget_cursor(module);
@@ -714,7 +716,12 @@ impl LateResultsIntake {
             Err(FeedError::Retryable(reason)) => {
                 // A deferred pull repeats every backoff, so it stays at INFO rather than
                 // vanishing on a daemon whose log root is the default.
-                tracing::info!(target: "late_results", module, "late-results pull deferred: {reason}");
+                tracing::info!(
+                    target: "late_results",
+                    module,
+                    reason = %reason,
+                    "late-results pull deferred",
+                );
                 puller.back_off();
             }
         }
@@ -912,7 +919,8 @@ impl LateResultsIntake {
                         module,
                         call_key = entry.call_key,
                         event_id = entry.event_id,
-                        "late-results delivery not made; the entry stays pinned: {reason}"
+                        reason = %reason,
+                        "late-results delivery not made; the entry stays pinned",
                     );
                     let mut failures = self.delivery_failures.lock().expect("delivery failures");
                     let failure = failures
@@ -982,8 +990,8 @@ impl LateResultsIntake {
                     event_id = entry.event_id,
                     session_address,
                     reason,
-                    "late-results entry deferred: {reason}"
-                );
+                    "late-results entry deferred",
+                )
             }
             // Logged at debug: an entry waits here on every poll while its batch runs, and a
             // five-minute wait is warned about once (`Puller::warn_overdue`).
@@ -1115,7 +1123,8 @@ impl LateResultsIntake {
                             target: "late_results",
                             module,
                             call_key = entry.call_key,
-                            "a handed-back call's result could not be delivered as a notice: {reason}"
+                            reason = %reason,
+                            "a handed-back call's result could not be delivered as a notice",
                         );
                         // The provider gave its one terminal and the session won't take it, so
                         // nothing is owed any more. Its records alone would never say so.
@@ -1315,7 +1324,8 @@ fn settled_without_delivery(module: &str, entry: &LateEntry, reason: &str) -> Cl
         module,
         call_key = entry.call_key,
         event_id = entry.event_id,
-        "late-results entry settled without delivery: {reason}"
+        reason = %reason,
+        "late-results entry settled without delivery",
     );
     Classified::NoOp
 }

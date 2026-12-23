@@ -2634,9 +2634,9 @@ fn response_stream_error(
             event_type,
             code,
             error_type,
-            message = %message.chars().take(300).collect::<String>(),
-            "OpenAI Responses stream error"
-        );
+            error_message = %message.chars().take(300).collect::<String>(),
+            "OpenAI Responses stream error",
+        )
     }
     let now = std::time::SystemTime::now();
     // Only `response.failed` carries a retry time Codex reads; it ignores a bare `error`
