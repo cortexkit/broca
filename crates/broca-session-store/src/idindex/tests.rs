@@ -535,3 +535,76 @@ fn a_sealed_run_start_found_once_is_read_again_from_memory() {
         );
     });
 }
+
+/// Many run starts found together are the ones found one by one, wherever each is, and the pages
+/// they share are read once.
+#[test]
+fn run_starts_found_together_read_each_page_once() {
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let addr = SessionAddr("0123456789abcdef".into());
+        let deployment = DeploymentKey::new(1, &[5; 32]);
+        let mut session = Session::create(&backend, addr.clone(), triple(), &deployment, false)
+            .await
+            .unwrap();
+        let mut runs = Vec::new();
+        for seal in 0..40 {
+            for run in 0..5 {
+                let run = format!("run-{seal}-{run}");
+                session
+                    .append(&[start(&run, None), end(&run)], true)
+                    .await
+                    .unwrap();
+                runs.push(run);
+            }
+            // The run a seal splits, and those of the open log.
+            let spans = format!("spans-{seal}");
+            session.append(&[start(&spans, None)], true).await.unwrap();
+            if seal < 39 {
+                session.seal(None, 1_000).await.unwrap();
+            }
+            session.append(&[end(&spans)], true).await.unwrap();
+            runs.push(spans);
+        }
+        runs.insert(7, "missing".into());
+        runs.push(runs[0].clone());
+        session.close().await.unwrap();
+
+        let triple = triple();
+        let load = || Session::load(&backend, addr.clone(), &triple, &deployment);
+        let (one_by_one, together) = (load().await.unwrap(), load().await.unwrap());
+        let mut expected = Vec::new();
+        let before = backend.object_reads();
+        for run in &runs {
+            expected.push(one_by_one.find_run_start(run).await.unwrap());
+        }
+        let single = backend.object_reads() - before;
+        assert_eq!(expected.iter().filter(|start| start.is_none()).count(), 1);
+
+        backend.trace_object_reads();
+        let found = together.find_run_starts(&runs).await.unwrap();
+        let reads = backend.take_object_read_trace();
+        assert!(found == expected, "found together, the starts differ");
+        let mut pages: Vec<_> = reads
+            .iter()
+            .filter(|read| {
+                read.name
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .starts_with(['i', 'm'])
+            })
+            .map(|read| &read.name)
+            .collect();
+        let count = pages.len();
+        pages.sort();
+        pages.dedup();
+        assert_eq!(pages.len(), count, "an index page was read twice");
+        assert!(
+            reads.len() * 5 < single,
+            "{} reads together, {single} one by one",
+            reads.len()
+        );
+        assert!(together.find_run_starts(&[]).await.unwrap().is_empty());
+    });
+}

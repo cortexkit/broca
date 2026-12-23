@@ -1614,6 +1614,8 @@ async fn run_tag_rules<W: Writer>(
     let conversation = writer.conversation();
     let window = &episodes[conversation.sealed_episodes.len()..];
     let first = (conversation.window_start() - 1) as usize;
+    let runs = conversation.episodes.iter();
+    run_facts::learn(writer, parts, facts, runs, run_facts::Ask::Tags).await?;
     let mut out = Vec::with_capacity(window.len());
     for (episode, render) in conversation.episodes.iter().zip(window) {
         let fact = run_facts::of(writer, parts, facts, &episode.run_id, run_facts::Ask::Tags)

@@ -192,7 +192,7 @@ async fn chat(seed: u64, hands_over: bool, happened: &mut Happened) -> (Vec<Stri
             )
         }));
         match picks.below(6) {
-            0..=2 if seed % 3 != 0 => {
+            0..=2 if !seed.is_multiple_of(3) => {
                 version += 1;
                 let view = ReceivedView::from(view(&session, version, &mut picks).await);
                 let record = crate::compaction::view_record(None, &view, None).unwrap();

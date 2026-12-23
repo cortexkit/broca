@@ -145,6 +145,10 @@ pub enum Request {
         run_id: String,
         reply: Reply<Option<RunStart>>,
     },
+    RunStarts {
+        run_ids: Vec<String>,
+        reply: Reply<Vec<Option<RunStart>>>,
+    },
     MidRunApplies {
         run_id: String,
         through_step: u64,
@@ -674,6 +678,14 @@ impl Writer for ActorWriter {
         .await
     }
 
+    async fn run_starts(&self, run_ids: &[String]) -> Result<Vec<Option<RunStart>>, SessionError> {
+        self.ask(|reply| Request::RunStarts {
+            run_ids: run_ids.to_vec(),
+            reply,
+        })
+        .await
+    }
+
     async fn run_start(&self, run_id: &str) -> Result<Option<RunStart>, SessionError> {
         self.ask(|reply| Request::RunStart {
             run_id: run_id.to_owned(),
@@ -997,6 +1009,9 @@ impl RunLink {
             }
             Request::RunStart { run_id, reply } => {
                 let _ = reply.send(session.run_start(&run_id).await);
+            }
+            Request::RunStarts { run_ids, reply } => {
+                let _ = reply.send(session.run_starts(&run_ids).await);
             }
             Request::ToolIntent { call_key, reply } => {
                 let _ = reply.send(session.tool_intent(&call_key).await);

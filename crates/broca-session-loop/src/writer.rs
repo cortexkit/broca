@@ -323,6 +323,12 @@ pub trait Writer {
         run_id: &str,
     ) -> Result<Option<broca_session_store::record::RunStart>, SessionError>;
 
+    /// [`Writer::run_start`] for each of `run_ids`, in their order, by one lookup for all.
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError>;
+
     /// The dispatch intent that recorded the call key `call_key`, sealed or in the open log,
     /// found through the session's id lookup. `None` when no intent of the session has it.
     async fn tool_intent(
@@ -899,6 +905,13 @@ impl<B: SessionBackend> Writer for Session<B> {
     ) -> Result<(), SessionError> {
         Session::keep_sealed_derived(self, value);
         Ok(())
+    }
+
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        self.find_run_starts(run_ids).await
     }
 
     async fn run_start(

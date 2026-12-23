@@ -20,6 +20,8 @@ mod beside;
 mod between_runs;
 #[path = "apply_view_reads/broad.rs"]
 mod broad;
+#[path = "apply_view_reads/first_uses.rs"]
+mod first_uses;
 #[path = "apply_view_reads/handed_over.rs"]
 mod handed_over;
 #[path = "apply_view_reads/long_chat.rs"]

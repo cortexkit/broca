@@ -43,6 +43,7 @@ pub(super) async fn shown_high<W: Writer>(
     } else {
         run_facts::Ask::ToolSetIfReadable
     };
+    run_facts::learn(writer, parts, facts, conversation.episodes.iter(), ask).await?;
     let mut runs = Vec::new();
     for (episode, render_input) in conversation.episodes.iter().zip(window_runs) {
         let render = run_facts::of(writer, parts, facts, &episode.run_id, ask)

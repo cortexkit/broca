@@ -1114,6 +1114,18 @@ impl<B: SessionBackend> Session<B> {
         kind: IdKind,
         id: &str,
     ) -> Result<Vec<(u64, Record)>, SessionError> {
+        let mut found = self.sealed_naming(kind, &[id]).await?;
+        found.retain(|(_, record)| idindex::names(record, kind, id));
+        Ok(found)
+    }
+
+    /// The sealed ledger records the id index holds for any of `ids` as a `kind`, in seq order. A
+    /// record of an id whose hash equals one of theirs is among them.
+    async fn sealed_naming(
+        &self,
+        kind: IdKind,
+        ids: &[&str],
+    ) -> Result<Vec<(u64, Record)>, SessionError> {
         let mut found = Vec::new();
         if let Some(root_name) = &self.head.id_index {
             let key = self.key.frame_key();
@@ -1124,19 +1136,18 @@ impl<B: SessionBackend> Session<B> {
                 key: &key,
             };
             let root: IndexRoot = index.read(root_name).await.map_err(SessionError::Index)?;
-            let hash = self.open_ids.hash(kind, id);
-            let seqs = index
-                .lookup(&root, &hash)
+            let hashes: Vec<_> = ids.iter().map(|id| self.open_ids.hash(kind, id)).collect();
+            let mut seqs = index
+                .lookup_all(&root, &hashes)
                 .await
-                .map_err(SessionError::Index)?;
+                .map_err(SessionError::Index)?
+                .concat();
+            seqs.sort_unstable();
+            seqs.dedup();
             if seqs.len() > SEALED_LOOKUP_IN_MEMORY {
                 self.storage_read()?;
             }
-            for (seq, record) in self.ledger_records(&seqs).await? {
-                if idindex::names(&record, kind, id) {
-                    found.push((seq, record));
-                }
-            }
+            found = self.ledger_records(&seqs).await?;
         }
         Ok(found)
     }
@@ -1152,15 +1163,8 @@ impl<B: SessionBackend> Session<B> {
         &self,
         run_id: &str,
     ) -> Result<Option<crate::record::RunStart>, SessionError> {
-        for (seq, at) in self.open_ids.find(IdKind::RunId, run_id) {
-            if matches!(at, idindex::OpenRecord::At(_)) {
-                continue;
-            }
-            if let Record::RunStart(start) = self.open_in_memory(seq, at)? {
-                if start.run_id == run_id {
-                    return Ok(Some((**start).clone()));
-                }
-            }
+        if let Some(start) = self.open_run_start(run_id)? {
+            return Ok(Some(start.clone()));
         }
         if self.head.id_index.is_none() {
             return Ok(None);
@@ -1179,6 +1183,60 @@ impl<B: SessionBackend> Session<B> {
             self.keep_sealed_run_start(start);
         }
         Ok(found)
+    }
+
+    /// The start of run `run_id` when the open log holds it, from memory.
+    fn open_run_start(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<&crate::record::RunStart>, SessionError> {
+        for (seq, at) in self.open_ids.find(IdKind::RunId, run_id) {
+            if matches!(at, idindex::OpenRecord::At(_)) {
+                continue;
+            }
+            if let Record::RunStart(start) = self.open_in_memory(seq, at)? {
+                if start.run_id == run_id {
+                    return Ok(Some(start));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`Self::find_run_start`] for each of `run_ids`, in their order. The sealed ones are looked
+    /// up together: each page of the id index and each block of the ledger is read once, where one
+    /// find after another reads the index's top pages again for every run.
+    pub async fn find_run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<crate::record::RunStart>>, SessionError> {
+        let mut starts = Vec::with_capacity(run_ids.len());
+        let mut sealed = std::collections::HashMap::<&str, Vec<usize>>::new();
+        for (at, run_id) in run_ids.iter().enumerate() {
+            let start = match self.open_run_start(run_id)? {
+                Some(start) => Some(start.clone()),
+                None => self
+                    .sealed_run_start_kept(run_id)
+                    .map(|start| (*start).clone()),
+            };
+            if start.is_none() {
+                sealed.entry(run_id).or_default().push(at);
+            }
+            starts.push(start);
+        }
+        if sealed.is_empty() || self.head.id_index.is_none() {
+            return Ok(starts);
+        }
+        let ids: Vec<&str> = sealed.keys().copied().collect();
+        for (_, record) in Box::pin(self.sealed_naming(IdKind::RunId, &ids)).await? {
+            let Record::RunStart(start) = record else {
+                continue;
+            };
+            for at in sealed.remove(start.run_id.as_str()).unwrap_or_default() {
+                starts[at] = Some((*start).clone());
+            }
+        }
+        Ok(starts)
     }
 
     /// The sealed start of run `run_id` an earlier [`Self::find_run_start`] kept, if any.

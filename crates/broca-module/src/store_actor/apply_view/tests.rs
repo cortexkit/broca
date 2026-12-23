@@ -426,7 +426,7 @@ fn generated(seed: usize) -> (Vec<Message>, u64) {
                 Message::new(Role::Tool, vec![result("one")]),
             ]),
             // Results in two messages: the second call never reads as finished.
-            11 if seed % 3 == 0 => messages.extend([
+            11 if seed.is_multiple_of(3) => messages.extend([
                 Message::new(Role::Assistant, vec![call("one"), call("two")]),
                 Message::new(Role::Tool, vec![result("one")]),
                 Message::new(Role::Tool, vec![result("two")]),

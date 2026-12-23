@@ -182,6 +182,7 @@ pub(crate) fn run_request_kind(request: &broca_session_loop::shared::Request) ->
         RidingRefresh { .. } => "RunRequest::RidingRefresh",
         CommitRidingRefresh { .. } => "RunRequest::CommitRidingRefresh",
         RunStart { .. } => "RunRequest::RunStart",
+        RunStarts { .. } => "RunRequest::RunStarts",
         MidRunApplies { .. } => "RunRequest::MidRunApplies",
         ToolIntent { .. } => "RunRequest::ToolIntent",
         EntryByMid { .. } => "RunRequest::EntryByMid",

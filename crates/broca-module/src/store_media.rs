@@ -1116,6 +1116,13 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         broca_session_loop::Writer::put_enrollment(&mut *self.session, entries).await
     }
 
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        broca_session_loop::Writer::run_starts(&*self.session, run_ids).await
+    }
+
     async fn run_start(
         &self,
         run_id: &str,

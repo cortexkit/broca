@@ -664,6 +664,13 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.inner.put_enrollment(entries).await
     }
 
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        self.inner.run_starts(run_ids).await
+    }
+
     async fn run_start(
         &self,
         run_id: &str,

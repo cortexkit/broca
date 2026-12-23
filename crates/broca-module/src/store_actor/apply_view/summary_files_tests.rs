@@ -20,7 +20,7 @@ fn overlay(through: u64) -> EnrollmentOverlay {
             ordinal,
             tag_base: 0,
             written_at_ms: 1,
-            suppressed: ordinal % 3 == 0,
+            suppressed: ordinal.is_multiple_of(3),
             notice: None,
         })
         .collect();

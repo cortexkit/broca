@@ -3,7 +3,7 @@
 
 use super::*;
 use broca_core::compaction_v2::between_runs::RunFact;
-use broca_session_store::fold::conversation::Conversation;
+use broca_session_store::fold::conversation::{Conversation, Episode};
 
 /// What a caller of [`of`] reads.
 #[derive(Clone, Copy, PartialEq)]
@@ -43,23 +43,65 @@ pub(super) async fn of<W: Writer>(
     let Some(start) = writer.run_start(run_id).await? else {
         return Ok(None);
     };
+    let fact = frozen(&start, parts, ask)?;
+    facts.put(run_id, fact.clone());
+    Ok(Some(fact))
+}
+
+/// What `start` froze, as far as `ask` goes.
+fn frozen(start: &RunStart, parts: &dyn Parts, ask: Ask) -> Result<RunFact, LoopError> {
     let config = start
         .run_choices
         .as_ref()
         .and_then(|choices| choices.get("config"));
-    let fact = RunFact {
+    Ok(RunFact {
         render_tags: config.is_some_and(|config| config["render_tags"].as_bool().unwrap_or(false)),
         computed_tags: config
             .and_then(|config| config.get("computed_tags"))
             .cloned(),
         tool_set: match ask {
             Ask::Tags => None,
-            Ask::ToolSetIfReadable => start_config::tool_set_of_start(&start, parts).ok(),
-            Ask::ToolSet => Some(start_config::tool_set_of_start(&start, parts)?),
+            Ask::ToolSetIfReadable => start_config::tool_set_of_start(start, parts).ok(),
+            Ask::ToolSet => Some(start_config::tool_set_of_start(start, parts)?),
         },
+    })
+}
+
+/// How many starts one read takes: the session's actor serves nothing else while it answers one.
+const LEARNED_AT_ONCE: usize = 128;
+
+/// Learns what isn't known yet of `runs`, before a caller asks [`of`] for each. Their starts are
+/// read together: one by one, each would read the same pages of the session's id index again,
+/// hundreds of times for a long window. A run without a start, or with a tool set that can't be
+/// read, is left to `of`.
+pub(super) async fn learn<'r, W: Writer>(
+    writer: &W,
+    parts: &dyn Parts,
+    facts: &RunFacts,
+    runs: impl Iterator<Item = &'r Episode>,
+    ask: Ask,
+) -> Result<(), LoopError> {
+    let known = |run: &str| {
+        facts
+            .get(run)
+            .is_some_and(|known| ask == Ask::Tags || known.tool_set.is_some())
     };
-    facts.put(run_id, fact.clone());
-    Ok(Some(fact))
+    let unknown: Vec<String> = runs
+        .filter(|episode| !known(&episode.run_id))
+        .map(|episode| episode.run_id.clone())
+        .collect();
+    let ask = match ask {
+        Ask::Tags => Ask::Tags,
+        Ask::ToolSet | Ask::ToolSetIfReadable => Ask::ToolSetIfReadable,
+    };
+    for run_ids in unknown.chunks(LEARNED_AT_ONCE) {
+        for (run_id, start) in run_ids.iter().zip(writer.run_starts(run_ids).await?) {
+            if let Some(start) = start {
+                facts.put(run_id, frozen(&start, parts, ask)?);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The error of a run that `names` lists and the session holds no start for.

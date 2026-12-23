@@ -313,7 +313,9 @@ async fn old_tool_floor<W: Writer>(
     cache: &ToolSetCache,
 ) -> Result<Option<u64>, LoopError> {
     let mut floor = broca_core::signed_floor::SignedFloor::default();
-    for episode in starts(writer.conversation()) {
+    let runs = || starts(writer.conversation());
+    run_facts::learn(writer, parts, &cache.facts, runs(), run_facts::Ask::ToolSet).await?;
+    for episode in runs() {
         let digest = run_facts::of(
             writer,
             parts,
