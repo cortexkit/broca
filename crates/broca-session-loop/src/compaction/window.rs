@@ -20,11 +20,15 @@
 //! A run leaves what it kept to the session's next run (`compaction_v2::between_runs`), which
 //! reads another copy of the conversation, and a seal rebuilds the window's messages. Either way
 //! the conversation can't say what changed, so each kept message is compared with the window's:
-//! the records its content came from, which never change, and its entry state. A seal moves the
-//! window's start forward, and the entries of the messages it moved out go. An enrollment changes
-//! how messages placed before it are served, so it replaces everything kept, as does a window
-//! that starts earlier or a transcript read through another session. The sealed entries the
-//! views name come in front of the window's, rebuilt when the views or the window's start change.
+//! the records its content came from, which never change, and its entry state, whose facts name
+//! the message by an id no other message of any session has. A seal moves the window's start
+//! forward, and the entries of the messages it moved out go. A window that starts earlier
+//! replaces everything kept. The sealed entries the views name come in front of the window's,
+//! rebuilt when the views or the window's start change.
+//!
+//! An enrollment changes how messages placed before it are served, but never under a kept
+//! window: only a run on the compaction contract keeps one, and a session enrolls once, at the
+//! start of its first such run.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -49,29 +53,6 @@ use super::{BuiltFor, Transcript};
 #[derive(Clone, Default)]
 pub struct WindowTranscript(Arc<Mutex<Kept>>);
 
-/// What the window's entries were served under.
-#[derive(Clone)]
-struct WindowKey {
-    session: String,
-    window_start: u64,
-    /// How the messages placed before the session enrolled are served, for a session that
-    /// enrolled.
-    enrollment: Option<EnrollmentOverlay>,
-}
-
-impl WindowKey {
-    /// Whether an entry served under this key is served the same under `other`, wherever the two
-    /// windows start.
-    fn serves_as(&self, other: &Self) -> bool {
-        self.session == other.session
-            && match (&self.enrollment, &other.enrollment) {
-                (Some(ours), Some(theirs)) => ours.same_as(theirs),
-                (None, None) => true,
-                _ => false,
-            }
-    }
-}
-
 /// What of the kept window still stands for a conversation.
 struct Standing {
     /// How many of the first kept messages left the window.
@@ -84,7 +65,8 @@ struct Standing {
 
 #[derive(Default)]
 struct Kept {
-    key: Option<WindowKey>,
+    /// The ordinal the kept window starts at; `None` before the first read.
+    window_start: Option<u64>,
     /// Where the conversation's record of changes stood at the last read.
     seen: ChangeMark,
     /// Each window message projected so far, in window order.
@@ -147,17 +129,6 @@ struct OpenRides {
 }
 
 impl Kept {
-    /// Forgets the window's entries, keeping the sealed ones in front.
-    fn reset_window(&mut self, key: WindowKey) {
-        self.key = Some(key);
-        self.states.clear();
-        let sealed = self.sealed;
-        Arc::make_mut(&mut self.entries).truncate(sealed);
-        self.open = None;
-        self.sealed_for = None;
-        self.rides_stale = true;
-    }
-
     /// Forgets the entries of the window messages from position `from` on, and their rides.
     fn truncate_window(&mut self, from: usize) {
         #[cfg(test)]
@@ -179,11 +150,11 @@ impl Kept {
         Arc::make_mut(&mut self.entries).truncate(keep);
     }
 
-    /// What of the kept window stands for `conversation`, served under `key`; `None` when nothing
-    /// does.
-    fn standing(&self, key: &WindowKey, conversation: &Conversation) -> Option<Standing> {
-        let kept = self.key.as_ref().filter(|kept| kept.serves_as(key))?;
-        let gone = key.window_start.checked_sub(kept.window_start)? as usize;
+    /// What of the kept window stands for `conversation`; `None` when nothing does.
+    fn standing(&self, conversation: &Conversation) -> Option<Standing> {
+        let gone = conversation
+            .window_start()
+            .checked_sub(self.window_start?)? as usize;
         let left = self.states.len().checked_sub(gone)?;
         let changed = self.first_changed(conversation);
         let copied = changed == Some(0);
@@ -219,26 +190,27 @@ impl Kept {
 
     /// The window position of the first kept message, after the `gone` that left the window,
     /// whose entry may differ from the one `conversation`'s message has now: its entry state
-    /// differs, or the content of the message after it does. The newest kept message is always
-    /// one, since what was placed after it may belong to its entry.
+    /// differs, or the content of the message after it does, which may answer its calls. The
+    /// newest kept message is always one: a run's input can end with a call, which the next
+    /// run's input answers.
     fn first_differing(&self, gone: usize, conversation: &Conversation) -> Option<usize> {
         let kept = &self.states[gone..];
         let start = conversation.window_start();
         for (at, kept) in kept.iter().enumerate() {
             match conversation.window_entry(start + at as u64) {
-                Some((message, _)) if !kept.content.is(message) => {
-                    return Some(at.saturating_sub(1))
+                Some((message, state)) if kept.content.is(message) => {
+                    if kept.state != *state {
+                        return Some(at);
+                    }
                 }
-                Some((_, state)) if kept.state != *state => return Some(at),
-                Some(_) => {}
-                None => return Some(at.saturating_sub(1)),
+                _ => return Some(at.saturating_sub(1)),
             }
         }
         kept.len().checked_sub(1)
     }
 
     /// Forgets the entries of the first `gone` kept messages, which left the window, and their
-    /// rides. The sealed entries in front were for the window as it started before.
+    /// rides.
     fn drop_front(&mut self, gone: usize) {
         if gone == 0 {
             return;
@@ -254,7 +226,6 @@ impl Kept {
         self.states.drain(..gone);
         let sealed = self.sealed;
         Arc::make_mut(&mut self.entries).drain(sealed..sealed + gone);
-        self.sealed_for = None;
     }
 
     /// Shares the kept window entries' tool outputs and facts with `conversation`'s messages
@@ -399,22 +370,20 @@ impl Kept {
                 .iter()
                 .enumerate()
                 .map(|(index, kept)| {
-                    let native = self.key.as_ref().and_then(|key| {
+                    let native = self.window_start.and_then(|start| {
                         conversation
-                            .window_entry(key.window_start + index as u64)
+                            .window_entry(start + index as u64)
                             .map(|(_, state)| state)
                     });
                     entry_state_heap(&kept.state, native)
                 })
                 .sum::<usize>();
-        let key = self.key.as_ref().map_or(0, |key| key.session.heap_bytes());
         let open = self.open.as_ref().map_or(0, |open| {
             std::mem::size_of::<OpenRides>() + open.mid.heap_bytes() + open.delivered.heap_bytes()
         });
         std::mem::size_of::<Self>()
             + entries
             + states
-            + key
             + open
             + self.sealed_messages.heap_bytes()
             + self.sealed_delivered.heap_bytes()
@@ -490,41 +459,32 @@ impl WindowTranscript {
     }
 
     /// The first window ordinal [`WindowTranscript::update`] would project, when brought up to
-    /// `conversation` read through session `session` under `enrollment`: a caller reads back the
-    /// released messages from there on first.
-    pub(super) fn projects_from(
-        &self,
-        session: String,
-        conversation: &Conversation,
-        enrollment: Option<&EnrollmentOverlay>,
-    ) -> u64 {
+    /// `conversation`: a caller reads back the released messages from there on first.
+    pub(super) fn projects_from(&self, conversation: &Conversation) -> u64 {
         let kept = self.0.lock().expect("window transcript");
-        let key = window_key(session, conversation, enrollment);
         let from = kept
-            .standing(&key, conversation)
+            .standing(conversation)
             .map_or(0, |standing| standing.stand);
         conversation.window_start() + from as u64
     }
 
-    /// Brings the window's entries up to `conversation`, read through session `session` under
-    /// `enrollment`: projects the messages placed since the last read, and again any whose entry
-    /// changed (see the module's notes). `whole` gives a window message whose content was
-    /// released, read back, for each one from [`WindowTranscript::projects_from`] on.
+    /// Brings the window's entries up to `conversation`, read under `enrollment`: projects the
+    /// messages placed since the last read, and again any whose entry changed (see the module's
+    /// notes). `whole` gives a window message whose content was released, read back, for each one
+    /// from [`WindowTranscript::projects_from`] on.
     pub(super) fn update(
         &self,
-        session: String,
         conversation: &Conversation,
         enrollment: Option<&EnrollmentOverlay>,
         whole: impl Fn(u64) -> Option<Arc<Message>>,
     ) -> Result<(), String> {
         let mut kept = self.0.lock().expect("window transcript");
-        let key = window_key(session, conversation, enrollment);
         // The held assistant message's entry, projected at the last read, goes first: it is
         // projected again below.
         if kept.open.take().is_some() {
             Arc::make_mut(&mut kept.entries).pop();
         }
-        match kept.standing(&key, conversation) {
+        match kept.standing(conversation) {
             Some(Standing {
                 gone,
                 stand,
@@ -532,12 +492,17 @@ impl WindowTranscript {
             }) => {
                 kept.drop_front(gone);
                 kept.truncate_window(stand);
-                kept.key = Some(key);
+                kept.window_start = Some(conversation.window_start());
                 if copied {
                     kept.share_with(conversation);
                 }
             }
-            None => kept.reset_window(key),
+            None => {
+                *kept = Kept {
+                    window_start: Some(conversation.window_start()),
+                    ..Kept::default()
+                }
+            }
         }
         kept.seen = conversation.changes.mark();
         let from = conversation.window_start() + kept.states.len() as u64;
@@ -617,15 +582,16 @@ impl WindowTranscript {
     }
 
     /// What this run leaves of its transcript for the session's next run, with the bytes it
-    /// holds. The sealed entries in front stay only until that run's first read: a revert into
-    /// sealed history between the runs could have changed them.
+    /// holds. That run compares each kept message with the window's, even when it reads the same
+    /// conversation: its input may have answered the newest kept message's calls, which no
+    /// change to a placed message records.
     pub(crate) fn leave(
         self,
         conversation: &Conversation,
     ) -> Option<(Arc<dyn std::any::Any + Send + Sync>, usize)> {
         let bytes = {
             let mut kept = self.0.lock().ok()?;
-            kept.sealed_for = None;
+            kept.seen = ChangeMark::default();
             kept.held_bytes(conversation)
         };
         Some((self.0, bytes))
@@ -691,25 +657,14 @@ impl WindowTranscript {
         }
     }
 
-    /// How many sealed entries the kept transcript puts in front of the window's.
+    /// How many sealed entries the kept transcript puts in front of the window's, and the texts
+    /// delivered with each.
     #[cfg(debug_assertions)]
-    pub(super) fn sealed_count(&self) -> usize {
-        self.0.lock().expect("window transcript").sealed
+    pub(super) fn sealed_front(&self) -> (usize, Arc<Vec<(String, Vec<Delivered>)>>) {
+        let kept = self.0.lock().expect("window transcript");
+        (kept.sealed, Arc::clone(&kept.sealed_delivered))
     }
 }
 
 #[cfg(test)]
 mod tests;
-
-/// What the window's kept entries were projected under (see [`WindowTranscript::update`]).
-fn window_key(
-    session: String,
-    conversation: &Conversation,
-    enrollment: Option<&EnrollmentOverlay>,
-) -> WindowKey {
-    WindowKey {
-        session,
-        window_start: conversation.window_start(),
-        enrollment: enrollment.cloned(),
-    }
-}

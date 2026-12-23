@@ -8,14 +8,15 @@
 //! ([`contract_prompt`]). Deriving it copies every window message, so a compacted run keeps it
 //! and at each step takes in only the messages placed since the last one. A placed message
 //! changes only when delivered text is joined into it, which the conversation fold records
-//! (`Conversation::changes`); that, a new window start, a new enrollment or a new list of the
-//! window's runs derives it again from the window's first message. Debug builds compare it with
-//! the prompt derived whole at every step.
+//! (`Conversation::changes`); that or a new window start derives it again from the window's first
+//! message. Debug builds compare it with the prompt derived whole at every step.
 //!
 //! A run leaves its stored prompt to the session's next run with its transcript (see
-//! `compaction::window`). That run reads another copy of the conversation and lists one more
-//! run, so it keeps the prompt when each message taken in still has the content it had, and the
-//! runs they belong to are listed as before.
+//! `compaction::window`). That run reads another copy of the conversation, so it keeps the prompt
+//! when each message taken in still came from the same records. Everything else that shapes these
+//! messages follows from that: their runs started at the same messages, under the warning rules
+//! their starts froze; the repetition counters a cut kept belong to the window's start; and the
+//! session enrolled before the first run that keeps a prompt, or never.
 
 use std::sync::Arc;
 
@@ -48,41 +49,20 @@ struct KeptEpisodes {
 }
 
 /// What the kept prompt was derived under: a change to any of it derives it again.
+#[derive(PartialEq)]
 struct Key {
     session: String,
-    window_start: u64,
-    /// What the session serves of the messages placed before it enrolled, for a session that
-    /// enrolled.
-    enrollment: Option<EnrollmentOverlay>,
-    /// The window's runs, by the list the run holds.
-    episodes: Arc<RenderHistory>,
     after_input: bool,
-}
-
-impl Key {
-    /// Whether everything but the list of runs is the same.
-    fn same_window(&self, other: &Self) -> bool {
-        self.session == other.session
-            && self.after_input == other.after_input
-            && self.window_start == other.window_start
-            && match (&self.enrollment, &other.enrollment) {
-                (Some(ours), Some(theirs)) => ours.same_as(theirs),
-                (None, None) => true,
-                _ => false,
-            }
-    }
 }
 
 struct Kept {
     key: Key,
+    window_start: u64,
     /// Where the conversation's record of changes stood when the last messages were taken in.
     seen: ChangeMark,
     /// How many window messages were taken in, and what tells the content of each.
     taken: usize,
     contents: Vec<Content>,
-    /// The repetition counters of the window's first run at the window's start
-    /// (`Conversation::window_repetition`).
-    spanning: Option<serde_json::Value>,
     /// The sealed messages a transcript put in front (`front` of them), then the window's.
     prompt: Vec<Message>,
     front: usize,
@@ -225,23 +205,7 @@ impl KeptPrompt {
     pub(crate) fn window_moved(&self, window_start: u64) -> bool {
         self.0
             .as_ref()
-            .is_some_and(|kept| kept.key.window_start != window_start)
-    }
-
-    fn key<W: Writer>(
-        writer: &W,
-        conversation: &Conversation,
-        episodes: &Arc<RenderHistory>,
-        enrollment: Option<&EnrollmentOverlay>,
-        after_input: bool,
-    ) -> Key {
-        Key {
-            session: writer.session_id(),
-            window_start: conversation.window_start(),
-            enrollment: enrollment.cloned(),
-            episodes: Arc::clone(episodes),
-            after_input,
-        }
+            .is_some_and(|kept| kept.window_start != window_start)
     }
 
     fn keeps(&self, key: &Key, conversation: &Conversation) -> bool {
@@ -250,21 +214,21 @@ impl KeptPrompt {
             return false;
         }
         self.0.as_ref().is_some_and(|kept| {
-            kept.key.same_window(key)
-                && kept.taken <= conversation.messages.len()
-                && (Arc::ptr_eq(&kept.key.episodes, &key.episodes) || kept.same_runs(&key.episodes))
+            kept.key == *key
                 && match conversation.changes.messages_since(kept.seen) {
                     None => true,
                     // The conversation can't tell: it is another copy of the one the last step
-                    // read, or a seal replaced its messages.
-                    Some(0) => {
-                        kept.spanning == conversation.window_repetition
-                            && kept
-                                .contents
+                    // read, or a seal or an undo replaced its messages. A window that starts
+                    // elsewhere starts with a message of other records.
+                    Some(0) => conversation
+                        .messages
+                        .get(..kept.taken)
+                        .is_some_and(|messages| {
+                            kept.contents
                                 .iter()
-                                .zip(&conversation.messages)
+                                .zip(messages)
                                 .all(|(kept, message)| kept.is(message))
-                    }
+                        }),
                     Some(_) => false,
                 }
         })
@@ -329,7 +293,10 @@ impl KeptPrompt {
         after_input: bool,
     ) -> Result<(), LoopError> {
         let conversation = writer.conversation();
-        let key = Self::key(writer, conversation, episodes, enrollment, after_input);
+        let key = Key {
+            session: writer.session_id(),
+            after_input,
+        };
         let keeps = self.keeps(&key, conversation);
         // Where the writer's own record of changes stands. A copy that holds everything keeps a
         // record of its own, whose marks the next step's comparison would read as "everything
@@ -342,15 +309,13 @@ impl KeptPrompt {
         } else {
             conversation
         };
-        if let Some(kept) = self.0.as_mut().filter(|_| keeps) {
-            kept.key = key;
-        } else {
+        if !keeps {
             self.0 = Some(Kept {
                 key,
+                window_start: conversation.window_start(),
                 seen: ChangeMark::default(),
                 taken: 0,
                 contents: Vec::new(),
-                spanning: conversation.window_repetition.clone(),
                 prompt: Vec::new(),
                 front: 0,
                 front_of: None,
@@ -525,26 +490,6 @@ impl KeptPrompt {
 }
 
 impl Kept {
-    /// Whether the runs the messages taken in belong to are listed in `episodes` as they were:
-    /// each starts at the same message under the same warning rules, and any run after them
-    /// starts after those messages.
-    fn same_runs(&self, episodes: &RenderHistory) -> bool {
-        let runs = self.run.map_or(0, |run| run + 1);
-        let same = |was: &EpisodeRenderInput, now: &EpisodeRenderInput| {
-            was.prompt_start == now.prompt_start
-                && crate::repetition::warning_rules(was) == crate::repetition::warning_rules(now)
-        };
-        let taken_to = self.key.window_start as usize - 1 + self.taken;
-        episodes.len() >= runs
-            && self.key.episodes[..runs]
-                .iter()
-                .zip(&episodes[..runs])
-                .all(|(was, now)| same(was, now))
-            && episodes
-                .get(runs)
-                .is_none_or(|next| next.prompt_start >= taken_to)
-    }
-
     /// Adds to `message`, the window message at `index`, the repetition warnings its run's
     /// counters give it, as `repetition::repetition_guidance` adds them run by run: a run's counters
     /// start at its first assistant message, or, for the run a cut split (it starts before the
