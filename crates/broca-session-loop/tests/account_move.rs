@@ -553,6 +553,13 @@ impl AccountContinue<Box<dyn Provider>> for Routing {
     }
 
     fn adopted(&self, selection: &broca_records::record::AuthSelection) {
+        if let Some((progress, _)) = &self.live {
+            assert_eq!(
+                *progress.lock().unwrap(),
+                None,
+                "a step that goes on no longer shows its wait"
+            );
+        }
         self.adopted.lock().unwrap().push(selection.clone());
     }
 }
@@ -895,6 +902,8 @@ struct Case {
     stop: tokio_util::sync::CancellationToken,
     /// Where the run's output goes, for a test that reads it.
     out: Option<mpsc::Sender<broca_core::OutputEvent>>,
+    /// The run's live progress, which `run.status` reads.
+    progress: broca_core::provider::LiveStepProgress,
 }
 
 impl Case {
@@ -918,6 +927,7 @@ impl Case {
             cancel: Default::default(),
             stop: Default::default(),
             out: None,
+            progress: Default::default(),
         }
     }
 }
@@ -1024,7 +1034,7 @@ async fn run_case(case: Case) -> Ran {
     first_account.output_limits = case.output_limits;
     let output_limits = case.output_limits;
     let provider: Box<dyn Provider> = Box::new(first_account);
-    let progress = broca_core::provider::LiveStepProgress::default();
+    let progress = Arc::clone(&case.progress);
     let began = tokio::time::Instant::now();
     let routing = Routing {
         answers: Mutex::new(case.answers.into()),
