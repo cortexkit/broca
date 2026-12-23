@@ -22,6 +22,7 @@ use broca_protocol::content::{MediaRef, Role};
 use broca_protocol::ids::ToolCallId;
 use sha2::{Digest as _, Sha256};
 
+use super::stored::{from_log_holding, Kept, Place};
 use super::{Session, SessionError};
 use crate::backend::SessionBackend;
 use crate::checkpoint::Checkpoint;
@@ -591,42 +592,63 @@ pub(super) fn recovery_commit(fold: Option<MediaFold>, intent_seq: u64) -> Media
     }
 }
 
+/// Records of sealed history the media fold reads at a time, so a long history is never held
+/// whole. Tests read a few, so every history they fold crosses the boundaries.
+#[cfg(not(test))]
+const HISTORY_CHUNK: u64 = 512;
+#[cfg(test)]
+const HISTORY_CHUNK: u64 = 3;
+
 /// What the media fold hands over for every record of the session from its first through
 /// `through`, each folded with the store's folds as they stood before it: the input of a
 /// one-time build of the image engine's index for a session whose checkpoint saves no index
 /// that carries it to `through` (see [`SavedIndex`]). What the open log's later records handed
 /// over follows it.
 ///
-/// Every record is read once and folded in seq order. The conversation folds on across seals,
-/// which gives the ordinals and the waiting assistant message the session's writers saw. A
-/// seal's intent leaves the operational fold closed: the records after it are the next log's,
-/// whose writer started from that log's checkpoint, so the operational state is taken from it.
+/// Every record is read once and folded in seq order; sealed ones are read a part at a time. The
+/// conversation folds on across seals, which gives the ordinals and the waiting assistant message
+/// the session's writers saw. The media fold reads nothing else of it, so placed messages are
+/// dropped. A seal's intent leaves the operational fold closed: the records after it are the next
+/// log's, whose writer started from that log's checkpoint, so the operational state is taken from
+/// it.
 ///
 /// When those records hold no capture, the feed's `start` is the scalars the fold ends with: a
 /// log whose checkpoint saved no fold state hands over every fact after it, as for a session
 /// that captured something, so the index those facts apply to starts from these.
 async fn media_history_in<B: SessionBackend>(
-    place: &super::stored::Place<'_, B>,
+    place: &Place<'_, B>,
     through: u64,
 ) -> Result<MediaFeed, SessionError> {
+    let kept = Kept::default();
+    let place = place.keeping(&kept);
     let mut feed = MediaFeed::default();
     let mut fold = MediaFold::default();
     let mut conversation = super::stored::first_log_checkpoint(place.head).conversation;
     let mut operations = Operations::default();
-    let records = match through {
-        0 => Vec::new(),
-        through => place.records_between(1, through).await?,
+    let sealed = place.head.transcript_dir.as_ref();
+    let sealed = sealed.map_or(0, |root| root.last_seq).min(through);
+    // Read first: the look for a log's checkpoint below then finds the open log's at hand.
+    let mut open = match sealed < through {
+        true => place.records_between(sealed + 1, through).await?,
+        false => Vec::new(),
     };
-    for (seq, record) in &records {
-        if operations.open_change.is_some() && !matches!(record, Record::ChangeAborted(_)) {
-            // The full range was already read and validated above; only the next log's
-            // operational checkpoint is needed to continue the fold.
-            operations = place.log_start(*seq).await?.operational;
+    let mut read = 0;
+    while read < through {
+        let records = if read < sealed {
+            let first = read + 1;
+            read = sealed.min(read.saturating_add(HISTORY_CHUNK));
+            place.records_between(first, read).await?
+        } else {
+            read = through;
+            std::mem::take(&mut open)
+        };
+        for (seq, record) in &records {
+            if operations.open_change.is_some() && !matches!(record, Record::ChangeAborted(_)) {
+                operations = place.log_start(*seq).await?.operational;
+            }
+            fold.apply(*seq, record, &conversation, &operations, &mut feed);
+            replay(&mut conversation, &mut operations, *seq, record)?;
         }
-        fold.apply(*seq, record, &conversation, &operations, &mut feed);
-        super::apply(&mut conversation, &mut operations, *seq, record).map_err(|error| {
-            SessionError::Fold(format!("record {seq} ({}): {error}", record.name()))
-        })?;
     }
     fold.flush(&mut feed);
     if !fold.has_captured() {
@@ -635,11 +657,102 @@ async fn media_history_in<B: SessionBackend>(
     Ok(feed)
 }
 
+/// What an open would have loaded of the session's media had its last record been `through`: the
+/// index the log holding `through` started from, or why there is none, and what that log's
+/// records through `through` handed over since. The history before that log isn't read.
+async fn media_at_in<B: SessionBackend>(
+    place: &Place<'_, B>,
+    through: u64,
+) -> Result<LoadedMedia, SessionError> {
+    let log = from_log_holding(place, through.saturating_add(1), through).await?;
+    let mut media = Loading::new(&log.checkpoint);
+    let (saved, _) = saved_index_in(place, &media.state.named).await?;
+    let mut conversation = log.checkpoint.conversation;
+    let mut operations = log.checkpoint.operational;
+    for (seq, record) in &log.records {
+        media.note(*seq, record, &conversation, &operations);
+        replay(&mut conversation, &mut operations, *seq, record)?;
+    }
+    let mut media = media.finish();
+    Ok(LoadedMedia {
+        saved,
+        through: media.through(),
+        feed: media.loaded.take().unwrap_or_default(),
+    })
+}
+
+/// Folds one record of a replay for the media fold, which reads only the count of placed messages
+/// and the message waiting for its results.
+fn replay(
+    conversation: &mut Conversation,
+    operations: &mut Operations,
+    seq: u64,
+    record: &Record,
+) -> Result<(), SessionError> {
+    super::apply(conversation, operations, seq, record).map_err(|error| {
+        SessionError::Fold(format!("record {seq} ({}): {error}", record.name()))
+    })?;
+    conversation.discard_placed();
+    Ok(())
+}
+
+/// The media index `named` says a checkpoint saved, or why there is none, with the digest of the
+/// body read.
+async fn saved_index_in<B: SessionBackend>(
+    place: &Place<'_, B>,
+    named: &Named,
+) -> Result<(SavedIndex, Option<Digest>), SessionError> {
+    let media = match named {
+        Named::FirstLog => return Ok((SavedIndex::NoCapture, None)),
+        Named::Unknown { .. } => return Ok((SavedIndex::NotSaved, None)),
+        Named::Ref(media) => media,
+    };
+    let Some(name) = media.object.as_deref() else {
+        let saved = if media.fold.has_captured() {
+            SavedIndex::NotSaved
+        } else {
+            SavedIndex::NoCapture
+        };
+        return Ok((saved, None));
+    };
+    let Some(sealed) = place.backend.get_object(place.addr, name).await? else {
+        return Ok((SavedIndex::Missing(name.to_owned()), None));
+    };
+    let damaged = |reason: String| Ok((SavedIndex::Damaged(format!("{name}: {reason}")), None));
+    let Some(envelope) = place.key.frame_key().open_unit(name.as_bytes(), &sealed) else {
+        return damaged("doesn't open under the session key".into());
+    };
+    let envelope = match MediaIndexObject::decode(&envelope) {
+        Ok(envelope) => envelope,
+        Err(error) => return damaged(format!("doesn't decode: {error}")),
+    };
+    if envelope.version != MEDIA_INDEX_VERSION {
+        return Ok((SavedIndex::UnknownVersion(envelope.version), None));
+    }
+    let index = match StoredMediaIndex::decode(&envelope.body.0) {
+        Ok(index) => index,
+        Err(error) => return damaged(format!("doesn't decode: {error}")),
+    };
+    if let Err(reason) = index.check(media.through) {
+        return damaged(reason);
+    }
+    let digest = Digest(Sha256::digest(&envelope.body.0).into());
+    Ok((SavedIndex::Saved(Box::new(index)), Some(digest)))
+}
+
 impl<R: SessionBackend> super::StoredRecords<R> {
     /// What the media fold hands over for every record of the session from its first through
     /// `through` (see [`Session::media_history`]).
     pub async fn media_history(&self, through: u64) -> Result<MediaFeed, SessionError> {
         media_history_in(&self.place(), through).await
+    }
+
+    /// What an open would have loaded of the session's media had its last record been `through`:
+    /// the index the log holding `through` started from, or why there is none, and what that
+    /// log's records handed over since. It costs what an open costs, however long the session's
+    /// history is.
+    pub async fn media_at(&self, through: u64) -> Result<LoadedMedia, SessionError> {
+        media_at_in(&self.place(), through).await
     }
 }
 
@@ -733,43 +846,10 @@ impl<B: SessionBackend> Session<B> {
 
     /// [`Session::read_media_index`], with the digest of the body read.
     async fn saved_media_index(&self) -> Result<(SavedIndex, Option<Digest>), SessionError> {
-        let media = match &self.media.named {
-            Named::FirstLog => return Ok((SavedIndex::NoCapture, None)),
-            Named::Unknown { .. } => return Ok((SavedIndex::NotSaved, None)),
-            Named::Ref(media) => media,
-        };
-        let Some(name) = media.object.as_deref() else {
-            let saved = if media.fold.has_captured() {
-                SavedIndex::NotSaved
-            } else {
-                SavedIndex::NoCapture
-            };
-            return Ok((saved, None));
-        };
-        self.storage_read()?;
-        let Some(sealed) = self.backend.get_object(&self.addr, name).await? else {
-            return Ok((SavedIndex::Missing(name.to_owned()), None));
-        };
-        let damaged = |reason: String| Ok((SavedIndex::Damaged(format!("{name}: {reason}")), None));
-        let Some(envelope) = self.key.frame_key().open_unit(name.as_bytes(), &sealed) else {
-            return damaged("doesn't open under the session key".into());
-        };
-        let envelope = match MediaIndexObject::decode(&envelope) {
-            Ok(envelope) => envelope,
-            Err(error) => return damaged(format!("doesn't decode: {error}")),
-        };
-        if envelope.version != MEDIA_INDEX_VERSION {
-            return Ok((SavedIndex::UnknownVersion(envelope.version), None));
+        if self.media.named_object().is_some() {
+            self.storage_read()?;
         }
-        let index = match StoredMediaIndex::decode(&envelope.body.0) {
-            Ok(index) => index,
-            Err(error) => return damaged(format!("doesn't decode: {error}")),
-        };
-        if let Err(reason) = index.check(media.through) {
-            return damaged(reason);
-        }
-        let digest = Digest(Sha256::digest(&envelope.body.0).into());
-        Ok((SavedIndex::Saved(Box::new(index)), Some(digest)))
+        saved_index_in(&self.place(), &self.media.named).await
     }
 
     /// The media fold and checkpoint member a change starts from: the fold as it stands after
