@@ -24,6 +24,15 @@ fn part(first: u64, tag_before: u64, through: u64, tag_checkpoint: u64) -> Earli
 
 /// A module whose chat goes on after message 1,400, with nothing said in it yet.
 async fn continuing(steps: Vec<Vec<NormalizedEvent>>) -> (Module, Arc<LoopExecutor>) {
+    let earlier = vec![part(1, 0, 900, 40), part(901, 40, 1_400, 9_311)];
+    continuing_after(earlier, steps).await
+}
+
+/// A module whose chat goes on after the `earlier` parts, with nothing said in it yet.
+async fn continuing_after(
+    earlier: Vec<EarlierPart>,
+    steps: Vec<Vec<NormalizedEvent>>,
+) -> (Module, Arc<LoopExecutor>) {
     let mut executor = claude(steps);
     executor.planes.compaction = Some(Arc::new(in_place::Compactor));
     let (module, executor) = module_with_executor(executor, true, true).await;
@@ -39,12 +48,13 @@ async fn continuing(steps: Vec<Vec<NormalizedEvent>>) -> (Module, Arc<LoopExecut
     let empty = Session::create(&empty, addr, triple, &deployment, false)
         .await
         .unwrap();
+    let border = earlier.last().unwrap().part.through.clone();
     let beginning = SessionBeginning {
         start: SessionStart {
-            first_ordinal: 1_401,
-            tag_before: 9_311,
+            first_ordinal: border.ordinal + 1,
+            tag_before: border.tag_checkpoint,
         },
-        earlier: vec![part(1, 0, 900, 40), part(901, 40, 1_400, 9_311)],
+        earlier,
     };
     let staged = empty
         .stage_replacement(runtime.backend(StorageClass::Ordinary), 7, Some(beginning))
@@ -55,15 +65,22 @@ async fn continuing(steps: Vec<Vec<NormalizedEvent>>) -> (Module, Arc<LoopExecut
 }
 
 async fn with_two_turns() -> Module {
-    let (module, _) = continuing(vec![
+    let (module, _) = continuing(two_replies()).await;
+    say_two_turns(&module).await;
+    module
+}
+
+fn two_replies() -> Vec<Vec<NormalizedEvent>> {
+    vec![
         confirmed(text_step("a1", "first reply")),
         confirmed(text_step("a2", "second reply")),
-    ])
-    .await;
+    ]
+}
+
+async fn say_two_turns(module: &Module) {
     let plan = in_place::compacted("before", &["read"], "plan-1");
-    in_place::send_limited(&module, "r1", Some(&plan)).await;
-    in_place::send_limited(&module, "r2", None).await;
-    module
+    in_place::send_limited(module, "r1", Some(&plan)).await;
+    in_place::send_limited(module, "r2", None).await;
 }
 
 /// A move that ignored the earlier parts would lose the older messages, so it is refused before
@@ -101,6 +118,26 @@ async fn earlier_parts_come_first_and_must_be_asked_for() {
     holds_what_it_names(&module, own).await;
     cortexkit_role_llm_runner::sealed::check_successor(parts(&only_earlier), parts(&answer))
         .unwrap();
+    drop(chat.close().await);
+}
+
+/// The chat came in with as many parts as an answer may name, and closed messages of its own since.
+/// They don't fit in any more. An answer without parts would say that this session holds the whole
+/// chat, and the older messages would stay behind.
+#[tokio::test]
+async fn older_messages_are_never_left_out_when_the_chats_own_cant_be_named() {
+    let earlier = (1..=256).map(|n| part(n, n - 1, n, n)).collect();
+    let (module, _) = continuing_after(earlier, two_replies()).await;
+    say_two_turns(&module).await;
+    let view = cut_after(&module.load().await, 258, 1).await;
+    let chat = Serving::open(&module, Vec::new()).await;
+    accept_view(&chat.commands, &view).await;
+    assert_eq!(
+        try_freeze(&chat.commands, sealed("one", None)).await,
+        Err(MoveRefusal::SealedHistoryUnavailable {
+            reason: "incomplete"
+        })
+    );
     drop(chat.close().await);
 }
 

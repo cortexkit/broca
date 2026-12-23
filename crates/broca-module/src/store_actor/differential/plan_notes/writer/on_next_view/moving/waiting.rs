@@ -250,3 +250,40 @@ async fn a_message_that_waits_for_the_next_process_holds_the_chat() {
     );
     drop(chat.close().await);
 }
+
+/// The compaction provider handed over a view and has no answer yet. The chat isn't idle until it
+/// has one: left before that, it would lose the view.
+#[tokio::test]
+async fn a_view_that_still_waits_for_its_answer_holds_the_chat() {
+    use crate::store_import::{ApplyViewCommand, StoreOutcome};
+    let (module, view) = two_turns().await;
+    let session = module.load().await;
+    let state = broca_session_loop::compaction::restore_live(&session, &module.key)
+        .await
+        .unwrap();
+    let mut actor = with_executor(&module, session, Arc::new(claude(Vec::new())));
+    let compaction = Arc::clone(&actor.compaction_session);
+    compaction.restore(state).await;
+    // What a run does while it writes its own view.
+    let held = compaction.state.lock().await;
+    let (reply, mut answer) = oneshot::channel();
+    let command = ApplyViewCommand {
+        view: serde_json::value::to_raw_value(&view).unwrap(),
+        caller: Some("z-compactor".into()),
+    };
+    actor.apply_view_or_wait(command, reply).await;
+    assert!(answer.try_recv().is_err(), "the view waits");
+    assert!(actor.summary_build.is_none(), "for nothing but the state");
+    let waits = actor.freeze_for_move(plain("one")).await.unwrap();
+    assert_eq!(waits, FreezeAnswer::new(false, 0));
+
+    drop(held);
+    let (_, mailbox) = mpsc::unbounded_channel();
+    actor.retry_views(&mailbox.into()).await;
+    let answer = guarded(answer).await.unwrap();
+    assert!(
+        matches!(&answer, StoreOutcome::ViewApplied(answer) if answer == r#"{"answer":"accepted"}"#),
+        "{answer:?}"
+    );
+    assert!(actor.freeze_for_move(plain("one")).await.unwrap().idle);
+}
