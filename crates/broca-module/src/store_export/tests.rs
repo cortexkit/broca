@@ -19,6 +19,7 @@ use cortexkit_role_llm_runner::harness_move::{
 use super::*;
 
 mod costs;
+mod facts;
 mod imported;
 
 /// No file is read while messages are exported or converted, except a picture of unknown size.
@@ -60,6 +61,7 @@ pub(crate) async fn check<B: SessionBackend>(
         same_as_read(session, parts, &exported).await;
         same_as_entries(session, &exported).await;
         there_and_back(session, &exported).await;
+        crate::move_package::tests::check(session, parts, &exported).await;
     }
     Some(exported)
 }

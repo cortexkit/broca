@@ -115,6 +115,16 @@ the first freeze and the first saved result. The operations that freeze and thaw
 (`harness_move.freeze` and `harness_move.abort`) are answered as unknown methods while
 `broca_module::sealed_history::SERVED` is false, so no session is frozen before it is switched on.
 
+A frozen session whose messages were exported for another runner takes `record-fields/v18`: the
+ledger record `HarnessExported` (kind 114), and the receipts a checkpoint carries with the freeze
+(`HarnessFreeze.exports`, the newest 32). A record with a receipt says what an export answered: its
+request key, its reader, the messages it covers, and the package's length, digest, totals and time.
+A record without one says that the package was released. A thaw drops all of them. The package's
+bytes are never stored: each page is cut from a package made again from the frozen session and
+compared with the receipt's digest. The store raises the name in the state root and the session
+head before the first such record. Only the export operations write one, and this build doesn't
+serve them yet.
+
 The floor names a build raises regardless of which records a session holds are
 `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a subset of the names it knows.
 This build lists `record-fields/v1` through `record-fields/v4`, `record-fields/v7` and

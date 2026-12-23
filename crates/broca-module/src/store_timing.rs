@@ -47,6 +47,8 @@ pub(crate) fn store_operation(command: &StoreCommand) -> &'static str {
         StoreCommand::Import(_) => "session.import",
         StoreCommand::InstallView(_) => "session.install_view",
         StoreCommand::ApplyView(_) => "session.apply_view",
+        StoreCommand::RecordExport(_) => "harness_move.export",
+        StoreCommand::ReleasePackage(_) => "harness_move.release_package",
     }
 }
 
@@ -105,6 +107,8 @@ pub(crate) fn command_kind(command: &LineageCmd) -> &'static str {
             StoreCommand::Import(_) => "Store::Import",
             StoreCommand::InstallView(_) => "Store::InstallView",
             StoreCommand::ApplyView(_) => "Store::ApplyView",
+            StoreCommand::RecordExport(_) => "Store::RecordExport",
+            StoreCommand::ReleasePackage(_) => "Store::ReleasePackage",
         },
         StoreRead { request, .. } => read_kind(request),
         Cancel { .. } => "Cancel",

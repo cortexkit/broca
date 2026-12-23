@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use broca_protocol::content::Role;
 use broca_protocol::{BindIdentity, BindPrincipal, SessionScope};
+use broca_session_store::fold::operations::HarnessExport;
 use broca_session_store::record::{
     CallFacts, EntryFacts, ImportReceipt, ImportedMove, Input, Notice, Placement, Record,
     ResultAppend, RunEnd, RunStart, StepUsage, TurnFacts,
@@ -409,6 +410,18 @@ pub enum StoreCommand {
     Import(Box<ImportCommand>),
     InstallView(Box<InstallViewCommand>),
     ApplyView(Box<ApplyViewCommand>),
+    RecordExport(Box<RecordExportCommand>),
+    /// Marks the package of this id released, if the session still names it.
+    ReleasePackage(String),
+}
+
+/// Records that the frozen session's messages were exported.
+#[derive(Clone)]
+pub struct RecordExportCommand {
+    /// The move that has to have frozen the session.
+    pub move_id: String,
+    pub package_id: String,
+    pub receipt: broca_session_store::record::HarnessPackage,
 }
 
 /// `session.import` with a file source, as the serve layer hands it over.
@@ -449,6 +462,11 @@ pub enum StoreOutcome {
     /// `session.apply_view`'s answer, as the route returns it: the view accepted, or refused
     /// with the provider rules' refusal.
     ViewApplied(String),
+    /// The export that the request's key names: the one just recorded, or an earlier one.
+    Exported(Box<HarnessExport>),
+    /// The export wasn't recorded: the session isn't frozen by the move, or a run isn't done.
+    NotFrozen,
+    PackageReleased,
     Refused(ImportRefusal),
     /// An import refused by the scope reservation of the session it would create: a scope other
     /// than the one whose stamped bind reserved the session's address. Answered with the same

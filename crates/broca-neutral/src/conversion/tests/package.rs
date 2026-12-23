@@ -463,6 +463,29 @@ fn a_result_of_another_runner_is_understood() {
         json!({"status": "error", "result_index": 0})
     )]));
     assert!(half.contains("incomplete"), "{half}");
+    // The contract's reader refuses this too. Here it stands for a caller that skipped the reader:
+    // the result would be looked for in a message that is done.
+    for at in [0, 1] {
+        let slot = json!({"status": "completed", "result_entry": at, "result_index": 0});
+        let before = refused(json!([tool("a", slot)]));
+        assert!(before.contains("stands before its call"), "{before}");
+    }
+}
+
+/// The package names a result's place at its call. Without the call in the page, the result would
+/// be gone without a word.
+#[test]
+fn a_result_whose_call_is_not_in_the_page_is_refused() {
+    let reply = row(1, 0, Role::Assistant, vec![call("0", done("t-1", "one"))]);
+    let mut results = row(2, 0, Role::User, Vec::new());
+    results.results = vec![place(1, "t-1", 0)];
+    let alone = to_package(std::slice::from_ref(&results)).unwrap_err();
+    let alone = alone.to_string();
+    assert!(alone.contains("names no call of this page"), "{alone}");
+    // The call is there, but another one is named beside it.
+    results.results.push(place(1, "t-2", 1));
+    let other = to_package(&[reply, results]).unwrap_err().to_string();
+    assert!(other.contains("names no call of this page"), "{other}");
 }
 
 /// Two calls share an id, and each finds its own result by the place in the package.

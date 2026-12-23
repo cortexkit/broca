@@ -30,7 +30,7 @@ use broca_protocol::session_change::{
 
 mod harness_freeze;
 mod held_result;
-pub use harness_freeze::HarnessFreeze;
+pub use harness_freeze::{HarnessExport, HarnessFreeze};
 
 /// Why the ledger can't be folded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +57,8 @@ pub enum FoldError {
     HarnessThawMoveMismatch,
     /// A thaw used the same request key as the active freeze.
     HarnessThawReusedFreezeKey,
+    /// A second package was exported under a request key or a package id that is taken.
+    HarnessExportRepeated,
     /// An in-memory record did not carry bounded move keys.
     InvalidHarnessMove(crate::codec::DecodeError),
     /// A saved late result could not be attached to its held call or kept until its terminal.
@@ -1226,7 +1228,8 @@ state! {
             bound: Bound::Declared,
         },
         /// The active source freeze. Ignoring it would let a reader admit input or resume a pause.
-        38 opt pub [must] harness_freeze: HarnessFreeze => {
+        /// Boxed, because every open session holds this state and almost none is frozen.
+        38 opt pub [must] harness_freeze: Box<HarnessFreeze> => {
             owner: "harness move",
             reset: "harness_thawed",
             bound: Bound::Declared,
@@ -2405,6 +2408,7 @@ impl Operations {
             }
             Record::HarnessFrozen(frozen) => return self.fold_harness_frozen(frozen),
             Record::HarnessThawed(thawed) => return self.fold_harness_thawed(thawed),
+            Record::HarnessExported(exported) => return self.fold_harness_exported(exported),
             Record::HarnessHeldResult(saved) => return self.fold_harness_held_result(saved),
             // Admission writes at most one of each; were a second written, the first stands, as
             // it was the one in force when the second was.

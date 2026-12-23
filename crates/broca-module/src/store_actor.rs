@@ -4838,6 +4838,7 @@ mod builders;
 mod cache_policy;
 mod collect;
 mod expiry;
+mod harness_export;
 mod harness_freeze;
 mod harness_move;
 mod held;

@@ -1255,6 +1255,10 @@ impl<B: SessionBackend> Session<B> {
             self.require_record_feature(broca_records::floor::HARNESS_FREEZE_FEATURE)
                 .await?;
         }
+        if records.iter().any(store_features::record_names_a_package) {
+            self.require_record_feature(broca_records::floor::HARNESS_EXPORT_FEATURE)
+                .await?;
+        }
         let timing = crate::metrics::Phase::Append
             .start()
             .with_session(|| Some(self.addr.0.clone()));

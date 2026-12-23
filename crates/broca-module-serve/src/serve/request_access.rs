@@ -41,3 +41,57 @@ pub(super) async fn check_access<H: ServeHandler>(
         handler.check_migration(session, write).await
     }
 }
+
+/// Refuses a caller that may not ask for `method` on the session its route is bound to.
+pub(super) async fn authorize_route_request<H: ServeHandler>(
+    handler: &H,
+    session: &BrocaBindIdentity,
+    bind: &BindObservation,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<(), ServeError> {
+    if method == OP_SEND {
+        handler
+            .authorize_session_send(session, bind.principal.as_ref())
+            .await
+    } else if broca_module::reader_admission::governs(method) {
+        handler
+            .authorize_session_read(session, &read_access(bind, method, params))
+            .await
+    } else if method == OP_RUN_RESULT {
+        handler
+            .authorize_run_result(session, bind.principal.as_ref())
+            .await
+    } else if method == OP_ADOPT {
+        // Adoption checks both the principal and the scope, not the general session grant.
+        // Its writer repeats that check against the session it actually found.
+        Ok(())
+    } else if broca_module::sealed_history::checks_its_caller(method) {
+        Ok(())
+    } else if method == OP_RETRACT {
+        handler
+            .authorize_session_retract(
+                session,
+                bind.principal.as_ref(),
+                &bind.scope,
+                retract_submission_id(params),
+            )
+            .await
+    } else if method == OP_CANCEL {
+        let at = match params.get("at") {
+            None => Some(broca_records::record::RunCancelAt::Now),
+            Some(at) => match at.as_str() {
+                Some("now") => Some(broca_records::record::RunCancelAt::Now),
+                Some("step_boundary") => Some(broca_records::record::RunCancelAt::StepBoundary),
+                _ => None,
+            },
+        };
+        handler
+            .authorize_session_cancel(session, bind.principal.as_ref(), &bind.scope, at)
+            .await
+    } else {
+        handler
+            .authorize_session(session, bind.principal.as_ref())
+            .await
+    }
+}

@@ -290,6 +290,10 @@ impl ServeHandler for ImportLogHandler {
             broca_module::store_import::StoreCommand::ApplyView(_) => {
                 unimplemented!("session.apply_view never routes as a store command here")
             }
+            broca_module::store_import::StoreCommand::RecordExport(_)
+            | broca_module::store_import::StoreCommand::ReleasePackage(_) => {
+                unimplemented!("a package's records never route as store commands here")
+            }
         }
     }
 }

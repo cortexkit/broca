@@ -4592,6 +4592,10 @@ impl RunExecutor for LiveLoopExecutor {
         .map_err(|error| error.to_string())
     }
 
+    fn runner_module(&self) -> &str {
+        &self.runner_module
+    }
+
     async fn move_setup(
         &self,
         request: &broca_wire::head_import::SealMoveList,

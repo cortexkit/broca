@@ -16,6 +16,7 @@ use cortexkit_role_llm_runner::errors;
 use cortexkit_role_llm_runner::sealed::{LeaveRequest, ReleasePartRequest};
 use cortexkit_role_llm_runner::session_retention::{ReleaseExpect, ReleaseState};
 
+use super::exporting::PackageError;
 use super::{CutLockMode, LineageKey, LineageRegistry, OpenError};
 use crate::actor::ReleaseOutcome;
 use crate::harness_move::MoveRefusal;
@@ -23,8 +24,8 @@ use crate::serve::ServeError;
 use crate::store_open::StoreRuntime;
 
 /// The longest ids a request may carry, in characters.
-const MAX_MOVE_ID: usize = 128;
-const MAX_REQUEST_KEY: usize = 256;
+pub(super) const MAX_MOVE_ID: usize = 128;
+pub(super) const MAX_REQUEST_KEY: usize = 256;
 
 /// How often a leave starts again after opening the session to settle what it still owed.
 const LEAVE_TRIES: usize = 3;
@@ -43,6 +44,8 @@ pub enum SealedHistoryError {
     NotPermitted,
     /// The part's session wasn't left, or a session here still names the part.
     PartInUse,
+    /// An export, a page or a package's release was refused.
+    Package(PackageError),
     /// Something is in the way that passes; the same request may succeed later.
     Transient(String),
     /// A freeze or an abort was refused.
@@ -56,6 +59,7 @@ impl SealedHistoryError {
             Self::NotFrozen => errors::SESSION_NOT_FROZEN,
             Self::NotPermitted => errors::HARNESS_MOVE_NOT_PERMITTED,
             Self::PartInUse => errors::SEALED_PART_IN_USE,
+            Self::Package(error) => error.code(),
             Self::Transient(_) => errors::TRANSIENT,
             Self::Move(refusal) => refusal.code(),
         }
@@ -68,6 +72,7 @@ impl SealedHistoryError {
             Self::NotPermitted => "only the session's owner may do this".into(),
             Self::PartInUse => "a session still needs the messages of this part".into(),
             Self::Move(refusal) => refusal.message(),
+            Self::Package(error) => error.message(),
         }
     }
 
@@ -78,6 +83,7 @@ impl SealedHistoryError {
                 field: Some(field), ..
             } => Some(serde_json::json!({ "field": field })),
             Self::Move(refusal) => refusal.detail(),
+            Self::Package(error) => error.detail(),
             _ => None,
         }
     }
@@ -87,6 +93,12 @@ impl SealedHistoryError {
             field: Some(field.into()),
             message: message.into(),
         }
+    }
+}
+
+impl From<PackageError> for SealedHistoryError {
+    fn from(error: PackageError) -> Self {
+        Self::Package(error)
     }
 }
 
@@ -259,6 +271,7 @@ impl LineageRegistry {
         left::write_left(runtime.state_root(), &addr.0, &mark)
             .map_err(|error| not_written(&addr, &error))?;
         self.end_parked_subscribers(key);
+        self.handle().drop_packages(key);
         self.handle().stop_idle_warm(key, "left");
         self.inner.opener.retire_session_transport(key);
         tracing::info!(target: "lifecycle", session = %addr.0, own_part,
@@ -318,7 +331,7 @@ impl LineageRegistry {
             .map_err(|error| crate::store_reads::open_error(error).into())
     }
 
-    fn now_ms(&self) -> u64 {
+    pub(super) fn now_ms(&self) -> u64 {
         self.inner
             .retention
             .get()

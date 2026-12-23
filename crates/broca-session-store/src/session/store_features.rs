@@ -2,10 +2,11 @@
 
 use super::*;
 use broca_records::floor::{
-    CATALOG_TRUST_FEATURE, CHAT_ARRIVAL_ORDER_FEATURE, LOGICAL_SERVICE_TIER_FEATURE,
-    PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V5, RECORD_FIELDS_FEATURE_V6,
-    RECORD_FIELDS_FEATURE_V7, ROUTED_CONTEXT_WINDOW_FEATURE, ROUTING_ADMISSION_FEATURE,
-    SEALED_IMPORT_FEATURE, STOPPED_STEP_USAGE_FEATURE, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
+    CATALOG_TRUST_FEATURE, CHAT_ARRIVAL_ORDER_FEATURE, HARNESS_EXPORT_FEATURE,
+    LOGICAL_SERVICE_TIER_FEATURE, PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V5,
+    RECORD_FIELDS_FEATURE_V6, RECORD_FIELDS_FEATURE_V7, ROUTED_CONTEXT_WINDOW_FEATURE,
+    ROUTING_ADMISSION_FEATURE, SEALED_IMPORT_FEATURE, STOPPED_STEP_USAGE_FEATURE,
+    TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
 };
 
 pub(super) fn reject_imported_displays<'a>(
@@ -158,6 +159,10 @@ fn mark_required(head: &mut Head, required: &str) {
         head.features.push(required.to_owned());
         head.features.sort_unstable();
     }
+}
+
+pub(super) fn record_names_a_package(record: &Record) -> bool {
+    matches!(record, Record::HarnessExported(_))
 }
 
 impl<B: SessionBackend> Session<B> {
@@ -317,6 +322,7 @@ impl<B: SessionBackend> Session<B> {
             ROUTING_ADMISSION_FEATURE,
             LOGICAL_SERVICE_TIER_FEATURE,
             SEALED_IMPORT_FEATURE,
+            HARNESS_EXPORT_FEATURE,
         ] {
             if self.head.features.iter().any(|feature| feature == required) {
                 self.backend.require_features(&[required])?;
