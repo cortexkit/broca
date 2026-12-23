@@ -9,12 +9,11 @@ use broca_module_serve::account_routing::ListingCache;
 use broca_protocol::spend_budget::{self as wire, ReleaseReply, ReleaseRequest, VerdictRequest};
 use broca_protocol::{BindIdentity, SessionScope};
 use broca_provider::spec::CostSchedule;
-use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
+use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question, CHECK_BOUND};
 use broca_subc::{CatalogEntry, RouteHandle, RouteOpenRetry, ScopeDescriber, SubcConnection};
 use serde::Serialize;
 use serde_json::Value;
 
-const BOUND: Duration = Duration::from_millis(300);
 static OUTAGE: Mutex<bool> = Mutex::new(false);
 
 pub(crate) struct Client {
@@ -23,6 +22,7 @@ pub(crate) struct Client {
     scope: Arc<dyn ScopeDescriber>,
     listing: Arc<ListingCache>,
     route: tokio::sync::Mutex<Option<(String, RouteHandle)>>,
+    bound: Duration,
 }
 
 enum Unanswered {
@@ -43,7 +43,15 @@ impl Client {
             scope,
             listing,
             route: Default::default(),
+            bound: CHECK_BOUND,
         }
+    }
+
+    /// Waits long enough for a stand-in on a loaded machine, in tests that need its answer.
+    #[cfg(test)]
+    pub(crate) fn patient(mut self) -> Self {
+        self.bound = Duration::from_secs(30);
+        self
     }
 
     async fn owner_module(&self) -> Result<String, Unanswered> {
@@ -134,7 +142,7 @@ impl Client {
             .map_err(unavailable)?;
         let reply = self
             .conn
-            .route_unary_reply(&route, body, BOUND)
+            .route_unary_reply(&route, body, self.bound)
             .await
             .map_err(unavailable)?
             .map_err(|error| unavailable(error.code))?;
@@ -231,6 +239,10 @@ pub(crate) fn accelerated_rates(
 
 #[async_trait::async_trait]
 impl BudgetOwner for Client {
+    fn bound(&self) -> Duration {
+        self.bound
+    }
+
     fn needs_check(&self, selection: &AuthSelection) -> bool {
         // Without a frozen method the old routing key is not a vault id. Do not infer
         // plan coverage from a coincidentally identical spelling in the listing.
@@ -306,7 +318,7 @@ impl BudgetOwner for Client {
     }
 
     async fn release(&self, run_id: &str, hold_id: String) -> bool {
-        let result = tokio::time::timeout(BOUND, async {
+        let result = tokio::time::timeout(self.bound, async {
             let module = self.owner_module().await?;
             self.call(
                 &module,
@@ -404,7 +416,7 @@ mod tests {
             std::future::pending(),
             Question::Dispatch,
             &state,
-            Instant::now() + BOUND,
+            Instant::now() + CHECK_BOUND,
         );
         tokio::pin!(slow);
         assert!(futures::poll!(&mut slow).is_pending());
@@ -417,7 +429,7 @@ mod tests {
             std::future::ready(Err(Unanswered::Removed)),
             Question::Dispatch,
             &state,
-            Instant::now() + BOUND,
+            Instant::now() + CHECK_BOUND,
         )
         .await;
         assert!(matches!(reply, BudgetReply::Removed));
@@ -426,7 +438,7 @@ mod tests {
                 std::future::ready(Ok(wire::Verdict::allow())),
                 Question::Dispatch,
                 &state,
-                Instant::now() + BOUND,
+                Instant::now() + CHECK_BOUND,
             )
             .await;
             assert!(matches!(
@@ -438,7 +450,7 @@ mod tests {
             std::future::ready(Err(unavailable("route refused"))),
             Question::Dispatch,
             &state,
-            Instant::now() + BOUND,
+            Instant::now() + CHECK_BOUND,
         )
         .await;
         assert_eq!(
@@ -477,7 +489,7 @@ mod tests {
                 std::future::ready(decode_verdict_reply(body.as_bytes())),
                 Question::Dispatch,
                 &state,
-                Instant::now() + BOUND,
+                Instant::now() + CHECK_BOUND,
             )
             .await;
             assert!(matches!(reply, BudgetReply::Unavailable), "{body}");
