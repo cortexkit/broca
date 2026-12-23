@@ -10,6 +10,7 @@ use broca_protocol::{
 };
 use futures::executor::block_on;
 
+mod catalog_trust;
 mod logical_service_tier;
 mod routing_admission;
 mod tool_removals;

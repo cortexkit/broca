@@ -45,12 +45,16 @@ pub(super) fn load_lkg(path: &Path) -> Result<Option<LkgDocument<'static>>, Stri
 ///
 /// A response with a trust id is written only after `feature_floor` durably lists the format
 /// that covers the id, so no build that would ignore the id can be placed on this copy.
+///
+/// `may_replace` is asked once the new document is safely on disk beside the old one. If it says
+/// no, the old document stays.
 pub(super) fn persist_bootable_lkg(
     path: &Path,
     response: &FusiformCatalogResponse,
     auth_method_context_limits: &AuthMethodContextLimits,
     excluded: &[RowExclusion],
     feature_floor: Option<&Path>,
+    may_replace: impl FnOnce() -> bool,
 ) -> Result<(), CatalogRefreshError> {
     let mut persisted = Cow::Borrowed(response);
     let kept: Vec<&str> = excluded
@@ -89,12 +93,14 @@ pub(super) fn persist_bootable_lkg(
             catalog: persisted,
             auth_method_context_limits: Cow::Borrowed(auth_method_context_limits),
         },
+        may_replace,
     )
 }
 
 pub(super) fn persist_lkg(
     path: &Path,
     response: &impl Serialize,
+    may_replace: impl FnOnce() -> bool,
 ) -> Result<(), CatalogRefreshError> {
     let bytes = serde_json::to_vec(response)
         .map_err(|error| CatalogRefreshError::Serialize(error.to_string()))?;
@@ -114,21 +120,32 @@ pub(super) fn persist_lkg(
             .unwrap_or("catalog-lkg"),
         std::process::id()
     ));
-    let write_result = (|| {
+    let write_result: std::io::Result<bool> = (|| {
         let mut options = OpenOptions::new();
         options.create(true).truncate(true).write(true);
         let mut file = options.open(&temp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
+        drop(file);
+        if !may_replace() {
+            return Ok(false);
+        }
         fs::rename(&temp, path)?;
-        broca_records::fs_ops::sync_dir(parent)
+        broca_records::fs_ops::sync_dir(parent)?;
+        Ok(true)
     })();
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temp);
-        return Err(CatalogRefreshError::Persist {
-            path: path.to_path_buf(),
-            message: error.to_string(),
-        });
+    match write_result {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            let _ = fs::remove_file(&temp);
+            Err(CatalogRefreshError::Discarded)
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            Err(CatalogRefreshError::Persist {
+                path: path.to_path_buf(),
+                message: error.to_string(),
+            })
+        }
     }
-    Ok(())
 }

@@ -95,8 +95,10 @@ root and the authenticated session head. Other families and unmarked runs do not
 A run frozen with the Model Catalog's trust id (the run config's `trust_id`, stored beside the
 render config) and a `Retraction` whose `ended` says why and when its send ended undelivered take
 `record-fields/v16`. An older build that dropped the id could continue a run on a list that is no
-longer trusted, and one that skipped `ended` would report the send as retracted. This build reads
-both and writes neither. It does save the trust id with the model catalog
+longer trusted, and one that skipped `ended` would report the send as retracted. Before publishing
+either, the store raises the name in the state root and the authenticated session head. New runs
+freeze the id of the list their settings were read from; a run whose list has none raises nothing.
+This build does not write `ended`. It also saves the trust id with the model catalog
 (`catalog/fusiform-lkg.json`), and raises the name in the state root before the first such copy.
 `record-fields/v15` is reserved. The operational fold keeps the run of the latest undelivered send
 in the ordinary optional field `undelivered`, so `session.head` and `session.read` still name that

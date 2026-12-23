@@ -195,10 +195,11 @@ async fn a_failed_overlay_read_keeps_the_old_overlay_only_under_the_same_trust_i
 
     // An overlay from another trust period than its pages installs neither.
     let saved = std::fs::read(&path).unwrap();
-    let route = scripted_route(vec![
-        Ok(read("ordinary", FIRST)),
-        Ok(read("chatgpt", SECOND)),
-    ]);
+    let route = scripted_route(
+        (0..MAX_CATALOG_PASSES)
+            .flat_map(|_| [Ok(read("ordinary", FIRST)), Ok(read("chatgpt", SECOND))])
+            .collect(),
+    );
     let error = CatalogPoller::with_route(route, identity(), cache.clone())
         .poll()
         .await

@@ -2,10 +2,10 @@
 
 use super::*;
 use broca_records::floor::{
-    CHAT_ARRIVAL_ORDER_FEATURE, LOGICAL_SERVICE_TIER_FEATURE, PERSISTENT_REASONING_FEATURE,
-    RECORD_FIELDS_FEATURE_V5, RECORD_FIELDS_FEATURE_V6, RECORD_FIELDS_FEATURE_V7,
-    ROUTED_CONTEXT_WINDOW_FEATURE, ROUTING_ADMISSION_FEATURE, SEALED_IMPORT_FEATURE,
-    STOPPED_STEP_USAGE_FEATURE, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
+    CATALOG_TRUST_FEATURE, CHAT_ARRIVAL_ORDER_FEATURE, LOGICAL_SERVICE_TIER_FEATURE,
+    PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V5, RECORD_FIELDS_FEATURE_V6,
+    RECORD_FIELDS_FEATURE_V7, ROUTED_CONTEXT_WINDOW_FEATURE, ROUTING_ADMISSION_FEATURE,
+    SEALED_IMPORT_FEATURE, STOPPED_STEP_USAGE_FEATURE, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
 };
 
 pub(super) fn reject_imported_displays<'a>(
@@ -64,6 +64,32 @@ pub(super) fn record_has_persistent_reasoning(record: &Record) -> bool {
         Record::Input(input) => holds_item(&input.message),
         _ => false,
     }
+}
+
+/// Whether `record` holds what only a build that knows model list trust can read: a run frozen
+/// with its list's trust id, or a queued send that ended undelivered.
+pub(super) fn record_has_catalog_trust(record: &Record) -> bool {
+    match record {
+        Record::RunStart(start) => start_has_trust_id(start),
+        Record::Retraction(retraction) => retraction.ended.is_some(),
+        _ => false,
+    }
+}
+
+fn start_has_trust_id(start: &crate::record::RunStart) -> bool {
+    start
+        .run_choices
+        .as_ref()
+        .is_some_and(|choices| !choices["config"]["trust_id"].is_null())
+}
+
+fn state_has_catalog_trust(state: &Operations) -> bool {
+    state.undelivered.is_some()
+        || state
+            .run
+            .as_ref()
+            .and_then(|run| run.start.as_ref())
+            .is_some_and(start_has_trust_id)
 }
 
 pub(super) fn record_has_routes(record: &Record) -> bool {
@@ -269,6 +295,16 @@ impl<B: SessionBackend> Session<B> {
         {
             self.backend.require_features(&[TOOL_ROUTES_FEATURE])?;
             mark_required(&mut self.head, TOOL_ROUTES_FEATURE);
+        }
+        if state_has_catalog_trust(state)
+            || self
+                .head
+                .features
+                .iter()
+                .any(|feature| feature == CATALOG_TRUST_FEATURE)
+        {
+            self.backend.require_features(&[CATALOG_TRUST_FEATURE])?;
+            mark_required(&mut self.head, CATALOG_TRUST_FEATURE);
         }
         for required in [
             RECORD_FIELDS_FEATURE_V5,

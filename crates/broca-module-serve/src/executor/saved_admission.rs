@@ -7,8 +7,8 @@
 //! static, reused or earlier credential.
 
 use super::{
-    decode_recorded_render_config, AccountChoice, AuthMode, AuthResolution, LiveLoopExecutor,
-    PriorRunView, RunError,
+    decode_recorded_render_config, AccountChoice, AdmissionList, AuthMode, AuthResolution,
+    LiveLoopExecutor, PriorRunView, RunError,
 };
 use broca_module_serve::account_routing::replay_saved_admission;
 use broca_module_serve::serves::GatewayListing;
@@ -125,6 +125,7 @@ impl LiveLoopExecutor {
         req: &broca_core::RunRequest,
         saved: &Saved,
         budget: Option<&broca_session_loop::spend_limit::RunBudget>,
+        model_list: &AdmissionList,
     ) -> Result<AccountChoice, RunError> {
         let waiting = |why: &str| {
             tracing::warn!(target: "accounts", run_id = %req.run_id.0, why,
@@ -154,12 +155,11 @@ impl LiveLoopExecutor {
         {
             return waiting("the vault has no current listing");
         }
-        let catalog = broca_catalog::catalog().ok();
-        let catalog_serves = move |id: &str| {
-            catalog
-                .as_ref()
-                .is_some_and(|catalog| catalog.serves_provider(id))
-        };
+        // This read also pins the list that a lower approved level is applied from. A refresh
+        // that ends while routing decides must not take the run's own list away from it.
+        let catalog = model_list.read().ok();
+        let catalog_serves =
+            move |id: &str| catalog.is_some_and(|catalog| catalog.serves_provider(id));
         replay_saved_admission(
             &routing,
             &saved.admission,
@@ -179,6 +179,7 @@ pub(super) fn approved_render(
     saved: &Saved,
     choice: &AccountChoice,
     prior: Option<&PriorRunView>,
+    model_list: &AdmissionList,
 ) -> Result<Option<FrozenRenderConfig>, String> {
     let (
         Saved::Ready(saved),
@@ -213,6 +214,7 @@ pub(super) fn approved_render(
         *method != broca_module_serve::AuthMethod::Gateway,
     );
     let changed = broca_catalog::live::apply_approved_service_tier(
+        model_list.for_run(&prior.config),
         &mut frozen,
         level,
         saved.admission.base_wire_model_id.as_deref(),
@@ -401,15 +403,29 @@ mod tests {
     #[test]
     fn a_run_that_already_called_its_provider_never_changes_level_on_replay() {
         let prior = prior();
-        assert!(approved_render(&saved(true), &approved("standard"), Some(&prior)).is_err());
-        assert!(
-            approved_render(&saved(true), &approved("ultrafast"), Some(&prior))
-                .unwrap()
-                .is_none()
-        );
-        let stepped = approved_render(&saved(false), &approved("standard"), Some(&prior))
-            .unwrap()
-            .expect("an unsent run steps down");
+        assert!(approved_render(
+            &saved(true),
+            &approved("standard"),
+            Some(&prior),
+            &AdmissionList::default()
+        )
+        .is_err());
+        assert!(approved_render(
+            &saved(true),
+            &approved("ultrafast"),
+            Some(&prior),
+            &AdmissionList::default()
+        )
+        .unwrap()
+        .is_none());
+        let stepped = approved_render(
+            &saved(false),
+            &approved("standard"),
+            Some(&prior),
+            &AdmissionList::default(),
+        )
+        .unwrap()
+        .expect("an unsent run steps down");
         assert_eq!(stepped.service_tier.as_deref(), Some("default"));
     }
 }

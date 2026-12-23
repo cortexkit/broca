@@ -1928,16 +1928,10 @@ async fn a_refused_queued_send_ends_and_the_next_one_runs() {
         .expect("the refused send's retraction carries its refusal");
     assert_eq!(failure["run_id"], "r2");
     assert!(session.operations().queue.is_empty());
-    // This build only reads a run's model-list id and an undelivered send's end: it writes
-    // neither for a started run or for a refused send.
+    // A refused send ends as before: this build only reads an undelivered send's end.
     for (_, record) in &records {
-        match record {
-            Record::RunStart(start) => {
-                let config = &start.run_choices.as_ref().unwrap()["config"];
-                assert!(config.get("trust_id").is_none(), "{config}");
-            }
-            Record::Retraction(retraction) => assert!(retraction.ended.is_none()),
-            _ => {}
+        if let Record::Retraction(retraction) = record {
+            assert!(retraction.ended.is_none());
         }
     }
     // Its sender heard `pending`, so the log names the send that ran nothing.

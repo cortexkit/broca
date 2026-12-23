@@ -62,11 +62,20 @@ fn recorded_service_tier_approval_steps_down_only_the_speeds() {
         let route = TierRoute::new(provider, None, family, true);
         let vendor = route.catalog_vendor();
         assert_eq!(
-            apply_approved_service_tier(&mut frozen, level, Some("model"), route, vendor, "model"),
+            apply_approved_service_tier(
+                None,
+                &mut frozen,
+                level,
+                Some("model"),
+                route,
+                vendor,
+                "model"
+            ),
             Ok(false),
             "{provider}: {level}"
         );
         let stepped = apply_approved_service_tier(
+            None,
             &mut frozen,
             "standard",
             Some("model"),
@@ -196,7 +205,15 @@ fn an_approved_step_down_moves_or_drops_every_planned_fallback() {
     }));
     let route = TierRoute::new("anthropic", None, WireFamilyId::AnthropicMessages, true);
     assert_eq!(
-        apply_approved_service_tier(&mut frozen, "standard", None, route, "anthropic", "source"),
+        apply_approved_service_tier(
+            None,
+            &mut frozen,
+            "standard",
+            None,
+            route,
+            "anthropic",
+            "source"
+        ),
         Ok(true)
     );
     assert_eq!(frozen.service_tier_applied, Some(Standard));

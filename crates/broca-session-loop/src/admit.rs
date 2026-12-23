@@ -79,6 +79,7 @@ pub fn admission<P: Provider>(
         route_decision_id: req.route_decision_id.clone(),
         account_route: req.account_route.clone(),
         served_provider: control.served_provider.clone(),
+        trust_id: control.trust_id.clone(),
         service_tier: req.service_tier,
         variant: req.variant.clone(),
         work_class: req.work_class.clone(),

@@ -1240,6 +1240,10 @@ impl<B: SessionBackend> Session<B> {
             self.require_record_feature(broca_records::floor::PERSISTENT_REASONING_FEATURE)
                 .await?;
         }
+        if records.iter().any(store_features::record_has_catalog_trust) {
+            self.require_record_feature(broca_records::floor::CATALOG_TRUST_FEATURE)
+                .await?;
+        }
         let timing = crate::metrics::Phase::Append
             .start()
             .with_session(|| Some(self.addr.0.clone()));
