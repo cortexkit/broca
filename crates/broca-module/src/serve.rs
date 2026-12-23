@@ -1585,7 +1585,7 @@ pub enum StoppingAt {
     Open,
 }
 
-pub(crate) const RUN_ADMISSION_RETRY: &str =
+pub const RUN_ADMISSION_RETRY: &str =
     "broca could not start a run for your message right now. Try again.";
 pub(crate) const INPUT_HOOK_REFUSED: &str =
     "An input hook did not accept your message. Retrying won't help until the hook is available.";

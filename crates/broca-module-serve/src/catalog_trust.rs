@@ -18,6 +18,14 @@ use tokio::time::{sleep_until, timeout_at, Instant};
 use crate::catalog_refresh::{unwrap_tool_response, FUSIFORM_MODULE_ID};
 use crate::state_root::data_home_with;
 
+/// Whether the served program stops requests, runs and sends whose model list isn't trusted. This
+/// one switch covers every such check, so that no build enforces only part of them: a person
+/// must never be refused before the waiting, the retries and the error texts for it are there.
+/// Before it is turned on, sends, queued turns, forks, System One, ChatGPT model reads and
+/// Responses sockets need their checks too, and the test rigs that start the real daemon need a
+/// verified trust record, because without one every model call is refused.
+pub const ENFORCED: bool = false;
+
 const STATUS_TOOL: &str = "catalog.status";
 const FILE_BUDGET: Duration = Duration::from_millis(100);
 const FILE_RETRY_INTERVAL: Duration = Duration::from_millis(10);
@@ -196,12 +204,16 @@ fn decode_status(value: Value) -> TrustObservation {
 
 mod decision;
 mod reader;
+mod send_check;
 mod store;
+#[cfg(any(test, feature = "test-clock"))]
+mod test_trust;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use decision::TrustDecision;
-#[cfg(test)]
-pub(crate) use decision::{CatalogData, DataUse};
+pub(crate) use decision::{CatalogData, DataUse, TrustDecision};
 pub use reader::CatalogTrustReader;
 pub(crate) use reader::TrustCheck;
+pub use send_check::FrozenListId;
+#[cfg(any(test, feature = "test-clock"))]
+pub use test_trust::TestTrust;

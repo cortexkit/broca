@@ -237,7 +237,9 @@ impl LiveLoopExecutor {
             resolution.method,
             selection.and_then(|selection| selection.account_ref.as_deref()),
             resolution.account_id.as_deref(),
-            self.provider_client.clone(),
+            self.run_client(broca_module_serve::catalog_trust::FrozenListId::known(
+                config.trust_id.as_deref(),
+            )),
             &self.clock,
             broca_module_serve::usage_observe::observer(
                 provider_id,

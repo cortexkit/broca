@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use broca_catalog::live::{AuthMode, CachePolicy};
 use broca_core::{AllowAll, OutputEvent, RunError, RunSummary};
 use broca_module::executor::{CreatingPlanSelection, RunExecutor, RunKind};
+use broca_module_serve::catalog_trust::{CatalogTrustReader, FrozenListId};
 use broca_protocol::caller::{PauseReason, RunFinishReason};
 use broca_protocol::error::{ErrorClass, ProviderError};
 use broca_protocol::{AuthRequest, BindIdentity};
@@ -2258,6 +2259,8 @@ pub struct LiveLoopExecutor {
     /// One process-long HTTP client. Every per-run provider gets a cheap clone so sequential
     /// episodes retain the same DNS, TCP, TLS, and HTTP connection pool.
     provider_client: ProviderHttpClient,
+    /// Asked right before each HTTP request of a run. `None` sends without asking.
+    catalog_trust: Option<Arc<CatalogTrustReader>>,
     /// The same clock the retention sweep uses for time-dependent decisions.
     clock: broca_core::clock::Clock,
     /// An optional provider base_url override (the aimock / openai-compatible path).
@@ -2332,6 +2335,7 @@ impl LiveLoopExecutor {
             compaction_views: Arc::default(),
             provider_held_lifecycle: None,
             provider_client: build_provider_http_client(),
+            catalog_trust: None,
             clock: broca_core::clock::Clock::default(),
             provider_base_url,
             provider_overrides: Default::default(),
@@ -2372,6 +2376,21 @@ impl LiveLoopExecutor {
     ) -> Self {
         self.anthropic_fallbacks = config;
         self
+    }
+
+    /// Stop every HTTP request of a run whose model list `reader` no longer permits.
+    pub fn with_catalog_trust(mut self, reader: Arc<CatalogTrustReader>) -> Self {
+        self.catalog_trust = Some(reader);
+        self
+    }
+
+    /// The HTTP client for the requests of a run whose settings are frozen under `list`.
+    fn run_client(&self, list: FrozenListId) -> ProviderHttpClient {
+        let client = self.provider_client.clone();
+        match &self.catalog_trust {
+            Some(reader) => client.with_send_check(reader.request_check(list)),
+            None => client,
+        }
     }
 
     pub fn with_max_same_account_wait(mut self, setting: broca_core::SameAccountWait) -> Self {
@@ -3115,6 +3134,7 @@ impl LiveLoopExecutor {
         // A refused resume keeps its frozen config and cannot build an authenticated provider.
         let inert =
             || unverifiable_recorded_resolution(&model_id, resolution.method, family_override);
+        let frozen_list = FrozenListId::default();
         let started = timing.start();
         let resolved = if still_waiting_admission && !fresh_episode {
             Ok(inert())
@@ -3169,7 +3189,7 @@ impl LiveLoopExecutor {
                 max_output,
                 &resolution,
                 &resolve_options,
-                self.provider_client.clone(),
+                self.run_client(frozen_list.clone()),
                 render,
                 (pause_only, job.send_disabled_tools),
                 tier.as_ref(),
@@ -3185,6 +3205,12 @@ impl LiveLoopExecutor {
                 return Err(e.into());
             }
         };
+        // A resumed run's settings still come from the list its start froze them from, whatever
+        // list is installed now.
+        frozen_list.fill(match prior_run.as_ref().filter(|_| !fresh_episode) {
+            Some(prior) => prior.config.trust_id.as_deref(),
+            None => resolved.trust_id.as_deref(),
+        });
 
         if let Some(revision) = resolution.record_version {
             resolved.provider.set_credential_revision(revision);
@@ -4873,7 +4899,7 @@ impl RunExecutor for LiveLoopExecutor {
             resolution.method,
             selection.and_then(|selection| selection.account_ref.as_deref()),
             resolution.account_id.as_deref(),
-            self.provider_client.clone(),
+            self.run_client(FrozenListId::known(config.trust_id.as_deref())),
             &self.clock,
             broca_module_serve::usage_observe::observer(
                 provider_id,

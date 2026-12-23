@@ -118,6 +118,7 @@ pub struct StepRuntime {
 pub trait BeforeAttempt: Send + Sync {
     /// `Err` ends the call with exactly that error: nothing is sent, nothing is retried, and no
     /// attempt is recorded for the request that was held back.
+    /// `Ok` must still hold as it returns, since the request follows without another await.
     async fn check(&self) -> Result<(), broca_protocol::ProviderError>;
 }
 

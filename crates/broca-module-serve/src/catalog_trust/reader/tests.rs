@@ -712,6 +712,47 @@ async fn pending_after_an_unsaved_verified_record_keeps_the_saved_withdrawal() {
     assert_eq!(r.check().await.decision, TrustDecision::Withdrawn);
 }
 
+/// A request's first permission is overtaken by a withdrawal after two seconds, and that
+/// withdrawal can't be saved. The repeated check waits for the save only until three seconds
+/// after the first check began, not for three seconds of its own.
+#[tokio::test(start_paused = true)]
+async fn a_repeated_request_check_shares_the_first_ones_wait_for_a_save() {
+    let mut disk = DiskStore::new(root("trust-shared-wait"));
+    disk.before_publish = Box::new(|save| match save.remembered_withdrawal {
+        true => Err(io::Error::other("injected withdrawal write failure")),
+        false => Ok(()),
+    });
+    let ahead = Arc::new(AtomicU64::new(0));
+    let clock = ahead.clone();
+    let r = CatalogTrustReader::already_marked(
+        disk,
+        move || Instant::now() + Duration::from_millis(clock.load(Ordering::Relaxed)),
+        |_| {
+            ready(TrustObservation::Record(record(
+                CatalogTrustState::Verified,
+                ID_A,
+            )))
+        },
+    );
+    *r.on_answer.lock().unwrap() = Some(Box::new(move |reader| {
+        if ahead.swap(2_000, Ordering::Relaxed) == 0 {
+            reader.note_withdrawal();
+        }
+    }));
+    let started_at = Instant::now();
+    let check = r.request_check(FrozenListId::known(Some(ID_A)));
+    let error = check.check().await.unwrap_err();
+    assert_eq!(error.provider_code.as_deref(), Some("catalog_withdrawn"));
+    assert_eq!(error.cause, None);
+    // The wait ends at a moment fixed before the clock was set ahead. A wait counted from the
+    // repetition would end two seconds after it.
+    let waited = started_at.elapsed();
+    assert!(
+        (SAVE_BUDGET..SAVE_BUDGET + Duration::from_secs(1)).contains(&waited),
+        "{waited:?}"
+    );
+}
+
 /// The clock never moves here, so an older read that ends after a refusal still ends in time.
 /// Only the order of the two observations can discard it.
 #[tokio::test]

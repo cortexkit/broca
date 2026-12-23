@@ -550,6 +550,9 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     executor_impl = executor_impl.with_anthropic_fallbacks(anthropic_fallbacks);
     executor_impl =
         executor_impl.with_max_same_account_wait(account_limit_pause.max_same_account_wait);
+    if broca_module_serve::catalog_trust::ENFORCED {
+        executor_impl = executor_impl.with_catalog_trust(catalog_trust.clone());
+    }
     // One log of each sign-in's vault charge-basis answer, shared by the listing cache and
     // System One's own vault client so neither repeats a line the other already wrote.
     let charge_basis_log = Arc::new(broca_module_serve::account_routing::ChargeBasisLog::default());
