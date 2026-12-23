@@ -63,6 +63,9 @@ impl broca_module_serve::account_routing::RoutingTransport for SignedOutRouting 
                 if self.pending.load(Ordering::SeqCst) {
                     std::future::pending::<()>().await;
                 }
+                // Routing's answer never is there at once, so a question whose time is up gets
+                // none.
+                tokio::task::yield_now().await;
                 return self
                     .replies
                     .lock()

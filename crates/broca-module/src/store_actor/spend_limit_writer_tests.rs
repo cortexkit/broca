@@ -4,7 +4,7 @@ use super::*;
 use broca_core::{Clock, OutputEvent, Provider};
 use broca_protocol::spend_budget::{Period, Scope, SpendLimit, Verdict, VerdictRequest};
 use broca_protocol::{NormalizedEvent, StepId};
-use broca_session_loop::account_move::{AccountContinue, Answer, Move, Wall};
+use broca_session_loop::account_move::{AccountContinue, Answer, Move, Refusal, Wall};
 use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question, RunBudget};
 use broca_session_store::record::{SpendLimitPause, SpendLimitQuestion};
 use std::collections::VecDeque;
@@ -126,6 +126,8 @@ struct Executor {
     hold_continuation: std::sync::atomic::AtomicBool,
     recheck_waited: Mutex<Option<bool>>,
     walls: Mutex<Vec<(u64, u64, Option<u64>)>>,
+    /// The step's refusals that each of those questions named.
+    refusals: Mutex<Vec<Vec<Refusal>>>,
     held: Arc<crate::held_slots::HeldSlots>,
 }
 
@@ -209,6 +211,8 @@ impl AccountContinue<Model> for Accounts<'_> {
             wall.observed_at_ms,
             wall.retry_after_s,
         ));
+        let refusals = wall.refusals.to_vec();
+        self.executor.refusals.lock().unwrap().push(refusals);
         if self.recheck && !self.executor.hold_continuation.load(Ordering::SeqCst) {
             Answer::Move(Box::new(Move {
                 selection: selection(self.executor.lane, "next-sign-in"),
@@ -453,6 +457,7 @@ impl Fixture {
             hold_continuation: Default::default(),
             recheck_waited: Mutex::new(None),
             walls: Default::default(),
+            refusals: Default::default(),
             held: crate::held_slots::HeldSlots::new(),
         });
         let actor = StoreActor::new(bind(), session, executor.clone(), Box::new(parts.clone()))
@@ -802,6 +807,16 @@ async fn spend_limit_writer_continuation_rebuilds_its_quota_question_after_reope
     assert_eq!(walls[0], walls[1]);
     assert_eq!(walls[0].1, START + 2);
     assert_eq!(walls[0].2, Some(5));
+    // The account refused the step once, and both questions say so. Counting the attempt again
+    // after the restart would make it two refusals, and the run could never go on with this
+    // account.
+    assert_eq!(
+        *fixture.executor.refusals.lock().unwrap(),
+        [
+            [Refusal::usage_limit("first-sign-in")],
+            [Refusal::usage_limit("first-sign-in")]
+        ]
+    );
     let requests = fixture.executor.budget.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[2].request_id, RUN);

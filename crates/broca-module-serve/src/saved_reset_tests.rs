@@ -78,6 +78,87 @@ impl SavedResetRun {
     }
 }
 
+/// What `run.status` answers for the rig's run.
+async fn run_status(commands: &Commands) -> Value {
+    use broca_module::store_reads::{StoreReadOutcome, StoreReadReply, StoreReadRequest};
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let run = broca_protocol::RunId("signed-out-run".into());
+    commands
+        .send(LineageCmd::StoreRead {
+            request: Box::new(StoreReadRequest::RunStatus(run)),
+            reply,
+        })
+        .unwrap();
+    let StoreReadOutcome::Served(reply) = answer.await.unwrap() else {
+        panic!("the actor holds the whole session");
+    };
+    let StoreReadReply::RunStatus(status) = *reply else {
+        panic!("another read was answered");
+    };
+    serde_json::to_value(status.unwrap()).unwrap()
+}
+
+/// Waits until `run.status` shows that the step waits for a saved reset.
+async fn wait_shown(commands: &Commands) {
+    broca_test_support::wait_until("run.status shows the wait", || async {
+        let status = run_status(commands).await;
+        if status["state"] == "active"
+            && status["awaits"]["reason"] == "rate_limited"
+            && status["awaits"]["since_ms"] == RECORDED_MS
+            && status["step"]["phase"] == "retrying"
+        {
+            Ok(())
+        } else {
+            Err(status.to_string())
+        }
+    })
+    .await;
+}
+
+/// Each question to routing has a time limit of its own. A wait longer than the first
+/// question's limit doesn't leave the next one without time.
+#[tokio::test]
+async fn a_question_after_a_long_wait_still_has_time_to_be_answered() {
+    let run = SavedResetRun::new("saved-reset-budget").await;
+    let hold = |secs| {
+        answer(json!({"kind":"hold", "routing_code":"account_pool_exhausted",
+            "detail":{"waiting_for":"saved_reset"}, "until_ms":run.after(secs)}))
+    };
+    run.rig.routing.replies.lock().unwrap().extend([
+        hold(5),
+        hold(10),
+        answer(json!({"kind":"offer", "credential_id":CRED_A, "account":A,
+            "decision_id":"decision-again", "valid_until_ms":run.after(70)})),
+    ]);
+    run.rig.status_a.store(429, Ordering::SeqCst);
+    let (_, session) = run.rig.session().await;
+    let (commands, task) = run.actor(session);
+    send_signed_out(&commands).await;
+    for (asked, secs) in [(1, 5), (2, 10)] {
+        wait_questions(&run.rig, asked).await;
+        wait_shown(&commands).await;
+        // The question was answered and the step waits. Now its time limit passes, by the
+        // clock that measures it.
+        tokio::time::pause();
+        tokio::time::advance(
+            broca_module_serve::account_routing::CONTINUE_BUDGET + Duration::from_secs(1),
+        )
+        .await;
+        tokio::time::resume();
+        run.rig.status_a.store(200, Ordering::SeqCst);
+        run.set_clock(secs);
+    }
+    wait_questions(&run.rig, 3).await;
+    actor_idle(&commands).await;
+    assert!(run_status(&commands).await["awaits"].is_null());
+    drop(commands);
+    let session = task.await.unwrap();
+    assert_eq!(
+        session.operations().run.as_ref().unwrap().finished,
+        Some(broca_protocol::RunFinishReason::Completed)
+    );
+}
+
 /// A run's only account reaches its weekly limit. Routing says to wait twice, then offers the
 /// same account, and the reply arrives in the same step.
 #[tokio::test]

@@ -4,7 +4,7 @@
 use super::*;
 use std::time::Duration;
 
-use broca_session_loop::account_move::refused_in_step;
+use broca_session_loop::account_move::{refused_in_step, SignInOutcome};
 
 fn ask_again(in_ms: i64) -> Scripted {
     Scripted::AskAgain {
@@ -63,6 +63,63 @@ async fn the_step_waits_asks_again_and_goes_on_with_its_own_account() {
             .any(|(_, record)| matches!(record, Record::Pause(_) | Record::Resumed(_))),
         "the wait writes no record"
     );
+}
+
+/// `run.status` reads the run's live progress: during the wait it holds the time of the next
+/// question and the reason, and nothing of it once the wait is over, however it ended. (The
+/// scripted executor checks the same when the step goes on.)
+#[tokio::test(start_paused = true)]
+async fn the_live_progress_shows_the_wait_and_only_while_it_lasts() {
+    #[derive(Debug, PartialEq)]
+    enum End {
+        Offer,
+        Cancel,
+        Stop,
+        Bound,
+    }
+    for end in [End::Offer, End::Cancel, End::Stop, End::Bound] {
+        let (rest, answers) = match end {
+            End::Offer => (
+                vec![("A", vec![Reply::Answer])],
+                vec![ask_again(5_000), offer("A")],
+            ),
+            End::Bound => (vec![], (0..19).map(|_| ask_again(5_000)).collect()),
+            End::Cancel | End::Stop => (vec![], vec![ask_again(5_000)]),
+        };
+        let case = walled(rest, answers);
+        let progress = Arc::clone(&case.progress);
+        let ends = match end {
+            End::Cancel => Some(case.cancel.clone()),
+            End::Stop => Some(case.stop.clone()),
+            End::Offer | End::Bound => None,
+        };
+        let during = tokio::spawn({
+            let progress = Arc::clone(&progress);
+            async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let step = progress.lock().unwrap().clone();
+                if let Some(ends) = ends {
+                    ends.cancel();
+                }
+                step
+            }
+        });
+        run_case(case).await.finished.unwrap();
+        let step = during.await.unwrap().expect("the step is alive");
+        assert_eq!((step.step_id, step.attempt), (StepId(2), 1), "{end:?}");
+        let awaits = step.retry_awaits.expect("the wait shows");
+        assert_eq!(
+            (awaits.since_ms, awaits.next_ms),
+            (NOW, Some(NOW + 5_000)),
+            "{end:?}"
+        );
+        assert_eq!(
+            awaits.reason.map(String::from).as_deref(),
+            Some("rate_limited"),
+            "{end:?}"
+        );
+        assert_eq!(*progress.lock().unwrap(), None, "{end:?}");
+    }
 }
 
 /// A subscriber hears of each wait with the time of the next question, as it hears of a retry,
@@ -143,6 +200,62 @@ async fn after_ninety_seconds_the_last_refusal_pauses_for_a_full_place() {
         ran.finished.as_ref().unwrap().paused,
         Some(broca_protocol::PauseReason::AccountLimit)
     );
+}
+
+/// A lost sign-in doesn't wait in the step: its own pause asks again. There the two forms of
+/// the answer differ. A hold names the time at which the pause asks again; a refusal names none.
+#[tokio::test(start_paused = true)]
+async fn at_a_lost_sign_in_the_answer_keeps_its_form() {
+    for (refusal, expected) in [
+        (
+            false,
+            SignInOutcome::Hold {
+                until_ms: Some(NOW + 5_000),
+                answered_at_ms: NOW,
+            },
+        ),
+        (true, SignInOutcome::Refuse),
+    ] {
+        let mut case = Case::new(
+            vec![("A", vec![Reply::Auth])],
+            vec![Scripted::AskAgain {
+                in_ms: 5_000,
+                refusal,
+            }],
+        );
+        case.time_passes = true;
+        let ran = run_case(case).await;
+        assert_eq!(ran.asked.len(), 1);
+        let finished = ran.finished.unwrap();
+        assert_eq!(
+            finished.paused,
+            Some(broca_protocol::PauseReason::AuthRequired)
+        );
+        assert_eq!(finished.sign_in, Some(expected));
+    }
+}
+
+/// Every question after a wait may be repeated once when its offer lapsed, also when a question
+/// before the wait was.
+#[tokio::test(start_paused = true)]
+async fn a_lapsed_offer_may_be_asked_about_once_before_and_once_after_a_wait() {
+    let lapsed = |account| Scripted::Offer {
+        account,
+        valid_until_ms: NOW,
+        persona: false,
+    };
+    let ran = run_case(walled(
+        vec![("B", vec![]), ("C", vec![]), ("A", vec![Reply::Answer])],
+        vec![lapsed("B"), ask_again(5_000), lapsed("C"), offer("A")],
+    ))
+    .await;
+    assert_eq!(ran.reason(), RunFinishReason::Completed);
+    let questions: Vec<_> = ran
+        .asked
+        .iter()
+        .map(|asked| (asked.waited, asked.reask))
+        .collect();
+    assert_eq!(questions, [(0, false), (0, true), (1, false), (1, true)]);
 }
 
 /// An offer that lapsed before the move was written is asked about once more after a wait, too.
@@ -339,6 +452,87 @@ async fn the_records_tell_usage_limits_from_retries_and_lost_sign_ins() {
         refused_in_step(&signed_out, RUN, 2),
         [Refusal::signed_out("A")]
     );
+}
+
+/// Changes the attempt that A refused in step 2.
+fn with_refused_attempt(
+    records: &[(u64, Record)],
+    change: impl Fn(&mut broca_session_store::record::Attempt),
+) -> Vec<(u64, Record)> {
+    let mut records = records.to_vec();
+    let refused = records
+        .iter_mut()
+        .find_map(|(_, record)| match record {
+            Record::Attempt(attempt) if attempt.step_id == 2 => Some(attempt),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(refused.http_status, Some(429));
+    change(refused);
+    records
+}
+
+/// Of the failures a step stopped at, only a 429 and one without a status (a refusal sent over
+/// a WebSocket has none) are read as a usage limit. After any other, a run that paused has no
+/// refusal, and one that changed its account left it for another reason.
+#[tokio::test]
+async fn only_a_429_or_a_failure_without_a_status_reads_as_a_usage_limit() {
+    let mut case = Case::new(vec![("A", vec![Reply::Tool, wall()])], vec![]);
+    case.answers = vec![Scripted::StopWhileAsked(case.stop.clone())];
+    let paused = run_case(case).await.records;
+    assert!(paused
+        .iter()
+        .any(|(_, record)| matches!(record, Record::Pause(_))));
+    let moved = run_case(Case::new(
+        vec![("A", vec![Reply::Tool, wall()]), ("B", vec![Reply::Answer])],
+        vec![offer("B")],
+    ))
+    .await
+    .records;
+    for (status, limit) in [
+        (Some(429), true),
+        (None, true),
+        (Some(500), false),
+        (Some(529), false),
+        (Some(401), false),
+    ] {
+        let read = |records| {
+            refused_in_step(
+                &with_refused_attempt(records, |attempt| attempt.http_status = status),
+                RUN,
+                2,
+            )
+        };
+        let (after_pause, after_move) = if limit {
+            (vec![Refusal::usage_limit("A")], Refusal::usage_limit("A"))
+        } else {
+            (vec![], Refusal::signed_out("A"))
+        };
+        assert_eq!(read(&paused), after_pause, "{status:?}");
+        assert_eq!(read(&moved), [after_move], "{status:?}");
+    }
+}
+
+/// An attempt whose own record names the account's limit is a refusal, also when the step's
+/// next attempt followed it and whatever its status.
+#[tokio::test]
+async fn an_attempt_that_names_the_limit_counts_though_the_step_went_on() {
+    let ran = run_case(walled(vec![("A", vec![Reply::Answer])], vec![offer("A")])).await;
+    // As if the transport had sent the step again on its own.
+    let mut went_on = ran.records.clone();
+    went_on.retain(|(_, record)| !matches!(record, Record::AuthRefrozen(_)));
+    assert_eq!(refused_in_step(&went_on, RUN, 2), []);
+    for status in [Some(429), Some(403)] {
+        let named = with_refused_attempt(&went_on, |attempt| {
+            attempt.http_status = status;
+            attempt.billing = Some(json!({"account_limit_disposition": "account"}).into());
+        });
+        assert_eq!(
+            refused_in_step(&named, RUN, 2),
+            [Refusal::usage_limit("A")],
+            "{status:?}"
+        );
+    }
 }
 
 /// An account that needed sign-in in this step isn't taken at a later usage limit, not even
