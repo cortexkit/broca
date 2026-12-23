@@ -6,9 +6,11 @@ use std::sync::atomic::Ordering;
 use cortexkit_role_llm_runner::read::{HeadCut, HeadMeta};
 
 use super::super::tag_map_tests::note_a_tool;
+use super::super::tag_read_tests::mover;
 use super::cuts::cut;
 use super::unreadable::broken;
 use super::*;
+use crate::store_actor::tests::plan_manifest;
 
 async fn head(side: &Side, key: &BindIdentity) -> HeadMeta {
     let head = side.registry.head(key).await.unwrap();
@@ -99,6 +101,49 @@ fn a_head_of_a_session_without_messages_ends_with_the_last_part() {
         assert_eq!(head.first_ordinal, Some(1));
         assert_eq!(head.last_ordinal, Some(last));
         assert_eq!(head.cut, None);
+
+        // Its owner releases the session with the numbers of the head it read.
+        let view = chat.store().current_view(&key).await.unwrap().unwrap();
+        let revision = crate::store_head::revision(&view);
+        assert_eq!(revision.last_ordinal, head.last_ordinal);
+        chat.side.key = chat.old.clone();
+    });
+}
+
+/// Taking such a session over answers with the chat's newest message as well.
+#[test]
+fn an_adoption_answers_with_the_chats_newest_message() {
+    on_a_large_stack("an_adoption_answers_with_the_chats_newest", || async {
+        let mut chat = chat(vec![]).await;
+        let last = chat.parts.last().unwrap().part.through.ordinal;
+        let key = chat::continuing(&chat.side, &chat.parts, "adopted").await;
+        let composition = json!({"providers": [], "step_transform_items": []});
+        let digest = cortexkit_role_tool_provider::catalog::composition_digest(&composition);
+        let body = json!({
+            "model": {"provider": "stub", "model": "m"},
+            "tool_items": [], "system_text_items": [], "step_transform_items": [],
+            "composition_digest": digest.unwrap(),
+            "composition": composition,
+        });
+        let plan: Value =
+            serde_json::from_str(plan_manifest("", body.clone()).plan.as_json_text()).unwrap();
+        let adoption: cortexkit_role_llm_runner::adopt::AdoptRequest =
+            serde_json::from_value(json!({"send_id": "adopt", "plan": plan})).unwrap();
+        let identity = crate::adopt::plan_identity(&adoption).unwrap();
+        let (owner, scope) = mover();
+        let scope = broca_protocol::SendScope::Stamped(broca_protocol::BindScope {
+            scope,
+            owner_authorized: true,
+            kind: broca_protocol::ScopeKind::Head,
+            parent: None,
+            parent_state: None,
+        });
+        let opening = Arc::new(plan_manifest(&identity, body));
+        let registry = &chat.side.registry;
+        let adopted = registry
+            .route_adopt(&key, Some(owner), scope, adoption, Some(opening), true)
+            .await;
+        assert_eq!(adopted.unwrap().last_ordinal, Some(last));
         chat.side.key = chat.old.clone();
     });
 }
