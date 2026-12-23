@@ -56,7 +56,7 @@ fn image_profile() -> broca_provider::media_profile::MediaProfile {
 }
 
 /// The frozen render config of a model that takes images, as its provider freezes it.
-fn image_render_config() -> Value {
+pub(crate) fn image_render_config() -> Value {
     let mut config = broca_provider::families::frozen_config_for_family(
         broca_provider::spec::WireFamilyId::AnthropicMessages,
         "m",

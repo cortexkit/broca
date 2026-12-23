@@ -28,6 +28,8 @@ mod handed_over;
 mod long_chat;
 #[path = "apply_view_reads/on_disk.rs"]
 mod on_disk;
+#[path = "apply_view_reads/prepared.rs"]
+mod prepared;
 #[path = "apply_view_reads/rebuilt.rs"]
 mod rebuilt;
 #[path = "apply_view_reads/restarted.rs"]
