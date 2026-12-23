@@ -3,7 +3,9 @@
 use super::*;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::operations::{Resolution, Run};
-use broca_session_store::record::{CallOutcome, Record, RunStart, ToolHeld, ToolIntent};
+use broca_session_store::record::{
+    CallOutcome, CancelPoint, Record, RunStart, ToolHeld, ToolIntent,
+};
 use broca_session_store::session::{
     ProjectedLedger, ReplayedLedger, Session, SessionError, StoredLedger,
 };
@@ -55,6 +57,10 @@ pub async fn rebuild_store_from_sessions_with_progress(
             let bind = BindIdentity::new(triple.project_root, triple.harness, triple.session);
             if broca_core::session_addr(&bind) != address.0 {
                 return Err("session head identity differs from its address".into());
+            }
+            // Nothing is delivered into a session that was left, so no call of it waits.
+            if runtime.keeps_off(address) {
+                return Ok(());
             }
             let view = runtime
                 .current_view_for(&bind, "late_results")
@@ -178,11 +184,8 @@ async fn rebuild_registrations(
     if waiting.iter().any(|key| !keys.contains(*key)) {
         return Err("open call has no durable intent".into());
     }
-    let lineage = StoredLineage::from(HeldCallRecords {
-        records,
-        run: Some(Box::new(latest.clone())),
-        foreign: Vec::new(),
-    });
+    let run = Some(Box::new(latest.clone()));
+    let lineage = StoredLineage::from(HeldCallRecords::of_calls(records, run, Vec::new()));
     let mut registrations = Vec::new();
     for key in &keys {
         let call = lineage
@@ -285,11 +288,7 @@ pub async fn owes_result<B: SessionBackend>(
                     _ => None,
                 })
                 .collect();
-            let lineage = StoredLineage::from(HeldCallRecords {
-                records,
-                run: None,
-                foreign: Vec::new(),
-            });
+            let lineage = HeldCallRecords::of_calls(records, None, Vec::new()).into();
             (keys, lineage)
         }
     };
@@ -312,10 +311,16 @@ pub(super) enum StoredLineage {
 struct Call<'a> {
     intent: &'a ToolIntent,
     held: Option<&'a ToolHeld>,
+    saved_event: Option<(&'a str, bool)>,
+    /// In a frozen chat: whether the call's end can be read but isn't known to be synced, as
+    /// after a failed write. The session's writer then has to confirm it.
+    unconfirmed_close: bool,
     terminal: bool,
     batch_committed: bool,
     run_ended: bool,
     closing: bool,
+    /// Whether its run was asked to stop, which is recorded before any end is.
+    cancel_requested: bool,
     /// Whether the call's own terminal is the close the run wrote for it while its provider
     /// held it (a cancel or stop), not the provider's answer: the provider may still be working
     /// on it, so a withdrawal is owed.
@@ -346,24 +351,45 @@ pub fn is_notice_send_id(send_id: &str) -> bool {
 /// The records the intake classifies a session's registered calls by: the session's ledger from
 /// the run start of the run that made the oldest of them on, oldest first, and the session's
 /// latest run as its records fold it.
-#[derive(Debug)]
 pub struct HeldCallRecords {
     records: Vec<(u64, Record)>,
     run: Option<Box<Run>>,
     /// The keys that belong to an earlier session at this triple (see [`held_call_records`]): that
     /// session was deleted, so nothing of theirs can be delivered any more.
     foreign: Vec<String>,
+    confirmed_through: u64,
+    /// Whether the session is frozen for a move to another harness.
+    frozen: bool,
+}
+
+impl std::fmt::Debug for HeldCallRecords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldCallRecords")
+            .field("records", &self.records)
+            .field("run", &self.run)
+            .field("foreign", &self.foreign)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HeldCallRecords {
+    /// Records read only for what became of single calls, as the rebuild and the withdrawals
+    /// do. Whether the chat is frozen and how far its log is synced decide only how a
+    /// provider's entry is settled ([`StoredLineage::classify`]), which nobody asks of these.
+    fn of_calls(records: Vec<(u64, Record)>, run: Option<Box<Run>>, foreign: Vec<String>) -> Self {
+        Self {
+            records,
+            run,
+            foreign,
+            confirmed_through: u64::MAX,
+            frozen: false,
+        }
+    }
+
     /// Records that hold nothing but `foreign`, for tests of what keeps them.
     #[cfg(test)]
     pub(crate) fn of_foreign(foreign: Vec<String>) -> Self {
-        Self {
-            records: Vec::new(),
-            run: None,
-            foreign,
-        }
+        Self::of_calls(Vec::new(), None, foreign)
     }
 
     /// What the records hold, estimated by walking them (see `broca_session_store::held`).
@@ -419,6 +445,8 @@ pub async fn held_call_records<B: SessionBackend>(
         records,
         run: session.operations.run.clone().map(Box::new),
         foreign,
+        confirmed_through: u64::MAX,
+        frozen: session.operations.harness_freeze.is_some(),
     })
 }
 
@@ -441,6 +469,8 @@ pub(crate) async fn held_call_records_replayed<B: SessionBackend>(
             }
         }
     }
+    let confirmed_through = ledger.confirmed_through();
+    let frozen = ledger.harness_frozen();
     let run = ledger.take_run();
     let mut records = match held_call_stop(call_keys, &foreign) {
         Some(stop) => ledger.ledger_tail_until(stop).await?,
@@ -451,6 +481,8 @@ pub(crate) async fn held_call_records_replayed<B: SessionBackend>(
         records,
         run,
         foreign,
+        confirmed_through,
+        frozen,
     })
 }
 
@@ -547,11 +579,7 @@ async fn projected_watches<B: SessionBackend>(
     records.reverse();
     // Only intake needs the latest run to decide whether to deliver a result. A watch is
     // settled solely by the records of its own call and run.
-    Ok(StoredLineage::from(HeldCallRecords {
-        records,
-        run: None,
-        foreign,
-    }))
+    Ok(HeldCallRecords::of_calls(records, None, foreign).into())
 }
 
 impl StoredLineage {
@@ -601,12 +629,11 @@ impl StoredLineage {
         bind: &BindIdentity,
         keys: Vec<String>,
     ) -> Option<Self> {
+        use crate::store_reads::StoreReadReply;
         let request = crate::store_reads::StoreReadRequest::HeldCalls { call_keys: keys };
         match runtime.read_own(registry, bind, &request).await {
             Ok(None) => None,
-            Ok(Some(crate::store_reads::StoreReadReply::HeldCalls(Ok(held)))) => {
-                Some(Self::Readable(held))
-            }
+            Ok(Some(StoreReadReply::HeldCalls(Ok(held)))) => Some(Self::Readable(held)),
             Ok(Some(_)) | Err(_) => Some(Self::Unreadable),
         }
     }
@@ -621,7 +648,8 @@ impl StoredLineage {
         let Self::Readable(held) = self else {
             return None;
         };
-        let records = &held.records;
+        let (records, frozen) = (&held.records, held.frozen);
+        let confirmed_through = &held.confirmed_through;
         let intent = records.iter().find_map(|(_, record)| match record {
             Record::ToolIntent(intent) if intent.call_key.as_deref() == Some(key) => Some(intent),
             _ => None,
@@ -639,18 +667,32 @@ impl StoredLineage {
         let mut call = Call {
             intent,
             held,
+            saved_event: None,
+            unconfirmed_close: false,
             terminal: false,
             batch_committed: false,
             run_ended: false,
             closing: false,
+            cancel_requested: false,
             held_closed: false,
             yielded_by: None,
             finished_at_ms: None,
             noticed: false,
         };
         let notice = notice_send_id(key);
-        for (_, record) in records {
+        for (seq, record) in records {
             match record {
+                Record::HarnessHeldResult(saved)
+                    if held.is_some_and(|held| {
+                        saved.run_id == intent.run_id
+                            && saved.batch_id == held.batch_id
+                            && saved.tool_call_id == held.tool_call_id
+                            && saved.call_key == held.call_key
+                            && saved.module == held.module
+                    }) =>
+                {
+                    call.saved_event = Some((&saved.event_id, seq <= confirmed_through));
+                }
                 Record::QueuedSend(queued) if queued.send_id.as_deref() == Some(&notice) => {
                     call.noticed = true;
                 }
@@ -659,6 +701,7 @@ impl StoredLineage {
                         && outcome.tool_call_id == intent.tool_call_id
                     {
                         call.terminal = true;
+                        call.unconfirmed_close |= held.is_some() && seq > confirmed_through;
                         call.yielded_by = outcome.yielded_by.as_deref();
                         call.finished_at_ms = outcome.finished_at_ms;
                         call.held_closed = held.is_some()
@@ -683,18 +726,33 @@ impl StoredLineage {
                 {
                     call.batch_committed = true;
                 }
-                Record::RunEnd(end) if end.run_id == intent.run_id => call.run_ended = true,
+                Record::RunEnd(end) if end.run_id == intent.run_id => {
+                    call.run_ended = true;
+                    call.unconfirmed_close |=
+                        held.is_some() && !call.terminal && seq > confirmed_through;
+                }
                 Record::CancelRequest(cancel) if cancel.run_id == intent.run_id => {
-                    call.closing = true
+                    call.cancel_requested = true;
                 }
                 _ => {}
             }
         }
+        // Without a freeze an end that can be read counts, as it does for every other reader.
+        call.unconfirmed_close &= frozen;
         Some(call)
     }
 
     pub(super) fn held_call_id(&self, key: &str) -> Option<ToolCallId> {
         self.call(key)?.held.map(|held| held.tool_call_id.clone())
+    }
+
+    pub(super) fn confirms_saved_event(&self, module: &str, entry: &LateEntry) -> bool {
+        self.call(&entry.call_key).is_some_and(|call| {
+            call.saved_event == Some((entry.event_id.as_str(), true))
+                && call
+                    .held
+                    .is_some_and(|held| broca_protocol::same_module(&held.module, module))
+        })
     }
 
     /// The id and tool of a call handed back for the person's steer whose notice isn't in the
@@ -745,6 +803,9 @@ impl StoredLineage {
             return Some("session_deleted");
         }
         let call = self.call(key)?;
+        if call.unconfirmed_close {
+            return None;
+        }
         // A handed-back call's registration lives until its notice is in the session, however
         // its run ended: a Stop ends the turn only.
         if call.yielded_by.is_some() {
@@ -768,7 +829,7 @@ impl StoredLineage {
         let Self::Readable(held) = self else {
             return Classified::Blocked("session_store_unreadable".into());
         };
-        let run = &held.run;
+        let (run, frozen) = (&held.run, held.frozen);
         // As for a session no root holds any more: nothing of a deleted session can be delivered.
         if self.foreign(&entry.call_key) {
             return settled_without_delivery(module, entry, "session_deleted");
@@ -776,6 +837,21 @@ impl StoredLineage {
         let Some(call) = self.call(&entry.call_key) else {
             return Classified::Blocked("intent_missing".into());
         };
+        if call.saved_event.is_some()
+            && call
+                .held
+                .is_some_and(|held| broca_protocol::same_module(&held.module, module))
+        {
+            if call
+                .saved_event
+                .is_some_and(|(event, confirmed)| confirmed && event != entry.event_id)
+            {
+                return settled_without_delivery(module, entry, "another_event_was_saved");
+            }
+            // A read-only reopen can see a complete frame after a failed sync. The owning
+            // actor must decide entries the existing sync claim doesn't cover.
+            return Classified::Delivered;
+        }
         // A call handed back for the person's steer takes its provider's terminal as a notice,
         // whether or not its run has ended since.
         if let Some(carrier) = call.yielded_by {
@@ -786,6 +862,13 @@ impl StoredLineage {
             } else {
                 Classified::Delivered
             };
+        }
+        if call.unconfirmed_close
+            && call
+                .held
+                .is_some_and(|held| broca_protocol::same_module(&held.module, module))
+        {
+            return Classified::Delivered;
         }
         if call.terminal {
             return settled_without_delivery(module, entry, "already_terminal");
@@ -811,8 +894,20 @@ impl StoredLineage {
         if !broca_protocol::same_module(&held.module, module) {
             return settled_without_delivery(module, entry, "dispatched_elsewhere");
         }
-        if call.closing {
-            return settled_without_delivery(module, entry, "run_cancelling");
+        if !frozen {
+            // Once its run is being cancelled, the call takes no answer any more. Settling the
+            // result now keeps the provider's later results, also those for other chats, from
+            // waiting for the end of this run to be written.
+            let cancelled = run
+                .as_ref()
+                .is_some_and(|run| run.run_id == call.intent.run_id && run.cancel.is_some());
+            if call.closing || call.cancel_requested || cancelled {
+                return settled_without_delivery(module, entry, "run_cancelling");
+            }
+        } else if call.closing {
+            // A frozen chat keeps the provider's copy until its own log shows how the call
+            // ended. A cancel request alone doesn't show that.
+            return Classified::Blocked("held_call_closing".into());
         }
         // A call key belongs to one intent, run and batch. Even an open later run cannot take
         // an earlier run's answer, and only a durable held resolution can wake the actor.
@@ -821,13 +916,49 @@ impl StoredLineage {
             .filter(|run| run.run_id == call.intent.run_id && run.finished.is_none())
         {
             Some(run) if run.cancel.is_some() => {
-                settled_without_delivery(module, entry, "run_cancelling")
+                if run.cancel == Some(CancelPoint::StepBoundary) && run.paused.is_none() {
+                    // The actor distinguishes a live batch still at its step boundary from
+                    // a parked or frozen batch that is closing.
+                    Classified::Delivered
+                } else {
+                    Classified::Blocked("held_call_cancelling".into())
+                }
             }
             Some(run) if matches!(run.resolution(), Resolution::ProviderHeld(_)) => {
                 Classified::Delivered
             }
             _ => Classified::Blocked("episode_unsettled".into()),
         }
+    }
+}
+
+/// A terminal that raced intake, or a historical saved result whose call already closed.
+/// The actor calls this only under its writing lease, after checking the writer isn't poisoned.
+pub(crate) async fn confirmed_held_result<B: SessionBackend>(
+    session: &Session<B>,
+    registration: &LateResultRegistration,
+    id: &ToolCallId,
+    event_id: &str,
+) -> Result<crate::held_slots::HeldIntakeDecision, String> {
+    use crate::held_slots::HeldIntakeDecision;
+    let lineage = StoredLineage::from(
+        held_call_records(session, std::slice::from_ref(&registration.call_key))
+            .await
+            .map_err(|error| format!("{error:?}"))?,
+    );
+    let Some(call) = lineage.call(&registration.call_key).filter(|call| {
+        call.held.is_some_and(|held| {
+            held.tool_call_id == *id
+                && broca_protocol::same_module(&held.module, &registration.module)
+        })
+    }) else {
+        return Err("the registered held call does not belong to this session".into());
+    };
+    match call.saved_event {
+        Some((saved, _)) => Ok(HeldIntakeDecision::saved_event(saved, event_id)),
+        None if call.terminal => Ok(HeldIntakeDecision::NoOp("already_terminal")),
+        None if call.run_ended => Ok(HeldIntakeDecision::NoOp("run_ended")),
+        None => Err("the registered held call has no durable decision".into()),
     }
 }
 

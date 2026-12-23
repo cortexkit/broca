@@ -27,6 +27,7 @@ use crate::executor::{RunExecutor, RunKind, StoreRunEnd, StoreRunError, StoreRun
 use crate::registry::LineageRegistry;
 use broca_session_store::keys::Cipher;
 
+mod exported;
 mod fork_media;
 
 cipher_tests!(
@@ -198,6 +199,7 @@ impl Provider for Rendering {
 
 /// The tool plane of both sides: `photo` answers with an image captured for its call through
 /// the batch's capture, as a tool module's image reaches the session; `read` answers text;
+/// `told` answers what its input says (see [`told`]);
 /// `wait` answers once the test releases the hold its input names (see [`ToolHold`]).
 struct PhotoPlane(StubToolPlane);
 
@@ -254,6 +256,9 @@ impl ToolPlane for PhotoPlane {
                 is_error: false,
             });
         }
+        if call.tool_name == "told" {
+            return told(call);
+        }
         if call.tool_name != "photo" {
             return self.0.dispatch(ctx, call).await;
         }
@@ -270,16 +275,18 @@ impl ToolPlane for PhotoPlane {
             )
             .await
             .expect("the image is captured");
+        let mut parts = vec![
+            ToolOutputPart::Text {
+                text: "the screen".into(),
+            },
+            ToolOutputPart::Media { media },
+        ];
+        if let Some(after) = call.input.parse()["then"].as_str() {
+            parts.push(ToolOutputPart::Text { text: after.into() });
+        }
         DispatchResult::Completed(broca_protocol::ToolResult {
             tool_call_id: call.tool_call_id.clone(),
-            output: ToolOutput::Parts {
-                parts: vec![
-                    ToolOutputPart::Text {
-                        text: "the screen".into(),
-                    },
-                    ToolOutputPart::Media { media },
-                ],
-            },
+            output: ToolOutput::Parts { parts },
             cut: None,
             provider_error_code: None,
             is_error: false,
@@ -289,6 +296,30 @@ impl ToolPlane for PhotoPlane {
     async fn batch_finished(&self, ctx: &BatchCtx) -> Result<(), ToolPlaneError> {
         self.0.batch_finished(ctx).await
     }
+}
+
+/// The answer that a `told` call's input describes: `output` as a stored tool output, `cut` as the
+/// lines and bytes a limit left out, or with `lost` none, since the call was sent and nothing came
+/// back.
+fn told(call: &ToolCall) -> DispatchResult {
+    let input = call.input.parse();
+    if input["lost"] == json!(true) {
+        return DispatchResult::SentButOutcomeUnknown {
+            reason: "the module closed the route".into(),
+        };
+    }
+    let output: ToolOutput = serde_json::from_value(input["output"].clone()).unwrap();
+    let cut = input.get("cut").map(|cut| {
+        let number = |at: usize| cut[at].as_u64().unwrap() as usize;
+        broca_protocol::content::ResultCut::new(number(0), number(1))
+    });
+    DispatchResult::Completed(broca_protocol::ToolResult {
+        tool_call_id: call.tool_call_id.clone(),
+        is_error: matches!(output, ToolOutput::Error { .. }),
+        output,
+        cut,
+        provider_error_code: None,
+    })
 }
 
 /// Runs both sides' runs, each installing its media renderer as the module's executor does.
@@ -741,6 +772,8 @@ async fn a_photo_in_the_input_renders_alike(cipher: Cipher) {
         side.side.idle().await;
     }
     sent_alike(&store, "a later run holding the photo");
+    let messages = super::exported(&store.side.registry, &store.side.key).await;
+    assert_eq!(messages.unwrap()[2].media.len(), 1);
 }
 
 /// A photo a tool returned renders alike in the request after its result.
@@ -756,6 +789,11 @@ async fn a_photo_in_a_tool_result_renders_alike(cipher: Cipher) {
         side.side.idle().await;
     }
     sent_alike(&store, "the request after the tool's image");
+    let messages = super::exported(&store.side.registry, &store.side.key).await;
+    assert_eq!(
+        messages.unwrap()[3].media[0].attachment.as_deref(),
+        Some("1")
+    );
 }
 
 /// A queued photo renders alike when its run starts.

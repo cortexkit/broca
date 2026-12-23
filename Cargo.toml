@@ -25,6 +25,7 @@ members = [
     "crates/broca-memory-relief",
     "crates/broca-session-store",
     "crates/broca-session-loop",
+    "crates/broca-neutral",
 ]
 # The session store's fuzz targets build on nightly with cargo-fuzz, in a workspace of their
 # own, so the normal build, the gate and CI never build them.
@@ -56,9 +57,10 @@ repository = "https://github.com/cortexkit/broca"
 
 [workspace.dependencies]
 broca-owner-only = { path = "crates/broca-owner-only" }
-# broca-session-store is linked from Git by other programs. The shared crates it reaches
-# (itself, broca-protocol, broca-records and broca-owner-only) take a range here, so that such a
-# program can resolve its own patch version; Cargo.lock fixes the version broca builds with.
+# broca-session-store and broca-neutral are linked from Git by other programs. The shared crates
+# they reach (their own, and those of broca-protocol, broca-records and broca-owner-only) take a
+# range here, so that such a program can resolve its own patch version; Cargo.lock fixes the
+# version broca builds with.
 # Everything only broca's own programs use keeps an exact version.
 cortexkit-anthropic-policy = "0.1.4"
 cortexkit-chatgpt-policy = "=0.1.1"
@@ -95,13 +97,13 @@ cortexkit-role-tool-provider = "=0.15.40"
 cortexkit-llm-tools = "=0.4.0"
 cortexkit-role-tool-provider-conformance = "=0.15.45"
 cortexkit-role-budget = "0.1.9"
-cortexkit-role-llm-runner = "0.10.57"
+cortexkit-role-llm-runner = "0.10.60"
 # Recorded v1 requests must keep the exact tag-rendering bytes of their original contract.
 cortexkit-role-llm-runner-v1 = { package = "cortexkit-role-llm-runner", version = "0.7.48" }
 cortexkit-bus-naming = "0.5.22"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-bus-nats = "=0.5.10"
-cortexkit-role-llm-runner-conformance = "=0.19.61"
+cortexkit-role-llm-runner-conformance = "=0.19.64"
 cortexkit-usage-steps = "=0.2.11"
 # Draft 2020-12 validation of structured-output values. Default features are off so the
 # validator has no HTTP or file retriever: a schema can never make broca fetch anything.

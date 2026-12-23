@@ -54,6 +54,11 @@ use tokio_util::sync::CancellationToken;
 #[path = "compaction/statement_seq.rs"]
 mod statement_seq;
 
+// `broca-module` uses this file too, and other parts of it.
+#[allow(dead_code)]
+#[path = "differential/chat_start.rs"]
+mod chat_start;
+
 /// Serves scripted steps in order and records every request it was asked to send.
 #[derive(Clone)]
 struct ScriptedProvider {
@@ -509,7 +514,7 @@ const RENDERED_OTHER: &str = "rendered-other";
 
 fn sent_requests(provider: &ScriptedProvider) -> Vec<CallOptions> {
     let sent = provider.sent.lock().unwrap();
-    sent.clone()
+    sent.iter().cloned().map(chat_start::request).collect()
 }
 
 fn finished(reason: FinishReason) -> NormalizedEvent {
@@ -1425,7 +1430,7 @@ async fn pin_entries(session: &Session<&MemoryBackend>) {
                 _ => {}
             }
         }
-        let mut value = serde_json::to_value(entries).unwrap();
+        let mut value = serde_json::to_value(chat_start::entries(entries)).unwrap();
         rename(&mut value, &mut Default::default());
         value
     }
@@ -1509,6 +1514,19 @@ tokio::task_local! {
 #[derive(Default)]
 struct WarmPair {
     new: Arc<WarmScript>,
+    /// The driver of the runs whose chat begins later, whose warms must be those of the runs
+    /// before them.
+    later: Arc<WarmScript>,
+}
+
+impl WarmPair {
+    fn driver(&self) -> Arc<WarmScript> {
+        Arc::clone(if chat_start::later() {
+            &self.later
+        } else {
+            &self.new
+        })
+    }
 }
 
 fn warm_script() -> Option<Arc<WarmPair>> {
@@ -1583,7 +1601,7 @@ impl broca_core::keep_warm_wait::KeepWarmDriver<Admission> for NewWarmer {
 
 fn new_warmer() -> Option<Arc<dyn broca_core::keep_warm_wait::KeepWarmDriver<Admission>>> {
     warm_script().map(|script| {
-        Arc::new(NewWarmer(Arc::clone(&script.new)))
+        Arc::new(NewWarmer(script.driver()))
             as Arc<dyn broca_core::keep_warm_wait::KeepWarmDriver<Admission>>
     })
 }
@@ -1798,6 +1816,29 @@ tokio::task_local! {
 #[derive(Default)]
 struct ReportPair {
     new: Arc<Mutex<Vec<String>>>,
+    /// The reports of the runs whose chat begins later, which must be those of the runs before
+    /// them.
+    later: Arc<Mutex<Vec<String>>>,
+}
+
+impl ReportPair {
+    fn log(&self) -> Arc<Mutex<Vec<String>>> {
+        Arc::clone(if chat_start::later() {
+            &self.later
+        } else {
+            &self.new
+        })
+    }
+}
+
+/// Checks that what the runs whose chat begins later did, `later`, is what the runs just before
+/// them did. A comparison runs once for each of [`LAYOUTS`], so `new` has two passes of each
+/// layout and `later` one.
+fn later_alike(new: &[String], later: &[String]) {
+    assert_eq!(new.len(), 2 * later.len(), "{new:?}\n{later:?}");
+    let pass = later.len() / LAYOUTS.len();
+    let seconds: Vec<&String> = new.chunks(pass).skip(1).step_by(2).flatten().collect();
+    assert_eq!(seconds, later.iter().collect::<Vec<_>>());
 }
 
 fn reports() -> Option<Arc<ReportPair>> {
@@ -1839,6 +1880,7 @@ async fn compare_reported<F: std::future::Future<Output = ()>>(at_least: usize, 
     let pair = Arc::new(ReportPair::default());
     REPORTS.scope(Some(Arc::clone(&pair)), compare).await;
     let new = pair.new.lock().unwrap().clone();
+    later_alike(&new, &pair.later.lock().unwrap());
     broca_test_support::pin!("account reports", new);
     assert!(new.len() >= at_least, "the new loop's reports: {new:?}");
 }
@@ -1965,7 +2007,7 @@ impl CompactionSpy {
             .iter()
             .map(|stored| broca_session_loop::entries::project(stored).unwrap())
             .collect();
-        let read = serde_json::to_value(entries).unwrap();
+        let read = chat_start::value(serde_json::to_value(entries).unwrap());
         remember_entries(
             &read,
             &mut self.mids.lock().unwrap(),
@@ -2147,6 +2189,7 @@ impl broca_core::CompactionPlane for CompactionSpy {
         _: u64,
     ) -> Result<Box<serde_json::value::RawValue>, broca_core::compaction_v2::runtime::CallError>
     {
+        let params = chat_start::value(params);
         remember_entries(
             &params,
             &mut self.mids.lock().unwrap(),
@@ -2248,12 +2291,14 @@ fn actor_mode() -> bool {
     ACTOR.try_with(|actor| *actor).unwrap_or(false)
 }
 
-/// Runs `body` once with the new loop holding the session and once writing through an actor.
+/// Runs `body` once with the new loop holding the session and once writing through an actor, and
+/// once more through an actor on a chat that begins at a later message number (see `chat_start`).
 /// Every comparison body runs through this, whatever layout its caller chose.
 async fn with_each_writer<F: std::future::Future<Output = ()>>(body: impl Fn() -> F) {
-    for actor in [false, true] {
-        ACTOR.scope(actor, body()).await;
-    }
+    ACTOR.scope(false, Box::pin(body())).await;
+    ACTOR
+        .scope(true, Box::pin(chat_start::at_each_start(body)))
+        .await;
 }
 
 /// Runs one call of the new loop, `$call`, with `$w` bound to its writer. That's the recording
@@ -3026,13 +3071,13 @@ fn check_splits(records: &[Record], points: &[usize]) -> Result<Vec<usize>, Stri
                 .map_err(|e| format!("operations: {e:?}")),
         }
     }
-    let (mut conversation, mut operations) = (Conversation::new(false), Operations::default());
+    let (mut conversation, mut operations) = (chat_start::conversation(), Operations::default());
     for record in records {
         fold(&mut conversation, &mut operations, record)?;
     }
     let expected = (conversation.encode(), operations.encode());
     let mut differing = Vec::new();
-    let mut running = (Conversation::new(false), Operations::default());
+    let mut running = (chat_start::conversation(), Operations::default());
     for split in 0..=records.len() {
         if points.contains(&split) {
             let checkpoint = Checkpoint {
@@ -3048,6 +3093,8 @@ fn check_splits(records: &[Record], points: &[usize]) -> Result<Vec<usize>, Stri
             let loaded = Checkpoint::decode(&checkpoint.encode())
                 .map_err(|e| format!("checkpoint at {split} doesn't decode: {e}"))?;
             let (mut conversation, mut operations) = (loaded.conversation, loaded.operational);
+            // A checkpoint doesn't say where its chat begins: the session's head does.
+            conversation.session = running.0.session;
             for record in &records[split..] {
                 fold(&mut conversation, &mut operations, record)?;
             }
@@ -3120,7 +3167,7 @@ async fn new_source_with_plane(
         .await
         .expect("the cut session reopens")
     } else {
-        Session::create(
+        chat_start::create(
             &backend,
             SessionAddr("0123456789abcdef".into()),
             triple,
@@ -3167,7 +3214,9 @@ async fn new_source_with_plane(
                     broca_session_loop::entries::project(entry).expect("an entry projects")
                 })
                 .collect();
-            Some(Arc::new(serde_json::to_value(entries).unwrap()))
+            Some(Arc::new(chat_start::value(
+                serde_json::to_value(entries).unwrap(),
+            )))
         }
         _ => None,
     };
@@ -3186,7 +3235,7 @@ async fn new_source_with_plane(
         batch_ends: Vec::new(),
         backend: Some(&backend),
         snapshots: Vec::new(),
-        injected: Default::default(),
+        injected: saved_held_results::meanwhile(),
         ended: Default::default(),
         media: Default::default(),
     };
@@ -3219,9 +3268,8 @@ async fn new_source_with_plane(
         // so it sends no change notices outside its steps, and the new one sends none either.
         compaction_changes: false,
         keep_warm: new_warmer(),
-        account_reports: reports().map(|reports| {
-            Arc::new(NewReports(Arc::clone(&reports.new))) as Arc<dyn AccountReports>
-        }),
+        account_reports: reports()
+            .map(|reports| Arc::new(NewReports(reports.log())) as Arc<dyn AccountReports>),
         max_same_account_wait: account().map_or_else(Default::default, |script| script.wait),
         auth_selection: client_fallback::spending::selection().or_else(account_selection),
         step_progress: None,
@@ -3282,15 +3330,20 @@ async fn new_source_with_plane(
             ),
             "{result:?}"
         );
+        assert!(
+            writer.records.is_empty() || saved_held_results::froze_meanwhile(),
+            "the refused resume wrote records"
+        );
+        assert!(sent_requests(&provider).is_empty());
         return Source {
             outcome: Outcome {
                 records: Vec::new(),
                 requests: Vec::new(),
                 calls: Vec::new(),
             },
-            records: Vec::new(),
-            batch_ends: Vec::new(),
-            snapshots: Vec::new(),
+            records: writer.records,
+            batch_ends: writer.batch_ends,
+            snapshots: writer.snapshots,
             parts: parts.parts,
         };
     }
@@ -3326,7 +3379,7 @@ async fn new_source_with_plane(
             assert!(writer.conversation().marker.is_none());
             assert_eq!(
                 writer.conversation().window_start(),
-                1,
+                writer.conversation().first_ordinal(),
                 "without an applied view the run must not seal history"
             );
         }
@@ -3406,7 +3459,8 @@ fn normalized(records: &[Record]) -> Vec<Value> {
     records
         .iter()
         .map(|record| {
-            let mut value = serde_json::to_value(record).expect("records serialize");
+            let mut value =
+                chat_start::value(serde_json::to_value(record).expect("records serialize"));
             scrub(&mut value);
             rename_ids(&mut value, &mut names);
             json!({ record.name(): value })
@@ -3453,7 +3507,7 @@ async fn sealed_at_the_cut(
     bind: &broca_protocol::BindIdentity,
 ) {
     assert!(
-        Writer::conversation(session).window_start() > 1,
+        Writer::conversation(session).window_start() > chat_start::current().first,
         "the new loop sealed nothing at the cut"
     );
     reloads_with_its_views(session, triple, bind).await;
@@ -4638,7 +4692,7 @@ async fn drive_runs(
         harness: "differential".into(),
         session: "s1".into(),
     };
-    let mut session = Session::create(
+    let mut session = chat_start::create(
         &backend,
         SessionAddr("0123456789abcdef".into()),
         triple.clone(),
@@ -4684,9 +4738,8 @@ async fn drive_runs(
         compaction_session: Some(Arc::default()),
         compaction_changes: false,
         keep_warm: new_warmer(),
-        account_reports: reports().map(|reports| {
-            Arc::new(NewReports(Arc::clone(&reports.new))) as Arc<dyn AccountReports>
-        }),
+        account_reports: reports()
+            .map(|reports| Arc::new(NewReports(reports.log())) as Arc<dyn AccountReports>),
         max_same_account_wait: account().map_or_else(Default::default, |script| script.wait),
         auth_selection: account_selection(),
         step_progress: None,
@@ -5361,7 +5414,7 @@ async fn new_with_actions(
         harness: "differential".into(),
         session: "s1".into(),
     };
-    let mut session = Session::create(
+    let mut session = chat_start::create(
         &backend,
         SessionAddr("0123456789abcdef".into()),
         triple,
@@ -5418,9 +5471,8 @@ async fn new_with_actions(
         compaction_session: None,
         compaction_changes: false,
         keep_warm: new_warmer(),
-        account_reports: reports().map(|reports| {
-            Arc::new(NewReports(Arc::clone(&reports.new))) as Arc<dyn AccountReports>
-        }),
+        account_reports: reports()
+            .map(|reports| Arc::new(NewReports(reports.log())) as Arc<dyn AccountReports>),
         max_same_account_wait: account().map_or_else(Default::default, |script| script.wait),
         auth_selection: account_selection(),
         step_progress: None,
@@ -5998,7 +6050,7 @@ async fn compare_auth_pause_in_once(
         harness: "differential".into(),
         session: "s1".into(),
     };
-    let mut session = Session::create(
+    let mut session = chat_start::create(
         &backend,
         SessionAddr("0123456789abcdef".into()),
         triple,
@@ -6040,9 +6092,8 @@ async fn compare_auth_pause_in_once(
         compaction_session: None,
         compaction_changes: false,
         keep_warm: new_warmer(),
-        account_reports: reports().map(|reports| {
-            Arc::new(NewReports(Arc::clone(&reports.new))) as Arc<dyn AccountReports>
-        }),
+        account_reports: reports()
+            .map(|reports| Arc::new(NewReports(reports.log())) as Arc<dyn AccountReports>),
         max_same_account_wait: account().map_or_else(Default::default, |script| script.wait),
         auth_selection: account_selection(),
         step_progress: None,
@@ -9693,6 +9744,7 @@ async fn compare_warmed<F: std::future::Future<Output = ()>>(expect: Option<usiz
     let pair = Arc::new(WarmPair::default());
     WARM.scope(Some(Arc::clone(&pair)), compare).await;
     let new = pair.new.log.lock().unwrap().clone();
+    later_alike(&new, &pair.later.log.lock().unwrap());
     broca_test_support::pin!("warms", new);
     assert!(!new.is_empty(), "the new loop sent no warm");
     if let Some(expect) = expect {
@@ -11052,7 +11104,7 @@ fn enrollment_key() -> DeploymentKey {
 }
 
 async fn enrollment_session(backend: &MemoryBackend) -> Session<&MemoryBackend> {
-    Session::create(
+    chat_start::create(
         backend,
         enrollment_addr(),
         enrollment_triple(),
@@ -11364,7 +11416,10 @@ async fn an_enrolled_session_serves_and_renders_its_history_on_the_contract() {
             assert!(session.operations.on_contract());
             assert_eq!(enrolled.run_id, "r4");
             assert_eq!(enrolled.through_ordinal, through);
-            assert!(enrolled.tag_floor > 0, "the tagging run showed numbers");
+            assert!(
+                enrolled.tag_floor > chat_start::current().tag_before,
+                "the tagging run showed numbers"
+            );
             assert!(enrolled.tag_high > enrolled.tag_floor);
 
             // Setup first, with nothing applied. The newest request before the move was outside
@@ -11404,15 +11459,17 @@ async fn an_enrolled_session_serves_and_renders_its_history_on_the_contract() {
                 .filter(|entry| broca_core::compaction_v2::systems::is_global(&entry.message))
                 .map(|entry| entry.ordinal)
                 .collect();
-            assert_eq!(globals, vec![1], "the first run's system text");
+            let start = chat_start::current();
+            assert_eq!(globals, vec![start.first], "the first run's system text");
             assert!(globals.iter().all(|ordinal| *ordinal <= through));
             let served_stored = session.compaction_entries(1, usize::MAX).await.unwrap();
             let served_ordinals: Vec<u64> =
                 served_stored.iter().map(|entry| entry.ordinal).collect();
-            let expected_ordinals: Vec<u64> = (1..=raw.len() as u64).collect();
+            let expected_ordinals: Vec<u64> =
+                (start.first..start.first + raw.len() as u64).collect();
             assert_eq!(served_ordinals, expected_ordinals);
             for global in &globals {
-                let served = &served_stored[*global as usize - 1];
+                let served = &served_stored[(*global - start.first) as usize];
                 assert!(served.message.content.is_empty(), "{served:?}");
             }
             // The projection's numbering, from the floor, a tool-results message taking none.
@@ -11475,7 +11532,14 @@ async fn an_enrolled_session_serves_and_renders_its_history_on_the_contract() {
                 gaps.len() > 1,
                 "the JSON result splits the numberings: {r2:?}"
             );
-            assert!(raw_r2.iter().all(|(stored, _)| *stored == 0), "{raw_r2:?}");
+            // Before a session is on the contract it stores no such number, unless it continues a
+            // chat: then it stores the highest one so far with every message.
+            assert!(
+                raw_r2
+                    .iter()
+                    .all(|(stored, _)| (*stored > start.tag_before) == (start.tag_before > 0)),
+                "{raw_r2:?}"
+            );
 
             // The request: the plan's system text above the conversation, and no earlier global
             // system message.
@@ -11555,7 +11619,10 @@ async fn a_cut_and_a_view_on_the_enrolling_run_seal_through_the_enrollment_and_r
             let big_call = session.conversation.placed + 2;
             let spy = CompactionSpy::new(&CompactionScript {
                 context_limit: 1_200,
-                rides: vec![Ride::CutAndTrim(cut, big_call)],
+                rides: vec![Ride::CutAndTrim(
+                    chat_start::ordinal(cut),
+                    chat_start::ordinal(big_call),
+                )],
             });
             spy.read_session(&session).await;
             let mut enrolling = enrolling_run(vec![
@@ -11573,7 +11640,7 @@ async fn a_cut_and_a_view_on_the_enrolling_run_seal_through_the_enrollment_and_r
             let enrolled = session.operations.enrolled.clone().unwrap();
             assert!(session.operations.view_applied.is_some());
             assert!(
-                session.conversation.window_start() > 1,
+                session.conversation.window_start() > chat_start::current().first,
                 "the cut sealed history: {:?}",
                 spy.calls()
             );
@@ -11657,7 +11724,7 @@ async fn a_cut_and_a_view_on_the_enrolling_run_seal_through_the_enrollment_and_r
 async fn a_crash_at_any_point_of_the_enrolling_run_enrolls_once_and_never_renumbers() {
     in_each_cipher(|| async {
         // The run's future is large; kept on the heap, a test thread's stack holds it.
-        Box::pin(crash_at_any_point_of_the_enrolling_run()).await;
+        chat_start::at_each_start(|| Box::pin(crash_at_any_point_of_the_enrolling_run())).await;
     })
     .await;
 }
@@ -13456,6 +13523,8 @@ async fn a_repeated_id_beside_a_held_call_waits_for_the_held_result() {
     assert_eq!(end, RunFinishReason::Completed);
 }
 
+#[path = "differential/saved_held_results.rs"]
+mod saved_held_results;
 #[path = "differential/tool_routes_holds.rs"]
 mod tool_routes_holds;
 

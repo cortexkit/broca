@@ -330,6 +330,14 @@ async fn imported_session(
 async fn the_image_index_takes_in_an_import_with_or_without_images() {
     for images in [true, false] {
         let (session, backend, next) = imported_session(&export(images)).await;
+        let parts = broca_session_loop::parts::MemoryParts::default();
+        let messages = crate::store_export::tests::check(&session, &parts).await;
+        let media = messages
+            .unwrap()
+            .iter()
+            .map(|m| m.media.len())
+            .sum::<usize>();
+        assert_eq!(media > 0, images);
         let history = session.media_history(next - 1).await.unwrap();
         let index = crate::store_media::SessionIndex::from_history(
             &session,

@@ -56,7 +56,7 @@ fn image_profile() -> broca_provider::media_profile::MediaProfile {
 }
 
 /// The frozen render config of a model that takes images, as its provider freezes it.
-fn image_render_config() -> Value {
+pub(crate) fn image_render_config() -> Value {
     let mut config = broca_provider::families::frozen_config_for_family(
         broca_provider::spec::WireFamilyId::AnthropicMessages,
         "m",
@@ -141,7 +141,7 @@ pub(crate) struct Store {
 impl Store {
     pub(crate) async fn new() -> Self {
         let backend: &'static MemoryBackend = Box::leak(Box::default());
-        let session = Session::create(backend, addr(), triple(), &deployment(), false)
+        let session = crate::chat_start::create(backend, addr(), triple(), &deployment(), false)
             .await
             .unwrap();
         Self::over(backend, session).await
@@ -242,7 +242,8 @@ impl Store {
                 let n = (0..10_000)
                     .find(|n| reference(*n).sha256 == capture.reference.sha256)
                     .expect("a test image");
-                (n, capture.ordinal, capture.person)
+                let position = capture.ordinal.map(crate::chat_start::ordinal);
+                (n, position, capture.person)
             })
             .collect()
     }
@@ -300,6 +301,13 @@ fn shows(body: &str, n: u32) -> bool {
 /// write handed over: no record is read back, so a write costs the same however long the log.
 #[tokio::test]
 async fn a_runs_writes_reach_the_index_before_it_hears_and_read_no_log() {
+    crate::chat_start::at_each_start(
+        a_runs_writes_reach_the_index_before_it_hears_and_read_no_log_at,
+    )
+    .await;
+}
+
+async fn a_runs_writes_reach_the_index_before_it_hears_and_read_no_log_at() {
     let mut store = Store::new().await;
     for n in 0..20 {
         store
@@ -327,7 +335,7 @@ async fn a_held_batch_stores_both_an_input_photo_and_a_terminal_watermark() {
     for cipher in Cipher::ALL {
         let backend: &'static MemoryBackend = Box::leak(Box::default());
         let key = deployment().creating(cipher);
-        let session = Session::create(backend, addr(), triple(), &key, false)
+        let session = crate::chat_start::create(backend, addr(), triple(), &key, false)
             .await
             .unwrap();
         let mut store = Store::over(backend, session).await;
@@ -453,6 +461,10 @@ async fn five_hundred_images_save_an_index_under_500_kb() {
 /// records after it handed over: the index reads no record, and holds what it held at the close.
 #[tokio::test]
 async fn an_open_of_a_sealed_session_reads_no_record_twice() {
+    crate::chat_start::at_each_start(an_open_of_a_sealed_session_reads_no_record_twice_at).await;
+}
+
+async fn an_open_of_a_sealed_session_reads_no_record_twice_at() {
     let mut store = Store::new().await;
     store.run("r1", photo("look", 1), Some(1)).await;
     store.seal().await;
@@ -698,6 +710,11 @@ async fn an_index_as_of_a_record_is_the_one_held_then() {
 /// renders the images before that message only.
 #[tokio::test]
 async fn an_undo_removes_the_images_from_the_message_it_returns_to() {
+    crate::chat_start::at_each_start(an_undo_removes_the_images_from_the_message_it_returns_to_at)
+        .await;
+}
+
+async fn an_undo_removes_the_images_from_the_message_it_returns_to_at() {
     let mut store = Store::new().await;
     store.run("r1", photo("look", 1), Some(1)).await;
     let second = store.run("r2", photo("and this", 2), Some(2)).await;
@@ -731,6 +748,10 @@ async fn an_undo_removes_the_images_from_the_message_it_returns_to() {
 /// next request renders the images the session kept.
 #[tokio::test]
 async fn a_recovery_cut_removes_the_images_it_may_have_lost() {
+    crate::chat_start::at_each_start(a_recovery_cut_removes_the_images_it_may_have_lost_at).await;
+}
+
+async fn a_recovery_cut_removes_the_images_it_may_have_lost_at() {
     let mut store = Store::new().await;
     store.run("r1", photo("look", 1), Some(1)).await;
     let mid = store.session.message_id(2);
@@ -966,6 +987,7 @@ pub(crate) fn facts(ordinal: u64, mid: String) -> Record {
         reasoning_summaries: Vec::new(),
         rich_ui: None,
         reply_method: None,
+        imported_display: None,
         notices: Vec::new(),
         runner_tag_base: None,
         legacy_view_seq: None,

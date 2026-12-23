@@ -51,6 +51,9 @@ pub enum FoldError {
     RepetitionCheckpoint(String),
     /// Entry facts for an ordinal the conversation hasn't placed or reserved.
     FactsWithoutEntry(u64),
+    /// Entry facts carry imported display metadata, in a session that isn't an archive or on a
+    /// row a run wrote.
+    UnsupportedImportedDisplay,
     /// A seal would keep more runs past the window than their declared cap.
     Bound(&'static str),
     /// Delivered text would join a result whose content isn't held in memory: it must be read
@@ -92,7 +95,21 @@ crate::message! {
         /// comes before it in the same turn. Skippable: a reader that drops it, or a state
         /// written without it, leaves no block out, as before the field existed.
         4 rep fallback_reasoning: u32,
+    } => validate_entry_state
+}
+
+fn validate_entry_state(entry: &EntryState) -> Result<(), crate::codec::DecodeError> {
+    if entry
+        .facts
+        .as_ref()
+        .is_some_and(|facts| facts.imported_display.is_some())
+    {
+        return Err(crate::codec::DecodeError::new(
+            "EntryState",
+            crate::codec::DecodeErrorKind::BadValue("imported_display is not supported"),
+        ));
     }
+    Ok(())
 }
 
 crate::message! {
@@ -113,6 +130,19 @@ crate::message! {
         /// The first model answer's ordinal, derived from an Assistant record rather than input.
         /// Optional so older checkpoints remain readable and older readers may ignore it.
         6 opt first_model_answer: u64,
+    }
+}
+
+crate::message! {
+    /// How far the part numbers of an archive's messages have come, in both numberings (see
+    /// `session::import::numbers`): what the next imported row has to stay above.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct HighMarks {
+        /// The highest number given so far, in the numbering `EntryFacts::tag_base` checkpoints.
+        1 req number: u64,
+        /// The lowest checkpoint of the runner's own numbering the next row may have: the last
+        /// row's that has one, or a higher number that a row lists. 0 while no row has either.
+        2 req runner: u64,
     }
 }
 
@@ -276,6 +306,17 @@ state! {
             reset: "never",
             bound: Bound::Fixed,
         },
+        /// In a session created at a chosen message number, and only there: how far the part
+        /// numbers have come by the end of the newest message. The next import continues from
+        /// here. Finding it in the messages instead would mean reading back through sealed
+        /// history to the last one with a checkpoint of the runner's, and through all of it when
+        /// there is none. A reader that dropped it would write a state no import can be checked
+        /// from, so it is must-understand.
+        19 opt pub [must] high_marks: HighMarks => {
+            owner: "import",
+            reset: "never",
+            bound: Bound::Fixed,
+        },
     }
     runtime {
         /// Which placed window messages changed after they were placed, for a reader that keeps
@@ -301,6 +342,49 @@ state! {
             reset: "a run starts or ends, or a cut",
             bound: Bound::Capped(broca_protocol::tool_repetition::WINDOW_CAP),
         },
+        /// What the fold knows of its session (see [`SessionFacts`]).
+        pub session: SessionFacts => {
+            owner: "session",
+            reset: "a read from storage",
+            bound: Bound::Fixed,
+        },
+    }
+}
+
+/// What a fold has to know of its session before the first record it folds, and no checkpoint
+/// stores: the head and the checkpoint decide it together. The session store sets every member
+/// at once (`session::stored::session_facts`), and a fold nobody told anything is of a session
+/// that is no archive and starts its chat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionFacts {
+    /// Whether the session is an archive: created at a chosen message number, or holding an
+    /// import whose end was sealed (see `Session::seal_import_end`). An archive keeps the
+    /// highest part number of every message in `Operations::tag_high_water`, folded from
+    /// each message's facts, because a chat goes on after messages whose numbers no window
+    /// and no compaction marker holds.
+    pub archive: bool,
+    /// Whether imported rows may carry `EntryFacts::imported_display`, as the session's head
+    /// says (`Head::takes_imported_displays`). False for a session that only sealed an import's
+    /// end, which is an archive too.
+    pub(crate) imported_displays: bool,
+    /// How many messages the chat has before the session's first one, which other sessions hold
+    /// (see `Head::start`). `placed` counts them too: it is the newest message's number.
+    pub messages_before: u64,
+}
+
+impl SessionFacts {
+    /// A session that is no archive, whose first message has number `first_ordinal`.
+    pub fn from_message(first_ordinal: u64) -> Self {
+        Self {
+            messages_before: first_ordinal - 1,
+            ..Self::default()
+        }
+    }
+}
+
+impl crate::held::HeldBytes for SessionFacts {
+    fn heap_bytes(&self) -> usize {
+        0
     }
 }
 
@@ -589,9 +673,11 @@ impl Conversation {
             joined_through: None,
             persistent_notes: Vec::new(),
             latest_deadline: None,
+            high_marks: None,
             changes: WindowChanges::default(),
             open_sources: OpenSources::default(),
             tool_repetition: ToolRepetitionState::default(),
+            session: SessionFacts::default(),
         }
     }
 
@@ -646,9 +732,11 @@ impl Conversation {
             joined_through: self.joined_through,
             persistent_notes: Vec::new(),
             latest_deadline: self.latest_deadline.clone(),
+            high_marks: self.high_marks,
             changes: WindowChanges::default(),
             open_sources: self.open_sources.clone(),
             tool_repetition: ToolRepetitionState::default(),
+            session: self.session,
         }
     }
 
@@ -747,6 +835,21 @@ impl Conversation {
         let turn = self.open.as_ref()?;
         let entry = self.open_entry.as_ref()?;
         Some((self.placed + 1, &turn.assistant, entry))
+    }
+
+    /// The conversation a session of `session`'s kind starts from, before its first message: the
+    /// next message placed takes the session's first number.
+    pub fn starting(appends_in_conversation: bool, session: SessionFacts) -> Self {
+        let mut conversation = Self::new(appends_in_conversation);
+        conversation.placed = session.messages_before;
+        conversation.session = session;
+        conversation
+    }
+
+    /// The number of the session's first message in the chat: 1 unless the session continues one.
+    /// The session placed `placed + 1 - first_ordinal()` messages.
+    pub fn first_ordinal(&self) -> u64 {
+        self.session.messages_before + 1
     }
 
     /// The ordinal of the window's first message, or the next ordinal when the window is empty.
@@ -1103,6 +1206,11 @@ impl Conversation {
                 }
             }
             Record::EntryFacts(facts) => {
+                if facts.imported_display.is_some()
+                    && (!self.session.imported_displays || facts.native || facts.run_id.is_some())
+                {
+                    return Err(FoldError::UnsupportedImportedDisplay);
+                }
                 let start = self.window_start();
                 if self.open.is_some() && facts.ordinal == self.placed + 1 {
                     self.open_entry
@@ -1116,6 +1224,9 @@ impl Conversation {
                 }
                 // Facts for a message below the window have nothing to attach to here, as the
                 // message itself isn't held: a fold that keeps only counts drops both.
+                if let Some(marks) = self.high_marks {
+                    self.high_marks = Some(crate::placement::marks_after(self, marks, facts));
+                }
             }
             Record::TurnFacts(turn) => {
                 let start = self.window_start();
@@ -1234,6 +1345,7 @@ impl Conversation {
         };
         let mut scratch = Conversation::new(self.appends_in_conversation);
         scratch.joined_through = self.joined_through;
+        scratch.session = self.session;
         scratch.placed = first - 1;
         for record in records {
             scratch.apply(record).map_err(ReadBackError::Fold)?;

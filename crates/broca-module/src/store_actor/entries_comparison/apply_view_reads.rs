@@ -28,6 +28,8 @@ mod handed_over;
 mod long_chat;
 #[path = "apply_view_reads/on_disk.rs"]
 mod on_disk;
+#[path = "apply_view_reads/prepared.rs"]
+mod prepared;
 #[path = "apply_view_reads/rebuilt.rs"]
 mod rebuilt;
 #[path = "apply_view_reads/restarted.rs"]
@@ -112,6 +114,7 @@ async fn history(
                 reasoning_summaries: Vec::new(),
                 rich_ui: None,
                 reply_method: None,
+                imported_display: None,
                 runner_tag_base: None,
                 legacy_view_seq: None,
                 notices: Vec::new(),

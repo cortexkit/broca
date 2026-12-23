@@ -54,10 +54,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some(run) = operations.run.as_ref().filter(|run| run.finished.is_none()) else {
             return;
         };
-        if matches!(
-            run.resolution(),
-            Resolution::Paused(_) | Resolution::ProviderHeld(_)
-        ) {
+        if super::held::has_saved_held_result(run)
+            || matches!(
+                run.resolution(),
+                Resolution::Paused(_) | Resolution::ProviderHeld(_)
+            )
+        {
             return;
         }
         let start = match self.recovery_start(run) {

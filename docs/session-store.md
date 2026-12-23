@@ -102,6 +102,13 @@ both and writes neither. It does save the trust id with the model catalog
 in the ordinary optional field `undelivered`, so `session.head` and `session.read` still name that
 run after a seal.
 
+A session frozen for a move to another harness takes `record-fields/v17`: the ledger records
+`HarnessFrozen` (kind 111), `HarnessThawed` (112) and `HarnessHeldResult` (113, a late tool result
+saved while its call can't go on), and the fields that carry the freeze and the saved result into
+a sealed checkpoint. An older build would admit messages or resume a paused run. This build honours
+a freeze, but never writes a freeze or a thaw. Under a freeze it saves late results, and before the
+first one it raises `record-fields/v17` in the state root and in the session head.
+
 The floor names a build raises regardless of which records a session holds are
 `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a subset of the names it knows.
 This build lists `record-fields/v1` through `record-fields/v4`, `record-fields/v7` and
@@ -222,6 +229,33 @@ from its input.
   continuing a run, exporting billing or restoring a cache warming timer. Retention and startup
   can also retire a registration when an expiry marker proves deletion by a storage policy or
   release and no storage root has a live head for the session.
+
+## Chats in more than one session
+
+A chat can go on in another session, or in another harness, without its older messages being
+copied. The new session's head lists the chat's earlier parts, each a reference to sealed messages
+in the store that holds them, and its own messages start at the number after them.
+
+- **Left sessions.** The session the chat ran in is then left for good. The mark
+  `session-store-moves/fences/<address>.left` beside the store's roots says so, and not one byte
+  of the session changes afterwards: nothing opens it to write, at start, on a timer or for a
+  request, and retention gives it no deadline. It still answers what became of its messages and
+  runs; everything else is refused `session_left`. A send that was still queued is answered as
+  `not_delivered` with the reason `session_moved`. That is computed from the mark, because the log
+  still says that the send waits. A frozen session that was released, as after a move by a whole
+  copy, answers the same. A mark this build can't read refuses the session as well. Marks aren't backed up: a session restored without one is still frozen by its
+  move, so it runs nothing, and leaving it again marks it again.
+- **Who needs a part.** `part-names/<address of the part's session>/<address of the session that
+  needs it>` is an empty file, written before the session that needs the part exists. A part is
+  deleted only when none of these sessions has a head any more. The folder is only an index of the
+  heads, and its existence says that it is complete. When it is missing, as after a restore from a
+  backup, broca reads the durable sessions' heads once after it starts and creates it. While a head
+  can't be read the folder isn't created, and no part is released. Sessions whose files came back
+  into a root that has the folder are added to it by `session.restore_from_backup`, before it
+  repairs anything.
+- **What isn't carried yet.** A session with earlier parts, or one that was left, is refused
+  `sealed_history_not_carried` by moves to another computer, archives and restores, because the
+  copy would lose the older messages.
 
 ## Tests that hold these rules
 

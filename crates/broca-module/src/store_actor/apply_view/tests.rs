@@ -1,4 +1,5 @@
 use super::*;
+use crate::chat_start::asked_ordinal;
 use crate::store_actor::tests::{bind, deployment, executor, triple, ADDR};
 use broca_protocol::{
     content::{
@@ -88,7 +89,7 @@ async fn fixture_on<B: SessionBackend + Send + Sync + 'static>(
     window_start: u64,
     generated_under: Option<&ProviderView>,
 ) -> StoreActor<B> {
-    let mut session = Session::create(
+    let mut session = crate::chat_start::create(
         backend,
         SessionAddr(ADDR.into()),
         triple(),
@@ -138,7 +139,10 @@ async fn fixture_on<B: SessionBackend + Send + Sync + 'static>(
         }
     }
     session.seal(seal_at, 1).await.unwrap();
-    assert_eq!(session.conversation.window_start(), window_start);
+    assert_eq!(
+        session.conversation.window_start(),
+        asked_ordinal(window_start)
+    );
     StoreActor::new(
         bind(),
         session,
@@ -238,6 +242,11 @@ async fn compare(
 
 #[tokio::test]
 async fn cut_summary_keeps_the_unnamed_final_turn_and_running_calls() {
+    crate::chat_start::at_each_start(cut_summary_keeps_the_unnamed_final_turn_and_running_calls_at)
+        .await;
+}
+
+async fn cut_summary_keeps_the_unnamed_final_turn_and_running_calls_at() {
     let mut empty_tail = vec![text(Role::User, "last visible entry")];
     empty_tail.extend((1..32).map(|_| text(Role::User, "")));
     let mut split = vec![text(Role::User, "input")];
@@ -266,10 +275,10 @@ async fn cut_summary_keeps_the_unnamed_final_turn_and_running_calls() {
         assert_eq!(code.0, expected);
         if expected == "rule" {
             assert_eq!(code.1.as_deref(), Some("final_turn_removed"));
-            assert!(warm.iter().any(|entry| entry.ordinal == 1));
+            assert!(warm.iter().any(|entry| entry.ordinal == asked_ordinal(1)));
         } else {
-            assert!(warm.iter().any(|entry| entry.ordinal == 2));
-            assert!(warm.iter().any(|entry| entry.ordinal == 5));
+            assert!(warm.iter().any(|entry| entry.ordinal == asked_ordinal(2)));
+            assert!(warm.iter().any(|entry| entry.ordinal == asked_ordinal(5)));
             let view = ProviderView::seal(1, vec![drop(1, &full[1], None), cut(1, &full[15])]);
             let (_, answer) = compare(&mut actor, &full, None, &view, None).await;
             assert_eq!(refusal_code(&answer).unwrap().0, "running_tool");
@@ -279,6 +288,13 @@ async fn cut_summary_keeps_the_unnamed_final_turn_and_running_calls() {
 
 #[tokio::test]
 async fn cut_summary_reads_signed_floor_and_strip_anchor_by_identity() {
+    crate::chat_start::at_each_start(
+        cut_summary_reads_signed_floor_and_strip_anchor_by_identity_at,
+    )
+    .await;
+}
+
+async fn cut_summary_reads_signed_floor_and_strip_anchor_by_identity_at() {
     let mut messages = vec![text(Role::User, "visible"); 32];
     // The seal prunes signatures on text reasoning. Encrypted reasoning retains its seal
     // after pruning, so the floor still affects how its explicit part drop is classified.
@@ -300,7 +316,8 @@ async fn cut_summary_reads_signed_floor_and_strip_anchor_by_identity() {
         refusal_code(&without_floor).unwrap().1.as_deref(),
         Some("signed_part_invalid")
     );
-    let (selected, with_floor) = compare(&mut actor, &full, Some(&previous), &view, Some(3)).await;
+    let floor = Some(asked_ordinal(3));
+    let (selected, with_floor) = compare(&mut actor, &full, Some(&previous), &view, floor).await;
     assert!(with_floor.is_ok());
     assert!(selected.iter().any(|entry| entry.mid == full[2].mid));
 
@@ -322,6 +339,13 @@ async fn cut_summary_reads_signed_floor_and_strip_anchor_by_identity() {
 
 #[tokio::test]
 async fn cut_summary_matches_full_checks_across_generated_sessions_and_views() {
+    crate::chat_start::at_each_start(
+        cut_summary_matches_full_checks_across_generated_sessions_and_views_at,
+    )
+    .await;
+}
+
+async fn cut_summary_matches_full_checks_across_generated_sessions_and_views_at() {
     for seed in 0..12usize {
         let mut messages: Vec<_> = (0..40)
             .map(|i| match (i * 13 + seed * 7) % 17 {
@@ -346,7 +370,7 @@ async fn cut_summary_matches_full_checks_across_generated_sessions_and_views() {
                 let prior_before = cached_summary(&actor).unwrap().before;
                 actor
                     .session
-                    .seal_at_entry(25, &Carry::default(), 2)
+                    .seal_at_entry(asked_ordinal(25), &Carry::default(), 2)
                     .await
                     .unwrap()
                     .unwrap();
@@ -380,7 +404,7 @@ async fn cut_summary_matches_full_checks_across_generated_sessions_and_views() {
                 strip.then(|| full[(at + seed) % full.len()].mid.clone()),
                 strip.then(|| "strip".into()),
             );
-            let floor = ((at + seed) % 3 == 0).then_some((at / 2 + 1) as u64);
+            let floor = ((at + seed) % 3 == 0).then_some(asked_ordinal((at / 2 + 1) as u64));
             let _ = compare(&mut actor, &full, None, &view, floor).await;
         }
     }
@@ -388,6 +412,10 @@ async fn cut_summary_matches_full_checks_across_generated_sessions_and_views() {
 
 #[tokio::test]
 async fn cut_summary_overflow_keeps_the_full_check() {
+    crate::chat_start::at_each_start(cut_summary_overflow_keeps_the_full_check_at).await;
+}
+
+async fn cut_summary_overflow_keeps_the_full_check_at() {
     let mut messages = (0..65)
         .flat_map(|_| {
             [
@@ -460,7 +488,7 @@ async fn a_summary_built_beside_the_actor_is_the_actors_own() {
             overlay: actor.session.enrollment().await.unwrap(),
         };
         for from in [1, before / 2, before - 1] {
-            let mut start = SealedSummary::new(History::of(&actor.session));
+            let mut start = SealedSummary::new(History::of(&actor.session), 1);
             start.before = from.max(1);
             let mut own = start.clone();
             actor.extend_summary(&mut own, before).await.unwrap();
@@ -483,9 +511,9 @@ async fn a_build_overtaken_or_failed_is_not_used() {
     let mut actor = fixture(messages, 30, None).await;
     let address = actor.session.address().clone();
     let mut other = History::of(&actor.session);
-    let current = SealedSummary::new(other.clone());
+    let current = SealedSummary::new(other.clone(), 1);
     other.replaced();
-    actor.take_summary(Ok(Ok(SealedSummary::new(other))));
+    actor.take_summary(Ok(Ok(SealedSummary::new(other, 1))));
     assert!(!actor.sealed_view_summaries.contains(&address));
     assert!(!actor.summary_failed);
     actor.take_summary(Ok(Ok(current)));
@@ -504,6 +532,13 @@ fn cached_summary(actor: &StoreActor<MemoryBackend>) -> Option<Arc<SealedSummary
 
 #[tokio::test]
 async fn cut_summary_rebuilds_after_revert_and_does_not_reuse_an_old_id() {
+    crate::chat_start::at_each_start(
+        cut_summary_rebuilds_after_revert_and_does_not_reuse_an_old_id_at,
+    )
+    .await;
+}
+
+async fn cut_summary_rebuilds_after_revert_and_does_not_reuse_an_old_id_at() {
     use broca_session_store::record::RunStart;
 
     let summaries = Arc::new(SealedSummaryCache::default());
@@ -518,7 +553,7 @@ async fn cut_summary_rebuilds_after_revert_and_does_not_reuse_an_old_id() {
     assert!(summaries.contains(actor.session.address()));
     let history_version = actor.session.operations.history_version;
 
-    let ordinal = 12;
+    let ordinal = asked_ordinal(12);
     let mut replacement = input(text(Role::User, "replacement"));
     if let Record::Input(input) = &mut replacement {
         input.run_id = "resend".into();
@@ -594,12 +629,44 @@ async fn cut_summary_rebuilds_after_revert_and_does_not_reuse_an_old_id() {
     );
     assert!(summaries.contains(actor.session.address()));
 
-    let view = ProviderView::seal(
-        1,
-        vec![cut(1, &full[7]), drop(1, &full[ordinal as usize - 1], None)],
-    );
+    let view = ProviderView::seal(1, vec![cut(1, &full[7]), drop(1, &full[11], None)]);
     let (_, answer) = compare(&mut actor, &repl, None, &view, None).await;
     assert_eq!(refusal_code(&answer).unwrap().0, "unknown_message");
+}
+
+/// The check of a cut costs a short chat the same wherever it begins. With nothing sealed it reads
+/// the entries whole, once. With little sealed the actor reads the sealed ones itself. Only when
+/// they are many does it have a background task read them, so that it can answer meanwhile.
+#[tokio::test]
+async fn a_short_chat_costs_a_check_the_same_wherever_it_begins() {
+    crate::chat_start::at_each_start(a_short_chat_costs_a_check_the_same_wherever_it_begins_at)
+        .await;
+}
+
+async fn a_short_chat_costs_a_check_the_same_wherever_it_begins_at() {
+    for (window_start, whole_reads) in [(1, 1), (30, 0)] {
+        let backend: &'static MemoryBackend = Box::leak(Box::default());
+        let messages = vec![text(Role::User, "visible"); 40];
+        let mut actor = fixture_on(backend, messages, window_start, None)
+            .await
+            .with_readers(Arc::new(move || backend));
+        let full = crate::store_entries::all_entries(&actor.session)
+            .await
+            .unwrap();
+        let view = ProviderView::seal(1, vec![cut(1, &full[5])]);
+        let command = ApplyViewCommand {
+            view: serde_json::value::to_raw_value(&view).unwrap(),
+            caller: None,
+        };
+        assert!(!actor.starts_summary_build(&command).await);
+        crate::store_entries::WHOLE_READS.with(|count| count.set(0));
+        actor.entries_to_check(&view).await.unwrap();
+        assert_eq!(
+            crate::store_entries::WHOLE_READS.with(|count| count.get()),
+            whole_reads,
+            "the window starts at the chat's message {window_start}"
+        );
+    }
 }
 
 #[path = "summary_files_tests.rs"]

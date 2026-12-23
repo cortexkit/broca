@@ -6,12 +6,12 @@ use crate::fold::operations::{Operations, Pending, PendingInput, Plan};
 use crate::head::Head;
 use crate::record::{self, PartKind, Record};
 use broca_records::floor::{
-    CATALOG_TRUST_FEATURE as V16, CHAT_ARRIVAL_ORDER_FEATURE as V10, KNOWN_FEATURES,
-    LOGICAL_SERVICE_TIER_FEATURE as V15, PERSISTENT_REASONING_FEATURE as V8,
+    CATALOG_TRUST_FEATURE as V16, CHAT_ARRIVAL_ORDER_FEATURE as V10, HARNESS_FREEZE_FEATURE as V17,
+    KNOWN_FEATURES, LOGICAL_SERVICE_TIER_FEATURE as V15, PERSISTENT_REASONING_FEATURE as V8,
     RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3,
     RECORD_FIELDS_FEATURE_V4 as V4, RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6,
     RECORD_FIELDS_FEATURE_V7 as V7, ROUTED_CONTEXT_WINDOW_FEATURE as V11,
-    ROUTING_ADMISSION_FEATURE as V13, SESSION_ADOPTED_FEATURE as V14,
+    ROUTING_ADMISSION_FEATURE as V13, SEALED_IMPORT_FEATURE, SESSION_ADOPTED_FEATURE as V14,
     STOPPED_STEP_USAGE_FEATURE as V9, TOOL_REMOVALS_FEATURE as V12, TOOL_ROUTES_FEATURE,
     WRITTEN_RECORD_FIELDS_FEATURES,
 };
@@ -43,7 +43,11 @@ const MESSAGES: &[MessageCoverage] = &[
     message::<record::ResultAppend>(&[(6, "send_id", V1), (7, "ride", V1)]),
     message::<record::RideEnvelope>(&[(5, "speaks_for", V1), (6, "named_speaker", V1)]),
     message::<record::RideNotice>(&[(6, "speaks_for", V1), (7, "named_speaker", V1)]),
-    message::<record::EntryFacts>(&[(24, "named_speaker", V1), (26, "kept_notice", V1)]),
+    message::<record::EntryFacts>(&[
+        (24, "named_speaker", V1),
+        (26, "kept_notice", V1),
+        (28, "imported_display", SEALED_IMPORT_FEATURE),
+    ]),
     message::<record::RunStart>(&[
         (28, "imported_ids", V1),
         (29, "message_marks", V1),
@@ -93,7 +97,11 @@ const MESSAGES: &[MessageCoverage] = &[
     message::<record::Retraction>(&[(3, "ended", V16)]),
     message::<record::StepRefused>(&[(9, "by_model", V1), (11, "credited", V3)]),
     message::<record::TranscriptReverted>(&[(6, "tag_high", V1)]),
-    message::<Head>(&[(19, "cipher", V1)]),
+    message::<Head>(&[
+        (19, "cipher", V1),
+        (20, "start", SEALED_IMPORT_FEATURE),
+        (21, "earlier", SEALED_IMPORT_FEATURE),
+    ]),
     message::<PendingInput>(&[
         (9, "media", V1),
         (10, "message_marks", V1),
@@ -109,13 +117,20 @@ const MESSAGES: &[MessageCoverage] = &[
         (27, "source_lineage", V1),
         (33, "retention_policy", V1),
         (34, "released_at_ms", V1),
+        (38, "harness_freeze", V17),
+        (39, "native_run", SEALED_IMPORT_FEATURE),
     ]),
     message::<Plan>(&[(13, "notes", V1)]),
     message::<crate::fold::operations::Run>(&[(36, "removals", V12)]),
-    message::<crate::fold::operations::Call>(&[(9, "wake_at_ms", V8), (10, "slept_from_ms", V8)]),
+    message::<crate::fold::operations::Call>(&[
+        (9, "wake_at_ms", V8),
+        (10, "slept_from_ms", V8),
+        (15, "saved_held_result", V17),
+    ]),
     message::<crate::fold::conversation::Conversation>(&[
         (17, "persistent_notes", V8),
         (18, "latest_deadline", V8),
+        (19, "high_marks", SEALED_IMPORT_FEATURE),
     ]),
 ];
 
@@ -179,6 +194,9 @@ const KINDS: &[FloorRow] = &[
     (108, "Retention", V1),
     (109, "PlanNotes", V1),
     (110, "SessionAdopted", V14),
+    (111, "HarnessFrozen", V17),
+    (112, "HarnessThawed", V17),
+    (113, "HarnessHeldResult", V17),
 ];
 
 // The existing tool-routes floor covers the routed plan variant, not the record kinds or setup
@@ -326,6 +344,20 @@ fn logical_service_tier_floor_is_reader_only() {
     assert_eq!(V15, "record-fields/v15");
     check_floor(V15);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V15));
+}
+
+#[test]
+fn sealed_import_floor_is_not_raised_on_open() {
+    assert_eq!(SEALED_IMPORT_FEATURE, "sealed-import/v1");
+    check_floor(SEALED_IMPORT_FEATURE);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&SEALED_IMPORT_FEATURE));
+}
+
+#[test]
+fn harness_freeze_floor_is_reader_only() {
+    assert_eq!(V17, "record-fields/v17");
+    check_floor(V17);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V17));
 }
 
 #[test]

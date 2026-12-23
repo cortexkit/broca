@@ -1,8 +1,9 @@
 //! The session store's deployment key: read from the vault when the module starts, kept in
 //! memory only, and used to open the session store's runtime.
 //!
-//! Each deployment key is a static vault record, `opaque:broca-deployment:<key-id>`. The
-//! operator grants `reserved:broca` an exact `read` on it. Its value is 32 random bytes written
+//! Each deployment key is a static vault record, `opaque:broca-deployment:<key-id>`. Setup, or the
+//! operator, grants `reserved:broca` an exact `read` on it, and broca's manifest declares a read of
+//! the category `llm-runner`, which covers further keys. Its value is 32 random bytes written
 //! as 64 lowercase hex characters. New encrypted data uses the lowest readable key in the
 //! scoped vault listing; existing sessions open under the key that wrapped them.
 //!
@@ -187,6 +188,7 @@ impl KeyLoader {
         }
         warn_no_key(KeyUnavailable::NoVault);
         recover_sessions(registry, None).await;
+        registry.complete_part_names().await;
     }
 }
 

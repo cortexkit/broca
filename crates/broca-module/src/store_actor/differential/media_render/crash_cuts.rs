@@ -507,7 +507,7 @@ async fn expected(dir: &Path, key: &BindIdentity, cipher: Cipher) -> Expected {
     match run.filter(|run| run.finished.is_none()) {
         Some(run) => {
             let resolution = run.resolution();
-            let mode = crate::store_actor::recovery_mode(run);
+            let mode = crate::store_actor::recovery_mode(run, false);
             let decision = format!(
                 "run {} after {} steps: {resolution:?}, recovered by {mode:?}{}",
                 run.run_id,

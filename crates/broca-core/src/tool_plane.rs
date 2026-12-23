@@ -146,6 +146,10 @@ pub trait ProviderHeldLifecycle: Send + Sync {
     /// Stop outstanding releases when the actor observes the run closing.
     fn close_held_releases(&self, _bind: &BindIdentity, _run_id: &str) {}
 
+    /// Stop outstanding releases of a call whose answer is already saved. This does not
+    /// report a synced tool terminal or settle any other call in the same batch.
+    fn close_call_release(&self, _module: &str, _call_key: &str) {}
+
     /// Stop every release of the session `bind`, which is leaving this process: shut down,
     /// expired, released or moved.
     fn close_session_releases(&self, _bind: &BindIdentity) {}

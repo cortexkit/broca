@@ -978,7 +978,11 @@ pub fn with_facts_and_messages(
         Record::CompactionEnrolled(enrolled) => Some(enrolled.tag_high),
         _ => None,
     });
-    let mut high = match (entries, enrolling) {
+    // An archive session holds messages that already have numbers, and a chat goes on in it with
+    // or without a compaction provider. A message without a base there would hide them all: a
+    // lookup selects the last message that starts below a number.
+    let numbered = entries || at.conversation.session.archive;
+    let mut high = match (numbered, enrolling) {
         (false, _) => 0,
         (true, Some(tag_high)) => tag_high.max(at.operations.tag_high_water),
         (true, None) => lifetime_tag_high(at.conversation, at.operations)?,
@@ -1281,7 +1285,7 @@ pub fn with_facts_and_messages(
                 // named as delivered that way.
                 let (delivery_mode, delivery_tool_call_id) = match (&record, &riding) {
                     (Record::ToolReply(_), Some(call)) => {
-                        (Some("tool_result".to_owned()), Some(call.0.clone()))
+                        (Some("tool_result".to_owned()), Some(call.0.as_str().into()))
                     }
                     (Record::Input(input), _)
                         if run_idle_start && input.placement == Placement::RunInput =>
@@ -1334,7 +1338,7 @@ pub fn with_facts_and_messages(
                     )
                 });
                 high = high
-                    .checked_add(if entries {
+                    .checked_add(if numbered {
                         message.map_or(0, numbered_parts)
                     } else {
                         0
@@ -2583,6 +2587,7 @@ mod lifetime_tag_high_tests {
                     reasoning_summaries: Vec::new(),
                     rich_ui: None,
                     reply_method: None,
+                    imported_display: None,
                     runner_tag_base: None,
                     legacy_view_seq: None,
                     notices: Vec::new(),

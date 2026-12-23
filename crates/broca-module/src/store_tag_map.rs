@@ -54,8 +54,9 @@ pub async fn page<B: SessionBackend>(
     parts: &dyn Parts,
     params: &TagMapParams,
 ) -> Result<TagMapResponse, ServeError> {
-    let len = crate::store_read::transcript_len(session);
-    let from = params.after_ordinal.unwrap_or(0).saturating_add(1);
+    let served = crate::chat_border::Served::of(session);
+    let after = params.after_ordinal.unwrap_or(0);
+    let from = crate::chat_border::page_start(after.saturating_add(1), served.first);
     let limit = usize::try_from(params.page_limit()).unwrap_or(usize::MAX);
     let contract = crate::store_entries::on_contract(session);
     let latest_renders = latest_run_renders(session, parts, contract).map_err(damaged)?;
@@ -87,7 +88,7 @@ pub async fn page<B: SessionBackend>(
         next_after_ordinal: entries
             .last()
             .map(|entry| entry.ordinal)
-            .filter(|last| *last < len),
+            .filter(|last| *last < served.newest),
     })
 }
 

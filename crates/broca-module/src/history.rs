@@ -2,19 +2,16 @@
 //! Broca's history is append-only and wholly numbered. Keep this adapter over the existing
 //! read helpers so a future history index can replace paging without changing the wire surface.
 
-use broca_protocol::content::{ContentBlock, MediaRef, Role, ToolOutput, ToolOutputPart};
+use broca_protocol::content::Role;
 use cortexkit_role_llm_runner::{
-    display::{
-        DisplayEntry, DisplayPart, DisplayRow, FilePart, Limits, OtherPart, TextPart, ToolCallPart,
-        ToolResultPart,
-    },
+    display::{DisplayEntry, DisplayPart, DisplayRow, Limits},
     history::{HistoryForm, HistoryMode, HistoryRequest},
-    read::descriptors::Reference,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
+    chat_border::page_start,
     registry::LineageKey,
     serve::{ServeError, ServeHandler, SessionReadMessage, SessionReadRequest},
 };
@@ -83,157 +80,44 @@ fn parse_cursor(token: &str) -> Result<Cursor, HistoryError> {
         })
 }
 
-fn media(media: &MediaRef) -> Reference {
-    Reference::MediaRef {
-        part: None,
-        kind: media.kind.as_str().into(),
-        mime: media.mime.clone(),
-        byte_size: media.byte_size,
-        sha256: media.sha256.clone(),
-        width: media.width.map(u64::from),
-        height: media.height.map(u64::from),
-    }
-}
-
-/// The pure projection for broca's canonical stored message schema. Part keys are the same
-/// stable part keys served by session.read, including unnumbered tool calls.
+/// The pure projection comes from the canonical message. This adapter overlays only the facts
+/// broca records beside it.
 pub fn project(entry: &SessionReadMessage, limits: Option<&Limits>) -> DisplayRow {
-    let exposed = broca_protocol::tags::exposed_message(&entry.message);
-    let mut call_index = 0;
-    let parts = exposed
-        .content
-        .iter()
-        .enumerate()
-        .map(|(index, block)| {
-            let key = entry
-                .part_keys
-                .as_ref()
-                .and_then(|keys| keys.get(index))
-                .cloned()
-                .unwrap_or_else(|| {
-                    broca_protocol::tags::part_key(entry.ordinal.saturating_sub(1), index)
-                });
-            match block {
-                ContentBlock::Text { text } | ContentBlock::TextWithState { text, .. } => {
-                    DisplayPart::Text(TextPart::new(key, text))
-                }
-                ContentBlock::Reasoning { text, .. } => {
-                    DisplayPart::Reasoning(TextPart::new(key, text))
-                }
-                // A Responses reasoning item shows its readable summary as reasoning, as
-                // llm-runner's shared projections do; without one it stays an opaque placeholder.
-                ContentBlock::RedactedReasoning { .. } => {
-                    match broca_protocol::display::reasoning_summary(block) {
-                        Some(summary) => DisplayPart::Reasoning(TextPart::new(key, summary)),
-                        None => DisplayPart::Other(OtherPart::new(key, "redacted_reasoning")),
-                    }
-                }
-                // Anthropic's server-side fallback handoff: shown as a typed placeholder so the
-                // part keys of the parts after it do not shift.
-                ContentBlock::ProviderFallback { .. } => {
-                    DisplayPart::Other(OtherPart::new(key, "provider_fallback"))
-                }
-                // A persistent-reasoning timing item, kept in place the same way.
-                ContentBlock::ProviderItem { .. } => {
-                    DisplayPart::Other(OtherPart::new(key, "provider_item"))
-                }
-                ContentBlock::Media(value) => DisplayPart::File(FilePart::media(key, media(value))),
-                ContentBlock::ToolCall(call) => {
-                    let position = call_index;
-                    call_index += 1;
-                    let mut part = ToolCallPart::new(
-                        key,
-                        &call.tool_call_id.0,
-                        &call.tool_name,
-                        &(call.input).parse(),
-                        limits,
-                    );
-                    if let Some(fact) = entry
-                        .tool_calls
-                        .get(position)
-                        .filter(|fact| fact.tool_call_id == call.tool_call_id.0)
-                    {
-                        part.call_key = fact.call_key.clone();
-                        part.call_carrier = fact.call_carrier.clone();
-                    }
-                    if let Some(time) = entry
-                        .tool_times
-                        .get(position)
-                        .filter(|time| time.tool_call_id == call.tool_call_id.0)
-                    {
-                        part.call_key = time.call_key.clone();
-                        part.call_carrier = time.call_carrier.clone();
-                        part.schema_pin = time.schema_pin.clone();
-                        part.started_at = time.started_at;
-                        part.finished_at = time.finished_at;
-                        part.unanswered = time.unanswered.clone();
-                        part.outcome.clone_from(&time.outcome);
-                        part.output_bytes = time.output_bytes;
-                    }
-                    DisplayPart::ToolCall(part)
-                }
-                ContentBlock::ToolResult(result) => {
-                    let (text, files) = match &result.output {
-                        ToolOutput::Text { text } => (text.to_string(), vec![]),
-                        ToolOutput::Json { value } => (value.to_string(), vec![]),
-                        ToolOutput::Denied { reason } => (reason.clone(), vec![]),
-                        ToolOutput::Error {
-                            message,
-                            module,
-                            code,
-                            detail,
-                            nothing_sent,
-                            retry,
-                        } => (
-                            ToolOutput::error_model_text(
-                                message,
-                                module.as_deref(),
-                                code.as_deref(),
-                                detail.as_deref(),
-                                *nothing_sent,
-                                retry.as_deref(),
-                            ),
-                            vec![],
-                        ),
-                        ToolOutput::Parts { parts } => (
-                            cortexkit_role_llm_runner::run::join_text_parts(
-                                parts.iter().filter_map(|part| match part {
-                                    ToolOutputPart::Text { text } => Some(text.as_str()),
-                                    _ => None,
-                                }),
-                            ),
-                            parts
-                                .iter()
-                                .filter_map(|part| match part {
-                                    ToolOutputPart::Media { media: value } => {
-                                        Some(FilePart::media("", media(value)))
-                                    }
-                                    _ => None,
-                                })
-                                .collect(),
-                        ),
-                    };
-                    let mut part = ToolResultPart::new(
-                        key,
-                        &result.tool_call_id.0,
-                        result.is_error,
-                        &text,
-                        files,
-                        limits,
-                    );
-                    part.cut = result.cut;
-                    DisplayPart::ToolResult(part)
-                }
-            }
-        })
-        .collect();
-    let role = match entry.message.role {
-        Role::System => "system",
-        Role::User => "user",
-        Role::Assistant => "assistant",
-        Role::Tool => "tool",
-    };
-    let mut row = DisplayRow::new(role, parts);
+    let mut row = broca_protocol::display::row(
+        &entry.message,
+        entry.ordinal,
+        entry.part_keys.as_deref(),
+        limits,
+    );
+    let calls = row.parts.iter_mut().filter_map(|part| match part {
+        DisplayPart::ToolCall(call) => Some(call),
+        _ => None,
+    });
+    // By place, not by id: a model may use one id for two calls of a message.
+    for (position, part) in calls.enumerate() {
+        if let Some(fact) = entry
+            .tool_calls
+            .get(position)
+            .filter(|fact| fact.tool_call_id == part.tool_call_id)
+        {
+            part.call_key = fact.call_key.clone();
+            part.call_carrier = fact.call_carrier.clone();
+        }
+        if let Some(time) = entry
+            .tool_times
+            .get(position)
+            .filter(|time| time.tool_call_id == part.tool_call_id)
+        {
+            part.call_key = time.call_key.clone();
+            part.call_carrier = time.call_carrier.clone();
+            part.schema_pin = time.schema_pin.clone();
+            part.started_at = time.started_at;
+            part.finished_at = time.finished_at;
+            part.unanswered = time.unanswered.clone();
+            part.outcome.clone_from(&time.outcome);
+            part.output_bytes = time.output_bytes;
+        }
+    }
     row.notices.clone_from(&entry.notices);
     row.sender.clone_from(&entry.sender);
     row.speaks_for.clone_from(&entry.speaks_for);
@@ -242,9 +126,6 @@ pub fn project(entry: &SessionReadMessage, limits: Option<&Limits>) -> DisplayRo
     row.model_fallback.clone_from(&entry.model_fallback);
     if entry.message.role == Role::Assistant {
         row.reply_method = entry.reply_method;
-    }
-    if let Some(origin) = &entry.message.origin {
-        row = row.with_model(format!("{}/{}", origin.provider_module_id, origin.model_id));
     }
     row
 }
@@ -291,12 +172,13 @@ pub async fn read<H: ServeHandler + ?Sized>(
 
     // The store's own ids aren't positions, so it resolves a named message itself.
     let store_mid = store.as_ref().map(|store| store.mid_ordinal);
+    // The number of the session's first message, not of the first one kept for the model.
+    let first_ordinal = store.as_ref().map_or(1, |store| store.first_ordinal);
     let head = match store {
         Some(store) => broca_wire::HeadResponse {
             incarnation: store.incarnation,
             history_version: store.history_version,
             last_ordinal: store.last_ordinal,
-            first_ordinal: store.last_ordinal.map(|_| 1),
             ..Default::default()
         },
         None => handler.head(session).await?,
@@ -329,7 +211,9 @@ pub async fn read<H: ServeHandler + ?Sized>(
         );
     }
     let lineage = head.incarnation.clone();
-    let end = head.last_ordinal.map_or(1, |last| last.saturating_add(1));
+    let end = head
+        .last_ordinal
+        .map_or(first_ordinal, |last| last.saturating_add(1));
     let (boundary, backward) = match mode {
         HistoryMode::Newest => (end, true),
         HistoryMode::Cursor(token) => {
@@ -361,7 +245,7 @@ pub async fn read<H: ServeHandler + ?Sized>(
             (at, matches!(mode, HistoryMode::BeforeMid(_)))
         }
         HistoryMode::FromOrdinal(at) | HistoryMode::BeforeOrdinal(at) => {
-            let at = at.max(1);
+            let at = page_start(at, first_ordinal);
             if at >= end {
                 return Err(refused(
                     "unknown_ordinal",
@@ -376,7 +260,7 @@ pub async fn read<H: ServeHandler + ?Sized>(
         .unwrap_or(100)
         .min(broca_core::SESSION_READ_MAX_LIMIT);
     let start = if backward {
-        boundary.saturating_sub(limit).max(1)
+        page_start(boundary.saturating_sub(limit), first_ordinal)
     } else {
         boundary
     };
@@ -482,7 +366,7 @@ pub async fn read<H: ServeHandler + ?Sized>(
             .and_then(|entry| entry["ordinal"].as_u64())
             .map_or(stop, |last| last + 1);
         let mut page = serde_json::json!({"messages": [], "incarnation": lineage, "history_version": head.history_version});
-        if first > 1 {
+        if first > first_ordinal {
             page["older"] = cursor(&lineage, head.history_version, first, true).into();
         }
         if after < end {

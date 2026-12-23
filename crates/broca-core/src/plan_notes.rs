@@ -81,7 +81,12 @@ pub fn view_for<'a>(
     let mut view = opts.with_prompt(prompt);
     if legacy_count != 0 && !opts.render_episodes.raw_ordinals {
         legacy_positions.push(opts.prompt.len() + legacy_count);
-        let position = |index: usize| legacy_positions[index.min(opts.prompt.len())];
+        // A run's place is a position in the chat, and the prompt starts at a later one when the
+        // session continues a chat.
+        let first = opts.prompt.iter().find_map(|message| message.ordinal);
+        let first = first.unwrap_or(0) as usize;
+        let position =
+            |at: usize| first + legacy_positions[at.saturating_sub(first).min(opts.prompt.len())];
         for episode in &mut std::sync::Arc::make_mut(&mut view.render_episodes).episodes {
             episode.prompt_start = position(episode.prompt_start);
             episode.first_user = episode.first_user.map(position);

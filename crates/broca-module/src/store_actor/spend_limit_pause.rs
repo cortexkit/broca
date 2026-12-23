@@ -247,6 +247,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     pub(super) async fn arm_spend_limit(&mut self, at_open: bool) {
+        if self.harness_frozen() {
+            self.spend_limit_timer = None;
+            return;
+        }
         if self.run.is_some() {
             return;
         }
@@ -304,6 +308,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     pub(super) async fn wake_spend_limit(&mut self) {
+        if self.harness_frozen() {
+            self.spend_limit_timer = None;
+            return;
+        }
         let Some(now) = self
             .spend_deadline()
             .filter(|deadline| *deadline <= (self.now_ms)())

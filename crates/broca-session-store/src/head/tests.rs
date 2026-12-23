@@ -1,13 +1,15 @@
 use super::{
     open, seal, stored_cipher, Head, HeadError, MoveResidence, OpenLog, Residence, SessionTriple,
-    WrappedKey, HEAD_FORMAT,
+    WrappedKey, HEAD_CONTEXT, HEAD_FORMAT, PLAIN_PAD, SEALED_IMPORT_FEATURE,
 };
-use crate::codec::{ByteBuf, Message as _};
+use crate::codec::{ByteBuf, DecodeErrorKind, Message as _};
 use crate::keys::{random_id, wrap, Cipher, DataKey, DeploymentKey};
 
 cipher_tests!(
     a_sealed_head_opens_with_its_deployment_key,
     a_flipped_byte_anywhere_refuses_the_head,
+    sealed_import_head_refuses_start_without_the_feature,
+    sealed_import_head_refuses_the_feature_without_start,
 );
 
 /// A head in mode `cipher` and the key it is sealed with: an encrypted head wraps a new data key
@@ -53,8 +55,44 @@ fn head(deployment: &DeploymentKey, cipher: Cipher) -> (Head, DataKey) {
         cold_since_ms: None,
         appends_in_conversation: None,
         cipher: field,
+        start: None,
+        earlier: None,
     };
     (head, key)
+}
+
+/// A head with only one of the archive's start and feature wasn't written by a session store.
+fn sealed_import_head_refuses_start_without_the_feature(cipher: Cipher) {
+    let deployment = DeploymentKey::new(1, &[9; 32]);
+    let (head, key) = head(&deployment, cipher);
+    let mut body = head.encode();
+    // Field 20, must-understand, length 5: first_ordinal = 901, tag_before = 40.
+    body.extend_from_slice(&[0xca, 0x02, 0x05, 0x10, 0x85, 0x07, 0x20, 0x28]);
+    let mut stored = match cipher {
+        Cipher::XChaCha20Poly1305 => crate::keys::authenticate(&key, HEAD_CONTEXT, &body),
+        Cipher::None => {
+            let mut prefix = vec![0; PLAIN_PAD];
+            prefix.extend_from_slice(&crate::frame::plain_check(HEAD_CONTEXT, &body));
+            prefix
+        }
+    };
+    stored.extend(body);
+    assert!(matches!(
+        open(&stored, &deployment),
+        Err(HeadError::Decode(error))
+            if error.kind == DecodeErrorKind::BadValue("start without the feature sealed-import/v1")
+    ));
+}
+
+fn sealed_import_head_refuses_the_feature_without_start(cipher: Cipher) {
+    let deployment = DeploymentKey::new(1, &[9; 32]);
+    let (mut head, key) = head(&deployment, cipher);
+    head.features.push(SEALED_IMPORT_FEATURE.into());
+    assert!(matches!(
+        open(&seal(&head, &key), &deployment),
+        Err(HeadError::Decode(error))
+            if error.kind == DecodeErrorKind::BadValue("the feature sealed-import/v1 without start")
+    ));
 }
 
 #[test]

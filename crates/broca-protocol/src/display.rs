@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{MessageId, ToolCallId};
 
+pub use cortexkit_role_llm_runner::display::{DisplayRow, Limits};
 /// The display kinds a block announcement names (llm-runner's `live::block_kinds`).
 pub use cortexkit_role_llm_runner::live::block_kinds;
 
@@ -232,6 +233,142 @@ impl DisplayEvent {
             _ => 0,
         }
     }
+}
+
+/// Project a canonical stored message into the schema-neutral display row.
+///
+/// This contains only facts in the message, its ordinal and its stable part keys. A runner that
+/// records dispatch or envelope facts elsewhere overlays those after this projection.
+pub fn row(
+    message: &crate::Message,
+    ordinal: u64,
+    part_keys: Option<&[String]>,
+    limits: Option<&Limits>,
+) -> DisplayRow {
+    use crate::content::{ContentBlock, MediaRef, Role, ToolOutput, ToolOutputPart};
+    use cortexkit_role_llm_runner::{
+        display::{DisplayPart, FilePart, OtherPart, TextPart, ToolCallPart, ToolResultPart},
+        read::descriptors::Reference,
+    };
+
+    fn media(media: &MediaRef) -> Reference {
+        Reference::MediaRef {
+            part: None,
+            kind: media.kind.as_str().into(),
+            mime: media.mime.clone(),
+            byte_size: media.byte_size,
+            sha256: media.sha256.clone(),
+            width: media.width.map(u64::from),
+            height: media.height.map(u64::from),
+        }
+    }
+
+    let exposed = crate::tags::exposed_message(message);
+    let parts = exposed
+        .content
+        .iter()
+        .enumerate()
+        .map(|(index, block)| {
+            let key = part_keys
+                .and_then(|keys| keys.get(index))
+                .cloned()
+                .unwrap_or_else(|| crate::tags::part_key(ordinal.saturating_sub(1), index));
+            match block {
+                ContentBlock::Text { text } | ContentBlock::TextWithState { text, .. } => {
+                    DisplayPart::Text(TextPart::new(key, text))
+                }
+                ContentBlock::Reasoning { text, .. } => {
+                    DisplayPart::Reasoning(TextPart::new(key, text))
+                }
+                // A Responses reasoning item shows its readable summary as reasoning, as
+                // llm-runner's shared projections do; without one it stays an opaque placeholder.
+                ContentBlock::RedactedReasoning { .. } => match reasoning_summary(block) {
+                    Some(summary) => DisplayPart::Reasoning(TextPart::new(key, summary)),
+                    None => DisplayPart::Other(OtherPart::new(key, "redacted_reasoning")),
+                },
+                // Anthropic's server-side fallback handoff: shown as a typed placeholder so the
+                // part keys of the parts after it do not shift.
+                ContentBlock::ProviderFallback { .. } => {
+                    DisplayPart::Other(OtherPart::new(key, "provider_fallback"))
+                }
+                // A persistent-reasoning timing item, kept in place the same way.
+                ContentBlock::ProviderItem { .. } => {
+                    DisplayPart::Other(OtherPart::new(key, "provider_item"))
+                }
+                ContentBlock::Media(value) => DisplayPart::File(FilePart::media(key, media(value))),
+                ContentBlock::ToolCall(call) => DisplayPart::ToolCall(ToolCallPart::new(
+                    key,
+                    &call.tool_call_id.0,
+                    &call.tool_name,
+                    &(call.input).parse(),
+                    limits,
+                )),
+                ContentBlock::ToolResult(result) => {
+                    let (text, files) = match &result.output {
+                        ToolOutput::Text { text } => (text.to_string(), vec![]),
+                        ToolOutput::Json { value } => (value.to_string(), vec![]),
+                        ToolOutput::Denied { reason } => (reason.clone(), vec![]),
+                        ToolOutput::Error {
+                            message,
+                            module,
+                            code,
+                            detail,
+                            nothing_sent,
+                            retry,
+                        } => (
+                            ToolOutput::error_model_text(
+                                message,
+                                module.as_deref(),
+                                code.as_deref(),
+                                detail.as_deref(),
+                                *nothing_sent,
+                                retry.as_deref(),
+                            ),
+                            vec![],
+                        ),
+                        ToolOutput::Parts { parts } => (
+                            cortexkit_role_llm_runner::run::join_text_parts(
+                                parts.iter().filter_map(|part| match part {
+                                    ToolOutputPart::Text { text } => Some(text.as_str()),
+                                    _ => None,
+                                }),
+                            ),
+                            parts
+                                .iter()
+                                .filter_map(|part| match part {
+                                    ToolOutputPart::Media { media: value } => {
+                                        Some(FilePart::media("", media(value)))
+                                    }
+                                    _ => None,
+                                })
+                                .collect(),
+                        ),
+                    };
+                    let mut part = ToolResultPart::new(
+                        key,
+                        &result.tool_call_id.0,
+                        result.is_error,
+                        &text,
+                        files,
+                        limits,
+                    );
+                    part.cut = result.cut;
+                    DisplayPart::ToolResult(part)
+                }
+            }
+        })
+        .collect();
+    let role = match message.role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    };
+    let mut row = DisplayRow::new(role, parts);
+    if let Some(origin) = &message.origin {
+        row = row.with_model(format!("{}/{}", origin.provider_module_id, origin.model_id));
+    }
+    row
 }
 
 /// The readable summary of an OpenAI Responses or ChatGPT Responses reasoning item stored opaque,

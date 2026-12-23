@@ -176,7 +176,7 @@ impl Source {
                 kind: "import".into(),
                 source_ref: "thalamus:ses_head".into(),
             },
-            tag_floor: Some(40),
+            tag_floor: Some(40 + crate::chat_start::current().tag_before),
             retention: None,
             moves_from: None,
             move_list: None,
@@ -228,7 +228,7 @@ fn serve_with(
 async fn create(
     backend: &'static MemoryBackend,
 ) -> Result<Session<&'static MemoryBackend>, SessionError> {
-    Session::create(
+    crate::chat_start::create(
         backend,
         SessionAddr(ADDR.into()),
         triple(),
@@ -1018,13 +1018,14 @@ async fn an_imported_head_is_created_in_the_durable_root_and_reopens_from_it() {
     );
     assert_eq!(reply.imported_messages, 4);
     assert_eq!(runtime.class_of(&key).unwrap(), Some(StorageClass::Durable));
-    let written = crate::store_read::transcript_len(
+    let written = crate::chat_border::Served::of(
         &runtime
             .current_view(&key)
             .await
             .unwrap()
             .expect("the imported session reads"),
-    );
+    )
+    .count();
     assert!(written > 0);
     for class in StorageClass::ALL {
         assert_eq!(
@@ -1048,7 +1049,7 @@ async fn an_imported_head_is_created_in_the_durable_root_and_reopens_from_it() {
         .await
         .unwrap()
         .expect("the imported session reads");
-    assert_eq!(crate::store_read::transcript_len(&view), written);
+    assert_eq!(crate::chat_border::Served::of(&view).count(), written);
     let retry = imported(
         registry
             .route_store_command(&key, source.import(source.params("imp-1")))
@@ -2364,6 +2365,52 @@ async fn an_installed_view_naming_what_the_import_never_had_is_refused_by_name()
     let session = served.await.unwrap();
     assert!(session.operations.view_applied.is_none());
     assert!(session.operations.view_accepted.is_none());
+}
+
+/// Installing a view reads back from its cut for the nearest message with a part number, and stops
+/// at the session's first message, wherever that is in its chat: the messages before it are in
+/// another session.
+#[tokio::test]
+async fn an_installed_cut_is_looked_back_from_only_to_the_first_message() {
+    crate::chat_start::at_each_start(
+        an_installed_cut_is_looked_back_from_only_to_the_first_message_at,
+    )
+    .await;
+}
+
+async fn an_installed_cut_is_looked_back_from_only_to_the_first_message_at() {
+    let picture = |id: &str| {
+        // A picture without text has no part number.
+        serde_json::json!({"id": id, "type": "user", "time": {"created": 1000}, "text": "",
+            "files": [{"mime": "image/png", "data": PNG}]})
+    };
+    let said = |id: &str| {
+        serde_json::json!({"id": id, "type": "assistant", "time": {"created": 2000, "completed": 3000},
+            "content": [{"type": "text", "text": "Seen."}]})
+    };
+    for (messages, cut, lookbacks) in [
+        ([picture("msg_a"), said("msg_b"), said("msg_c")], "msg_a", 0),
+        ([said("msg_a"), picture("msg_b"), said("msg_c")], "msg_b", 1),
+    ] {
+        let export = serde_json::json!({"info": {"id": "ses_head"}, "messages": messages});
+        let source = Source::of("lookback", serde_json::to_vec(&export).unwrap(), None);
+        let backend: &'static MemoryBackend = Box::leak(Box::default());
+        let (commands, served) = serve(create(backend).await.unwrap());
+        let reply = imported(ask(&commands, source.import(source.params("imp-1"))).await);
+        assert_eq!(reply.imported_messages, 3);
+        let through = cut.into();
+        let view = view_of(1, vec![(1, EditOp::Cut { through })]);
+        super::import::LOOKBACKS.with(|reads| reads.set(0));
+        let installed = ask(&commands, install_view(&view)).await;
+        assert!(
+            matches!(installed, StoreOutcome::ViewInstalled(_)),
+            "{installed:?}"
+        );
+        let reads = super::import::LOOKBACKS.with(std::cell::Cell::get);
+        assert_eq!(reads, lookbacks, "a cut through {cut}");
+        std::mem::drop(commands);
+        served.await.unwrap();
+    }
 }
 
 /// The message ids of the entries at `ordinals`, as the session holds them.

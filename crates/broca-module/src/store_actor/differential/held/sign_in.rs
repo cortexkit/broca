@@ -77,32 +77,35 @@ async fn run_awaits_default_account_uses_only_cached_email() {
 }
 
 async fn retry(side: &Side) {
-    let mut req = request("hello");
-    req.on_restart = Some(broca_protocol::request::OnRestart::Resume);
-    assert!(matches!(
-        side.registry
-            .route_submission_with_order(
-                &side.key,
-                RunId("r1".into()),
-                req,
-                RunKind::FreshOrResume,
-                SendKey::SendId("sign-in-send".into()),
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
-            )
-            .await
-            .unwrap(),
-        SendOutcome::Active { .. }
-    ));
+    assert!(matches!(retry_send(side).await, SendOutcome::Active { .. }));
     side.idle().await;
 }
+
+async fn retry_send(side: &Side) -> SendOutcome {
+    let mut req = request("hello");
+    req.on_restart = Some(broca_protocol::request::OnRestart::Resume);
+    side.registry
+        .route_submission_with_order(
+            &side.key,
+            RunId("r1".into()),
+            req,
+            RunKind::FreshOrResume,
+            SendKey::SendId("sign-in-send".into()),
+            false,
+            broca_protocol::Delivery::Queue,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap()
+}
+
+mod harness_freeze;
 
 async fn compare_reads(sides: &[Side]) {
     broca_test_support::pin!("alike", comparable(sides[0].status().await));

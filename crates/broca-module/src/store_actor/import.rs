@@ -86,7 +86,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             && operations.owner.opened_plan.is_none()
             && operations.queue.is_empty()
             && operations.view_accepted.is_none()
-            && conversation.placed == 0
+            && conversation.placed + 1 == conversation.first_ordinal()
             && conversation.open_tool_turn().is_none()
     }
 
@@ -155,11 +155,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &self,
         receipt: &broca_session_store::record::ImportReceipt,
     ) -> StoreOutcome {
-        let expected = receipt
-            .moves
-            .iter()
-            .find(|row| row.ordinal == Some(receipt.imported_messages));
-        let entries = match self.session.entries(receipt.imported_messages, 1).await {
+        // The import wrote the session's first messages.
+        let newest = self.session.first_ordinal() - 1 + receipt.imported_messages;
+        let expected = receipt.moves.iter().find(|row| row.ordinal == Some(newest));
+        let entries = match self.session.entries(newest, 1).await {
             Ok(entries) => entries,
             Err(error) => {
                 super::warn_refusal(&self.key, None, "read the import's newest entry", error);
@@ -170,7 +169,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         };
         let Some(entry) = entries.first().filter(|entry| {
-            entry.ordinal == receipt.imported_messages
+            entry.ordinal == newest
                 && entry
                     .state
                     .facts
@@ -412,7 +411,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .map_err(|error| (write_failed(error), false))?;
         let mut staged = self
             .session
-            .stage_replacement(backend, (self.now_ms)())
+            .stage_replacement(backend, (self.now_ms)(), None)
             .await
             .map_err(|error| (refused(error), false))?;
         let prefix = staged.message_id_prefix();
@@ -425,6 +424,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 now_ms: facts.now_ms,
                 prefix: &prefix,
                 first_seq: staged.next_seq(),
+                first_ordinal: staged.first_ordinal(),
+                tag_before: staged.tag_before(),
             },
             facts.move_setup.as_ref().map(|(source, _)| *source),
         )
@@ -440,8 +441,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 move_setup,
                 &seed,
                 facts.now_ms,
-                facts.params.tag_floor.unwrap_or(0),
-                staged.head().appends_in_conversation.unwrap_or(false),
+                facts.params.tag_floor.unwrap_or(0).max(staged.tag_before()),
+                (
+                    staged.head().appends_in_conversation.unwrap_or(false),
+                    staged.first_ordinal(),
+                ),
             )
             .map_err(|refusal| (refusal, false))?;
             seed.receipt.sealed_move = Some(meta);
@@ -743,18 +747,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .map(|entry| entry.ordinal),
             _ => None,
         });
-        let kept_from = cut.map_or(1, |ordinal| ordinal + 1);
+        let first = self.session.first_ordinal();
+        let kept_from = cut.map_or(first, |ordinal| ordinal + 1);
         let placed = self.session.conversation.placed;
         if let Some(cut) = cut {
             // Part numbers only grow with the history, so the nearest numbered entry at or
             // before the cut holds the highest number the cut drops.
             let mut before = cut;
-            while before > 1
+            while before > first
                 && !entries.iter().any(|entry| {
                     entry.ordinal <= cut && entry.parts.iter().any(|p| p.tag.is_some())
                 })
             {
-                let from = before.saturating_sub(NUMBERED_LOOKBACK).max(1);
+                #[cfg(test)]
+                LOOKBACKS.with(|reads| reads.set(reads.get() + 1));
+                let from = before.saturating_sub(NUMBERED_LOOKBACK).max(first);
                 let read = self
                     .session
                     .entries(from, (before - from) as usize)
@@ -789,6 +796,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 /// How many entries [`StoreActor::fits_history`] reads back at a time from a cut whose own
 /// entry has no numbered part.
 const NUMBERED_LOOKBACK: u64 = 64;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`StoreActor::fits_history`] read back from a cut on this thread.
+    pub(super) static LOOKBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// The marker of `view`'s cut over `entries`, the session's compaction entries in order: the
 /// entry after the one the cut goes through is the first kept, and the provider's numbering

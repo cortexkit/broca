@@ -680,6 +680,13 @@ impl<'a, F: FnOnce(&[u8]) -> Result<ChainBase, String>> LogReader<'a, F> {
 
     /// The log's next complete batch, or `None` once the reading stopped.
     pub fn next_batch(&mut self) -> Result<Option<ReadBatch>, LogError> {
+        self.next_batch_decoding(Record::decode)
+    }
+
+    pub(crate) fn next_batch_decoding(
+        &mut self,
+        decode: impl Fn(u32, &[u8]) -> Result<Record, DecodeError>,
+    ) -> Result<Option<ReadBatch>, LogError> {
         let damaged = |log: &mut ReadLog, at: usize, damage: Damage| {
             log.end = LogEnd::Damaged {
                 at: at as u64,
@@ -811,7 +818,7 @@ impl<'a, F: FnOnce(&[u8]) -> Result<ChainBase, String>> LogReader<'a, F> {
                 return Ok(None);
             }
             *batch.last.slot(stream) = Some(header.seq);
-            let record = Record::decode(u32::from(header.kind), &body)
+            let record = decode(u32::from(header.kind), &body)
                 .map_err(|error| LogError::Undecodable { offset: at, error })?;
             batch.records.push((header.seq, record));
             batch.places.push(FramePlace {

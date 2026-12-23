@@ -43,6 +43,11 @@ pub struct HeldReleases {
 }
 
 impl HeldReleases {
+    #[cfg(test)]
+    pub(crate) fn claim_count(&self) -> usize {
+        self.claims.lock().unwrap().len()
+    }
+
     pub fn new(
         carrier: String,
         transport: Arc<dyn HeldReleaseTransport>,

@@ -433,6 +433,65 @@ async fn plain_restart_candidates_continue_without_a_key_source() {
     assert!(rig.registry.stop_and_seal().await);
 }
 
+/// Which sessions need another session's messages is known once every durable head was read: at
+/// once in a store without encrypted sessions, else when their key has loaded.
+#[tokio::test]
+async fn a_start_reads_what_the_sessions_need_once_their_key_has_loaded() {
+    let plain = Rig::new("names-plain").await;
+    plain.loader(None).run(plain.registry.clone()).await;
+    assert!(plain.root.join("part-names").is_dir());
+
+    let rig = Rig::new("names-encrypted").await;
+    let key = BindIdentity::new(rig.root.join("project"), "recovery", "encrypted");
+    Session::create(
+        LocalBackend::new(StorageClass::Durable.store_root(&rig.root)),
+        SessionAddr(broca_core::session_addr(&key)),
+        SessionTriple {
+            project_root: key.project_root.display().to_string(),
+            harness: key.harness,
+            session: key.session,
+        },
+        &DeploymentKey::new(1, &[7; 32]).creating(Cipher::XChaCha20Poly1305),
+        false,
+    )
+    .await
+    .unwrap()
+    .close()
+    .await
+    .unwrap();
+    let logs = broca_test_support::LogCapture::observe(|event| event.target == "lifecycle");
+    let source = Arc::new(DelayedKey {
+        requested: Default::default(),
+        release: Default::default(),
+    });
+    let loader = tokio::spawn(rig.loader(Some(source.clone())).run(rig.registry.clone()));
+    broca_test_support::wait_until("the first pass to wait for the key", || async {
+        logs.events()
+            .iter()
+            .any(|event| {
+                event
+                    .message()
+                    .contains("read once their deployment key loads")
+                    && event.fields.get("waiting").map(String::as_str) == Some("1")
+            })
+            .then_some(())
+            .ok_or_else(|| "no head was found to wait for its key".into())
+    })
+    .await;
+    assert!(!rig.root.join("part-names").exists());
+    source.release.notify_one();
+    broca_test_support::wait_until("the heads to be read", || async {
+        rig.root
+            .join("part-names")
+            .is_dir()
+            .then_some(())
+            .ok_or_else(|| "the names aren't complete".into())
+    })
+    .await;
+    assert!(rig.registry.stop_and_seal().await);
+    loader.await.unwrap();
+}
+
 // Seed a released session with no work left, so the retention pass deletes it immediately.
 async fn released_recovery_candidate(rig: &Rig) -> (SessionAddr, std::path::PathBuf) {
     rig.enable_retention();

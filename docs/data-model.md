@@ -28,7 +28,9 @@ paths rather than begin an empty history (`crates/broca-module-serve/src/state_r
   session-store/            sessions, one folder set per storage class      (section 2)
   session-store-durable/    sessions selected for backup at creation
   session-store-ephemeral/  sessions with a retention policy, never backed up
-  session-store-moves/      sessions part-way through a move: journals, staged copies, fences
+  session-store-moves/      sessions part-way through a move: journals, staged copies, fences,
+                            and the marks of sessions whose chat went on in another one
+  part-names/               which sessions need another session's messages; rebuilt from their heads
   run-index.db              SQLite: session-ref index, scope reservations,   (section 3)
                             bus outboxes, usage export facts
   system-one.db             SQLite: System One decision batches and their facts

@@ -2,9 +2,10 @@
 //! interrupt ends the paused run and starts after it, while a steer into a run paused for a
 //! restart waits for that run to resume.
 
-use broca_protocol::{Delivery, PauseReason, RunId};
+use broca_protocol::{Delivery, ErrorClass, PauseReason, RunId};
 use broca_session_loop::queue;
 use broca_session_store::backend::SessionBackend;
+use broca_session_store::fold::operations::Run;
 use broca_session_store::record::Record;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -14,7 +15,22 @@ use super::{
     READ_RUN_FAILED, SAVE_SEND_FAILED,
 };
 use crate::actor::SendOutcome;
-use crate::executor::StoreRunMode;
+use crate::executor::{StoreRunError, StoreRunMode};
+
+pub(super) fn resume_failure_ends_run(run: &Run, error: &StoreRunError) -> bool {
+    if super::held::has_saved_held_result(run) {
+        // A generic config error, ambiguous credentials or an unclassified loop failure
+        // does not prove that the original request cannot continue with its saved answer.
+        matches!(error, StoreRunError::Admission(error)
+            if !matches!(error, broca_core::RunError::Config(_)
+                | broca_core::RunError::CredentialAmbiguous { .. })
+                && error.admission_error_class() == ErrorClass::Permanent)
+    } else {
+        run.paused.is_none()
+            || matches!(error, StoreRunError::Admission(error)
+                if error.admission_error_class() == ErrorClass::Permanent)
+    }
+}
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// An interrupt on a session whose latest run is paused for anything but held calls (calls

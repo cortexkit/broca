@@ -1,6 +1,8 @@
 use broca_protocol::content::{ContentBlock, Message, Role};
 
-use super::{build, groups, Segment, SegmentError, SegmentMeta};
+use super::{
+    archive_groups, build, build_archive, build_blocks, groups, Segment, SegmentError, SegmentMeta,
+};
 use crate::codec::Id128;
 use crate::frame::FrameKey;
 use crate::keys::Cipher;
@@ -9,6 +11,7 @@ use crate::record::{Event, Input, Placement, Record};
 cipher_tests!(
     every_record_reads_back_from_its_block,
     a_group_never_splits_across_blocks,
+    an_archive_never_splits_a_tool_turn_however_small_its_blocks,
     a_segment_read_under_another_name_or_key_refuses,
     a_changed_or_moved_block_refuses,
     records_of_both_streams_or_out_of_order_refuse,
@@ -145,6 +148,7 @@ fn facts(ordinal: u64) -> Record {
         reasoning_summaries: Vec::new(),
         rich_ui: None,
         reply_method: None,
+        imported_display: None,
         runner_tag_base: None,
         legacy_view_seq: None,
         ordinal,
@@ -179,6 +183,149 @@ fn messages_placed_together_share_a_group_with_their_facts() {
         (6, facts(3)),
     ];
     assert_eq!(groups(&records), vec![0..4, 4..6]);
+}
+
+/// A row an import wrote, as an input record of its own.
+fn imported(role: Role, content: Vec<ContentBlock>) -> Record {
+    let Record::Input(mut record) = input("") else {
+        unreachable!("`input` builds an input");
+    };
+    record.placement = Placement::Imported;
+    record.message = std::sync::Arc::new(Message::new(role, content));
+    Record::Input(record)
+}
+
+fn text(text: &str) -> ContentBlock {
+    ContentBlock::Text { text: text.into() }
+}
+
+fn call(id: &str) -> ContentBlock {
+    serde_json::from_value(serde_json::json!({
+        "type": "tool_call", "tool_call_id": id, "tool_name": "read", "input": {}
+    }))
+    .unwrap()
+}
+
+fn result(id: &str, output: &str) -> ContentBlock {
+    serde_json::from_value(serde_json::json!({
+        "type": "tool_result", "tool_call_id": id,
+        "output": {"kind": "text", "text": output}, "is_error": false
+    }))
+    .unwrap()
+}
+
+/// `rows` as an import writes them: each input followed by its facts.
+fn import(rows: Vec<Record>) -> Vec<(u64, Record)> {
+    rows.into_iter()
+        .zip(1..)
+        .flat_map(|(row, ordinal)| [row, facts(ordinal)])
+        .zip(1..)
+        .map(|(record, seq)| (seq, record))
+        .collect()
+}
+
+/// Two calls answered by a tool row and by a user row that also says something, between two
+/// plain user rows. The result in the user row fills a block of its own.
+fn answered_by_a_user_row() -> Vec<(u64, Record)> {
+    import(vec![
+        imported(Role::User, vec![text("ask")]),
+        imported(Role::Assistant, vec![call("a"), call("b")]),
+        imported(Role::Tool, vec![result("a", "one")]),
+        imported(
+            Role::User,
+            vec![result("b", &"two ".repeat(5_000)), text("and more")],
+        ),
+        imported(Role::User, vec![text("next")]),
+    ])
+}
+
+/// Sessions that aren't archives keep the groups and the bytes they had before archives existed.
+/// The digest was taken from a build without them. It also covers zstd's output, so an upgrade
+/// of zstd may change it, but never the groups or the records of each block.
+#[test]
+fn a_session_that_is_no_archive_keeps_its_groups_and_sealed_bytes() {
+    use sha2::Digest as _;
+    let records = answered_by_a_user_row();
+    assert_eq!(groups(&records), vec![0..2, 2..6, 6..8, 8..10]);
+    let key = key(Cipher::None);
+    let bytes = build(&key, b"n", &records, meta()).unwrap();
+    let segment = Segment::open(&bytes, &key, b"n").unwrap();
+    let blocks: Vec<(u64, u64)> = segment
+        .index
+        .blocks
+        .iter()
+        .map(|block| (block.first_seq, block.records))
+        .collect();
+    assert_eq!(blocks, [(1, 6), (7, 2), (9, 2)]);
+    assert_eq!(
+        crate::codec::hex(&sha2::Sha256::digest(&bytes)),
+        "f4c75084dadd35eb320426531eddcde2f16a699bb2f6bf8627b832e9b7b290c7"
+    );
+}
+
+/// In an archive an imported user row that carries results stays with the calls it answers. A
+/// user row that carries none starts a group, and so does one a run placed.
+#[test]
+fn an_archive_groups_an_imported_user_row_with_the_calls_it_answers() {
+    let mut records = answered_by_a_user_row();
+    assert_eq!(archive_groups(&records), vec![0..2, 2..8, 8..10]);
+    let Record::Input(row) = &mut records[6].1 else {
+        panic!("the user row with a result");
+    };
+    row.placement = Placement::RunInput;
+    assert_eq!(archive_groups(&records), groups(&records));
+    let bytes = build_archive(&key(Cipher::None), b"n", &records, meta()).unwrap();
+    assert_eq!(
+        bytes,
+        build(&key(Cipher::None), b"n", &records, meta()).unwrap()
+    );
+}
+
+/// With a target every group is past, each block holds one group: every plain row and every
+/// tool turn alone, whatever answers its calls.
+fn an_archive_never_splits_a_tool_turn_however_small_its_blocks(cipher: Cipher) {
+    let records = import(vec![
+        imported(Role::User, vec![text("ask")]),
+        // Answered on the row itself.
+        imported(Role::Assistant, vec![call("a"), result("a", "inline")]),
+        // Never answered.
+        imported(Role::Assistant, vec![call("a")]),
+        imported(Role::User, vec![text("again")]),
+        // Answered by a user row, then a tool row, then another user row.
+        imported(Role::Assistant, vec![call("a"), call("b"), call("c")]),
+        imported(Role::User, vec![result("c", "three"), text("said")]),
+        imported(Role::Tool, vec![result("a", "one")]),
+        imported(Role::User, vec![text("said"), result("b", "two")]),
+        imported(Role::User, vec![text("next")]),
+        imported(Role::Assistant, vec![text("done")]),
+    ]);
+    let key = key(cipher);
+    let bytes = build_blocks(&key, b"n", &records, meta(), archive_groups, 1).unwrap();
+    let segment = Segment::open(&bytes, &key, b"n").unwrap();
+    let blocks: Vec<u64> = segment.index.blocks.iter().map(|b| b.records).collect();
+    assert_eq!(blocks, [2, 2, 2, 2, 8, 2, 2]);
+    let read: Vec<_> = (0..blocks.len())
+        .flat_map(|block| segment.block(block).unwrap())
+        .collect();
+    assert_eq!(read, records);
+}
+
+/// A turn whose results lie in user rows is one group in an archive, so past what a block can
+/// hold it is refused as any other turn is.
+#[test]
+fn an_archive_refuses_a_tool_turn_too_large_for_a_block() {
+    let large = "y".repeat(33 << 20);
+    let records = import(vec![
+        imported(Role::Assistant, vec![call("a"), call("b")]),
+        imported(Role::User, vec![result("a", &large)]),
+        imported(Role::User, vec![result("b", &large)]),
+    ]);
+    assert!(matches!(
+        build_archive(&key(Cipher::None), b"n", &records, meta()),
+        Err(SegmentError::BadRecords(
+            "a group of records too large for one block"
+        ))
+    ));
 }
 
 fn a_segment_read_under_another_name_or_key_refuses(cipher: Cipher) {

@@ -1482,7 +1482,7 @@ async fn run_facts_from<B: SessionBackend>(
     } = walked;
     // A resumed run goes on before its next step clears the pause, for as long as the tool calls
     // it still has to send take.
-    let going = live && source.operations().run_going;
+    let going = live && source.operations().run_goes_on();
     let unfinished = latest.filter(|run| run.finished.is_none() && (run.paused.is_none() || going));
     let mut predicted = false;
     if let Some(run) = unfinished.filter(|_| !live) {
@@ -1623,7 +1623,9 @@ fn predicted_end<B: SessionBackend>(
         interrupt_reason,
         error,
     };
-    match crate::store_actor::recovery_mode(run) {
+    // A frozen run with anything left to recover never gets here: the reader has its actor open
+    // the session first. The freeze is passed so that both decide by the same rule.
+    match crate::store_actor::recovery_mode(run, session.operations.harness_freeze.is_some()) {
         None => Ok(None),
         // The writer must close out a recorded submit or decide whether to resume the cut run.
         // Don't expose the predicted interruption while it can still complete or continue.
@@ -1724,7 +1726,7 @@ async fn final_message<B: SessionBackend>(
     // none of its own, else the transcript's start.
     let (placed, cleans_text, floor) = match unattributed.keys().next() {
         Some(&first) if placed.is_empty() => (unattributed, false, first),
-        _ => (placed, cleans_text, 1),
+        _ => (placed, cleans_text, session.first_ordinal()),
     };
     let Some((&last, _)) = placed.iter().next_back() else {
         return Err(FinalError::Damaged(
@@ -3138,6 +3140,14 @@ impl Reader<'_> {
             .await
             .map_err(refused)?
             .ok_or(ServeError::UnknownSend)?;
+        // A chat moved as a whole copy ends the old session by releasing it while it is frozen.
+        // Nothing thaws it then, so what still waits in it is never delivered.
+        let operations = source.operations();
+        if let crate::actor::SendOutcome::Pending { submission_id, .. } = &outcome {
+            if operations.harness_freeze.is_some() && operations.released_at_ms.is_some() {
+                return Err(ServeError::send_moved(submission_id.0.clone()));
+            }
+        }
         let baseline = match first_start.filter(|start| start.run_id == own_run.0) {
             Some(start) => {
                 let admission = admission(start)?;

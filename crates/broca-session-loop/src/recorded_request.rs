@@ -134,7 +134,8 @@ pub async fn rebuild_at<W: Writer>(
                 Record::Marker(marker) => Some(marker.first_kept_ordinal),
                 _ => None,
             })
-            .unwrap_or(1);
+            // Without a cut nothing was sealed: every message is after this one.
+            .unwrap_or(0);
         let enrolled = operations.enrolled_through();
         // Through the facts that place the step's own assistant message, so the fold knows its
         // ordinal; nothing later, so a later cut's marker never reaches it. A step whose reply was
@@ -158,7 +159,7 @@ pub async fn rebuild_at<W: Writer>(
         } else {
             conversation_as_of(
                 &records[..=placed_at],
-                writer.conversation().appends_in_conversation,
+                writer.conversation(),
                 enrolled,
                 first_kept,
             )?
@@ -301,16 +302,18 @@ pub(crate) fn run_config_for_attempt(
 /// write is permitted through this adapter, including a compaction seal.
 /// The conversation as a step saw it: the transcript records before its attempt (`records`, the
 /// session's history from its first record) folded in order, with the window sealed at the
-/// step's cut, `first_kept`, as the session had sealed it by then. History below the cut is
-/// sealed every [`AS_OF_SEAL_EVERY`] messages on the way, so the fold holds about that many
-/// messages besides the step's window, whatever the session's length.
+/// step's cut, `first_kept`, as the session had sealed it by then (0 when it had no cut).
+/// History below the cut is sealed every [`AS_OF_SEAL_EVERY`] messages on the way, so the fold
+/// holds about that many messages besides the step's window, whatever the session's length. `now`
+/// is the session's conversation as it is today, which says how the session folds and where it
+/// starts.
 fn conversation_as_of(
     records: &[(u64, Record)],
-    appends_in_conversation: bool,
+    now: &Conversation,
     enrolled_through: Option<u64>,
     first_kept: u64,
 ) -> Result<Conversation, String> {
-    let mut conversation = Conversation::new(appends_in_conversation);
+    let mut conversation = Conversation::starting(now.appends_in_conversation, now.session);
     conversation.enrolled(enrolled_through);
     let fold = |error| format!("the recorded step's conversation: {error:?}");
     for (_, record) in records {
