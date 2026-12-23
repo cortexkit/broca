@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Check the workflow gate graph and exercise its helpers with no GitHub or Apple calls."""
+import importlib.util
+import io
 from contextlib import contextmanager
 import hashlib
 import json
@@ -65,6 +67,18 @@ BINARIES = ('ck-broca', 'broca-session')
 NOTICES = 'THIRD-PARTY-NOTICES.md'
 NOTICES_ACTION = ('cortexkit/commons/.github/actions/third-party-notices'
                   '@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0')
+RELEASE_TEXT_ACTION = ('cortexkit/commons/.github/actions/release-text'
+                       '@fb38d47a94ec9b57926f247efc2aab981f929244')
+RELEASE_TEXT_WITH = {
+    'module-id': 'broca',
+    'module-name': 'Broca',
+    'version': '${{ inputs.version }}',
+    'page': 'docs/module/broca.md',
+    'manifest': 'release-manifest.json',
+    'changes': '.cortexkit/release-notes/v${{ inputs.version }}.md',
+    'first-version': '${{ steps.check.outputs.first-version }}',
+    'check-docs': 'false',
+}
 
 
 def executable_name(binary, platform):
@@ -204,11 +218,75 @@ class Workflow(unittest.TestCase):
         self.assertLess(steps.index(compile_step), steps.index(floor))
         self.assertLess(steps.index(floor), steps.index(package))
 
+    def assert_release_text_steps(self, steps):
+        shared = [i for i, step in enumerate(steps) if 'release-text' in step.get('uses', '')]
+        self.assertEqual(len(shared), 1)
+        index = shared[0]
+        step = steps[index]
+        self.assertEqual(step['uses'], RELEASE_TEXT_ACTION)
+        # A branch or tag ref would float; only a full commit SHA pins the wording.
+        self.assertRegex(step['uses'].split('@', 1)[1], r'^[0-9a-f]{40}$')
+        self.assertEqual(step['id'], 'release-text')
+        self.assertNotIn('if', step)
+        self.assertNotIn('continue-on-error', step)
+        self.assertEqual(step['with'], RELEASE_TEXT_WITH)
+
+        check, = [i for i, s in enumerate(steps) if s.get('id') == 'check']
+        self.assertLess(check, index)
+        self.assertNotIn('if', steps[check])
+        self.assertNotIn('continue-on-error', steps[check])
+        self.assertEqual(steps[check]['env']['GH_TOKEN'], '${{ github.token }}')
+
+        upload, = [i for i, s in enumerate(steps)
+                   if s.get('uses', '').startswith('actions/upload-artifact@')
+                   and s['with'].get('name') == 'release-text']
+        self.assertLess(index, upload)
+        self.assertEqual(steps[upload]['with'],
+                         {'name': 'release-text', 'path': 'release-text/', 'if-no-files-found': 'error'})
+
+    def test_release_text_uses_pinned_shared_step_and_its_outputs(self):
+        jobs = self.workflow('release.yml')['jobs']
+        draft_steps = jobs['draft']['steps']
+        self.assert_release_text_steps(draft_steps)
+        check, = [i for i, step in enumerate(draft_steps) if step.get('id') == 'check']
+        self.assertEqual(draft_steps[check]['run'], 'bash scripts/release/github-assets.sh check')
+        create, = [i for i, step in enumerate(draft_steps)
+                   if 'github-assets.sh draft' in step.get('run', '')]
+        shared_index, = [i for i, step in enumerate(draft_steps) if step.get('id') == 'release-text']
+        self.assertLess(check, shared_index)
+        self.assertLess(shared_index, create)
+        self.assertEqual(draft_steps[create]['env']['TITLE'], '${{ steps.release-text.outputs.title }}')
+        self.assertEqual(draft_steps[create]['env']['TEXT_FILE'],
+                         '${{ steps.release-text.outputs.text-file }}')
+        self.assertNotIn('if', draft_steps[create])
+        self.assertNotIn('continue-on-error', draft_steps[create])
+
+        publish_steps = jobs['publish']['steps']
+        download, = [i for i, step in enumerate(publish_steps)
+                     if 'download-ci-artifact.py release-text' in step.get('run', '')]
+        publish, = [i for i, step in enumerate(publish_steps)
+                    if 'github-assets.sh publish' in step.get('run', '')]
+        self.assertLess(download, publish)
+        self.assertEqual(publish_steps[download]['run'],
+                         'python3 -B scripts/download-ci-artifact.py release-text release-text')
+
+        rehearsal = self.workflow('release-rehearsal.yml')
+        rehearsal_steps = rehearsal['jobs']['release-text']['steps']
+        self.assertEqual(rehearsal['jobs']['release-text']['needs'], 'verify-version')
+        self.assert_release_text_steps(rehearsal_steps)
+        for job in rehearsal['jobs'].values():
+            for step in job.get('steps', []):
+                self.assertNotIn('gh release', step.get('run', ''))
+                self.assertNotIn('docs.cortexkit.io', step.get('run', ''))
+        script = (ROOT / 'scripts/release/github-assets.sh').read_text(encoding='utf-8')
+        self.assertNotIn('--generate-notes', script)
+        self.assertNotIn('release_text.py', script)
+
     def test_rehearsal_checks_version_and_uses_the_release_build(self):
         workflow = self.workflow('release-rehearsal.yml')
         self.assert_version_input(workflow, 'workflow_dispatch')
         jobs = workflow['jobs']
-        self.assertEqual(set(jobs), {'verify-version', 'build'})
+        self.assertEqual(set(jobs), {'verify-version', 'build', 'release-text'})
         self.assert_build_call(jobs['build'], 'verify-version')
         self.assertEqual(jobs['build']['uses'], self.workflow('release.yml')['jobs']['build']['uses'])
         verify = jobs['verify-version']
@@ -239,7 +317,6 @@ class ReleaseSteps(unittest.TestCase):
         self.root = Path(tmp.name)
         for name in ('scripts/release/github-assets.sh', 'scripts/release/macos-sign-notarize.sh',
                      'scripts/release/wait-workflow.sh', 'scripts/release/release.py',
-                     'scripts/release/release_text.py',
                      'scripts/release/build-binaries.sh', 'scripts/release/check-glibc-floor.sh',
                      'scripts/lib/exit-guard.sh'):
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -247,6 +324,11 @@ class ReleaseSteps(unittest.TestCase):
         self.notes = self.root / '.cortexkit/release-notes' / (TAG + '.md')
         self.notes.parent.mkdir(parents=True)
         self.notes.write_text('- Fixed a crash.\n- Added a tool.\n')
+        # Stands in for the release-text folder produced by the shared step (or its artifact).
+        self.fixture_title = f'Model Runner (Broca) {VERSION}'
+        (self.root / 'release-text').mkdir()
+        (self.root / 'release-text/title.txt').write_text(self.fixture_title + '\n', encoding='utf-8')
+        (self.root / 'release-text/text.md').write_text(SHARED_TEXT, encoding='utf-8')
         self.page = self.root / 'docs/module/broca.md'
         self.page.parent.mkdir(parents=True)
         self.page.write_text(FIXTURE_PAGE)
@@ -305,6 +387,7 @@ urllib.request.urlopen = _fake_urlopen
                         PYTHONDONTWRITEBYTECODE='1', DOCS_LOG=str(self.docs_log), DOCS_STATUS='200',
                         RELEASES=json.dumps([[EARLIER_RELEASE]]),
                         CALLS=str(self.calls), TAG=TAG,
+                        TITLE=self.fixture_title, TEXT_FILE='release-text/text.md',
                         GITHUB_REPOSITORY='cortexkit/broca', GITHUB_OUTPUT=str(self.root / 'output'), RELEASE_ID='42',
                         RUNNER_TEMP=str(self.root))
 
@@ -323,7 +406,8 @@ if args[:3] == ['api', '--paginate', '--slurp']:
 elif args[:2] == ['release', 'create']:
     assert args[2] == os.environ['TAG'] and '--verify-tag' in args and '--draft' in args
     assert '--generate-notes' not in args
-    assert args[args.index('--title') + 1].strip()
+    assert args[args.index('--title') + 1] == os.environ['TITLE']
+    assert args[args.index('--notes-file') + 1] == os.environ['TEXT_FILE']
     pathlib.Path(args[args.index('--notes-file') + 1]).read_text()
 elif args[:2] == ['release', 'view']:
     print(42)
@@ -333,7 +417,13 @@ elif args == ['api', 'repos/cortexkit/broca/releases/42']:
     assets = json.loads(pathlib.Path('fixture-inventory.json').read_text())
     if os.getenv('REPLACE_ASSET'):
         assets[0]['id'] += 100
-    print(json.dumps({'tag_name': os.environ['TAG'], 'draft': True, 'assets': assets}))
+    title = os.getenv('DRAFT_TITLE')
+    if title is None:
+        title = pathlib.Path('release-text/title.txt').read_text(encoding='utf-8').rstrip('\\n')
+    body = os.getenv('DRAFT_BODY')
+    if body is None:
+        body = pathlib.Path('release-text/text.md').read_text(encoding='utf-8')
+    print(json.dumps({'tag_name': os.environ['TAG'], 'draft': True, 'assets': assets, 'title': title, 'body': body}))
 elif args[:3] == ['api', '-H', 'Accept: application/octet-stream']:
     asset_id = int(args[-1].split('/')[-1])
     asset = next(a for a in json.loads(pathlib.Path('fixture-inventory.json').read_text()) if a['id'] == asset_id)
@@ -412,10 +502,16 @@ with open(os.environ['CALLS'], 'a') as log:
                     self.notes.unlink()
                 else:
                     self.notes.write_text(content)
-                run = self.run_step('github-assets', 'draft')
+                run = self.run_step('github-assets', 'check')
                 self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertIn('missing or empty release notes', run.stderr)
                 self.assert_no_draft_created()
+
+    def test_check_refuses_unreadable_release_list(self):
+        run = self.run_step('github-assets', 'check', RELEASES='{"message": "Bad credentials"}')
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('cannot read the GitHub release list', run.stderr)
+        self.assert_no_draft_created()
 
     def test_draft_refuses_a_windows_manifest_other_than_complete_before_github(self):
         for windows in ({'status': 'release incomplete', 'native_suite_passed': False},
@@ -425,9 +521,10 @@ with open(os.environ['CALLS'], 'a') as log:
             with self.subTest(windows=windows):
                 manifest = {'requires_core': '2.3.4', 'windows': windows}
                 (self.root / 'release-manifest.json').write_text(json.dumps(manifest))
-                run = self.run_step('github-assets', 'draft')
-                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
-                self.assertIn('release-manifest.json must set windows to', run.stderr)
+                for mode in ('check', 'draft'):
+                    run = self.run_step('github-assets', mode)
+                    self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                    self.assertIn('release-manifest.json must set windows to', run.stderr)
         self.assertEqual(self.events('gh'), [])
 
     def test_draft_refuses_malformed_stores_and_formats_before_github(self):
@@ -459,11 +556,21 @@ with open(os.environ['CALLS'], 'a') as log:
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_draft_creates_unpublished_release_and_emits_id(self):
+        check = self.run_step('github-assets', 'check')
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertEqual((self.root / 'output').read_text(), 'first-version=\n')
+        # Each workflow step gets its own output file.
+        (self.root / 'output').unlink()
         run = self.run_step('github-assets', 'draft')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual((self.root / 'output').read_text(), 'release_id=42\n')
         self.assertEqual([cmd[:2] for cmd in self.events('gh')],
                          [['api', '--paginate'], ['release', 'create'], ['release', 'view']])
+        title, text, create = self.draft_create_call()
+        self.assertEqual(title, self.fixture_title)
+        self.assertEqual(text, SHARED_TEXT)
+        self.assertNotIn('--generate-notes', create)
+        self.assertFalse(self.docs_log.exists())
 
     def draft_create_call(self):
         create, = [call for call in self.events('gh') if call[:2] == ['release', 'create']]
@@ -472,29 +579,49 @@ with open(os.environ['CALLS'], 'a') as log:
         self.assertEqual(notes_file, 'release-text/text.md')
         return title, (self.root / notes_file).read_text(encoding='utf-8'), create
 
-    def test_first_release_title_and_text_without_whats_new(self):
-        self.notes.unlink()
-        run = self.run_step('github-assets', 'draft', RELEASES='[[]]')
+    def test_first_public_release_check_outputs_first_version_without_whats_new(self):
+        for releases in (
+                '[[]]',
+                json.dumps([[{'tag_name': 'v1.2.0', 'draft': True, 'prerelease': False}]]),
+                json.dumps([[{'tag_name': 'v1.2.1', 'draft': False, 'prerelease': True}]])):
+            with self.subTest(releases=releases):
+                self.notes.unlink(missing_ok=True)
+                (self.root / 'output').unlink(missing_ok=True)
+                run = self.run_step('github-assets', 'check', RELEASES=releases)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual((self.root / 'output').read_text(), f'first-version={VERSION}\n')
+                self.assertFalse(self.docs_log.exists())
+        (self.root / 'output').unlink()
+        run = self.run_step('github-assets', 'draft')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        title, text, create = self.draft_create_call()
-        self.assertEqual(title, 'Model Runner (Broca) 1.2.3')
+        _, text, _ = self.draft_create_call()
         self.assertEqual(text, SHARED_TEXT)
         self.assertNotIn("What's new", text)
-        self.assertNotIn('--generate-notes', create)
-        # The docs address is checked only when publishing, never at draft time.
         self.assertFalse(self.docs_log.exists())
 
-    def test_later_release_text_ends_with_whats_new_lines(self):
-        self.notes.write_text('- Fixed a crash.\n- Added a tool.\n')
+    def test_later_release_check_outputs_empty_first_version_and_uses_notes(self):
+        run = self.run_step('github-assets', 'check')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual((self.root / 'output').read_text(), 'first-version=\n')
+        (self.root / 'output').unlink()
+        expected = SHARED_TEXT + "\n## What's new\n\n- Fixed a crash.\n- Added a tool.\n"
+        (self.root / 'release-text/text.md').write_text(expected, encoding='utf-8')
         run = self.run_step('github-assets', 'draft')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         title, text, _ = self.draft_create_call()
         self.assertEqual(title, 'Model Runner (Broca) 1.2.3')
-        self.assertEqual(text, SHARED_TEXT + "\n## What's new\n\n- Fixed a crash.\n- Added a tool.\n")
+        self.assertEqual(text, expected)
+
+    def test_draft_refuses_missing_title_or_text_file_from_release_text(self):
+        for env in ({'TITLE': ''}, {'TEXT_FILE': 'release-text/missing.md'}):
+            with self.subTest(env=env):
+                run = self.run_step('github-assets', 'draft', **env)
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertNotIn(['release', 'create'], [call[:2] for call in self.events('gh')])
 
     def test_later_release_missing_notes_file_is_refused(self):
         self.notes.unlink()
-        run = self.run_step('github-assets', 'draft')
+        run = self.run_step('github-assets', 'check')
         self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('missing or empty release notes', run.stderr)
         self.assert_no_draft_created()
@@ -505,21 +632,10 @@ with open(os.environ['CALLS'], 'a') as log:
                 json.dumps([[{'tag_name': 'v1.2.2', 'draft': True, 'prerelease': False}]]),
                 json.dumps([[{'tag_name': 'v1.2.2', 'draft': False, 'prerelease': True}]])):
             with self.subTest(releases=releases):
-                run = self.run_step('github-assets', 'draft', RELEASES=releases)
+                run = self.run_step('github-assets', 'check', RELEASES=releases)
                 self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertIn('must not exist for the first public release', run.stderr)
                 self.assert_no_draft_created()
-        # Drafts and prereleases don't count as published: without a notes file this is
-        # still the first public release and drafts fine, without What's new.
-        releases = json.dumps([[
-            {'tag_name': 'v1.2.0', 'draft': True, 'prerelease': False},
-            {'tag_name': 'v1.2.1', 'draft': False, 'prerelease': True},
-        ]])
-        self.notes.unlink()
-        run = self.run_step('github-assets', 'draft', RELEASES=releases)
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        _, text, _ = self.draft_create_call()
-        self.assertEqual(text, SHARED_TEXT)
 
     def test_draft_refuses_a_missing_or_blank_module_page_before_github(self):
         for content in (None, ' \n'):
@@ -528,9 +644,10 @@ with open(os.environ['CALLS'], 'a') as log:
                     self.page.unlink()
                 else:
                     self.page.write_text(content)
-                run = self.run_step('github-assets', 'draft')
-                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
-                self.assertIn('missing or empty module page: docs/module/broca.md', run.stderr)
+                for mode in ('check', 'draft'):
+                    run = self.run_step('github-assets', mode)
+                    self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                    self.assertIn('missing or empty module page: docs/module/broca.md', run.stderr)
         self.assertEqual(self.events('gh'), [])
 
     def test_verify_attaches_the_module_page_with_a_sha256_sidecar(self):
@@ -712,6 +829,57 @@ print(hashlib.sha256(pathlib.Path(args[0]).read_bytes()).hexdigest() + '  ' + ar
         self.assertIn('assets changed after verification', run.stderr)
         self.assertNotIn('PATCH', [arg for call in self.events('gh') for arg in call])
 
+    def test_check_docs_retries_a_transient_failure_and_stops_after_three_dead_answers(self):
+        spec = importlib.util.spec_from_file_location(
+            'release_helper', ROOT / 'scripts/release/release.py')
+        release = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release)
+
+        def reply(status):
+            response = mock.MagicMock()
+            response.__enter__.return_value.status = status
+            return response
+
+        with mock.patch.object(release.time, 'sleep') as sleep:
+            answers = [urllib.error.HTTPError(DOCS_URL, 503, '', {}, io.BytesIO()), reply(200)]
+            with mock.patch.object(release.urllib.request, 'urlopen', side_effect=answers) as opened:
+                release.check_docs(DOCS_URL)
+            self.assertEqual(opened.call_count, 2)
+            sleep.assert_called_once_with(5)
+
+            with mock.patch.object(release.urllib.request, 'urlopen',
+                                   side_effect=lambda *a, **k: reply(404)) as opened:
+                with self.assertRaisesRegex(ValueError, 'answers 404, not 200'):
+                    release.check_docs(DOCS_URL)
+            self.assertEqual(opened.call_count, 3)
+
+    def test_publish_refuses_a_draft_whose_text_changed(self):
+        self.prepare_assets()
+        verify = self.run_step('github-assets', 'verify')
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        self.stub_publish_git()
+        for env in ({'DRAFT_TITLE': 'Changed title'}, {'DRAFT_BODY': 'Changed body'}):
+            with self.subTest(env=env):
+                run = self.run_step('github-assets', 'publish', **env)
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn('draft title or text differs from release-text', run.stderr)
+                self.assertNotIn('PATCH', [arg for call in self.events('gh') for arg in call])
+        # Control: the unchanged draft publishes, without touching the docs URL before text is checked.
+        run = self.run_step('github-assets', 'publish')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(self.events('gh')[-1][:3], ['api', '--method', 'PATCH'])
+
+    def test_publish_refuses_missing_release_text_files(self):
+        self.prepare_assets()
+        verify = self.run_step('github-assets', 'verify')
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        self.stub_publish_git()
+        (self.root / 'release-text/text.md').unlink()
+        run = self.run_step('github-assets', 'publish')
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertNotIn('PATCH', [arg for call in self.events('gh') for arg in call])
+        self.assertFalse(self.docs_log.exists())
+
     def test_publish_refuses_a_docs_address_that_does_not_answer_200(self):
         self.prepare_assets()
         verify = self.run_step('github-assets', 'verify')
@@ -745,6 +913,9 @@ print(hashlib.sha256(pathlib.Path(args[0]).read_bytes()).hexdigest() + '  ' + ar
         self.assertIn('network access is forbidden in release tests', child.stderr)
         # Full draft + verify + publish flow completes against the local mocks alone.
         self.notes.unlink()
+        check = self.run_step('github-assets', 'check', RELEASES='[[]]')
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        (self.root / 'output').unlink()
         draft = self.run_step('github-assets', 'draft', RELEASES='[[]]')
         self.assertEqual(draft.returncode, 0, draft.stdout + draft.stderr)
         self.assertFalse(self.docs_log.exists())

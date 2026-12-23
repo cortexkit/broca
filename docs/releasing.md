@@ -29,7 +29,8 @@ the deploy tag, unless `--no-publish` is set. A `--features` build is never push
    both the script and the workflow refuse it. Land the notes and manifest **before**
    the chosen version is tagged by the internal lane; never retag a prior deploy.
    Keep `docs/module/broca.md` current at that commit too: the release attaches it as
-   the documentation site's page, and a missing or empty page refuses the release.
+   the documentation site's page, its heading and first sentence supply the release
+   title and opening sentence, and a missing or empty page refuses the release.
 3. On native macOS or Linux with Git, an authenticated upstream `gh` that can read
    drafts and dispatch Actions, Python 3.11+, curl, Rust and cargo-nextest, check out
    clean `master` at the same commit as `origin/master`. Both the workspace version
@@ -82,8 +83,12 @@ branch with the workflow and the matching crate version. It needs no release tag
 or passing push-triggered CI run. It runs the same builds, version smoke tests,
 and packaging as the release (including macOS signing and notarization). Download
 the two ZIPs and their SHA-256 sidecars for each platform from the run's
-`release-<platform>` Actions artifacts. The rehearsal creates no draft and
-publishes nothing to GitHub Releases.
+`release-<platform>` Actions artifacts. It also writes the release title and text
+with the same pinned `release-text` action and inputs as the release workflow (same
+`first-version` rule from earlier public releases, and `check-docs` off so it never
+opens the docs address). The title and text are printed in the job log and uploaded
+as the `release-text` run artifact (`title.txt` and `text.md`). The rehearsal creates
+no draft and publishes nothing to GitHub Releases.
 
 ## What is published
 
@@ -112,26 +117,37 @@ Both Linux targets use checksum-pinned Zig and cargo-zigbuild to build against
 glibc 2.28, the CortexKit core minimum. Before packaging, the workflow uses
 `readelf -V` to verify that neither Linux executable requires a newer glibc.
 
-The workflow first verifies the commit, tag, manifest and module page, then builds the
-release title and text with `scripts/release/release_text.py` and creates a GitHub
-draft with them. The title is `Model Runner (Broca) X.Y.Z` (the heading of
-`docs/module/broca.md`, `(Broca)`, and the version without `v`). The text is the shared
-CortexKit wording: the first sentence of `docs/module/broca.md`, the install/upgrade
-note, the minimum required core version from `release-manifest.json`'s `requires_core`,
-and a link to
+The workflow first verifies the commit, tag, manifest and module page. The `draft` job
+then runs `github-assets.sh check` to check the manifest, earlier GitHub releases and
+the notes file against those releases, and to pass `first-version` to the shared
+`release-text` action from `cortexkit/commons` (pinned by full commit, like
+`third-party-notices`). `first-version` is this version when no non-draft,
+non-prerelease GitHub release exists yet, and empty once one exists, so only the first
+public release omits `What's new`. The action reads `release-manifest.json` and
+`docs/module/broca.md`, and `github-assets.sh draft` creates a GitHub draft with the
+step's `title` and `text-file` and saves the `release-text` folder as an artifact. The
+title is `Model Runner (Broca) X.Y.Z` (the heading of `docs/module/broca.md`,
+`(Broca)`, and the version without `v`). The text is the shared CortexKit wording: the
+first sentence of `docs/module/broca.md`, the install/upgrade note, the minimum
+required core version from `release-manifest.json`'s `requires_core`, and a link to
 <https://docs.cortexkit.io/broca/>. From the second public release on it ends with a
-`What's new` section holding `.cortexkit/release-notes/vX.Y.Z.md`, never a list of
-commits; the first public release has no `What's new` section. After all five builds
-succeed, it adds the manifest, the module page and the page's checksum to the build
-artifacts, uploads the complete asset set (23 files) to that draft, downloads each
-asset from GitHub Releases by ID, and compares the bytes and checksums against the
-uploaded files. Before the upload and after the download it also refuses any ZIP that
-does not hold exactly its executable and notices. The publish job rechecks the draft's
-asset IDs and tag and checks that <https://docs.cortexkit.io/broca/> answers HTTP 200
-before making it public. The docs check runs only when publishing, not in a rehearsal
-or dry run, so a dead docs link leaves the draft unpublished. Failed builds, asset
-checks or a dead docs link leave only a draft. Inspect the failed job and the draft
-before retrying; the script will not overwrite a draft or republish a released version.
+`What's new` section holding `.cortexkit/release-notes/vX.Y.Z.md` (a leading `# `
+heading is left out), never a list of commits; the first public release has no
+`What's new` section. After all five builds succeed, `verify-assets` adds the
+manifest, the module page and the page's checksum to the build artifacts, uploads the
+complete asset set (23 files) to that draft, downloads each asset from GitHub Releases
+by ID, and compares the bytes and checksums against the uploaded files. Before the
+upload and after the download it also refuses any ZIP that does not hold exactly its
+executable and notices. The `publish` job downloads `verified-inventory` and the
+`release-text` artifact and, before making the draft public, rechecks that the draft's
+asset IDs and tag commit are unchanged, that the draft's title and text on GitHub still
+match `title.txt` and `text.md`, and that <https://docs.cortexkit.io/broca/> answers
+HTTP 200. The docs check runs only when publishing, not at draft creation, in a
+rehearsal or in a dry run, so a dead docs link leaves the draft unpublished. Failed
+builds, asset checks, changed draft text or a dead docs link leave only a draft; a
+failed publish job can be run again from its artifacts once the cause is fixed.
+Inspect the failed job and the draft before retrying; the script will not overwrite
+an existing draft or republish a released version.
 
 ## macOS signing
 

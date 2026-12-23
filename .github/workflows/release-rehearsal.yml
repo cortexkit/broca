@@ -24,6 +24,45 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: python3 scripts/release/release.py version "$VERSION"
 
+  release-text:
+    needs: verify-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Check manifest and find the first public version
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          python3 scripts/release/release.py inputs "$VERSION"
+          releases=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          first_version=$(python3 scripts/release/release.py first-version "$VERSION" <<<"$releases")
+          echo "first-version=$first_version" >> "$GITHUB_OUTPUT"
+      - name: Write the release's title and text
+        id: release-text
+        uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
+        with:
+          module-id: broca
+          module-name: Broca
+          version: ${{ inputs.version }}
+          page: docs/module/broca.md
+          manifest: release-manifest.json
+          changes: .cortexkit/release-notes/v${{ inputs.version }}.md
+          first-version: ${{ steps.check.outputs.first-version }}
+          # A rehearsal has no tag and may run before the docs page is public.
+          check-docs: 'false'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-text
+          path: release-text/
+          if-no-files-found: error
+
   build:
     needs: verify-version
     uses: ./.github/workflows/release-build.yml
