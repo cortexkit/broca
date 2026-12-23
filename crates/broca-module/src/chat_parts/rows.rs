@@ -188,20 +188,29 @@ impl PartRows {
         read.map_err(|error| self.fail(error))
     }
 
-    /// The refusal of a read that failed on the part, or `None` when the part isn't why.
-    pub(crate) fn refusal(&self) -> Option<ServeError> {
-        let failed = *self
+    /// Why a read failed on the part, or `None` when the part isn't why.
+    fn failed(&self) -> Option<PartError> {
+        *self
             .failed
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        failed.map(|error| super::unreadable(&self.through, error))
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The refusal of a read of only this part that failed. What isn't known to be the part's
-    /// files is what they hold: rows that no build of this module writes.
+    /// Why a read of only this part failed. When reading the files noted no failure, they hold rows
+    /// that no build of this module writes, so the part counts as damaged.
+    pub(crate) fn error(&self) -> PartError {
+        self.failed().unwrap_or(PartError::Damaged)
+    }
+
+    /// The refusal of a read that failed on the part, or `None` when the part isn't why.
+    pub(crate) fn refusal(&self) -> Option<ServeError> {
+        let failed = self.failed()?;
+        Some(super::unreadable(&self.through, failed))
+    }
+
+    /// The refusal of a read of only this part that failed (see [`PartRows::error`]).
     pub(crate) fn refused(&self) -> ServeError {
-        self.refusal()
-            .unwrap_or_else(|| super::unreadable(&self.through, PartError::Damaged))
+        super::unreadable(&self.through, self.error())
     }
 
     /// The medium with digest `sha256` that a message of the part holds.
