@@ -287,6 +287,9 @@ impl ServeHandler for ImportLogHandler {
                     .with_detail(serde_json::json!({"expected": 9, "sent": 7})),
                 ))
             }
+            broca_module::store_import::StoreCommand::MoveIn(_) => {
+                unimplemented!("harness_move.import never routes as a store command here")
+            }
             broca_module::store_import::StoreCommand::ApplyView(_) => {
                 unimplemented!("session.apply_view never routes as a store command here")
             }

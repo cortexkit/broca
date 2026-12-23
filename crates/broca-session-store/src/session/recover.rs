@@ -719,6 +719,10 @@ impl<B: SessionBackend> Session<B> {
         let media = super::media_index::recovery_commit(media, intent_seq);
         let mut settled = operations;
         settled.open_change = None;
+        // The new log starts from this state, and the records sealed here aren't folded again.
+        for (_, record) in &ledger {
+            raise_tag_high(&checkpoint.conversation, &mut settled, record);
+        }
 
         let activity_ms = activity.newest_activity_ms;
         let mut session = Session {
@@ -736,6 +740,7 @@ impl<B: SessionBackend> Session<B> {
             window: OpenLogIndex::from_checkpoint(activity_ms, intent_seq + 1),
             imported: Default::default(),
             checked_import: None,
+            goes_on: false,
             enrollment: Default::default(),
             sealed_entries: Default::default(),
             observer: None,

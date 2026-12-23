@@ -29,6 +29,7 @@ pub mod daemon_upgrade;
 pub mod flow_providers;
 pub mod hook_plane;
 pub mod late_results;
+pub mod package_route;
 pub mod plan_fetch;
 pub mod private_content;
 mod provider_catalog;
@@ -62,6 +63,7 @@ pub use flow_providers::{
 };
 pub use hook_plane::SubcHookPlane;
 pub use late_results::{late_entry_tool_result, LateResultsError, LateResultsFeed};
+pub use package_route::{PackageRouteError, SubcPackageRoute};
 pub use plan_fetch::{SubcPlanAdmitter, SubcPlanFetcher};
 pub use private_content::{ImageResolveError, ResolvedImage};
 pub use private_content::{

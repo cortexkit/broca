@@ -152,13 +152,6 @@ pub struct Page {
     pub next_offset: Option<u64>,
 }
 
-/// Who asks for a page: a route, whose caller has to be the package's reader or the session's
-/// owner, or this module itself.
-enum Asking<'a> {
-    Route(Option<&'a BindPrincipal>, &'a SendScope),
-    Itself,
-}
-
 impl LineageRegistry {
     /// Exports the messages that the frozen session `key` has in use, for the module
     /// `request.reader`, and answers how large the package is. The same request again answers the
@@ -276,8 +269,8 @@ impl LineageRegistry {
         recorded
     }
 
-    /// A page of the package `package_id`, for the caller of a route.
-    pub async fn package_page_for(
+    /// A page of the package `package_id`, for its reader or the session's owner.
+    pub async fn package_page(
         &self,
         principal: Option<&BindPrincipal>,
         scope: &SendScope,
@@ -286,42 +279,21 @@ impl LineageRegistry {
         limit: u64,
     ) -> Result<Page, PackageError> {
         let key = self.session_of_package(package_id)?;
-        let asking = Asking::Route(principal, scope);
-        self.cut_package(&key, asking, package_id, offset, limit)
-            .await
-    }
-
-    /// A page of the package `package_id` of the session `key`, for this module itself: a chat can
-    /// move to another session here without a route in between.
-    pub async fn package_page(
-        &self,
-        key: &LineageKey,
-        package_id: &str,
-        offset: u64,
-        limit: u64,
-    ) -> Result<Page, PackageError> {
-        self.cut_package(key, Asking::Itself, package_id, offset, limit)
-            .await
-    }
-
-    async fn cut_package(
-        &self,
-        key: &LineageKey,
-        asking: Asking<'_>,
-        package_id: &str,
-        offset: u64,
-        limit: u64,
-    ) -> Result<Page, PackageError> {
-        let held = self.package(key, asking, package_id).await?;
+        let held = self.package(&key, principal, scope, package_id).await?;
         check_limit(limit)?;
         let page = held.package.page(offset, limit);
         let (bytes, next_offset) = page.ok_or_else(past_the_end)?;
         Ok(Page { bytes, next_offset })
     }
 
-    /// A page of the file that the package `package_id` calls `media_ref`, for the caller of a
-    /// route.
-    pub async fn media_page_for(
+    /// A page of the file that the package `package_id` calls `media_ref`, for the package's reader
+    /// or the session's owner.
+    ///
+    /// A stored file is sealed and checked as one piece, so none of its bytes can be trusted, or
+    /// served, before all are read: reading only the page's range would skip that check. The file
+    /// is read into the 64 MiB of memory that `session.media_read` shares, which the largest file a
+    /// chat takes just fits, and pages are cut from there until other files need the room.
+    pub async fn media_page(
         &self,
         principal: Option<&BindPrincipal>,
         scope: &SendScope,
@@ -330,39 +302,8 @@ impl LineageRegistry {
         offset: u64,
         limit: u64,
     ) -> Result<Page, PackageError> {
-        let key = self.session_of_package(package_id)?;
-        let asking = Asking::Route(principal, scope);
-        self.cut_medium(&key, asking, package_id, media_ref, offset, limit)
-            .await
-    }
-
-    /// [`Self::media_page_for`] for this module itself.
-    pub async fn media_page(
-        &self,
-        key: &LineageKey,
-        package_id: &str,
-        media_ref: &str,
-        offset: u64,
-        limit: u64,
-    ) -> Result<Page, PackageError> {
-        self.cut_medium(key, Asking::Itself, package_id, media_ref, offset, limit)
-            .await
-    }
-
-    /// A stored file is sealed and checked as one piece, so none of its bytes can be trusted, or
-    /// served, before all are read: reading only the page's range would skip that check. The file
-    /// is read into the 64 MiB of memory that `session.media_read` shares, which the largest file a
-    /// chat takes just fits, and pages are cut from there until other files need the room.
-    async fn cut_medium(
-        &self,
-        key: &LineageKey,
-        asking: Asking<'_>,
-        package_id: &str,
-        media_ref: &str,
-        offset: u64,
-        limit: u64,
-    ) -> Result<Page, PackageError> {
-        let held = self.package(key, asking, package_id).await?;
+        let key = &self.session_of_package(package_id)?;
+        let held = self.package(key, principal, scope, package_id).await?;
         let medium =
             held.package.media.get(media_ref).ok_or_else(|| {
                 PackageError::invalid("media_ref", "the package names no such file")
@@ -453,14 +394,15 @@ impl LineageRegistry {
     }
 
     /// The package `package_id` of the session `key`, from memory or made again, if it may be read
-    /// by whoever is `asking` and is still there. Writes nothing.
+    /// by the caller and is still there. Writes nothing.
     ///
     /// The session's head and the length of its log are read for every page. The session itself is
     /// loaded only when it was written since the page before.
     async fn package(
         &self,
         key: &LineageKey,
-        asking: Asking<'_>,
+        principal: Option<&BindPrincipal>,
+        scope: &SendScope,
         package_id: &str,
     ) -> Result<Held, PackageError> {
         let Some(runtime) = self.store_holding(key)? else {
@@ -475,7 +417,7 @@ impl LineageRegistry {
         let position = stored_position(&runtime, key, &addr).await?;
         let held = packages.get(&addr.0, package_id);
         if let Some(held) = held.filter(|held| position.is_some() && held.seen_at == position) {
-            self.admit(key, asking, &held.receipt).await?;
+            self.admit(key, principal, scope, &held.receipt).await?;
             self.check_age(&addr, package_id, &held.receipt)?;
             return Ok(held);
         }
@@ -486,7 +428,7 @@ impl LineageRegistry {
             PackageError::Gone
         })?;
         let receipt = &export.receipt;
-        self.admit(key, asking, receipt).await?;
+        self.admit(key, principal, scope, receipt).await?;
         if export.released == Some(true) {
             packages.forget(&addr.0, Some(package_id));
             return Err(PackageError::Gone);
@@ -542,12 +484,10 @@ impl LineageRegistry {
     async fn admit(
         &self,
         key: &LineageKey,
-        asking: Asking<'_>,
+        principal: Option<&BindPrincipal>,
+        scope: &SendScope,
         receipt: &HarnessPackage,
     ) -> Result<(), PackageError> {
-        let Asking::Route(principal, scope) = asking else {
-            return Ok(());
-        };
         let reader = BindPrincipal::Reserved {
             module_id: receipt.reader.clone(),
         };

@@ -2034,13 +2034,14 @@ pub trait ServeHandler: Send + Sync {
     async fn check_release_migration(&self, session: &LineageKey) -> Result<(), ServeError> {
         self.check_migration(session, true).await
     }
-    /// Answers `method` when it leaves a session or releases a part, or `None` when it doesn't,
+    /// Answers `method` when it takes a chat in, leaves a session or releases a part, or `None` when it doesn't,
     /// or when this build doesn't serve those yet (`crate::sealed_history`).
     async fn sealed_history(
         &self,
         _session: &LineageKey,
         _principal: Option<&broca_protocol::BindPrincipal>,
         _scope: &broca_protocol::SendScope,
+        _project: Option<crate::move_in::Project>,
         _method: &str,
         _params: &serde_json::Value,
     ) -> Option<Result<serde_json::Value, crate::registry::leaving::SealedHistoryError>> {
@@ -3045,12 +3046,15 @@ impl ServeHandler for crate::LineageRegistry {
         session: &LineageKey,
         principal: Option<&broca_protocol::BindPrincipal>,
         scope: &broca_protocol::SendScope,
+        project: Option<crate::move_in::Project>,
         method: &str,
         params: &serde_json::Value,
     ) -> Option<Result<serde_json::Value, crate::registry::leaving::SealedHistoryError>> {
         use crate::sealed_history::{decode, run, SERVED};
         Some(match decode(method, params, SERVED)? {
-            Ok(operation) => Box::pin(run(self, session, principal, scope, operation)).await,
+            Ok(operation) => {
+                Box::pin(run(self, session, principal, scope, project, operation)).await
+            }
             Err(error) => Err(error),
         })
     }

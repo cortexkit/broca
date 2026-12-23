@@ -334,6 +334,9 @@ pub struct StoreActor<B: SessionBackend> {
     /// A `session.release` this actor recorded, waiting to learn whether the actor deletes the
     /// session at once (`deleted`) or not (`pending`).
     release_waiter: Option<oneshot::Sender<crate::actor::ReleaseOutcome>>,
+    /// The messages that came with the chat, read when the first send had to be compared with them
+    /// (see `sent_before`).
+    came_with_chat: Option<sent_before::CameWithChat>,
     /// Where a test stops an import as a crash would.
     #[cfg(test)]
     import_cut: Option<crate::store_import_stage::ImportCut>,
@@ -679,6 +682,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             class_placement: None,
             import_staging: None,
             import_batch: broca_session_store::session::MAX_BATCH_RECORDS,
+            came_with_chat: None,
             head_scoped: false,
             release_waiter: None,
             #[cfg(test)]
@@ -1430,6 +1434,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         let _ = reply.send(outcome);
                         return false;
                     }
+                }
+                if let Some(outcome) = self.sent_before(&request, delivery, &key).await {
+                    let _ = reply.send(outcome);
+                    return false;
                 }
                 let run_id = match self.send_run_id(assigned.as_ref(), &key, phases).await {
                     Ok(run_id) => run_id,
@@ -4863,6 +4871,7 @@ mod inline_import;
 mod keep_warm;
 mod memory;
 mod mid_run_apply;
+mod move_in;
 mod moved_here;
 mod ordered;
 mod park;
@@ -4881,6 +4890,7 @@ mod run_start;
 mod saved_reset_wait;
 mod scopes;
 mod send_preview;
+mod sent_before;
 mod service_tier;
 mod shutdown;
 #[cfg(test)]
@@ -4924,6 +4934,8 @@ mod loop_error_tests;
 mod media_wait_tests;
 #[cfg(test)]
 mod memory_tests;
+#[cfg(test)]
+pub(crate) mod move_in_tests;
 #[cfg(test)]
 mod moved_here_tests;
 #[cfg(test)]

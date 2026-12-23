@@ -46,6 +46,8 @@ pub enum SealedHistoryError {
     PartInUse,
     /// An export, a page or a package's release was refused.
     Package(PackageError),
+    /// A chat wasn't taken in, for a reason that has its own code.
+    Import(Box<crate::store_import::ImportRefusal>),
     /// Something is in the way that passes; the same request may succeed later.
     Transient(String),
     /// A freeze or an abort was refused.
@@ -60,6 +62,7 @@ impl SealedHistoryError {
             Self::NotPermitted => errors::HARNESS_MOVE_NOT_PERMITTED,
             Self::PartInUse => errors::SEALED_PART_IN_USE,
             Self::Package(error) => error.code(),
+            Self::Import(refusal) => refusal.code,
             Self::Transient(_) => errors::TRANSIENT,
             Self::Move(refusal) => refusal.code(),
         }
@@ -73,6 +76,7 @@ impl SealedHistoryError {
             Self::PartInUse => "a session still needs the messages of this part".into(),
             Self::Move(refusal) => refusal.message(),
             Self::Package(error) => error.message(),
+            Self::Import(refusal) => refusal.message.clone(),
         }
     }
 
@@ -84,6 +88,7 @@ impl SealedHistoryError {
             } => Some(serde_json::json!({ "field": field })),
             Self::Move(refusal) => refusal.detail(),
             Self::Package(error) => error.detail(),
+            Self::Import(refusal) => refusal.detail.clone(),
             _ => None,
         }
     }

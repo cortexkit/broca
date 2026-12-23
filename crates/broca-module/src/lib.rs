@@ -44,6 +44,7 @@ pub mod late_results_store;
 pub mod lease_sweep;
 mod memory_relief;
 pub mod memory_report;
+pub mod move_in;
 pub mod move_package;
 mod notice_yield;
 pub mod opener;

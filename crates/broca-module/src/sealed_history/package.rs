@@ -102,14 +102,13 @@ pub(super) async fn run(
         }
         Operation::PackagePage(request) => {
             let (package_id, offset) = (request.package_id.as_str(), request.offset);
-            let page =
-                registry.package_page_for(principal, scope, package_id, offset, request.limit);
+            let page = registry.package_page(principal, scope, package_id, offset, request.limit);
             serde_json::to_value(PageAnswer::new(package_id, None, offset, page.await?))
         }
         Operation::MediaPage(request) => {
             let (package_id, offset) = (request.package_id.as_str(), request.offset);
             let media_ref = request.media_ref.as_str();
-            let page = registry.media_page_for(
+            let page = registry.media_page(
                 principal,
                 scope,
                 package_id,

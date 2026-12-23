@@ -62,6 +62,7 @@ pub(crate) async fn check<B: SessionBackend>(
         same_as_entries(session, &exported).await;
         there_and_back(session, &exported).await;
         crate::move_package::tests::check(session, parts, &exported).await;
+        crate::store_actor::move_in_tests::out_and_back(session, parts, &exported).await;
     }
     Some(exported)
 }
@@ -190,7 +191,7 @@ async fn same_as_entries<B: SessionBackend>(session: &Session<B>, exported: &[Ne
 }
 
 /// The signatures' model, and the kind of request that takes them back.
-async fn signed_by<B: SessionBackend>(
+pub(crate) async fn signed_by<B: SessionBackend>(
     session: &Session<B>,
     exported: &[NeutralMessage],
 ) -> Signatures {
