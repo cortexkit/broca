@@ -259,6 +259,7 @@ impl Direct {
         let view = Session::view(backend, SessionAddr(ADDR.into()), &triple(), &deployment())
             .await
             .unwrap();
+        crate::store_export::tests::check(&view, &self.parts).await;
         let page = crate::store_read::serve_view(&view, &self.parts, &Self::opted())
             .await
             .unwrap();

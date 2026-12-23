@@ -18,7 +18,7 @@ use crate::{ConvertError, NeutralMessage, ResultPlace};
 /// Where the parts of a message and the results of its own calls stand, when each result stands
 /// right after its call.
 pub(crate) struct Layout {
-    parts: Vec<usize>,
+    pub parts: Vec<usize>,
     /// For each part, the position of its result.
     pub results: Vec<Option<usize>>,
 }
@@ -152,7 +152,7 @@ pub(crate) fn join_carried(
 
 /// The positions of `parts` parts that stand between results at the ascending positions
 /// `results`.
-fn around(results: &[usize], parts: usize) -> Vec<usize> {
+pub(crate) fn around(results: &[usize], parts: usize) -> Vec<usize> {
     let all = 0..parts + results.len();
     all.filter(|at| results.binary_search(at).is_err())
         .take(parts)
@@ -212,6 +212,7 @@ fn take_results(
         results: places,
         results_inline: false,
         media: Vec::new(),
+        result_forms: Vec::new(),
         signatures: Vec::new(),
         listed: message.listed,
     })
@@ -252,7 +253,7 @@ fn position(item: &Value) -> Option<usize> {
 }
 
 /// Give each part of `message` the position that `new` has for its old one, wherever it is named.
-fn rename_parts(
+pub(crate) fn rename_parts(
     message: &mut NeutralMessage,
     new: &HashMap<usize, usize>,
 ) -> Result<(), ConvertError> {
@@ -280,6 +281,9 @@ fn rename_parts(
     }
     for signed in &mut message.signatures {
         rename(&mut signed.part)?;
+    }
+    for form in &mut message.result_forms {
+        rename(&mut form.part)?;
     }
     for name in ["notices", "host_frames", "reasoning_summaries"] {
         let items = message.facts.get_mut(name).and_then(Value::as_array_mut);

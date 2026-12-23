@@ -37,6 +37,7 @@ fn message(sample: &Value) -> NeutralMessage {
             })
             .collect(),
         results_inline: sample["results_inline"].as_bool().unwrap(),
+        result_forms: Vec::new(),
         media: list("media")
             .iter()
             .map(|medium| Medium {
@@ -84,6 +85,7 @@ fn check(name: &str, messages: Vec<NeutralMessage>, rows: &[Value]) {
         assert_eq!(written, row, "{name}, message {}", message.entry.ordinal);
     }
     assert_eq!(restore(&page).unwrap(), expected, "{name}");
+    assert_reads_closed(&page, &expected);
     let own = own_rows(messages, 1, 0).unwrap_or_else(|error| panic!("{name}: {error}"));
     let source = restore_source(&own.rows, &own.places).unwrap();
     assert_eq!(source, expected, "{name}");

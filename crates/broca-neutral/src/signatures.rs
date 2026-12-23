@@ -267,6 +267,24 @@ pub(crate) fn of_block(
     )))
 }
 
+/// The signature of `block` as another program can use it: the provider's own text, under the
+/// model that made it. `None` when the stored message doesn't name that model, and for an OpenAI
+/// reasoning item without its id, because OpenAI takes neither back. What OpenAI keeps beside a
+/// text or a call isn't a signature.
+pub fn provider_signature(message: &Message, block: &ContentBlock) -> Option<Signature> {
+    use EncryptedReasoningFormat::{OpenAiResponses, OpenAiResponsesChatgpt};
+    if let ContentBlock::RedactedReasoning {
+        data,
+        provider_format: Some(OpenAiResponses | OpenAiResponsesChatgpt),
+    } = block
+    {
+        if !is_reasoning_item(data) {
+            return None;
+        }
+    }
+    of_block(message, block).ok().flatten()
+}
+
 /// How `block` is sealed, as a compaction provider reads it.
 pub(crate) fn seal_of(block: &ContentBlock) -> Seal {
     match block {

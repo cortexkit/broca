@@ -1,12 +1,14 @@
 //! What `session.entries` and `session.read` serve beside a message, as the store's facts records.
 
+use std::sync::Arc;
+
 use broca_protocol::content::{ContentBlock, Message};
 use broca_protocol::ids::ToolCallId;
 use broca_protocol::json::Json;
 use broca_session_store::imported_display::Member;
 use broca_session_store::record::{
-    CallFacts, EntryFacts, Notice, ReasoningSummary, RichUi, RideNotice, StepUsage, TurnFacts,
-    Unanswered, ViewRef,
+    CallDisplayFact, CallFacts, EntryFacts, Notice, ReasoningSummary, RichUi, RideNotice,
+    StepUsage, TurnFacts, Unanswered, ViewRef,
 };
 use cortexkit_role_compaction::part::{Delivered, PartBody};
 use cortexkit_role_compaction::read::{Entry, NoticeOrigin};
@@ -14,8 +16,8 @@ use cortexkit_role_compaction::view::AppliedView;
 use serde_json::{json, Map, Value};
 
 use super::marks::Marks;
-use super::{counted, Answer, Row};
-use crate::normalize::{edges_of_frames, frames, host_parts, unsupported};
+use super::{counted, Answer, ClosedRow};
+use crate::normalize::{frames, host_parts, is_edge, unsupported, with_edges};
 use crate::signatures::hides_words;
 use crate::{ConvertError, NeutralMessage};
 
@@ -273,13 +275,18 @@ fn encode_marks(
                 stored
             });
             let frames = Value::Array(frames.collect());
-            display.insert("host_parts".into(), edges_of_frames(&frames).into());
             display.insert("host_frames".into(), frames);
         }
     }
-    let host_parts = display.remove("host_parts");
-    // The edges of the host's frames follow from the frames.
-    if let Some(parts) = host_parts.filter(|_| !display.contains_key("host_frames")) {
+    let mut host_parts = display.remove("host_parts");
+    if let Some(Value::Array(parts)) = &mut host_parts {
+        if display.contains_key("host_frames") {
+            // The edges of the host's frames follow from the frames.
+            parts.retain(|mark| !is_edge(mark));
+            host_parts.take_if(|parts| *parts == json!([]));
+        }
+    }
+    if let Some(parts) = host_parts {
         marks.set(Member::HostParts, parts);
     }
     for member in AS_THEY_ARE {
@@ -321,11 +328,11 @@ fn encode_marks(
 pub(super) fn decode(
     entry: &mut Entry,
     served: &mut Map<String, Value>,
-    rows: &[Row],
+    rows: &[ClosedRow<'_>],
     at: usize,
     marks: &Marks,
 ) -> Result<(), ConvertError> {
-    let stored = &*rows[at].facts;
+    let stored = rows[at].facts;
     let ordinal = entry.ordinal;
     if let Some(notice) = &stored.notice {
         entry.notice = Some(serde_json::from_value::<NoticeOrigin>(json!({
@@ -385,17 +392,18 @@ pub(super) fn decode(
         served.insert("reasoning_summaries".into(), json!(summaries));
     }
     if let Some(mode) = &stored.delivery_mode {
-        let mut delivery = Map::from_iter([("mode".into(), json!(**mode))]);
+        let mut call = None;
         if let Some(id) = stored.delivery_tool_call_id.as_deref() {
             let mut earlier = rows[..at].iter().rev();
-            let call = earlier.find_map(|row| facts_of(row, |call| call.tool_call_id.0 == id));
-            let call = call.ok_or_else(|| {
-                unsupported(ordinal, "the call that carried the message is missing")
-            })?;
-            add(&mut delivery, "call_key", Some(&call.call_key));
-            add(&mut delivery, "call_carrier", call.carrier.as_deref());
+            call = earlier.find_map(|row| facts_of(row, |call| call.tool_call_id.0 == id));
+            if call.is_none() {
+                return Err(unsupported(
+                    ordinal,
+                    "the call that carried the message is missing",
+                ));
+            }
         }
-        served.insert("delivered_as".into(), Value::Object(delivery));
+        served.insert("delivered_as".into(), delivered_as(mode, call));
     }
     if !stored.notices.is_empty() {
         let notices = decode_notices(rows, at, marks);
@@ -405,8 +413,9 @@ pub(super) fn decode(
         add(served, member.as_str(), marks.get(member));
     }
     if let Some(frames) = served.get("host_frames") {
-        let edges = edges_of_frames(frames);
-        served.insert("host_parts".into(), Value::Array(edges));
+        let marks = marks.get(Member::HostParts).and_then(Value::as_array);
+        let marks = with_edges(frames, marks.cloned().unwrap_or_default());
+        served.insert("host_parts".into(), Value::Array(marks));
     }
     let framed = frames(ordinal, served)?;
     entry.host_frames = (!framed.is_empty()).then_some(framed);
@@ -420,27 +429,130 @@ pub(super) fn decode(
     Ok(())
 }
 
+/// Add to `served`, what `session.read` serves beside the message of `row`, the facts that only
+/// a row that came from another runner holds and no read says: how the message was delivered, and
+/// everything in `EntryFacts::imported_display`. [`crate::restore`] gives the same ones. `earlier`
+/// has the calls of the rows before, the nearest last: a notice names one, and so does a message
+/// that went out with a result.
+///
+/// A fact that `served` has stays as it is, except where a read can't tell a stored fact from its
+/// absence: it says of every call that it isn't `indeterminate`, of every notice that it went out
+/// as `tool_result`, and it shows the key that converting made up for a call without one. A
+/// message that its runner never listed has no facts, and nothing is added for it.
+pub fn add_imported_facts(
+    row: &ClosedRow<'_>,
+    earlier: &[Arc<TurnFacts>],
+    served: &mut Map<String, Value>,
+) -> Result<(), ConvertError> {
+    let facts = row.facts;
+    let marks = Marks::read(facts.ordinal, row.message, row.turn, facts)?;
+    if !marks.listed() {
+        return Ok(());
+    }
+    let calls = || earlier.iter().rev().flat_map(|turn| &turn.calls);
+    if let Some(mode) = &facts.delivery_mode {
+        if !served.contains_key("delivered_as") {
+            let id = facts.delivery_tool_call_id.as_deref();
+            let call = calls().find(|call| id == Some(&call.tool_call_id.0));
+            served.insert("delivered_as".into(), delivered_as(mode, call));
+        }
+    }
+    if facts.imported_display.is_none() {
+        return Ok(());
+    }
+    let missing = |served: &mut Map<String, Value>, name: &str, value: Option<&Value>| {
+        if let Some(value) = value {
+            served.entry(name).or_insert_with(|| value.clone());
+        }
+    };
+    for member in AS_THEY_ARE.into_iter().chain([Member::HostParts]) {
+        missing(served, member.as_str(), marks.get(member));
+    }
+    if let Some(frames) = marks.get(Member::HostFrames) {
+        // Nothing but the row knows of frames, so a read has no marks of their edges.
+        let marks = served.get("host_parts").and_then(Value::as_array);
+        let marks = marks.cloned().unwrap_or_default();
+        if !marks.iter().any(is_edge) {
+            served.insert("host_parts".into(), with_edges(frames, marks).into());
+        }
+    }
+    let modes = marks.get(Member::NoticeModes).and_then(Value::as_array);
+    let notices = served.get_mut("notices").and_then(Value::as_array_mut);
+    for (index, notice) in notices.into_iter().flatten().enumerate() {
+        let Some(notice) = notice.as_object_mut() else {
+            continue;
+        };
+        if let Some(mode @ Value::String(_)) = modes.and_then(|modes| modes.get(index)) {
+            notice.insert("delivered_as".into(), mode.clone());
+        }
+        // A result can stand in the message that made its call.
+        let own = row.turn.iter().flat_map(|turn| &turn.calls);
+        let call = own
+            .chain(calls())
+            .find(|call| notice.get("call_key") == Some(&json!(call.call_key)));
+        let carrier = call.and_then(|call| call.carrier.as_deref());
+        missing(
+            notice,
+            "call_carrier",
+            carrier.map(|name| json!(name)).as_ref(),
+        );
+    }
+    let blocks = row.message.content.iter().enumerate();
+    let calls = blocks.filter(|(_, block)| matches!(block, ContentBlock::ToolCall(_)));
+    let calls: Vec<_> = calls.map(|(block, _)| block).collect();
+    for name in ["tool_calls", "tool_times"] {
+        let items = served.get_mut(name).and_then(Value::as_array_mut);
+        // `session.read` serves one item for each call, in order.
+        for (item, block) in items.into_iter().flatten().zip(&calls) {
+            let Some(item) = item.as_object_mut() else {
+                continue;
+            };
+            let key = item.get("call_key").and_then(Value::as_str);
+            if key.is_some_and(is_minted) {
+                item.remove("call_key");
+            }
+            if name == "tool_times" {
+                missing(item, "name", marks.tool(*block, "name"));
+                missing(item, "reason", marks.tool(*block, "unanswered"));
+            } else if marks.tool(*block, "indeterminate").is_some() {
+                item.insert("indeterminate".into(), Value::Bool(true));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How a message went out: `mode`, with the result of `call` if it says so.
+fn delivered_as(mode: &str, call: Option<&CallFacts>) -> Value {
+    let mut delivery = Map::from_iter([("mode".into(), json!(mode))]);
+    if let Some(call) = call {
+        add(&mut delivery, "call_key", Some(&call.call_key));
+        add(&mut delivery, "call_carrier", call.carrier.as_deref());
+    }
+    Value::Object(delivery)
+}
+
 /// The facts of the first call in `row` that `wanted` picks.
-fn facts_of(row: &Row, wanted: impl Fn(&CallFacts) -> bool) -> Option<&CallFacts> {
-    row.turn.as_deref()?.calls.iter().find(|call| wanted(call))
+fn facts_of<'a>(row: &ClosedRow<'a>, wanted: impl Fn(&CallFacts) -> bool) -> Option<&'a CallFacts> {
+    row.turn?.calls.iter().find(|call| wanted(call))
 }
 
 /// The facts of the call in block `block`. An id can stand twice in a message whose facts list
 /// every call, so the call's place goes first.
-fn facts_at(row: &Row, block: usize) -> Option<&CallFacts> {
+fn facts_at<'a>(row: &ClosedRow<'a>, block: usize) -> Option<&'a CallFacts> {
     let call_id = |block: &ContentBlock| match block {
         ContentBlock::ToolCall(call) => Some(call.tool_call_id.clone()),
         _ => None,
     };
     let id = call_id(row.message.content.get(block)?)?;
     let before = row.message.content[..block].iter().filter_map(call_id);
-    let placed = row.turn.as_deref()?.calls.get(before.count());
+    let placed = row.turn?.calls.get(before.count());
     placed
         .filter(|call| call.tool_call_id == id)
         .or_else(|| facts_of(row, |call| call.tool_call_id == id))
 }
 
-fn decode_notices(rows: &[Row], at: usize, marks: &Marks) -> Vec<Value> {
+fn decode_notices(rows: &[ClosedRow<'_>], at: usize, marks: &Marks) -> Vec<Value> {
     let modes = marks.get(Member::NoticeModes).and_then(Value::as_array);
     let caller = super::caller(rows, at);
     let notices = rows[at].facts.notices.iter().enumerate();
@@ -460,7 +572,7 @@ fn decode_notices(rows: &[Row], at: usize, marks: &Marks) -> Vec<Value> {
             ]);
             add(&mut shown, "speaks_for", notice.speaks_for.as_ref());
             // A notice names the runner that minted the key of the call it rode on.
-            let call = caller.and_then(|row| facts_of(row, |c| c.call_key == notice.call_key));
+            let call = caller.and_then(|row| facts_of(&row, |c| c.call_key == notice.call_key));
             add(
                 &mut shown,
                 "call_carrier",
@@ -472,7 +584,7 @@ fn decode_notices(rows: &[Row], at: usize, marks: &Marks) -> Vec<Value> {
 }
 
 /// The sends that rode on a call's result: the notices of the message that holds the result.
-pub(super) fn delivered(row: &Row, block: usize, answer: &Answer<'_>) -> Vec<Delivered> {
+pub(super) fn delivered(row: &ClosedRow<'_>, block: usize, answer: &Answer<'_>) -> Vec<Delivered> {
     let Some(call) = facts_at(row, block) else {
         return Vec::new();
     };
@@ -539,6 +651,8 @@ pub(super) fn encode_calls(
                     "schema_pin",
                     "started_at",
                     "finished_at",
+                    "outcome",
+                    "output_bytes",
                     "unanswered",
                     "reason",
                     "name",
@@ -597,14 +711,29 @@ pub(super) fn encode_calls(
             dispatched_at_ms: optional(time, ordinal, "started_at")?,
             finished_at_ms: optional(time, ordinal, "finished_at")?,
             unanswered,
-            display_fact: None,
+            display_fact: display_fact(time, ordinal)?,
             tool_route: attrs.get("tool_route").map(Json::from_value),
         });
     }
     Ok((!calls.is_empty()).then_some(TurnFacts { ordinal, calls }))
 }
 
-fn decode_calls(entry: &Entry, served: &mut Map<String, Value>, row: &Row, marks: &Marks) {
+/// How a call ended, where its part doesn't say it all. Normalizing took it off elsewhere.
+fn display_fact(time: &Value, ordinal: u64) -> Result<Option<Box<CallDisplayFact>>, ConvertError> {
+    let fact = CallDisplayFact {
+        finished_at_ms: None,
+        outcome: optional(time, ordinal, "outcome")?,
+        output_bytes: optional(time, ordinal, "output_bytes")?,
+    };
+    Ok((fact.outcome.is_some() || fact.output_bytes.is_some()).then(|| fact.into()))
+}
+
+fn decode_calls(
+    entry: &Entry,
+    served: &mut Map<String, Value>,
+    row: &ClosedRow<'_>,
+    marks: &Marks,
+) {
     let mut attributes = Vec::new();
     let mut times = Vec::new();
     let blocks = row.message.content.iter().enumerate();
@@ -638,6 +767,17 @@ fn decode_calls(entry: &Entry, served: &mut Map<String, Value>, row: &Row, marks
             add(&mut time, "schema_pin", call.schema_pin.as_deref());
             add(&mut time, "started_at", call.dispatched_at_ms);
             add(&mut time, "finished_at", call.finished_at_ms);
+            let end = call.display_fact.as_ref();
+            add(
+                &mut time,
+                "outcome",
+                end.and_then(|end| end.outcome.as_ref()),
+            );
+            add(
+                &mut time,
+                "output_bytes",
+                end.and_then(|end| end.output_bytes),
+            );
             let has_result = entry.parts.iter().any(|part| {
                 part.id == block.to_string()
                     && matches!(&part.body, PartBody::Tool(tool) if tool.output.is_some())
