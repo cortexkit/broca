@@ -64,7 +64,7 @@ SHARED_TEXT = (
 BINARIES = ('ck-broca', 'broca-session')
 NOTICES = 'THIRD-PARTY-NOTICES.md'
 NOTICES_ACTION = ('cortexkit/commons/.github/actions/third-party-notices'
-                  '@b8c9cef42b81dba891102af55617177ae4618d07')
+                  '@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0')
 
 
 def executable_name(binary, platform):

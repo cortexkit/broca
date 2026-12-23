@@ -425,6 +425,28 @@ async fn classify_tool_routing_outage_leaves_the_call_key_open() {
     assert_eq!(rig.provider.calls("sample"), 1);
 }
 
+/// Once an attempt has gone out the call may have cost something. When it then breaks off with
+/// nothing recorded, the call ends: the same key gets the same refusal, which doesn't claim that
+/// nothing was spent, and nothing more is sent.
+#[tokio::test]
+async fn classify_tool_failure_after_a_sent_attempt_ends_the_call() {
+    let rig = ToolRig::new(Arc::new(Unmarked));
+    let scope = stamp();
+    rig.provider.script(
+        "sample",
+        vec![Script::Panic, Script::Answer(answered(Some(19)))],
+    );
+    let bytes = rig.call(&scope, "broken", None).await.unwrap_err();
+    let refused: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(refused["detail"]["class"], "transient", "{refused}");
+    assert!(refused["detail"].get("no_spend").is_none(), "{refused}");
+    assert_eq!(rig.provider.calls("sample"), 1);
+    let again = rig.call(&scope, "broken", None).await.unwrap_err();
+    let again: Value = serde_json::from_slice(&again).unwrap();
+    assert_eq!(again, refused);
+    assert_eq!(rig.provider.calls("sample"), 1);
+}
+
 #[tokio::test]
 async fn classify_tool_routing_refusal_keeps_detail_and_replays_no_spend() {
     let rig = ToolRig::new(Arc::new(Unmarked));

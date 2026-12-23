@@ -195,6 +195,12 @@ pub trait Writer {
     /// whole when the folds keep only a summary of it, such as the compaction views.
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError>;
 
+    /// The ledger from the last attempt of the newest answered step on, oldest first, even if a
+    /// seal moved that step out of the open log.
+    async fn newest_answered_step(&self) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.open_log_records().await
+    }
+
     /// The open batch's original replies and ledger records, even if a seal split them.
     async fn open_call_records(
         &self,
@@ -593,6 +599,28 @@ impl<B: SessionBackend> Writer for Session<B> {
             .map(|(_, record)| record)
             .filter(is_cut_record)
             .collect())
+    }
+
+    async fn newest_answered_step(&self) -> Result<Vec<(u64, Record)>, SessionError> {
+        let mut answered: Option<(String, u64)> = None;
+        let mut records = self
+            .ledger_tail_until(|record| match (record, &answered) {
+                (Record::StepEnd(end), None) if end.stopped != Some(true) => {
+                    answered = Some((end.run_id.clone(), end.step_id));
+                    false
+                }
+                (Record::Attempt(attempt), Some((run_id, step_id))) => {
+                    attempt.run_id == *run_id && attempt.step_id == *step_id
+                }
+                // The step's start bounds the read when no attempt of it was recorded.
+                (Record::StepStart(start), Some((run_id, step_id))) => {
+                    start.run_id == *run_id && start.step_id == *step_id
+                }
+                _ => false,
+            })
+            .await?;
+        records.reverse();
+        Ok(records)
     }
 
     async fn run_has_attempt(&self, run_id: &str) -> Result<bool, SessionError> {

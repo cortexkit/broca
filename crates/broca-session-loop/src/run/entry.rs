@@ -61,7 +61,12 @@ where
     if let Some(manifest) = admission.manifest.clone() {
         admission.transport = seams
             .tools
-            .run_transport(&seams.bind, admission.send.scope.as_ref(), &manifest)
+            .run_transport(
+                &seams.bind,
+                admission.send.scope.as_ref(),
+                &manifest,
+                admission.asked_by.as_deref(),
+            )
             .await;
         // A prefix rebuild writes the prompt afresh, so the run takes a versioned tool's
         // same-major definition there; its start records the tools it took.
@@ -215,6 +220,10 @@ where
             }
         },
     };
+    if let Some(ctx) = &compaction {
+        let after_input = crate::repetition::after_input(&admission.render_config);
+        waiting_cut::seal(&mut placed, seams, ctx, after_input).await;
+    }
     // Every end a run writes is followed by a notice of the session's changes; a pause isn't
     // an end.
     if finished.paused.is_none() {

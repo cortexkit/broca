@@ -324,6 +324,10 @@ impl RunExecutor for HeldExecutor {
             Some(script) => script.now_ms(),
             None => broca_core::clock::epoch_millis().unwrap_or(0),
         };
+        if let Some(script) = script {
+            // The actor took this from the wall clock.
+            req.input_written_at_ms = Some(script.now_ms());
+        }
         let result = async {
             let admission = if mode == StoreRunMode::Fresh {
                 Some(

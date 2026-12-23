@@ -451,6 +451,10 @@ impl<W: Writer> Writer for Placed<'_, W> {
     async fn cut_records(&self) -> Result<Vec<Record>, SessionError> {
         self.inner.cut_records().await
     }
+
+    async fn newest_answered_step(&self) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.inner.newest_answered_step().await
+    }
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,

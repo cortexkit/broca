@@ -2,11 +2,13 @@
 # Put the commit on origin before placement; after live acceptance, CI and tagging run detached.
 # Usage: scripts/deploy.sh --marker STRING --control STRING [--live-approved] [--no-publish]
 #                          [--features LIST]
-# --no-publish deploys to this machine only: nothing is pushed to GitHub, so no CI run, master
-# fast-forward or public tag follows. Use it for development deploys, whose release suites have
+# --no-publish deploys to this machine only: no master fast-forward or public tag follows. The
+# commit still goes to a train branch on origin, because the daemon marks a program as first-party
+# only when origin holds its commit. Use it for development deploys, whose release suites have
 # not run; publish later with the printed command.
 # --features builds ck-broca with those Cargo features, such as heap-profile. It needs
-# --no-publish: a featured build is never the release, so it is never pushed or tagged as one.
+# --no-publish: a featured build is never the release, so it is never pushed or tagged as one, and
+# it runs without the first-party mark.
 set -euo pipefail
 umask 077
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -63,7 +65,7 @@ fi
 [ "$(git rev-parse HEAD)" = "$sha" ] && [ -z "$(git status --porcelain)" ] || {
   echo "deploy: HEAD/worktree changed during staging; refusing placement" >&2; exit 1;
 }
-if [ "$publish" -eq 1 ]; then
+if [ -z "$FEATURES" ]; then
   # The development record writer checks that origin contains the placed binary's commit.
   if ! bash scripts/tag-when-green.sh --ensure-origin "$sha" "$version" 2>&1 | tee "$logdir/origin.log"; then
     echo "deploy: could not put the deploy commit on origin; nothing placed or restarted. See $logdir/origin.log" >&2

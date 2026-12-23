@@ -30,9 +30,9 @@ pub(super) type Landed = (Vec<String>, MemoryBackend);
 /// A store actor over a session in memory, which keeps every write the actor makes.
 pub(super) struct Direct {
     pub(super) backend: &'static MemoryBackend,
-    parts: SharedParts,
+    pub(super) parts: SharedParts,
     pub(super) commands: Commands,
-    executor: Arc<HeldExecutor>,
+    pub(super) executor: Arc<HeldExecutor>,
     pub(super) writes: Arc<Mutex<Vec<Write>>>,
     /// What each write that ended a call left, in order.
     pub(super) landed: Arc<Mutex<Vec<Landed>>>,
@@ -143,6 +143,12 @@ impl Direct {
         )
     }
 
+    /// Stops the actor, which hands back the session it held.
+    pub(super) async fn stops(&mut self) -> Session<&'static MemoryBackend> {
+        self.commands = Self::nobody(self.backend);
+        (&mut self.served).await.unwrap()
+    }
+
     /// Commands no actor serves. Taking them in place of an actor's own stops that actor.
     pub(super) fn nobody(backend: &'static MemoryBackend) -> Commands {
         Commands::over(mpsc::unbounded_channel().0, backend)
@@ -172,7 +178,7 @@ impl Direct {
         self.executor.tools.4.get().unwrap()
     }
 
-    async fn cancel(&self) {
+    pub(super) async fn cancel(&self) {
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(LineageCmd::Cancel {
@@ -199,19 +205,36 @@ impl Direct {
 
     /// A page as the open actor serves it.
     pub(super) async fn page(&self) -> StoreReadOutcome {
-        let request = opted_request(
-            &BindIdentity::new("/project", "store-actor", "s1"),
-            (None, None),
-            (true, false, false),
-        );
+        self.reads(StoreReadRequest::Page(PageRequest::of(&Self::opted())))
+            .await
+    }
+
+    /// A read of the whole session with its display facts.
+    pub(super) fn opted() -> crate::serve::SessionReadRequest {
+        opted_request(&bind(), (None, None), (true, false, false))
+    }
+
+    /// What the open actor answers `request`.
+    pub(super) async fn reads(&self, request: StoreReadRequest) -> StoreReadOutcome {
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(LineageCmd::StoreRead {
-                request: Box::new(StoreReadRequest::Page(PageRequest::of(&request))),
+                request: Box::new(request),
                 reply,
             })
             .unwrap();
         answer.await.unwrap()
+    }
+
+    /// `session.head` as the open actor serves it.
+    pub(super) async fn head(&self) -> broca_wire::HeadResponse {
+        let StoreReadOutcome::Served(reply) = self.reads(StoreReadRequest::Head).await else {
+            panic!("the open actor answers from memory");
+        };
+        let StoreReadReply::Head(Ok(head)) = *reply else {
+            panic!("a head answers a head");
+        };
+        head.reply
     }
 
     /// Both reads as the open actor serves them.
@@ -236,12 +259,7 @@ impl Direct {
         let view = Session::view(backend, SessionAddr(ADDR.into()), &triple(), &deployment())
             .await
             .unwrap();
-        let request = opted_request(
-            &BindIdentity::new("/project", "store-actor", "s1"),
-            (None, None),
-            (true, false, false),
-        );
-        let page = crate::store_read::serve_view(&view, &self.parts, &request)
+        let page = crate::store_read::serve_view(&view, &self.parts, &Self::opted())
             .await
             .unwrap();
         let head = crate::store_head::build(&view, &self.parts, true)

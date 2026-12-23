@@ -3,6 +3,56 @@ use broca_protocol::LogicalServiceTier::{self, Spot, Ultrafast};
 
 const TIER_UNAVAILABLE: &str = crate::service_tier::SERVICE_TIER_UNAVAILABLE;
 
+#[tokio::test]
+async fn tier_observation_is_isolated_across_http_retries() {
+    let server = ScriptedServer::start(vec![
+        ScriptResponse::Http {
+            status: 503,
+            headers: vec![],
+            body: br#"{"error":{"message":"retry"},"service_tier":"Failed-Tier","speed":"Failed-Speed"}"#,
+        },
+        ScriptResponse::Http {
+            status: 503,
+            headers: vec![],
+            body: br#"{"error":{"message":"retry"}}"#,
+        },
+        ScriptResponse::Http {
+            status: 200,
+            headers: vec![("content-type", "text/event-stream")],
+            body: concat!(
+                r#"data: {"id":"synthetic","service_tier":"Final-Tier","#,
+                r#""choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+                "\n\ndata: [DONE]\n\n",
+            )
+            .as_bytes(),
+        },
+    ])
+    .await;
+    let mut frozen = openai_chat_frozen_config("test-model");
+    frozen.base_url = Some(server.url.clone());
+    frozen.service_tier = Some("priority".into());
+    let mut provider = LiveProvider::new(OpenAiChat, frozen, AuthHandle::None);
+    use_virtual_retry_waits(&mut provider);
+
+    let events = collect_step_events(&provider, CancellationToken::new(), None).await;
+    let attempts = attempt_records(&events);
+    assert_eq!(attempts.len(), 3, "{events:?}");
+    assert_eq!(attempts[0].outcome, AttemptOutcome::HttpError);
+    let failed = attempts[0].tier_observation.as_deref().unwrap();
+    assert_eq!(failed.service_tier_used.as_deref(), Some("Failed-Tier"));
+    assert_eq!(failed.speed_used.as_deref(), Some("Failed-Speed"));
+    assert_eq!(attempts[1].outcome, AttemptOutcome::HttpError);
+    assert_eq!(attempts[1].tier_observation, None);
+    assert_eq!(attempts[2].outcome, AttemptOutcome::Complete);
+    let completed = attempts[2].tier_observation.as_deref().unwrap();
+    assert_eq!(completed.service_tier_used.as_deref(), Some("Final-Tier"));
+    assert_eq!(completed.speed_used, None);
+    for body in server.request_bodies() {
+        let sent: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sent["service_tier"], "priority");
+    }
+}
+
 async fn refused(
     level: LogicalServiceTier,
     body: &'static [u8],

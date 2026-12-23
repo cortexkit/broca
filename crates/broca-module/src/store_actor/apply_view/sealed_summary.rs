@@ -115,7 +115,7 @@ impl SealedSummaryCache {
     }
 
     #[cfg(test)]
-    pub(super) fn contains(&self, address: &SessionAddr) -> bool {
+    pub(in crate::store_actor) fn contains(&self, address: &SessionAddr) -> bool {
         self.0.lock().unwrap().summaries.contains_key(address)
     }
 

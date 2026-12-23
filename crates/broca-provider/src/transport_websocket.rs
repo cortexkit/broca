@@ -1115,7 +1115,7 @@ pub(super) async fn drive(
         result.is_err() || observation.observation.lock().unwrap().frames.is_none();
     observation.outcome = result.as_ref().err().map(|failure| failure.outcome.clone());
     result.map_err(|mut failure| {
-        if trace.transport.as_deref() != Some("websocket") {
+        if trace.withheld || trace.transport.as_deref() != Some("websocket") {
             return failure;
         }
         if trace.socket_reused == Some(true)
@@ -1388,6 +1388,7 @@ async fn drive_socket(
             observation.full_input_reason = (!continuation).then_some(full_input_reason);
         }
     }
+    trace.ask_before_attempt(request).await?;
     // Reserve the actual response.create bytes, including continuation metadata, before
     // enqueueing the command. The pump cannot write a model request ahead of this receipt.
     if trace.attempt_hook.is_some() {

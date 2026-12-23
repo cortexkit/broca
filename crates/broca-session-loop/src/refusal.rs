@@ -52,6 +52,23 @@ pub(crate) struct StepRouting<'a> {
     pub routed_model: Option<&'a ModelHandle>,
 }
 
+/// Every refusal fallback `render` froze, with the render config each is sent with.
+pub(crate) fn frozen_fallbacks(
+    render: &serde_json::Value,
+) -> impl Iterator<Item = (ModelHandle, &serde_json::Value)> {
+    let targets = render
+        .pointer("/refusal_fallback_plan/targets")
+        .and_then(serde_json::Value::as_array);
+    render
+        .get("refusal_fallback")
+        .into_iter()
+        .chain(targets.into_iter().flatten())
+        .filter_map(|fallback| {
+            let model = ModelHandle::deserialize(fallback.get("model")?).ok()?;
+            Some((model, fallback.get("frozen")?))
+        })
+}
+
 /// Where one step goes.
 pub(crate) struct Route {
     /// The model the run froze for refusals. `None` when it froze none.
@@ -81,16 +98,23 @@ impl Route {
     }
 
     /// Decides the step's route from the session's schedule before each step and tells the
-    /// provider which model it renders for.
+    /// provider which model it renders for. No step goes to a fallback in `blocked`.
     pub fn decide<W: Writer, P: Provider>(
         writer: &W,
         provider: &P,
         step_id: u64,
         fallback_allowed: bool,
+        blocked: &[ModelHandle],
         prompt: &[broca_protocol::Message],
         clock: impl FnOnce() -> client::Clock,
     ) -> Result<Self, LoopError> {
-        if let Some(plan) = provider.refusal_fallback_plan() {
+        if let Some(mut plan) = provider.refusal_fallback_plan() {
+            plan.targets
+                .retain(|target| !blocked.contains(&target.model));
+            let left = &plan.targets;
+            for (_, models) in &mut plan.routes {
+                models.retain(|model| left.iter().any(|target| target.model.model_id == *model));
+            }
             let clock = clock();
             return client::decide(
                 writer.operations(),
@@ -103,7 +127,9 @@ impl Route {
             );
         }
         let configured = provider.refusal_fallback_model();
-        let fallback = configured.clone().filter(|_| fallback_allowed);
+        let fallback = configured
+            .clone()
+            .filter(|model| fallback_allowed && !blocked.contains(model));
         let operations = writer.operations();
         // A client round is one whose schedule names the refusal's category; the schedule a
         // legacy fallback writes never does.
@@ -139,15 +165,19 @@ impl Route {
 
     /// Applying a plan can clear notes the legacy fallback could not carry. That makes a
     /// refusal resend possible, but must not move the request that was tested before the apply.
-    /// Client-mode retries select their targets when the refusal arrives.
+    /// Client-mode retries select their targets when the refusal arrives. A fallback in `blocked`
+    /// stays out: it can't be sent, so a refusal must not start a round for it either.
     pub fn refresh_legacy_resend<W: Writer, P: Provider>(
         &mut self,
         writer: &W,
         provider: &P,
         allowed: bool,
+        blocked: &[ModelHandle],
     ) {
         if self.client.is_none() && self.route == StepRoute::Source {
-            self.fallback = provider.refusal_fallback_model().filter(|_| allowed);
+            self.fallback = provider
+                .refusal_fallback_model()
+                .filter(|model| allowed && !blocked.contains(model));
             self.fits = fits_legacy_fallback(
                 writer.operations(),
                 provider.refusal_fallback_context_limit(),

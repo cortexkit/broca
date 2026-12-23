@@ -81,6 +81,9 @@ impl LiveLoopExecutor {
                 AccountForOutcome::SelectionDisabled { .. } => {
                     Some(ForkCallRefusal::AccountBlocked { routing_code: "account_selection_disabled".into() })
                 }
+                AccountForOutcome::TierRefused(refusal) => {
+                    Some(ForkCallRefusal::AccountBlocked { routing_code: refusal.code().into() })
+                }
                 AccountForOutcome::ScopeEnded { .. } => {
                     // The routing route never opened, so routing admitted nothing to release.
                     Some(ForkCallRefusal::AccountHeld {
@@ -186,6 +189,9 @@ impl LiveLoopExecutor {
                     )))
                 }
             };
+        if let Err(error) = broca_module_serve::frozen_tier::check_run(config, job.base.route.is_some()) {
+            return ForkCallOutcome::Refused(ForkCallRefusal::Unsupported(error));
+        }
         if provider_id == "opencode-go" {
             frozen.opencode_go_session_id = Some(
                 broca_module_serve::opencode_go_identity::for_session(&job.head),

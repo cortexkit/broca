@@ -264,6 +264,12 @@ impl<W: Writer, P: Provider, T> AfterRefusal<'_, '_, '_, W, P, T> {
         // Whether the refusal's record is durable: it is written, with the refused attempt's
         // usage, before the first retry is sent, and only then.
         let mut recorded_refusal = false;
+        let sent_before = fallback_send::recorded_sends(
+            &self.writer.open_log_records().await?,
+            &self.admission.run_id,
+            self.step_id,
+        );
+        let mut allowed = 0u32;
         for folded in [false, true] {
             // A folded body is not the refused one, so it can't continue a streamed answer.
             if folded && streamed {
@@ -291,6 +297,25 @@ impl<W: Writer, P: Provider, T> AfterRefusal<'_, '_, '_, W, P, T> {
                 {
                     continue;
                 }
+                let target = ModelHandle::new(
+                    broca_core::refusal_fallback::CLIENT_FALLBACK_PROVIDER,
+                    model.as_str(),
+                );
+                let send = fallback_send::FallbackSend {
+                    step: self.step_id,
+                    nth: sent_before.saturating_add(allowed).saturating_add(1),
+                    model: &target,
+                    prompt_tokens: input,
+                    credited: retry.credit.is_some(),
+                };
+                if !send
+                    .allowed(&*self.writer, self.seams, self.admission, self.opts)
+                    .await
+                {
+                    tried.push(model.clone());
+                    continue;
+                }
+                allowed = allowed.saturating_add(1);
                 if !recorded_refusal {
                     self.record_refusal(&step, &category, prefill.is_some())
                         .await?;
@@ -302,10 +327,6 @@ impl<W: Writer, P: Provider, T> AfterRefusal<'_, '_, '_, W, P, T> {
                     self.step_id,
                 );
                 let attempt = next.max(recorded);
-                let target = ModelHandle::new(
-                    broca_core::refusal_fallback::CLIENT_FALLBACK_PROVIDER,
-                    model.as_str(),
-                );
                 let outcome = model_step(
                     &mut *self.writer,
                     None,
@@ -325,6 +346,7 @@ impl<W: Writer, P: Provider, T> AfterRefusal<'_, '_, '_, W, P, T> {
                         removed: &[],
                         routed_model: Some(&target),
                     },
+                    self.admission,
                 )
                 .await?;
                 // A retry that doesn't serve the step is discarded, and so is anything it

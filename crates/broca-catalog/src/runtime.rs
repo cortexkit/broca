@@ -724,7 +724,7 @@ impl CatalogSnapshot {
         self.0.catalog_version
     }
 
-    /// The trust id recorded in the saved copy this catalog was loaded from. `None` means no id
+    /// The trust id of the data reply this catalog was read from. `None` means no id
     /// is known, never that the catalog is trusted.
     pub fn trust_id(&self) -> Option<&str> {
         self.0.trust_id.as_deref()
@@ -930,7 +930,8 @@ impl CatalogSnapshot {
             .map(|(_, model)| model.cost.clone())
     }
 
-    /// Rates for a single accelerated mode at this prompt size, with no fallback to another mode.
+    /// Rates for a single mode at this prompt size, with no fallback to another mode. Which
+    /// level reserves at them is decided by [`crate::live::reserved_rates`].
     pub fn spend_mode_rates(
         &self,
         provider_id: &str,
@@ -2136,6 +2137,9 @@ pub enum CatalogRefreshError {
         path: PathBuf,
         message: String,
     },
+    /// The state root's feature floor could not be raised, so a catalog with a trust id was not
+    /// written.
+    FeatureFloor(String),
     /// `include_retired` makes legitimate withdrawals remain explicit rows, so identities that
     /// vanish indicate an incomplete/degraded response rather than a withdrawal.
     ///
@@ -2175,6 +2179,10 @@ impl std::fmt::Display for CatalogRefreshError {
             Self::Persist { path, message } => {
                 write!(f, "persist catalog LKG {}: {message}", path.display())
             }
+            Self::FeatureFloor(error) => write!(
+                f,
+                "raise the feature floor before saving a catalog with a trust id: {error}"
+            ),
             Self::Incomplete {
                 missing_count,
                 sample,
@@ -2208,6 +2216,8 @@ pub struct CatalogCache {
     current: RwLock<Option<Arc<LoadedCatalog>>>,
     refresh_writer: Mutex<()>,
     lkg_path: Option<PathBuf>,
+    /// The state root's feature floor, raised before a trust id is first saved.
+    feature_floor: Option<PathBuf>,
     lkg_load_error: Option<String>,
     /// How many refreshes in a row have been refused, and why the last one was.
     ///
@@ -2267,11 +2277,20 @@ impl CatalogCache {
             current: RwLock::new(current),
             refresh_writer: Mutex::new(()),
             lkg_path: Some(lkg_path),
+            feature_floor: None,
             lkg_load_error,
             consecutive_refusals: RwLock::new((0, None)),
             total_refusals: RwLock::new(0),
             poll_warmup: RwLock::new(None),
         }
+    }
+
+    /// Name the feature floor of the state root that holds the saved copy. Without one, a catalog
+    /// that has a trust id is refused rather than saved: a build that ignores the id could be
+    /// placed on this state root and use a list that is no longer trusted.
+    pub fn with_feature_floor(mut self, path: impl Into<PathBuf>) -> Self {
+        self.feature_floor = Some(path.into());
+        self
     }
 
     /// An unconfigured empty cache, primarily useful for typed absence checks and lightweight
@@ -2281,6 +2300,7 @@ impl CatalogCache {
             current: RwLock::new(None),
             refresh_writer: Mutex::new(()),
             lkg_path: None,
+            feature_floor: None,
             lkg_load_error: None,
             consecutive_refusals: RwLock::new((0, None)),
             total_refusals: RwLock::new(0),
@@ -2314,7 +2334,11 @@ impl CatalogCache {
     /// Refresh the cache after a complete poll, carrying the poll start time and page count so the
     /// success record is emitted beside the refusal-counter update below. Each supplied method
     /// replaces that method's overlay, including an empty map for an explicitly absent plane.
-    /// An omitted method keeps the last successful overlay, if any.
+    /// An omitted method keeps the last successful overlay, if any, unless the response has
+    /// another trust id than the installed catalog; then that overlay is absent.
+    ///
+    /// This waits for the disk while it holds a standard mutex, so async code must call it on a
+    /// thread that may block.
     pub fn refresh_polled(
         &self,
         response: FusiformCatalogResponse,
@@ -2476,11 +2500,6 @@ impl CatalogCache {
         mut response: FusiformCatalogResponse,
         overlay_updates: AuthMethodContextLimits,
     ) -> Result<(), CatalogRefreshError> {
-        // A refresh can keep names, rows and overlays of the catalog it replaces, so the result
-        // may mix two trust periods. Neither the served catalog nor the saved copy takes the
-        // reply's id.
-        response.trust_id = None;
-
         // A backward clock step can re-arm withheld or uncertain facts. Refuse them even on
         // equal versions: a poll must not write a file that boot would reject.
         if !response.withheld.is_empty() || !response.uncertain.is_empty() {
@@ -2497,11 +2516,15 @@ impl CatalogCache {
             .refresh_writer
             .lock()
             .expect("catalog refresh lock poisoned");
+        // Only a catalog of the same trust period can refuse this reply or fill gaps in it. Under
+        // another id (or when one of the two has none) the installed catalog is replaced whole:
+        // its version, identities, names, rows and overlays say nothing about the new list.
         let installed = self
             .current
             .read()
             .expect("catalog cache lock poisoned")
             .as_ref()
+            .filter(|current| current.trust_id == response.trust_id)
             .cloned();
         #[cfg(test)]
         if let Some(hook) = tests::AFTER_REFRESH_SNAPSHOT.with(|hook| hook.borrow_mut().take()) {
@@ -2563,6 +2586,7 @@ impl CatalogCache {
                 &response,
                 &next.auth_method_context_limits,
                 &next.excluded_rows,
+                self.feature_floor.as_deref(),
             )?;
         }
         self.install(Arc::new(next));

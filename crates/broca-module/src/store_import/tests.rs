@@ -863,6 +863,253 @@ fn call_side_file_recorded_closures_reach_turn_facts() {
     }
 }
 
+/// An imported call keeps every fact its source supplied, an outcome this build doesn't know and
+/// a size of zero included, with nothing filled in, beside a call of broca's own that has the
+/// same id and the same key text and ended otherwise. Both reads tell the two apart by who
+/// minted the key, while the session is open and once it is sealed and opened again. An imported
+/// finish time beside a reason for having no answer is served as it was.
+///
+/// What an import reads of a call holds no outcome and no size: the full pattern below stops
+/// compiling when it does, and they should then come through it. Until then they are put into
+/// the turn facts the import made.
+#[tokio::test]
+async fn an_imported_call_keeps_its_facts_beside_a_local_one_with_its_key() {
+    use broca_protocol::{MessageId, ToolCallId, ToolOutput, ToolResult};
+    use broca_session_loop::parts::MemoryParts;
+    use broca_session_loop::writer::Writer as _;
+    use broca_session_store::backend::{MemoryBackend, SessionAddr};
+    use broca_session_store::codec::Digest;
+    use broca_session_store::head::SessionTriple;
+    use broca_session_store::keys::DeploymentKey;
+    use broca_session_store::record::{
+        Assistant, BatchEnd, BatchStart, CallDisplayFact, CallOutcome, ToolIntent, ToolOutcome,
+        ToolReply,
+    };
+    use broca_session_store::session::Session;
+
+    let mut history = history();
+    let CallIdentity {
+        tool_call_id: _,
+        source_tool_call_id: _,
+        call_key: key,
+        carrier: _,
+        schema_pin: _,
+        started_at: _,
+        finished_at: _,
+        unanswered: _,
+    } = history.messages[3].calls[0].clone();
+    let mut refused = history.messages[3].calls[0].clone();
+    refused.tool_call_id = "c2".into();
+    refused.source_tool_call_id = "c2".into();
+    refused.call_key = "a1/c2".into();
+    refused.finished_at = Some(900);
+    refused.unanswered = Some("denied".into());
+    history.messages[3].calls.push(refused);
+    let call = |id: &str| -> ContentBlock {
+        serde_json::from_value(serde_json::json!({
+            "type": "tool_call", "tool_call_id": id, "tool_name": "read", "input": {}
+        }))
+        .unwrap()
+    };
+    history.messages[3].message.content.push(call("c2"));
+    let mut seed = seeded(history, Some(0)).unwrap();
+    for record in &mut seed.records {
+        if let Record::TurnFacts(turn) = record {
+            std::sync::Arc::make_mut(turn).calls[0].display_fact =
+                Some(Box::new(CallDisplayFact {
+                    finished_at_ms: None,
+                    outcome: Some("timed_out_upstream".into()),
+                    output_bytes: Some(0),
+                }));
+        }
+    }
+
+    let backend = MemoryBackend::default();
+    let addr = SessionAddr("0123456789abcdef".into());
+    let triple = SessionTriple {
+        project_root: "/synthetic".into(),
+        harness: "broca".into(),
+        session: "imported".into(),
+    };
+    let deployment = DeploymentKey::new(1, &[7; 32]);
+    let mut session = Session::create(&backend, addr.clone(), triple.clone(), &deployment, false)
+        .await
+        .unwrap();
+    let Some(Record::RunStart(imported)) = seed.records.first() else {
+        panic!("an import starts with its run");
+    };
+    let mut start = imported.clone();
+    start.run_id = "local".into();
+    start.seeded = None;
+    session.append(&seed.records, true).await.unwrap();
+    session
+        .append(&[Record::RunStart(start)], true)
+        .await
+        .unwrap();
+    let parts = MemoryParts::default();
+    let facts = broca_session_loop::run::open_run_facts(&session, &parts)
+        .await
+        .unwrap();
+    let id = ToolCallId("c1".into());
+    let batch_id = "local-batch".to_owned();
+    let mut writer = facts.placed(&mut session);
+    writer
+        .append(
+            &[Record::Assistant(Assistant {
+                run_id: "local".into(),
+                step_id: 1,
+                provider_message_id: MessageId("local".into()),
+                message: Message::new(Role::Assistant, vec![call("c1")]).into(),
+                usage: None,
+                written_at_ms: Some(2_000),
+                last_content_at_ms: None,
+                budget_finalize: None,
+                tags_v1: None,
+                pruned: Vec::new(),
+                fallback_reasoning: Vec::new(),
+            })],
+            true,
+        )
+        .await
+        .unwrap();
+    writer
+        .append(
+            &[
+                Record::BatchStart(BatchStart {
+                    run_id: "local".into(),
+                    batch_id: batch_id.clone(),
+                    step_id: 1,
+                    planned: vec![id.clone()],
+                    mid: None,
+                    shown_tags: Vec::new(),
+                }),
+                Record::ToolIntent(ToolIntent {
+                    run_id: "local".into(),
+                    batch_id: batch_id.clone(),
+                    tool_call_id: id.clone(),
+                    tool_name: Some("read".into()),
+                    module_id: Some("tools".into()),
+                    args_digest: Digest([0; 32]),
+                    args: None,
+                    call_key: Some(key.clone()),
+                    approval_digest: None,
+                    dispatched_at_ms: Some(2_000),
+                    schema_pin: None,
+                    hooks: None,
+                    key_derived: None,
+                    tool_route: None,
+                    wake_at_ms: None,
+                }),
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+    writer
+        .append(
+            &[
+                Record::ToolReply(ToolReply {
+                    run_id: "local".into(),
+                    batch_id: Some(batch_id.clone()),
+                    result: ToolResult {
+                        tool_call_id: id.clone(),
+                        output: ToolOutput::Text {
+                            text: "local".into(),
+                        },
+                        cut: None,
+                        provider_error_code: None,
+                        is_error: false,
+                    },
+                    finished_at_ms: Some(2_100),
+                    tags_v1: None,
+                    media: Vec::new(),
+                }),
+                Record::ToolOutcome(ToolOutcome {
+                    run_id: "local".into(),
+                    batch_id: batch_id.clone(),
+                    tool_call_id: id,
+                    outcome: CallOutcome::Completed,
+                    result_digest: Digest([0; 32]),
+                    is_error: false,
+                    reason: None,
+                    finished_at_ms: Some(2_100),
+                    detail: None,
+                    hooks: None,
+                    call_key: None,
+                    yielded_by: None,
+                    unsent_intent_key: None,
+                    display_fact: None,
+                    activity_watermark_ms: None,
+                }),
+                Record::BatchEnd(BatchEnd {
+                    run_id: "local".into(),
+                    batch_id,
+                }),
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+
+    let expected = [
+        serde_json::json!([
+            {"tool_call_id": "c1", "call_key": key, "call_carrier": "thalamus-harness",
+             "outcome": "timed_out_upstream", "output_bytes": 0},
+            {"tool_call_id": "c2", "call_key": "a1/c2", "call_carrier": "thalamus-harness",
+             "finished_at": 900, "unanswered": "denied"},
+        ]),
+        serde_json::json!([
+            {"tool_call_id": "c1", "call_key": key, "started_at": 2_000, "finished_at": 2_100,
+             "outcome": "ok", "output_bytes": 5},
+        ]),
+    ];
+    assert_eq!(told(&session, &parts).await, expected, "open");
+    session.seal(None, 1).await.unwrap();
+    session.close().await.unwrap();
+    let session = Session::load(&backend, addr, &triple, &deployment)
+        .await
+        .unwrap();
+    assert_eq!(told(&session, &parts).await, expected, "sealed and opened");
+}
+
+/// What a `session.read` with display facts tells of each message's calls, which the history
+/// display must tell too.
+async fn told<B: broca_session_store::backend::SessionBackend>(
+    session: &broca_session_store::session::Session<B>,
+    parts: &broca_session_loop::parts::MemoryParts,
+) -> Vec<serde_json::Value> {
+    let key = broca_protocol::BindIdentity::new("/synthetic", "broca", "imported");
+    let mut request = crate::serve::SessionReadRequest::new(key, Some(1), None);
+    request.include_display_facts = true;
+    let page = crate::store_read::serve_view(session, parts, &request)
+        .await
+        .unwrap();
+    page.messages
+        .iter()
+        .filter(|message| !message.tool_times.is_empty())
+        .map(|message| {
+            let read = serde_json::to_value(&message.tool_times).unwrap();
+            let row = serde_json::to_value(crate::history::project(message, None)).unwrap();
+            let calls: Vec<_> = row["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|part| part["type"] == "tool_call")
+                .collect();
+            for (part, time) in calls.iter().zip(read.as_array().unwrap()) {
+                for (member, value) in time.as_object().unwrap() {
+                    assert_eq!(&part[member], value, "{member}");
+                }
+                for member in ["started_at", "finished_at", "outcome", "output_bytes"] {
+                    assert_eq!(part.get(member), time.get(member), "{member}");
+                }
+            }
+            assert_eq!(calls.len(), message.tool_times.len());
+            read
+        })
+        .collect()
+}
+
 #[test]
 fn an_empty_history_or_a_broca_shaped_id_is_refused() {
     let mut empty = history();

@@ -108,6 +108,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         cancel: CancellationToken,
         (mailbox, phases): (Option<&mut Commands>, &mut send_preview::SendPhases),
     ) {
+        // The executor can write a RunStart even when spending pauses before the first dispatch.
+        // Fence the fresh start before handing it over; a resumed run has already started.
+        if mode == StoreRunMode::Fresh
+            && (start.request.service_tier.is_none()
+                || start
+                    .manifest
+                    .as_deref()
+                    .is_some_and(service_tier::manifest_has_tier))
+        {
+            if let Err(error) = self.require_tier_floor().await {
+                self.refuse_run_preparation(&start.run_id, drained.as_ref(), reply, error)
+                    .await;
+                return;
+            }
+        }
         let timing = RestartTiming::new(&self.key, &start.run_id.0, self.restart_admitting);
         let started = timing.start();
         let recovery_started = std::time::Instant::now();
@@ -266,7 +281,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } else {
             None
         };
+        // The sender of a message is answered once its run's start is durable, so until then it
+        // may be waiting for this run.
+        let asked_by = match (&reply, &sent_by) {
+            (Some(_), Some(broca_protocol::BindPrincipal::Reserved { module_id })) => {
+                Some(module_id.clone())
+            }
+            _ => None,
+        };
         let control = RunControl {
+            asked_by,
             steer_yields: Some(broca_core::tool_plane::SteerYields(steer_yields_seen)),
             clock: self.retention_clock.clone(),
             conversation_key,

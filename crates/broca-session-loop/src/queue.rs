@@ -15,6 +15,9 @@ use serde_json::Value;
 
 use crate::parts::Parts;
 
+const SERVICE_TIER_LEVEL: &str = "service_tier_level";
+const IDLE_SERVICE_TIER_LEVEL: &str = "idle_service_tier_level";
+
 /// The `Queued` record's fields that have no typed home in [`QueuedSend`], under the same
 /// names. Each is left out when absent.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -132,6 +135,45 @@ pub fn queued_send(
     })
 }
 
+/// Freeze a start-only send's selection. Explicit null means Standard by omission, not
+/// an explicit Standard request and not a legacy record whose choice is still unresolved.
+/// Require the `record-fields/v15` floor before appending the send so a reader cannot discard
+/// the frozen choice and consult a later plan instead.
+pub fn freeze_queued_tier(send: &mut QueuedSend, level: Option<&str>) -> Result<(), String> {
+    freeze_tier(send, SERVICE_TIER_LEVEL, level)
+}
+
+/// Freeze the level a send with both joining and `idle_start` modes will use if it starts a
+/// run. The separate choice leaves its joining modes unchanged. The same reader floor applies.
+pub fn freeze_idle_tier(send: &mut QueuedSend, level: Option<&str>) -> Result<(), String> {
+    freeze_tier(send, IDLE_SERVICE_TIER_LEVEL, level)
+}
+
+fn freeze_tier(send: &mut QueuedSend, key: &str, level: Option<&str>) -> Result<(), String> {
+    if let Some(level) = level {
+        if broca_protocol::LogicalServiceTier::parse(level).is_none() {
+            return Err(format!(
+                "the queued send has an unknown service tier {level:?}"
+            ));
+        }
+    }
+    let mut request = queued_request_fields(send)?;
+    request.insert(
+        key.to_owned(),
+        level.map_or(Value::Null, |v| Value::String(v.into())),
+    );
+    send.request = Some(Value::Object(request).into());
+    Ok(())
+}
+
+/// Whether the stored choice is fixed for a new run, including a stored null.
+pub fn has_frozen_tier(send: &QueuedSend) -> bool {
+    send.request.as_ref().is_some_and(|request| {
+        let value = request.parse();
+        value.get(IDLE_SERVICE_TIER_LEVEL).is_some() || value.get(SERVICE_TIER_LEVEL).is_some()
+    })
+}
+
 /// A joining mode needs just the caller's tier, not the queued input or tools. Keep
 /// unknown levels distinct from absence so they cannot inherit a different tier.
 pub fn service_tier_level(send: &QueuedSend) -> Result<Option<String>, String> {
@@ -149,11 +191,37 @@ pub fn service_tier_level(send: &QueuedSend) -> Result<Option<String>, String> {
 
 /// The request `send` was queued with: its messages and its tool list back in place.
 pub fn request_of(send: &QueuedSend, parts: &dyn Parts) -> Result<SubmissionRequest, String> {
-    let mut request = match send.request.as_ref().map(broca_protocol::json::Json::parse) {
-        Some(Value::Object(rest)) => rest,
-        Some(other) => return Err(format!("a queued send's request is {other}, not an object")),
-        None => serde_json::Map::new(),
-    };
+    let mut request = queued_request_fields(send)?;
+    request.remove(IDLE_SERVICE_TIER_LEVEL);
+    rebuild_request(send, parts, request)
+}
+
+/// Rebuild the request for a new run. Only this path uses a mixed delivery send's
+/// idle selection; joining and send-identity checks keep the original request.
+pub fn request_of_for_idle(
+    send: &QueuedSend,
+    parts: &dyn Parts,
+) -> Result<SubmissionRequest, String> {
+    let mut request = queued_request_fields(send)?;
+    if let Some(level) = request.remove(IDLE_SERVICE_TIER_LEVEL) {
+        request.insert(SERVICE_TIER_LEVEL.into(), level);
+    }
+    rebuild_request(send, parts, request)
+}
+
+fn queued_request_fields(send: &QueuedSend) -> Result<serde_json::Map<String, Value>, String> {
+    match send.request.as_ref().map(broca_protocol::json::Json::parse) {
+        Some(Value::Object(rest)) => Ok(rest),
+        Some(other) => Err(format!("a queued send's request is {other}, not an object")),
+        None => Ok(serde_json::Map::new()),
+    }
+}
+
+fn rebuild_request(
+    send: &QueuedSend,
+    parts: &dyn Parts,
+    mut request: serde_json::Map<String, Value>,
+) -> Result<SubmissionRequest, String> {
     let json = |error: serde_json::Error| format!("a queued send: {error}");
     request.insert(
         "input".into(),

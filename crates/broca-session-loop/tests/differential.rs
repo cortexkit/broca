@@ -3187,6 +3187,7 @@ async fn new_source_with_plane(
     let cancel = TEST_CANCEL.try_with(Clone::clone).unwrap_or_default();
     let display_out = DISPLAY_OUT.try_with(Clone::clone).ok();
     let ordered_out = ORDERED_OUT.try_with(Arc::clone).ok();
+    let spending = client_fallback::spending::accounts();
     let seams = Seams {
         ordered: ordered_out
             .as_deref()
@@ -3215,13 +3216,13 @@ async fn new_source_with_plane(
             Arc::new(NewReports(Arc::clone(&reports.new))) as Arc<dyn AccountReports>
         }),
         max_same_account_wait: account().map_or_else(Default::default, |script| script.wait),
-        auth_selection: account_selection(),
+        auth_selection: client_fallback::spending::selection().or_else(account_selection),
         step_progress: None,
         accepting_drain: None,
         model_call_ready: provider.model_call_ready(),
         shutdown_seal: None,
         pause_for_auth_at_start: None,
-        account_continue: None,
+        account_continue: spending.as_deref(),
     };
     let sealing = SEALING.try_with(|cause| *cause).ok();
     // A crash-cut comparison nests this driver several frames deep. Heap-own the loop bodies,

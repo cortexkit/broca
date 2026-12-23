@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
-use broca_protocol::spend_budget::{Kind, SpendLimitReached, Verdict, VerdictRequest, MAX_NANOS};
+use broca_protocol::spend_budget::{
+    CardPolicy, Kind, SpendLimitReached, Verdict, VerdictRequest, MAX_NANOS,
+};
 use broca_protocol::{BindIdentity, SessionScope, Usage};
 use broca_provider::spec::CostSchedule;
 use broca_records::record::AuthSelection;
@@ -44,8 +46,10 @@ pub trait BudgetOwner: Send + Sync {
         false
     }
     fn rates(&self, catalog_provider: &str, model: &str) -> Option<CostSchedule>;
-    /// Rates for one applied accelerated mode, with the context prices already resolved.
-    /// A metered step cannot dispatch at that speed without a complete price.
+    /// What a render at a nonstandard service level is reserved at: the level's own rates with
+    /// the context prices resolved, or the Standard schedule for a level that costs less.
+    /// `None` when the catalog no longer prices the level as this render sends it, and then a
+    /// metered step cannot dispatch.
     fn accelerated_rates(
         &self,
         _catalog_provider: &str,
@@ -400,15 +404,7 @@ impl RunBudget {
         question: Question,
     ) -> Authorization {
         let deadline = Instant::now() + CHECK_BOUND;
-        let remembered = {
-            let state = self.state.lock().unwrap();
-            if state.reopen {
-                None
-            } else {
-                state.hold_id.clone()
-            }
-        };
-        let hold_id = match remembered {
+        let hold_id = match self.usable_hold() {
             Some(hold) => hold,
             None => {
                 let mut open = quote.request.clone();
@@ -453,6 +449,67 @@ impl RunBudget {
                 verdict => self.park(step, quote, verdict),
             },
             other => self.unanswered(other),
+        }
+    }
+
+    /// The run's hold, unless it must be looked up again before more is added to it.
+    fn usable_hold(&self) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        state.hold_id.clone().filter(|_| !state.reopen)
+    }
+
+    /// Reserves the `nth` send of a refused step to a refusal fallback, on the run's hold.
+    /// `false` means a spending limit has no room for it. No card is asked for: the fallback is
+    /// optional, so nobody would be waiting on the person's answer.
+    pub(crate) async fn reserve_fallback(
+        &self,
+        scope: Option<&SessionScope>,
+        run_id: &str,
+        step: u64,
+        nth: u32,
+        selection: &AuthSelection,
+        estimate: u64,
+    ) -> bool {
+        let deadline = Instant::now() + CHECK_BOUND;
+        let ask =
+            |id: String, estimate| request(&id, selection, estimate).with_card(CardPolicy::Never);
+        let hold_id = match self.usable_hold() {
+            Some(hold) => hold,
+            None => {
+                let open = ask(run_id.to_owned(), 0);
+                match self.ask(scope, open, Question::Dispatch, deadline).await {
+                    BudgetReply::Answer(verdict) => match *verdict {
+                        Verdict::Allow {
+                            hold_id: Some(hold),
+                            ..
+                        } => {
+                            self.learn_hold(hold.clone());
+                            hold
+                        }
+                        // No limit applies.
+                        Verdict::Allow { .. } => return true,
+                        _ => return false,
+                    },
+                    // As for any other send, a spending service that doesn't answer holds
+                    // nothing back.
+                    BudgetReply::Removed | BudgetReply::Unavailable => return true,
+                }
+            }
+        };
+        let extend =
+            ask(format!("{run_id}:step-{step}:fallback-{nth}"), estimate).with_hold_id(hold_id);
+        match self.ask(scope, extend, Question::Dispatch, deadline).await {
+            BudgetReply::Answer(verdict) => match *verdict {
+                Verdict::Allow { hold_id, .. } => {
+                    match hold_id {
+                        Some(hold) => self.learn_hold(hold),
+                        None => self.state.lock().unwrap().reopen = true,
+                    }
+                    true
+                }
+                _ => false,
+            },
+            BudgetReply::Removed | BudgetReply::Unavailable => true,
         }
     }
 

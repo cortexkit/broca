@@ -21,12 +21,16 @@ use crate::actor::{CancelOutcome, SendPlan, SubscribeOutcome};
 use crate::fanout::{Delivery, FromCursor};
 use broca_protocol::caller::ControlUnit;
 
+mod activity;
 mod durability;
 mod held_calls;
+mod older_records;
 mod one_barrier;
+mod one_end;
 mod outcomes;
 mod repeated_ids;
 mod replays;
+mod unchanged;
 
 /// The script's clock starts far past the wall clock, so no time an actor stamps itself can be
 /// the newest one a session holds.
@@ -94,6 +98,20 @@ impl Script {
 
     fn let_answer(&self, id: &str) {
         self.gates[id].notify_one();
+    }
+
+    /// Waits until the answers of a step's calls are all in, with the step's batch still open.
+    async fn batch_full(&self) {
+        let (reached, _) = self
+            .close
+            .as_ref()
+            .expect("the script holds its batches open");
+        broca_test_support::wait_for("every answer is in", reached.notified(), String::new).await;
+    }
+
+    /// Lets the batch [`Self::batch_full`] waited for close.
+    fn close_batch(&self) {
+        self.close.as_ref().unwrap().1.notify_one();
     }
 
     async fn all_sent(&self, ids: &[&str]) {

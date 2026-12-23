@@ -6,7 +6,8 @@ use broca_protocol::{Delivery, PauseReason, Role, RunFinishReason, RunId};
 use broca_session_loop::parts::MemoryParts;
 use broca_session_store::backend::{MemoryBackend, SessionAddr, SessionBackend};
 use broca_session_store::record::{
-    Input, Pause, Placement, QueuedSend, Record, Retraction, RunEnd, RunStart, Steer,
+    CallOutcome, Input, OutcomeDisplayFact, Pause, Placement, QueuedSend, Record, Retention,
+    RetentionEvent, Retraction, RunEnd, RunStart, Steer, ToolOutcome,
 };
 use broca_session_store::session::Session;
 
@@ -318,4 +319,159 @@ async fn assert_timer_matches_full_fold<B: SessionBackend>(
         timer.deadline(session, false, Some(&clock)).await,
         expected.2
     );
+}
+
+/// The end of the call `id`, at `at`.
+fn call_end(id: &str, at: u64) -> Record {
+    Record::ToolOutcome(ToolOutcome {
+        run_id: "r1".into(),
+        batch_id: String::new(),
+        tool_call_id: broca_protocol::ToolCallId(id.into()),
+        outcome: CallOutcome::Completed,
+        result_digest: broca_session_store::codec::Digest([0; 32]),
+        is_error: false,
+        reason: None,
+        finished_at_ms: Some(at),
+        detail: None,
+        hooks: None,
+        call_key: None,
+        yielded_by: None,
+        unsent_intent_key: None,
+        display_fact: Some(OutcomeDisplayFact {
+            finished_at_ms: Some(at),
+            outcome: Some("ok".into()),
+            output_bytes: Some(4),
+            unanswered: None,
+        }),
+        activity_watermark_ms: None,
+    })
+}
+
+/// Everything that decides or tells how long `session` is kept: the deadline its actor waits
+/// for, the one the sweep reads from its records, what its head says, and when a send after its
+/// release is told it may be deleted.
+async fn kept_until(session: Session<&'static MemoryBackend>) -> (serde_json::Value, u64) {
+    let clock = broca_core::clock::Clock::default();
+    let deadline = Timer::default()
+        .deadline(&session, false, Some(&clock))
+        .await;
+    let records = session.records_from(0).await.unwrap();
+    let swept = crate::retention::store::session_deadline(&records, &session.operations).unwrap();
+    let mut head = crate::store_head::build(&session, &MemoryParts::default(), false)
+        .await
+        .unwrap()
+        .reply;
+    crate::retention::policy::fill_head(
+        &mut head,
+        &session.operations,
+        broca_records::session_storage::StorageClass::Ephemeral,
+        session.open_log_activity_ms(),
+    )
+    .unwrap();
+    let updated_at = head.updated_at.unwrap();
+    let actor = StoreActor::new(
+        bind(),
+        session,
+        Arc::new(executor(Vec::new(), None)),
+        Box::new(MemoryParts::default()),
+    );
+    let refused = match actor.admit_policy(None, None) {
+        Ok(None) => None,
+        Err(SendOutcome::RetentionRefused(crate::retention::policy::Refusal::Released {
+            delete_after_ms,
+        })) => Some(delete_after_ms),
+        other => panic!("{other:?}"),
+    };
+    let told = serde_json::json!({
+        "deadline": deadline, "swept": swept, "policy": head.retention_policy,
+        "state": head.retention_state, "released": head.released, "refused": refused,
+    });
+    (told, updated_at)
+}
+
+/// Two calls end at the time the session last changed. However the session is kept, it is due for
+/// deletion when it would be had those ends left no mark, as an older build left none, and its
+/// head and a refused send say so; also once its records are sealed. The head shows the time the
+/// deadline is counted from: a caller adds the session's retention to it to know when it ends.
+#[tokio::test]
+async fn a_calls_end_keeps_the_heads_time_and_the_deadline_together() {
+    use cortexkit_role_llm_runner::session_retention::{Keep, RetentionPolicy};
+    const DAY: u64 = 86_400_000;
+    for (keep, due) in [
+        (None, Some(200 + SECONDS * 1_000)),
+        (Some(Keep::days(3)), Some(200 + 3 * DAY)),
+        (
+            Some(Keep::none()),
+            Some(200 + crate::retention::policy::MAX_UNRELEASED_HOLD_MS),
+        ),
+        (Some(Keep::forever()), None),
+    ] {
+        for released in [false, true] {
+            for sealed in [false, true] {
+                let mut kept = Vec::new();
+                for marked in [true, false] {
+                    let backend: &'static MemoryBackend = Box::leak(Box::default());
+                    let mut session = Session::create(
+                        backend,
+                        SessionAddr(ADDR.into()),
+                        triple(),
+                        &deployment(),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                    let mut records = vec![start("r1", 200)];
+                    if let Some(keep) = keep.clone() {
+                        let policy = RetentionPolicy::new(keep, 0, false, false);
+                        records.push(Record::Retention(Retention {
+                            event: RetentionEvent::Set,
+                            at_ms: 200,
+                            policy: Some(serde_json::to_value(policy).unwrap()),
+                        }));
+                    }
+                    session.append(&records, true).await.unwrap();
+                    let mut ends = vec![call_end("a", 200), call_end("b", 200), end("r1", 200)];
+                    if marked {
+                        session.record_tool_outcome_watermarks(&mut ends).unwrap();
+                    } else {
+                        for record in &mut ends {
+                            if let Record::ToolOutcome(outcome) = record {
+                                outcome.display_fact = None;
+                            }
+                        }
+                    }
+                    if released {
+                        ends.push(Record::Retention(Retention {
+                            event: RetentionEvent::Released,
+                            at_ms: 190,
+                            policy: None,
+                        }));
+                    }
+                    session.append(&ends, true).await.unwrap();
+                    if sealed {
+                        session.seal(None, 1).await.unwrap();
+                    }
+                    kept.push(kept_until(session).await);
+                }
+                let case = format!("{keep:?}, released {released}, sealed {sealed}");
+                let [(marked, moved), (older, stayed)] = kept.as_slice() else {
+                    unreachable!()
+                };
+                assert_eq!(marked, older, "{case}");
+                let due = if released { Some(200) } else { due };
+                assert_eq!(marked["deadline"], serde_json::json!(due), "{case}");
+                assert_eq!(marked["swept"], serde_json::json!(due), "{case}");
+                let (told, refused) = match released {
+                    true => (
+                        serde_json::json!({"at_ms": 190, "delete_after_ms": 200}),
+                        serde_json::json!(200),
+                    ),
+                    false => Default::default(),
+                };
+                assert_eq!(marked["released"], told, "{case}");
+                assert_eq!(marked["refused"], refused, "{case}");
+                assert_eq!((*moved, *stayed), (200, 200), "{case}");
+            }
+        }
+    }
 }

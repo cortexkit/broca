@@ -300,6 +300,9 @@ async fn a_session_moves_once_its_handed_back_calls_result_is_stored_or_given_up
     assert_eq!(owed["reason_code"], "background_job", "{owed}");
     let outcome = intake.read_feed(&rig, &session).await;
     assert!(outcome.reached_the_session && outcome.acknowledged);
+    // The notice in the session ends the debt, not the registration: a stop right after the
+    // notice was written can leave the registration behind.
+    intake.register(&session);
     let stored = busy(&rig, &session).await;
     assert_eq!(stored["state"], "idle", "{stored}");
     move_away(&rig, &session).await;

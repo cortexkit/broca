@@ -101,6 +101,15 @@ async fn sealed_session_with(fill_runs: u64, seal_through: u64) -> Side {
     )
     .await;
     run(&side, "after-cut").await;
+    // The history before the cut is sealed once the run that applied it has ended, so the run
+    // reads as completed a moment before. The actor is idle after both.
+    broca_test_support::wait_until("the cut's history is sealed", || async {
+        match side.registry.route_status(&side.key).await {
+            Ok(crate::session_cmd::LineageStatus::Idle) => Ok(()),
+            other => Err(format!("{other:?}")),
+        }
+    })
+    .await;
     side
 }
 

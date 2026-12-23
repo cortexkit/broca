@@ -240,6 +240,90 @@ async fn v4_warm_rebuild_avoids_bulk_sealed_reads_for_an_open_attempt() {
     );
 }
 
+/// The request of a run whose records are all sealed is rebuilt from the log holding it, with as
+/// many reads of that log's records for a long history before it as for a short one. When the
+/// compaction view a run's last step applied leaves out the chat's older messages, the end of that
+/// run seals the history before them and the run's own records with it. The next send may rebuild
+/// its request while everything else the chat is asked waits.
+///
+/// Only the reads through `readers`, which reads the records, are compared. Rendering looks up the
+/// start of each run in the window too, and these runs all stay in the window.
+#[tokio::test]
+async fn a_sealed_attempt_rebuilds_without_reading_the_history_before_its_log() {
+    use broca_session_store::{
+        backend::{MemoryBackend, SessionAddr},
+        head::SessionTriple,
+        keys::DeploymentKey,
+        session::Session,
+    };
+    let mut reads = Vec::new();
+    for earlier in [1, 6] {
+        let mut frozen = config();
+        frozen.renderer_version = 2;
+        let first = manifest(&plan("same", &["read"], None, None), "plan-1");
+        let runs: Vec<String> = (0..=earlier).map(|run| format!("r{run}")).collect();
+        let steps = runs
+            .iter()
+            .map(|run| confirmed(text_step(&format!("a-{run}"), &format!("answer to {run}"))))
+            .collect();
+        let (module, executor) = module_with_executor(on_route(steps, &frozen), true, false).await;
+        for (at, run) in runs.iter().enumerate() {
+            send_claude(&module, run, (at == 0).then_some(&first)).await;
+        }
+        let records = records(&module).await;
+        let backend = MemoryBackend::default();
+        let mut session = Session::create(
+            &backend,
+            SessionAddr("abcdef0123456789".into()),
+            SessionTriple {
+                project_root: "/project".into(),
+                harness: "test".into(),
+                session: "s1".into(),
+            },
+            &DeploymentKey::new(1, &[7; 32]),
+            false,
+        )
+        .await
+        .unwrap();
+        // Every run ends its log.
+        for log in records.split_inclusive(|record| matches!(record, Record::RunEnd(_))) {
+            session.append(log, true).await.unwrap();
+            session.seal(None, 0).await.unwrap();
+        }
+        let runtime = crate::store_open::StoreRuntime::open(
+            &module.dir,
+            DeploymentKey::new(1, &[7; 32]),
+            executor.clone(),
+            IDLE,
+        )
+        .await
+        .unwrap();
+        let parts = runtime.parts_for(
+            broca_records::session_storage::StorageClass::Ordinary,
+            broca_session_store::keys::Cipher::XChaCha20Poly1305,
+        );
+        let readers = backend.snapshot();
+        let rebuilt = crate::store_actor::recorded_warm::recorded_request(
+            &session,
+            Some(&readers),
+            parts,
+            &module.key,
+            runs.last().unwrap(),
+            None,
+            crate::store_actor::recorded_warm::Through::Request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            AnthropicMessages.render(&frozen, &rebuilt.request.opts),
+            AnthropicMessages.render(&frozen, executor.provider.inner.calls().last().unwrap())
+        );
+        reads.push(readers.object_reads());
+    }
+    assert!(reads[0] > 0, "the run's own log is sealed");
+    assert_eq!(reads[0], reads[1], "the rebuild read older history");
+}
+
 #[tokio::test]
 async fn recorded_warm_uses_the_model_attempt_not_the_later_warm_reservation() {
     use broca_session_store::{

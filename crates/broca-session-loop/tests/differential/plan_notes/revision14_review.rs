@@ -196,9 +196,10 @@ async fn post_seal_historical_config_damage_ends_with_the_same_named_error() {
         let digest = first.records.iter().find_map(|record| match record { Record::RunStart(start) => start.setup.iter().find(|part| part.kind == PartKind::RenderConfig).map(|part| part.digest), _ => None }).unwrap();
         let view = view_cut(&first.records, 2);
         let mut cut = start(first); cut.records.push(view);
-        let script = compacted_scenario(vec![signed("not-sent", false)]);
+        // The history is sealed after the run's first step, so its second reads the damage.
+        let script = compacted_scenario(vec![signed("sent", true), signed("not-sent", false)]);
         let rejected = DAMAGED_AFTER_SEAL.scope((digest, std::cell::Cell::new(false)), ROUTE.scope(modern, FRESH_RUN.scope("r2", Box::pin(new_source(&script, Some(cut), script.steps.clone()))))).await;
-        assert!(rejected.outcome.requests.is_empty());
+        assert_eq!(rejected.outcome.requests.len(), 1);
         assert!(rejected.records.iter().any(|record| matches!(record, Record::RunEnd(end) if end.error.as_ref().is_some_and(|error| error.parse()["provider_code"] == "historical_render_config_unavailable"))));
     }))).await;
 }

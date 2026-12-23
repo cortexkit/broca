@@ -187,17 +187,29 @@ impl CatalogPoller {
                 self.chatgpt_plane_failed.store(false, Ordering::Relaxed);
                 updates
             }
-            Err(error) => {
+            Err(ReadError::Changed(reason)) => {
+                return Err(PollError::Refused { code: None, reason });
+            }
+            Err(ReadError::Failed(error)) => {
                 if !self.chatgpt_plane_failed.swap(true, Ordering::Relaxed) {
                     tracing::warn!(target: "catalog", %error, "ChatGPT catalog plane refresh failed; retaining any prior plane limits");
                 }
                 Default::default()
             }
         };
-        // Only a complete, pinned read reaches the existing parser and durable cache path.
-        self.cache
-            .refresh_polled(response, overlay_updates, page_count, poll_started)
-            .map_err(|error| PollError::Cache(error.to_string()))?;
+        // Only a complete, pinned read reaches the existing parser and durable cache path. The
+        // install waits for the disk under a standard mutex, so it must not hold up a Tokio
+        // worker.
+        let cache = self.cache.clone();
+        let span = tracing::Span::current();
+        broca_diagnostics::spawn_blocking(broca_diagnostics::JobKind::StoreWrite, move || {
+            span.in_scope(|| {
+                cache.refresh_polled(response, overlay_updates, page_count, poll_started)
+            })
+        })
+        .await
+        .map_err(|error| PollError::Cache(format!("catalog install stopped: {error}")))?
+        .map_err(|error| PollError::Cache(error.to_string()))?;
         if let Ok(catalog) = self.cache.snapshot() {
             let hook = self.first_refresh.lock().unwrap().take();
             if let Some(hook) = hook {
@@ -277,6 +289,11 @@ impl CatalogPoller {
                 };
                 let page = match page.and_then(|page| {
                     if let Some(first) = &assembled {
+                        if page.catalog.trust_id != first.trust_id {
+                            return Err(ReadError::Changed(
+                                "catalog.get trust id changed between pages".into(),
+                            ));
+                        }
                         if page.catalog.catalog_version != first.catalog_version
                             || page.catalog.resolved_at_ms != first.resolved_at_ms
                         {
@@ -425,15 +442,27 @@ const CATALOG_RETRY_FIRST: Duration = Duration::from_secs(5);
 /// The longest wait between retries of a failing poll.
 const CATALOG_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 
-/// How long to wait before the next poll, given how many polls in a row have just failed.
+/// How often to poll, and for how long after the first success, on a computer that started
+/// without a saved catalog. A newly installed fusiform serves the current models before it has
+/// loaded its price history. Rows it derives from the history, such as aliases and the prices of
+/// resold models, are missing until then, and this loop doesn't hear when they arrive.
+const CATALOG_SETTLING_POLL: Duration = Duration::from_secs(2 * 60);
+const CATALOG_SETTLING: Duration = Duration::from_secs(10 * 60);
+
+/// How long to wait before the next poll, given how many polls in a row have just failed and
+/// whether the catalog may still be `settling` (see [`CATALOG_SETTLING`]).
 ///
 /// A failure waits a short, doubling delay rather than the full refresh interval. At boot
 /// fusiform is often not yet reachable when the first poll runs, and a short fusiform outage
 /// is ordinary; waiting the full interval after either kept the catalog on its last-known-good
 /// copy for half an hour per failed poll. A success returns to the normal cadence.
-fn next_poll_delay(consecutive_failures: u32) -> Duration {
+fn next_poll_delay(consecutive_failures: u32, settling: bool) -> Duration {
     if consecutive_failures == 0 {
-        return CATALOG_POLL_INTERVAL;
+        return if settling {
+            CATALOG_SETTLING_POLL
+        } else {
+            CATALOG_POLL_INTERVAL
+        };
     }
     let doublings = (consecutive_failures - 1).min(16);
     CATALOG_RETRY_FIRST
@@ -442,8 +471,9 @@ fn next_poll_delay(consecutive_failures: u32) -> Duration {
 }
 
 /// Start the refresh loop: every 30 minutes after a successful poll, sooner after a failed one
-/// (see [`next_poll_delay`]). The first poll runs in the detached task, after startup has
-/// finished wiring the cache; no fusiform route is opened by this function itself.
+/// or on a new computer (see [`next_poll_delay`]). The first poll runs in the detached task,
+/// after startup has finished wiring the cache; no fusiform route is opened by this function
+/// itself.
 pub fn spawn_catalog_poll(poller: Arc<CatalogPoller>) -> tokio::task::JoinHandle<()> {
     let warmup_until = poller.cache.snapshot().is_err().then(|| {
         let until = tokio::time::Instant::now() + CATALOG_WARMUP;
@@ -455,9 +485,15 @@ pub fn spawn_catalog_poll(poller: Arc<CatalogPoller>) -> tokio::task::JoinHandle
         // this first sleep; constructing the poller and spawning this loop never opens the route.
         tokio::time::sleep(Duration::from_millis(1)).await;
         let mut consecutive_failures: u32 = 0;
+        let mut settled_at = None;
         loop {
             match poller.poll().await {
-                Ok(()) => consecutive_failures = 0,
+                Ok(()) => {
+                    consecutive_failures = 0;
+                    if warmup_until.is_some() && settled_at.is_none() {
+                        settled_at = Some(tokio::time::Instant::now() + CATALOG_SETTLING);
+                    }
+                }
                 Err(error) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     let warming_up = warmup_until
@@ -486,11 +522,12 @@ pub fn spawn_catalog_poll(poller: Arc<CatalogPoller>) -> tokio::task::JoinHandle
                         target: "catalog",
                         "fusiform catalog refresh failed; retaining last-known-good memory, \
                          retrying in {}s: {error}",
-                        next_poll_delay(consecutive_failures).as_secs()
+                        next_poll_delay(consecutive_failures, false).as_secs()
                     );
                 }
             }
-            tokio::time::sleep(next_poll_delay(consecutive_failures)).await;
+            let settling = settled_at.is_some_and(|at| tokio::time::Instant::now() < at);
+            tokio::time::sleep(next_poll_delay(consecutive_failures, settling)).await;
         }
     })
 }
@@ -761,12 +798,63 @@ mod tests {
     /// normal interval.
     #[test]
     fn a_failed_poll_retries_on_a_capped_backoff() {
-        assert_eq!(next_poll_delay(0), CATALOG_POLL_INTERVAL);
-        assert_eq!(next_poll_delay(1), Duration::from_secs(5));
-        assert_eq!(next_poll_delay(2), Duration::from_secs(10));
-        assert_eq!(next_poll_delay(3), Duration::from_secs(20));
-        assert_eq!(next_poll_delay(8), CATALOG_RETRY_MAX);
-        assert_eq!(next_poll_delay(u32::MAX), CATALOG_RETRY_MAX);
+        assert_eq!(next_poll_delay(0, false), CATALOG_POLL_INTERVAL);
+        assert_eq!(next_poll_delay(1, false), Duration::from_secs(5));
+        assert_eq!(next_poll_delay(2, false), Duration::from_secs(10));
+        assert_eq!(next_poll_delay(3, false), Duration::from_secs(20));
+        assert_eq!(next_poll_delay(8, false), CATALOG_RETRY_MAX);
+        assert_eq!(next_poll_delay(u32::MAX, false), CATALOG_RETRY_MAX);
+        assert_eq!(next_poll_delay(1, true), Duration::from_secs(5));
+    }
+
+    /// The scripted replies of `polls` successful polls, the first of catalog version 7 and the
+    /// later ones of version 8.
+    fn growing_catalog(polls: usize) -> Arc<FakeRoute> {
+        let replies = (0..polls).flat_map(|poll| {
+            let full = full_response(if poll == 0 { 7 } else { 8 }, 10 + poll as i64);
+            [
+                Ok(tool_reply(serde_json::to_value(full).unwrap(), false)),
+                Ok(wrapped_refusal("no_coverage")),
+            ]
+        });
+        scripted_route(replies.collect())
+    }
+
+    fn polls(route: &FakeRoute) -> usize {
+        // A successful poll reads one page and the ChatGPT plane.
+        route.arguments.lock().unwrap().len() / 2
+    }
+
+    /// A new computer's fusiform serves its complete catalog minutes after its first one, so a
+    /// start without a saved catalog polls again soon, for ten minutes only.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_without_a_catalog_polls_again_until_the_catalog_settles() {
+        let cache = Arc::new(CatalogCache::empty());
+        let route = growing_catalog(7);
+        let task = start_test_poller(route.clone(), &cache);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(polls(&route), 1);
+        assert_eq!(cache.snapshot().unwrap().catalog_version(), 7);
+        tokio::time::sleep(CATALOG_SETTLING_POLL).await;
+        assert_eq!(polls(&route), 2);
+        assert_eq!(cache.snapshot().unwrap().catalog_version(), 8);
+        tokio::time::sleep(CATALOG_SETTLING).await;
+        assert_eq!(polls(&route), 6);
+        tokio::time::sleep(CATALOG_POLL_INTERVAL - CATALOG_SETTLING_POLL).await;
+        assert_eq!(polls(&route), 7, "the ordinary interval applies again");
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_with_a_saved_catalog_keeps_the_ordinary_interval() {
+        let cache = Arc::new(CatalogCache::empty());
+        let first = CatalogPoller::with_route(growing_catalog(1), identity(), cache.clone());
+        first.poll().await.unwrap();
+        let route = growing_catalog(2);
+        let task = start_test_poller(route.clone(), &cache);
+        tokio::time::sleep(CATALOG_POLL_INTERVAL - Duration::from_secs(1)).await;
+        assert_eq!(polls(&route), 1);
+        task.abort();
     }
 
     /// The refresh loop polls again within a minute when fusiform is unreachable at boot,
@@ -1284,6 +1372,120 @@ mod tests {
         let [_, mut last] = split_pages(&full_response(7, 10));
         last["resolved_at_ms"] = serde_json::json!(11);
         assert_restarts_without_mixing(Ok(last)).await;
+    }
+
+    #[tokio::test]
+    async fn trust_id_mismatch_restarts_without_mixing_pages() {
+        let [_, mut last] = split_pages(&full_response(7, 10));
+        last["trust_id"] = serde_json::json!("b5c5d3e41310b47d2bf2e7e3663c8c4f");
+        assert_restarts_without_mixing(Ok(last)).await;
+    }
+
+    /// A copy saved before trust ids, then one from each trust period in Model Catalog's own
+    /// samples: an upgraded store, a verified list, the list after a withdrawal, and a restored
+    /// store. Versions go down, as a restored store's can.
+    #[tokio::test]
+    async fn copies_from_every_trust_period_reload_under_their_own_id() {
+        use fusiform_protocol::{CatalogTrust, CatalogUse};
+
+        let dir = test_dir();
+        let path = dir.join("lkg.json");
+        let cache = Arc::new(
+            CatalogCache::open(&path)
+                .with_feature_floor(dir.join(broca_records::FEATURE_FLOOR_FILENAME)),
+        );
+        cache.refresh(full_response(9, 1)).unwrap();
+        let mut held = CatalogCache::open(&path).snapshot().unwrap();
+        assert_eq!(held.trust_id(), None);
+        for (version, file, earlier_copy) in [
+            (
+                8,
+                include_str!("../tests/fixtures/catalog-trust/upgraded-file.json"),
+                CatalogUse::Current,
+            ),
+            (
+                7,
+                include_str!("../tests/fixtures/catalog-trust/restored-file-before.json"),
+                CatalogUse::Refresh,
+            ),
+            (
+                6,
+                include_str!("../tests/fixtures/catalog-trust/recovered-file.json"),
+                CatalogUse::Refresh,
+            ),
+            (
+                5,
+                include_str!("../tests/fixtures/catalog-trust/restored-file-after.json"),
+                CatalogUse::Refresh,
+            ),
+        ] {
+            let record: CatalogTrust = serde_json::from_str(file).unwrap();
+            assert_eq!(record.permits(held.trust_id()), earlier_copy, "{file}");
+            let mut reply = full_response(version, 10);
+            reply.trust_id = Some(record.id.clone());
+            let route = scripted_route(vec![
+                Ok(serde_json::to_value(reply).unwrap()),
+                Ok(wrapped_refusal("no_coverage")),
+            ]);
+            CatalogPoller::with_route(route, identity(), cache.clone())
+                .poll()
+                .await
+                .unwrap();
+            let reopened = CatalogCache::open(&path);
+            assert_eq!(reopened.lkg_load_error(), None);
+            held = reopened.snapshot().unwrap();
+            assert_eq!(held.catalog_version(), version);
+            assert_eq!(record.permits(held.trust_id()), CatalogUse::Current);
+            assert!(held.model_for_serving("openai", "gpt-4o").is_some());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The feature floor's lock stands in for a slow disk: the install waits for it. On this
+    /// single-threaded runtime nothing else could run if the install waited on the worker.
+    #[tokio::test]
+    async fn an_install_that_waits_for_the_disk_leaves_the_async_worker_free() {
+        let dir = test_dir();
+        let floor = dir.join(broca_records::FEATURE_FLOOR_FILENAME);
+        let lock = broca_owner_only::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(floor.with_extension("lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let (progress, observed) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let progressed = observed
+                .recv_timeout(broca_test_support::EVENT_HANG_GUARD)
+                .is_ok();
+            drop(lock);
+            progressed
+        });
+
+        let mut reply = full_response(7, 10);
+        reply.trust_id = Some("b5c5d3e41310b47d2bf2e7e3663c8c4f".into());
+        let route = scripted_route(vec![
+            Ok(serde_json::to_value(reply).unwrap()),
+            Ok(wrapped_refusal("no_coverage")),
+        ]);
+        let cache = Arc::new(CatalogCache::open(dir.join("lkg.json")).with_feature_floor(&floor));
+        let poller = CatalogPoller::with_route(route.clone(), identity(), cache.clone());
+        // The scripted replies are ready at once, so the first poll of this future reaches the
+        // install before the second future runs.
+        let (polled, ()) = tokio::join!(poller.poll(), async {
+            assert_eq!(route.arguments.lock().unwrap().len(), 2);
+            assert!(cache.snapshot().is_err(), "the install is still waiting");
+            // The holder is gone if it already gave up; its own result reports that.
+            let _ = progress.send(());
+        });
+        polled.unwrap();
+        assert!(
+            holder.join().unwrap(),
+            "the install must not run on the async worker"
+        );
+        assert!(cache.snapshot().is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

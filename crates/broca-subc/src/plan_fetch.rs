@@ -115,6 +115,12 @@ impl SubcPlanFetcher {
         }
     }
 
+    /// The daemon's list this fetcher read, once it has.
+    fn listed(&self) -> Option<Arc<crate::provider_catalog::ProviderCatalog>> {
+        let snapshot = self.catalog_snapshot.lock().unwrap();
+        snapshot.as_ref()?.peek()?.as_ref().ok().cloned()
+    }
+
     async fn catalog_snapshot(
         &self,
     ) -> Result<Arc<crate::provider_catalog::ProviderCatalog>, FetchError> {
@@ -247,6 +253,13 @@ impl SubcPlanFetcher {
             .route_open_tool_provider_with_policy(provider, &self.identity, selector, policy)
             .await
             .map_err(|error| {
+                if let crate::ConnError::Rejected(refusal) = &error {
+                    if not_returning(refusal) {
+                        return FetchError::NotReturning {
+                            code: refusal.code().to_owned(),
+                        };
+                    }
+                }
                 open_error(if self.direct_carrier_scope.is_some() {
                     crate::carrier_scope::private_route_error(error)
                 } else {
@@ -396,6 +409,7 @@ impl broca_fetch_plan::PlanAdmitter for SubcPlanAdmitter {
         if let Some(describer) = &self.describer {
             fetcher = fetcher.with_scope_describer(describer.clone());
         }
+        let read_at = tokio::time::Instant::now();
         let admitted = broca_fetch_plan::admit(
             plan,
             &fetcher,
@@ -404,6 +418,15 @@ impl broca_fetch_plan::PlanAdmitter for SubcPlanAdmitter {
         )
         .await;
         fetcher.close().await;
+        if let Ok(admitted) = &admitted {
+            crate::subc_plane::keep_admitted_transport(
+                session,
+                scope,
+                &admitted.manifest,
+                fetcher.listed().as_deref(),
+                read_at,
+            );
+        }
         admitted
     }
 }
@@ -476,6 +499,15 @@ impl Fetcher for SubcPlanFetcher {
             .describe(provider, &self.identity, self.scope.as_ref(), self.deadline)
             .await
     }
+}
+
+/// Whether the daemon refused a route in a way that is otherwise worth waiting out, and says that
+/// waiting won't bring the module back.
+fn not_returning(refusal: &crate::connection::RejectedMessage) -> bool {
+    use subc_protocol::error_codes::{is_retryable_route_open, is_retryable_route_open_refusal};
+    let mut body = subc_protocol::ErrorBody::new(refusal.code(), refusal.message());
+    body.detail = refusal.provider_detail().cloned();
+    is_retryable_route_open(refusal.code()) && !is_retryable_route_open_refusal(&body)
 }
 
 #[cfg(test)]
@@ -1193,6 +1225,188 @@ mod default_text_tests {
                 "checking a capability must not forward a provider request"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod first_run_tests {
+    use super::*;
+    use broca_core::ToolPlane as _;
+    use broca_fetch_plan::PlanAdmitter as _;
+    use serde_json::json;
+
+    const PROVIDER: &str = "first-run-tools";
+
+    /// Runs `work` while the daemon end of `conn` answers for one tool provider, each route it
+    /// opens on a channel of its own, and counts the catalogs it read.
+    async fn served<T>(
+        (conn, daemon): (&SubcConnection, &mut crate::connection::InProcessModuleEnd),
+        work: impl std::future::Future<Output = T>,
+    ) -> (T, usize) {
+        static CHANNEL: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(2);
+        let mut read = 0;
+        tokio::pin!(work);
+        loop {
+            let request = tokio::select! {
+                biased;
+                done = &mut work => return (done, read),
+                request = daemon.next_request() => request,
+            };
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let answer = match (body["op"].as_str(), body["name"].as_str()) {
+                (Some("catalog.list"), _) => {
+                    let mut entry = subc_control::CatalogEntry::new(PROVIDER, vec![], vec![]);
+                    entry.capabilities = Some(
+                        serde_json::from_value(
+                            json!({"provides": ["tool-provider/v1", "call-keepalive/v1"]}),
+                        )
+                        .unwrap(),
+                    );
+                    serde_json::to_value(subc_control::ClientControlResponse::CatalogList {
+                        generation: 1,
+                        modules: vec![entry],
+                        subc_ops: vec![],
+                    })
+                    .unwrap()
+                }
+                (Some("route.open"), _) => {
+                    let channel = CHANNEL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    conn.allow_test_route(channel, 1);
+                    json!({"op": "route.open", "route_channel": channel, "route_epoch": 1})
+                }
+                (None, Some(CATALOG_OP)) => {
+                    read += 1;
+                    let mut answer = json!({"generation": "live", "catalog_digest": "opaque",
+                        "tools": [{"name": "read", "description": "Read", "input_schema": {},
+                            "schema_digest": "r", "semantics": 1, "capabilities": []}]});
+                    // An admission sends the plan's tools, and is answered with their digest.
+                    if let Some(composition) = body["arguments"].get("composition") {
+                        answer["composition_digest"] =
+                            cortexkit_role_tool_provider::catalog::composition_digest(composition)
+                                .unwrap()
+                                .into();
+                    }
+                    answer
+                }
+                other => panic!("an unexpected request: {other:?}"),
+            };
+            assert!(daemon.reply(&request, serde_json::to_vec(&answer).unwrap()));
+        }
+    }
+
+    /// A session's first message reads each tool provider's catalog once. The run it starts takes
+    /// what the message's admission read, instead of asking the provider again while the session
+    /// serves nothing else; a run a minute later asks again.
+    #[tokio::test(start_paused = true)]
+    async fn the_run_a_message_starts_asks_no_provider_its_admission_just_read() {
+        let (conn, _, mut daemon) = SubcConnection::in_process_for_test(1, 1);
+        let conn = Arc::new(conn);
+        let session = BindIdentity::new("/project", "runner", "first-message");
+        let items = json!({"tool_items": [{"provider": PROVIDER, "preset": "reader", "params": {}}],
+            "system_text_items": [], "step_transform_items": []});
+        let fetcher = SubcPlanFetcher::new(conn.clone(), session.clone(), None);
+        let compose =
+            broca_fetch_plan::compose(&items, &fetcher, broca_fetch_plan::ADMISSION_DEADLINE);
+        let (plan, _) = served((&conn, &mut daemon), compose).await;
+        let plan = broca_fetch_plan::parse_plan(
+            &plan.unwrap(),
+            broca_fetch_plan::CompactionSupport::Unsupported,
+        )
+        .unwrap();
+
+        let admitter = SubcPlanAdmitter::new(conn.clone());
+        let admission = admitter.admit(&plan, &session, None);
+        let (admitted, read) = served((&conn, &mut daemon), admission).await;
+        let manifest = admitted.unwrap().manifest;
+        assert_eq!(read, 1, "the admission");
+
+        let plane = crate::SubcToolPlane::new(conn.clone(), PROVIDER);
+        let (changed, read) = served(
+            (&conn, &mut daemon),
+            plane.run_transport(&session, None, &manifest, None),
+        )
+        .await;
+        assert!(changed.is_empty());
+        assert_eq!(read, 0, "the run the message starts");
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let (changed, read) = served(
+            (&conn, &mut daemon),
+            plane.run_transport(&session, None, &manifest, None),
+        )
+        .await;
+        assert!(changed.is_empty(), "the provider still answers the same");
+        assert_eq!(read, 1, "a later run");
+    }
+
+    /// A tool provider the daemon refuses is retried while it may come back, and given up at once
+    /// when the daemon says it won't: the answer is the same, without the wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_the_daemon_does_not_expect_back_is_not_waited_for() {
+        let items = json!({"tool_items": [{"provider": PROVIDER, "preset": "reader", "params": {}}],
+            "system_text_items": [], "step_transform_items": []});
+        let mut answers = Vec::new();
+        for (code, detail, waits) in [
+            ("target_unavailable", None, true),
+            (
+                "target_unavailable",
+                Some(json!({"expected_back": true})),
+                true,
+            ),
+            (
+                "target_unavailable",
+                Some(json!({"expected_back": false})),
+                false,
+            ),
+            ("module_warming", None, true),
+        ] {
+            let (conn, _, mut daemon) = SubcConnection::in_process_for_test(1, 1);
+            let conn = Arc::new(conn);
+            let session = BindIdentity::new("/project", "runner", "absent-provider");
+            let fetcher = SubcPlanFetcher::new(conn.clone(), session, None);
+            let asked = tokio::time::Instant::now();
+            let compose =
+                broca_fetch_plan::compose(&items, &fetcher, broca_fetch_plan::ADMISSION_DEADLINE);
+            let refuse = async {
+                loop {
+                    let request = daemon.next_request().await;
+                    let body: Value = serde_json::from_slice(&request.body).unwrap();
+                    if body["op"] == "catalog.list" {
+                        let listed = subc_control::ClientControlResponse::CatalogList {
+                            generation: 1,
+                            modules: vec![subc_control::CatalogEntry::new(
+                                PROVIDER,
+                                vec![],
+                                vec![],
+                            )],
+                            subc_ops: vec![],
+                        };
+                        assert!(daemon.reply(&request, serde_json::to_vec(&listed).unwrap()));
+                    } else {
+                        let mut refusal = subc_protocol::ErrorBody::new(code, "not running");
+                        refusal.detail = detail.clone();
+                        assert!(daemon.refuse_with(&request, &refusal));
+                    }
+                }
+            };
+            let refusal = tokio::select! {
+                refusal = compose => refusal.unwrap_err(),
+                () = refuse => unreachable!(),
+            };
+            assert_eq!(
+                asked.elapsed() >= broca_fetch_plan::ADMISSION_DEADLINE,
+                waits,
+                "{code} {detail:?}: {:?}",
+                asked.elapsed()
+            );
+            if code == "target_unavailable" {
+                answers.push((refusal.code().to_owned(), refusal.detail()));
+            }
+        }
+        assert!(
+            answers.windows(2).all(|pair| pair[0] == pair[1]),
+            "{answers:?}"
+        );
     }
 }
 

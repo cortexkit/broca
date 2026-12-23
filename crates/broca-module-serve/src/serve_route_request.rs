@@ -1,6 +1,21 @@
 //! Application requests on an inbound route.
 
 use super::*;
+use cortexkit_role_llm_runner::service_tier::{parse_request, ServiceTier, TierProblem};
+
+fn take_service_tier(params: &mut serde_json::Value) -> Result<Option<ServiceTier>, TierProblem> {
+    let level = parse_request(params.get("service_tier"))?;
+    if let Some(params) = params.as_object_mut() {
+        // Remove the role's abstract level before decoding the internal request, where the
+        // same member would be read as a provider parameter such as `default`.
+        params.remove("service_tier");
+    }
+    Ok(level)
+}
+
+#[cfg(test)]
+#[path = "serve_route_request_tier_tests.rs"]
+mod tier_tests;
 
 pub(super) async fn list_import_sources<H: ServeHandler>(
     raw: serde_json::Value,
@@ -261,23 +276,20 @@ where
                 .await;
             }
             let mut send_params = req.params.clone();
-            use cortexkit_role_llm_runner::service_tier::{parse_request, TierProblem};
-            // Priority, Flex and Spot cannot fall back to another level. This runner
-            // advertises none of them in role.describe, so reject them before queueing.
-            let requested = parse_request(req.params.get("service_tier")).and_then(|level| {
-                if level.is_some_and(|tier| tier.is_exact_only()) {
-                    Err(TierProblem::UnsupportedTier)
-                } else {
-                    Ok(level)
-                }
-            });
-            let service_tier_level = match requested {
-                Ok(level) => {
-                    if let Some(object) = send_params.as_object_mut() {
-                        object.remove("service_tier");
-                    }
-                    level.map(|level| level.as_str().to_owned())
-                }
+            if send_params.get("service_tier_level").is_some() {
+                return send_invalid_params(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    Some("service_tier_level".into()),
+                    "Use service_tier to choose a service level.",
+                )
+                .await;
+            }
+            let service_tier_level = match take_service_tier(&mut send_params) {
+                Ok(level) => level.map(|level| level.as_str().to_owned()),
                 Err(problem) => {
                     tracing::warn!(?session, error = ?problem.detail(), service_tier = ?req.params.get("service_tier"), "invalid requested service tier");
                     return send_error_body(
@@ -288,7 +300,7 @@ where
                         corr,
                         ErrorBody::new(
                             "invalid_params",
-                            "Choose a service tier of standard, fast, or ultrafast and try again.",
+                            "Choose a service tier of standard, fast, ultrafast, priority, flex, or spot and try again.",
                         )
                         .with_detail(problem.detail()),
                     )
@@ -305,14 +317,16 @@ where
                     let field = broca_wire::send_budget_refusal_field(&req.params)
                         .or_else(|| broca_wire::send_structured_output_refusal_field(&req.params))
                         .or_else(|| broca_wire::failing_field::<SendParams>(&req.params, &e));
-                    let message = if field.as_deref() == Some("service_tier") {
-                        tracing::warn!(?session, error = ?e, "invalid requested service tier");
-                        "Choose a service tier of flex, default, or priority and try again.".into()
-                    } else {
-                        e.to_string()
-                    };
-                    return send_invalid_params(writer, ver, channel, epoch, corr, field, &message)
-                        .await;
+                    return send_invalid_params(
+                        writer,
+                        ver,
+                        channel,
+                        epoch,
+                        corr,
+                        field,
+                        &e.to_string(),
+                    )
+                    .await;
                 }
             };
             if params

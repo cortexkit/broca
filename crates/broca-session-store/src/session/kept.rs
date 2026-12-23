@@ -381,8 +381,9 @@ impl<B: SessionBackend> Session<B> {
     /// them sent the whole read to a load of the whole session: a lookup of an id in the sealed
     /// id index that names only a few records (see `Session::sealed_found`), one record read back
     /// from the open log (`Session::open_record`), a message id's ordinal from sealed facts
-    /// (`Session::facts_ordinal`), one sealed message (`Session::message`) and a page of a few
-    /// sealed messages (`Session::unjoined_entries`).
+    /// (`Session::facts_ordinal`), one sealed message (`Session::message`), a page of a few
+    /// sealed messages (`Session::unjoined_entries`), and the start of the run a ledger record was
+    /// written in when it stands close before it (`Session::run_start_before`).
     pub fn in_memory(&self) -> InMemory<'_> {
         *self.memory_refused.lock() = None;
         self.memory_only.store(true, Ordering::SeqCst);
@@ -482,6 +483,16 @@ impl<B: SessionBackend> Session<B> {
             let _ = self.kept.newest_pause.set(found.clone());
         }
         Ok(found)
+    }
+
+    /// Whether `matches` holds for some record of the latest run `run_id`, from its start on, read
+    /// in memory without copying any. `None` when the run's start isn't kept, as after a seal.
+    /// `matches` sees a record whose content was released in its released form.
+    pub fn kept_run_any(&self, run_id: &str, matches: impl Fn(&Record) -> bool) -> Option<bool> {
+        let start = self.kept_run_start(run_id)?;
+        let (kept, _) = self.kept.tail();
+        let from = kept.partition_point(|(seq, _)| *seq < start);
+        Some(kept[from..].iter().any(|(_, record)| matches(record)))
     }
 
     /// How many of the open log's records the session keeps in memory.

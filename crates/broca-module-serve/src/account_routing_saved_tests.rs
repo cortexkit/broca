@@ -236,11 +236,13 @@ async fn a_tierless_saved_admission_is_standard_unless_its_decision_fixed_a_leve
         (false, Some("standard"), Some("standard")),
         (false, Some("fast"), None),
         (false, Some("ultrafast"), None),
+        (false, Some("flex"), None),
         (false, Some("turbo"), None),
         (true, None, Some("standard")),
         (true, Some("standard"), Some("standard")),
         (true, Some("fast"), Some("fast")),
         (true, Some("ultrafast"), Some("ultrafast")),
+        (true, Some("flex"), Some("flex")),
         (true, Some("turbo"), None),
     ] {
         let extra = if decision {
@@ -259,7 +261,7 @@ async fn a_tierless_saved_admission_is_standard_unless_its_decision_fixed_a_leve
                 "{label}: {choice:?}"
             ),
             None => assert!(
-                matches!(choice, Err(ChoiceRefusal::Unavailable(_))),
+                matches!(choice, Err(ChoiceRefusal::ServiceTier(_))),
                 "{label}: {choice:?}"
             ),
         }
@@ -274,7 +276,7 @@ async fn a_saved_decision_tier_is_checked_even_on_a_router_that_no_longer_declar
     let router = Router::new(false, chosen("apikey:a", Some("standard")));
     let choice = replay(&router, &saved, &["apikey:a", "apikey:b"]).await;
     assert!(
-        matches!(choice, Err(ChoiceRefusal::Unavailable(_))),
+        matches!(choice, Err(ChoiceRefusal::ServiceTier(_))),
         "{choice:?}"
     );
     assert_eq!(*router.sent.lock().unwrap(), [params]);

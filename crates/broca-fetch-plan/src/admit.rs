@@ -63,6 +63,8 @@ impl FetchMiss {
         let retryable = match &error {
             FetchError::Refused { retryable, .. }
             | FetchError::ProviderRefused { retryable, .. } => Some(*retryable),
+            // The caller may ask again later, when the module may run again.
+            FetchError::NotReturning { .. } => Some(true),
             FetchError::UnknownModule | FetchError::Lost(_) => None,
         };
         let detail = match &error {
@@ -89,7 +91,9 @@ impl FetchMiss {
                     field_truncated,
                 })
             }
-            FetchError::UnknownModule | FetchError::Lost(_) => None,
+            FetchError::UnknownModule | FetchError::NotReturning { .. } | FetchError::Lost(_) => {
+                None
+            }
         };
         Self {
             unanswered: unanswered(error),
@@ -373,6 +377,9 @@ pub enum FetchError {
         message_truncated: bool,
         retryable: bool,
     },
+    /// The daemon refuses routes to the provider for now and says that waiting won't bring it
+    /// back: nothing is starting it. Not retried, and reported as the retryable refusal it is.
+    NotReturning { code: String },
     /// The call was lost in transport; retried until the deadline.
     Lost(String),
 }
@@ -383,7 +390,7 @@ impl FetchError {
             Self::Refused { code, detail, .. } | Self::ProviderRefused { code, detail, .. } => {
                 cortexkit_role_step_transform_provider::errors::refused_field(code, detail.as_ref())
             }
-            Self::UnknownModule | Self::Lost(_) => None,
+            Self::UnknownModule | Self::NotReturning { .. } | Self::Lost(_) => None,
         }
     }
 
@@ -718,6 +725,7 @@ where
             Ok(Ok(answer)) => return Ok(answer),
             Ok(Err(
                 error @ (FetchError::UnknownModule
+                | FetchError::NotReturning { .. }
                 | FetchError::Refused {
                     retryable: false, ..
                 }
@@ -737,14 +745,20 @@ where
     }
 }
 
+/// Reports the wait since `asked` for `provider` to answer `op`, when it was long.
+fn observe_wait(provider: &str, op: &'static str, asked: Instant, answered: bool) {
+    let outcome = if answered { "answered" } else { "failed" };
+    crate::provider_wait::observe(provider, op, "admission", asked.elapsed(), outcome);
+}
+
 /// How a fetch that ended without an answer is reported.
 fn unanswered(error: FetchError) -> Unanswered {
     match error {
         FetchError::UnknownModule => Unanswered::UnknownModule,
         // A retryable refusal still refusing at the deadline is reported as that refusal.
-        FetchError::Refused { code, .. } | FetchError::ProviderRefused { code, .. } => {
-            Unanswered::Refused { code }
-        }
+        FetchError::Refused { code, .. }
+        | FetchError::ProviderRefused { code, .. }
+        | FetchError::NotReturning { code } => Unanswered::Refused { code },
         FetchError::Lost(_) => Unanswered::Timeout,
     }
 }
@@ -1323,16 +1337,24 @@ pub async fn admit(
             deadline
         };
         async move {
-            // If this probe fails, omit the optional provider and its text as for a catalog failure.
-            if fetch.optional_tools() && fetch.has_facts() {
-                fetch.facts_supported = within_deadline(fetch_deadline, || {
-                    fetcher.system_text_facts_supported(fetch.provider)
-                })
-                .await
-                .map_err(FetchMiss::from_error)?;
+            let provider = fetch.provider;
+            let asked = Instant::now();
+            let answer = async {
+                // If this probe fails, omit the optional provider and its text as for a catalog
+                // failure.
+                if fetch.optional_tools() && fetch.has_facts() {
+                    fetch.facts_supported = within_deadline(fetch_deadline, || {
+                        fetcher.system_text_facts_supported(provider)
+                    })
+                    .await
+                    .map_err(FetchMiss::from_error)?;
+                }
+                let request = fetch.request(plan, fetch.tool_item);
+                catalog_with_optional_keepalive(fetcher, provider, &request, fetch_deadline).await
             }
-            let request = fetch.request(plan, fetch.tool_item);
-            catalog_with_optional_keepalive(fetcher, fetch.provider, &request, fetch_deadline).await
+            .await;
+            observe_wait(provider, CATALOG_OP, asked, answer.is_ok());
+            answer
         }
     }));
     let declarations = futures::future::join_all(plan.step_items.iter().map(|step| {
@@ -1342,8 +1364,11 @@ pub async fn admit(
             request = request.with_preset(preset.clone());
         }
         async move {
-            match within_deadline(deadline, || fetcher.declare(&step.item.provider, &request)).await
-            {
+            let asked = Instant::now();
+            let answer =
+                within_deadline(deadline, || fetcher.declare(&step.item.provider, &request)).await;
+            observe_wait(&step.item.provider, DECLARE_OP, asked, answer.is_ok());
+            match answer {
                 Ok(answer) => match serde_json::from_value::<Declaration>(answer.clone()) {
                     Ok(declaration) => DeclarationOutcome::Answered {
                         declaration: Box::new(declaration),
@@ -1458,11 +1483,13 @@ pub async fn admit(
             }
             let request = fetch.request(&admitted_plan, None);
             Some(async move {
-                let outcome =
-                    within_deadline(deadline, || fetcher.catalog(fetch.provider, &request))
-                        .await
-                        .map_err(FetchMiss::from_error)
-                        .and_then(|answer| decode_answer(answer, true));
+                let asked = Instant::now();
+                let answer =
+                    within_deadline(deadline, || fetcher.catalog(fetch.provider, &request)).await;
+                observe_wait(fetch.provider, CATALOG_OP, asked, answer.is_ok());
+                let outcome = answer
+                    .map_err(FetchMiss::from_error)
+                    .and_then(|answer| decode_answer(answer, true));
                 (fetch.provider, outcome)
             })
         }))

@@ -150,6 +150,7 @@ fn resolve_fireworks(level: LogicalServiceTier) -> (FrozenRenderConfig, Value) {
         broca_provider::build_provider_http_client(),
         EpisodeRenderConfig::default(),
         TierAdmission {
+            chatgpt_pause_only: false,
             route,
             approved: None,
             base_url: None,
@@ -193,13 +194,38 @@ fn published_fireworks_variant_ids_are_exact_and_quotes_fail_closed_after_freeze
         assert_eq!(quote.mode, Some(level.as_str()));
         assert_eq!(quote.reservation, reservation);
         assert_eq!(
-            apply_approved_service_tier(&mut frozen, level.as_str(), Some(BASE), FIREWORKS, BASE),
+            apply_approved_service_tier(
+                &mut frozen,
+                level.as_str(),
+                Some(BASE),
+                route,
+                FIREWORKS,
+                BASE
+            ),
             Ok(false)
         );
-        assert!(
-            apply_approved_service_tier(&mut frozen, "standard", Some(BASE), FIREWORKS, BASE)
-                .is_err()
+        let before = serde_json::to_value(&frozen).unwrap();
+        let stepped = apply_approved_service_tier(
+            &mut frozen,
+            "standard",
+            Some(BASE),
+            route,
+            FIREWORKS,
+            BASE,
         );
+        if level == Ultrafast {
+            assert_eq!(stepped, Ok(true));
+            assert_eq!(frozen.wire_model_id, BASE);
+            assert_eq!(frozen.wire_mode, None);
+            assert_eq!(frozen.service_tier_requested, Some(Ultrafast));
+            assert_eq!(frozen.service_tier_applied, Some(Standard));
+        } else {
+            assert!(
+                stepped.is_err(),
+                "{level:?} is approved exactly or not at all"
+            );
+            assert_eq!(serde_json::to_value(&frozen).unwrap(), before);
+        }
     }
     for level in [Fast, Priority] {
         assert!(check_route_service_tier(&catalog, route, FIREWORKS, BASE, level).is_err());
@@ -240,6 +266,7 @@ fn published_fireworks_variant_ids_are_exact_and_quotes_fail_closed_after_freeze
                 broca_provider::build_provider_http_client(),
                 EpisodeRenderConfig::default(),
                 TierAdmission {
+                    chatgpt_pause_only: false,
                     route: denied,
                     approved: None,
                     base_url: None,
@@ -279,6 +306,7 @@ fn fresh_tier_approval_can_only_step_down_speeds_and_keeps_the_original_request(
             broca_provider::build_provider_http_client(),
             EpisodeRenderConfig::default(),
             TierAdmission {
+                chatgpt_pause_only: false,
                 route,
                 approved,
                 base_url: None,
@@ -317,4 +345,72 @@ fn fresh_tier_approval_can_only_step_down_speeds_and_keeps_the_original_request(
             "{requested:?} → {approved:?}"
         );
     }
+}
+
+#[test]
+fn a_recorded_speed_steps_down_with_its_bytes_and_keeps_the_original_request() {
+    set_up();
+    let route = TierRoute::new("openai-platform", None, WireFamilyId::OpenAiResponses, true);
+    let frozen_at = |level: LogicalServiceTier| -> FrozenRenderConfig {
+        let resolved = resolve_catalog_episode_for_tier(
+            "openai/gpt-5.6-luna",
+            None,
+            &AuthMode::Secret("synthetic-key".into()),
+            &ResolveOptions {
+                queued_service_tier: Some(level.as_str()),
+                ..Default::default()
+            },
+            broca_provider::build_provider_http_client(),
+            EpisodeRenderConfig::default(),
+            TierAdmission {
+                chatgpt_pause_only: false,
+                route,
+                approved: None,
+                base_url: None,
+            },
+        )
+        .unwrap();
+        serde_json::from_value(resolved.provider.render_config_blob()).unwrap()
+    };
+    let approve = |frozen: &mut FrozenRenderConfig, level: LogicalServiceTier, route| {
+        apply_approved_service_tier(
+            frozen,
+            level.as_str(),
+            None,
+            route,
+            "openai",
+            "gpt-5.6-luna",
+        )
+    };
+    let mut frozen = frozen_at(Fast);
+    assert_eq!(frozen.service_tier.as_deref(), Some("priority"));
+    assert!(approve(&mut frozen, Ultrafast, route).is_err());
+    assert_eq!(approve(&mut frozen, Standard, route), Ok(true));
+    // The caller named a tier, so its Standard request says so.
+    assert_eq!(frozen.service_tier.as_deref(), Some("default"));
+    assert_eq!(frozen.service_tier_requested, Some(Fast));
+    assert_eq!(frozen.service_tier_applied, Some(Standard));
+    assert!(approve(&mut frozen, Fast, route).is_err());
+
+    // Ultrafast to Fast needs the exact account route and a quote for Fast.
+    let mut ultrafast = frozen_at(Fast);
+    ultrafast.service_tier = Some("ultrafast".into());
+    ultrafast.service_tier_requested = Some(Ultrafast);
+    ultrafast.service_tier_applied = Some(Ultrafast);
+    let gateway = TierRoute::new(
+        "openai-platform",
+        None,
+        WireFamilyId::OpenAiResponses,
+        false,
+    );
+    let mut refused = ultrafast.clone();
+    assert!(approve(&mut refused, Fast, gateway).is_err());
+    assert_eq!(
+        serde_json::to_value(&refused).unwrap(),
+        serde_json::to_value(&ultrafast).unwrap()
+    );
+    assert_eq!(approve(&mut ultrafast, Fast, route), Ok(true));
+    assert_eq!(ultrafast.service_tier.as_deref(), Some("priority"));
+    assert_eq!(ultrafast.service_tier_requested, Some(Ultrafast));
+    assert_eq!(ultrafast.service_tier_applied, Some(Fast));
 }

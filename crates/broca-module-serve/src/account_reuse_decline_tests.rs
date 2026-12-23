@@ -126,6 +126,7 @@ struct Send {
     decision_id: Option<&'static str>,
     credential_id: Option<&'static str>,
     account_route: Option<broca_protocol::request::AccountRoute>,
+    service_tier: Option<&'static str>,
     /// The caller's pinned method and the account it named.
     pin: Option<(AuthMethod, &'static str)>,
 }
@@ -140,7 +141,7 @@ fn inputs<'a>(
         account_route: send.account_route.as_ref(),
         pool: send.pool,
         credential_id: send.credential_id,
-        service_tier: None,
+        service_tier: send.service_tier,
         decision_id: send.decision_id,
         hold_cap: Default::default(),
         conversation_key: None,
@@ -177,13 +178,14 @@ fn decide(
     let empty = ListingCache::default();
     let reuse = AccountReuse {
         previous: &run,
+        previous_config: None,
         caller_method: send.pin.map(|(method, _)| method),
         clock: None,
         listing: listing.unwrap_or(&empty),
     };
     let static_credential = static_credential(send);
     let session = session();
-    reuse.selection(&inputs(send, &static_credential, &session))
+    reuse.selection(&inputs(send, &static_credential, &session), false)
 }
 
 fn declined(previous: Previous, listing: Option<&ListingCache>, send: Send) -> &'static str {
@@ -191,6 +193,61 @@ fn declined(previous: Previous, listing: Option<&ListingCache>, send: Send) -> &
         Ok((selection, _)) => panic!("expected a decline, reused {}", selection.credential_id),
         Err(declined) => declined.as_str(),
     }
+}
+
+#[test]
+fn chatgpt_reuse_reads_the_applied_level_for_the_exact_credential() {
+    let mut config: broca_records::record::RunConfig = serde_json::from_value(json!({
+        "model":{"provider_module_id":"openai","model_id":"fixture"},
+        "tools":[], "tool_choice":{"type":"auto"}, "generation":{},
+        "response_format":{"type":"text"}, "context_epoch":0, "renderer_version":1,
+        "auth_selection":{
+            "credential_id":"chatgpt:openai", "resolved_credential_id":"chatgpt-old",
+            "account_ref":"account", "auth_method":"chatgpt"
+        },
+        "frozen_render_config":{"service_tier":"priority"}
+    }))
+    .unwrap();
+    let selected = config.auth_selection.clone().unwrap();
+    let mut run = Previous::default().fold();
+    assert!(previous_chatgpt_tier_matches(
+        Some(&config),
+        &run,
+        &selected,
+        "fast"
+    ));
+    config.frozen_render_config["service_tier_applied"] = json!("ultrafast");
+    assert!(!previous_chatgpt_tier_matches(
+        Some(&config),
+        &run,
+        &selected,
+        "fast"
+    ));
+    assert!(previous_chatgpt_tier_matches(
+        Some(&config),
+        &run,
+        &selected,
+        "ultrafast"
+    ));
+    run.refrozen_render = Some(json!({"render_config":{"service_tier_applied":"fast"}}));
+    assert!(previous_chatgpt_tier_matches(
+        Some(&config),
+        &run,
+        &selected,
+        "fast"
+    ));
+    let mut moved = selected.clone();
+    moved.resolved_credential_id = Some("chatgpt-new".into());
+    run.refrozen_auth = Some(serde_json::to_value(moved).unwrap());
+    assert!(!previous_chatgpt_tier_matches(
+        Some(&config),
+        &run,
+        &selected,
+        "fast"
+    ));
+    assert!(!previous_chatgpt_tier_matches(
+        None, &run, &selected, "fast"
+    ));
 }
 
 /// The fixture the decline cases vary: a completed routed run on a still-listed credential is
@@ -394,6 +451,7 @@ async fn refusal_warning(
     let run = previous.map(Previous::fold);
     let reuse = run.as_ref().map(|run| AccountReuse {
         previous: run,
+        previous_config: None,
         caller_method: send.pin.map(|(method, _)| method),
         clock: None,
         listing: &listing,
@@ -485,6 +543,7 @@ async fn a_routing_route_refused_for_an_ended_scope_does_not_reuse_the_previous_
     let run = Previous::default().fold();
     let reuse = AccountReuse {
         previous: &run,
+        previous_config: None,
         caller_method: None,
         clock: None,
         listing: &listing,
@@ -515,4 +574,133 @@ async fn a_routing_route_refused_for_an_ended_scope_does_not_reuse_the_previous_
         matches!(&error, broca_core::RunError::Transient(reason) if reason.contains("scope_ended")),
         "{error:?}"
     );
+}
+
+/// The usable preceding account, whose run applied `level`, as `choose_account_with_reuse` sees
+/// it for a send naming `asked`.
+async fn choose_after(
+    routing: &Arc<FakeRouting>,
+    level: Option<&str>,
+    path: &str,
+    asked: Option<&'static str>,
+) -> Result<AccountChoice, ChoiceRefusal> {
+    let mut selection = routed_selection();
+    selection["account_decision"] = json!({ "path": path });
+    let mut config: broca_records::record::RunConfig = serde_json::from_value(json!({
+        "model":{"provider_module_id":"anthropic","model_id":"fixture-model"},
+        "tools":[], "tool_choice":{"type":"auto"}, "generation":{},
+        "response_format":{"type":"text"}, "context_epoch":0, "renderer_version":1,
+        "auth_selection":selection, "frozen_render_config":{"service_tier":"priority"}
+    }))
+    .unwrap();
+    if let Some(level) = level {
+        config.frozen_render_config["service_tier_applied"] = json!(level);
+    }
+    let run = Previous {
+        selection: Some(selection),
+        ..Previous::default()
+    }
+    .fold();
+    let send = Send {
+        service_tier: asked,
+        ..Send::default()
+    };
+    let static_credential = static_credential(&send);
+    let listing = cache(Some("active"));
+    let snapshot = listing.get().unwrap().0;
+    let session = session();
+    choose_account_with_reuse(
+        &client(routing),
+        inputs(&send, &static_credential, &session),
+        async { Some(snapshot) },
+        tokio::time::Instant::now() + ADMISSION_BUDGET,
+        Some(AccountReuse {
+            previous: &run,
+            previous_config: Some(&config),
+            caller_method: None,
+            clock: None,
+            listing: &listing,
+        }),
+    )
+    .await
+}
+
+/// A level routing may not answer ends the admission, although the preceding account is usable
+/// and ran at that very level. The outage at the end is the control: the same send reuses it.
+#[tokio::test]
+async fn a_refused_service_tier_never_reuses_the_previous_account() {
+    let refused = |routing: Arc<FakeRouting>, asked| async move {
+        let choice = choose_after(&routing, asked, "routed", asked).await;
+        let Err(refusal @ ChoiceRefusal::ServiceTier(_)) = choice else {
+            panic!("asked {asked:?}: {choice:?}");
+        };
+        let error = broca_core::RunError::from(refusal);
+        assert_eq!(error.admission_error_class(), ErrorClass::Permanent);
+    };
+    for (asked, answered) in [
+        (Some("spot"), "fast"),
+        (Some("priority"), "flex"),
+        (Some("flex"), "standard"),
+        (Some("ultrafast"), "flex"),
+        (Some("fast"), "ultrafast"),
+        (None, "fast"),
+        (None, "spot"),
+    ] {
+        let routing = Arc::new(FakeRouting {
+            tiers: true,
+            reply: Mutex::new(Some(Ok(Ok(serde_json::to_vec(&json!({"result":{
+                "account":{"account_id":"acct-other","credential_id":"oauth:anthropic:other"},
+                "service_tier_chosen":answered}}))
+            .unwrap())))),
+            ..FakeRouting::default()
+        });
+        refused(routing, asked).await;
+    }
+    for asked in ["flex", "standard"] {
+        let routing = Arc::new(FakeRouting::default());
+        refused(routing.clone(), Some(asked)).await;
+        assert!(routing.requests.lock().unwrap().is_empty(), "{asked}");
+    }
+
+    let outage = Arc::new(FakeRouting {
+        tiers: true,
+        reply: Mutex::new(Some(Err("fixture could not open the route".into()))),
+        ..FakeRouting::default()
+    });
+    let choice = choose_after(&outage, Some("standard"), "routed", Some("flex")).await;
+    assert!(
+        matches!(choice, Ok(AccountChoice::Reused(..))),
+        "{choice:?}"
+    );
+}
+
+/// While routing's description can't be read, nobody knows whether routing would approve a
+/// nonstandard level. Only a level routing itself approved for the same account may go on.
+#[tokio::test]
+async fn an_unreadable_routing_description_reuses_only_an_approved_level() {
+    for (applied, path, asked, reused) in [
+        (Some("standard"), "routed", Some("flex"), false),
+        (Some("fast"), "routed", Some("flex"), false),
+        (Some("flex"), "unreachable", Some("flex"), false),
+        // The render sent Fast's bytes, but its record names no applied level.
+        (None, "routed", Some("fast"), false),
+        (Some("flex"), "routed", Some("flex"), true),
+        (Some("flex"), "routed", Some("standard"), true),
+    ] {
+        let routing = Arc::new(FakeRouting {
+            tiers_unreadable: true,
+            ..FakeRouting::default()
+        });
+        let choice = choose_after(&routing, applied, path, asked).await;
+        let label = format!("applied {applied:?} ({path}), asked {asked:?}: {choice:?}");
+        if reused {
+            assert!(matches!(choice, Ok(AccountChoice::Reused(..))), "{label}");
+        } else {
+            assert!(
+                matches!(choice, Err(ChoiceRefusal::Unavailable(_))),
+                "{label}"
+            );
+        }
+        assert!(routing.requests.lock().unwrap().is_empty(), "{label}");
+    }
 }

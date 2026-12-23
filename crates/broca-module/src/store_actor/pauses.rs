@@ -114,6 +114,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         mailbox: Option<&mut Commands>,
         phases: &mut SendPhases,
     ) -> SendOutcome {
+        if let Err(outcome) = send_phase!(
+            phases,
+            FrozenSettings,
+            self.check_join_service_tier(&start.request)
+        ) {
+            return outcome;
+        }
         if start
             .request
             .budget

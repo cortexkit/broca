@@ -41,13 +41,24 @@ pub(super) async fn chat(
     completed(&commands, "seed").await;
     drop(commands);
     let mut session = seeded.await.unwrap();
+    grow(&mut session, long, applied_by).await;
+    (backend, parts, session)
+}
+
+/// Grows `session`, whose one run froze a compaction plan, to `long`'s shape, with one view
+/// applied that cuts through the last sealed message.
+pub(super) async fn grow<B: SessionBackend>(
+    session: &mut Session<B>,
+    long: &Long,
+    applied_by: Option<&str>,
+) {
     let frozen = session
         .operations
         .run
         .as_ref()
         .and_then(|run| run.start.clone())
         .expect("the seed run's start");
-    write_long(&mut session, long, |batch| {
+    write_long(session, long, |batch| {
         for record in batch {
             if let Record::RunStart(start) = record {
                 let run_id = std::mem::take(&mut start.run_id);
@@ -64,7 +75,7 @@ pub(super) async fn chat(
         vec![Edit::new(
             1,
             EditOp::Cut {
-                through: mid(&session, start - 1).await,
+                through: mid(session, start - 1).await,
             },
         )],
     );
@@ -79,7 +90,7 @@ pub(super) async fn chat(
         }),
         Record::Marker(Marker {
             view_version: view.version,
-            first_kept_mid: mid(&session, start).await,
+            first_kept_mid: mid(session, start).await,
             first_kept_ordinal: start,
             checkpoint: 0,
             harness: Some(key.harness),
@@ -87,10 +98,9 @@ pub(super) async fn chat(
         }),
     ];
     session.append(&records, true).await.unwrap();
-    (backend, parts, session)
 }
 
-pub(super) async fn mid(session: &Chat, ordinal: u64) -> String {
+pub(super) async fn mid<B: SessionBackend>(session: &Session<B>, ordinal: u64) -> String {
     let entry = session.entries(ordinal, 1).await.unwrap().remove(0);
     entry.state.facts.as_ref().unwrap().mid.clone()
 }

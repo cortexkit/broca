@@ -40,6 +40,7 @@ pub(crate) mod media_index;
 #[cfg(test)]
 mod media_tests;
 pub mod media_timing;
+pub mod turn;
 
 #[cfg(test)]
 pub(crate) mod media_read_pause {
@@ -295,7 +296,7 @@ pub enum StoreReadReply {
     /// `None` before the session's first run.
     Baseline(Result<Option<Box<crate::store_plan_change::BaselineFacts>>, String>),
     PlanView(Result<broca_wire::plan_view::PlanViewResponse, crate::store_plan_view::Error>),
-    HeldCalls(Result<crate::late_results_puller::HeldCallRecords, String>),
+    HeldCalls(Result<Arc<crate::late_results_puller::HeldCallRecords>, String>),
     /// The position of the session the read ran over.
     Position(Position),
 }
@@ -441,6 +442,7 @@ pub(crate) async fn execute_head<B: SessionBackend>(
                     .and_then(|live| live.step.as_ref())
                     .and_then(|step| step.retry_awaits.as_deref()),
                 ctx.heads,
+                ctx.settled.map(|(settled, addr)| (&settled.walks, addr)),
             )
             .await
             .map_err(|error| {
@@ -627,6 +629,7 @@ async fn execute_with_actor<B: SessionBackend>(
         StoreReadRequest::HeldCalls { call_keys } => StoreReadReply::HeldCalls(
             crate::late_results_puller::held_call_records(session, call_keys)
                 .await
+                .map(Arc::new)
                 .map_err(|error| format!("{error:?}")),
         ),
         StoreReadRequest::DurableView(_) => StoreReadReply::Position(session.position()),

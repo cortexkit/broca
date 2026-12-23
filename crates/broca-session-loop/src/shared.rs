@@ -36,7 +36,7 @@ use crate::writer::{AttemptRequests, Writer};
 /// the folds hasn't folded yet.
 pub type Missed = Vec<(u64, Record)>;
 
-/// The folds and next seq as a seal left them.
+/// The folds and next seq as a seal left them, whether it succeeded or not.
 pub struct Snapshot {
     pub conversation: Conversation,
     pub operations: Operations,
@@ -99,6 +99,9 @@ pub enum Request {
     },
     CutRecords {
         reply: Reply<Vec<Record>>,
+    },
+    NewestAnsweredStep {
+        reply: Reply<Vec<(u64, Record)>>,
     },
     ApplyMayEraseNotes {
         generation: u64,
@@ -194,7 +197,7 @@ pub enum Request {
         carry: Vec<Record>,
         window_repetition: Option<serde_json::Value>,
         now_ms: u64,
-        reply: Reply<Snapshot>,
+        reply: Reply<(Snapshot, Result<(), SessionError>)>,
     },
 }
 
@@ -372,8 +375,6 @@ impl ActorWriter {
         self.operations = snapshot.operations;
         self.next_seq = snapshot.next_seq;
         self.message_id_prefix = snapshot.message_id_prefix;
-        // A seal commits the session's new log, synced, before it answers.
-        self.durable_through(self.next_seq.saturating_sub(1));
     }
 
     async fn seal(
@@ -382,7 +383,7 @@ impl ActorWriter {
         carry: &Carry<'_>,
         now_ms: u64,
     ) -> Result<(), SessionError> {
-        let snapshot = self
+        let (snapshot, sealed) = self
             .ask(|reply| Request::Seal {
                 ordinal,
                 carry: carry.records.to_vec(),
@@ -392,6 +393,9 @@ impl ActorWriter {
             })
             .await?;
         self.replace(snapshot);
+        sealed?;
+        // A seal commits the session's new log, synced, before it answers.
+        self.durable_through(self.next_seq.saturating_sub(1));
         Ok(())
     }
 }
@@ -439,6 +443,11 @@ impl Writer for ActorWriter {
 
     async fn cut_records(&self) -> Result<Vec<Record>, SessionError> {
         self.ask(|reply| Request::CutRecords { reply }).await
+    }
+
+    async fn newest_answered_step(&self) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.ask(|reply| Request::NewestAnsweredStep { reply })
+            .await
     }
 
     async fn apply_may_erase_notes(&self, generation: u64) -> Result<bool, SessionError> {
@@ -933,6 +942,9 @@ impl RunLink {
             Request::CutRecords { reply } => {
                 let _ = reply.send(crate::writer::Writer::cut_records(session).await);
             }
+            Request::NewestAnsweredStep { reply } => {
+                let _ = reply.send(session.newest_answered_step().await);
+            }
             Request::ApplyMayEraseNotes { generation, reply } => {
                 let _ = reply
                     .send(crate::writer::Writer::apply_may_erase_notes(session, generation).await);
@@ -1028,14 +1040,16 @@ impl RunLink {
                     Some(ordinal) => session.seal_at_entry(ordinal, &carry, now_ms).await,
                     None => session.seal_ledger(&carry, now_ms).await,
                 };
-                // The copy is replaced whole, so what it missed is in the snapshot.
+                // The copy is replaced whole, so what it missed is in the snapshot. A seal that
+                // failed moved the session too: it wrote that it began, and that it was undone.
                 self.missed.clear();
-                let _ = reply.send(sealed.map(|()| Snapshot {
+                let snapshot = Snapshot {
                     conversation: session.conversation().clone(),
                     operations: session.operations().clone(),
                     next_seq: session.next_seq(),
                     message_id_prefix: session.message_id_prefix(),
-                }));
+                };
+                let _ = reply.send(Ok((snapshot, sealed)));
             }
         }
     }
@@ -1339,6 +1353,93 @@ mod tests {
         assert_eq!(writer.operations().encode(), session.operations().encode());
         assert_eq!(writer.next_seq(), session.next_seq());
         assert_eq!(texts(&writer), ["one", "steer"]);
+    }
+
+    /// A seal that fails before it commits undoes itself in records of its own, which move the
+    /// session. The run goes on with a copy that knows them, and the actor's records before them:
+    /// a batch it builds next is built for the seq it takes.
+    #[tokio::test]
+    async fn a_failed_seal_leaves_the_runs_copy_with_the_session() {
+        let backend = MemoryBackend::default();
+        let mut session = session(&backend).await;
+        let (mut writer, mut link) = ActorWriter::new(&session, None);
+        let carry = broca_session_store::session::Carry {
+            records: &[],
+            window_repetition: None,
+        };
+        let run = async {
+            writer.append(&[input("one")], true).await.unwrap();
+            // The actor's steer and the seal's intent are written, and the first object the seal
+            // creates is not.
+            backend.fail_once(2);
+            assert!(writer.seal_ledger(&carry, 0).await.is_err());
+            assert_eq!(texts(&writer), ["one", "steer"]);
+            let mut built_for = 0;
+            writer
+                .append_with(
+                    &mut |_, _, first_seq| {
+                        built_for = first_seq;
+                        vec![input("two")]
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+            let took = writer.next_seq() - 1;
+            writer.seal_ledger(&carry, 0).await.unwrap();
+            (built_for, took)
+        };
+        let (built_for, took) = tokio::select! {
+            biased;
+            seqs = run => seqs,
+            () = actor(&mut session, &mut link, |n| if n == 1 { vec![input("steer")] } else { Vec::new() }) => unreachable!(),
+        };
+        assert_eq!(built_for, took, "the batch was built for the wrong seq");
+        assert_eq!(writer.next_seq(), session.next_seq());
+        assert_eq!(
+            writer.conversation().encode(),
+            session.conversation().encode()
+        );
+        assert_eq!(writer.operations().encode(), session.operations().encode());
+        assert_eq!(texts(&writer), ["one", "steer", "two"]);
+    }
+
+    /// The newest answered step reads the same after a seal moved it out of the open log, and the
+    /// read reaches no further back than that step.
+    #[tokio::test]
+    async fn the_newest_answered_step_is_read_across_a_seal() {
+        use broca_session_store::synthetic;
+        let backend = MemoryBackend::default();
+        let mut session = session(&backend).await;
+        let shape = synthetic::Shape {
+            runs: 2,
+            ..synthetic::Shape::production(12)
+        };
+        synthetic::write(&mut session, &shape).await.unwrap();
+        let open = Writer::newest_answered_step(&session).await.unwrap();
+        let ended = open.iter().rev().find_map(|(_, record)| match record {
+            Record::StepEnd(end) => Some((end.run_id.clone(), end.step_id)),
+            _ => None,
+        });
+        assert!(ended.is_some(), "the session answered a step");
+        assert!(
+            open.iter()
+                .filter(|(_, record)| matches!(record, Record::StepEnd(_)))
+                .count()
+                == 1
+        );
+        session.seal(None, 0).await.unwrap();
+        let (writer, mut link) = ActorWriter::new(&session, None);
+        let sealed = tokio::select! {
+            biased;
+            read = writer.newest_answered_step() => read.unwrap(),
+            () = actor(&mut session, &mut link, |_| Vec::new()) => unreachable!(),
+        };
+        let same: Vec<_> = sealed
+            .into_iter()
+            .filter(|(_, record)| !matches!(record, Record::ChangeIntent(_)))
+            .collect();
+        assert_eq!(same, open);
     }
 
     /// A batch that places a message mints the message's id from the seq its entry facts take.

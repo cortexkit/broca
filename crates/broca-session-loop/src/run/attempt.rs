@@ -8,12 +8,15 @@ use broca_core::provider::Provider;
 use broca_protocol::{ModelAttempt, RunId, StepId};
 use broca_session_store::codec::Digest;
 use broca_session_store::record::{Attempt, Record};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::writer::Writer;
 use crate::{parts::Parts, responses_reasoning::ResponsesReasoningRemovals};
 
-use super::{event_id, FailedAccountLimitAttempt, LoopError, Seams};
+use super::{event_id, Admission, FailedAccountLimitAttempt, LoopError, Seams};
+
+mod service_tier;
+pub(super) use service_tier::TierContext;
 
 /// Records one attempt's evidence, around the hooks broca-core's run loop calls: keep-warm
 /// learns its send time and rate-limit headers, its input transformations are reported, and the
@@ -120,6 +123,7 @@ pub(super) fn attempt_record(
         request,
         routed_model,
         sent_on_primary,
+        service_tier,
     } = context;
     let disposition = account_limit_pause
         .then(|| {
@@ -157,6 +161,8 @@ pub(super) fn attempt_record(
         broca_core::cache_warm::attempt_reached_the_cache(attempt.http_status, &attempt.outcome);
     let request_body_sha256 = digest(take("request_body_sha256"), "request_body_sha256")?;
     let response_body_sha256 = digest(take("response_body_sha256"), "response_body_sha256")?;
+    let billing = service_tier::record(&attempt, service_tier.as_ref(), disposition, fields)
+        .map_err(|error| invalid(&error.to_string()))?;
     // Kept beside the provider's evidence; billing reads it (see `crate::billing`).
     if let Some(model) = routed_model {
         fields.insert(
@@ -189,14 +195,7 @@ pub(super) fn attempt_record(
         last_content_at_ms: attempt.content_progress.last_content_at_ms,
         transport: attempt.transport.clone(),
         served_account_ref: attempt.served_account_ref.clone(),
-        billing: (disposition
-            .map(|disposition| {
-                serde_json::to_value(disposition)
-                    .map(|disposition| json!({ "account_limit_disposition": disposition }))
-            })
-            .transpose()
-            .map_err(|e| invalid(&e.to_string()))?)
-        .map(Into::into),
+        billing,
         telemetry: telemetry.map(Into::into),
         reached_cache: reached.then_some(true),
         requested_cache_ttl_ms: requested_ttl_ms.filter(|_| reached),
@@ -236,9 +235,11 @@ pub(super) fn cut_attempt_record(
     run_id: &str,
     cut: broca_core::SealedAttempt,
     has_configured_fallback: bool,
+    admission: &Admission,
 ) -> Result<Record, LoopError> {
     let context = AttemptContext {
         sent_on_primary: cut.routed_model.is_none() && has_configured_fallback,
+        service_tier: TierContext::of(admission, cut.routed_model.as_ref()),
         routed_model: cut.routed_model,
         ..AttemptContext::default()
     };
@@ -289,6 +290,8 @@ pub(super) struct AttemptContext {
     /// A source send when a fallback was configured. An older record with neither marker
     /// cannot prove which model handled the request.
     pub sent_on_primary: bool,
+    /// The logical tier in the actual render selected for this provider call, if any.
+    pub service_tier: Option<TierContext>,
 }
 
 /// What a step's request offers its provider, for the step events that compare requests: its
@@ -339,6 +342,7 @@ fn hex_digest(text: &str) -> Option<Digest> {
 mod tests {
     use super::*;
     use broca_protocol::InputTransformation;
+    use serde_json::json;
 
     /// The system digest covers the system messages leading the prompt and nothing after them;
     /// a cache marker or a later turn-scoped system message leaves it unchanged. The tool digest
@@ -388,7 +392,10 @@ mod tests {
         );
     }
 
-    fn model_attempt(report: Option<Vec<InputTransformation>>, unmeasured: bool) -> ModelAttempt {
+    pub(super) fn model_attempt(
+        report: Option<Vec<InputTransformation>>,
+        unmeasured: bool,
+    ) -> ModelAttempt {
         ModelAttempt {
             content_progress: Default::default(),
             attempt: 1,
@@ -411,6 +418,7 @@ mod tests {
             credential_refresh: None,
             served_account_ref: None,
             stopped_usage: None,
+            tier_observation: None,
             account_observation: Default::default(),
         }
     }

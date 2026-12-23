@@ -46,7 +46,7 @@ use reasoning_mode::apply_reasoning_mode;
 pub use reasoning_mode::ReasoningModeAdmission;
 pub use service_tier::{
     apply_approved_service_tier, check_route_service_tier, check_service_tier_level,
-    recheck_frozen_service_tier, TierQuote,
+    recheck_frozen_service_tier, reserved_rates, TierQuote,
 };
 use service_tier::{apply_service_tier, freeze_route_service_tier, TierChoice, TierModes};
 use token_limits::catalog_context_limit;
@@ -427,13 +427,7 @@ pub fn resolve_catalog_episode_at_base_url(
             render,
         );
     }
-    let use_catalog = model
-        .split_once('/')
-        .is_some_and(|(provider_id, model_id)| {
-            crate::catalog()
-                .ok()
-                .is_some_and(|catalog| catalog.contains_model(provider_id, model_id))
-        });
+    let use_catalog = has_catalog_model(model);
     resolve_provider_inner(
         model,
         if use_catalog { None } else { Some(base_url) },
@@ -864,8 +858,20 @@ pub struct TierAdmission<'a> {
     /// must first check that the answer matches the level fixed by that decision. `None` leaves
     /// the original selection unchanged.
     pub approved: Option<broca_protocol::LogicalServiceTier>,
+    /// Resolve a ChatGPT pause without sending credentials to a provider.
+    pub chatgpt_pause_only: bool,
     /// The same catalog-preserving fixture endpoint as `resolve_catalog_episode_at_base_url`.
     pub base_url: Option<&'a str>,
+}
+
+fn has_catalog_model(model: &str) -> bool {
+    model
+        .split_once('/')
+        .is_some_and(|(provider_id, model_id)| {
+            crate::catalog()
+                .ok()
+                .is_some_and(|catalog| catalog.contains_model(provider_id, model_id))
+        })
 }
 
 /// Freeze a fresh episode against the exact account route. Callers must require readers that
@@ -879,18 +885,20 @@ pub fn resolve_catalog_episode_for_tier(
     render: EpisodeRenderConfig<'_>,
     admission: TierAdmission<'_>,
 ) -> Result<ProviderResolution, ResolutionError> {
+    let endpoint = admission
+        .base_url
+        .filter(|_| render.recorded_config.is_none());
+    let use_catalog = endpoint.is_some() && has_catalog_model(model);
     resolve_provider_inner(
         model,
-        None,
+        endpoint.filter(|_| !use_catalog),
         max_tokens,
         ResolveContext {
             auth,
             opts,
             http_client: Some(&http_client),
-            chatgpt_pause_only: false,
-            catalog_base_url: admission
-                .base_url
-                .filter(|_| render.recorded_config.is_none()),
+            chatgpt_pause_only: admission.chatgpt_pause_only,
+            catalog_base_url: endpoint.filter(|_| use_catalog),
             tier_route: Some((admission.route, admission.approved)),
             episode_render: render,
         },

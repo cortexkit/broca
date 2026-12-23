@@ -51,6 +51,10 @@ struct Wire {
     consumer_module_id: Option<&'static str>,
     catalog: Mutex<Option<serde_json::Value>>,
     catalog_reads: AtomicUsize,
+    /// The launch the daemon lists the provider under, when it names one.
+    spawn: Mutex<Option<u64>>,
+    /// The provider takes catalog requests and never answers them.
+    silent: AtomicBool,
 }
 
 #[async_trait]
@@ -63,9 +67,12 @@ impl ToolPlaneConnection for Wire {
     }
     async fn catalog_list(&self) -> Result<Arc<Vec<CatalogEntry>>, ConnError> {
         if self.catalog.lock().unwrap().is_some() {
-            Ok(Arc::new(
-                crate::subc_plane::tests::run_transport_tests::inventory("aft"),
-            ))
+            let mut listed = crate::subc_plane::tests::run_transport_tests::inventory("aft");
+            if let Some(spawn) = *self.spawn.lock().unwrap() {
+                listed[0].incarnation = Some("daemon".into());
+                listed[0].spawn = Some(spawn);
+            }
+            Ok(Arc::new(listed))
         } else {
             Ok(Arc::new(Vec::new()))
         }
@@ -118,6 +125,9 @@ impl ToolPlaneConnection for Wire {
             "AFT catalog calls need the item preset on the envelope too"
         );
         self.catalog_reads.fetch_add(1, Ordering::SeqCst);
+        if self.silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         Ok(self.catalog.lock().unwrap().clone().unwrap())
     }
     async fn tool_call_staged(
@@ -164,6 +174,8 @@ fn wire_with_consumer_module(
             consumer_module_id,
             catalog: Mutex::default(),
             catalog_reads: AtomicUsize::new(0),
+            spawn: Mutex::default(),
+            silent: AtomicBool::new(false),
         }),
         module,
     )
@@ -757,7 +769,10 @@ async fn a_restart_asks_again_until_the_call_can_be_handed_back() {
                 stop.cancel();
                 for _ in 0..3 {
                     assert!(futures::poll!(&mut dispatch).is_pending());
-                    let asked = provider.next_request().await;
+                    // Not `next_request`, which waits forever for a call that isn't asked again.
+                    let asked = std::iter::from_fn(|| provider.try_frame())
+                        .find(|frame| frame.header.ty == subc_protocol::FrameType::Request)
+                        .expect("asked to hand the call back");
                     assert_eq!(reason(&asked), "runner_restart");
                     assert!(provider.reply(&asked, refusal.to_vec()));
                     assert!(futures::poll!(&mut dispatch).is_pending());

@@ -94,6 +94,9 @@ echo "tag-when-green: published $tag for $sha"
 # The tag now keeps the commit reachable, so the branch that only started its CI run can go. Left
 # behind, these reached 340 branches in the public repository by 22 Dec 2026.
 if git ls-remote --exit-code --heads origin "$ref" >/dev/null; then
-  git push origin --delete "$ref" ||
+  if git push origin --delete "$ref"; then
+    echo "tag-when-green: deleted $ref"
+  else
     echo "tag-when-green: could not delete $ref; delete it by hand" >&2
+  fi
 fi

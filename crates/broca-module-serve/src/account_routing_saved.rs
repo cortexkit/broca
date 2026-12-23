@@ -26,13 +26,13 @@ impl RoutingClient {
         let check = |result: &Value| approves(result, saved);
         if saved.params.service_tier.is_some() {
             return self
-                .send_account_for(&params, deadline, true, false, Some(&check))
+                .send_account_for(&params, deadline, false, Some(&check))
                 .await;
         }
         // Keep the answer's level unchecked here, as a pinned admission does, and apply the
         // tierless rule to it below.
         let mut outcome = self
-            .send_account_for(&params, deadline, true, true, Some(&check))
+            .send_account_for(&params, deadline, true, Some(&check))
             .await;
         if let AccountForOutcome::Chosen {
             service_tier_chosen,
@@ -43,26 +43,27 @@ impl RoutingClient {
                 service_tier_chosen.as_deref(),
                 saved.params.decision_id.is_some(),
             ) {
-                Ok(level) => *service_tier_chosen = Some(level.to_owned()),
-                Err(why) => return AccountForOutcome::Unreachable(why.to_owned()),
+                Some(level) => *service_tier_chosen = Some(level),
+                None => {
+                    return AccountForOutcome::TierRefused(TierRefusal::Answer {
+                        asked: None,
+                        chosen: service_tier_chosen.take(),
+                    })
+                }
             }
         }
         outcome
     }
 }
 
-/// The level approved for a saved request that named no service tier. Without a decision id
-/// nothing asked for more than Standard, so an omitted level is Standard and a faster one is
-/// refused. A decision id may have fixed a level, which the answer then names (omitted means
-/// Standard); the caller requires it to equal the level the run froze.
-fn tierless_level(chosen: Option<&str>, decided: bool) -> Result<&'static str, &'static str> {
-    match chosen {
-        None | Some("standard") => Ok("standard"),
-        Some("fast") if decided => Ok("fast"),
-        Some("ultrafast") if decided => Ok("ultrafast"),
-        Some("fast" | "ultrafast") => Err("the approval is faster than the request asked"),
-        Some(_) => Err("the approval names an unknown service level"),
-    }
+/// The level approved for a saved request that named no service tier, or `None` when the answer
+/// isn't allowed. Without a decision id nothing asked for more than Standard, so an omitted level
+/// is Standard and any other is refused. A decision id may have fixed a level, which the answer
+/// then names (omitted means Standard); the caller requires it to equal the level the run froze.
+fn tierless_level(chosen: Option<&str>, decided: bool) -> Option<String> {
+    let level = chosen.unwrap_or("standard");
+    let known = || cortexkit_role_routing::service_tier::ServiceTier::parse(level).is_some();
+    (level == "standard" || (decided && known())).then(|| level.to_owned())
 }
 
 /// Whether a successful `route.account_for` result approves exactly the saved request. It must
@@ -257,6 +258,12 @@ pub async fn replay_saved_admission(
         AccountForOutcome::NoDecisionWithinBudget => Err(ChoiceRefusal::Unavailable(
             RoutingUnavailable::no_decision_within_budget(ADMISSION_BUDGET.as_millis() as u64),
         )),
+        AccountForOutcome::TierRefused(refusal) => {
+            client.counters.bump("tier_refused");
+            tracing::warn!(target: "accounts", run_id,
+                "{refusal} The run keeps waiting on its spending pause");
+            Err(ChoiceRefusal::ServiceTier(refusal))
+        }
         other => {
             tracing::warn!(
                 target: "accounts",

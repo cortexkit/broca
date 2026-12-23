@@ -171,6 +171,7 @@ pub(crate) fn run_request_kind(request: &broca_session_loop::shared::Request) ->
         OpenLogRecords { .. } => "RunRequest::OpenLogRecords",
         ResponsesReasoningRemovals { .. } => "RunRequest::ResponsesReasoningRemovals",
         CutRecords { .. } => "RunRequest::CutRecords",
+        NewestAnsweredStep { .. } => "RunRequest::NewestAnsweredStep",
         ApplyMayEraseNotes { .. } => "RunRequest::ApplyMayEraseNotes",
         RunHasAttempt { .. } => "RunRequest::RunHasAttempt",
         SigningConfig { .. } => "RunRequest::SigningConfig",

@@ -149,3 +149,65 @@ async fn chatgpt_poll_retains_its_overlay_on_failure_and_replaces_it_on_recovery
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn a_failed_overlay_read_keeps_the_old_overlay_only_under_the_same_trust_id() {
+    use serde_json::json;
+
+    const FIRST: &str = "b5c5d3e41310b47d2bf2e7e3663c8c4f";
+    const SECOND: &str = "598f601da6e7505aaeba4f0d3e481e32";
+    let fixture = chatgpt_context_fixture();
+    let read = |name: &str, trust_id: &str| {
+        let mut reply = fixture[name].clone();
+        reply["trust_id"] = json!(trust_id);
+        reply
+    };
+    let failed = || Err(ConnError::Transport("plane read disconnected".into()));
+    let dir = test_dir();
+    let path = dir.join("lkg.json");
+    let cache = Arc::new(
+        CatalogCache::open(&path)
+            .with_feature_floor(dir.join(broca_records::FEATURE_FLOOR_FILENAME)),
+    );
+    for (trust_id, overlay, limit) in [
+        (FIRST, Ok(read("chatgpt", FIRST)), 500_000),
+        (FIRST, failed(), 500_000),
+        // The ordinary row's own limit: the first list's overlay is gone.
+        (SECOND, failed(), 1_050_000),
+        (SECOND, Ok(read("chatgpt", SECOND)), 500_000),
+    ] {
+        let route = scripted_route(vec![Ok(read("ordinary", trust_id)), overlay]);
+        CatalogPoller::with_route(route, identity(), cache.clone())
+            .poll()
+            .await
+            .unwrap();
+        for snapshot in [
+            cache.snapshot().unwrap(),
+            CatalogCache::open(&path).snapshot().unwrap(),
+        ] {
+            assert_eq!(snapshot.trust_id(), Some(trust_id));
+            assert_eq!(
+                snapshot.context_limit_for_auth_method("chatgpt", "openai", "gpt-6.2-sol"),
+                Some(limit)
+            );
+        }
+    }
+
+    // An overlay from another trust period than its pages installs neither.
+    let saved = std::fs::read(&path).unwrap();
+    let route = scripted_route(vec![
+        Ok(read("ordinary", FIRST)),
+        Ok(read("chatgpt", SECOND)),
+    ]);
+    let error = CatalogPoller::with_route(route, identity(), cache.clone())
+        .poll()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, PollError::Refused { ref reason, .. } if reason.contains("trust id")),
+        "{error}"
+    );
+    assert_eq!(cache.snapshot().unwrap().trust_id(), Some(SECOND));
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    std::fs::remove_dir_all(dir).unwrap();
+}

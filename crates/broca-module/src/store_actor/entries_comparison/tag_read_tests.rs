@@ -9,7 +9,7 @@ use cortexkit_role_llm_runner::errors::{UNKNOWN_CALL, UNKNOWN_TAG};
 use cortexkit_role_llm_runner::tag_read::{TagReadAnswer, TagReadRequest, TagWindow};
 
 use super::tag_map_tests::{
-    closed, entry_of, map_rows, noted_session, owned, prompt_at, seal_before_second_run,
+    closed, entry_of, later_run, map_rows, noted_session, owned, prompt_at, seal_before_second_run,
     shown_numbers, writer, OWNER,
 };
 use super::*;
@@ -160,6 +160,57 @@ async fn each_number_the_calls_request_showed_resolves_to_its_part() {
             serde_json::to_value(&page.messages[0]).unwrap(),
             "number {tag}'s message, as session.read serves it with display facts"
         );
+    }
+}
+
+/// A tag read always serves display facts, so the part of a call that ended tells its end there
+/// as it does on a `session.read` that asks for them, and one that doesn't ask is told nothing.
+#[tokio::test]
+async fn a_number_on_an_ended_call_tells_its_end_as_the_page_does() {
+    let side = noted_session(vec![tool_step("a4"), text_step("a5", "Same again.")]).await;
+    later_run(&side, "r3", "read a again").await;
+    let records = stored(&side).await.records_from(1).await.unwrap();
+    let keys: Vec<_> = records
+        .iter()
+        .filter_map(|(_, record)| match record {
+            Record::ToolIntent(intent) => intent.call_key.clone(),
+            _ => None,
+        })
+        .collect();
+    let [first, citing] = keys.as_slice() else {
+        panic!("two steps made a call each: {keys:?}");
+    };
+    let mut page = crate::serve::SessionReadRequest::new(side.key.clone(), Some(1), None);
+    let plain = crate::serve::ServeHandler::read(&side.registry, page.clone())
+        .await
+        .unwrap();
+    page.include_display_facts = true;
+    let opted = crate::serve::ServeHandler::read(&side.registry, page)
+        .await
+        .unwrap();
+    let at = opted
+        .messages
+        .iter()
+        .position(|message| !message.tool_times.is_empty())
+        .expect("the first call's message is served");
+    let row = map_rows(&side)
+        .await
+        .into_iter()
+        .find(|row| row.ordinal == opted.messages[at].ordinal)
+        .expect("the message has a numbered part");
+    let answer = tag_read(&side, row.tag, citing).await.unwrap();
+    let answered = serde_json::to_value(&answer.entry).unwrap();
+    assert_eq!(answered, serde_json::to_value(&opted.messages[at]).unwrap());
+    assert_eq!(
+        answered["tool_times"],
+        json!([{
+            "tool_call_id": "c1", "call_key": first, "started_at": 1, "finished_at": 1,
+            "outcome": "ok", "output_bytes": 13,
+        }])
+    );
+    let plain = serde_json::to_string(&plain.messages[at]).unwrap();
+    for member in ["tool_times", "finished_at", "outcome", "output_bytes"] {
+        assert!(!plain.contains(member), "{member}: {plain}");
     }
 }
 

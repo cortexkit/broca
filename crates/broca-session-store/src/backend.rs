@@ -1283,6 +1283,15 @@ thread_local! {
     static AFTER_HEAD_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     #[cfg(feature = "fs-override")]
     static FULL_DISK_ON_APPEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(feature = "fs-override")]
+    static FULL_DISK_ON_OBJECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the next object write on this thread fail before it writes anything, as a write to a
+/// full disk does. The writes after it reach the disk again.
+#[cfg(feature = "fs-override")]
+pub fn fill_disk_for_next_object_for_test() {
+    FULL_DISK_ON_OBJECT.set(true);
 }
 
 /// Makes the next log append on this thread write half its bytes and fail, as an append to a full
@@ -1773,6 +1782,10 @@ impl SessionBackend for LocalBackend {
         at: Version,
     ) -> Result<(), BackendError> {
         self.fence(s, at)?;
+        #[cfg(feature = "fs-override")]
+        if FULL_DISK_ON_OBJECT.take() {
+            return Err(io::Error::from(io::ErrorKind::StorageFull).into());
+        }
         let path = self.object_path(s, name)?;
         let dir = path
             .parent()

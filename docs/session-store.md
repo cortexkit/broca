@@ -90,9 +90,11 @@ A run frozen with the Model Catalog's trust id (the run config's `trust_id`, sto
 render config) and a `Retraction` whose `ended` says why and when its send ended undelivered take
 `record-fields/v16`. An older build that dropped the id could continue a run on a list that is no
 longer trusted, and one that skipped `ended` would report the send as retracted. This build reads
-both and writes neither. `record-fields/v15` is reserved. The operational fold keeps the run of
-the latest undelivered send in the ordinary optional field `undelivered`, so `session.head` and
-`session.read` still name that run after a seal.
+both and writes neither. It does save the trust id with the model catalog
+(`catalog/fusiform-lkg.json`), and raises the name in the state root before the first such copy.
+`record-fields/v15` is reserved. The operational fold keeps the run of the latest undelivered send
+in the ordinary optional field `undelivered`, so `session.head` and `session.read` still name that
+run after a seal.
 
 The floor names a build raises regardless of which records a session holds are
 `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a subset of the names it knows.
@@ -166,6 +168,13 @@ When a compaction view cuts the conversation, the records before the cut leave t
 are sealed into a segment, an immutable object made of a readable header, individually sealed
 blocks, a sealed index and a footer. The new log starts from a checkpoint of the conversation at
 the cut. A cut must fall where an input or an assistant message starts, with no tool turn open.
+
+The seal waits for a boundary between two steps: the step that applies a cut runs to its end on the
+log it started in, and the history is sealed before the next step starts, or once the run has ended.
+A step's own records, its start above all, therefore stay in the open log for as long as the step
+can still be sent again, and a log starts between steps. A cut still waiting when broca stops is
+sealed before the session's next step. Sessions written by earlier versions may hold logs that
+start inside a step.
 
 Blocks aim at 16 KiB of encoded records and never split a record. Each input or assistant message
 starts a group, and the tool replies and facts that follow it stay in its group, so a tool call and

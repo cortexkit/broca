@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use broca_catalog::live::{
     EpisodeRenderConfig, ProviderResolution, ReasoningModeAdmission, ResolutionError,
-    ResolveOptions, WireFamilyId,
+    ResolveOptions, TierAdmission, WireFamilyId,
 };
 use broca_core::run::{ReasoningModeRefusal, ReasoningModeRefusalKind};
 use broca_provider::persistent_reasoning as persistent;
@@ -36,8 +36,37 @@ pub(super) async fn resolve(
     client: ProviderHttpClient,
     render: EpisodeRenderConfig<'_>,
     (pause_only, tools_disabled): (bool, bool),
+    tier: Option<&TierAdmission<'_>>,
 ) -> Result<ProviderResolution, ResolutionError> {
-    let first = if pause_only {
+    let resolve = |options: &ResolveOptions<'_>, client| {
+        if let Some(tier) = tier {
+            broca_catalog::live::resolve_catalog_episode_for_tier(
+                model_id,
+                max_output,
+                &resolution.mode,
+                options,
+                client,
+                render,
+                TierAdmission {
+                    route: tier.route,
+                    approved: tier.approved,
+                    base_url: tier.base_url,
+                    chatgpt_pause_only: tier.chatgpt_pause_only,
+                },
+            )
+        } else {
+            super::resolve_provider_for_episode(
+                model_id,
+                provider_base_url,
+                max_output,
+                resolution,
+                options,
+                client,
+                render,
+            )
+        }
+    };
+    let first = if pause_only && tier.is_none() {
         broca_catalog::live::resolve_chatgpt_pause_episode_with_client(
             model_id,
             max_output,
@@ -46,15 +75,7 @@ pub(super) async fn resolve(
             render,
         )
     } else {
-        super::resolve_provider_for_episode(
-            model_id,
-            provider_base_url,
-            max_output,
-            resolution,
-            options,
-            client.clone(),
-            render,
-        )
+        resolve(options, client.clone())
     }?;
     let Some(requested) = options.reasoning_mode else {
         return Ok(first);
@@ -86,15 +107,7 @@ pub(super) async fn resolve(
         mode: requested.mode,
         chatgpt: Some(&chatgpt),
     });
-    super::resolve_provider_for_episode(
-        model_id,
-        provider_base_url,
-        max_output,
-        resolution,
-        &options,
-        client,
-        render,
-    )
+    resolve(&options, client)
 }
 
 /// The reasoning mode a run's admission asks the catalog for: the send's, on a fresh episode
@@ -465,6 +478,7 @@ mod tests {
                     broca_provider::build_provider_http_client(),
                     EpisodeRenderConfig::default(),
                     (false, tools_disabled),
+                    None,
                 )
                 .await
             }
