@@ -34,6 +34,28 @@ fn row(ordinal: u64, base: u64, role: Role, parts: Vec<Part>) -> NeutralMessage 
     }
 }
 
+/// A reader without the files' bytes gets the entries and facts of `messages`, which are what
+/// `rows` give with them.
+fn assert_reads_closed(rows: &[Row], messages: &[NeutralMessage]) {
+    let closed: Vec<_> = rows
+        .iter()
+        .map(|row| ClosedRow {
+            message: &row.message,
+            facts: &row.facts,
+            turn: row.turn.as_deref(),
+        })
+        .collect();
+    let read = read_closed(&closed).unwrap();
+    assert_eq!(read.len(), messages.len());
+    for (read, message) in read.into_iter().zip(messages) {
+        assert_eq!(read.entry, message.entry);
+        assert_eq!(
+            (read.facts, read.listed),
+            (message.facts.clone(), message.listed)
+        );
+    }
+}
+
 /// The rows of a page whose results stay where the source has them, numbered as the source.
 fn encode_page(messages: Vec<NeutralMessage>) -> Result<Vec<Row>, ConvertError> {
     let options = Options {

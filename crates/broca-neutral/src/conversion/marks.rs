@@ -9,7 +9,7 @@ use broca_session_store::imported_display::{check, Member};
 use broca_session_store::record::{EntryFacts, RideNotice, TurnFacts};
 use serde_json::{json, Map, Value};
 
-use super::Row;
+use super::ClosedRow;
 use crate::normalize::unsupported;
 use crate::ConvertError;
 
@@ -127,13 +127,13 @@ impl Marks {
 
     /// The stored format of the result in block `block` of `row`, where the block itself doesn't
     /// say it.
-    pub fn format_of(row: &Row, block: usize) -> Result<Option<String>, ConvertError> {
+    pub fn format_of(row: &ClosedRow<'_>, block: usize) -> Result<Option<String>, ConvertError> {
         debug_assert!(matches!(
             row.message.content[block],
             ContentBlock::ToolResult(_)
         ));
         let ordinal = row.facts.ordinal;
-        let marks = Self::read(ordinal, &row.message, row.turn.as_deref(), &row.facts)?;
+        let marks = Self::read(ordinal, row.message, row.turn, row.facts)?;
         let format = marks.tool(block, "output_format").and_then(Value::as_str);
         Ok(format.map(str::to_owned))
     }
