@@ -2,8 +2,8 @@ include!("abandoned_call_tests.rs");
 use super::*;
 use broca_protocol::{PauseReason, RunFinishReason};
 use broca_session_store::record::{
-    BatchEnd, BatchStart, CallOutcome, CancelPoint, CancelRequest, Pause, Record, RunEnd, RunStart,
-    ToolHeld, ToolIntent, ToolOutcome,
+    BatchEnd, BatchStart, CallOutcome, CancelPoint, CancelRequest, HarnessFrozen, HarnessThawed,
+    Pause, Record, RunEnd, RunStart, ToolHeld, ToolIntent, ToolOutcome,
 };
 use broca_session_store::session::Session;
 use cortexkit_role_tool_provider::late_results::kinds;
@@ -1050,18 +1050,53 @@ async fn an_earlier_cancelled_episode_does_not_drop_a_later_runs_held_answer() {
     );
 }
 
-/// A durable cancel request is not the held call's terminal: keep the feed pinned.
+/// The other side of the episode scope: a cancel requested in the dispatching run itself
+/// still settles that run's held answer as a no-op, and nothing is delivered into a run
+/// that is being cancelled.
 #[tokio::test]
-async fn cancel_now_without_a_terminal_pins_the_held_answer_without_delivery() {
+async fn a_cancel_in_the_dispatching_run_settles_its_held_answer_without_delivery() {
     let call_key = "lineage:4";
     let bind = session("same-cancel");
     let mut records = held_records(call_key, "tools");
     records.push(Record::CancelRequest(CancelRequest {
         run_id: "run".into(),
-        at: CancelPoint::Now,
+        at: CancelPoint::StepBoundary,
     }));
     let rig = Rig::new(
         "same-cancel",
+        None,
+        vec![registration(call_key, "tools", &bind)],
+    )
+    .await;
+    rig.seed(&bind, &records).await;
+    let _puller = rig.puller("tools");
+    rig.feed.replies(vec![reply(
+        vec![entry(kinds::RESULT, call_key, "ev-1")],
+        1,
+        false,
+    )]);
+    rig.intake.tick("tools").await.unwrap();
+    assert!(rig.delivery.delivered.lock().unwrap().is_empty());
+    assert_eq!(rig.feed.acks(), vec![cursor(1)]);
+}
+
+/// In a chat frozen for a move, a durable cancel request is not the held call's end: the feed
+/// waits until the end is written or the chat is thawed.
+#[tokio::test]
+async fn cancel_now_in_a_frozen_chat_pins_the_held_answer_until_the_thaw() {
+    let call_key = "lineage:4";
+    let bind = session("frozen-cancel");
+    let mut records = held_records(call_key, "tools");
+    records.push(Record::HarnessFrozen(HarnessFrozen {
+        move_id: "move-one".into(),
+        request_key: "freeze-one".into(),
+    }));
+    records.push(Record::CancelRequest(CancelRequest {
+        run_id: "run".into(),
+        at: CancelPoint::Now,
+    }));
+    let rig = Rig::new(
+        "frozen-cancel",
         None,
         vec![registration(call_key, "tools", &bind)],
     )
@@ -1082,6 +1117,20 @@ async fn cancel_now_without_a_terminal_pins_the_held_answer_without_delivery() {
             .unwrap(),
         None
     );
+
+    let thaw = Record::HarnessThawed(HarnessThawed {
+        move_id: "move-one".into(),
+        request_key: "abort-one".into(),
+    });
+    rig.seed(&bind, &[thaw]).await;
+    rig.feed.replies(vec![reply(
+        vec![entry(kinds::RESULT, call_key, "ev-1")],
+        1,
+        false,
+    )]);
+    rig.intake.tick("tools").await.unwrap();
+    assert!(rig.delivery.delivered.lock().unwrap().is_empty());
+    assert_eq!(rig.feed.acks(), vec![cursor(1)]);
 }
 
 #[tokio::test]

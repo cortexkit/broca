@@ -185,6 +185,7 @@ async fn rebuild_registrations(
         run: Some(Box::new(latest.clone())),
         foreign: Vec::new(),
         confirmed_through: u64::MAX,
+        frozen: view.operations.harness_freeze.is_some(),
     });
     let mut registrations = Vec::new();
     for key in &keys {
@@ -293,6 +294,7 @@ pub async fn owes_result<B: SessionBackend>(
                 run: None,
                 foreign: Vec::new(),
                 confirmed_through: u64::MAX,
+                frozen: session.operations.harness_freeze.is_some(),
             });
             (keys, lineage)
         }
@@ -322,6 +324,8 @@ struct Call<'a> {
     batch_committed: bool,
     run_ended: bool,
     closing: bool,
+    /// Whether its run was asked to stop, which is recorded before any end is.
+    cancel_requested: bool,
     /// Whether the call's own terminal is the close the run wrote for it while its provider
     /// held it (a cancel or stop), not the provider's answer: the provider may still be working
     /// on it, so a withdrawal is owed.
@@ -359,6 +363,8 @@ pub struct HeldCallRecords {
     /// session was deleted, so nothing of theirs can be delivered any more.
     foreign: Vec<String>,
     confirmed_through: u64,
+    /// Whether the session is frozen for a move to another harness.
+    frozen: bool,
 }
 
 impl std::fmt::Debug for HeldCallRecords {
@@ -380,6 +386,7 @@ impl HeldCallRecords {
             run: None,
             foreign,
             confirmed_through: u64::MAX,
+            frozen: false,
         }
     }
 
@@ -437,6 +444,7 @@ pub async fn held_call_records<B: SessionBackend>(
         run: session.operations.run.clone().map(Box::new),
         foreign,
         confirmed_through: u64::MAX,
+        frozen: session.operations.harness_freeze.is_some(),
     })
 }
 
@@ -460,6 +468,7 @@ pub(crate) async fn held_call_records_replayed<B: SessionBackend>(
         }
     }
     let confirmed_through = ledger.confirmed_through();
+    let frozen = ledger.harness_frozen();
     let run = ledger.take_run();
     let mut records = match held_call_stop(call_keys, &foreign) {
         Some(stop) => ledger.ledger_tail_until(stop).await?,
@@ -471,6 +480,7 @@ pub(crate) async fn held_call_records_replayed<B: SessionBackend>(
         run,
         foreign,
         confirmed_through,
+        frozen,
     })
 }
 
@@ -545,6 +555,7 @@ async fn projected_watches<B: SessionBackend>(
     keys: &[String],
 ) -> Result<StoredLineage, SessionError> {
     let own = broca_session_store::codec::hex(&ledger.head().session_id.0);
+    let frozen = ledger.operations().harness_freeze.is_some();
     let mut foreign = Vec::new();
     {
         let mut suspects =
@@ -572,6 +583,7 @@ async fn projected_watches<B: SessionBackend>(
         run: None,
         foreign,
         confirmed_through: u64::MAX,
+        frozen,
     }))
 }
 
@@ -666,6 +678,7 @@ impl StoredLineage {
             batch_committed: false,
             run_ended: false,
             closing: false,
+            cancel_requested: false,
             held_closed: false,
             yielded_by: None,
             finished_at_ms: None,
@@ -722,6 +735,9 @@ impl StoredLineage {
                     call.run_ended = true;
                     call.unconfirmed_close |=
                         held.is_some() && !call.terminal && seq > confirmed_through;
+                }
+                Record::CancelRequest(cancel) if cancel.run_id == intent.run_id => {
+                    call.cancel_requested = true;
                 }
                 _ => {}
             }
@@ -816,7 +832,7 @@ impl StoredLineage {
         let Self::Readable(held) = self else {
             return Classified::Blocked("session_store_unreadable".into());
         };
-        let run = &held.run;
+        let (run, frozen) = (&held.run, held.frozen);
         // As for a session no root holds any more: nothing of a deleted session can be delivered.
         if self.foreign(&entry.call_key) {
             return settled_without_delivery(module, entry, "session_deleted");
@@ -881,7 +897,19 @@ impl StoredLineage {
         if !broca_protocol::same_module(&held.module, module) {
             return settled_without_delivery(module, entry, "dispatched_elsewhere");
         }
-        if call.closing {
+        if !frozen {
+            // Once its run is being cancelled, the call takes no answer any more. Settling the
+            // result now keeps the provider's later results, also those for other chats, from
+            // waiting for the end of this run to be written.
+            let cancelled = run
+                .as_ref()
+                .is_some_and(|run| run.run_id == call.intent.run_id && run.cancel.is_some());
+            if call.closing || call.cancel_requested || cancelled {
+                return settled_without_delivery(module, entry, "run_cancelling");
+            }
+        } else if call.closing {
+            // A frozen chat keeps the provider's copy until its own log shows how the call
+            // ended. A cancel request alone doesn't show that.
             return Classified::Blocked("held_call_closing".into());
         }
         // A call key belongs to one intent, run and batch. Even an open later run cannot take

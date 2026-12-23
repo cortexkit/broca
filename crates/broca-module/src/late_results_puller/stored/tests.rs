@@ -41,6 +41,7 @@ fn fixture(held: bool) -> (StoredLineage, RegistrationRow, LateEntry) {
             run: None,
             foreign: Vec::new(),
             confirmed_through: u64::MAX,
+            frozen: false,
         }),
         RegistrationRow {
             call: LateResultRegistration {
@@ -78,12 +79,35 @@ fn an_intent_waits_until_its_store_held_record_is_durable() {
 }
 
 #[test]
-fn a_store_cancel_intent_does_not_settle_the_feed() {
+fn a_store_cancel_settles_without_delivery_before_the_run_ends() {
     let (mut view, row, entry) = fixture(true);
     let StoredLineage::Readable(held) = &mut view else {
         unreachable!()
     };
     Arc::get_mut(held).unwrap().records.push((
+        3,
+        Record::CancelRequest(CancelRequest {
+            run_id: "run".into(),
+            at: CancelPoint::Now,
+        }),
+    ));
+    assert_eq!(view.classify("tools", &entry, &row), Classified::NoOp);
+    assert_eq!(
+        view.retirement_reason(&row.call.call_key),
+        None,
+        "cancelling is not a committed terminal"
+    );
+}
+
+#[test]
+fn a_store_cancel_intent_does_not_settle_the_feed_of_a_frozen_chat() {
+    let (mut view, row, entry) = fixture(true);
+    let StoredLineage::Readable(held) = &mut view else {
+        unreachable!()
+    };
+    let held = Arc::get_mut(held).unwrap();
+    held.frozen = true;
+    held.records.push((
         3,
         Record::CancelRequest(CancelRequest {
             run_id: "run".into(),

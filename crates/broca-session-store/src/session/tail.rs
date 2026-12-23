@@ -69,6 +69,7 @@ struct OpenLedger {
     records: Vec<(u64, Record)>,
     run: Option<Box<Run>>,
     source_lineage: Option<String>,
+    harness_frozen: bool,
     confirmed_through: u64,
 }
 
@@ -309,6 +310,7 @@ impl<B: SessionBackend> StoredLedger<B> {
             ..
         } = self.scan_open(replay, None).await?;
         let covers_through = state.covers_through;
+        let harness_frozen = replay && state.operational.harness_freeze.is_some();
         let (run, source_lineage) = if replay {
             (
                 state.operational.run.map(Box::new),
@@ -322,6 +324,7 @@ impl<B: SessionBackend> StoredLedger<B> {
             records,
             run,
             source_lineage,
+            harness_frozen,
             confirmed_through,
         })
     }
@@ -565,6 +568,11 @@ impl<B: SessionBackend> ReplayedLedger<B> {
     #[doc(hidden)]
     pub fn confirmed_through(&self) -> u64 {
         self.open.confirmed_through
+    }
+
+    /// Whether the session is frozen for a move to another harness.
+    pub fn harness_frozen(&self) -> bool {
+        self.open.harness_frozen
     }
 
     /// Where the session stood when it was read.
