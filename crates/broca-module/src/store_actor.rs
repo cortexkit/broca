@@ -845,7 +845,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let stop_reason = match &exit {
             Exit::Idle | Exit::Parked(_) | Exit::WriteFailed(_) => None,
             Exit::Expired(_) => Some("expired"),
-            Exit::Cut(_) => Some("released_or_moving"),
+            Exit::Cut(_) => Some(crate::registry::RELEASED_OR_MOVING),
             Exit::Closed => Some("released"),
             Exit::Stop => Some("shutdown"),
         };

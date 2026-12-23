@@ -473,6 +473,7 @@ pub trait SessionInventoryReadiness: Send + Sync {
 mod adopt;
 mod harness_move;
 mod idle_warm;
+pub(crate) use idle_warm::{HARNESS_FROZEN, RELEASED_OR_MOVING};
 pub mod leaving;
 pub(crate) mod media_head;
 mod parked;
@@ -1208,7 +1209,7 @@ impl LineageRegistry {
         for key in sorted {
             guard.gates.push(self.cut_gate(&key).lock_owned().await);
             if matches!(mode, CutLockMode::Mutate) {
-                self.handle().stop_idle_warm(&key, "released_or_moving");
+                self.handle().stop_idle_warm(&key, RELEASED_OR_MOVING);
             }
             let handle = {
                 let slots = self.inner.slots.lock().unwrap();

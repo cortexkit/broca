@@ -3,6 +3,12 @@
 use super::{LineageKey, LineageRegistry, RegistryHandle};
 use tokio_util::sync::CancellationToken;
 
+/// Why a chat frozen for a move to another harness isn't warmed.
+pub(crate) const HARNESS_FROZEN: &str = "session_moving";
+
+/// Why a chat that a move to another computer or an archive takes isn't warmed.
+pub(crate) const RELEASED_OR_MOVING: &str = "released_or_moving";
+
 pub(super) struct Scheduled {
     id: u64,
     due_ms: u64,
@@ -27,9 +33,11 @@ impl RegistryHandle {
         let scheduled = schedules.remove(key);
         if reason == "real_run" {
             stops.remove(key);
-        } else if scheduled.is_some() {
+        } else if scheduled.is_some() && ![HARNESS_FROZEN, RELEASED_OR_MOVING].contains(&reason) {
             // A read that reopens the actor must not retry a refused warm. A real run, or a
-            // process restart rebuilding eligibility from durable records, can try again.
+            // process restart rebuilding eligibility from durable records, can try again. A move
+            // refuses nothing for good: while it lasts the chat's actor arms no timer or can't
+            // open, and once it is called off the chat may warm again.
             stops.insert(key.clone());
         }
         #[cfg(feature = "test-clock")]
