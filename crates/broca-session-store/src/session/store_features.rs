@@ -335,9 +335,68 @@ impl<B: SessionBackend> Session<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::MemoryBackend;
+    use crate::backend::{LocalBackend, MemoryBackend};
+    use crate::codec::hex;
     use crate::head::SessionTriple;
     use crate::keys::{Cipher, DeploymentKey};
+    use broca_records::floor::{read_floor, FEATURE_FLOOR_FILENAME};
+
+    /// A session's files can stand in another state root than the one that named its formats, as
+    /// after a restore by hand. The root names each of them again before the session is written
+    /// anew there: without that, an older build could be started over the root.
+    ///
+    /// `sealed-import/v1` is missing here because a head may name it only when the session begins
+    /// after another one's messages. `the_feature_is_on_the_state_root_and_raised_again_by_a_seal`
+    /// checks it with such a session.
+    #[test]
+    fn a_seal_names_every_format_of_the_session_in_its_state_root_again() {
+        futures::executor::block_on(async {
+            for name in [
+                RECORD_FIELDS_FEATURE_V5,
+                RECORD_FIELDS_FEATURE_V6,
+                RECORD_FIELDS_FEATURE_V7,
+                PERSISTENT_REASONING_FEATURE,
+                STOPPED_STEP_USAGE_FEATURE,
+                ROUTED_CONTEXT_WINDOW_FEATURE,
+                CHAT_ARRIVAL_ORDER_FEATURE,
+                TOOL_REMOVALS_FEATURE,
+                TOOL_ROUTES_FEATURE,
+                ROUTING_ADMISSION_FEATURE,
+                LOGICAL_SERVICE_TIER_FEATURE,
+                HARNESS_EXPORT_FEATURE,
+            ] {
+                let folder = format!("formats-{}", hex(&crate::keys::random_id().0));
+                let folder = broca_test_support::scratch_root().join(folder);
+                let (first, second) = (folder.join("first"), folder.join("second"));
+                std::fs::create_dir_all(&second).unwrap();
+                let addr = SessionAddr("5e55105e55105e55".into());
+                let triple = SessionTriple {
+                    project_root: "/synthetic".into(),
+                    harness: "floor".into(),
+                    session: "s1".into(),
+                };
+                let deployment = DeploymentKey::new(1, &[7; 32]).creating(Cipher::None);
+                let store = LocalBackend::new(&first);
+                let mut session =
+                    Session::create(&store, addr.clone(), triple.clone(), &deployment, false)
+                        .await
+                        .unwrap();
+                session.require_record_feature(name).await.unwrap();
+                session.close().await.unwrap();
+
+                let store = LocalBackend::for_state_root(&first, &second);
+                let mut session = Session::load(&store, addr, &triple, &deployment)
+                    .await
+                    .unwrap();
+                let floor = || read_floor(&second.join(FEATURE_FLOOR_FILENAME)).unwrap();
+                assert!(floor().is_empty(), "{name}");
+                session.seal(None, 100).await.unwrap();
+                assert!(floor().contains(name), "{name}: {:?}", floor());
+                session.close().await.unwrap();
+                std::fs::remove_dir_all(&folder).unwrap();
+            }
+        });
+    }
 
     /// The first persistent-reasoning record raises the session's floor before it is written,
     /// so a build that can't read it refuses the session; an ordinary record raises nothing.
