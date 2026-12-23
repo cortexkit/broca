@@ -63,7 +63,7 @@ pub async fn run(
             serde_json::to_value(LeaveAnswer::default())
         }
         Operation::ReleasePart(request) => serde_json::to_value(ReleasePartAnswer::new(
-            registry.release_part(principal, &request).await?,
+            registry.release_part(principal, scope, &request).await?,
         )),
     };
     answer.map_err(|error| SealedHistoryError::Transient(error.to_string()))

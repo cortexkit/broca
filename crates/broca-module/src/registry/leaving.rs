@@ -249,7 +249,6 @@ impl LineageRegistry {
             .map_err(|error| not_written(&addr, &error))?;
         self.end_parked_subscribers(key);
         self.handle().stop_idle_warm(key, "left");
-        self.inner.cache.remove(key);
         self.inner.opener.retire_session_transport(key);
         tracing::info!(target: "lifecycle", session = %addr.0, own_part,
             "the session was left: its chat goes on in another session");
@@ -395,11 +394,13 @@ impl LineageRegistry {
     /// `false`, so repeating the request is safe. A repeat also finishes a deletion that ended
     /// between the two.
     ///
-    /// Refused unless `principal` owns the session, the session was left, and no session here
-    /// names the part. Chats of other runners aren't checked here: the caller knows whether one names it.
+    /// Refused unless `principal` owns the session and asks on a route of its own, not on one of
+    /// a flow or a run, the session was left, and no session here names the part. Chats of other
+    /// runners aren't checked here: the caller knows whether one names it.
     pub async fn release_part(
         &self,
         principal: Option<&BindPrincipal>,
+        scope: &SendScope,
         request: &ReleasePartRequest,
     ) -> Result<bool, SealedHistoryError> {
         check_text("request_key", &request.request_key, MAX_REQUEST_KEY)?;
@@ -441,7 +442,7 @@ impl LineageRegistry {
             head.triple.session.clone(),
         );
         let ownership = self.owner_ownership(&key).await?;
-        if !owns(&ownership, principal) {
+        if !owns(&ownership, principal) || is_sender_route(scope) {
             return Err(SealedHistoryError::NotPermitted);
         }
         if runtime.left_mark(addr)?.is_none() {

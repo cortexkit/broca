@@ -250,7 +250,9 @@ in the store that holds them, and its own messages start at the number after the
   deleted only when none of these sessions has a head any more. The folder is only an index of the
   heads, and its existence says that it is complete. When it is missing, as after a restore from a
   backup, broca reads the durable sessions' heads once after it starts and creates it. While a head
-  can't be read the folder isn't created, and no part is released.
+  can't be read the folder isn't created, and no part is released. Sessions whose files came back
+  into a root that has the folder are added to it by `session.restore_from_backup`, before it
+  repairs anything.
 - **What isn't carried yet.** A session with earlier parts, or one that was left, is refused
   `sealed_history_not_carried` by moves to another computer, archives and restores, because the
   copy would lose the older messages.
