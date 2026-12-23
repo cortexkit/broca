@@ -9,12 +9,14 @@ use super::tag_map_tests::closed;
 use super::*;
 use crate::serve::{ServeError, ServeHandler, SessionReadRequest};
 
+mod calls;
 mod chat;
 mod cuts;
 mod moved_in;
 mod named;
 mod opened;
 mod recorded;
+mod references;
 #[allow(dead_code, unused_imports)]
 #[path = "../../../../broca-session-store/examples/sealed-archive/sample/mod.rs"]
 mod sample;
@@ -431,7 +433,7 @@ fn a_session_without_messages_shows_the_last_part() {
         for parts in [1, 3] {
             let parts = chat.parts[..parts].to_vec();
             let last = parts.last().unwrap().part.through.ordinal;
-            let key = chat::continuing(&chat.side, &parts, &format!("empty-{last}")).await;
+            let key = chat::started(&mut chat, &parts, &format!("empty-{last}")).await;
             let mut request = SessionReadRequest::new(key.clone(), None, Some(3));
             request.include_sealed = true;
             let page = chat.side.registry.read(request).await.unwrap();
@@ -451,6 +453,44 @@ fn a_session_without_messages_shows_the_last_part() {
             let read: Vec<u64> = by_number(&page, "messages").iter().map(|at| at.0).collect();
             assert_eq!(read, [last - 1, last]);
             assert!(page.get("newer").is_none());
+
+            // A compaction provider reads the same messages, and the head names the last of them.
+            let mut newest = None;
+            for limit in [1, 4, 100] {
+                let (mut read, mut after) = (BTreeMap::new(), Some(0));
+                while let Some(from) = after {
+                    let select = json!({"by": "after", "after_ordinal": from, "limit": limit});
+                    let page = entries(&chat.side, &key, select).await.unwrap();
+                    read.extend(by_number(&page, "entries"));
+                    after = page["next_after"].as_u64();
+                    newest = Some(page["head"]["newest"].clone());
+                }
+                let mut all = BTreeMap::new();
+                let mut after = Some(0);
+                while let Some(from) = after.filter(|from| *from < last) {
+                    let select = json!({"by": "after", "after_ordinal": from});
+                    let page = entries(&chat.side, &chat.side.key, select).await.unwrap();
+                    all.extend(by_number(&page, "entries"));
+                    after = page["next_after"].as_u64();
+                }
+                all.retain(|ordinal, _| *ordinal <= last);
+                same("session.entries", &all, &read);
+            }
+            let newest = newest.unwrap();
+            assert_eq!(newest["ordinal"], last);
+            assert_eq!(newest["mid"], parts.last().unwrap().part.through.mid);
+            for (select, found) in [
+                (json!({"by": "after", "after_ordinal": last}), json!([])),
+                (
+                    json!({"by": "mids", "mids": ["nobody has this"]}),
+                    json!([]),
+                ),
+            ] {
+                let page = entries(&chat.side, &key, select).await.unwrap();
+                assert_eq!(page["entries"], found);
+                assert_eq!(page["head"]["newest"], newest);
+                assert!(page.get("next_after").is_none(), "{page}");
+            }
         }
         chat.side.key = chat.old.clone();
     });
