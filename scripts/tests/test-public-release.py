@@ -35,7 +35,10 @@ TARGETS = {
     'windows-x64': 'x86_64-pc-windows-msvc',
     'windows-arm64': 'aarch64-pc-windows-msvc',
 }
-WINDOWS_RUSTFLAGS = {
+TARGET_RUSTFLAGS = {
+    'darwin-arm64': 'CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS',
+    'linux-x64': 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS',
+    'linux-arm64': 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS',
     'windows-x64': 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS',
     'windows-arm64': 'CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS',
 }
@@ -180,6 +183,32 @@ class Workflow(unittest.TestCase):
         self.assertEqual({name.split('/')[0] for name in tracked if name.lower().startswith('licenses/')},
                          {'licenses'})
         self.assertIsInstance(json.loads((ROOT / 'licenses/components.json').read_text()), list)
+
+    def test_windows_gets_a_short_cargo_home_after_the_toolchain_and_before_the_build(self):
+        steps = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']['steps']
+        home, = [i for i, step in enumerate(steps) if 'CARGO_HOME' in step.get('run', '')]
+        self.assertEqual(steps[home]['if'], "runner.os == 'Windows'")
+        self.assertEqual(steps[home]['run'], 'echo \'CARGO_HOME=C:\\cargo\' >> "$GITHUB_ENV"')
+        # The toolchain step writes CARGO_HOME too, and the later value wins.
+        toolchain, = [i for i, step in enumerate(steps)
+                      if step.get('uses', '').startswith('dtolnay/rust-toolchain@')]
+        compiled, = [i for i, step in enumerate(steps) if 'build-binaries.sh' in step.get('run', '')]
+        self.assertLess(toolchain, home)
+        self.assertLess(home, compiled)
+
+    def test_every_platform_checks_its_finished_zips_for_folder_names_before_upload(self):
+        steps = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']['steps']
+        check, = [i for i, step in enumerate(steps) if 'check-paths' in step.get('run', '')]
+        # No condition: a skipped platform would publish unchecked programs.
+        self.assertEqual(set(steps[check]), {'name', 'run'})
+        self.assertEqual(steps[check]['run'], 'python scripts/release/release.py check-paths '
+                         '"dist/ck-broca-$PLATFORM.zip" "dist/broca-session-$PLATFORM.zip"')
+        packaging = [i for i, step in enumerate(steps)
+                     if 'macos-sign-notarize.sh' in step.get('run', '') or '7z a -tzip' in step.get('run', '')]
+        upload, = [i for i, step in enumerate(steps)
+                   if step.get('uses', '').startswith('actions/upload-artifact@')]
+        self.assertLess(max(packaging), check)
+        self.assertLess(check, upload)
 
     def test_linux_uses_pinned_zigbuild_before_checking_glibc(self):
         build = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']
@@ -768,6 +797,51 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
         run = self.run_step('github-assets', 'verify')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def check_paths(self, *archives, **env):
+        return subprocess.run([sys.executable, 'scripts/release/release.py', 'check-paths', *archives],
+                              cwd=self.root, env={**self.env, **env}, text=True, capture_output=True, timeout=20)
+
+    def test_a_program_that_names_a_build_folder_is_refused(self):
+        folders = {'HOME': '/fixture/home', 'CARGO_HOME': '/fixture/cargo'}
+        checkout = str(self.root.resolve())
+        renamed = b'/broca/crates/x.rs /cargo\\registry\\src /rust/library /rustc/0123/library '
+        for platform in TARGETS:
+            paths = [f'{binary}-{platform}.zip' for binary in BINARIES]
+            for binary, path in zip(BINARIES, paths):
+                # Only the program is searched, not its notices.
+                self.write_archive(self.root / path, [(executable_name(binary, platform), renamed),
+                                                      (NOTICES, '/fixture/home')])
+            run = self.check_paths(*paths, **folders)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            program = executable_name(BINARIES[1], platform)
+            for text, name, count in (
+                    (f'{checkout}/target/a.rs {checkout}/b.rs', checkout, 2),
+                    ('/fixture/cargo/registry/a.rs', '/fixture/cargo', 1),
+                    ('/fixture/home/.rustup/a.rs', '/fixture/home', 1),
+                    (r'C:\Users\RUNNER~1\registry', 'RUNNER~1', 1),
+                    (r'D:\CARGO~1\a D:\cargo~1\b D:/CARGO~1/c', 'CARGO~1', 3)):
+                with self.subTest(platform=platform, name=name):
+                    self.write_archive(self.root / paths[1], [(program, renamed + text.encode()),
+                                                              (NOTICES, 'notices')])
+                    run = self.check_paths(*paths, **folders)
+                    self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+                    self.assertIn(f'{program} in {paths[1]} contains {name} {count} times', run.stderr)
+                    self.assertNotIn(paths[0], run.stderr)
+
+    def test_a_windows_cargo_home_is_found_with_either_separator_and_any_case(self):
+        path = 'ck-broca-windows-x64.zip'
+        self.write_archive(self.root / path, [
+            ('ck-broca.exe', rb'C:\cargo\registry\a.c C:/cargo/registry/b.c c:\Cargo/registry\c.c'),
+            (NOTICES, 'notices')])
+        run = self.check_paths(path, CARGO_HOME=r'C:\cargo')
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn(rf'ck-broca.exe in {path} contains C:\cargo 3 times', run.stderr)
+
+    def test_path_check_refuses_missing_and_unknown_archives(self):
+        for archives in ((), ('ck-broca-linux-x64.zip',), ('other.zip',)):
+            with self.subTest(archives=archives):
+                self.assertEqual(self.check_paths(*archives).returncode, 2)
+
     def prepare_package_step(self, platform):
         build = Workflow.workflow(Path(RELEASE_BUILD).name)['jobs']['build']
         step, = [step for step in build['steps'] if '7z a -tzip' in step.get('run', '')]
@@ -1030,6 +1104,7 @@ print(json.dumps({'id': 'fixture', 'status': os.getenv('NOTARY_RESULT', 'Accepte
 
     def test_standalone_checks_precede_linux_zigbuild_or_native_release_build(self):
         self.stub('cargo', 'pass\n')
+        self.stub_toolchain()
         for platform, target in TARGETS.items():
             with self.subTest(platform=platform):
                 self.calls.unlink(missing_ok=True)
@@ -1044,57 +1119,103 @@ print(json.dumps({'id': 'fixture', 'status': os.getenv('NOTARY_RESULT', 'Accepte
                 ] + [[*release_command, '--locked', '--release', *package,
                       '--bin', 'ck-broca', '--bin', 'broca-session']])
 
-    def assert_build_rustflags(self, platform, before, after):
+    def stub_toolchain(self):
+        self.stub('rustc', '''
+assert args == ['--print', 'sysroot']
+print(os.environ.get('SYSROOT', '/fixture/toolchain'))
+''')
+        # Git Bash's converter: `/d/a/broca` becomes `D:\a\broca`, a Windows name stays as it is.
+        self.stub('cygpath', r'''
+assert args[0] == '-w' and len(args) == 2
+path = args[1]
+if path.startswith('/'):
+    drive, _, rest = path[1:].partition('/')
+    path = drive.upper() + ':\\' + rest.replace('/', '\\')
+print(path)
+''')
+
+    def build_flags(self, platform, before):
+        """Return the flag variables that every Cargo call of the build saw."""
         for name in tuple(self.env):
-            if name in ('CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS') or (
+            if name in ('CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS', 'CFLAGS') or (
                     name.startswith('CARGO_TARGET_') and name.endswith('_RUSTFLAGS')):
                 del self.env[name]
         self.calls.unlink(missing_ok=True)
+        self.stub_toolchain()
         self.stub('cargo', '''
 flags = {name: value for name, value in os.environ.items()
-         if name in ('CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS')
+         if name in ('CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS', 'CFLAGS')
          or (name.startswith('CARGO_TARGET_') and name.endswith('_RUSTFLAGS'))}
 with open(os.environ['CALLS'], 'a') as log:
-    log.write(json.dumps(['cargo-rustflags', flags]) + '\\n')
+    log.write(json.dumps(['cargo-flags', flags]) + '\\n')
 ''')
-        run = self.run_step('build-binaries', TARGET=TARGETS[platform], **before)
+        windows = platform.startswith('windows-')
+        folders = {'HOME': '/fixture/home',
+                   'CARGO_HOME': r'C:\cargo' if windows else '/fixture/cargo',
+                   'SYSROOT': r'C:\rustup\stable' if windows else '/fixture/toolchain'}
+        run = self.run_step('build-binaries', TARGET=TARGETS[platform], **{**folders, **before})
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertEqual(self.events('cargo-rustflags'), [after] * 3)
+        seen = self.events('cargo-flags')
+        self.assertEqual(seen, seen[:1] * 3)
+        return seen[0]
 
-    def test_windows_build_adds_static_crt_for_the_selected_target(self):
-        for platform, name in WINDOWS_RUSTFLAGS.items():
-            other, = set(WINDOWS_RUSTFLAGS.values()) - {name}
+    def release_rustflags(self, platform):
+        checkout = str(self.root.resolve())
+        if not platform.startswith('windows-'):
+            return [f'--remap-path-prefix={checkout}=/broca',
+                    '--remap-path-prefix=/fixture/cargo=/cargo',
+                    '--remap-path-prefix=/fixture/toolchain=/rust']
+        drive, _, rest = checkout[1:].partition('/')
+        checkout = drive.upper() + ':\\' + rest.replace('/', '\\')
+        return [f'--remap-path-prefix={checkout}=/broca',
+                r'--remap-path-prefix=C:\cargo=/cargo',
+                r'--remap-path-prefix=C:\rustup\stable=/rust',
+                STATIC_CRT]
+
+    def test_build_adds_its_rustflags_for_the_selected_target(self):
+        for platform, name in TARGET_RUSTFLAGS.items():
+            other = TARGET_RUSTFLAGS['windows-arm64' if platform == 'windows-x64' else 'windows-x64']
             for existing in (None, '-C debuginfo=1 -C target-feature=-crt-static'):
                 with self.subTest(platform=platform, existing=existing):
                     before = {other: '--cfg other_target'}
                     if existing is not None:
                         before[name] = existing
-                    expected = f'{existing} {STATIC_CRT}' if existing else STATIC_CRT
-                    self.assert_build_rustflags(platform, before, {**before, name: expected})
+                    added = ' '.join(self.release_rustflags(platform))
+                    seen = self.build_flags(platform, before)
+                    seen.pop('CFLAGS', None)
+                    self.assertEqual(seen, {**before, name: f'{existing} {added}' if existing else added})
 
-    def test_windows_build_preserves_cargo_rustflag_precedence(self):
-        platform = 'windows-x64'
-        target_flags = {WINDOWS_RUSTFLAGS[platform]: '--cfg target_fixture'}
+    def test_build_preserves_cargo_rustflag_precedence(self):
         plain = '-C debuginfo=1 --cfg plain_fixture'
         encoded = '-Clink-arg=fixture path\x1f--cfg\x1fencoded_fixture'
-        for name, separator, value, shadowed in (
-                ('RUSTFLAGS', ' ', plain, {}),
-                ('RUSTFLAGS', ' ', '', {}),
-                ('CARGO_ENCODED_RUSTFLAGS', '\x1f', encoded, {}),
-                ('CARGO_ENCODED_RUSTFLAGS', '\x1f', encoded, {'RUSTFLAGS': plain}),
-                ('CARGO_ENCODED_RUSTFLAGS', '\x1f', '', {'RUSTFLAGS': plain})):
-            with self.subTest(name=name, value=value, shadowed=shadowed):
-                before = {**target_flags, **shadowed, name: value}
-                expected = f'{value}{separator}{STATIC_CRT}' if value else STATIC_CRT
-                self.assert_build_rustflags(platform, before, {**before, name: expected})
+        for platform in ('linux-x64', 'windows-x64'):
+            target_name = TARGET_RUSTFLAGS[platform]
+            for name, separator, value, shadowed in (
+                    ('RUSTFLAGS', ' ', plain, {}),
+                    ('RUSTFLAGS', ' ', '', {}),
+                    ('CARGO_ENCODED_RUSTFLAGS', '\x1f', encoded, {}),
+                    ('CARGO_ENCODED_RUSTFLAGS', '\x1f', encoded, {'RUSTFLAGS': plain}),
+                    ('CARGO_ENCODED_RUSTFLAGS', '\x1f', '', {'RUSTFLAGS': plain})):
+                with self.subTest(platform=platform, name=name, value=value, shadowed=shadowed):
+                    before = {target_name: '--cfg target_fixture', **shadowed, name: value}
+                    added = separator.join(self.release_rustflags(platform))
+                    seen = self.build_flags(platform, before)
+                    seen.pop('CFLAGS', None)
+                    self.assertEqual(seen, {**before, name: f'{value}{separator}{added}' if value else added})
 
-    def test_non_windows_build_leaves_rustflags_untouched(self):
-        for platform in ('linux-x64', 'linux-arm64', 'darwin-arm64'):
-            for before in ({}, {'RUSTFLAGS': '--cfg plain_fixture',
-                                'CARGO_ENCODED_RUSTFLAGS': '--cfg\x1fencoded_fixture',
-                                WINDOWS_RUSTFLAGS['windows-x64']: '--cfg windows_fixture'}):
-                with self.subTest(platform=platform, before=before):
-                    self.assert_build_rustflags(platform, before, before)
+    def test_build_renames_the_default_cargo_home_when_none_is_set(self):
+        flags = self.build_flags('linux-x64', {'CARGO_HOME': ''})[TARGET_RUSTFLAGS['linux-x64']]
+        self.assertIn('--remap-path-prefix=/fixture/home/.cargo=/cargo', flags.split())
+
+    def test_only_windows_builds_get_c_flags(self):
+        added = {'windows-x64': r'-d1trimfile:C:\cargo',
+                 'windows-arm64': r'-Xclang -fmacro-prefix-map=C:\cargo='}
+        for platform in TARGETS:
+            for existing in (None, '-DFIXTURE'):
+                with self.subTest(platform=platform, existing=existing):
+                    before = {'CFLAGS': existing} if existing else {}
+                    expected = ' '.join(filter(None, (existing, added.get(platform)))) or None
+                    self.assertEqual(self.build_flags(platform, before).get('CFLAGS'), expected)
 
     def test_glibc_floor_admits_2_28_and_refuses_2_29(self):
         executable = self.root / 'ck-broca'

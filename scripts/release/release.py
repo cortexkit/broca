@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -170,6 +171,35 @@ def check_archive(archive):
         raise ValueError(f"{archive.name} has empty files: {empty}")
 
 
+def folder_names():
+    """The build machine's folders as a program could name them, on any of the five platforms."""
+    home = Path.home()
+    cargo_home = os.environ.get("CARGO_HOME") or str(home / ".cargo")
+    # aws-lc's C code on Windows uses the short forms of `runneradmin` and `.cargo`.
+    return list(dict.fromkeys([str(Path.cwd()), cargo_home, str(home), "RUNNER~1", "CARGO~1"]))
+
+
+def check_paths(archives):
+    """Refuse a program that names a folder of this machine, which must be the one that built it."""
+
+    def flat(text):
+        # Windows ignores case and its compilers write either separator.
+        return text.lower().replace(b"\\", b"/")
+
+    found = []
+    for archive in map(Path, archives):
+        if archive.name not in ARCHIVES:
+            raise ValueError(f"not a release archive: {archive.name}")
+        program = ARCHIVES[archive.name]
+        with zipfile.ZipFile(archive) as bundle:
+            contents = flat(bundle.read(program))
+        for name in folder_names():
+            if count := contents.count(flat(name.encode())):
+                found.append(f"{program} in {archive.name} contains {name} {count} times")
+    if found:
+        raise ValueError("a program names folders of the build machine:\n  " + "\n  ".join(found))
+
+
 def check_draft_text(tag, title_path, text_path, release):
     """Refuse to publish a draft whose title or text changed since `release-text` wrote it."""
     if release.get("tag_name") != tag or release.get("draft") is not True:
@@ -276,6 +306,10 @@ def main():
         module_page(*args)
     elif command == "check-archive":
         check_archive(Path(args[0]))
+    elif command == "check-paths":
+        if not args:
+            raise ValueError("check-paths needs at least one archive")
+        check_paths(args)
     elif command == "check-assets":
         check_assets(Path(args[0]))
     elif command == "inventory":
