@@ -3218,8 +3218,8 @@ async fn reconnect_supervisor(
                         // investigating.
                         tracing::warn!(
                             target: "transport",
-                            "reconnected to subc after {} failed attempt(s)",
-                            failures
+                            failures,
+                            "reconnected to subc after failed attempts",
                         );
                         spawn_generation_tasks(&owner, runtime, read_half, write_half, write_rx);
                     } else {
@@ -4764,7 +4764,8 @@ pub fn supervised_consumer_identity() -> Option<subc_control::ConsumerIdentity> 
             // Warn, not debug: a process with a module id but no readable nonce is abnormal
             // (broca's own main refuses to start in that state), and it loses its identity.
             tracing::warn!(
-                "route opens present no consumer identity: launch nonce unavailable: {error}"
+                error = %error,
+                "route opens present no consumer identity: launch nonce unavailable",
             );
             return None;
         }

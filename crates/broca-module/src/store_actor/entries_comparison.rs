@@ -21,6 +21,7 @@ use tokio::sync::{mpsc, Notify};
 
 use super::tests::{auth_failure, request, text_step, Gated};
 use crate::actor::{SendKey, SendOutcome};
+use crate::chat_start;
 use crate::executor::{
     RunExecutor, RunKind, StoreRunEnd, StoreRunError, StoreRunJob, StoreRunMode,
 };
@@ -441,8 +442,25 @@ impl Side {
     }
 
     async fn history(&self, request: Value) -> Result<Value, crate::history::HistoryError> {
-        let request = serde_json::from_value(request).expect("a history request");
-        crate::history::read(&self.registry, &self.key, &request).await
+        use crate::history::HistoryError;
+        let request =
+            serde_json::from_value(chat_start::asked(request)).expect("a history request");
+        crate::history::read(&self.registry, &self.key, &request)
+            .await
+            .map(chat_start::value)
+            .map_err(|error| match error {
+                HistoryError::Unrepresentable { ordinal, field } => HistoryError::Unrepresentable {
+                    ordinal: chat_start::ordinal(ordinal),
+                    field,
+                },
+                other => other,
+            })
+    }
+
+    /// The requests the scripted provider was sent, in order.
+    fn sent(&self) -> Vec<broca_protocol::request::CallOptions> {
+        let calls = self.provider.calls();
+        calls.into_iter().map(chat_start::request).collect()
     }
 
     async fn compaction(
@@ -456,11 +474,11 @@ impl Side {
                 &self.key,
                 caller.map(str::to_owned),
                 method.into(),
-                serde_json::value::to_raw_value(&params).unwrap(),
+                serde_json::value::to_raw_value(&chat_start::asked(params)).unwrap(),
             )
             .await
-            .map(|reply| serde_json::from_str(reply.get()).unwrap())
-            .map_err(|refusal| serde_json::to_value(refusal).unwrap())
+            .map(|reply| chat_start::value(serde_json::from_str(reply.get()).unwrap()))
+            .map_err(|refusal| chat_start::value(serde_json::to_value(refusal).unwrap()))
     }
 
     fn holds(&self) -> bool {
@@ -555,6 +573,7 @@ fn mid_at(reply: &Value, ordinal: u64) -> String {
 /// the refusals of a position the session doesn't hold.
 async fn compare_history(store: &Side, label: &str) {
     assert!(store.holds(), "{label}: the storage");
+    super::differential::exported(&store.registry, &store.key).await;
     for request in [
         json!({}),
         json!({"limit": 1}),
@@ -728,6 +747,10 @@ fn failing_step() -> Vec<NormalizedEvent> {
 /// (present on both), the module it was dispatched to, and that it isn't indeterminate.
 #[tokio::test]
 async fn finished_runs_read_as_the_same_history() {
+    chat_start::at_each_start(finished_runs_read_as_the_same_history_at).await;
+}
+
+async fn finished_runs_read_as_the_same_history_at() {
     let store = both(
         vec![
             text_step("a1", "hello"),
@@ -774,6 +797,10 @@ async fn finished_runs_read_as_the_same_history() {
 /// A run the provider failed, and a run paused for sign-in, read alike.
 #[tokio::test]
 async fn failed_and_paused_runs_read_as_the_same_history() {
+    chat_start::at_each_start(failed_and_paused_runs_read_as_the_same_history_at).await;
+}
+
+async fn failed_and_paused_runs_read_as_the_same_history_at() {
     let store = both(
         vec![text_step("a1", "hello"), failing_step(), auth_failure()],
         false,
@@ -796,6 +823,10 @@ async fn failed_and_paused_runs_read_as_the_same_history() {
 /// cancel may or may not have taken its scripted answer, and that isn't what's compared.
 #[tokio::test]
 async fn cancelled_and_queued_runs_read_as_the_same_history() {
+    chat_start::at_each_start(cancelled_and_queued_runs_read_as_the_same_history_at).await;
+}
+
+async fn cancelled_and_queued_runs_read_as_the_same_history_at() {
     let store = both(
         vec![
             text_step("a1", "hello"),
@@ -913,9 +944,9 @@ async fn contract_sessions_in(
     deployment: impl Fn() -> broca_session_store::keys::DeploymentKey,
 ) -> Side {
     let mut steps = vec![
-        text_step("a1", "§2§ Done."),
+        text_step("a1", &chat_start::written("§2§ Done.")),
         tool_step("a2"),
-        text_step("a3", "§5§ §6§ It says file contents."),
+        text_step("a3", &chat_start::written("§5§ §6§ It says file contents.")),
     ];
     steps.extend(more);
     let store = side_in(steps, false, true, idle, deployment()).await;
@@ -1007,6 +1038,13 @@ async fn entry_mids(side: &Side) -> std::collections::BTreeMap<u64, String> {
 /// is cut, reads by ids and by part numbers, and compact detail.
 #[tokio::test]
 async fn the_compaction_route_serves_the_frozen_provider_alike() {
+    chat_start::at_each_start(|| {
+        Box::pin(the_compaction_route_serves_the_frozen_provider_alike_at())
+    })
+    .await;
+}
+
+async fn the_compaction_route_serves_the_frozen_provider_alike_at() {
     let store = contract_sessions(false).await;
     let both = |caller: Option<&'static str>, method: &'static str, params: Value| {
         let store = &store;
@@ -1251,6 +1289,13 @@ async fn session_entries_pages_as_todays_paging_of_the_whole_transcript() {
 /// transcript for each page.
 #[tokio::test]
 async fn a_byte_capped_entries_read_projects_about_what_its_page_holds() {
+    chat_start::at_each_start(|| {
+        Box::pin(a_byte_capped_entries_read_projects_about_what_its_page_holds_at())
+    })
+    .await;
+}
+
+async fn a_byte_capped_entries_read_projects_about_what_its_page_holds_at() {
     // Leave more than two batches in the transcript so the first bounded read (32 entries
     // and a newest lookup) still costs less than half the remaining history.
     const RUNS: usize = 36;
@@ -1298,8 +1343,16 @@ async fn a_byte_capped_entries_read_projects_about_what_its_page_holds() {
 /// model wrote.
 #[tokio::test]
 async fn reads_clean_replies_where_their_facts_say_their_run_cleans_them() {
+    chat_start::at_each_start(|| {
+        Box::pin(reads_clean_replies_where_their_facts_say_their_run_cleans_them_at())
+    })
+    .await;
+}
+
+async fn reads_clean_replies_where_their_facts_say_their_run_cleans_them_at() {
     use crate::serve::{ServeHandler, SessionReadRequest};
-    let raw = ["§2§ Done.", "let me look", "§5§ §6§ It says file contents."];
+    let raw =
+        ["§2§ Done.", "let me look", "§5§ §6§ It says file contents."].map(chat_start::written);
     let cleaned: Vec<String> = raw
         .iter()
         .map(|text| broca_protocol::tags::exposed_model_text(true, text).into_owned())
@@ -1610,7 +1663,7 @@ async fn every_exposure_serves_a_cleaned_reply_and_the_store_keeps_the_written_o
 
     // The next request renders the first reply with exactly one number in front. r2's first
     // step is the provider's second request.
-    let prompt = serde_json::to_value(&store.provider.calls()[1].prompt).unwrap();
+    let prompt = serde_json::to_value(&store.sent()[1].prompt).unwrap();
     let mut shown = Vec::new();
     let mut stack = vec![&prompt];
     while let Some(value) = stack.pop() {
@@ -2142,6 +2195,13 @@ async fn dump_head_import_entries() {
 /// through the compaction state the actor keeps, not a reload.
 #[tokio::test]
 async fn an_idle_apply_view_reaches_the_next_runs_first_step_as_today() {
+    chat_start::at_each_start(|| {
+        Box::pin(an_idle_apply_view_reaches_the_next_runs_first_step_as_today_at())
+    })
+    .await;
+}
+
+async fn an_idle_apply_view_reaches_the_next_runs_first_step_as_today_at() {
     use broca_core::compaction_v2::protocol::view::{Edit, EditOp, View};
     let store = contract_sessions_with(
         false,
@@ -2185,7 +2245,7 @@ async fn an_idle_apply_view_reaches_the_next_runs_first_step_as_today() {
         side.assert_completed("r3").await;
     }
     // r3's first step is the provider's fourth request.
-    let prompt = |side: &Side| serde_json::to_value(&side.provider.calls()[3].prompt).unwrap();
+    let prompt = |side: &Side| serde_json::to_value(&side.sent()[3].prompt).unwrap();
     broca_test_support::pin!("alike", prompt(&store));
     assert!(
         !prompt(&store).to_string().contains("Done."),
@@ -2221,6 +2281,13 @@ async fn an_idle_apply_view_reaches_the_next_runs_first_step_as_today() {
 /// against every entry (`check_alike_against_every_entry`).
 #[tokio::test]
 async fn a_view_applied_after_a_seal_is_answered_as_against_every_entry() {
+    chat_start::at_each_start(|| {
+        Box::pin(a_view_applied_after_a_seal_is_answered_as_against_every_entry_at())
+    })
+    .await;
+}
+
+async fn a_view_applied_after_a_seal_is_answered_as_against_every_entry_at() {
     use broca_core::compaction_v2::protocol::view::{Edit, EditOp, View};
     let store = contract_sessions_with(
         false,
@@ -2262,6 +2329,7 @@ async fn a_view_applied_after_a_seal_is_answered_as_against_every_entry() {
         .unwrap()
         .conversation
         .window_start();
+    let window_start = chat_start::ordinal(window_start);
     assert_eq!(window_start, 3, "the seal kept entries from 3 on open");
 
     let further = apply(View::seal(
@@ -2620,7 +2688,7 @@ async fn cores_creating_send_starts_a_head_in_the_new_storage_as_today() {
             .await;
     }
     // The third turn's first step is the provider's third request.
-    let prompt = |side: &Side| serde_json::to_value(&side.provider.calls()[2].prompt).unwrap();
+    let prompt = |side: &Side| serde_json::to_value(&side.sent()[2].prompt).unwrap();
     broca_test_support::pin!("the third turn's first request", prompt(&store));
     assert!(
         !prompt(&store).to_string().contains("Awake."),
@@ -2761,7 +2829,7 @@ async fn a_view_keeps_its_build_metadata_and_applier_alike(
         side.assert_completed("r3").await;
     }
     // r3's first step is the provider's fourth request.
-    let prompt = |side: &Side| serde_json::to_value(&side.provider.calls()[3].prompt).unwrap();
+    let prompt = |side: &Side| serde_json::to_value(&side.sent()[3].prompt).unwrap();
     broca_test_support::pin!("r3's first request", prompt(&store));
     let mut served = Vec::new();
     for (side, mids) in [&store].into_iter().zip(&ids) {
@@ -2879,9 +2947,9 @@ async fn a_part_tag_template_renders_the_number_the_next_request_shows_alike(
     )
     .unwrap();
     let steps = vec![
-        text_step("a1", "§2§ Done."),
+        text_step("a1", &chat_start::written("§2§ Done.")),
         tool_step("a2"),
-        text_step("a3", "§5§ §6§ It says file contents."),
+        text_step("a3", &chat_start::written("§5§ §6§ It says file contents.")),
         text_step("a4", "seen"),
     ];
     let deployment = || broca_session_store::keys::DeploymentKey::new(1, &[7; 32]).creating(cipher);
@@ -2931,7 +2999,7 @@ async fn a_part_tag_template_renders_the_number_the_next_request_shows_alike(
     }
     broca_test_support::pin!("the part's number", named[0].2);
     // t1's first step is the provider's fourth request; its input is the rendered template.
-    let prompt = |side: &Side| serde_json::to_value(&side.provider.calls()[3].prompt).unwrap();
+    let prompt = |side: &Side| serde_json::to_value(&side.sent()[3].prompt).unwrap();
     broca_test_support::pin!("t1's first request", prompt(&store));
     let input = prompt(&store)
         .as_array()
@@ -3042,6 +3110,13 @@ fn untexted() -> SubmissionRequest {
 /// template isn't rendered again against today's view.
 #[tokio::test]
 async fn a_keyed_template_sends_retry_is_answered_after_its_part_is_cut() {
+    chat_start::at_each_start(|| {
+        Box::pin(a_keyed_template_sends_retry_is_answered_after_its_part_is_cut_at())
+    })
+    .await;
+}
+
+async fn a_keyed_template_sends_retry_is_answered_after_its_part_is_cut_at() {
     use broca_core::compaction_v2::protocol::view::{Edit, EditOp, View};
     let side = pointer_session(vec![text_step("a4", "seen")]).await;
     // The first run's reply, entry 2.
@@ -3084,6 +3159,13 @@ async fn a_keyed_template_sends_retry_is_answered_after_its_part_is_cut() {
 /// history of a long session is far too long to decode on the actor for one send.
 #[tokio::test]
 async fn a_template_on_a_sealed_session_reads_no_whole_transcript() {
+    chat_start::at_each_start(|| {
+        Box::pin(a_template_on_a_sealed_session_reads_no_whole_transcript_at())
+    })
+    .await;
+}
+
+async fn a_template_on_a_sealed_session_reads_no_whole_transcript_at() {
     use broca_core::compaction_v2::protocol::view::{Edit, EditOp, View};
     let side = pointer_session(vec![text_step("a4", "sealed behind the cut")]).await;
     let mids = entry_mids(&side).await;
@@ -3122,6 +3204,7 @@ async fn a_template_on_a_sealed_session_reads_no_whole_transcript() {
         .unwrap()
         .conversation
         .window_start();
+    let window_start = chat_start::ordinal(window_start);
     assert_eq!(window_start, 3, "the seal kept entries from 3 on open");
     // r2's reply, entry 6, in the window.
     let (mid, part, number) = numbered_part(&side, 6).await;
@@ -3171,6 +3254,8 @@ mod tag_map_tests;
 
 /// `session.read {tag, call_key}` over the sessions these scenarios build.
 mod tag_read_tests;
+
+mod chat_starts;
 
 #[path = "entries_comparison/message_ids.rs"]
 mod message_ids;

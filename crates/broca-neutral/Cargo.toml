@@ -1,0 +1,28 @@
+[package]
+name = "broca-neutral"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Turns a chat's neutral messages into the session store's rows and back."
+publish = false
+
+[dependencies]
+# Programs outside this repository link this crate from Git, so nothing here may need a network,
+# an async runtime or the runner itself, and every published crate takes a version range.
+base64 = "0.22"
+broca-protocol = { path = "../broca-protocol" }
+broca-session-store = { path = "../broca-session-store" }
+cortexkit-role-compaction.workspace = true
+cortexkit-role-llm-runner.workspace = true
+imagesize = "0.14"
+serde.workspace = true
+serde_json.workspace = true
+serde_jcs.workspace = true
+sha2.workspace = true
+thiserror = "2"
+
+[dev-dependencies]
+cortexkit-role-llm-runner = { workspace = true, features = ["test-vectors"] }
+futures = { workspace = true, features = ["executor"] }

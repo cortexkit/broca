@@ -185,6 +185,19 @@ impl StoreReadRequest {
         )
     }
 
+    /// Whether a session that was left still answers it: what became of a message sent to it or
+    /// of a run in it, and who may ask. Everything else is refused, the chat's messages too.
+    pub(crate) fn answers_when_left(&self) -> bool {
+        self.is_authorization()
+            || matches!(
+                self,
+                Self::SendStatus { .. }
+                    | Self::RunStatus(_)
+                    | Self::RunStatusReply(_)
+                    | Self::RunResult(_)
+            )
+    }
+
     /// Whether broca reads it for itself: it needs durable records like a caller's read, but
     /// no subscribe cursor comes with its answer, so it doesn't seed the subscriber projection.
     pub(crate) fn is_internal(&self) -> bool {
@@ -410,6 +423,7 @@ pub(crate) fn open_error(error: ServeError) -> crate::registry::OpenError {
     match error {
         ServeError::Open(reason, Some(class)) => OpenError::Classified { reason, class },
         ServeError::Open(reason, None) => OpenError::Open(reason),
+        ServeError::SessionLeft => OpenError::SessionLeft,
         other => OpenError::Open(format!("{other:?}")),
     }
 }
@@ -643,6 +657,9 @@ async fn execute_with_actor<B: SessionBackend>(
 ///
 /// A scan of every record takes seconds in a long session, so what is cheap to ask goes first
 /// (see [`unscanned_medium`]). Only the scan can tell that the session names no such medium.
+///
+/// `None` also for a picture that only a message before the session's first one names, which an
+/// earlier part of the chat holds (see `chat_border`).
 async fn stored_media<B: SessionBackend>(
     session: &Session<B>,
     sha256: &str,

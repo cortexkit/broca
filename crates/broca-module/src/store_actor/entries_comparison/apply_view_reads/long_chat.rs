@@ -52,6 +52,13 @@ pub(super) async fn grow<B: SessionBackend>(
     long: &Long,
     applied_by: Option<&str>,
 ) {
+    write_history(session, long).await;
+    apply_cut(session, applied_by).await;
+}
+
+/// Writes `long`'s runs to `session`. Each run's start is a copy of the start of the run `session`
+/// ran last, under its own id.
+pub(super) async fn write_history<B: SessionBackend>(session: &mut Session<B>, long: &Long) {
     let frozen = session
         .operations
         .run
@@ -69,6 +76,13 @@ pub(super) async fn grow<B: SessionBackend>(
     })
     .await
     .unwrap();
+}
+
+/// Has `session` apply its first view, which cuts through its last sealed message.
+pub(super) async fn apply_cut<B: SessionBackend>(
+    session: &mut Session<B>,
+    applied_by: Option<&str>,
+) {
     let start = session.conversation.window_start();
     let view = View::seal(
         1,

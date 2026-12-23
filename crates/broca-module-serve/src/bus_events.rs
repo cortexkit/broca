@@ -224,7 +224,12 @@ fn record_queue<T>(
         };
         let recorded = record(&mut batch);
         if let Err(error) = &recorded {
-            tracing::warn!(target: "bus", %error, "could not record waiting {what}; retrying on the next pass");
+            tracing::warn!(
+                target: "bus",
+                %error,
+                queue = what,
+                "could not record waiting entries; retrying on the next pass",
+            )
         }
         if !matches!(recorded, Ok(true)) {
             let mut waiting = queue.lock().unwrap();
@@ -1064,5 +1069,38 @@ pub(crate) mod tests {
         assert!(!throttle.due("a", now + Duration::from_secs(119)));
         assert!(throttle.due("a", now + Duration::from_secs(120)));
         assert!(!throttle.due("a", now + Duration::from_secs(121)));
+    }
+
+    #[test]
+    fn record_queue_warns_with_fixed_message_and_queue_and_error_fields() {
+        let mut waiting = Waiting::default();
+        waiting.push(7u32);
+        let queue = Mutex::new(waiting);
+        let capture = broca_test_support::LogCapture::new();
+        capture.in_scope(|| {
+            let left = record_queue(&queue, "run events", |_| {
+                Err(broca_store::StoreError::BusEvent("bus write failed".into()))
+            });
+            assert_eq!(left, 1);
+        });
+        let events: Vec<_> = capture
+            .events()
+            .into_iter()
+            .filter(|event| event.target == "bus")
+            .collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].level, tracing::Level::WARN);
+        assert_eq!(
+            events[0].message(),
+            "could not record waiting entries; retrying on the next pass"
+        );
+        assert_eq!(
+            events[0].fields.get("queue").map(String::as_str),
+            Some("run events")
+        );
+        assert!(events[0]
+            .fields
+            .get("error")
+            .is_some_and(|e| e.contains("bus write failed")));
     }
 }

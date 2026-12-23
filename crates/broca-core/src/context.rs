@@ -321,7 +321,8 @@ pub struct SessionReadPage {
     /// Last durable control unit covered by the exact store-plus-WAL snapshot used for this page.
     pub head: Option<crate::Cursor>,
     pub lineage_state: SessionReadLineageState,
-    /// How many messages the whole transcript holds: one past its newest ordinal.
+    /// How many messages the session holds. A session that continues a chat starts at a later
+    /// ordinal, so this isn't one past its newest one.
     pub prompt_len: u64,
 }
 

@@ -2602,9 +2602,10 @@ fn maybe_schedule_dump_retention_sweep(dir: &Path) {
         if let Err(error) = sweep_dump_dir(&dir, caps) {
             tracing::warn!(
                 target: "transport",
-                "could not sweep BROCA_DUMP_REQUEST_DIR '{}': {error}",
-                dir.display()
-            );
+                path = %dir.display(),
+                error = %error,
+                "could not sweep BROCA_DUMP_REQUEST_DIR",
+            )
         }
     };
 
@@ -2632,9 +2633,10 @@ fn sweep_dump_dir(dir: &Path, caps: DumpRetentionCaps) -> std::io::Result<()> {
         if let Err(error) = std::fs::remove_file(&path) {
             tracing::warn!(
                 target: "transport",
-                "could not prune rendered request dump '{}': {error}",
-                path.display()
-            );
+                path = %path.display(),
+                error = %error,
+                "could not prune rendered request dump",
+            )
         }
     }
     Ok(())
@@ -2648,8 +2650,9 @@ fn collect_dump_files(dir: &Path) -> std::io::Result<Vec<DumpFileMeta>> {
             Err(error) => {
                 tracing::warn!(
                     target: "transport",
-                    "could not read an entry in BROCA_DUMP_REQUEST_DIR '{}': {error}",
-                    dir.display()
+                    path = %dir.display(),
+                    error = %error,
+                    "could not read an entry in BROCA_DUMP_REQUEST_DIR",
                 );
                 continue;
             }
@@ -2667,8 +2670,9 @@ fn collect_dump_files(dir: &Path) -> std::io::Result<Vec<DumpFileMeta>> {
             Err(error) => {
                 tracing::warn!(
                     target: "transport",
-                    "could not read dump entry type '{}': {error}",
-                    path.display()
+                    path = %path.display(),
+                    error = %error,
+                    "could not read dump entry type",
                 );
                 continue;
             }
@@ -2681,8 +2685,9 @@ fn collect_dump_files(dir: &Path) -> std::io::Result<Vec<DumpFileMeta>> {
             Err(error) => {
                 tracing::warn!(
                     target: "transport",
-                    "could not stat rendered request dump '{}': {error}",
-                    path.display()
+                    path = %path.display(),
+                    error = %error,
+                    "could not stat rendered request dump",
                 );
                 continue;
             }
@@ -2692,8 +2697,9 @@ fn collect_dump_files(dir: &Path) -> std::io::Result<Vec<DumpFileMeta>> {
             Err(error) => {
                 tracing::warn!(
                     target: "transport",
-                    "could not read rendered request dump mtime '{}': {error}",
-                    path.display()
+                    path = %path.display(),
+                    error = %error,
+                    "could not read rendered request dump mtime",
                 );
                 continue;
             }
@@ -5812,21 +5818,6 @@ fn transport_error_chain(error: &dyn std::error::Error) -> String {
         source = cause.source();
     }
     formatted
-}
-
-fn warn_private_failure(error: &ProviderError, trace: &AttemptTrace, message: &'static str) {
-    let gaps = trace.content_gaps.snapshot();
-    tracing::warn!(
-        target: "provider",
-        class = ?error.class,
-        status = error.status,
-        provider_code = error.provider_code.as_deref().filter(|code| crate::safe_provider_code(code)).unwrap_or("none"),
-        max_content_gap_ms = gaps.max_content_gap_ms,
-        first_content_ms = gaps.first_content_ms,
-        tail_gap_ms = gaps.tail_gap_ms,
-        max_gap_after_event = "private",
-        message,
-    );
 }
 
 #[cfg(test)]

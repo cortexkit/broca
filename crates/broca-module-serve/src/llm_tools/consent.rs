@@ -474,10 +474,10 @@ impl Consent {
                 tracing::warn!(
                     target: "llm_tools.consent",
                     %code,
-                    %message,
+                    error_message = %message,
                     detail = %detail.map(|d| d.to_string()).unwrap_or_default(),
                     dedup_key = %card.dedup_key,
-                    "consent module refused the approval card; the held call ends consent_unavailable"
+                    "consent module refused the approval card; the held call ends consent_unavailable",
                 );
                 // A refusal is proof that no card was filed. Transport and unreadable replies
                 // are different: they retain filing authority until the recovery feed is read.

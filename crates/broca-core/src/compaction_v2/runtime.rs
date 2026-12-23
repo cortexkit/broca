@@ -560,8 +560,8 @@ impl Runtime {
                 tracing::warn!(
                     target: "broca.compaction",
                     attempts,
-                    "compaction provider still gave no Setup answer after {} s; the run ends compaction_unavailable",
-                    UNANSWERED_SETUP_WAIT.as_secs()
+                    wait_s = UNANSWERED_SETUP_WAIT.as_secs(),
+                    "compaction provider still gave no Setup answer; the run ends compaction_unavailable",
                 );
                 return false;
             }

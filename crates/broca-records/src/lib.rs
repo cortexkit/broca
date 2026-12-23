@@ -5,6 +5,7 @@ pub mod directory_sync;
 pub mod floor;
 pub mod fs_ops;
 pub mod move_fence;
+pub mod part_names;
 pub mod record;
 pub mod recovery;
 pub mod session_storage;

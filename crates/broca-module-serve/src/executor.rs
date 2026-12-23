@@ -24,9 +24,13 @@ use broca_module_serve::{cache_routing::on_moonshot_paid_api, AuthMethod, CacheT
 
 mod account_listing;
 mod account_persona;
+mod admission_list;
+mod cache_markers;
 pub use account_listing::refresh_listing;
 use account_listing::{latest_listing, vault_login_is_missing};
 use account_persona::{persona_for_resumed_account, refreeze_persona};
+use admission_list::AdmissionList;
+use cache_markers::warn_single_call_cache_markers;
 mod continuation_refusal;
 mod move_setup;
 mod persistent_admission;
@@ -276,9 +280,12 @@ impl SecretRefresher for VaultTokenRefresher {
                 // The re-read below still runs: a newer token may already exist.
                 tracing::warn!(
                     target: "credentials",
-                    "in-run {status} report for '{}' v{rejected} failed: {error}",
-                    self.vault_id
-                );
+                    vault_id = %self.vault_id,
+                    status = status,
+                    rejected_version = rejected,
+                    error = %error,
+                    "in-run auth failure report failed",
+                )
             }
             let min_ttl_ms = Some(VAULT_MIN_TTL_MS);
             let got = self
@@ -294,10 +301,25 @@ impl SecretRefresher for VaultTokenRefresher {
                     // is not staleness and sending the same token again cannot succeed.
                     // The run pauses as it did before in-step refresh existed.
                     if token.record_version <= rejected {
-                        tracing::warn!(target: "credentials", "credential reread outcome=same_version vault_id='{}' rejected_version={rejected} served_version={} expires_at_ms={}", self.vault_id, token.record_version, token.expires_at_ms.map_or_else(|| "none".to_string(), |value| value.to_string()));
+                        tracing::warn!(
+                            target: "credentials",
+                            outcome = "same_version",
+                            vault_id = %self.vault_id,
+                            rejected_version = rejected,
+                            served_version = token.record_version,
+                            expires_at_ms = %token.expires_at_ms.map_or_else(|| "none".to_string(), |value| value.to_string()),
+                            "credential reread",
+                        );
                         return RejectedRefresh::Unavailable;
                     }
-                    tracing::warn!(target: "credentials", "credential reread outcome=refreshed vault_id='{}' old_version={rejected} new_version={}", self.vault_id, token.record_version);
+                    tracing::warn!(
+                        target: "credentials",
+                        outcome = "refreshed",
+                        vault_id = %self.vault_id,
+                        old_version = rejected,
+                        new_version = token.record_version,
+                        "credential reread",
+                    );
                     self.vault
                         .cache
                         .insert(self.vault_id.clone(), token.clone());
@@ -326,7 +348,15 @@ impl SecretRefresher for VaultTokenRefresher {
                 // stays the run's error and the run pauses for sign-in as before.
                 Err(error) => {
                     self.note_read_failure(&error, got.vault_replied);
-                    tracing::warn!(target: "credentials", "credential reread outcome=reread_failed vault_id='{}' rejected_version={rejected} error_class={:?} vault_replied={}", self.vault_id, lkg_error_class(&error), got.vault_replied);
+                    tracing::warn!(
+                        target: "credentials",
+                        outcome = "reread_failed",
+                        vault_id = %self.vault_id,
+                        rejected_version = rejected,
+                        error_class = ?lkg_error_class(&error),
+                        vault_replied = got.vault_replied,
+                        "credential reread",
+                    );
                     if matches!(error, VaultError::NeedsReauth) {
                         RejectedRefresh::NeedsReauth
                     } else {
@@ -362,7 +392,11 @@ impl SecretRefresher for VaultTokenRefresher {
                     .no_expiry_logged
                     .swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
-                    tracing::info!(target: "credentials", "held credential for '{}' has no expiry; pre-send refresh cannot fire", self.vault_id);
+                    tracing::info!(
+                        target: "credentials",
+                        vault_id = %self.vault_id,
+                        "held credential has no expiry; pre-send refresh cannot fire",
+                    )
                 }
                 return ExpiringRefresh::Unavailable;
             }
@@ -391,7 +425,14 @@ impl SecretRefresher for VaultTokenRefresher {
                     // the vault's answer above, so the check is not repeated on stale data,
                     // but there is nothing new to send.
                     if token.record_version == held {
-                        tracing::info!(target: "credentials", "credential reread outcome=same_version vault_id='{}' served_version={} expires_at_ms={}", self.vault_id, token.record_version, token.expires_at_ms.map_or_else(|| "none".to_string(), |value| value.to_string()));
+                        tracing::info!(
+                            target: "credentials",
+                            outcome = "same_version",
+                            vault_id = %self.vault_id,
+                            served_version = token.record_version,
+                            expires_at_ms = %token.expires_at_ms.map_or_else(|| "none".to_string(), |value| value.to_string()),
+                            "credential reread",
+                        );
                         return ExpiringRefresh::Unavailable;
                     }
                     self.served_version
@@ -426,10 +467,11 @@ impl SecretRefresher for VaultTokenRefresher {
                     {
                         tracing::warn!(
                             target: "credentials",
-                            "pre-send refresh of expiring token for '{}' v{held} failed; \
-                             sending with the held token: {error}",
-                            self.vault_id
-                        );
+                            vault_id = %self.vault_id,
+                            held_version = held,
+                            error = %error,
+                            "pre-send refresh of expiring token failed; sending with the held token",
+                        )
                     }
                     ExpiringRefresh::Unavailable
                 }
@@ -1661,8 +1703,8 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
                 step_id = wall.step_id,
                 offered = %offer.account,
                 limit_window = wall.limit_window,
-                "routing offered an account for continuation, and the run does not take it: \
-                 {reason}"
+                reason = %reason,
+                "routing offered an account for continuation, and the run does not take it",
             );
             Answer::Ignored
         };
@@ -1992,6 +2034,7 @@ fn unverifiable_recorded_resolution(
             .map_or("openai-compatible", |(provider, _)| provider)
             .into(),
         context_limit: None,
+        trust_id: None,
     }
 }
 
@@ -2177,61 +2220,6 @@ async fn report_rejection_after_run(
 /// The auth method for a provider with no configured default — the openai-compatible
 /// long tail (deepseek/cerebras/...) is api-key, so api-key is the safe fallback.
 const FALLBACK_METHOD: broca_module_serve::AuthMethod = broca_module_serve::AuthMethod::ApiKey;
-
-/// Report that THIS RUN pays a marker write premium it cannot itself read back.
-///
-/// Markers cost tokens to write and repay on a later request that re-sends the same prefix.
-/// A run declaring no tools makes exactly one provider call, so nothing later in THIS run
-/// can read what it wrote.
-///
-/// IT DOES NOT FOLLOW THAT THE WRITE IS WASTED, and the earlier wording of this warning said
-/// it was. Anthropic's prompt cache is server-side and keyed on the CONTENT PREFIX -- not on
-/// a session, a run, or a connection -- so a later run re-sending the same leading bytes hits
-/// the cache this run wrote, within its TTL. ALF's spec aggregator is exactly that shape: a
-/// fold header re-sent across rounds, each round a separate tool-less run, every round after
-/// the first reading the first one's write. The old text told them their intended use was
-/// impossible (2026-09-05).
-///
-/// So the honest scope is one run, and broca cannot see past it: whether a later request
-/// re-sends this prefix is the caller's plan, not a fact available here. Report the premium,
-/// name the condition that repays it, and let the caller decide.
-///
-/// This only reports. The cache shape is the caller's decision, and refusing the request
-/// here would trade a rare, recoverable waste for a permanent ambiguity about who decides
-/// it on a path where byte-stability matters. Hint policies are exempt -- they carry a
-/// cache key rather than paid breakpoints, so a single-step run costs nothing extra.
-fn single_call_cache_marker_warning(
-    policy: &Option<broca_provider::wire::CachePolicy>,
-    tools: &[broca_protocol::request::Tool],
-) -> Option<String> {
-    let policy = policy.as_ref()?;
-    if !tools.is_empty() {
-        return None;
-    }
-    let broca_provider::wire::CacheClass::Markers { ttl, omit_ttl, .. } = &policy.class else {
-        return None;
-    };
-    // Only the no-request Anthropic default sets `omit_ttl`. That policy is broca's own
-    // choice, applied to every such send, so a warning addressed to a caller about markers
-    // they "requested" would be both wrong and on nearly every tool-less send.
-    if *omit_ttl {
-        return None;
-    }
-    Some(format!(
-        "cache markers requested on a run with no tools (ttl={ttl:?}); this run makes \
-             one provider call, so it pays the write premium without reading it back -- expected \
-             if a later request re-sends the same prefix within the ttl, wasted if not"
-    ))
-}
-
-fn warn_single_call_cache_markers(
-    policy: &Option<broca_provider::wire::CachePolicy>,
-    tools: &[broca_protocol::request::Tool],
-) {
-    if let Some(message) = single_call_cache_marker_warning(policy, tools) {
-        tracing::warn!(target: "cache", "{message}");
-    }
-}
 
 struct EpisodeAccountPreference<'a> {
     pin: (Option<AuthMethod>, Option<&'a str>),
@@ -2444,6 +2432,10 @@ impl LiveLoopExecutor {
     ) -> Result<EpisodeAdmission, RunError> {
         use broca_session_loop::restart_timing::RestartTiming;
 
+        // The admission has waited its turn in the queue by now. A fresh one reads the list for
+        // its provider before its first wait, and that read pins the list for all that follow.
+        // A resume takes its settings from its record, or through `for_run` from its own list.
+        let model_list = AdmissionList::default();
         // The run's model id is `<provider>/<model>` from the wire request. A base_url
         // override for the mock endpoint (`BROCA_PROVIDER_BASE_URL`) sends the model
         // verbatim as OpenAI-compatible.
@@ -2461,8 +2453,11 @@ impl LiveLoopExecutor {
         // facts, wire family and quirks come from that row, under the provider the caller
         // named. A resume keeps what its run froze and never resolves it again.
         let served_provider = if fresh_episode {
-            self.served_provider_for(job.req.model.provider_module_id.as_str(), None)
-                .await?
+            self.served_provider_for(
+                job.req.model.provider_module_id.as_str(),
+                model_list.read().ok(),
+            )
+            .await?
         } else {
             prior_run
                 .as_ref()
@@ -2494,6 +2489,7 @@ impl LiveLoopExecutor {
                 &job.req.model.provider_module_id,
                 &job.req.model.model_id,
                 caller_method,
+                &model_list,
             )
             .map_err(RunError::Config)?
         } else {
@@ -2559,7 +2555,7 @@ impl LiveLoopExecutor {
             (Some(offer), _) => Ok(offer.clone()),
             // A recheck whose pause saved its request asks exactly that request again.
             (None, Some(saved)) => {
-                Box::pin(self.replay_saved(job.req, saved, job.spend_budget)).await
+                Box::pin(self.replay_saved(job.req, saved, job.spend_budget, &model_list)).await
             }
             (None, None) => {
                 // A fresh run applies the queued send's level. A readmission asks for the
@@ -2594,6 +2590,7 @@ impl LiveLoopExecutor {
                                 .flatten()
                                 .map(|selection| selection.credential_id.as_str()),
                         },
+                        &model_list,
                         (job.conversation_key.as_deref(), inherited_key),
                         broca_module_serve::account_routing::account_hold_cap(
                             self.max_same_account_wait,
@@ -2694,7 +2691,12 @@ impl LiveLoopExecutor {
         // The level routing approved for a saved admission must be reproducible before any
         // credential is read; otherwise the run keeps waiting on its spending pause.
         let mut saved_render = match job.saved_admission.map(|saved| {
-            saved_admission::approved_render(saved, &account_choice, prior_run.as_ref())
+            saved_admission::approved_render(
+                saved,
+                &account_choice,
+                prior_run.as_ref(),
+                &model_list,
+            )
         }) {
             Some(Err(error)) => {
                 tracing::warn!(target: "accounts", run_id = %job.req.run_id.0, %error,
@@ -2876,6 +2878,7 @@ impl LiveLoopExecutor {
                 job.req,
                 catalog_provider,
                 prior_run.as_ref(),
+                &model_list,
             ),
         };
         let cache_policy = match cache_policy {
@@ -2972,6 +2975,7 @@ impl LiveLoopExecutor {
             None
         };
         let resolve_options = broca_catalog::live::ResolveOptions {
+            catalog: model_list.read().ok(),
             quota_observer: broca_module_serve::usage_observe::observer(
                 job.req.model.provider_module_id.as_str(),
                 resolution.method.map(|method| method.as_token()),
@@ -3149,6 +3153,7 @@ impl LiveLoopExecutor {
                 && family_override == Some(WireFamilyId::OpenAiResponsesChatgpt);
             let tier = selected_service_tier::admission(
                 (fresh_episode && render.recorded_config.is_none()).then_some(job.req),
+                &model_list,
                 catalog_provider,
                 self.provider_base_url.as_deref(),
                 &resolution,
@@ -3226,17 +3231,19 @@ impl LiveLoopExecutor {
 
         let routing_admission = match refused_at_spend_limit {
             Some(refused) => {
-                let (render, model) = match prior_run.as_ref().filter(|_| !fresh_episode) {
+                let (render, model, list) = match prior_run.as_ref().filter(|_| !fresh_episode) {
                     Some(prior) => (
                         prior.config.frozen_render_config.clone(),
                         prior.config.model.model_id.as_str(),
+                        model_list.for_run(&prior.config),
                     ),
                     None => (
                         resolved.provider.render_config_blob(),
                         job.req.model.model_id.as_str(),
+                        model_list.read().ok(),
                     ),
                 };
-                Some(refused.record(&job.req.run_id.0, &render, catalog_provider, model)?)
+                Some(refused.record(&job.req.run_id.0, &render, list, catalog_provider, model)?)
             }
             None => None,
         };
@@ -3492,9 +3499,18 @@ impl LiveLoopExecutor {
             .cancel
             .as_ref()
             .is_some_and(tokio_util::sync::CancellationToken::is_cancelled);
-        if matches!(mode, StoreRunMode::Seal(_)) || cancelled_resume {
-            // Neither sealing nor cancelling a parked run needs a model call. In particular
-            // cancellation must work even when sign-in or provider access is unavailable.
+        let frozen_end_flush = mode == StoreRunMode::Resume
+            && writer.operations().harness_freeze.is_some()
+            && writer.operations().run.as_ref().is_some_and(|run| {
+                run.paused.is_none()
+                    && matches!(
+                        run.resolution(),
+                        broca_session_store::fold::operations::Resolution::Idle(_)
+                    )
+            });
+        if matches!(mode, StoreRunMode::Seal(_)) || cancelled_resume || frozen_end_flush {
+            // These paths only settle durable state. An end already decided before a freeze
+            // must not require fresh account admission, which could pause it for sign-in.
             let provider = broca_core::provider::StubProvider::new(Vec::new());
             let seams = store_seams(
                 &provider,
@@ -3769,6 +3785,9 @@ impl LiveLoopExecutor {
             }
         }
         control.routed_limits = routed_limits;
+        // Which list the settings came from, never a permission to use it: a list can be
+        // withdrawn or replaced between here and the run's first request.
+        control.trust_id = resolved.trust_id.clone();
         req.context_management = Some(episode_context_management);
         let sent = Arc::new(std::sync::Mutex::new(SentCredentials::default()));
         sent.lock()
@@ -3883,55 +3902,13 @@ impl LiveLoopExecutor {
         })
     }
 
-    /// The catalog provider whose rows a fresh run on `provider` borrows: `None` when the
-    /// catalog carries `provider` itself, when no vault lists credentials, or on the mock
-    /// endpoint (`BROCA_PROVIDER_BASE_URL`), which serves every provider as named. Else the
-    /// one catalog provider its active vault credentials serve. Refused when they name none
-    /// or several, and as transient while the vault listing hasn't loaded.
-    async fn served_provider_for(
-        &self,
-        provider: &str,
-        catalog: Option<&broca_catalog::CatalogSnapshot>,
-    ) -> Result<Option<String>, RunError> {
-        use broca_module_serve::auth_routing::{catalog_provider, CatalogProvider};
-        let Some(vault) = &self.vault else {
-            return Ok(None);
-        };
-        if self.provider_base_url.is_some() {
-            return Ok(None);
-        }
-        // With no catalog loaded nothing can be resolved: leave the provider as named, so
-        // the provider resolution below refuses the run with the catalog's own error, in the
-        // order admission has always refused it.
-        let current;
-        let catalog = match catalog {
-            Some(catalog) => catalog,
-            None => {
-                let Ok(snapshot) = broca_catalog::catalog() else {
-                    return Ok(None);
-                };
-                current = snapshot;
-                &current
-            }
-        };
-        if catalog.serves_provider(provider) {
-            return Ok(None);
-        }
-        let listing = latest_listing(Arc::clone(vault))
-            .await
-            .ok_or(RunError::CredentialsUnavailable)?;
-        match catalog_provider(&listing, provider, |id| catalog.serves_provider(id)) {
-            CatalogProvider::Own => Ok(None),
-            CatalogProvider::Borrowed(served) => Ok(Some(served)),
-            CatalogProvider::Unresolved(why) => Err(RunError::Config(why.describe(provider))),
-        }
-    }
-
+    #[allow(clippy::too_many_arguments)]
     async fn choose_account_for_episode(
         &self,
         req: &broca_core::RunRequest,
         fresh_episode: bool,
         preference: EpisodeAccountPreference<'_>,
+        model_list: &AdmissionList,
         conversation: (Option<&str>, Option<&str>),
         hold_cap: broca_module_serve::account_routing::AccountHoldCap,
         service_tier: Option<&str>,
@@ -3964,12 +3941,9 @@ impl LiveLoopExecutor {
             tokio::time::Instant::now() + broca_module_serve::account_routing::ADMISSION_BUDGET;
         // With no catalog loaded no provider is a catalog provider, so a key listing no
         // provider ids belongs to none: it is left out rather than offered on a guess.
-        let catalog = broca_catalog::catalog().ok();
-        let catalog_serves = move |id: &str| {
-            catalog
-                .as_ref()
-                .is_some_and(|catalog| catalog.serves_provider(id))
-        };
+        let catalog = model_list.read().ok();
+        let catalog_serves =
+            move |id: &str| catalog.is_some_and(|catalog| catalog.serves_provider(id));
         let routing = routing.for_session(&self.plane, &req.session, req.scope.as_ref());
         let mut refused = None;
         let chosen = broca_module_serve::account_routing::choose_account_keeping_refused(
@@ -4082,6 +4056,7 @@ impl LiveLoopExecutor {
         req: &broca_core::RunRequest,
         provider: &str,
         prior_run: Option<&PriorRunView>,
+        model_list: &AdmissionList,
     ) -> Result<Option<CachePolicy>, String> {
         // The `BROCA_PROVIDER_BASE_URL` mock endpoint is opaque, so it gets no provider default:
         // only a lifetime the caller asked for, as it gets only a cache key the caller named.
@@ -4090,16 +4065,15 @@ impl LiveLoopExecutor {
             if opaque && req.cache.as_ref().and_then(|cache| cache.ttl).is_none() {
                 None
             } else if fresh_episode {
-                let family_for_cache = family_override.or_else(|| {
-                    broca_catalog::catalog().ok().and_then(|catalog| {
-                        catalog.wire_family(provider, req.model.model_id.as_str())
-                    })
-                });
+                let model = req.model.model_id.as_str();
+                let list = model_list.read().ok();
+                let family_for_cache =
+                    family_override.or_else(|| list?.wire_family(provider, model));
                 family_for_cache.and_then(|family| {
                     let policy = broca_module_serve::resolve_cache_policy(
                         family,
                         provider,
-                        on_moonshot_paid_api(family_override, provider, &req.model),
+                        on_moonshot_paid_api(list, family_override, provider, model),
                         req.cache.as_ref(),
                         &self.cache_table,
                         &req.session,

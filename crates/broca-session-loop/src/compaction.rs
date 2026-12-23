@@ -514,7 +514,7 @@ pub async fn transcript<W: Writer>(writer: &W, ctx: &Ctx) -> Result<Transcript, 
         })
         .map_err(LoopError::Parts)?;
     let window_start = conversation.window_start();
-    if window_start <= 1 {
+    if window_start <= conversation.first_ordinal() {
         ctx.window
             .set_sealed(None, Vec::new(), Vec::new(), Vec::new());
     } else {

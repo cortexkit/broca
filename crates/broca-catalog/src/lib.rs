@@ -32,7 +32,8 @@ pub(crate) use runtime::test_catalog_lock;
 pub use runtime::{
     catalog, global_catalog_cache, install_global_catalog_cache, CatalogCache, CatalogHealth,
     CatalogRefreshError, CatalogSnapshot, CatalogSource, CatalogUnavailable,
-    FusiformCatalogResponse, ModelBatchRow, PackedCatalogResponse, FUSIFORM_FACT_PREFIXES,
+    FusiformCatalogResponse, InstallStep, ModelBatchRow, PackedCatalogResponse,
+    FUSIFORM_FACT_PREFIXES,
 };
 
 use std::collections::BTreeMap;

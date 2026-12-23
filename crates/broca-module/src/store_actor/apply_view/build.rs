@@ -138,7 +138,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         {
             return false;
         }
-        if before - cached.as_ref().map_or(1, |cached| cached.before) <= SUMMARIZED_INLINE {
+        if before
+            - cached
+                .as_ref()
+                .map_or(self.session.first_ordinal(), |cached| cached.before)
+            <= SUMMARIZED_INLINE
+        {
             return false;
         }
         // Only the check of a cut uses the summary. A view that can't be read is refused below.
@@ -156,6 +161,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             window: self.session.conversation.window_start(),
             overlay,
         };
+        let first_ordinal = self.session.first_ordinal();
         let address = self.session.address().clone();
         let summaries = Arc::clone(&self.sealed_view_summaries);
         let stop = Arc::new(AtomicBool::new(false));
@@ -175,7 +181,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             Some(files) => sealed.kept(files, &address, &history, before).await,
                             None => None,
                         };
-                        kept.unwrap_or_else(|| SealedSummary::new(history))
+                        kept.unwrap_or_else(|| SealedSummary::new(history, first_ordinal))
                     }
                 };
                 #[cfg(test)]

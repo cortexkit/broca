@@ -24,7 +24,7 @@ fn overlay(through: u64) -> EnrollmentOverlay {
             notice: None,
         })
         .collect();
-    EnrollmentOverlay::new(Arc::new(EnrolledEntries { entries })).unwrap()
+    EnrollmentOverlay::new(Arc::new(EnrolledEntries { entries }), 1).unwrap()
 }
 
 /// The history of a session that enrolled.
@@ -76,7 +76,7 @@ impl Chat {
 
     /// The summary of the messages before ordinal `before`, continuing `from`.
     async fn summary(&self, from: Option<SealedSummary>, before: u64) -> SealedSummary {
-        let from = from.unwrap_or_else(|| SealedSummary::new(self.history.clone()));
+        let from = from.unwrap_or_else(|| SealedSummary::new(self.history.clone(), 1));
         self.sealed()
             .summarize(from, before, &Default::default())
             .await

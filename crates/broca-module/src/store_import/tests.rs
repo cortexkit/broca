@@ -365,6 +365,8 @@ fn seeded(history: HeadHistory, floor: Option<u64>) -> Result<Seed, ImportRefusa
             now_ms: 5,
             prefix: "gfeed",
             first_seq: 10,
+            first_ordinal: 1,
+            tag_before: 0,
         },
     )
 }
@@ -411,6 +413,8 @@ fn an_imports_retention_gives_the_session_a_deadline() {
                 now_ms: 5_000,
                 prefix: "gfeed",
                 first_seq: 10,
+                first_ordinal: 1,
+                tag_before: 0,
             },
         )
         .unwrap();
@@ -1081,6 +1085,7 @@ async fn told<B: broca_session_store::backend::SessionBackend>(
     let key = broca_protocol::BindIdentity::new("/synthetic", "broca", "imported");
     let mut request = crate::serve::SessionReadRequest::new(key, Some(1), None);
     request.include_display_facts = true;
+    crate::store_export::tests::check(session, parts).await;
     let page = crate::store_read::serve_view(session, parts, &request)
         .await
         .unwrap();

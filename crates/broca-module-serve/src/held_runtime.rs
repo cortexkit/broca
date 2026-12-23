@@ -11,7 +11,7 @@
 //! - **The intake** ([`LateResultsIntake`]): one puller per provider module, pulling under
 //!   broca's own principal on one unscoped route (the custodian is the carrier, contract §7),
 //!   deduplicating on `(provider, custodian, call_key, event_id)`, and acking only through a
-//!   cursor the provider returned, after the delivered terminal is synced.
+//!   cursor the provider returned, after a delivered terminal or frozen result is synced.
 //! - **Boot recovery** ([`HeldRuntime::recover`]): every session with a registration is opened
 //!   so its open-time recovery runs, then a puller starts for every module that still needs its
 //!   feed. A missing or unreadable intake database is rebuilt from WALs and session-store sessions, off the
@@ -34,7 +34,9 @@ use std::{
     time::Duration,
 };
 
-use broca_module::held_slots::{EntryMapper, HeldRunResumer, HeldSlots, SlotDelivery};
+use broca_module::held_slots::{
+    EntryMapper, HeldIntake, HeldIntakeDecision, HeldRunResumer, HeldSlots, SlotDelivery,
+};
 use broca_module::held_withdrawals::{HeldWithdrawals, WithdrawTransport};
 use broca_module::late_results_puller::{
     rebuild_store_from_sessions_with_progress, FeedError, FeedReply, HeldDelivery, LateResultsFeed,
@@ -324,7 +326,12 @@ impl HeldRuntime {
                 let module = module.to_owned();
                 tokio::spawn(async move {
                     if let Err(error) = intake.ensure_puller(&module).await {
-                        tracing::warn!(target: "late_results", module, "late-results puller did not start: {error}");
+                        tracing::warn!(
+                            target: "late_results",
+                            module,
+                            error = %error,
+                            "late-results puller did not start",
+                        )
                     }
                 });
             }
@@ -436,7 +443,8 @@ impl HeldRuntime {
                     ),
                     Err(error) => tracing::warn!(
                         target: "late_results",
-                        "late-results rebuild failed; entries stay blocked: {error}"
+                        error = %error,
+                        "late-results rebuild failed; entries stay blocked",
                     ),
                 }
                 tokio::select! {
@@ -450,7 +458,11 @@ impl HeldRuntime {
         let (calls, modules) = match self.store.recovery_snapshot() {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                tracing::warn!(target: "late_results", "late-results recovery could not read registrations/feeds: {error}");
+                tracing::warn!(
+                    target: "late_results",
+                    error = %error,
+                    "late-results recovery could not read registrations/feeds",
+                );
                 return;
             }
         };
@@ -469,7 +481,12 @@ impl HeldRuntime {
             .into_iter()
             .partition(|(_, error)| broca_module::store_open::is_key_unavailable(error));
         for (session, error) in &failed {
-            tracing::warn!(target: "late_results", session = %session.session, "late-results recovery could not open a registered session: {error}");
+            tracing::warn!(
+                target: "late_results",
+                session = %session.session,
+                error = %error,
+                "late-results recovery could not open a registered session",
+            )
         }
         if opened > 0 || !failed.is_empty() || !after_key.is_empty() {
             tracing::info!(
@@ -497,7 +514,11 @@ impl HeldRuntime {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    tracing::warn!(target: "late_results", "late-results registration sweep failed: {error}")
+                    tracing::warn!(
+                        target: "late_results",
+                        error = %error,
+                        "late-results registration sweep failed",
+                    )
                 }
             }
         }
@@ -513,7 +534,12 @@ impl HeldRuntime {
                 return;
             }
             if let Err(error) = self.intake.ensure_puller(&module).await {
-                tracing::warn!(target: "late_results", module, "late-results puller did not start: {error}");
+                tracing::warn!(
+                    target: "late_results",
+                    module,
+                    error = %error,
+                    "late-results puller did not start",
+                )
             }
         }
         // Withdrawal retries and old watching rows must never stand between a paused worker
@@ -521,7 +547,11 @@ impl HeldRuntime {
         let withdrawals = self.withdrawals.clone();
         tokio::spawn(async move {
             if let Err(error) = withdrawals.recover().await {
-                tracing::warn!(target: "late_results", "provider-held withdrawal recovery failed: {error}");
+                tracing::warn!(
+                    target: "late_results",
+                    error = %error,
+                    "provider-held withdrawal recovery failed",
+                )
             }
         });
     }
@@ -553,8 +583,9 @@ fn open_or_recreate_with_probe(
             ));
             tracing::warn!(
                 target: "late_results",
-                "late-results store unreadable ({error}); keeping it as {} and rebuilding",
-                aside.display()
+                error = %error,
+                path = %aside.display(),
+                "late-results store unreadable; moving it aside and rebuilding",
             );
             std::fs::rename(path, &aside).map_err(|error| error.to_string())?;
             Ok((LateResultsStore::open(path)?, true))
@@ -587,6 +618,14 @@ impl HeldRunResumer for LateBoundResumer {
             Some(registry) => registry.resume_held_run(session).await,
             None => Err("the session registry is not running yet".into()),
         }
+    }
+
+    async fn accept_late_result(&self, entry: HeldIntake) -> Result<HeldIntakeDecision, String> {
+        let registry = self
+            .0
+            .get()
+            .ok_or("the session registry is not running yet")?;
+        registry.accept_late_result(entry).await
     }
 
     /// Sent as the provider's own notice would be, inside broca: it rides the next tool result
@@ -681,6 +720,7 @@ fn notice_retryable(error: &broca_module::ServeError) -> bool {
             | ServeError::ModuleStopping(_)
             | ServeError::SessionHeld(_)
             | ServeError::SessionMoving { .. }
+            | ServeError::HarnessFrozen
             | ServeError::CredentialsUnavailable
     )
 }
@@ -737,6 +777,14 @@ mod tests {
             );
             assert_eq!(send.request.scope, broca_protocol::SendScope::Internal);
         }
+    }
+
+    /// A notice refused for good retires its call, so its result would be lost. A chat frozen for
+    /// a move refuses only for as long as the freeze lasts.
+    #[test]
+    fn a_notice_refused_by_a_freeze_is_sent_again() {
+        assert!(notice_retryable(&broca_module::ServeError::HarnessFrozen));
+        assert!(!notice_retryable(&broca_module::ServeError::UnknownSession));
     }
 
     #[test]

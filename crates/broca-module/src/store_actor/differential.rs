@@ -248,6 +248,7 @@ async fn display_reads(
     session: &Session<&'static MemoryBackend>,
     parts: &broca_session_loop::parts::SharedParts,
 ) {
+    crate::store_export::tests::check(session, parts).await;
     let key = BindIdentity::new("/project", "store-actor", "s1");
     for opted in OPTED {
         for page in PAGES {
@@ -263,9 +264,24 @@ async fn display_reads(
     }
 }
 
+/// Exports the stored session `key` as a module that hasn't opened it reads it, and checks the
+/// messages against its reads.
+pub(super) async fn exported(
+    registry: &crate::registry::LineageRegistry,
+    key: &BindIdentity,
+) -> Option<Vec<broca_neutral::NeutralMessage>> {
+    let runtime = registry.store_runtime().unwrap();
+    let view = runtime.current_view(key).await.unwrap()?;
+    let class = runtime.class_of(key).unwrap()?;
+    let session: &Session<_> = &view;
+    let parts = runtime.parts_for(class, session.head().cipher());
+    crate::store_export::tests::check(session, parts).await
+}
+
 /// The same reads through a module's registry, each pinned as [`comparable_read`] leaves it.
 async fn opted_reads(store: &Module, label: &str) {
     use crate::serve::ServeHandler;
+    exported(&store.registry, &store.key).await;
     for opted in OPTED {
         for page in PAGES {
             let reply = store

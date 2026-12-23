@@ -796,7 +796,8 @@ async fn obsolete_media_does_not_refuse_boot() {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let note = "broca.jsonc in an older shape: removed media:";
+        let fixed_message = "broca.jsonc in an older shape";
+        let note = "removed media:";
         let read_logs = || {
             std::fs::read_dir(&logs)
                 .map(|entries| {
@@ -807,7 +808,8 @@ async fn obsolete_media_does_not_refuse_boot() {
                 .unwrap_or_default()
         };
         broca_test_support::wait_until("broca to read its settings", || async {
-            if read_logs().contains(note) {
+            let text = read_logs();
+            if text.contains(fixed_message) && text.contains(note) {
                 Ok(())
             } else {
                 Err(std::fs::read_to_string(&stderr).unwrap_or_default())
@@ -818,6 +820,7 @@ async fn obsolete_media_does_not_refuse_boot() {
         let error = std::fs::read_to_string(&stderr).unwrap_or_default();
         assert!(!error.contains("parse media"), "{error}");
         let log_text = read_logs();
+        assert_eq!(log_text.matches(fixed_message).count(), 1, "{log_text}");
         assert_eq!(log_text.matches(note).count(), 1, "{log_text}");
     }
     daemon.abort();

@@ -304,10 +304,10 @@ pub(super) fn maybe_dump_rendered_request(body: &Bytes, opts: &CallOptions, step
     };
     DUMP_WARNING.call_once(|| {
         tracing::warn!(
-            target: "transport",
-            "WARNING: BROCA_DUMP_REQUEST_DIR '{}' receives unredacted request bodies containing prompts and tool arguments",
-            dir.display()
-        );
+    target: "transport",
+    path = %dir.display(),
+    "WARNING: BROCA_DUMP_REQUEST_DIR receives unredacted request bodies containing prompts and tool arguments",
+)
     });
     let dir = dir.to_path_buf();
     let fallback_run_id = now_millis().to_string();
@@ -318,16 +318,18 @@ pub(super) fn maybe_dump_rendered_request(body: &Bytes, opts: &CallOptions, step
         if let Err(error) = create_dump_dir(&dir) {
             tracing::warn!(
                 target: "transport",
-                "could not create BROCA_DUMP_REQUEST_DIR '{}': {error}",
-                dir.display()
+                path = %dir.display(),
+                error = %error,
+                "could not create BROCA_DUMP_REQUEST_DIR",
             );
             return;
         }
         if let Err(error) = write_dump_file(&path, &body) {
             tracing::warn!(
                 target: "transport",
-                "could not write rendered request dump '{}': {error}",
-                path.display()
+                path = %path.display(),
+                error = %error,
+                "could not write rendered request dump",
             );
             return;
         }

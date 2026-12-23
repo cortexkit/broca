@@ -1,5 +1,6 @@
 use super::{
-    family_for_method, AuthMethod, AuthMode, LiveLoopExecutor, WireFamilyId, FALLBACK_METHOD,
+    family_for_method, AdmissionList, AuthMethod, AuthMode, LiveLoopExecutor, WireFamilyId,
+    FALLBACK_METHOD,
 };
 use broca_catalog::live::{self, EpisodeRenderConfig, ResolveOptions};
 use broca_core::{compaction_provider::notice::HistoryEditCost, compaction_v2::host};
@@ -15,7 +16,7 @@ impl LiveLoopExecutor {
         provider: &str,
         model: &str,
     ) -> Result<Option<AuthMethod>, String> {
-        let method = self.model_auth_method(provider, model, None)?;
+        let method = self.model_auth_method(provider, model, None, &AdmissionList::default())?;
         Ok(self
             .vault
             .as_ref()

@@ -2,8 +2,8 @@ include!("abandoned_call_tests.rs");
 use super::*;
 use broca_protocol::{PauseReason, RunFinishReason};
 use broca_session_store::record::{
-    BatchEnd, BatchStart, CallOutcome, CancelPoint, CancelRequest, Pause, Record, RunEnd, RunStart,
-    ToolHeld, ToolIntent, ToolOutcome,
+    BatchEnd, BatchStart, CallOutcome, CancelPoint, CancelRequest, HarnessFrozen, HarnessThawed,
+    Pause, Record, RunEnd, RunStart, ToolHeld, ToolIntent, ToolOutcome,
 };
 use broca_session_store::session::Session;
 use cortexkit_role_tool_provider::late_results::kinds;
@@ -1078,6 +1078,123 @@ async fn a_cancel_in_the_dispatching_run_settles_its_held_answer_without_deliver
     rig.intake.tick("tools").await.unwrap();
     assert!(rig.delivery.delivered.lock().unwrap().is_empty());
     assert_eq!(rig.feed.acks(), vec![cursor(1)]);
+}
+
+/// In a chat frozen for a move, a durable cancel request is not the held call's end: the feed
+/// waits until the end is written or the chat is thawed.
+#[tokio::test]
+async fn cancel_now_in_a_frozen_chat_pins_the_held_answer_until_the_thaw() {
+    let call_key = "lineage:4";
+    let bind = session("frozen-cancel");
+    let mut records = held_records(call_key, "tools");
+    records.push(Record::HarnessFrozen(HarnessFrozen {
+        move_id: "move-one".into(),
+        request_key: "freeze-one".into(),
+    }));
+    records.push(Record::CancelRequest(CancelRequest {
+        run_id: "run".into(),
+        at: CancelPoint::Now,
+    }));
+    let rig = Rig::new(
+        "frozen-cancel",
+        None,
+        vec![registration(call_key, "tools", &bind)],
+    )
+    .await;
+    rig.seed(&bind, &records).await;
+    let _puller = rig.puller("tools");
+    rig.feed.replies(vec![reply(
+        vec![entry(kinds::RESULT, call_key, "ev-1")],
+        1,
+        false,
+    )]);
+    rig.intake.tick("tools").await.unwrap();
+    assert!(rig.delivery.delivered.lock().unwrap().is_empty());
+    assert!(rig.feed.acks().is_empty());
+    assert_eq!(
+        rig.store
+            .receipt(&entry(kinds::RESULT, call_key, "ev-1").intake_key("tools"))
+            .unwrap(),
+        None
+    );
+
+    let thaw = Record::HarnessThawed(HarnessThawed {
+        move_id: "move-one".into(),
+        request_key: "abort-one".into(),
+    });
+    rig.seed(&bind, &[thaw]).await;
+    rig.feed.replies(vec![reply(
+        vec![entry(kinds::RESULT, call_key, "ev-1")],
+        1,
+        false,
+    )]);
+    rig.intake.tick("tools").await.unwrap();
+    assert!(rig.delivery.delivered.lock().unwrap().is_empty());
+    assert_eq!(rig.feed.acks(), vec![cursor(1)]);
+}
+
+/// The chat went on in another session, so an answer for a call of this one is acknowledged and
+/// dropped, and its registration goes. An answer that arrives just before is still delivered.
+#[tokio::test]
+async fn an_answer_for_a_session_that_was_left_is_acked_and_dropped() {
+    use broca_records::move_fence::left::{write_left, Left, LeftSession};
+    use broca_session_store::backend::SessionAddr;
+    let call_key = "lineage:4";
+    let bind = session("left");
+    let rig = Rig::new(
+        "left",
+        Some((call_key, "tools", bind.clone())),
+        vec![registration(call_key, "tools", &bind)],
+    )
+    .await;
+    let _puller = rig.puller("tools");
+    *rig.delivery.refuse.lock().unwrap() = Some("the session is being left".into());
+    let answer = || reply(vec![entry(kinds::RESULT, call_key, "ev-1")], 1, false);
+    rig.feed.replies(vec![answer()]);
+    let _ = rig.intake.tick("tools").await;
+    assert!(rig.feed.acks().is_empty(), "the session still waits for it");
+
+    let addr = SessionAddr(broca_core::session_addr(&bind));
+    let incarnation = rig.runtime.stored_incarnation(&addr).unwrap().unwrap();
+    let before = rig.records(&bind).await;
+    write_left(
+        &rig.root,
+        &addr.0,
+        &Left::new(
+            LeftSession {
+                project_root: bind.project_root.display().to_string(),
+                harness: bind.harness.clone(),
+                session: bind.session.clone(),
+            },
+            "move-one",
+            "leave-one",
+            1,
+            incarnation,
+            true,
+        ),
+    )
+    .unwrap();
+    *rig.delivery.refuse.lock().unwrap() = None;
+    rig.feed.replies(vec![answer()]);
+    rig.intake.tick("tools").await.unwrap();
+    assert!(rig.delivery.delivered.lock().unwrap().is_empty());
+    assert_eq!(rig.feed.acks(), vec![cursor(1)]);
+    assert_eq!(rig.records(&bind).await, before);
+    rig.intake.sweep_registrations().await.unwrap();
+    assert!(rig.store.registration_rows().unwrap().is_empty());
+    // Nor does a store rebuilt from the sessions wait for the call again.
+    let rebuilt = LateResultsStore::open(&rig.root.join("rebuilt.db")).unwrap();
+    let mut report = RebuildReport::default();
+    rebuild_store_from_sessions_with_progress(
+        &rebuilt,
+        &rig.root,
+        Some(&rig.runtime),
+        &mut report,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!((report.sessions, report.registered), (1, 0));
 }
 
 #[tokio::test]
@@ -2766,6 +2883,24 @@ struct LosesFirstResume {
 
 #[async_trait]
 impl crate::held_slots::HeldRunResumer for LosesFirstResume {
+    async fn accept_late_result(
+        &self,
+        entry: crate::held_slots::HeldIntake,
+    ) -> Result<crate::held_slots::HeldIntakeDecision, String> {
+        let terminal = entry.slots.deposit_entry(
+            &entry.registration,
+            &entry.tool_call_id,
+            ("run", "b"),
+            entry.event_id,
+            entry.result.expect("the fake provider maps this entry"),
+        )?;
+        self.resume_for_late_result(&entry.registration.bind)
+            .await?;
+        Ok(crate::held_slots::HeldIntakeDecision::WaitForTerminal {
+            synced: terminal,
+            cancel: None,
+        })
+    }
     async fn resume_for_late_result(&self, session: &BindIdentity) -> Result<(), String> {
         use broca_core::tool_plane::ProviderHeldLifecycle as _;
         let lost = self

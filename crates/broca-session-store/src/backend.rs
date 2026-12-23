@@ -349,6 +349,10 @@ pub struct MemoryBackend {
     crash_after: Mutex<Option<usize>>,
     /// Mutations left before exactly one of them fails. Tests only.
     fail_at: Mutex<Option<usize>>,
+    /// The next head write lands, and its caller gets an error. Tests only.
+    head_reply_lost: std::sync::atomic::AtomicBool,
+    /// Requiring any reader feature fails. Tests only.
+    features_refused: std::sync::atomic::AtomicBool,
     /// How many objects were fetched (`get_object`, or a range by `get_object_range`), found or
     /// not. Tests only.
     object_reads: std::sync::atomic::AtomicUsize,
@@ -429,6 +433,20 @@ impl MemoryBackend {
     /// other. Tests only.
     pub fn fail_once(&self, mutations: usize) {
         *self.fail_at.lock().unwrap() = Some(mutations);
+    }
+
+    /// Makes the next head write land but answer with an error, as when its reply is lost. Tests
+    /// only.
+    pub fn lose_head_reply(&self) {
+        self.head_reply_lost
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Makes the backend refuse, or accept again, to name the reader features a record needs.
+    /// Tests only.
+    pub fn refuse_features(&self, refuse: bool) {
+        self.features_refused
+            .store(refuse, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn mutate(&self) -> Result<(), BackendError> {
@@ -553,6 +571,12 @@ impl MemoryBackend {
 
 impl SessionBackend for MemoryBackend {
     fn require_features(&self, _features: &[&str]) -> Result<(), BackendError> {
+        if self
+            .features_refused
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(BackendError::Io(io::Error::other("features refused")));
+        }
         Ok(())
     }
     async fn read_head(&self, s: &SessionAddr) -> Result<Option<(Vec<u8>, Version)>, BackendError> {
@@ -575,6 +599,12 @@ impl SessionBackend for MemoryBackend {
             return Err(BackendError::Fenced);
         }
         session.head = Some((head.to_vec(), next));
+        if self
+            .head_reply_lost
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(BackendError::Io(io::Error::other("the reply was lost")));
+        }
         Ok(next)
     }
 
@@ -1493,6 +1523,27 @@ fn sync_for_session(file: &File, session: &SessionAddr, _kind: &'static str) -> 
     synced
 }
 
+#[cfg(feature = "fs-override")]
+type LogSyncCut = Box<dyn FnOnce() -> io::Result<()> + Send>;
+
+#[cfg(feature = "fs-override")]
+static LOG_SYNC_CUTS: std::sync::LazyLock<Mutex<HashMap<PathBuf, LogSyncCut>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Intercept one WAL sync, after the bytes were written but before the file barrier.
+/// Each test uses its own store directory; cuts are never installed in a shipping build.
+#[cfg(feature = "fs-override")]
+pub fn before_next_log_sync_for_test(
+    store: PathBuf,
+    cut: impl FnOnce() -> io::Result<()> + Send + 'static,
+) {
+    let replaced = LOG_SYNC_CUTS.lock().unwrap().insert(store, Box::new(cut));
+    assert!(
+        replaced.is_none(),
+        "an earlier WAL sync cut was not reached"
+    );
+}
+
 /// The head versions kept in `versions`, oldest first. A file whose name isn't a version, such as
 /// a version still being written, isn't one.
 fn kept_versions(versions: &Path) -> io::Result<Vec<Version>> {
@@ -1733,7 +1784,16 @@ impl SessionBackend for LocalBackend {
                 } else {
                     "log_append_sync"
                 };
-                probe.time(step, || sync_for_session(file, s, step))?;
+                probe.time(step, || {
+                    #[cfg(feature = "fs-override")]
+                    {
+                        let cut = LOG_SYNC_CUTS.lock().unwrap().remove(&self.root);
+                        if let Some(cut) = cut {
+                            cut()?;
+                        }
+                    }
+                    sync_for_session(file, s, step)
+                })?;
             }
             Ok(expected_end + bytes.len() as u64)
         })

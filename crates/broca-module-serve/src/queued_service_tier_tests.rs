@@ -3,12 +3,23 @@ fn install_queued_ultrafast_catalog() -> TestCatalog {
 }
 
 fn install_tier_catalog(second_provider: bool) -> TestCatalog {
-    install_catalog(tier_catalog(second_provider, |_| {}))
+    install_tier_catalog_under(second_provider, None)
+}
+fn install_tier_catalog_under(second_provider: bool, trust_id: Option<&str>) -> TestCatalog {
+    install_catalog(tier_catalog_under(second_provider, trust_id, |_| {}))
 }
 
 /// The tier test catalog, with its model rows as `edit` leaves them.
 fn tier_catalog(
     second_provider: bool,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> Arc<broca_catalog::CatalogCache> {
+    tier_catalog_under(second_provider, None, edit)
+}
+
+fn tier_catalog_under(
+    second_provider: bool,
+    trust_id: Option<&str>,
     edit: impl FnOnce(&mut serde_json::Value),
 ) -> Arc<broca_catalog::CatalogCache> {
     let rate = |units: u64| {
@@ -53,6 +64,7 @@ fn tier_catalog(
             "wire.api":{"value":"https://api.anthropic.com/v1","from":"curated"},
         });
     }
+    value["trust_id"] = trust_id.into();
     edit(&mut value["models"]);
     let response = serde_json::from_value(value).unwrap();
     let cache = Arc::new(broca_catalog::CatalogCache::empty());

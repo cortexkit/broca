@@ -87,12 +87,16 @@ pub(super) fn load_lkg(path: &Path) -> Result<Option<SavedCatalog>, String> {
 ///
 /// A response with a trust id is written only after `feature_floor` durably lists the format
 /// that covers the id, so no build that would ignore the id can be placed on this copy.
+///
+/// `may_replace` is asked once the new document is safely on disk beside the old one. If it says
+/// no, the old document stays.
 pub(super) fn persist_bootable_lkg(
     path: &Path,
     mut response: PackedCatalogResponse,
     auth_method_context_limits: &AuthMethodContextLimits,
     excluded: &[RowExclusion],
     feature_floor: Option<&Path>,
+    may_replace: impl FnOnce() -> bool,
 ) -> Result<(), CatalogRefreshError> {
     let kept: Vec<&str> = excluded
         .iter()
@@ -129,12 +133,14 @@ pub(super) fn persist_bootable_lkg(
             catalog: &response,
             auth_method_context_limits,
         },
+        may_replace,
     )
 }
 
 pub(super) fn persist_lkg(
     path: &Path,
     response: &impl Serialize,
+    may_replace: impl FnOnce() -> bool,
 ) -> Result<(), CatalogRefreshError> {
     let parent = path
         .parent()
@@ -152,24 +158,36 @@ pub(super) fn persist_lkg(
             .unwrap_or("catalog-lkg"),
         std::process::id()
     ));
-    let write_result = (|| {
+    let write_result: std::io::Result<bool> = (|| {
         let mut options = OpenOptions::new();
         options.create(true).truncate(true).write(true);
         // Written as it is serialized, so the whole text is never held beside the rows.
         let mut file = BufWriter::with_capacity(64 * 1024, options.open(&temp)?);
         serde_json::to_writer(&mut file, response)?;
-        file.into_inner()
-            .map_err(std::io::IntoInnerError::into_error)?
-            .sync_all()?;
+        let file = file
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?;
+        file.sync_all()?;
+        drop(file);
+        if !may_replace() {
+            return Ok(false);
+        }
         fs::rename(&temp, path)?;
-        broca_records::fs_ops::sync_dir(parent)
+        broca_records::fs_ops::sync_dir(parent)?;
+        Ok(true)
     })();
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temp);
-        return Err(CatalogRefreshError::Persist {
-            path: path.to_path_buf(),
-            message: error.to_string(),
-        });
+    match write_result {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            let _ = fs::remove_file(&temp);
+            Err(CatalogRefreshError::Discarded)
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            Err(CatalogRefreshError::Persist {
+                path: path.to_path_buf(),
+                message: error.to_string(),
+            })
+        }
     }
-    Ok(())
 }

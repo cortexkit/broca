@@ -43,9 +43,10 @@ use broca_records::record::{ComputedTagRules, FrozenProviderDeclarations, NoDisp
 use broca_session_store::codec::{Digest, Message as _};
 use broca_session_store::fold::operations::{CallState, Operations, Resolution};
 use broca_session_store::record::{
-    Assistant, BatchEnd, BatchStart, CallOutcome, CeilingDecided, Delivery, Input, Notice,
-    PartKind, PartRef, Pause, Placement, Record, Redo, ResultAppend, Resumed, RunEnd, RunStart,
-    SendEnded, SetupStub, StepEnd, StepStart, ToolHeld, ToolIntent, ToolOutcome, ToolReply,
+    Assistant, BatchEnd, BatchStart, CallOutcome, CancelPoint, CeilingDecided, Delivery, Input,
+    Notice, PartKind, PartRef, Pause, Placement, Record, Redo, ResultAppend, Resumed, RunEnd,
+    RunStart, SendEnded, SetupStub, StepEnd, StepStart, ToolHeld, ToolIntent, ToolOutcome,
+    ToolReply,
 };
 use broca_session_store::session::SessionError;
 use futures::channel::oneshot;
@@ -87,6 +88,7 @@ use call_plan::{hook_plan, plan_calls, CallPlan};
 mod dispatch;
 mod dispatch_records;
 mod fallback_send;
+mod frozen;
 use dispatch_records::{terminal, terminal_with_reason};
 mod client_fallback;
 mod live_step;
@@ -212,6 +214,13 @@ pub struct Admission {
     /// doesn't carry (`RunConfig::served_provider`). Stored in the run's config members, so a
     /// resume and the run's spend read it back and never resolve it again.
     pub served_provider: Option<String>,
+    /// The trust id of the model list the run's settings were taken from (`RunConfig::trust_id`),
+    /// `None` when that list has none. Stored in the run's config members beside its render
+    /// config, so no request shows it. It only says which list that was. It gives no permission:
+    /// whether a request may still use that list depends on the trust in force when it is sent.
+    /// A resume, an account move and a fallback keep it, because the run's settings still come
+    /// from that list.
+    pub trust_id: Option<String>,
     /// The service tier the send asked for. The provider's frozen render config holds the tier
     /// requests are sent at; this is what the attempt records and compaction conditions name.
     pub service_tier: Option<broca_protocol::request::ServiceTier>,
@@ -547,6 +556,9 @@ where
     P: Provider,
     T: ToolPlane,
 {
+    if let Some(ended) = frozen::end_or_refuse(writer, parts, seams).await {
+        return ended;
+    }
     let timing = RestartTiming::from_run(&seams.bind, writer.operations().run.as_ref());
     let mut transport = crate::transport::Guard::for_run(writer, seams.provider, &seams.bind);
     if let Some(run) = writer.operations().run.as_ref() {
@@ -1087,8 +1099,8 @@ where
     let finished = match resolution {
         Resolution::Idle(reason) => finish_idle(writer, seams, &admission, reason).await,
         Resolution::Interrupted(_) => close_interrupted(writer, seams, &admission, None).await,
-        // A held call's late result arrived: the run goes on from its open batch, waiting on
-        // each held call again rather than sending it.
+        // A held call's late result arrived: the run goes on from its open batch, taking saved
+        // results or waiting on the provider rather than sending any held call again.
         Resolution::Resume
         | Resolution::ProviderHeld(_)
         | Resolution::Paused(
@@ -1145,8 +1157,9 @@ async fn close_interrupted<W: Writer, P, T>(
     let run_id = admission.run_id.as_str();
     let ctx = held_batch_ctx(writer, seams, admission);
     let now = (seams.now_ms)();
-    let (mut records, withdrawn) =
+    let (mut records, mut closed) =
         open_batch_close_out(writer, run_id, now, RunFinishReason::Interrupted);
+    let saved = close_out::saved_held_call_keys(writer);
     let mut end = run_end(writer, run_id, RunFinishReason::Interrupted, now);
     if let Some((error, resumed)) = refused {
         if let Record::RunEnd(end) = &mut end {
@@ -1160,8 +1173,9 @@ async fn close_interrupted<W: Writer, P, T>(
     }
     records.push(end);
     append_end(writer, run_id, records).await?;
-    synced_closed(seams, ctx.as_ref(), &withdrawn).await;
-    withdraw(seams, &withdrawn).await;
+    synced_closed(seams, ctx.as_ref(), &closed).await;
+    closed.retain(|reply| !saved.contains(&reply.call_key));
+    withdraw(seams, &closed).await;
     Ok(finished(writer, RunFinishReason::Interrupted))
 }
 
@@ -1176,10 +1190,20 @@ async fn close_held_cancelled<W: Writer, P, T>(
     admission: &Admission,
 ) -> Result<Finished, LoopError> {
     take_deposited(writer, seams, admission).await?;
+    finish_held_cancelled(writer, seams, admission).await
+}
+
+/// Writes the cancel terminal without taking any more answers from the batch.
+async fn finish_held_cancelled<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    admission: &Admission,
+) -> Result<Finished, LoopError> {
     let ctx = held_batch_ctx(writer, seams, admission);
     let now = (seams.now_ms)();
-    let (mut records, withdrawn) =
+    let (mut records, mut closed) =
         open_batch_close_out(writer, &admission.run_id, now, RunFinishReason::Cancelled);
+    let saved = close_out::saved_held_call_keys(writer);
     records.push(run_end(
         writer,
         &admission.run_id,
@@ -1187,8 +1211,9 @@ async fn close_held_cancelled<W: Writer, P, T>(
         now,
     ));
     append_end(writer, &admission.run_id, records).await?;
-    synced_closed(seams, ctx.as_ref(), &withdrawn).await;
-    withdraw(seams, &withdrawn).await;
+    synced_closed(seams, ctx.as_ref(), &closed).await;
+    closed.retain(|reply| !saved.contains(&reply.call_key));
+    withdraw(seams, &closed).await;
     Ok(finished(writer, RunFinishReason::Cancelled))
 }
 
@@ -1528,6 +1553,7 @@ pub fn admission_of_start(
         route_decision_id: start.route_decision_id.clone(),
         account_route: decode(member("account_route"))?,
         served_provider: spend_limit::recorded_provider(member("served_provider"))?,
+        trust_id: decode(member("trust_id"))?,
         service_tier: decode(start.service_tier.clone().map(Value::String))?,
         variant: decode(member("variant"))?,
         work_class: decode(member("work_class"))?,
@@ -1981,8 +2007,8 @@ where
         // live stop between the answer and the batch does: they close as not run. The durable
         // request is read here too, so a resume never sends after that acknowledgement even if
         // its cancel token was made fresh.
-        let cancelled_now = seams.cancel.is_cancelled()
-            || run_state(writer).cancel == Some(broca_session_store::record::CancelPoint::Now);
+        let cancelled_now =
+            seams.cancel.is_cancelled() || run_state(writer).cancel == Some(CancelPoint::Now);
         if let Some(stop) = stop_before_batch(writer, &stop_when) {
             return hard_stop(
                 writer,
@@ -3652,6 +3678,7 @@ async fn admit<W: Writer>(
             "served_provider",
             to_value(admission.served_provider.as_ref())?,
         ),
+        ("trust_id", to_value(admission.trust_id.as_ref())?),
         ("variant", to_value(admission.variant.as_ref())?),
         (
             "context_management",

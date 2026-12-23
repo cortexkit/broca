@@ -1857,7 +1857,11 @@ async fn retention_websocket_diagnostics_omit_backend_content() {
         assert!(!format!("{logs:?}").contains(MARKER));
         let failure = logs
             .iter()
-            .find(|log| log["message"] == "model websocket attempt failed")
+            .find(|log| {
+                log["message"] == "model attempt failed"
+                    && log.get("operation").map(String::as_str)
+                        == Some("model websocket attempt failed")
+            })
             .unwrap();
         assert!(failure.contains_key("class"));
         assert_eq!(failure["provider_code"], "none");
@@ -1868,6 +1872,7 @@ async fn retention_websocket_diagnostics_omit_backend_content() {
                     | "status"
                     | "provider_code"
                     | "message"
+                    | "operation"
                     | "max_content_gap_ms"
                     | "first_content_ms"
                     | "tail_gap_ms"

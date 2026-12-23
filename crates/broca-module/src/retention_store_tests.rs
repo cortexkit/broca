@@ -25,6 +25,10 @@ use crate::LineageRegistry;
 
 #[path = "retention_store_tests/closed_view_slots.rs"]
 mod closed_view_slots;
+#[path = "retention_store_tests/harness_freeze.rs"]
+mod harness_freeze;
+#[path = "retention_store_tests/leaving.rs"]
+mod leaving;
 
 /// An executor for sessions whose tests run nothing.
 struct NoRuns;
@@ -62,6 +66,8 @@ struct Rig {
     service: Arc<RetentionService>,
     runtime: Arc<StoreRuntime>,
     registry: LineageRegistry,
+    /// Whether another rig, which this one was started over, removes the state root.
+    borrowed_root: bool,
 }
 
 impl Rig {
@@ -75,6 +81,11 @@ impl Rig {
             .join(format!("retention-store-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        Self::at(root, idle_ttl, executor).await
+    }
+
+    /// The module started over the state root `root` as it is.
+    async fn at(root: PathBuf, idle_ttl: Duration, executor: Arc<dyn RunExecutor>) -> Self {
         let leases = Arc::new(FileLeaseStore::new(root.join("leases")));
         let service = Arc::new(RetentionService::new(&root, leases.clone()).unwrap());
         // The runtime exports spend, as broca's does: only then does owed spend hold a session.
@@ -94,11 +105,13 @@ impl Rig {
         ));
         let registry = LineageRegistry::new(opener);
         registry.set_retention_service(service.clone());
+        registry.complete_part_names().await;
         Self {
             root,
             service,
             runtime,
             registry,
+            borrowed_root: false,
         }
     }
 
@@ -163,6 +176,9 @@ impl Rig {
 
 impl Drop for Rig {
     fn drop(&mut self) {
+        if self.borrowed_root {
+            return;
+        }
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -1996,15 +2012,9 @@ impl crate::retention::WithdrawBeforeDelete for SeenWithdrawals {
     }
 }
 
-/// A provider keeps running a held call after the session's routes close, and nothing collects
-/// its result once the session is gone, so a deletion first withdraws every call a provider
-/// still holds, while the ledger still names it. A held call that completed owes nothing.
-#[tokio::test]
-async fn a_deletion_withdraws_the_calls_a_provider_still_holds_first() {
+fn finished_with_held_calls(retention: Option<u64>) -> [Record; 9] {
     use broca_protocol::ToolCallId;
     use broca_session_store::record::{CallOutcome, ToolHeld, ToolIntent, ToolOutcome};
-    let rig = Rig::new("withdraw-first", Duration::from_secs(600)).await;
-    let key = rig.key("held");
     let intent = |id: &str| {
         Record::ToolIntent(ToolIntent {
             run_id: "r1".into(),
@@ -2055,8 +2065,8 @@ async fn a_deletion_withdraws_the_calls_a_provider_still_holds_first() {
             call_key: None,
         })
     };
-    let records = [
-        store_start("r1", None, STARTED_MS),
+    [
+        store_start("r1", retention, STARTED_MS),
         intent("done"),
         intent("open"),
         held("done"),
@@ -2071,7 +2081,17 @@ async fn a_deletion_withdraws_the_calls_a_provider_still_holds_first() {
             }
         }),
         store_billed("r1"),
-    ];
+    ]
+}
+
+/// A provider keeps running a held call after the session's routes close, and nothing collects
+/// its result once the session is gone, so a deletion first withdraws every call a provider
+/// still holds, while the ledger still names it. A held call that completed owes nothing.
+#[tokio::test]
+async fn a_deletion_withdraws_the_calls_a_provider_still_holds_first() {
+    let rig = Rig::new("withdraw-first", Duration::from_secs(600)).await;
+    let key = rig.key("held");
+    let records = finished_with_held_calls(None);
     rig.seed_in(StorageClass::Durable, &key, &records, false)
         .await;
     let seen = Arc::new(SeenWithdrawals {

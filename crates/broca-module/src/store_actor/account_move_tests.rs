@@ -317,7 +317,7 @@ async fn a_run_cut_off_after_its_move_pauses_on_open_and_sends_nothing_to_the_ne
         .unwrap();
     let run = loaded.operations.run.clone().expect("the run");
     assert_eq!(
-        super::recovery_mode(&run),
+        super::recovery_mode(&run, false),
         Some(StoreRunMode::Seal(broca_core::seal::SealCause::CrashOrphan))
     );
     assert_eq!(

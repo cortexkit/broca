@@ -13,8 +13,8 @@ use broca_subc::vault::ScopedList;
 use cortexkit_role_llm_runner::head_selection::{self, PlanModel, PlanModelProblem};
 
 use super::{
-    caller_auth_for_episode, latest_listing, AuthMethod, EpisodeAuthContext, LiveLoopExecutor,
-    VaultAuth, FALLBACK_METHOD,
+    caller_auth_for_episode, latest_listing, AdmissionList, AuthMethod, EpisodeAuthContext,
+    LiveLoopExecutor, RunError, VaultAuth, FALLBACK_METHOD,
 };
 
 /// Google publishes separate models for the Gemini API and for Code Assist under
@@ -94,12 +94,48 @@ impl LiveLoopExecutor {
         provider: &str,
         model: &str,
         pin: Option<AuthMethod>,
+        model_list: &AdmissionList,
     ) -> Result<Option<AuthMethod>, String> {
         if provider != "google" || self.provider_base_url.is_some() {
             return Ok(pin);
         }
-        let catalog = broca_catalog::catalog().map_err(|error| error.to_string())?;
-        route_method(&catalog, provider, model, pin)
+        let catalog = model_list.read().map_err(|error| error.to_string())?;
+        route_method(catalog, provider, model, pin)
+    }
+
+    /// The provider in `catalog` whose rows a fresh run on `provider` borrows: `None` when the
+    /// catalog carries `provider` itself, when no vault lists credentials, or on the mock
+    /// endpoint (`BROCA_PROVIDER_BASE_URL`), which serves every provider as named. Else the
+    /// one catalog provider its active vault credentials serve. Refused when they name none
+    /// or several, and as transient while the vault listing hasn't loaded.
+    pub(super) async fn served_provider_for(
+        &self,
+        provider: &str,
+        catalog: Option<&broca_catalog::CatalogSnapshot>,
+    ) -> Result<Option<String>, RunError> {
+        let Some(vault) = &self.vault else {
+            return Ok(None);
+        };
+        if self.provider_base_url.is_some() {
+            return Ok(None);
+        }
+        // With no catalog loaded nothing can be resolved: leave the provider as named, so
+        // the provider resolution below refuses the run with the catalog's own error, in the
+        // order admission has always refused it.
+        let Some(catalog) = catalog else {
+            return Ok(None);
+        };
+        if catalog.serves_provider(provider) {
+            return Ok(None);
+        }
+        let listing = latest_listing(Arc::clone(vault))
+            .await
+            .ok_or(RunError::CredentialsUnavailable)?;
+        match catalog_provider(&listing, provider, |id| catalog.serves_provider(id)) {
+            CatalogProvider::Own => Ok(None),
+            CatalogProvider::Borrowed(served) => Ok(Some(served)),
+            CatalogProvider::Unresolved(why) => Err(RunError::Config(why.describe(provider))),
+        }
     }
 
     fn cached_selection_listing(&self) -> Option<Arc<ScopedList>> {

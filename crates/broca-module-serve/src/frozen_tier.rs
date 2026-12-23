@@ -47,6 +47,9 @@ impl FrozenTier {
         })
     }
 
+    /// Reads the newest list, also for a run frozen under another one: whether the provider
+    /// still sells the level is a fact about now, and the answer can only refuse. No price and no
+    /// model id of that list enters the run.
     fn check_now(&self) -> Result<(), Box<ProviderError>> {
         // The catalog loads shortly after a start. Until then nothing says the level is gone.
         let catalog = broca_catalog::catalog().map_err(|error| {

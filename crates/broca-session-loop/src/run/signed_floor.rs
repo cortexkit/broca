@@ -288,7 +288,7 @@ pub(super) async fn preview_floor<W: Writer>(
     })
     .await?
     .unwrap_or(start);
-    Ok((cut > 0).then_some(cut))
+    Ok((cut > writer.conversation().session.messages_before).then_some(cut))
 }
 
 pub(super) fn starts(
@@ -361,7 +361,7 @@ async fn fresh_cut<W: Writer>(
             return Ok(cut);
         }
     }
-    if start == 0 {
+    if start == writer.conversation().session.messages_before {
         return Ok(Cut {
             ordinal: None,
             through: None,
@@ -384,8 +384,11 @@ async fn fresh_cut<W: Writer>(
     })
 }
 
+/// The cut through message `ordinal`. One before the session's first message cuts nothing: the
+/// session sends none of the messages an earlier part of its chat holds.
 async fn name_cut<W: Writer>(writer: &W, ordinal: u64) -> Result<Cut, FloorEvidence> {
-    let through = if ordinal == 0 {
+    let cuts = ordinal > writer.conversation().session.messages_before;
+    let through = if !cuts {
         None
     } else {
         Some(
@@ -397,7 +400,7 @@ async fn name_cut<W: Writer>(writer: &W, ordinal: u64) -> Result<Cut, FloorEvide
         )
     };
     Ok(Cut {
-        ordinal: (ordinal > 0).then_some(ordinal),
+        ordinal: cuts.then_some(ordinal),
         through,
     })
 }

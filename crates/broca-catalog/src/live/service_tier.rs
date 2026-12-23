@@ -416,8 +416,11 @@ pub(super) struct TierChoice<'a> {
 /// config is stepped down the same way, so no request of the run keeps the faster bytes.
 /// A render that records its applied level follows [`steps_down`] on the exact account `route`,
 /// and keeps the level its request asked for.
+/// `catalog` is the model list the run may still take a setting from. Without one no mode is
+/// priced, so only a level that needs no priced mode applies.
 /// Returns whether anything changed.
 pub fn apply_approved_service_tier(
+    catalog: Option<&CatalogSnapshot>,
     frozen: &mut FrozenRenderConfig,
     level: &str,
     base_wire_model_id: Option<&str>,
@@ -439,8 +442,7 @@ pub fn apply_approved_service_tier(
         }
         let mut stepped = without_service_tier(frozen, base_wire_model_id)?;
         let requested = stepped.service_tier_requested;
-        let catalog = crate::catalog().ok();
-        let (priced, wire_ids) = catalog.as_ref().map_or_else(Default::default, |catalog| {
+        let (priced, wire_ids) = catalog.map_or_else(Default::default, |catalog| {
             (
                 catalog.quoted_modes(provider_id, model_id),
                 catalog.mode_wire_ids(provider_id, model_id),
@@ -458,7 +460,7 @@ pub fn apply_approved_service_tier(
                 wire_ids: &wire_ids,
             },
         )?;
-        step_down_recorded_fallbacks(&mut stepped, level, route);
+        step_down_recorded_fallbacks(catalog, &mut stepped, level, route);
         *frozen = stepped;
         return Ok(true);
     }
@@ -484,9 +486,7 @@ pub fn apply_approved_service_tier(
         return Ok(false);
     }
     let mut stepped = without_service_tier(frozen, base_wire_model_id)?;
-    // Without a catalog no mode is priced, so only a level that needs no priced mode applies.
-    let catalog = crate::catalog().ok();
-    let (priced, wire_ids) = catalog.as_ref().map_or_else(Default::default, |catalog| {
+    let (priced, wire_ids) = catalog.map_or_else(Default::default, |catalog| {
         (
             catalog.priced_modes(provider_id, model_id),
             catalog.mode_wire_ids(provider_id, model_id),
@@ -502,7 +502,7 @@ pub fn apply_approved_service_tier(
             wire_ids: &wire_ids,
         },
     )?;
-    step_down_fallback(&mut stepped, level, route)?;
+    step_down_fallback(catalog, &mut stepped, level, route)?;
     *frozen = stepped;
     Ok(true)
 }
@@ -528,6 +528,7 @@ fn without_service_tier(
 /// Step every frozen fallback down with the run. One that can't be sent at the approved level is
 /// dropped, never kept at the faster one; the run's own model does not depend on it.
 fn step_down_recorded_fallbacks(
+    catalog: Option<&CatalogSnapshot>,
     stepped: &mut FrozenRenderConfig,
     level: &str,
     route: TierRoute<'_>,
@@ -535,6 +536,7 @@ fn step_down_recorded_fallbacks(
     let step = |fallback: &mut broca_provider::wire::RefusalFallbackConfig| {
         let family = fallback.frozen.family_id;
         apply_approved_service_tier(
+            catalog,
             &mut fallback.frozen,
             level,
             None,
@@ -563,6 +565,7 @@ fn step_down_recorded_fallbacks(
 }
 
 fn step_down_fallback(
+    catalog: Option<&CatalogSnapshot>,
     stepped: &mut FrozenRenderConfig,
     level: &str,
     route: TierRoute<'_>,
@@ -572,6 +575,7 @@ fn step_down_fallback(
     };
     let family = fallback.frozen.family_id;
     apply_approved_service_tier(
+        catalog,
         &mut fallback.frozen,
         level,
         None,
@@ -647,7 +651,15 @@ mod tests {
         }));
         let mut same = frozen.clone();
         assert_eq!(
-            apply_approved_service_tier(&mut same, "ultrafast", None, route(), "openai", "model"),
+            apply_approved_service_tier(
+                None,
+                &mut same,
+                "ultrafast",
+                None,
+                route(),
+                "openai",
+                "model"
+            ),
             Ok(false)
         );
         assert_eq!(
@@ -657,6 +669,7 @@ mod tests {
         );
 
         assert!(apply_approved_service_tier(
+            None,
             &mut frozen,
             "standard",
             None,
@@ -677,8 +690,16 @@ mod tests {
             assert_eq!(request.provider, "openai");
         }
         assert!(
-            apply_approved_service_tier(&mut frozen, "fast", None, route(), "openai", "model")
-                .is_err(),
+            apply_approved_service_tier(
+                None,
+                &mut frozen,
+                "fast",
+                None,
+                route(),
+                "openai",
+                "model"
+            )
+            .is_err(),
             "an approval never raises the frozen level"
         );
     }
@@ -690,6 +711,7 @@ mod tests {
         twin.wire_mode = Some("fast".into());
         let mut unknown = twin.clone();
         assert!(apply_approved_service_tier(
+            None,
             &mut unknown,
             "standard",
             None,
@@ -704,6 +726,7 @@ mod tests {
             "a refused step leaves the config unchanged"
         );
         assert!(apply_approved_service_tier(
+            None,
             &mut twin,
             "standard",
             Some("model"),

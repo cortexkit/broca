@@ -330,6 +330,18 @@ pub(super) fn open_batch_close_out<W: Writer>(
     (records, withdrawn)
 }
 
+/// Capture saved call keys before close-out sync clears them from the open batch.
+pub(super) fn saved_held_call_keys<W: Writer>(writer: &W) -> Vec<String> {
+    writer
+        .operations()
+        .run
+        .iter()
+        .flat_map(|run| run.open_batch.iter())
+        .flat_map(|batch| (0..batch.calls.len()).filter_map(|at| batch.saved_held_result(at)))
+        .map(|saved| saved.call_key.clone())
+        .collect()
+}
+
 /// Each tool call of `turn`, in the model's order, with its position among `batch`'s planned
 /// calls when the batch plans it. A model can repeat a call id, and each copy has its own state:
 /// the n-th copy of an id in the turn is the batch's n-th planned copy of it, so a repeated copy
@@ -565,14 +577,18 @@ async fn end_closing_turn<W: Writer>(
     end: Record,
     held: Option<&dyn ProviderHeldLifecycle>,
 ) -> Result<(), LoopError> {
-    let (mut records, withdrawn) = open_batch_close_out(writer, run_id, now_ms, reason);
+    let (mut records, closed) = open_batch_close_out(writer, run_id, now_ms, reason);
+    let saved = saved_held_call_keys(writer);
     if records.is_empty() {
         records = never_dispatched_close_out(writer, run_id, now_ms);
     }
     records.push(end);
     append_end(writer, run_id, records).await?;
     if let Some(lifecycle) = held {
-        for reply in &withdrawn {
+        for reply in closed
+            .iter()
+            .filter(|reply| !saved.contains(&reply.call_key))
+        {
             let _ = lifecycle.withdraw_held(reply).await;
         }
     }

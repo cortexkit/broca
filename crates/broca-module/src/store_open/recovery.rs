@@ -501,6 +501,9 @@ impl crate::registry::LineageRegistry {
         executor: &dyn crate::executor::RunExecutor,
         now_ms: u64,
     ) -> Option<u64> {
+        if operations.harness_freeze.is_some() {
+            return None;
+        }
         let run = operations
             .run
             .as_ref()
@@ -770,6 +773,20 @@ impl crate::registry::LineageRegistry {
             );
             if broca_core::session_addr(&key) != addr.0 {
                 return Err("head identity does not match its address".into());
+            }
+            // A session that was left owes nothing and never runs again. Its registration, if it
+            // has one, only made each start read it.
+            if runtime
+                .left_mark(addr)
+                .map_err(|error| error.to_string())?
+                .is_some()
+            {
+                if !registered.contains(&addr.0) {
+                    return Ok(Disposition::Settled);
+                }
+                super::recovery_index::remove(root, addr)
+                    .map_err(|error| format!("retire recovery: {error}"))?;
+                return Ok(Disposition::Retired);
             }
             // The fold reads every record that reached the store, the ones a crash left
             // past the head included, so a session it finds with nothing owed has

@@ -115,9 +115,8 @@ fn build_provenance() -> Option<ManifestProvenance> {
         Err(error) => {
             tracing::warn!(
                 target: "lifecycle",
-                "build provenance omitted, the stamp is malformed: {error}. \
-                 scripts/stage-release.sh sets CK_BUILD_REV and CK_BUILD_LOCK_DIGEST; a full \
-                 `git rev-parse HEAD` and a sha256 of Cargo.lock are the conforming forms."
+                error = %error,
+                "build provenance omitted, the stamp is malformed; scripts/stage-release.sh sets CK_BUILD_REV and CK_BUILD_LOCK_DIGEST, a full `git rev-parse HEAD` and a sha256 of Cargo.lock are the conforming forms",
             );
             None
         }
@@ -825,8 +824,13 @@ pub fn manifest_configured(module_id: &str, consumer_routes: &ConsumerRoutes) ->
 /// first-party module opens a route to it. The vault (claustrum) grants a first-party module the
 /// credential categories its entry lists in place of a hand grant: broca reads model logins and
 /// keys (`llm-provider`), and reads and lists company gateway keys (`llm-gateway`), each listed
-/// key being an account it offers routing. broca's storage key is a single vault record, which a
-/// declaration doesn't cover, so it stays a hand grant (see `store_key`).
+/// key being an account it offers routing.
+///
+/// It also reads the session store's deployment keys (`broca-deployment`), so a second key, after
+/// a rotation or from a paired computer, needs no new grant. This stands beside the exact read
+/// that setup grants on each key, not in its place: a declared grant counts only once the daemon
+/// has recognised the program as first-party, which can take half a minute after a restart, and
+/// encrypted sessions can't be opened until a key is read (see `store_key`).
 fn provider_declarations() -> subc_protocol::provider_declarations::ProviderDeclarations {
     let claustrum = serde_json::json!({
         "v": 1,
@@ -834,6 +838,7 @@ fn provider_declarations() -> subc_protocol::provider_declarations::ProviderDecl
             {"category": "llm-provider", "operation": "read"},
             {"category": "llm-gateway", "operation": "read"},
             {"category": "llm-gateway", "operation": "list"},
+            {"category": "broca-deployment", "operation": "read"},
         ],
     });
     BTreeMap::from([(
@@ -1115,8 +1120,8 @@ mod provenance_tests {
         );
     }
 
-    /// broca's vault grants travel as a declaration the vault reads: exactly the categories
-    /// broca's hand grants gave it. A malformed declaration makes the daemon refuse HELLO, so
+    /// broca's vault grants travel as a declaration the vault reads: the categories broca reads
+    /// or lists, and nothing else. A malformed declaration makes the daemon refuse HELLO, so
     /// it is checked with the daemon's own validator; the control shows that validator refuses
     /// one, so the pass can't come from a validator that accepts everything.
     #[test]
@@ -1128,6 +1133,7 @@ mod provenance_tests {
                 {"category": "llm-provider", "operation": "read"},
                 {"category": "llm-gateway", "operation": "read"},
                 {"category": "llm-gateway", "operation": "list"},
+                {"category": "broca-deployment", "operation": "read"},
             ]}})
         );
         let hello = |manifest: &serde_json::Value| serde_json::json!({ "manifest": manifest });

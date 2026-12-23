@@ -5,6 +5,8 @@ use super::*;
 use broca_catalog::test_model_list::{model_list, pages, PAGE_BYTES, REAL_ROWS};
 use broca_test_support::alloc::{Counting, Counts, Group};
 use std::path::{Path, PathBuf};
+// Real time, not the runtime's clock.
+use std::time::Instant;
 
 const MIB: f64 = 1024.0 * 1024.0;
 
@@ -55,10 +57,9 @@ impl CatalogRoute for PagedRoute {
 
 /// Puts the poller's own thread in `group`, so that what it allocates counts too.
 fn count_list_thread(poller: &CatalogPoller, group: &'static Group) {
-    poller
-        .list_thread
-        .get_or_init(ListThread::start)
-        .run(move || group.join());
+    let thread = poller.list_thread.get_or_init(ListThread::start);
+    let (_caller, job) = list_thread::job(move || group.join());
+    thread.run(job);
 }
 
 /// A runtime whose every thread counts in `group`.
@@ -149,8 +150,8 @@ fn reading_the_list_never_holds_it_as_a_tree() {
         let Counts { held, peak, .. } = counting.read();
         ((before + held) as u64, (before + peak) as u64)
     };
-    let (index, first) = stage(&mut || runtime.block_on(poller.poll()).unwrap());
-    let (_, changed) = stage(&mut || runtime.block_on(poller.poll()).unwrap());
+    let (index, first) = stage(&mut || runtime.block_on(poller.poll_background()).unwrap());
+    let (_, changed) = stage(&mut || runtime.block_on(poller.poll_background()).unwrap());
     drop((poller, cache, runtime));
     let left = all.read().held as u64;
     let mut reopened = None;
@@ -175,7 +176,7 @@ async fn a_list_read_in_pages_serves_and_saves_what_the_whole_response_does() {
     route.serve(&dir, &list, ROWS_PAGE_BYTES);
     let paged = Arc::new(CatalogCache::open(&saved));
     CatalogPoller::with_route(route, identity(), paged.clone())
-        .poll()
+        .poll_background()
         .await
         .unwrap();
 
@@ -198,11 +199,11 @@ async fn a_list_read_in_pages_serves_and_saves_what_the_whole_response_does() {
     assert_same_catalog(&CatalogCache::open(&saved), &reference);
 }
 
-/// Compares every field of two installed catalogs through their `Debug` form, which a field
-/// added later joins by itself.
+/// Compares every field of two installed catalogs as text, which a field added later joins by
+/// itself.
 fn assert_same_catalog(read: &CatalogCache, reference: &CatalogCache) {
     let [read, reference] =
-        [read, reference].map(|cache| format!("{:#?}", cache.snapshot().unwrap()));
+        [read, reference].map(|cache| cache.snapshot().unwrap().contents_for_test());
     for (line, (read, reference)) in read.lines().zip(reference.lines()).enumerate() {
         assert_eq!(read, reference, "line {line}");
     }
@@ -244,7 +245,7 @@ async fn a_bad_list_is_refused_from_pages_as_from_the_whole_response() {
         route.serve(&dir, &bad, usize::MAX);
         let cache = Arc::new(CatalogCache::open(dir.join("fusiform-lkg.json")));
         let refused = CatalogPoller::with_route(route, identity(), cache.clone())
-            .poll()
+            .poll_background()
             .await
             .unwrap_err();
         assert!(cache.snapshot().is_err(), "{name}");
@@ -337,7 +338,7 @@ fn measure_model_list_polls() {
         "poll of the same list",
     ] {
         report(&all, name, || {
-            let (result, step) = runtime.block_on(longest_step(poller.poll()));
+            let (result, step) = runtime.block_on(longest_step(poller.poll_background()));
             (result.unwrap(), step)
         });
     }
@@ -364,7 +365,7 @@ fn measure_model_list_polls_on_changing_threads() {
         .unwrap();
     let route = Arc::new(PagedRoute::default());
     let cache = Arc::new(CatalogCache::open(dir.join("fusiform-lkg.json")));
-    let poller = Arc::new(CatalogPoller::with_route(route.clone(), identity(), cache));
+    let poller = CatalogPoller::with_route(route.clone(), identity(), cache);
     println!("| poll | RSS before | RSS after | RSS trimmed |\n|---|---|---|---|");
     for edition in 0..20 {
         route.serve(&dir, &measured_list(edition), PAGE_BYTES);
@@ -382,7 +383,7 @@ fn measure_model_list_polls_on_changing_threads() {
         }
         let poller = poller.clone();
         runtime
-            .block_on(runtime.spawn(async move { poller.poll().await }))
+            .block_on(runtime.spawn(async move { poller.poll_background().await }))
             .unwrap()
             .unwrap();
         let after = resident();
@@ -399,14 +400,20 @@ fn measure_model_list_polls_on_changing_threads() {
 #[ignore = "a measurement: run it built optimized, see its docs"]
 fn measure_model_list_start_from_the_saved_copy() {
     let path = test_dir().join("fusiform-lkg.json");
-    let saved = serde_json::to_vec(&measured_list(0)).unwrap();
-    broca_owner_only::OpenOptions::new()
+    let mut saved = broca_owner_only::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(&path)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, &saved))
         .unwrap();
+    // A real list is already in the saved copy's form. Copying it, not parsing it here, leaves
+    // the heap as a start finds it.
+    match std::env::var("BROCA_MODEL_LIST") {
+        Ok(real) => {
+            std::io::copy(&mut std::fs::File::open(real).unwrap(), &mut saved).unwrap();
+        }
+        Err(_) => serde_json::to_writer(&saved, &model_list(REAL_ROWS, 0)).unwrap(),
+    }
     drop(saved);
     broca_memory_relief::release_freed_memory();
     let all = Counting::start();

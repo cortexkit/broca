@@ -342,16 +342,17 @@ pub fn resolve_cache_policy(
     }
 }
 
-/// Whether Moonshot's paid API serves a run on `model` through `provider`, by the catalog's
-/// current route. An auth method that picks its own wire family leaves that route.
+/// Whether Moonshot's paid API serves a run on `model` through `provider`, by its route in
+/// `catalog`, the list the run freezes its endpoint from. An auth method that picks its own wire
+/// family leaves that route.
 pub fn on_moonshot_paid_api(
+    catalog: Option<&broca_catalog::CatalogSnapshot>,
     family_override: Option<WireFamilyId>,
     provider: &str,
-    model: &broca_protocol::ModelHandle,
+    model: &str,
 ) -> bool {
     family_override.is_none()
-        && broca_catalog::catalog()
-            .is_ok_and(|catalog| catalog.is_moonshot_paid_api(provider, &model.model_id))
+        && catalog.is_some_and(|catalog| catalog.is_moonshot_paid_api(provider, model))
 }
 
 /// The refusal a `session.send` gets for its `cache` member before anything is decoded or

@@ -40,6 +40,8 @@ fn fixture(held: bool) -> (StoredLineage, RegistrationRow, LateEntry) {
             records,
             run: None,
             foreign: Vec::new(),
+            confirmed_through: u64::MAX,
+            frozen: false,
         }),
         RegistrationRow {
             call: LateResultRegistration {
@@ -95,4 +97,78 @@ fn a_store_cancel_settles_without_delivery_before_the_run_ends() {
         None,
         "cancelling is not a committed terminal"
     );
+}
+
+#[test]
+fn a_store_cancel_intent_does_not_settle_the_feed_of_a_frozen_chat() {
+    let (mut view, row, entry) = fixture(true);
+    let StoredLineage::Readable(held) = &mut view else {
+        unreachable!()
+    };
+    let held = Arc::get_mut(held).unwrap();
+    held.frozen = true;
+    held.records.push((
+        3,
+        Record::CancelRequest(CancelRequest {
+            run_id: "run".into(),
+            at: CancelPoint::Now,
+        }),
+    ));
+    assert!(matches!(
+        view.classify("tools", &entry, &row),
+        Classified::Blocked(_)
+    ));
+    assert_eq!(
+        view.retirement_reason(&row.call.call_key),
+        None,
+        "cancelling is not a committed terminal"
+    );
+}
+
+/// A call's end can stand in the log without being synced, after a crash or a failed write. A
+/// chat that isn't frozen settles the result by it at once, without opening the session. In a
+/// frozen chat the session's writer has to confirm the end first.
+#[test]
+fn only_a_frozen_chat_asks_its_writer_to_confirm_a_calls_end() {
+    for frozen in [false, true] {
+        let (mut view, row, entry) = fixture(true);
+        let StoredLineage::Readable(held) = &mut view else {
+            unreachable!()
+        };
+        let held = Arc::get_mut(held).unwrap();
+        held.frozen = frozen;
+        held.confirmed_through = 2;
+        held.records.push((
+            3,
+            Record::ToolOutcome(broca_session_store::record::ToolOutcome {
+                run_id: "run".into(),
+                batch_id: "run-b1".into(),
+                tool_call_id: ToolCallId("call".into()),
+                outcome: CallOutcome::Completed,
+                result_digest: broca_session_store::codec::Digest([0; 32]),
+                is_error: false,
+                reason: None,
+                finished_at_ms: Some(3),
+                detail: None,
+                hooks: None,
+                call_key: None,
+                yielded_by: None,
+                display_fact: None,
+                activity_watermark_ms: None,
+                unsent_intent_key: None,
+            }),
+        ));
+        let expected = if frozen {
+            Classified::Delivered
+        } else {
+            Classified::NoOp
+        };
+        assert_eq!(view.classify("tools", &entry, &row), expected);
+
+        let StoredLineage::Readable(held) = &mut view else {
+            unreachable!()
+        };
+        Arc::get_mut(held).unwrap().confirmed_through = 3;
+        assert_eq!(view.classify("tools", &entry, &row), Classified::NoOp);
+    }
 }

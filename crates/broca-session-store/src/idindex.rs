@@ -2,7 +2,8 @@
 //!
 //! Run ids, submission ids, send ids, call keys and refresh generations are random or unordered,
 //! so a directory can't find them by range. The index maps each one to the seqs of every sealed
-//! ledger record that names it, and the caller reads those records through the ledger directory
+//! ledger record that names it (an archive's call keys: of the transcript record that carries
+//! it, see [`archived_call_entries`]), and the caller reads those records through the ledger directory
 //! and decides which of them answers its question. Ids in records still in the open log are
 //! found through the open log's own index in memory, [`OpenIds`] (see `Session::find_id`). A seal
 //! moves a record and its ids out of the open log in the same change, so an id is always in one
@@ -93,8 +94,10 @@ impl IdKind {
     }
 }
 
-/// The ids `record` names. Only ledger records are indexed: every id a transcript record names
-/// is also named by a ledger record of the same run or send.
+/// The ids `record` names. Only ledger records name one here: every id a transcript record names
+/// is also named by a ledger record of the same run or send. An imported call is the exception,
+/// since no run of this session dispatched it; an archive files its key with
+/// [`archived_call_entries`].
 ///
 /// Fields owned by other components (a steer's receipt, an event's body) are read only for
 /// the idempotency keys this list names, using their field names in the records.
@@ -185,6 +188,10 @@ pub fn record_ids(record: &Record) -> Vec<(IdKind, String)> {
         Record::PlanNotes(_) => {}
         // The operational fold keeps a persistent run's notes; nothing looks one up by id.
         Record::PersistentNote(_) => {}
+        // The fold carries the active freeze. Neither transition is a send receipt.
+        Record::HarnessFrozen(_) | Record::HarnessThawed(_) => {}
+        // A saved payload belongs to its open call, not to an index keyed by provider call key.
+        Record::HarnessHeldResult(_) => {}
         // A steer's send id is part of its receipt, which the queue owns.
         Record::Steer(steer) => {
             let receipt = steer
@@ -814,6 +821,50 @@ pub fn entries_for(key: &[u8; 32], records: &[(u64, Record)]) -> Vec<Entry> {
         }
     }
     entries
+}
+
+/// The namespace byte of an archive's call keys among the index's hashes, which no
+/// [`IdKind::code`] may take. It is no `IdKind`, because a lookup by `IdKind` reads ledger
+/// records, and these entries name transcript records.
+const ARCHIVED_CALL: u8 = 10;
+
+/// The key an archive's call is filed under. A call key is unique only within the runner that
+/// minted it, so `carrier` is part of the hash (`None` for a key broca minted), with its length
+/// before it: no other carrier and key join to the same bytes.
+pub fn archived_call_hash(key: &[u8; 32], carrier: Option<&str>, call_key: &str) -> Id128 {
+    let named = carrier.unwrap_or_default();
+    let mut input = Vec::with_capacity(10 + named.len() + call_key.len());
+    input.push(ARCHIVED_CALL);
+    input.push(u8::from(carrier.is_some()));
+    input.extend_from_slice(&(named.len() as u64).to_le_bytes());
+    input.extend_from_slice(named.as_bytes());
+    input.extend_from_slice(call_key.as_bytes());
+    let digest = crate::prune::keyed_digest(key, &input);
+    Id128(digest.0[..16].try_into().expect("16 of 32 bytes"))
+}
+
+/// The index entries of the tool calls whose facts `transcript` holds: the transcript records a
+/// seal moves out of an archive's open log. Each entry names the seq of the `TurnFacts` record
+/// carrying the key. A record leaves the open log once, in the change that commits its entries,
+/// so a call is filed once: a seal that failed left the old index root in force.
+///
+/// Only an archive session files these, and it does so from its first seal, so a key its index
+/// doesn't hold is on none of its sealed messages. Another session's index says nothing about
+/// calls that no ledger record names.
+pub fn archived_call_entries(key: &[u8; 32], transcript: &[(u64, Record)]) -> Vec<Entry> {
+    transcript
+        .iter()
+        .filter_map(|(seq, record)| match record {
+            Record::TurnFacts(turn) => Some((*seq, turn)),
+            _ => None,
+        })
+        .flat_map(|(seq, turn)| {
+            turn.calls.iter().map(move |call| Entry {
+                hash: archived_call_hash(key, call.carrier.as_deref(), &call.call_key),
+                seq,
+            })
+        })
+        .collect()
 }
 
 /// Whether `record` names `id` as a `kind`: what a lookup checks of every record it reads back,

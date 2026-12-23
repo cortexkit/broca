@@ -40,16 +40,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// (`end_paused`). A restart pause resumes after routes register. An account-limit pause
     /// or a spend-limit pause rebuilds its timer from its durable evidence.
     pub(super) async fn recover(&mut self) {
+        self.close_saved_held_releases();
         self.bill_owed().await;
         self.bill_recorded_idle_warms().await;
         if self.park_held().await {
             return;
         }
+        let frozen = self.harness_frozen();
         let operations = self.session.operations();
         let Some(run) = operations.run.as_ref().filter(|run| run.finished.is_none()) else {
             return self.drain().await;
         };
         if run.paused == Some(broca_protocol::PauseReason::Restart) && run.cancel.is_none() {
+            if frozen {
+                return;
+            }
             if self.interrupt_waits_on_pause() {
                 return self.end_paused().await;
             }
@@ -58,8 +63,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             return;
         }
-        let mode = match recovery_mode(run) {
+        let mode = match recovery_mode(run, frozen) {
             Some(mode) => mode,
+            None if frozen => return,
             None => {
                 if self.interrupt_waits_on_pause() {
                     return self.end_paused().await;
@@ -98,14 +104,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         match self.recovery_start(run) {
             Ok(start) => {
-                // A stop acknowledged before the restart is owed at once: a stop asked for now,
-                // or any stop of a paused run, which has no step boundary left to wait for.
-                let stop_now = run.cancel == Some(broca_session_store::record::CancelPoint::Now)
-                    || (run.cancel.is_some() && run.paused.is_some());
-                if stop_now {
+                if super::harness_freeze::recovery_stops_now(run) {
                     let cancel = CancellationToken::new();
                     cancel.cancel();
                     self.start_run_under(start, None, None, mode, cancel).await;
+                    if frozen {
+                        self.run_current_to_end().await;
+                    }
                 } else {
                     self.start_run(start, None, None, mode).await;
                 }
@@ -114,6 +119,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // restart continues as any restart pause does.
                 if matches!(mode, StoreRunMode::Seal(_)) {
                     self.run_current_to_end().await;
+                    if frozen {
+                        return;
+                    }
                     // An interrupt queued before the crash ends the paused run, and the seal's own
                     // end already started that ending (`finish_run`). Its pause still stands here
                     // until the ending is written, but nothing is left to recover.
@@ -172,7 +180,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             || self
                 .registry
                 .as_ref()
-                .is_some_and(|registry| registry.stopping_signal().is_cancelled())
+                .is_some_and(crate::registry::RegistryHandle::is_stopping)
     }
 
     pub(super) fn restart_recovery(&self) -> RestartRecovery {
@@ -184,7 +192,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     pub(super) async fn resume_restart_pause(&mut self) -> Result<RestartRecovery, String> {
-        if self.run.is_some() || self.is_accepting_drain() {
+        if self.harness_frozen() || self.run.is_some() || self.is_accepting_drain() {
             return Ok(self.restart_recovery());
         }
         let Some(run) = self.session.operations().run.as_ref().filter(|run| {

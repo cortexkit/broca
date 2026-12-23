@@ -105,6 +105,16 @@ pub enum LineageCmd {
     ResumeHeld {
         reply: oneshot::Sender<Result<(), String>>,
     },
+    #[doc(hidden)]
+    AcceptHeldResult {
+        entry: Box<crate::held_slots::HeldIntake>,
+        reply: oneshot::Sender<Result<crate::held_slots::HeldIntakeDecision, String>>,
+    },
+    #[cfg(test)]
+    HarnessTransitionForTest {
+        record: Box<broca_session_store::record::Record>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Start a run now (idle) or durably queue it (active). The submission payload stays
     /// boxed because it is much larger than the other command variants.
     Send {
@@ -307,6 +317,7 @@ pub enum SendOutcome {
     },
     RouteDecisionFixed,
     AccountRouteFixed,
+    HarnessFrozen,
     SessionMoving {
         cut_id: String,
     },
@@ -557,6 +568,8 @@ pub enum ReleaseOutcome {
     Unowned,
     RevisionChanged(Box<broca_wire::HeadResponse>),
     RunActive(cortexkit_role_llm_runner::session_retention::RunActiveState),
+    /// The session was left, and a reference to its messages may be held elsewhere.
+    PartInUse,
     Reopen,
     Error(String),
 }

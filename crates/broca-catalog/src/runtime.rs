@@ -582,9 +582,8 @@ impl RowExclusion {
             fact = %self.fact,
             reason = %self.reason,
             last_known_good_kept = self.kept_previous,
-            "fusiform catalog row excluded: {}",
-            self.describe(),
-        );
+            "fusiform catalog row excluded",
+        )
     }
 }
 
@@ -592,10 +591,27 @@ impl RowExclusion {
 ///
 /// This deliberately exposes only serving accessors. It does not dereference to the legacy
 /// generic catalog, because doing so would require retaining or reconstructing that catalog.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CatalogSnapshot(Arc<LoadedCatalog>);
 
+impl std::fmt::Debug for CatalogSnapshot {
+    /// Which list it is, without its thousands of rows.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogSnapshot")
+            .field("catalog_version", &self.catalog_version())
+            .field("trust_id", &self.trust_id())
+            .finish_non_exhaustive()
+    }
+}
+
 impl CatalogSnapshot {
+    /// Every field of the installed catalog as text, for tests that compare two of them whole.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn contents_for_test(&self) -> String {
+        format!("{:#?}", self.0)
+    }
+
     /// Model ids from the published catalog, including present rows admission cannot serve.
     /// Discovery needs those rows as well, since routing expands an `all` list independently.
     pub fn published_models(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -2176,12 +2192,27 @@ pub enum CatalogRefreshError {
         installed: i64,
         received: i64,
     },
+    /// The caller of [`CatalogCache::refresh_polled`] withdrew the response before it replaced
+    /// anything. The response itself was not refused, so this counts as no refusal.
+    Discarded,
+}
+
+/// When [`CatalogCache::refresh_polled`] asks its caller whether to go on. Both questions are
+/// asked while no other refresh can write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallStep {
+    /// Before the response is compared with the installed catalog or anything is written.
+    Start,
+    /// Last of all: the new copy is written and synced beside the old one, and a yes replaces
+    /// first the saved catalog and then the one in memory.
+    Replace,
 }
 
 impl std::fmt::Display for CatalogRefreshError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Catalog(error) => write!(f, "assemble fusiform catalog: {error}"),
+            Self::Discarded => write!(f, "fusiform response was discarded before it was installed"),
             Self::Stale {
                 installed,
                 received,
@@ -2341,7 +2372,7 @@ impl CatalogCache {
     /// Replace the ordinary catalog after parsing it and atomically persist the LKG.
     /// A refresh that cannot survive restart leaves the prior document in place.
     pub fn refresh(&self, response: FusiformCatalogResponse) -> Result<(), CatalogRefreshError> {
-        self.refresh_with_poll_summary(response.into(), BTreeMap::new(), None)
+        self.refresh_with_poll_summary(response.into(), BTreeMap::new(), None, |_| true)
     }
 
     /// Refresh the cache after a complete poll, carrying the poll start time and page count so the
@@ -2349,6 +2380,10 @@ impl CatalogCache {
     /// replaces that method's overlay, including an empty map for an explicitly absent plane.
     /// An omitted method keeps the last successful overlay, if any, unless the response has
     /// another trust id than the installed catalog; then that overlay is absent.
+    ///
+    /// The wait for another refresh and for the disk can be long, so `may_install` is asked at
+    /// each [`InstallStep`] whether the response may still be installed. A no leaves the saved
+    /// and the installed catalog as they are and returns [`CatalogRefreshError::Discarded`].
     ///
     /// This waits for the disk while it holds a standard mutex, so async code must call it on a
     /// thread that may block.
@@ -2358,11 +2393,13 @@ impl CatalogCache {
         overlay_updates: AuthMethodContextLimits,
         page_count: usize,
         poll_started: Instant,
+        may_install: impl FnMut(InstallStep) -> bool,
     ) -> Result<(), CatalogRefreshError> {
         self.refresh_with_poll_summary(
             response.into(),
             overlay_updates,
             Some((page_count, poll_started)),
+            may_install,
         )
     }
 
@@ -2371,6 +2408,7 @@ impl CatalogCache {
         response: PackedCatalogResponse,
         overlay_updates: AuthMethodContextLimits,
         poll_summary: Option<(usize, Instant)>,
+        may_install: impl FnMut(InstallStep) -> bool,
     ) -> Result<(), CatalogRefreshError> {
         // Each correction at debug: fusiform sends every one again with each catalog, so at info
         // they filled the log with the same 204 lines every refresh.
@@ -2384,7 +2422,7 @@ impl CatalogCache {
         let catalog_version = response.catalog_version;
         let resolved_at_ms = response.resolved_at_ms;
         let model_count = response.models.len();
-        let outcome = self.refresh_inner(response, overlay_updates);
+        let outcome = self.refresh_inner(response, overlay_updates, may_install);
         // Recorded here rather than at each return so a future arm cannot forget it: the whole
         // point is distinguishing a poll that missed once from one that will never succeed.
         let mut refusals = self
@@ -2393,6 +2431,7 @@ impl CatalogCache {
             .expect("catalog refusal lock poisoned");
         match &outcome {
             Ok(()) => *refusals = (0, None),
+            Err(CatalogRefreshError::Discarded) => {}
             Err(error) => {
                 *refusals = (refusals.0.saturating_add(1), Some(error.to_string()));
                 let mut total = self
@@ -2409,13 +2448,13 @@ impl CatalogCache {
                     u64::try_from(poll_started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 tracing::info!(
                     target: "catalog",
-                    "fusiform catalog refresh succeeded pages={} catalog_version={} resolved_at_ms={} models={} elapsed_ms={}",
-                    page_count,
-                    catalog_version,
-                    resolved_at_ms,
-                    model_count,
-                    elapsed_ms,
-                );
+                    pages = page_count,
+                    catalog_version = catalog_version,
+                    resolved_at_ms = resolved_at_ms,
+                    models = model_count,
+                    elapsed_ms = elapsed_ms,
+                    "fusiform catalog refresh succeeded",
+                )
             }
         }
         outcome
@@ -2516,6 +2555,7 @@ impl CatalogCache {
         &self,
         mut response: PackedCatalogResponse,
         overlay_updates: AuthMethodContextLimits,
+        mut may_install: impl FnMut(InstallStep) -> bool,
     ) -> Result<(), CatalogRefreshError> {
         // A backward clock step can re-arm withheld or uncertain facts. Refuse them even on
         // equal versions: a poll must not write a file that boot would reject.
@@ -2533,6 +2573,9 @@ impl CatalogCache {
             .refresh_writer
             .lock()
             .expect("catalog refresh lock poisoned");
+        if !may_install(InstallStep::Start) {
+            return Err(CatalogRefreshError::Discarded);
+        }
         // Only a catalog of the same trust period can refuse this reply or fill gaps in it. Under
         // another id (or when one of the two has none) the installed catalog is replaced whole:
         // its version, identities, names, rows and overlays say nothing about the new list.
@@ -2595,7 +2638,10 @@ impl CatalogCache {
                 &next.auth_method_context_limits,
                 &next.excluded_rows,
                 self.feature_floor.as_deref(),
+                || may_install(InstallStep::Replace),
             )?;
+        } else if !may_install(InstallStep::Replace) {
+            return Err(CatalogRefreshError::Discarded);
         }
         self.install(Arc::new(next));
         Ok(())
@@ -3028,7 +3074,7 @@ mod windows_acl_tests {
             uncertain: vec![],
             wire_corrections: vec![],
         };
-        super::lkg::persist_lkg(&path, &response).unwrap();
+        super::lkg::persist_lkg(&path, &response, || true).unwrap();
         assert!(CatalogCache::open(&path).snapshot().is_ok());
         broaden(&path);
         assert!(
@@ -3065,8 +3111,8 @@ mod windows_acl_tests {
                 output.set(output.get() + 1);
             },
             || {
-                super::lkg::persist_lkg(&path, &response).unwrap();
-                super::lkg::persist_lkg(&path, &response).unwrap();
+                super::lkg::persist_lkg(&path, &response, || true).unwrap();
+                super::lkg::persist_lkg(&path, &response, || true).unwrap();
             },
         );
         assert_eq!(

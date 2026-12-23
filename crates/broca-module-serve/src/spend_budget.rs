@@ -253,12 +253,16 @@ impl BudgetOwner for Client {
         }
     }
 
+    /// From the newest list, also for a run frozen under another one: the provider bills each
+    /// request at its price of now. The run's own list may be gone, and then nothing would be
+    /// reserved.
     fn rates(&self, provider: &str, model: &str) -> Option<CostSchedule> {
         broca_catalog::runtime::catalog()
             .ok()?
             .warm_cost_schedule(provider, model)
     }
 
+    /// From the newest list, for the reason given at `rates`.
     fn accelerated_rates(
         &self,
         provider: &str,

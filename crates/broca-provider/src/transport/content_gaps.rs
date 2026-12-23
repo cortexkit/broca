@@ -128,26 +128,30 @@ pub(super) fn log_sse_attempt(trace: &mut AttemptTrace, failed: bool) {
         return;
     }
     let gaps = trace.content_gaps.snapshot();
-    macro_rules! emit {
-            ($level:ident) => {
-                tracing::$level!(target: "provider.sse.attempt",
-                    transport = "sse", failed,
-                    max_content_gap_ms = gaps.max_content_gap_ms,
-                    first_content_ms = gaps.first_content_ms,
-                    tail_gap_ms = gaps.tail_gap_ms,
-                    max_gap_after_event = if trace.ephemeral_session { "private" } else { gaps.max_gap_after_event },
-                    "SSE attempt summary"
-                );
-            };
-        }
     if failed
         || trace
             .elapsed_since_send()
             .is_some_and(|elapsed| elapsed > Duration::from_secs(120))
     {
-        emit!(info);
+        tracing::info!(
+            target: "provider.sse.attempt",
+                    transport = "sse", failed,
+                    max_content_gap_ms = gaps.max_content_gap_ms,
+                    first_content_ms = gaps.first_content_ms,
+                    tail_gap_ms = gaps.tail_gap_ms,
+                    max_gap_after_event = if trace.ephemeral_session { "private" } else { gaps.max_gap_after_event },
+            "SSE attempt summary"
+        );
     } else {
-        emit!(debug);
+        tracing::debug!(
+            target: "provider.sse.attempt",
+                    transport = "sse", failed,
+                    max_content_gap_ms = gaps.max_content_gap_ms,
+                    first_content_ms = gaps.first_content_ms,
+                    tail_gap_ms = gaps.tail_gap_ms,
+                    max_gap_after_event = if trace.ephemeral_session { "private" } else { gaps.max_gap_after_event },
+            "SSE attempt summary"
+        );
     }
 }
 

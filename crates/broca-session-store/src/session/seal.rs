@@ -37,7 +37,7 @@ use std::collections::BTreeSet;
 use crate::backend::SessionBackend;
 use crate::checkpoint::Checkpoint;
 use crate::codec::{hex, Id128, Message as _};
-use crate::directory::{DirEntry, Pages, FANOUT};
+use crate::directory::{Appended, DirEntry, Pages, FANOUT};
 use crate::fold::conversation::Conversation;
 use crate::fold::operations::Operations;
 use crate::head::{self, LastChange, OpenLog, PendingDeletion};
@@ -69,7 +69,8 @@ pub struct Sealed {
     pub kept_records: usize,
     pub transcript_bytes: u64,
     pub ledger_bytes: u64,
-    /// Ids the sealed ledger records named, filed at level 0 of the id index.
+    /// Ids the sealed ledger records named, and in an archive the sealed calls' keys, filed at
+    /// level 0 of the id index.
     pub index_entries: usize,
     /// Entries the id index's merges wrote in this change.
     pub merged_entries: u64,
@@ -229,7 +230,7 @@ impl<B: SessionBackend> Session<B> {
         Box::pin(async move {
             let open = self.read_open_log().await?;
             let (records, _, checkpoint) = &open;
-            let cut = placing_seq(checkpoint, records, ordinal)?;
+            let cut = placing_seq(checkpoint, records, ordinal, self.starts_log())?;
             let places_before_cut = records.iter().any(|(seq, record)| {
                 *seq < cut && matches!(record, Record::Input(_) | Record::Assistant(_))
             });
@@ -351,7 +352,22 @@ impl<B: SessionBackend> Session<B> {
     }
 
     /// The open log's records, its batches and its checkpoint, read back from the backend.
+    /// Every change that replaces the log reads it here first, so an archive refuses them all
+    /// while an import is unfinished: sealed, part of an import couldn't be told from a whole one.
+    /// It also refuses rows with display facts: only [`Session::seal_import_end`] checks those.
     pub(super) async fn read_open_log(&self) -> Result<OpenLogRead, SessionError> {
+        let open = self.read_imported_log().await?;
+        super::store_features::reject_imported_displays(open.0.iter().map(|(_, r)| r))?;
+        Ok(open)
+    }
+
+    /// [`Session::read_open_log`] for the seal that checks each imported row it reads.
+    pub(super) async fn read_imported_log(&self) -> Result<OpenLogRead, SessionError> {
+        if self.head.start.is_some() && self.import_unfinished() {
+            return Err(SessionError::Fold(
+                "an archive can't be sealed while an import isn't finished".into(),
+            ));
+        }
         let open = self.head.open_log.clone().ok_or(SessionError::Backend(
             crate::backend::BackendError::Corrupt("local head without a log"),
         ))?;
@@ -366,7 +382,8 @@ impl<B: SessionBackend> Session<B> {
             &log_bind(&self.head.session_id, &self.log),
             open.synced_len,
             |body| {
-                let decoded = Checkpoint::decode(body).map_err(|e| e.to_string())?;
+                let decoded = super::stored::decode_checkpoint(&self.head, body)
+                    .map_err(|e| e.to_string())?;
                 let base = ChainBase {
                     transcript: decoded.transcript_base,
                     ledger: decoded.ledger_base,
@@ -382,15 +399,30 @@ impl<B: SessionBackend> Session<B> {
         Ok((read.records, read.batches, checkpoint))
     }
 
+    /// Which records may be the first a cut leaves in the open log: an input or an assistant
+    /// message. In an archive session that leaves out an imported row carrying results: a sealed
+    /// read of an imported call relies on every result row after it being sealed with it.
+    fn starts_log(&self) -> fn(&Record) -> bool {
+        fn places(record: &Record) -> bool {
+            matches!(record, Record::Input(_) | Record::Assistant(_))
+        }
+        if self.head.start.is_some() {
+            |record| places(record) && !segment::carries_imported_results(record)
+        } else {
+            places
+        }
+    }
+
     fn check_cut(
         &self,
         records: &[(u64, Record)],
         checkpoint: &Checkpoint,
         cut: u64,
     ) -> Result<(), SessionError> {
-        let starts_entry = records.iter().any(|(seq, record)| {
-            *seq == cut && matches!(record, Record::Input(_) | Record::Assistant(_))
-        });
+        let starts_log = self.starts_log();
+        let starts_entry = records
+            .iter()
+            .any(|(seq, record)| *seq == cut && starts_log(record));
         let before = conversation_at(checkpoint, records, cut).map_err(SessionError::Fold)?;
         if !starts_entry || before.open_tool_turn().is_some() || owes_facts(records, cut) {
             return Err(SessionError::BadCut(cut));
@@ -474,17 +506,20 @@ impl<B: SessionBackend> Session<B> {
         // The commit settles the intent, so state carried past it has no open change.
         let mut settled = Operations::clone(&self.operations);
         settled.open_change = None;
+        // Only the seal of an import's end keeps everything, and it makes any session an archive
+        // (see `SessionFacts::archive`). The next part number must not depend on the rows it
+        // seals, so their highest is kept from here on. It is never 0, by which a load
+        // recognises such a session.
+        at_cut.session = self.conversation.session;
+        if pruning == Pruning::Nothing {
+            at_cut.session.archive = true;
+            let sealed = crate::placement::window_tag_high(&self.conversation);
+            settled.tag_high_water = settled.tag_high_water.max(sealed).max(1);
+        }
         // The media index current through the intent, saved with the new checkpoint; an index the
         // checkpoint no longer names is deleted with the rest of what the change replaced.
         let (mut media, media_replaced) = self.media_for_seal(&name, intent_seq).await?;
 
-        let pages = Pages {
-            backend: &self.backend,
-            addr: &self.addr,
-            session: self.head.session_id,
-            key: &key,
-            fanout: FANOUT,
-        };
         let mut sealed = Sealed {
             change,
             transcript_records: transcript.len(),
@@ -498,41 +533,19 @@ impl<B: SessionBackend> Session<B> {
         };
         let mut replaced = Vec::new();
         replaced.extend(media_replaced);
+        if self.head.start.is_some() {
+            replaced.extend(super::import::replaced_id_maps(
+                checkpoint.operational.imported_ids.as_ref(),
+                records,
+                settled.imported_ids.as_ref(),
+            ));
+        }
         let mut transcript_dir = self.head.transcript_dir.clone();
         if !transcript.is_empty() {
-            let object = format!("{name}/t");
-            let (placed_before, placed_after) =
-                placed_counts(&checkpoint.conversation, &transcript).map_err(SessionError::Fold)?;
-            let ordinals =
-                (placed_after > placed_before[0]).then(|| (placed_before[0] + 1, placed_after));
-            let bytes = segment::build(
-                &key,
-                object.as_bytes(),
-                &transcript,
-                SegmentMeta {
-                    session_id: self.head.session_id,
-                    created_at_ms: now_ms,
-                    prefixes: Vec::new(),
-                    leading: Some(checkpoint.conversation.encode()),
-                    trailer: None,
-                    log_start: None,
-                    placed_before,
-                },
-            )
-            .map_err(SessionError::Segment)?;
-            sealed.transcript_bytes = bytes.len() as u64;
-            self.backend
-                .put_object(&self.addr, &object, &bytes, self.version)
+            let (bytes, appended) = self
+                .seal_transcript(&name, &checkpoint.conversation, &transcript, now_ms)
                 .await?;
-            let appended = pages
-                .append(
-                    transcript_dir.as_ref(),
-                    entry(object, &transcript, bytes.len(), now_ms, ordinals),
-                    &format!("{name}/dt"),
-                    self.version,
-                )
-                .await
-                .map_err(SessionError::Directory)?;
+            sealed.transcript_bytes = bytes;
             replaced.extend(appended.replaced);
             transcript_dir = Some(appended.root);
         }
@@ -555,7 +568,14 @@ impl<B: SessionBackend> Session<B> {
         }
         .encode();
         let ledger_sealed = self
-            .seal_ledger(&name, &ledger, &settled, &checkpoint_body, now_ms)
+            .seal_ledger(
+                &name,
+                &ledger,
+                &transcript,
+                &settled,
+                &checkpoint_body,
+                now_ms,
+            )
             .await?;
         sealed.ledger_bytes = ledger_sealed.bytes;
         sealed.index_entries = ledger_sealed.index_entries;
@@ -668,12 +688,73 @@ impl<B: SessionBackend> Session<B> {
         })
     }
 
+    /// Seals `transcript`, records of an open log that started from `leading`, into one segment of
+    /// the change `name`, and adds it to the end of the transcript directory. Returns the
+    /// segment's size and the directory's new root.
+    pub(super) async fn seal_transcript(
+        &self,
+        name: &str,
+        leading: &Conversation,
+        transcript: &[(u64, Record)],
+        now_ms: u64,
+    ) -> Result<(u64, Appended), SessionError> {
+        let key = self.key.frame_key();
+        let object = format!("{name}/t");
+        let (placed_before, placed_after) =
+            placed_counts(leading, transcript).map_err(SessionError::Fold)?;
+        let ordinals =
+            (placed_after > placed_before[0]).then(|| (placed_before[0] + 1, placed_after));
+        let build = if self.head.start.is_some() {
+            segment::build_archive
+        } else {
+            segment::build
+        };
+        let bytes = build(
+            &key,
+            object.as_bytes(),
+            transcript,
+            SegmentMeta {
+                session_id: self.head.session_id,
+                created_at_ms: now_ms,
+                prefixes: Vec::new(),
+                leading: Some(leading.encode()),
+                trailer: None,
+                log_start: None,
+                placed_before,
+            },
+        )
+        .map_err(SessionError::Segment)?;
+        self.backend
+            .put_object(&self.addr, &object, &bytes, self.version)
+            .await?;
+        let pages = Pages {
+            backend: &self.backend,
+            addr: &self.addr,
+            session: self.head.session_id,
+            key: &key,
+            fanout: FANOUT,
+        };
+        let appended = pages
+            .append(
+                self.head.transcript_dir.as_ref(),
+                entry(object, transcript, bytes.len(), now_ms, ordinals),
+                &format!("{name}/dt"),
+                self.version,
+            )
+            .await
+            .map_err(SessionError::Directory)?;
+        Ok((bytes.len() as u64, appended))
+    }
+
     /// Seals a change's ledger records into one ledger segment, with `settled` (the operational
-    /// state once the change commits) as its trailer, and files their ids in the id index.
+    /// state once the change commits) as its trailer, and files their ids in the id index. In an
+    /// archive session it also files the call keys of `transcript`, the transcript records the
+    /// change seals, which no ledger record names.
     pub(super) async fn seal_ledger(
         &self,
         name: &str,
         ledger: &[(u64, Record)],
+        transcript: &[(u64, Record)],
         settled: &Operations,
         log_start: &[u8],
         now_ms: u64,
@@ -727,7 +808,11 @@ impl<B: SessionBackend> Session<B> {
             Some(name) => index.read(name).await.map_err(SessionError::Index)?,
             None => IndexRoot::default(),
         };
-        let entries = idindex::entries_for(&idindex::hash_key(&self.key), ledger);
+        let hash_key = idindex::hash_key(&self.key);
+        let mut entries = idindex::entries_for(&hash_key, ledger);
+        if self.head.start.is_some() {
+            entries.extend(idindex::archived_call_entries(&hash_key, transcript));
+        }
         let index_entries = entries.len();
         let updated = index
             .update(root, entries, name, self.version)
@@ -924,11 +1009,13 @@ fn owes_facts(records: &[(u64, Record)], cut: u64) -> bool {
 /// earlier message still waiting for its `EntryFacts` (see `segment::groups`: messages placed
 /// together come before all their facts, and a log starting between them would leave a sealed
 /// message's facts in the open log). Every entry the log knows counts: those it placed, and an
-/// assistant message waiting for its results.
+/// assistant message waiting for its results. `starts_log` says which records can start a log
+/// (see `Session::starts_log`).
 fn placing_seq(
     checkpoint: &Checkpoint,
     records: &[(u64, Record)],
     ordinal: u64,
+    starts_log: fn(&Record) -> bool,
 ) -> Result<u64, SessionError> {
     let known = |conversation: &Conversation| {
         conversation.placed + u64::from(conversation.open_tool_turn().is_some())
@@ -957,7 +1044,7 @@ fn placing_seq(
             .map_err(|e| SessionError::Fold(format!("conversation: {e:?}")))?;
         let after = known(&conversation);
         if after > before && before < ordinal {
-            if matches!(record, Record::Input(_) | Record::Assistant(_)) && !open_before {
+            if starts_log(record) && !open_before {
                 start = Some(*seq);
             }
             reached |= after >= ordinal;

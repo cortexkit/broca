@@ -322,8 +322,14 @@ pub(crate) async fn dispatch(
     // The mover shows only a refusal's code, so the reason is kept here, on the computer that
     // refused: many codes (`unavailable` above all) stand for several causes.
     if let Err(refusal) = &result {
-        tracing::warn!(op = %rpc.method, cut_id = %observation.cut_id, code = ?refusal.code,
-            message = %refusal.message, detail = ?refusal.detail, "agent-data op refused");
+        tracing::warn!(
+            op = %rpc.method,
+            cut_id = %observation.cut_id,
+            code = ?refusal.code,
+            error_message = %refusal.message,
+            detail = ?refusal.detail,
+            "agent-data op refused",
+        )
     }
     result
 }
@@ -779,6 +785,12 @@ impl MoveDriver for Driver {
                     return json!({"state":"idle"});
                 }
                 if let Some(reason) = &observation.busy_reason {
+                    if reason == broca_module::move_files::store::HARNESS_FREEZE_BUSY {
+                        return json!({"state":"busy","reason_code":reason,"reason":"session is frozen for a harness move"});
+                    }
+                    if reason == broca_module::move_files::store::NOT_CARRIED {
+                        return json!({"state":"busy","reason_code":reason,"reason":"the chat's older messages are in other sessions, which a copy doesn't carry yet"});
+                    }
                     if reason == contract::busy::reason_codes::RUN_ACTIVE {
                         if let Some(run_id) = &observation.busy_run_id {
                             return json!({"state":"busy","reason_code":reason,"reason":format!("session has pending {reason}"),"detail":{"run_id":run_id}});

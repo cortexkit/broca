@@ -1,0 +1,1054 @@
+use broca_protocol::content::{MediaKind, MediaRef, Message, ToolCall, ToolOutput, ToolResult};
+use broca_protocol::ids::ToolCallId;
+use serde_json::json;
+
+use super::*;
+use crate::record::CallFacts;
+
+fn text(text: &str) -> ContentBlock {
+    ContentBlock::Text { text: text.into() }
+}
+
+fn call(id: &str) -> ContentBlock {
+    ContentBlock::ToolCall(ToolCall {
+        tool_call_id: ToolCallId(id.into()),
+        tool_name: "catalog".into(),
+        input: Json::from_value(&json!({})),
+        thought_signature: None,
+        provider_state: None,
+    })
+}
+
+fn result(id: &str) -> ContentBlock {
+    ContentBlock::ToolResult(ToolResult {
+        tool_call_id: ToolCallId(id.into()),
+        output: ToolOutput::Text { text: "7".into() },
+        is_error: false,
+        cut: None,
+        provider_error_code: None,
+    })
+}
+
+/// Reasoning, text, a call with its result, and three calls without one.
+fn reply() -> Message {
+    let reasoning = ContentBlock::Reasoning {
+        text: "look it up".into(),
+        signature: None,
+    };
+    let blocks = vec![
+        reasoning,
+        text("One moment."),
+        call("answered"),
+        result("answered"),
+        call("cut"),
+        call("lost"),
+        call("bare"),
+    ];
+    Message::new(Role::Assistant, blocks)
+}
+
+/// The facts of [`reply`]'s calls: the last one has none.
+fn turn() -> TurnFacts {
+    let call = |id: &str, unanswered| CallFacts {
+        tool_call_id: ToolCallId(id.into()),
+        call_key: format!("key-{id}"),
+        schema_pin: None,
+        carrier: None,
+        dispatched_to: None,
+        dispatched_at_ms: None,
+        finished_at_ms: None,
+        unanswered,
+        tool_route: None,
+        display_fact: None,
+    };
+    TurnFacts {
+        ordinal: 2,
+        calls: vec![
+            call("answered", None),
+            call("cut", Some(Unanswered::NotExecuted)),
+            call("lost", Some(Unanswered::Interrupted)),
+        ],
+    }
+}
+
+fn notice() -> RideNotice {
+    RideNotice {
+        part: 0,
+        send_id: "send-1".into(),
+        sender: "example-module".into(),
+        call_key: "key-answered".into(),
+        text: "a reminder".into(),
+        speaks_for: None,
+        named_speaker: None,
+    }
+}
+
+fn file(mime: &str) -> ContentBlock {
+    ContentBlock::Media(MediaRef {
+        kind: MediaKind::Document,
+        mime: mime.into(),
+        byte_size: 3,
+        sha256: "0".repeat(64),
+        width: None,
+        height: None,
+    })
+}
+
+/// A person's words in the host's frame, an empty text, and a note.
+fn prompt() -> Message {
+    let blocks = vec![text("<é>words</é>"), text(""), text("note")];
+    Message::new(Role::User, blocks)
+}
+
+fn on_reply(value: Value) -> Checked<Json> {
+    check(
+        &value.to_string(),
+        &reply(),
+        Some(&turn()),
+        &[notice(), notice()],
+    )
+}
+
+fn on_prompt(value: Value) -> Checked<Json> {
+    check(&value.to_string(), &prompt(), None, &[])
+}
+
+/// Two files with a text between them.
+fn on_files(value: Value) -> Checked<Json> {
+    let blocks = vec![file("application/pdf"), text("and"), file("image/svg+xml")];
+    check(
+        &value.to_string(),
+        &Message::new(Role::User, blocks),
+        None,
+        &[],
+    )
+}
+
+fn refusal(
+    member: Member,
+    field: Option<&'static str>,
+    block: Option<usize>,
+    problem: Problem,
+) -> ImportedDisplayError {
+    ImportedDisplayError {
+        member: Some(member),
+        field,
+        block,
+        problem,
+    }
+}
+
+#[test]
+fn each_member_is_accepted_and_comes_back_as_written() {
+    let mut accepted = HashSet::new();
+    for value in [
+        json!({"completed_at": 0}),
+        json!({"completed_at": u64::MAX}),
+        json!({"part_keys": ["0", "1", "2", "3", "4", "5", "6"]}),
+        json!({"run": {"run_id": "run-1", "episode": "1", "final": false}}),
+        json!({"runner_entry": {"code": "host_stored_no_reply"}}),
+        json!({"listed": false}),
+        json!({"omitted": [4, 0, 3]}),
+        json!({"part_numbers": [null, 8, 11, null, null, 12, u64::MAX]}),
+        json!({"part_numbers": [null, 8, null, null, null, null, 9], "omitted": [2]}),
+        json!({"numbers_unknown": true}),
+        json!({"numbers_unknown": true, "part_numbers": [null, null, null, null, null, null, null]}),
+        json!({"host_parts": [{"part": "0", "host_code": "server_fallback"}, {"part": "1"}]}),
+        json!({"part_orders": [
+            {"part": "0", "order": 0}, {"part": "1", "order": 1}, {"part": "2", "order": 7},
+            {"part": "4", "order": 8}, {"part": "5", "order": 20}, {"part": "6", "order": 21},
+        ]}),
+        json!({"model_fallback": {"requested": "acme/one", "answered": "acme/two"}}),
+        json!({"notice_modes": [null, "turn_system_cleared"]}),
+        json!({"model_fallback": {"requested": "one", "answered": "two", "by": "client",
+            "category": "a-b_1", "cause": "round"}}),
+        json!({"tools": [
+            {"part": 2, "name": "lookup", "provider_executed": true},
+            {"part": 3, "output_format": "json"},
+            {"part": 5, "indeterminate": true, "unanswered": "gone_quiet"},
+            {"part": 4, "unanswered": "arguments_incomplete"},
+        ]}),
+    ] {
+        let stored = on_reply(value.clone()).unwrap_or_else(|error| panic!("{value}: {error}"));
+        assert_eq!(stored.parse(), value);
+        let again = check(
+            stored.text(),
+            &reply(),
+            Some(&turn()),
+            &[notice(), notice()],
+        )
+        .unwrap();
+        assert_eq!(again, stored, "the stored text passes the same check");
+        accepted.extend(value.as_object().unwrap().keys().cloned());
+    }
+    let framed = json!({"host_frames": [
+        {"part": 0, "code": "mid_turn", "head_bytes": 4, "tail_bytes": 5},
+        {"part": 2, "code": "mid_turn", "head_bytes": 0, "tail_bytes": 4},
+    ]});
+    assert_eq!(on_prompt(framed.clone()).unwrap().parse(), framed);
+    accepted.insert("host_frames".into());
+    let names = json!({"file_names": [{"part": 0, "name": "é".repeat(511) + "ab"}, {"part": 2, "name": "b"}]});
+    assert_eq!(on_files(names.clone()).unwrap().parse(), names);
+    accepted.insert("file_names".into());
+    for member in Member::ALL {
+        assert!(accepted.contains(member.as_str()), "{member:?} has no case");
+    }
+}
+
+#[test]
+fn each_member_refuses_what_it_does_not_take() {
+    use Member::*;
+    use Problem::*;
+    let mut refused = HashSet::new();
+    for (value, member, field, block, problem) in [
+        (
+            json!({"completed_at": -1}),
+            CompletedAt,
+            None,
+            None,
+            BadValue,
+        ),
+        (
+            json!({"completed_at": 1.0}),
+            CompletedAt,
+            None,
+            None,
+            BadValue,
+        ),
+        (
+            json!({"completed_at": null}),
+            CompletedAt,
+            None,
+            None,
+            BadValue,
+        ),
+        (
+            json!({"part_keys": ["0"]}),
+            PartKeys,
+            None,
+            None,
+            WrongLength,
+        ),
+        (
+            json!({"part_keys": ["0", "1", "2", "3", "4", "5", "06"]}),
+            PartKeys,
+            None,
+            Some(6),
+            BadValue,
+        ),
+        (
+            json!({"part_keys": ["0", "1", "2", "3", "4", 5, "6"]}),
+            PartKeys,
+            None,
+            Some(5),
+            BadValue,
+        ),
+        (json!({"run": "run-1"}), Run, None, None, BadValue),
+        (
+            json!({"run": {"run_id": "run-1", "episode": "1"}}),
+            Run,
+            Some("final"),
+            None,
+            MissingMember,
+        ),
+        (
+            json!({"run": {"run_id": 1, "episode": "1", "final": true}}),
+            Run,
+            Some("run_id"),
+            None,
+            BadValue,
+        ),
+        (
+            json!({"run": {"run_id": "run-1", "episode": null, "final": true}}),
+            Run,
+            Some("episode"),
+            None,
+            BadValue,
+        ),
+        (
+            json!({"runner_entry": {}}),
+            RunnerEntry,
+            Some("code"),
+            None,
+            MissingMember,
+        ),
+        (
+            json!({"runner_entry": {"code": ""}}),
+            RunnerEntry,
+            Some("code"),
+            None,
+            BadValue,
+        ),
+        (
+            json!({"runner_entry": {"code": "Not A Code"}}),
+            RunnerEntry,
+            Some("code"),
+            None,
+            BadValue,
+        ),
+        (
+            json!({"runner_entry": {"code": "a".repeat(65)}}),
+            RunnerEntry,
+            Some("code"),
+            None,
+            BadValue,
+        ),
+        (json!({"listed": true}), Listed, None, None, BadValue),
+        (json!({"omitted": []}), Omitted, None, None, Empty),
+        (json!({"omitted": [7]}), Omitted, None, Some(7), NoSuchBlock),
+        (json!({"omitted": [1, 1]}), Omitted, None, Some(1), Repeated),
+        (json!({"omitted": ["1"]}), Omitted, None, None, BadValue),
+        (
+            json!({"omitted": [1u64 << 32]}),
+            Omitted,
+            None,
+            None,
+            BadValue,
+        ),
+        (
+            json!({"part_numbers": [null, 1]}),
+            PartNumbers,
+            None,
+            None,
+            WrongLength,
+        ),
+        (
+            json!({"part_numbers": [null, 0, null, null, null, null, null]}),
+            PartNumbers,
+            None,
+            Some(1),
+            BadValue,
+        ),
+        (
+            json!({"part_numbers": [null, "1", null, null, null, null, null]}),
+            PartNumbers,
+            None,
+            Some(1),
+            BadValue,
+        ),
+        (
+            json!({"part_numbers": [null, 5, 5, null, null, null, null]}),
+            PartNumbers,
+            None,
+            Some(2),
+            NotAscending,
+        ),
+        (
+            json!({"part_numbers": [null, 5, 4, null, null, null, null]}),
+            PartNumbers,
+            None,
+            Some(2),
+            NotAscending,
+        ),
+        (
+            json!({"part_numbers": [1, null, null, null, null, null, null]}),
+            PartNumbers,
+            None,
+            Some(0),
+            WrongBlock,
+        ),
+        (
+            json!({"part_numbers": [null, null, 1, 2, null, null, null]}),
+            PartNumbers,
+            None,
+            Some(3),
+            WrongBlock,
+        ),
+        (
+            json!({"part_numbers": [null, 1, null, null, null, null, null], "omitted": [1]}),
+            PartNumbers,
+            None,
+            Some(1),
+            Contradiction,
+        ),
+        (
+            json!({"part_numbers": [null, 1, null, null, null, null, null], "numbers_unknown": true}),
+            PartNumbers,
+            None,
+            Some(1),
+            Contradiction,
+        ),
+        (
+            json!({"numbers_unknown": false}),
+            NumbersUnknown,
+            None,
+            None,
+            BadValue,
+        ),
+        (json!({"host_parts": []}), HostParts, None, None, Empty),
+        (
+            json!({"host_parts": [{"host_code": "note"}]}),
+            HostParts,
+            Some("part"),
+            None,
+            MissingMember,
+        ),
+        (
+            json!({"host_parts": [{"part": 1}]}),
+            HostParts,
+            Some("part"),
+            None,
+            BadValue,
+        ),
+        (
+            json!({"host_parts": [{"part": "+1"}]}),
+            HostParts,
+            Some("part"),
+            None,
+            BadValue,
+        ),
+        (
+            json!({"host_parts": [{"part": "9"}]}),
+            HostParts,
+            None,
+            Some(9),
+            NoSuchBlock,
+        ),
+        (
+            json!({"host_parts": [{"part": "3"}]}),
+            HostParts,
+            None,
+            Some(3),
+            WrongBlock,
+        ),
+        (
+            json!({"host_parts": [{"part": "1"}, {"part": "1"}]}),
+            HostParts,
+            None,
+            Some(1),
+            Repeated,
+        ),
+        (
+            json!({"host_parts": [{"part": "1"}, {"part": "0"}]}),
+            HostParts,
+            None,
+            Some(0),
+            NotAscending,
+        ),
+        (
+            json!({"host_parts": [{"part": "1", "host_code": "a b"}]}),
+            HostParts,
+            Some("host_code"),
+            Some(1),
+            BadValue,
+        ),
+        (
+            json!({"host_frames": [{"part": 0, "code": "mid_turn", "head_bytes": 0, "tail_bytes": 0}]}),
+            HostFrames,
+            None,
+            Some(0),
+            WrongBlock,
+        ),
+        (json!({"part_orders": []}), PartOrders, None, None, Empty),
+        (
+            json!({"part_orders": [{"part": "1", "order": 0}]}),
+            PartOrders,
+            None,
+            Some(1),
+            WrongBlock,
+        ),
+        (
+            json!({"part_orders": [{"part": "0", "order": 0}]}),
+            PartOrders,
+            None,
+            None,
+            WrongLength,
+        ),
+        (
+            json!({"part_orders": [{"part": "0", "order": 3}, {"part": "1", "order": 3}]}),
+            PartOrders,
+            None,
+            Some(1),
+            Repeated,
+        ),
+        (
+            json!({"part_orders": [{"part": "0", "order": 3}, {"part": "1", "order": 2}]}),
+            PartOrders,
+            None,
+            Some(1),
+            NotAscending,
+        ),
+        (
+            json!({"part_orders": [{"part": "0", "order": 0}, {"part": "1", "order": 1},
+            {"part": "2", "order": 2}, {"part": "3", "order": 3}]}),
+            PartOrders,
+            None,
+            Some(3),
+            WrongBlock,
+        ),
+        (
+            json!({"part_orders": [{"part": "0"}]}),
+            PartOrders,
+            Some("order"),
+            Some(0),
+            MissingMember,
+        ),
+        (
+            json!({"model_fallback": {"requested": "one"}}),
+            ModelFallback,
+            Some("answered"),
+            None,
+            MissingMember,
+        ),
+        (
+            json!({"model_fallback": {"requested": "", "answered": "two"}}),
+            ModelFallback,
+            Some("requested"),
+            None,
+            BadValue,
+        ),
+        (
+            json!({"model_fallback": {"requested": "one", "answered": "one"}}),
+            ModelFallback,
+            None,
+            None,
+            Contradiction,
+        ),
+        (
+            json!({"model_fallback": {"requested": "one", "answered": "two", "by": "client"}}),
+            ModelFallback,
+            None,
+            None,
+            Contradiction,
+        ),
+        (
+            json!({"model_fallback": {"requested": "one", "answered": "two", "category": "x"}}),
+            ModelFallback,
+            None,
+            None,
+            Contradiction,
+        ),
+        (
+            json!({"model_fallback": {"requested": "one", "answered": "two", "by": "someone", "cause": "round"}}),
+            ModelFallback,
+            Some("by"),
+            None,
+            BadValue,
+        ),
+        (json!({"notice_modes": []}), NoticeModes, None, None, Empty),
+        (
+            json!({"notice_modes": [null, null]}),
+            NoticeModes,
+            None,
+            None,
+            Empty,
+        ),
+        (
+            json!({"notice_modes": ["turn_system"]}),
+            NoticeModes,
+            None,
+            None,
+            WrongLength,
+        ),
+        (
+            json!({"notice_modes": [null, "tool_result"]}),
+            NoticeModes,
+            None,
+            None,
+            BadValue,
+        ),
+        (
+            json!({"notice_modes": [null, "Turn System"]}),
+            NoticeModes,
+            None,
+            None,
+            BadValue,
+        ),
+        (
+            json!({"notice_modes": [1, null]}),
+            NoticeModes,
+            None,
+            None,
+            BadValue,
+        ),
+        (
+            json!({"file_names": [{"part": 1, "name": "a"}]}),
+            FileNames,
+            None,
+            Some(1),
+            WrongBlock,
+        ),
+        (json!({"tools": []}), Tools, None, None, Empty),
+        (
+            json!({"tools": [{"part": 2}]}),
+            Tools,
+            None,
+            Some(2),
+            MissingMember,
+        ),
+        (
+            json!({"tools": [{"part": 0, "name": "lookup"}]}),
+            Tools,
+            None,
+            Some(0),
+            WrongBlock,
+        ),
+        (
+            json!({"tools": [{"part": 7, "name": "lookup"}]}),
+            Tools,
+            None,
+            Some(7),
+            NoSuchBlock,
+        ),
+        (
+            json!({"tools": [{"part": "2", "name": "lookup"}]}),
+            Tools,
+            Some("part"),
+            None,
+            BadValue,
+        ),
+        (
+            json!({"tools": [{"part": 2, "name": "a"}, {"part": 2, "name": "b"}]}),
+            Tools,
+            None,
+            Some(2),
+            Repeated,
+        ),
+        (
+            json!({"tools": [{"part": 2, "name": ""}]}),
+            Tools,
+            Some("name"),
+            Some(2),
+            BadValue,
+        ),
+        (
+            json!({"tools": [{"part": 2, "provider_executed": false}]}),
+            Tools,
+            Some("provider_executed"),
+            Some(2),
+            BadValue,
+        ),
+        (
+            json!({"tools": [{"part": 2, "output_format": "text"}]}),
+            Tools,
+            Some("output_format"),
+            Some(2),
+            WrongBlock,
+        ),
+        (
+            json!({"tools": [{"part": 3, "name": "lookup"}]}),
+            Tools,
+            Some("name"),
+            Some(3),
+            WrongBlock,
+        ),
+        (
+            json!({"tools": [{"part": 3, "output_format": "yaml"}]}),
+            Tools,
+            Some("output_format"),
+            Some(3),
+            BadValue,
+        ),
+        (
+            json!({"tools": [{"part": 5, "indeterminate": false}]}),
+            Tools,
+            Some("indeterminate"),
+            Some(5),
+            BadValue,
+        ),
+        (
+            json!({"tools": [{"part": 4, "indeterminate": true}]}),
+            Tools,
+            Some("indeterminate"),
+            Some(4),
+            Contradiction,
+        ),
+        (
+            json!({"tools": [{"part": 2, "unanswered": "arguments_incomplete"}]}),
+            Tools,
+            Some("unanswered"),
+            Some(2),
+            Contradiction,
+        ),
+        (
+            json!({"tools": [{"part": 6, "unanswered": "arguments_incomplete"}]}),
+            Tools,
+            Some("unanswered"),
+            Some(6),
+            Contradiction,
+        ),
+        (
+            json!({"tools": [{"part": 4, "unanswered": "Cut Off"}]}),
+            Tools,
+            Some("unanswered"),
+            Some(4),
+            BadValue,
+        ),
+    ] {
+        assert_eq!(
+            on_reply(value.clone()),
+            Err(refusal(member, field, block, problem)),
+            "{value}"
+        );
+        refused.insert(member);
+    }
+    for word in ["denied", "not_executed", "interrupted", "cancelled"] {
+        let value = json!({"tools": [{"part": 4, "unanswered": word}]});
+        let expected = refusal(Tools, Some("unanswered"), Some(4), BadValue);
+        assert_eq!(
+            on_reply(value),
+            Err(expected),
+            "the stored word is repeated"
+        );
+    }
+    for member in Member::ALL {
+        assert!(refused.contains(member), "{member:?} has no case");
+    }
+}
+
+#[test]
+fn a_member_stays_on_the_messages_it_is_for() {
+    let facts: [(Value, Member); 4] = [
+        (json!({"host_parts": [{"part": "0"}]}), Member::HostParts),
+        (
+            json!({"host_frames": [{"part": 0, "code": "x", "head_bytes": 0, "tail_bytes": 0}]}),
+            Member::HostFrames,
+        ),
+        (
+            json!({"part_orders": [{"part": "0", "order": 0}]}),
+            Member::PartOrders,
+        ),
+        (
+            json!({"model_fallback": {"requested": "a", "answered": "b"}}),
+            Member::ModelFallback,
+        ),
+    ];
+    for (role, takes) in [
+        (Role::User, [true, true, false, false]),
+        (Role::Assistant, [true, true, true, true]),
+        (Role::System, [false; 4]),
+        (Role::Tool, [false; 4]),
+    ] {
+        let message = Message::new(role, vec![text("hello")]);
+        for ((value, member), takes) in facts.iter().zip(takes) {
+            let expected = refusal(*member, None, None, Problem::WrongRole);
+            let checked = check(&value.to_string(), &message, None, &[]);
+            assert_eq!(
+                checked.map(drop),
+                if takes { Ok(()) } else { Err(expected) },
+                "{role:?}"
+            );
+        }
+    }
+    let named = json!({"tools": [{"part": 0, "name": "lookup"}]});
+    let expected = refusal(Member::Tools, None, None, Problem::NoSuchBlock);
+    assert_eq!(on_prompt(named), Err(expected));
+    // A system message's text and a tool message's results take no number.
+    for (role, block) in [
+        (Role::System, text("rule")),
+        (Role::Tool, result("answered")),
+    ] {
+        let numbered = json!({"part_numbers": [1]}).to_string();
+        let expected = refusal(Member::PartNumbers, None, Some(0), Problem::WrongBlock);
+        let message = Message::new(role, vec![block]);
+        assert_eq!(check(&numbered, &message, None, &[]), Err(expected));
+    }
+    // The same result block may be marked in a message that isn't the call's own.
+    let results = Message::new(Role::User, vec![text("and"), result("answered")]);
+    check(r#"{"host_parts":[{"part":"1"}]}"#, &results, None, &[]).unwrap();
+    check(
+        r#"{"tools":[{"part":1,"output_format":"text"}]}"#,
+        &results,
+        None,
+        &[],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_frame_lies_inside_its_text_and_leaves_whole_characters() {
+    let frame = |part: u32, head: u32, tail: u32| json!({"part": part, "code": "mid_turn", "head_bytes": head, "tail_bytes": tail});
+    let at = |block| {
+        refusal(
+            Member::HostFrames,
+            None,
+            Some(block),
+            Problem::Contradiction,
+        )
+    };
+    // The letter has two bytes. Each of the first two frames would cut it in half.
+    assert_eq!(
+        on_prompt(json!({"host_frames": [frame(0, 2, 5)]})),
+        Err(at(0))
+    );
+    assert_eq!(
+        on_prompt(json!({"host_frames": [frame(0, 4, 2)]})),
+        Err(at(0))
+    );
+    assert_eq!(
+        on_prompt(json!({"host_frames": [frame(2, 3, 2)]})),
+        Err(at(2))
+    );
+    assert_eq!(
+        on_prompt(json!({"host_frames": [frame(2, 0, 5)]})),
+        Err(at(2))
+    );
+    let twice = json!({"host_frames": [frame(0, 0, 0), frame(0, 0, 0)]});
+    let expected = refusal(Member::HostFrames, None, Some(0), Problem::Repeated);
+    assert_eq!(on_prompt(twice), Err(expected));
+    let mut bad = frame(0, 0, 0);
+    bad["code"] = json!("Mid Turn");
+    let expected = refusal(Member::HostFrames, Some("code"), Some(0), Problem::BadValue);
+    assert_eq!(on_prompt(json!({"host_frames": [bad]})), Err(expected));
+}
+
+#[test]
+fn a_file_name_has_1_to_1024_bytes_and_stays_in_block_order() {
+    use Problem::*;
+    let long = "é".repeat(512) + "a";
+    for (names, field, block, problem) in [
+        (json!([]), None, None, Empty),
+        (
+            json!([{"part": 0, "name": ""}]),
+            Some("name"),
+            Some(0),
+            BadValue,
+        ),
+        (
+            json!([{"part": 0, "name": long}]),
+            Some("name"),
+            Some(0),
+            BadValue,
+        ),
+        (
+            json!([{"part": 0, "name": null}]),
+            Some("name"),
+            Some(0),
+            BadValue,
+        ),
+        (json!([{"part": 0}]), Some("name"), Some(0), MissingMember),
+        (
+            json!([{"part": "0", "name": "a"}]),
+            Some("part"),
+            None,
+            BadValue,
+        ),
+        (
+            json!([{"part": 3, "name": "a"}]),
+            None,
+            Some(3),
+            NoSuchBlock,
+        ),
+        (
+            json!([{"part": 2, "name": "a"}, {"part": 0, "name": "b"}]),
+            None,
+            Some(0),
+            NotAscending,
+        ),
+        (
+            json!([{"part": 2, "name": "a"}, {"part": 2, "name": "b"}]),
+            None,
+            Some(2),
+            Repeated,
+        ),
+    ] {
+        let expected = refusal(Member::FileNames, field, block, problem);
+        assert_eq!(
+            on_files(json!({"file_names": names})),
+            Err(expected),
+            "{names}"
+        );
+    }
+}
+
+/// Three calls share one model ID, so only their order tells whose reason is whose.
+#[test]
+fn calls_with_one_id_keep_their_own_reasons() {
+    let message = Message::new(
+        Role::Assistant,
+        vec![call("same"), text("then"), call("same"), call("same")],
+    );
+    let fact = |key: &str, unanswered| CallFacts {
+        call_key: key.into(),
+        unanswered: Some(unanswered),
+        ..turn().calls[0].clone()
+    };
+    let facts = TurnFacts {
+        ordinal: 2,
+        calls: [
+            ("key-0", Unanswered::Interrupted),
+            ("key-1", Unanswered::Cancelled),
+            ("key-2", Unanswered::Denied),
+        ]
+        .map(|(key, reason)| CallFacts {
+            tool_call_id: ToolCallId("same".into()),
+            ..fact(key, reason)
+        })
+        .into(),
+    };
+    let at = |part: u32| json!({"tools": [{"part": part, "indeterminate": true}]}).to_string();
+    check(&at(0), &message, Some(&facts), &[]).unwrap();
+    for part in [2, 3] {
+        assert_eq!(
+            check(&at(part), &message, Some(&facts), &[]),
+            Err(refusal(
+                Member::Tools,
+                Some("indeterminate"),
+                Some(part as usize),
+                Problem::Contradiction
+            ))
+        );
+    }
+}
+
+/// An empty text block isn't a numbered part, so no number can name it.
+#[test]
+fn an_empty_text_takes_no_number() {
+    on_prompt(json!({"part_numbers": [1, null, 2]})).unwrap();
+    let expected = refusal(Member::PartNumbers, None, Some(1), Problem::WrongBlock);
+    assert_eq!(on_prompt(json!({"part_numbers": [1, 2, 3]})), Err(expected));
+}
+
+#[test]
+fn a_member_written_twice_is_refused_at_every_depth() {
+    let duplicate = |member| ImportedDisplayError {
+        member,
+        field: None,
+        block: None,
+        problem: Problem::DuplicateMember,
+    };
+    for (value, member) in [
+        (
+            r#"{"completed_at":1,"completed_at":1}"#,
+            Some(Member::CompletedAt),
+        ),
+        // The same name in another spelling.
+        (
+            r#"{"listed":false,"li\u0073ted":false}"#,
+            Some(Member::Listed),
+        ),
+        (
+            r#"{"runner_entry":{"code":"a","code":"b"}}"#,
+            Some(Member::RunnerEntry),
+        ),
+        (
+            r#"{"tools":[{"part":2,"name":"a"},{"part":5,"name":"b","part":5}]}"#,
+            Some(Member::Tools),
+        ),
+        // Found before the unknown members around it.
+        (r#"{"new":{"a":[{"b":1,"b":1}]}}"#, None),
+    ] {
+        assert_eq!(
+            check(value, &reply(), Some(&turn()), &[]),
+            Err(duplicate(member)),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_member_is_refused_at_every_depth() {
+    let whole = ImportedDisplayError {
+        member: None,
+        field: None,
+        block: None,
+        problem: Problem::UnknownMember,
+    };
+    assert_eq!(
+        on_reply(json!({"listed": false, "title": "private words"})),
+        Err(whole)
+    );
+    for (value, member) in [
+        (
+            json!({"run": {"run_id": "r", "episode": "1", "final": true, "x": 1}}),
+            Member::Run,
+        ),
+        (
+            json!({"runner_entry": {"code": "a", "x": 1}}),
+            Member::RunnerEntry,
+        ),
+        (
+            json!({"host_parts": [{"part": "1", "x": 1}]}),
+            Member::HostParts,
+        ),
+        (
+            json!({"part_orders": [{"part": "0", "order": 0, "x": 1}]}),
+            Member::PartOrders,
+        ),
+        (
+            json!({"model_fallback": {"requested": "a", "answered": "b", "x": 1}}),
+            Member::ModelFallback,
+        ),
+        (
+            json!({"tools": [{"part": 2, "name": "a", "x": 1}]}),
+            Member::Tools,
+        ),
+        (
+            json!({"file_names": [{"part": 0, "name": "a", "x": 1}]}),
+            Member::FileNames,
+        ),
+    ] {
+        let expected = refusal(member, None, None, Problem::UnknownMember);
+        assert_eq!(on_reply(value.clone()), Err(expected), "{value}");
+    }
+    let framed = json!({"host_frames": [
+        {"part": 0, "code": "x", "head_bytes": 0, "tail_bytes": 0, "x": 1}]});
+    let expected = refusal(Member::HostFrames, None, None, Problem::UnknownMember);
+    assert_eq!(on_prompt(framed), Err(expected));
+}
+
+#[test]
+fn the_value_is_one_object_with_members() {
+    for (value, problem) in [
+        ("", Problem::NotJson),
+        ("{", Problem::NotJson),
+        (r#"{"listed":false} {}"#, Problem::NotJson),
+        (r#"{"listed":false,}"#, Problem::NotJson),
+        ("{}", Problem::NotAnObject),
+        ("[]", Problem::NotAnObject),
+        ("null", Problem::NotAnObject),
+    ] {
+        let refused = check(value, &reply(), None, &[]).unwrap_err();
+        assert_eq!(
+            (refused.member, refused.problem),
+            (None, problem),
+            "{value}"
+        );
+    }
+    let spaced = check(" { \"listed\" : false } ", &reply(), None, &[]).unwrap();
+    assert_eq!(spaced.text(), r#"{"listed":false}"#);
+}
+
+#[test]
+fn the_stored_text_is_at_most_one_mebibyte() {
+    let named = |bytes: usize| json!({"tools": [{"part": 2, "name": "n".repeat(bytes)}]});
+    let room = MAX_BYTES - named(0).to_string().len();
+    let stored = on_reply(named(room)).unwrap();
+    assert_eq!(stored.text().len(), 1_048_576);
+    assert_eq!(
+        on_reply(named(room + 1)).unwrap_err().problem,
+        Problem::TooLarge
+    );
+    // What isn't stored doesn't count.
+    let spaced = format!("{}{}", " ".repeat(8), named(room));
+    assert_eq!(
+        check(&spaced, &reply(), Some(&turn()), &[]).unwrap(),
+        stored
+    );
+}
+
+#[test]
+fn an_array_has_at_most_65_535_items() {
+    let message = Message::new(Role::User, vec![text("a"); MAX_ITEMS + 1]);
+    let omitted = |items: usize| json!({"omitted": (0..items).collect::<Vec<_>>()}).to_string();
+    check(&omitted(MAX_ITEMS), &message, None, &[]).unwrap();
+    let expected = refusal(Member::Omitted, None, None, Problem::TooMany);
+    assert_eq!(
+        check(&omitted(MAX_ITEMS + 1), &message, None, &[]),
+        Err(expected)
+    );
+}
+
+#[test]
+fn a_refusal_names_the_place_and_nothing_the_caller_wrote() {
+    let value = json!({"tools": [{"part": 4, "unanswered": "private words"}]});
+    let refused = on_reply(value).unwrap_err().to_string();
+    assert_eq!(
+        refused,
+        "imported_display.tools.unanswered at block 4: a value the member doesn't take"
+    );
+    let refused = on_reply(json!({"private words": 1}))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(refused, "imported_display: a member isn't in the list");
+}

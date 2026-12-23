@@ -6,7 +6,9 @@ use super::*;
 /// that has never rendered stays at 0.
 ///
 /// Counted over the window. A window that doesn't start at the session's first message has had
-/// numbers sealed out with the history before it, which isn't modelled yet.
+/// numbers sealed out with the history before it, which isn't modelled yet. Only an archive
+/// session (`SessionFacts::archive`) keeps the highest number of every message it holds, sealed
+/// or not, and of those before its first one, so a run there starts above all of them.
 pub(super) async fn shown_high<W: Writer>(
     writer: &W,
     parts: &dyn Parts,
@@ -17,9 +19,11 @@ pub(super) async fn shown_high<W: Writer>(
     let start = conversation.window_start();
     // History before the window was sealed at a compaction cut, whose marker records the highest
     // number shown through it; numbers never change at a cut.
-    let sealed_high = match (start > 1, &conversation.marker) {
+    let sealed = start > conversation.first_ordinal();
+    let sealed_high = match (sealed, &conversation.marker) {
         (false, _) => 0,
         (true, Some(marker)) => marker.checkpoint,
+        (true, None) if conversation.session.archive => 0,
         (true, None) => {
             return Err(LoopError::Unsupported(
                 "a new run after history was sealed without a compaction cut",
@@ -76,5 +80,15 @@ pub(super) async fn shown_high<W: Writer>(
         high = crate::window_shape::runner_high(message, ComputedRules { render, clean }, high)
             .map_err(|_| LoopError::Unsupported("part numbers past the numbering limit"))?;
     }
+    if conversation.session.archive {
+        // An imported message can list its numbers, or name a base its import's run counts no
+        // parts after, and the walk above sees neither.
+        let given = crate::entries::lifetime_tag_high(conversation, writer.operations())
+            .map_err(|error| LoopError::Session(SessionError::Fold(error)))?;
+        high = high.max(given);
+    }
     Ok(high.max(writer.retired_tag_floor().saturating_sub(1)))
 }
+
+#[cfg(test)]
+mod tests;

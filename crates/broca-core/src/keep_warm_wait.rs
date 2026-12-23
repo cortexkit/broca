@@ -199,7 +199,7 @@ pub async fn wait_tools_with_spend<F: Future, C: ?Sized + Sync>(
                 // that mean warming couldn't do its job (unsupported, missed, capped).
                 if !stopped {
                     let reason = if warm.cancel.is_some_and(CancellationToken::is_cancelled) { "cancelled" } else { "tools_done" };
-                    tracing::debug!(target: "cache_warm", stop = reason, "keep_warm stopped");
+                    log_keep_warm_debug_stop(reason);
                 }
                 return result;
             }
@@ -208,7 +208,7 @@ pub async fn wait_tools_with_spend<F: Future, C: ?Sized + Sync>(
                 // other is sent.
                 next = None;
                 stopped = true;
-                tracing::debug!(target: "cache_warm", stop = "cancelled", "keep_warm stopped");
+                log_keep_warm_debug_stop("cancelled");
             }
             outcome = async { match tick.as_mut() { Some(future) => future.await, None => std::future::pending().await } } => {
                 tick = None;
@@ -232,7 +232,7 @@ pub async fn wait_tools_with_spend<F: Future, C: ?Sized + Sync>(
                             warm.driver.note_stop(warm.run_id, "warm_missed");
                             stopped = true;
                             next = None;
-                            tracing::info!(target: "cache_warm", stop = "warm_missed", cached_input_tokens = cached, total_input_tokens = total, run_id = %warm.run_id.0, spent, "keep_warm stopped");
+                            log_keep_warm_missed_stop(cached, total, &warm.run_id.0, spent);
                         } else {
                             next = delay(warm.driver.as_ref(), timing).map(|delay| tokio::time::Instant::now() + delay);
                         }
@@ -245,7 +245,7 @@ pub async fn wait_tools_with_spend<F: Future, C: ?Sized + Sync>(
                         stopped = true;
                         next = None;
                         if reason != "unsupported" || warm.log_unsupported() {
-                            tracing::info!(target: "cache_warm", stop = %reason, detail = ?detail, "keep_warm stopped");
+                            log_keep_warm_stop_detail(&reason, &detail);
                         }
                     }
                     WarmTick::StopWithCost { reason, detail, cost } => {
@@ -254,7 +254,7 @@ pub async fn wait_tools_with_spend<F: Future, C: ?Sized + Sync>(
                         stopped = true;
                         next = None;
                         if reason != "unsupported" || warm.log_unsupported() {
-                            tracing::info!(target: "cache_warm", stop = %reason, detail = ?detail, spent, "keep_warm stopped");
+                            log_keep_warm_stop_detail_spent(&reason, &detail, spent);
                         }
                     }
                 }
@@ -271,12 +271,40 @@ pub async fn wait_tools_with_spend<F: Future, C: ?Sized + Sync>(
                     Err((reason, detail)) => {
                         warm.driver.note_stop(warm.run_id, reason);
                         stopped = true;
-                        tracing::info!(target: "cache_warm", stop = reason, detail = %detail, warms, "keep_warm stopped");
+                        log_keep_warm_quota_stop(reason, &detail, warms);
                     }
                 }
             }
         }
     }
+}
+
+fn log_keep_warm_debug_stop(stop: &str) {
+    tracing::debug!(target: "cache_warm", stop = stop, "keep_warm stopped");
+}
+
+fn log_keep_warm_missed_stop(cached: u64, total: u64, run_id: &str, spent: f64) {
+    tracing::info!(
+        target: "cache_warm",
+        stop = "warm_missed",
+        cached_input_tokens = cached,
+        total_input_tokens = total,
+        run_id = %run_id,
+        spent,
+        "keep_warm stopped"
+    );
+}
+
+fn log_keep_warm_stop_detail(reason: &str, detail: &Option<String>) {
+    tracing::info!(target: "cache_warm", stop = %reason, detail = ?detail, "keep_warm stopped");
+}
+
+fn log_keep_warm_stop_detail_spent(reason: &str, detail: &Option<String>, spent: f64) {
+    tracing::info!(target: "cache_warm", stop = %reason, detail = ?detail, spent, "keep_warm stopped");
+}
+
+fn log_keep_warm_quota_stop(reason: &str, detail: &str, warms: u32) {
+    tracing::info!(target: "cache_warm", stop = reason, detail = %detail, warms, "keep_warm stopped");
 }
 
 #[cfg(test)]
