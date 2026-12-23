@@ -100,16 +100,14 @@ async fn check_fork_base(tool_image: bool) {
         .unwrap_or_else(|error| panic!("{}: {}", error.code(), error.message()));
     let fork_id = fork.fork_id.clone();
     ask(&head, fork).await;
-    // The fork's own messages are a question and an answer. Those before them stay the head's.
+    let registry = &head.side.registry;
+    let messages = super::super::exported(registry, &head.side.key).await;
+    assert!(!messages.unwrap().is_empty(), "the head's messages");
+    // A fork keeps its questions and answers in records of its own, not as messages, and those
+    // before them stay the head's. So there is nothing to export, as reads serve nothing of it.
     let fork = crate::fork_answer::fork_session(&head.side.key, &fork_id);
-    for key in [&head.side.key, &fork] {
-        let messages = super::super::exported(&head.side.registry, key).await;
-        println!(
-            "{} holds {:?}",
-            key.session,
-            messages.map(|messages| messages.len())
-        );
-    }
+    let messages = super::super::exported(registry, &fork).await;
+    assert!(messages.unwrap().is_empty(), "a fork has no messages");
     let sent = fork_sent.lock().unwrap();
     assert_eq!(
         sent[0],
