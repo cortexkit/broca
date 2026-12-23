@@ -214,6 +214,17 @@ def check_paths(archives):
         raise ValueError("a program names folders of the build machine:\n  " + "\n  ".join(found))
 
 
+def check_commit(archive, commit):
+    """Refuse a program that doesn't say it was built from `commit`."""
+    if not re.fullmatch("[0-9a-f]{40}", commit):
+        raise ValueError(f"not a full commit: {commit}")
+    archive = Path(archive)
+    with zipfile.ZipFile(archive) as bundle:
+        program = bundle.read(ARCHIVES[archive.name])
+    if commit.encode() not in program:
+        raise ValueError(f"{archive.name} doesn't name the commit it was built from, {commit}")
+
+
 def check_draft_text(tag, title_path, text_path, release):
     """Refuse to publish a draft whose title or text changed since `release-text` wrote it."""
     if release.get("tag_name") != tag or release.get("draft") is not True:
@@ -324,6 +335,8 @@ def main():
         if not args:
             raise ValueError("check-paths needs at least one archive")
         check_paths(args)
+    elif command == "check-commit":
+        check_commit(*args)
     elif command == "check-assets":
         check_assets(Path(args[0]))
     elif command == "inventory":
