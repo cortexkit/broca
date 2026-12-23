@@ -10,7 +10,10 @@ use crate::placement::lifetime_tag_high;
 use crate::record::{Placement, Record};
 use crate::session::{numbered_part, NumberedPart};
 
-cipher_tests!(a_part_and_its_session_give_the_same_numbers);
+cipher_tests!(
+    a_part_and_its_session_give_the_same_numbers,
+    a_number_that_no_block_has_finds_no_message,
+);
 
 /// One row: its `tag_base`, its `runner_tag_base` (where it starts in the numbering of the
 /// program that ran the chat), how many texts it has, its display facts, and the highest number up
@@ -177,6 +180,46 @@ fn a_part_and_its_session_give_the_same_numbers(cipher: Cipher) {
                 assert_eq!(next, highest, "{name}");
             } else {
                 assert!(next > highest, "{name}");
+            }
+        }
+    });
+}
+
+/// The numbers the model was shown, over rows that list theirs or don't know them. A number that
+/// was given out and is on no block finds nothing, and not the message it falls behind.
+fn a_number_that_no_block_has_finds_no_message(cipher: Cipher) {
+    let rows = [
+        (
+            40,
+            None,
+            3,
+            Some(json!({"part_numbers": [42, null, 47]})),
+            47,
+        ),
+        (47, Some(50), 2, Some(json!({"numbers_unknown": true})), 47),
+        (47, Some(55), 1, None, 48),
+    ];
+    // The first row's, and the only one that the last row counts.
+    let shown = [(42, 0), (47, 0), (56, 2)];
+    let backend = MemoryBackend::default();
+    block_on(async {
+        let mut session = archive(&backend, cipher).await;
+        let ids = (FIRST..FIRST + rows.len() as u64).map(|ordinal| (source_id(ordinal), ordinal));
+        let imported = rows_of(&rows).append(&mut session, ids.collect()).await;
+        imported.unwrap();
+        session.seal_import_end(1).await.unwrap();
+        for last in 0..rows.len() as u64 {
+            let part = through(&session, FIRST + last).await;
+            let opened = open(&backend, cipher, &part).await.unwrap();
+            for number in 0..=56 {
+                let row = shown.iter().find(|(shown, _)| *shown == number);
+                let row = row.map(|(_, row)| FIRST + row);
+                let found = opened.entry_by_shown_number(number).await.unwrap();
+                let found = found.map(|entry| entry.ordinal);
+                let expected = row.filter(|row| *row <= FIRST + last);
+                assert_eq!(found, expected, "number {number} through row {last}");
+                let own = session.tagged_entry(number).await.unwrap();
+                assert_eq!(own.map(|entry| entry.ordinal), row, "number {number}");
             }
         }
     });

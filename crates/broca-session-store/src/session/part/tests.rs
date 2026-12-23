@@ -5,6 +5,7 @@ use futures::executor::block_on;
 use self::fixture::*;
 use super::*;
 use crate::backend::MemoryBackend;
+use crate::idindex::IdKind;
 use crate::keys::Cipher;
 
 mod archives;
@@ -26,6 +27,7 @@ cipher_tests!(
     calls_a_session_dispatched_are_found_by_key,
     a_reference_outlives_every_change_that_keeps_its_messages,
     a_reference_ends_with_the_message_it_names,
+    an_undone_message_is_not_found,
     a_reader_goes_on_after_the_owner_replaced_a_page,
 );
 
@@ -413,6 +415,75 @@ fn a_reference_outlives_every_change_that_keeps_its_messages(cipher: Cipher) {
     });
 }
 
+/// Undoes everything from round 1 on, and writes that round again without its tool call.
+async fn undo_to_round_one(session: &mut Session<&MemoryBackend>) {
+    // Back to the end of round 0, then the same rounds again under the same ids. The
+    // resent question itself gets a new id.
+    let resend = vec![
+        start("again", false),
+        input(
+            "again",
+            crate::record::Placement::RunInput,
+            broca_protocol::content::Message::new(
+                broca_protocol::content::Role::User,
+                vec![text("question 1")],
+            ),
+        ),
+        facts(0, String::new(), 4, true),
+    ];
+    session.revert("m4", resend, None, 2).await.unwrap();
+    let again = assistant("again", 1, vec![text("calls 1")]);
+    session
+        .append(&[again, facts(6, "m5".into(), 5, true)], false)
+        .await
+        .unwrap();
+    for ordinal in 6..8 {
+        session
+            .append(
+                &[
+                    assistant("again", 1, vec![text("more")]),
+                    facts(ordinal + 1, format!("m{ordinal}"), ordinal, true),
+                ],
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    session.append(&[end("again")], true).await.unwrap();
+}
+
+/// A message that an undo dropped isn't found by its id, though another one has its place now, nor
+/// by the key of its call, though the records of the call stay. It makes no difference whether the
+/// undone messages were sealed before.
+fn an_undone_message_is_not_found(cipher: Cipher) {
+    for sealed in [1, 3] {
+        let backend = MemoryBackend::default();
+        block_on(async {
+            let mut session = chat(&backend, cipher, sealed, 4 - sealed).await;
+            let call = call_key(1);
+            let dispatched = session.find_id(IdKind::CallKey, &call).await.unwrap();
+            assert!(!dispatched.is_empty());
+            undo_to_round_one(&mut session).await;
+            rounds(&mut session, 2..4, "").await;
+            seal_before(&mut session, 3).await;
+            let part = session.sealed_part().await.unwrap().unwrap();
+            let opened = open(&backend, cipher, &part).await.unwrap();
+
+            let resent = opened.entry(ROUND + 1).await.unwrap().unwrap();
+            let own = &resent.state.facts.as_ref().unwrap().mid;
+            assert_ne!(own, "m4", "the resent question has an id of its own");
+            assert_eq!(opened.entry_by_mid("m4").await.unwrap(), None, "{sealed}");
+            let found = opened.entry_by_mid(own).await.unwrap();
+            assert_eq!(found, Some(resent), "{sealed}");
+
+            let lookup = opened.entry_by_call_key(&call, None).await.unwrap();
+            assert_eq!(lookup, CallLookup::NotInPart, "{sealed}");
+            let records = opened.records_by_id(IdKind::CallKey, &call).await.unwrap();
+            assert_eq!(records, dispatched, "{sealed}");
+        });
+    }
+}
+
 fn a_reference_ends_with_the_message_it_names(cipher: Cipher) {
     let backend = MemoryBackend::default();
     block_on(async {
@@ -420,39 +491,7 @@ fn a_reference_ends_with_the_message_it_names(cipher: Cipher) {
         let short = through(&session, ROUND).await;
         let long = session.sealed_part().await.unwrap().unwrap();
         let opened_before = open(&backend, cipher, &long).await.unwrap();
-        // Back to the end of round 0, then the same rounds again under the same ids. The
-        // resent question itself gets a new id.
-        let resend = vec![
-            start("again", false),
-            input(
-                "again",
-                crate::record::Placement::RunInput,
-                broca_protocol::content::Message::new(
-                    broca_protocol::content::Role::User,
-                    vec![text("question 1")],
-                ),
-            ),
-            facts(0, String::new(), 4, true),
-        ];
-        session.revert("m4", resend, None, 2).await.unwrap();
-        let again = assistant("again", 1, vec![text("calls 1")]);
-        session
-            .append(&[again, facts(6, "m5".into(), 5, true)], false)
-            .await
-            .unwrap();
-        for ordinal in 6..8 {
-            session
-                .append(
-                    &[
-                        assistant("again", 1, vec![text("more")]),
-                        facts(ordinal + 1, format!("m{ordinal}"), ordinal, true),
-                    ],
-                    false,
-                )
-                .await
-                .unwrap();
-        }
-        session.append(&[end("again")], true).await.unwrap();
+        undo_to_round_one(&mut session).await;
         rounds(&mut session, 2..4, "").await;
         seal_before(&mut session, 3).await;
 
