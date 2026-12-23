@@ -54,6 +54,12 @@ impl Served {
         self.newest + 1 - self.first
     }
 
+    /// The number of the chat's newest message, which an earlier part holds while the session has
+    /// none. `None` for a chat without messages.
+    pub fn newest_in_chat(self) -> Option<u64> {
+        (self.newest > 0).then_some(self.newest)
+    }
+
     /// The number of the newest message, or `None` when the session serves none.
     pub fn last_ordinal(self) -> Option<u64> {
         (self.newest >= self.first).then_some(self.newest)
