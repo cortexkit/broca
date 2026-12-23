@@ -25,9 +25,10 @@ struct Run {
 
 /// A request digest the run loop recorded (`Attempt::tools_digest`, `system_digest`: content
 /// only), joined with what turns that content into provider bytes. [`rendered_with`] joins the
-/// run's render config when the attempt is seen, and [`served_by`] the provider and model that
-/// served it once the step's end names them, so two steps' digests are equal only when the
-/// provider received the same bytes (llm-runner's `tools_digest` and `system_digest`).
+/// part of the run's render config that writes tools and system text when the attempt is seen,
+/// and [`served_by`] the provider and model that served it once the step's end names them. So two
+/// steps' digests are equal only when the provider received the same bytes, cache markers and a
+/// Claude subscription's billing line aside (llm-runner's `tools_digest` and `system_digest`).
 fn joined(parts: &[&str]) -> String {
     use sha2::{Digest as _, Sha256};
     let mut hash = Sha256::new();
@@ -43,7 +44,8 @@ fn joined(parts: &[&str]) -> String {
 }
 
 fn rendered_with(content: &str, render_config: &serde_json::Value) -> String {
-    joined(&[content, &render_config.to_string()])
+    let shape = broca_provider::render_identity::prefix_shape(render_config);
+    joined(&[content, &shape.to_string()])
 }
 
 fn served_by(rendered: &str, provider: &str, model: &str) -> String {
@@ -1054,6 +1056,15 @@ mod tests {
     fn a_request_digest_differs_by_model_and_render_config() {
         let rendered = rendered_with("tools-content", &json!({"a": 1}));
         assert_ne!(rendered, rendered_with("tools-content", &json!({"a": 2})));
+        // A new run of the session sends the same tools and system text.
+        let run = |id: &str, effort: &str| {
+            let config = json!({
+                "a": 1, "reasoning_effort": effort,
+                "claude_code_persona": {"version": "2.1.0", "prompt_id": id},
+            });
+            rendered_with("tools-content", &config)
+        };
+        assert_eq!(run("prompt-1", "high"), run("prompt-2", "low"));
         assert_ne!(
             served_by(&rendered, "provider_a", "model_a"),
             served_by(&rendered, "provider_a", "model_b")
