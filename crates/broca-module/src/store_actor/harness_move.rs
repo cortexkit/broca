@@ -30,7 +30,7 @@ use crate::store_open::{left, PART_STORE};
 mod fits;
 
 fn unavailable(what: &str, error: impl std::fmt::Debug) -> MoveRefusal {
-    tracing::warn!(target: "broca.store_actor", ?error, "a chat's move to another harness: {what}");
+    tracing::warn!(target: "broca.store_actor", ?error, what, "a chat's move to another harness could not go on");
     MoveRefusal::Unavailable(format!("{what}; try again"))
 }
 

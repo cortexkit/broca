@@ -1099,7 +1099,8 @@ impl LateResultsIntake {
                     call_key = entry.call_key,
                     event_id = entry.event_id,
                     session_address = broca_core::session_addr(&row.call.bind),
-                    "late-results entry settled without delivery: {reason}"
+                    %reason,
+                    "late-results entry settled without delivery"
                 );
                 Classified::NoOp
             }
