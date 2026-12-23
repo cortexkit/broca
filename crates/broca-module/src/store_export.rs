@@ -252,7 +252,9 @@ fn check_range<B: SessionBackend>(
     let run = session.operations.run.as_ref();
     // A paused run waits for somebody and writes nothing by itself.
     let going = run.filter(|run| {
-        run.finished.is_none() && (run.paused.is_none() || session.operations.run_goes_on())
+        run.finished.is_none()
+            && (run.paused.is_none()
+                || broca_session_loop::freeze::run_goes_on(&session.operations))
     });
     if let Some(run) = going {
         let is_its = |entry: &StoredEntry| {

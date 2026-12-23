@@ -117,7 +117,8 @@ async fn run_awaits_unknown_error_code_keeps_every_surface_readable() {
 /// Holds every call it dispatches. `.1` holds a call only once the runner stops; `.2` answers
 /// the call `c2` with an unknown outcome instead, as a sibling that timed out does; `.3` lists
 /// each held call's id and key; `.4` answers each call as its script says, and holds only the
-/// calls the script says are held; `.5` waits for each held call's late result in its slot.
+/// calls the script says are held; `.5` waits for each held call's late result in its slot; `.6`
+/// names the calls the provider holds until a person approves them.
 #[derive(Default)]
 struct HoldingTools(
     AtomicUsize,
@@ -126,6 +127,7 @@ struct HoldingTools(
     std::sync::Mutex<Vec<(ToolCallId, String)>>,
     std::sync::OnceLock<Arc<call_outcomes::Script>>,
     std::sync::Mutex<Option<LiveHeld>>,
+    std::sync::Mutex<Vec<&'static str>>,
 );
 
 #[derive(Clone)]
@@ -193,11 +195,16 @@ impl ToolPlane for HoldingTools {
                 is_error: false,
             });
         }
+        let for_person = self
+            .6
+            .lock()
+            .unwrap()
+            .contains(&call.tool_call_id.0.as_str());
         let reply = ProviderHeldReply {
             tool_call_id: call.tool_call_id.clone(),
             call_key: key.call_key.into(),
             module: "tools".into(),
-            reason: "running".into(),
+            reason: if for_person { "consent" } else { "running" }.into(),
             detail_digest: None,
         };
         key.held_recorder.unwrap().sync_held(&reply).await.unwrap();
@@ -570,6 +577,12 @@ impl Side {
         let dir = scratch_dir();
         let key = BindIdentity::new(dir.join("project"), "held-comparison", "s1");
         Self::at(dir, key, store, cipher, steps, Arc::default(), None).await
+    }
+    /// A chat whose tool calls are held until a person approves them.
+    async fn for_person(steps: Vec<Vec<NormalizedEvent>>) -> Self {
+        let side = Self::new(true, Cipher::None, steps).await;
+        *side.executor.tools.6.lock().unwrap() = vec!["c1", "c2"];
+        side
     }
     async fn send(&self) {
         self.send_run("r1").await;

@@ -16,14 +16,10 @@ impl HeldReleaseTransport for SentRelease {
 }
 
 async fn at_handoff() -> (Side, RunCut) {
-    let side = Side::new(
-        true,
-        Cipher::None,
-        vec![
-            crate::store_actor::tests::read_step("m1"),
-            crate::store_actor::tests::text_step("m2", "done"),
-        ],
-    )
+    let side = Side::for_person(vec![
+        crate::store_actor::tests::read_step("m1"),
+        crate::store_actor::tests::text_step("m2", "done"),
+    ])
     .await;
     let cut = RunCut::default();
     *side.executor.after_held_pause.lock().unwrap() = Some(cut.clone());
@@ -236,15 +232,11 @@ pub(super) async fn live_held_key(side: &Side) -> String {
 
 #[tokio::test]
 async fn stale_feed_event_cannot_settle_the_later_live_waiter_that_reuses_its_tool_id() {
-    let side = Side::new(
-        true,
-        Cipher::None,
-        vec![
-            crate::store_actor::tests::read_step("m1"),
-            release::two_reads("m2"),
-            crate::store_actor::tests::text_step("m3", "done"),
-        ],
-    )
+    let side = Side::for_person(vec![
+        crate::store_actor::tests::read_step("m1"),
+        release::two_reads("m2"),
+        crate::store_actor::tests::text_step("m3", "done"),
+    ])
     .await;
     side.send().await;
     side.idle().await;

@@ -41,8 +41,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if self.summary_build.is_some() {
             holds.push("compaction_view");
         }
-        // A timer armed before a freeze resumes nothing when it comes due.
-        if !self.harness_frozen() {
+        // A timer armed before a freeze that keeps its run resumes nothing when it comes due.
+        if !self.freeze_keeps_run() {
             if self.account_limit_timer.is_some() {
                 holds.push("account_limit_pause");
             }

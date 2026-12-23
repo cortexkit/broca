@@ -3,6 +3,8 @@
 
 use broca_session_store::fold::operations::{Operations, Resolution, Run};
 
+use broca_session_loop::freeze::keeps_run;
+
 use crate::executor::StoreRunMode;
 
 /// What opening the session does with its unfinished latest run `run` before it takes any
@@ -12,9 +14,10 @@ use crate::executor::StoreRunMode;
 /// restart pause has a resume mode whose actor waits for registration readiness. A held batch
 /// with every result already durable resumes to finish its barrier. A read of the session that
 /// no actor holds predicts the run's end from this same decision (`store_status`), so what it
-/// serves is what the next open records.
-pub(crate) fn recovery_mode(run: &Run, harness_frozen: bool) -> Option<StoreRunMode> {
-    if harness_frozen {
+/// serves is what the next open records. `kept` says that a freeze for a move to another harness
+/// keeps the run until it is lifted (`broca_session_loop::freeze::keeps_run`).
+pub(crate) fn recovery_mode(run: &Run, kept: bool) -> Option<StoreRunMode> {
+    if kept {
         return super::harness_freeze::recovery_mode(run);
     }
     if run.finished.is_none() && run.cancel.is_some() {
@@ -33,9 +36,10 @@ pub(crate) fn recovery_mode(run: &Run, harness_frozen: bool) -> Option<StoreRunM
 }
 
 /// An interrupt can end an ordinary pause on open; provider-held calls stay parked until
-/// their late results arrive. Reads and the actor must agree on this queued-work exception.
+/// their late results arrive, and a pause that a freeze keeps stays as well. Reads and the actor
+/// must agree on this queued-work exception.
 pub(crate) fn pause_interrupt_waits(operations: &Operations) -> bool {
-    operations.harness_freeze.is_none()
+    !keeps_run(operations)
         && operations
             .run
             .as_ref()
@@ -48,17 +52,30 @@ pub(crate) fn pause_interrupt_waits(operations: &Operations) -> bool {
             .is_some_and(|first| first.interrupt)
 }
 
+/// Whether opening the session leaves its run waiting on held calls, and records that when no
+/// pause says so yet. A run that a freeze keeps for a sign-in or a spending limit stays in that
+/// pause: what it needs first is the person.
+pub(super) fn waits_on_hold(run: &Run, kept: bool) -> bool {
+    use broca_protocol::PauseReason;
+    matches!(run.resolution(), Resolution::ProviderHeld(waiting) if !waiting.is_empty())
+        && !(kept
+            && matches!(
+                run.paused,
+                Some(PauseReason::AuthRequired | PauseReason::SpendLimit)
+            ))
+}
+
 pub(crate) fn recovery_changes_reads(operations: &Operations) -> bool {
     match operations.run.as_ref().filter(|run| run.finished.is_none()) {
         Some(run) => {
             // Use the actor's seal/resume decision. Two more things change the state before a
             // read can answer it: a queued interrupt, and a run waiting on held calls whose pause
             // a crash kept from being written, which opening the session writes.
-            let frozen = operations.harness_freeze.is_some();
-            recovery_mode(run, frozen).is_some()
+            let kept = keeps_run(operations);
+            recovery_mode(run, kept).is_some()
                 || pause_interrupt_waits(operations)
                 || (run.paused != Some(broca_protocol::PauseReason::ToolHeld)
-                    && matches!(run.resolution(), Resolution::ProviderHeld(waiting) if frozen || !waiting.is_empty()))
+                    && waits_on_hold(run, kept))
         }
         None => {
             let now = broca_core::clock::epoch_millis();

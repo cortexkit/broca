@@ -25,8 +25,31 @@ fn freeze() -> Record {
     })
 }
 
+/// Asks for the freeze's answer again, as the coordinator does: nothing is left to wait for.
+async fn assert_idle(rig: &Rig) {
+    use crate::harness_move::{MoveAnswer, MoveCaller, MoveRequest};
+    let principal = rig.view().await.operations.owner.first_principal.clone();
+    let caller = MoveCaller {
+        principal: principal.map(|principal| serde_json::from_value(principal).unwrap()),
+        scope: broca_protocol::SendScope::Unstamped,
+    };
+    let request = cortexkit_role_llm_runner::sealed::FreezeRequest::new("move-one", "freeze-one");
+    let answer = rig
+        .registry
+        .route_harness_move(&rig.key, caller, MoveRequest::Freeze(request))
+        .await
+        .unwrap();
+    let MoveAnswer::Freeze(answer) = answer else {
+        panic!("a freeze is answered as one")
+    };
+    assert!(answer.idle, "{answer:?}");
+    assert_eq!((answer.queued, answer.paused), (0, None));
+}
+
+/// A run that a crash cut while the model answered is sealed at the open and paused for the restart.
+/// The freeze doesn't keep it there.
 #[tokio::test]
-async fn harness_freeze_crash_orphan_seals_but_never_continues_the_restart_pause() {
+async fn harness_freeze_seals_a_crash_orphan_and_continues_it() {
     let original = Rig::new(Cutting::new(1, partial_reply(), Vec::new())).await;
     original.send_and_hang(request("hello")).await;
     let boot = || Cutting::new(0, Vec::new(), whole_answer());
@@ -43,17 +66,26 @@ async fn harness_freeze_crash_orphan_seals_but_never_continues_the_restart_pause
     seed(&frozen, &[freeze()]).await;
 
     frozen.recover().await;
-    let story = frozen.story().await;
-    assert_eq!(story.last().unwrap(), "pause Restart", "{story:?}");
-    assert_eq!(frozen.status().await["state"], "paused");
-    assert!(frozen.provider.sent().is_empty());
-    frozen.stop().await;
+    frozen.ended().await;
+    let ended = frozen.story().await;
+    let at = ended.iter().position(|item| item == "pause Restart");
+    let at = at.expect("the open sealed the cut run");
+    assert_eq!(
+        ended[at + 1..][..2],
+        ["resumed", "step start 1"],
+        "{ended:?}"
+    );
+    assert_eq!(frozen.status().await["state"], "completed");
+    assert_eq!(frozen.provider.sent().len(), 1);
+    assert_idle(&frozen).await;
 
-    let reopened = frozen.restarted(boot()).await;
-    assert_eq!(reopened.story().await, story);
-    assert_eq!(reopened.status().await["state"], "paused");
-    assert!(reopened.provider.sent().is_empty());
-    reopened.stop().await;
+    // The idle answer is the end of it: a process killed now finds nothing to go on with.
+    let last = frozen.restarted(boot()).await;
+    assert_idle(&last).await;
+    assert_eq!(last.story().await, ended);
+    assert!(last.provider.sent().is_empty());
+    last.stop().await;
+    frozen.stop().await;
     original.stop().await;
 }
 

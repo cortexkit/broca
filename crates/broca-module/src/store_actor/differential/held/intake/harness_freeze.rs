@@ -12,12 +12,7 @@ mod interleavings;
 mod recovery;
 
 async fn parked() -> Side {
-    let side = Side::new(
-        true,
-        Cipher::None,
-        vec![crate::store_actor::tests::read_step("m1")],
-    )
-    .await;
+    let side = Side::for_person(vec![crate::store_actor::tests::read_step("m1")]).await;
     side.send().await;
     side.idle().await;
     side
@@ -307,7 +302,7 @@ async fn failed_frozen_result_sync_pins_both_events_until_writer_reopen_confirms
 
 #[tokio::test]
 async fn terminal_only_replays_are_noops_with_an_open_sibling() {
-    let original = Side::new(true, Cipher::None, vec![release::two_reads("m1")]).await;
+    let original = Side::for_person(vec![release::two_reads("m1")]).await;
     original.send().await;
     original.idle().await;
     let rig = Intake::for_key(&original, release::held_key(&original, "c1")).await;

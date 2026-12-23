@@ -259,16 +259,12 @@ async fn harness_freeze_held_interrupt_needs_a_recorded_cancel_to_end_the_pause(
     assert!(source.registry.stop_and_seal().await);
 }
 
-/// A late result in a call's slot wakes the run parked on that call. Under a freeze the wake is
-/// refused, so the provider keeps the result until it can be saved, and nothing is written.
+/// A late result in a call's slot wakes the run parked on that call. When a person had to approve
+/// the call, a freeze refuses the wake, so the provider keeps the result until it can be saved, and
+/// nothing is written.
 #[tokio::test]
-async fn harness_freeze_refuses_a_wake_for_a_held_call() {
-    let source = Side::new(
-        true,
-        Cipher::None,
-        vec![crate::store_actor::tests::read_step("m1")],
-    )
-    .await;
+async fn harness_freeze_refuses_a_wake_for_a_call_held_for_a_person() {
+    let source = Side::for_person(vec![crate::store_actor::tests::read_step("m1")]).await;
     source.send().await;
     source.idle().await;
     let call_key = source.status().await["held_calls"][0]["call_key"]

@@ -66,16 +66,6 @@ impl HarnessFreeze {
 }
 
 impl Operations {
-    /// Whether the latest run is going on. A resumed run is, although the pause it was stopped
-    /// with is only cleared by its next step: it may first send the tool calls the stop kept back,
-    /// which can take an hour. A freeze keeps a paused run where it is, so there the pause stands until a step follows:
-    /// the process that recorded the resume may have ended before the run went on.
-    pub fn run_goes_on(&self) -> bool {
-        self.run_going
-            && (self.harness_freeze.is_none()
-                || self.run.as_ref().is_none_or(|run| run.paused.is_none()))
-    }
-
     pub(super) fn fold_harness_frozen(&mut self, frozen: &HarnessFrozen) -> Result<(), FoldError> {
         if self.harness_freeze.is_some() {
             return Err(FoldError::HarnessAlreadyFrozen);

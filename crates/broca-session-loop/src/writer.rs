@@ -181,7 +181,8 @@ pub trait Writer {
     /// Whether the session's owner started this run while the session wasn't frozen for a move
     /// to another harness. Such a run is a running turn: a freeze that lands before its first
     /// record does lets it finish, saved late results included. A writer whose owner decided
-    /// nothing of the kind says no, and a frozen session's saved results then stay where they are.
+    /// nothing of the kind says no, and the saved results of a run the freeze keeps
+    /// ([`crate::freeze::keeps_run`]) then stay where they are.
     fn started_unfrozen(&self) -> bool {
         false
     }

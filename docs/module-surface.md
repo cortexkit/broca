@@ -3148,6 +3148,28 @@ such as empty text and tool results, where `part` is only a position. Older list
 members even for served parts. List access alone is enough to get these values before a plan
 admits `session.entries`.
 
+A chat that moves to another harness is frozen first, with `harness_move.freeze` on its session.
+Broca answers this operation as an unknown method until it is switched on
+(`broca_module::sealed_history::SERVED`). From the first freeze the session refuses new messages
+with `session_moving`. What it accepted before still finishes, and the coordinator asks again until
+the answer says `idle: true`:
+
+- A run that waits for a restart, for an account's limit, or for a tool's late result goes on by
+  itself. The answer is `idle: false` without `paused`.
+- A run that needs a person stays where it is until `harness_move.abort` lifts the freeze: a
+  sign-in, a spending limit, or a held call whose provider gave `consent`, `login_handoff` or
+  `login_capture` as its reason. The answer names it in `paused` as `auth_required`, `spend_limit`
+  or `tool_held`. `awaits.party` stays `runner` for every held call. One call for a person keeps
+  its whole batch. What arrives meanwhile starts nothing and isn't lost: late results are saved,
+  and after the abort the run takes them.
+- A run whose account limit is known to last more than 15 minutes from now is named as well, as
+  `account_limit`. It keeps its timer, so it goes on at that time if the freeze still stands.
+- After `idle: true` nothing runs in the session until the freeze is lifted, in this process or a
+  later one. The late result of a call that was handed back is queued as a notice, counted in
+  `queued`, and taken by the next turn after an abort.
+- The cache is not kept warm while the chat is frozen, apart from the tool waits of a run that is
+  going.
+
 `session.install_view {view, tag_checkpoint?}` accepts the checkpoint only when it equals the
 highest imported part number, counting from `tag_floor`. Otherwise it refuses
 `tag_checkpoint_mismatch` with `detail: {expected, sent}` and does not install the view. A repeat

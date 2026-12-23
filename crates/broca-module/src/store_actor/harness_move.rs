@@ -1,10 +1,12 @@
 //! Freezing the chat so that it can move to another harness, and lifting the freeze.
 //!
 //! The first freeze writes one record. From then on the chat takes no new message
-//! (see `harness_freeze`), and what it accepted before runs to its end. The coordinator repeats
-//! the request until the answer says `idle`. Every answer is worked out from the session as it
-//! stands, so a repeated request, a restart in between and a second coordinator task all get the
-//! same truth.
+//! (see `harness_freeze`), and what it accepted before runs to its end, except for a run that needs
+//! a person (`broca_session_loop::freeze`). The coordinator repeats the request until the answer
+//! says `idle`. Every answer is worked out from the session as it stands, so a repeated request, a
+//! restart in between and a second coordinator task all get the same truth. That includes `idle`
+//! itself: it says that no unfinished run and no queued message that starts one is left. Both are
+//! in the session's records, and a frozen session takes neither, so nothing starts afterwards.
 //!
 //! An idle answer to a request for sealed history also names the chat's closed parts. For that the
 //! actor first does what the next step's boundary would do: it applies the view the compaction
@@ -97,7 +99,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 self.append_own(record)
                     .await
                     .map_err(|error| unavailable("the freeze could not be saved", error))?;
-                // Each clears its timer now that the session is frozen.
+                // Each clears its timer if the freeze stops what it was armed for: a sign-in's
+                // recheck, a spending limit's, the idle cache's warm-up.
                 self.arm_account_limit().await;
                 self.arm_spend_limit(false).await;
                 self.arm_idle_warm().await;
@@ -147,8 +150,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return Ok(answer);
         }
         if let Some(run) = self.unfinished_run() {
-            // A run without a pause was cut off, and the next open ends it.
-            answer.paused = run.paused.map(|reason| reason.as_str().to_owned());
+            let reported = self.pause_to_report(run);
+            answer.paused = reported.map(|reason| reason.as_str().to_owned());
             return Ok(answer);
         }
         // An idle chat can be left at once, so both ask the same: does this process still do

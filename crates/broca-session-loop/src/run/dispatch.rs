@@ -545,7 +545,7 @@ fn saved_held_answer<W: Writer>(
     let Some(saved) = saved else {
         return Ok(None);
     };
-    if writer.operations().harness_freeze.is_some() && !writer.started_unfrozen() {
+    if crate::freeze::keeps_run(writer.operations()) && !writer.started_unfrozen() {
         return Err(FROZEN_HELD_RESUME);
     }
     if saved.run_id != plan.run_id
