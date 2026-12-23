@@ -69,11 +69,36 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - name: Check manifest, earlier releases and notes
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release/github-assets.sh check
+      - name: Write the release's title and text
+        id: release-text
+        uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
+        with:
+          module-id: broca
+          module-name: Broca
+          version: ${{ inputs.version }}
+          page: docs/module/broca.md
+          manifest: release-manifest.json
+          changes: .cortexkit/release-notes/v${{ inputs.version }}.md
+          first-version: ${{ steps.check.outputs.first-version }}
+          # The docs page may not be public before this release; publish checks it.
+          check-docs: 'false'
       - name: Create an unpublished release
         id: create
         env:
           GH_TOKEN: ${{ github.token }}
+          TITLE: ${{ steps.release-text.outputs.title }}
+          TEXT_FILE: ${{ steps.release-text.outputs.text-file }}
         run: bash scripts/release/github-assets.sh draft
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-text
+          path: release-text/
+          if-no-files-found: error
 
   build:
     needs: draft
@@ -130,6 +155,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/download-ci-artifact.py verified-inventory verified-assets
+      - name: Download release-text
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/download-ci-artifact.py release-text release-text
       - name: Publish only the verified draft
         env:
           GH_TOKEN: ${{ github.token }}

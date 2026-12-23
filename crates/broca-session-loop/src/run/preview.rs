@@ -335,7 +335,7 @@ async fn base_request<W: Writer>(
             .await?,
         )
     };
-    let run_rules = run_tag_rules(writer, &episodes, &mut TagRulesCache::default()).await?;
+    let run_rules = run_tag_rules(writer, parts, &episodes, &RunFacts::default()).await?;
     let tools = Arc::clone(&admission.tools);
     let enrollment = writer.enrollment().await?;
     // Like a live step rebuilding its stored prompt, read back only released window content.

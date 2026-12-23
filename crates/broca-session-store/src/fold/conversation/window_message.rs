@@ -268,6 +268,11 @@ impl WindowMessage {
         &self.sources
     }
 
+    /// [`Self::sources`], shared with this message.
+    pub fn shared_sources(&self) -> Arc<[u64]> {
+        Arc::clone(&self.sources)
+    }
+
     /// The fields every block of the message shares, whatever is held.
     fn fields(&self) -> &Message {
         match &self.repr {

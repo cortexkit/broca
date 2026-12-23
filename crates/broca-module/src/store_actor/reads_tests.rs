@@ -911,6 +911,7 @@ async fn real_actor_work_publishes_nonzero_phase_timings() {
         "sync",
         "seal",
         "media_wait",
+        "run_prepare",
         "request_prepare",
         "media_fold",
         "read",

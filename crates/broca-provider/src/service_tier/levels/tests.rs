@@ -148,3 +148,75 @@ fn reports_use_the_actual_route_without_discarding_unknown_values() {
         assert_eq!(project_reported_tier(route, raw), expected);
     }
 }
+
+/// Which levels each account provider sells on each wire, with every mode priced and every model
+/// ID published. Whatever isn't spelled out here offers none: not a gateway, not another
+/// provider's wire, and not xAI, whose Priority only the typed `ServiceTier` can ask for.
+#[test]
+fn only_the_listed_routes_offer_a_level() {
+    use WireFamilyId::*;
+    let priced: Vec<String> = LogicalServiceTier::ALL
+        .iter()
+        .map(|level| level.as_str().to_owned())
+        .collect();
+    let ids = priced
+        .iter()
+        .map(|mode| (mode.clone(), format!("model-{mode}")))
+        .collect();
+    let offered = |route| -> Vec<LogicalServiceTier> {
+        LogicalServiceTier::ALL
+            .iter()
+            .copied()
+            .filter(|level| resolve_tier(route, *level, &priced, &ids).is_some())
+            .collect()
+    };
+    let families = [
+        AnthropicMessages,
+        BedrockConverse,
+        Gemini,
+        GoogleCodeAssist,
+        OpenAiChat,
+        OpenAiResponses,
+        OpenAiResponsesChatgpt,
+    ];
+    for provider in [
+        "anthropic",
+        "anthropic-platform",
+        "example-gateway",
+        "fireworks-ai",
+        "google",
+        "google-vertex",
+        "openai",
+        "openai-platform",
+        "openrouter",
+        "xai",
+    ] {
+        for family in families {
+            let expected: &[LogicalServiceTier] = match (provider, family) {
+                ("openai-platform", OpenAiChat | OpenAiResponses) => &[Fast, Ultrafast, Flex],
+                ("openai", OpenAiResponsesChatgpt) => &[Fast, Ultrafast],
+                ("google", Gemini) => &[Priority, Flex],
+                ("anthropic" | "anthropic-platform", AnthropicMessages) => &[Fast],
+                ("fireworks-ai", OpenAiChat) => &[Fast, Ultrafast, Flex, Spot],
+                _ => &[],
+            };
+            let route = TierRoute::new(provider, None, family, true);
+            assert_eq!(offered(route), expected, "{provider} {family:?}");
+            let gateway = TierRoute::new(provider, None, family, false);
+            assert_eq!(
+                offered(gateway),
+                [],
+                "{provider} {family:?} through a gateway"
+            );
+            for other in families.into_iter().filter(|other| *other != family) {
+                let overridden =
+                    TierRoute::new(provider, Some(routing_wire_api(other)), family, true);
+                assert_eq!(
+                    offered(overridden),
+                    [],
+                    "{provider} {family:?} as {other:?}"
+                );
+            }
+        }
+    }
+}

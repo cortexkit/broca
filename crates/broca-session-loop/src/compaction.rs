@@ -501,9 +501,7 @@ pub async fn transcript<W: Writer>(writer: &W, ctx: &Ctx) -> Result<Transcript, 
     // system messages it suppressed as entries with no parts, which render nothing.
     let enrollment = writer.enrollment().await?;
     // Projecting a message reads its content, so the released ones it projects are read back.
-    let from = ctx
-        .window
-        .projects_from(writer.session_id(), conversation, enrollment.as_ref());
+    let from = ctx.window.projects_from(conversation);
     let mut whole = std::collections::HashMap::new();
     for ordinal in conversation.released_ordinals() {
         if ordinal >= from {
@@ -511,12 +509,9 @@ pub async fn transcript<W: Writer>(writer: &W, ctx: &Ctx) -> Result<Transcript, 
         }
     }
     ctx.window
-        .update(
-            writer.session_id(),
-            conversation,
-            enrollment.as_ref(),
-            |ordinal| whole.get(&ordinal).cloned(),
-        )
+        .update(conversation, enrollment.as_ref(), |ordinal| {
+            whole.get(&ordinal).cloned()
+        })
         .map_err(LoopError::Parts)?;
     let window_start = conversation.window_start();
     if window_start <= conversation.first_ordinal() {
@@ -669,8 +664,8 @@ async fn sealed_entries<W: Writer>(
 }
 
 /// Debug builds check the kept transcript against the window projected whole, as every read
-/// projected it before the run kept it: the same entries behind the sealed ones, and the same
-/// ride envelope for every text delivered with a window entry's calls.
+/// projected it before the run kept it: the same entries behind the sealed ones, and the ride
+/// envelopes of the texts delivered with these entries' calls and no others.
 #[cfg(debug_assertions)]
 fn matches_full_projection(
     transcript: &Transcript,
@@ -691,31 +686,24 @@ fn matches_full_projection(
         .iter()
         .map(|stored| crate::entries::project(stored).expect("the kept entries projected"))
         .collect();
+    let (sealed, sealed_delivered) = ctx.window.sealed_front();
     assert!(
-        transcript.entries[ctx.window.sealed_count()..] == full[..],
+        transcript.entries[sealed..] == full[..],
         "the kept transcript's window entries differ from the window projected whole"
     );
     let mut rides = v2::entries::RideEnvelopes::default();
+    for (mid, delivered) in sealed_delivered.iter() {
+        crate::entries::push_rides(&mut rides, mid, delivered);
+    }
     for entry in &window {
         if let Some(facts) = &entry.state.facts {
             crate::entries::push_rides(&mut rides, &facts.mid, &entry.state.delivered);
         }
     }
-    for entry in &window {
-        let Some(facts) = &entry.state.facts else {
-            continue;
-        };
-        let mut index = std::collections::HashMap::<u32, usize>::new();
-        for delivered in &entry.state.delivered {
-            let at = index.entry(delivered.part).or_default();
-            let part = delivered.part.to_string();
-            assert!(
-                transcript.rides.get(&facts.mid, &part, *at) == rides.get(&facts.mid, &part, *at),
-                "the kept transcript's ride envelopes differ from the window's"
-            );
-            *at += 1;
-        }
-    }
+    assert!(
+        *transcript.rides == rides,
+        "the kept transcript's ride envelopes differ from those of its entries"
+    );
 }
 
 /// `opts` with the sealed messages a [`Transcript`] put in front of the window's prepended to its

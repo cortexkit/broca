@@ -66,6 +66,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           targets: ${{ matrix.target }}
+      # aws-lc's C code on Windows names its folder by the short form (RUNNER~1), which no
+      # compiler flag for the long form renames. This folder is already short and names no account.
+      - name: Give Cargo's folder a short name on Windows
+        if: runner.os == 'Windows'
+        run: echo 'CARGO_HOME=C:\cargo' >> "$GITHUB_ENV"
       - name: Install Zig and cargo-zigbuild
         if: runner.os == 'Linux'
         env:
@@ -162,6 +167,10 @@ jobs:
             python scripts/release/check_windows_imports.py (Join-Path $dest "$binary.exe")
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+      - name: Check that the finished ZIPs do not name the build machine's folders
+        run: >-
+          python scripts/release/release.py check-paths
+          "dist/ck-broca-$PLATFORM.zip" "dist/broca-session-$PLATFORM.zip"
       - name: Check ck-broca third-party notices in the finished ZIP
         uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         with:

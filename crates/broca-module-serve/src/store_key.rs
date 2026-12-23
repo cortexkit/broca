@@ -303,6 +303,7 @@ pub(crate) fn empty_phases_golden() -> serde_json::Value {
         "sync",
         "seal",
         "media_wait",
+        "run_prepare",
         "request_prepare",
         "media_fold",
         "read",

@@ -684,6 +684,13 @@ impl Writer for Logging<'_, '_> {
         self.session.open_log_records().await
     }
 
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        Writer::run_starts(&*self.session, run_ids).await
+    }
+
     async fn run_start(
         &self,
         run_id: &str,

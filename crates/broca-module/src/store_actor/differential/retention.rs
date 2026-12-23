@@ -192,7 +192,7 @@ async fn swept_retained_reads_and_fresh_sends_match(cipher: Cipher) {
     let new = retained(cipher, Duration::from_millis(1), None).await;
     broca_test_support::pin!("alike", new.send("r1", Some(SECONDS)).await.unwrap());
     new.module.closed().await;
-    let cached = ["evidence", "shapes"].map(|kind| {
+    let cached = ["evidence", "shapes", "sealed-summaries"].map(|kind| {
         let path = new
             .runtime
             .state_root()

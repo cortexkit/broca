@@ -10,7 +10,8 @@ pub(super) const UNVERIFIABLE: &str = "the sent Anthropic run's signed cutoff ca
 
 #[derive(Default)]
 pub struct ToolSetCache {
-    by_run: std::collections::HashMap<String, Option<String>>,
+    /// The tool set of each run read so far, among its other facts (see `run_facts`).
+    facts: Arc<RunFacts>,
     /// Lifetime of the live run. A restart reads the attempt, not this cache.
     current: Option<Cut>,
     previous: Option<Box<Prior>>,
@@ -52,9 +53,10 @@ struct Cut {
 }
 
 impl ToolSetCache {
-    pub(super) fn with_previous(previous: Option<Box<Prior>>) -> Self {
+    pub(super) fn with_previous(previous: Option<Box<Prior>>, facts: Arc<RunFacts>) -> Self {
         Self {
             previous,
+            facts,
             ..Self::default()
         }
     }
@@ -289,7 +291,7 @@ pub(super) async fn preview_floor<W: Writer>(
     Ok((cut > writer.conversation().session.messages_before).then_some(cut))
 }
 
-fn starts(
+pub(super) fn starts(
     conversation: &broca_session_store::fold::conversation::Conversation,
 ) -> impl DoubleEndedIterator<Item = &broca_session_store::fold::conversation::Episode> {
     conversation
@@ -308,23 +310,23 @@ fn run_start_ordinal<W: Writer>(writer: &W, run: &str) -> Option<u64> {
 async fn old_tool_floor<W: Writer>(
     writer: &W,
     parts: &dyn Parts,
-    cache: &mut ToolSetCache,
+    cache: &ToolSetCache,
 ) -> Result<Option<u64>, LoopError> {
     let mut floor = broca_core::signed_floor::SignedFloor::default();
-    for episode in starts(writer.conversation()) {
-        let digest = if let Some(digest) = cache.by_run.get(&episode.run_id) {
-            digest.clone()
-        } else {
-            let start = writer.run_start(&episode.run_id).await?.ok_or_else(|| {
-                LoopError::Parts(format!(
-                    "the conversation names run {} but the session holds no start for it",
-                    episode.run_id
-                ))
-            })?;
-            let digest = start_config::tool_set_of_start(&start, parts)?;
-            cache.by_run.insert(episode.run_id.clone(), digest.clone());
-            digest
-        };
+    let runs = || starts(writer.conversation());
+    run_facts::learn(writer, parts, &cache.facts, runs(), run_facts::Ask::ToolSet).await?;
+    for episode in runs() {
+        let digest = run_facts::of(
+            writer,
+            parts,
+            &cache.facts,
+            &episode.run_id,
+            run_facts::Ask::ToolSet,
+        )
+        .await?
+        .ok_or_else(|| run_facts::no_start("conversation", &episode.run_id))?
+        .tool_set
+        .flatten();
         if let Some(digest) = digest {
             floor.observe_run(episode.start - 1, digest);
         }

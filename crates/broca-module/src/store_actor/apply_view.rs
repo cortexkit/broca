@@ -16,7 +16,8 @@
 //!
 //! The check needs a few facts about the whole sealed history, kept in a summary (see
 //! `sealed_summary`). Reading a long history for the first one takes many seconds, so it is read
-//! beside the actor (see `build`), and a view that needs it waits as one does for a run.
+//! beside the actor (see `build`), and a view that needs it waits as one does for a run. It is
+//! kept on disk for the next start (see `summary_files`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -39,6 +40,7 @@ use crate::store_timing::{millis, SLOW_HOLD};
 
 mod build;
 mod sealed_summary;
+mod summary_files;
 #[cfg(test)]
 mod tests;
 pub(super) use build::{summary_built, SummaryBuild, SummaryBuilt};

@@ -505,6 +505,13 @@ impl<W: Writer> Writer for Before<'_, W> {
         }
     }
 
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        self.writer.run_starts(run_ids).await
+    }
+
     async fn run_start(
         &self,
         run_id: &str,

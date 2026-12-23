@@ -1297,6 +1297,13 @@ impl Writer for Unsealed<'_> {
         Writer::put_enrollment(&mut *self.0, entries).await
     }
 
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        Writer::run_starts(&*self.0, run_ids).await
+    }
+
     async fn run_start(
         &self,
         run_id: &str,

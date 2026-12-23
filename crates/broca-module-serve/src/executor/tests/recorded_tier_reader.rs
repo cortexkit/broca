@@ -19,15 +19,8 @@ pub(super) async fn assert_recovery(
     mut req: broca_core::RunRequest,
     http: &ResumeHttpFixture,
 ) {
-    let mut prefix = Vec::new();
-    for (_, record) in original.open_log_records().await.unwrap() {
-        let started = matches!(record, Record::StepStart(_));
-        prefix.push(record);
-        if started {
-            break;
-        }
-    }
-    assert!(matches!(prefix.last(), Some(Record::StepStart(_))));
+    let records = original.open_log_records().await.unwrap();
+    let prefix = cut_before_reply(records.into_iter().map(|(_, record)| record));
     assert!(original.head().features.iter().any(|name| name == V15));
 
     let provider = req.model.provider_module_id.clone();
@@ -39,49 +32,22 @@ pub(super) async fn assert_recovery(
     req.input.clear();
     let original_count = http.requests.lock().unwrap().len();
     for applied in [None, Some(marked_level)] {
-        let mut records = prefix.clone();
-        let start = records
-            .iter_mut()
-            .find_map(|record| match record {
-                Record::RunStart(start) => Some(start),
-                _ => None,
-            })
-            .unwrap();
-        let mut copied_parts = MemoryParts::default();
-        for part in &mut start.setup {
-            let mut value = parts.get(part).unwrap();
-            if part.kind == PartKind::RenderConfig {
-                assert!(
-                    value.get("service_tier_requested").is_none(),
-                    "fresh {provider}: {value}"
-                );
-                assert_eq!(
-                    value["service_tier_applied"], "standard",
-                    "fresh {provider}: {value}"
-                );
-                let render = value.as_object_mut().unwrap();
-                render.remove("service_tier_requested");
-                render.remove("service_tier_applied");
-                if let Some(level) = applied {
-                    value["service_tier_requested"] = "standard".into();
-                    value["service_tier_applied"] = level.into();
-                }
+        let (mut session, parts) = reopen_edited(&prefix, parts, |value| {
+            assert!(
+                value.get("service_tier_requested").is_none(),
+                "fresh {provider}: {value}"
+            );
+            assert_eq!(
+                value["service_tier_applied"], "standard",
+                "fresh {provider}: {value}"
+            );
+            forget_levels(value);
+            if let Some(level) = applied {
+                value["service_tier_requested"] = "standard".into();
+                value["service_tier_applied"] = level.into();
             }
-            *part = copied_parts.put(part.kind, &value).unwrap();
-        }
-        // The conversation takes its historical render config from the setup stub, whereas
-        // the resumed run takes its config from RunStart. Both must name the copied part.
-        let setup = start.setup.clone();
-        let stub = records
-            .iter_mut()
-            .find_map(|record| match record {
-                Record::SetupStub(stub) => Some(stub),
-                _ => None,
-            })
-            .expect("the first run introduces its setup parts");
-        stub.parts = setup;
-        let parts = SharedParts::new(Box::new(copied_parts));
-        let mut session = reopen_prefix(&records, applied.is_some()).await;
+        })
+        .await;
         let run = session.operations.run.as_ref().unwrap();
         let config = broca_session_loop::run::run_config_of_run(run, &parts).unwrap();
         assert_eq!(config.model.provider_module_id, provider);
@@ -166,6 +132,67 @@ pub(super) async fn assert_recovery(
             assert_eq!(resumed.headers.lines().next(), first.headers.lines().next());
         }
     }
+}
+
+/// The first run's records up to its first `StepStart`: the log left when a crash stops the run
+/// before the provider answers.
+pub(super) fn cut_before_reply(records: impl IntoIterator<Item = Record>) -> Vec<Record> {
+    let mut cut = Vec::new();
+    for record in records {
+        let started = matches!(record, Record::StepStart(_));
+        cut.push(record);
+        if started {
+            return cut;
+        }
+    }
+    panic!("the run started no step");
+}
+
+/// Make a render config look as it did before renders stored their service level.
+pub(super) fn forget_levels(render: &mut serde_json::Value) {
+    let render = render.as_object_mut().unwrap();
+    render.remove("service_tier_requested");
+    render.remove("service_tier_applied");
+}
+
+/// Reopen the log `cut`, whose one run has its render config as `edit` leaves it. The session
+/// needs the reader feature for stored levels only when the edited render has them.
+pub(super) async fn reopen_edited(
+    cut: &[Record],
+    parts: &SharedParts,
+    edit: impl Fn(&mut serde_json::Value),
+) -> (Session<&'static MemoryBackend>, SharedParts) {
+    let mut records = cut.to_vec();
+    let start = records
+        .iter_mut()
+        .find_map(|record| match record {
+            Record::RunStart(start) => Some(start),
+            _ => None,
+        })
+        .unwrap();
+    let mut copied_parts = MemoryParts::default();
+    let mut marked = false;
+    for part in &mut start.setup {
+        let mut value = parts.get(part).unwrap();
+        if part.kind == PartKind::RenderConfig {
+            edit(&mut value);
+            marked = value.get("service_tier_applied").is_some();
+        }
+        *part = copied_parts.put(part.kind, &value).unwrap();
+    }
+    // The conversation takes its historical render config from the setup stub, whereas
+    // the resumed run takes its config from RunStart. Both must name the copied part.
+    let setup = start.setup.clone();
+    let stub = records
+        .iter_mut()
+        .find_map(|record| match record {
+            Record::SetupStub(stub) => Some(stub),
+            _ => None,
+        })
+        .expect("the first run introduces its setup parts");
+    stub.parts = setup;
+    let session = reopen_prefix(&records, marked).await;
+    (session, SharedParts::new(Box::new(copied_parts)))
 }
 
 async fn reopen_prefix(records: &[Record], marked: bool) -> Session<&'static MemoryBackend> {

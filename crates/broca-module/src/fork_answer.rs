@@ -635,22 +635,17 @@ impl ForkManager {
         } else if let Some(media) = replay.media {
             // An ask can follow more head steps. Fold only to the base's attempt so newer
             // steps cannot age its images or change the media limits it rendered with.
-            let history = head
-                .view
-                .stored_records(reader())
-                .media_history(media.before_attempt)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(target: "fork", session = ?head.key, %run_id, ?error, "read the head's media history");
-                    ForkError::BaseUnavailable("broca could not read the earlier attachments needed for this fork. Retrying won't help.".into())
-                })?;
-            let index = crate::store_media::SessionIndex::from_history(
+            let index = Box::pin(crate::store_media::SessionIndex::as_of(
                 &**head.view,
-                reader(),
-                history,
+                reader,
                 media.before_attempt,
                 parts,
-            );
+            ))
+            .await
+            .map_err(|error| {
+                tracing::warn!(target: "fork", session = ?head.key, %run_id, ?error, "read the head's media history");
+                ForkError::BaseUnavailable("broca could not read the earlier attachments needed for this fork. Retrying won't help.".into())
+            })?;
             Some(ForkMedia {
                 delivery: index.for_run(),
                 render_tags: media.render_tags,

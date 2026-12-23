@@ -7,16 +7,19 @@
 //! history as it stood, while sends, reads and the running steps go on. The views wait, and are
 //! checked on the actor once the summary is there. Sealed history never changes, except by an undo
 //! or an enrollment, and a summary built before one of those is not kept.
+//!
+//! A build first looks for the summary an earlier broca left on disk (see `summary_files`), and
+//! then reads only what was sealed since.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use broca_core::compaction_v2::{received::ReceivedView, views::cut_through};
-use broca_session_store::backend::SessionBackend;
+use broca_session_store::backend::{SessionAddr, SessionBackend};
 use broca_session_store::session::{EnrollmentOverlay, SealedConversation, StoredRecords};
 use tokio::task::{JoinError, JoinHandle};
 
-use super::{Commands, History, SealedSummary, StoreActor};
+use super::{summary_files::SummaryFiles, Commands, History, SealedSummary, StoreActor};
 use crate::store_import::ApplyViewCommand;
 
 /// How many sealed messages the actor summarizes itself: a few tens of milliseconds.
@@ -60,6 +63,30 @@ pub(super) struct SealedHistory<B> {
 }
 
 impl<B: SessionBackend> SealedHistory<B> {
+    /// The summary of this history, known as `history`, that `files` keep for the session at
+    /// `address`, when it still fits.
+    pub(super) async fn kept(
+        &self,
+        files: &SummaryFiles,
+        address: &SessionAddr,
+        history: &History,
+        before: u64,
+    ) -> Option<SealedSummary> {
+        let summary = files.read(address, history, before)?;
+        let (ordinal, mid) = summary.newest.as_ref()?;
+        let sealed = self
+            .records
+            .sealed_entries(self.rules, self.window, *ordinal, 1)
+            .await
+            .ok()?;
+        let newest = EnrollmentOverlay::serve(self.overlay.as_ref(), sealed);
+        let fits = newest.first().is_some_and(|entry| {
+            let facts = entry.state.facts.as_ref();
+            entry.ordinal == *ordinal && facts.is_some_and(|facts| facts.mid == *mid)
+        });
+        fits.then_some(summary)
+    }
+
     /// `summary` extended to the messages before ordinal `before`, as the actor extends it itself
     /// (`StoreActor::extend_summary`).
     pub(super) async fn summarize(
@@ -104,13 +131,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let cached = self
             .sealed_view_summaries
             .get(self.session.address(), &history, before);
-        let summary = match cached {
-            // Too many running calls to list: every check reads the whole transcript.
-            Some(cached) if cached.ordinals().is_none() => return false,
-            Some(cached) => SealedSummary::clone(&cached),
-            None => SealedSummary::new(history, self.session.first_ordinal()),
-        };
-        if before - summary.before <= SUMMARIZED_INLINE {
+        // Too many running calls to list: every check reads the whole transcript.
+        if cached
+            .as_ref()
+            .is_some_and(|cached| cached.ordinals().is_none())
+        {
+            return false;
+        }
+        if before
+            - cached
+                .as_ref()
+                .map_or(self.session.first_ordinal(), |cached| cached.before)
+            <= SUMMARIZED_INLINE
+        {
             return false;
         }
         // Only the check of a cut uses the summary. A view that can't be read is refused below.
@@ -122,12 +155,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Ok(overlay) = self.session.enrollment().await else {
             return false;
         };
-        let history = SealedHistory {
+        let sealed = SealedHistory {
             records: self.session.stored_records(readers()),
             rules: self.session.sealed_conversation(),
             window: self.session.conversation.window_start(),
             overlay,
         };
+        let first_ordinal = self.session.first_ordinal();
+        let address = self.session.address().clone();
+        let summaries = Arc::clone(&self.sealed_view_summaries);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         #[cfg(test)]
@@ -138,7 +174,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 if let Some(gate) = gate {
                     gate.notified().await;
                 }
-                history.summarize(summary, before, &stopped).await
+                let summary = match cached {
+                    Some(cached) => SealedSummary::clone(&cached),
+                    None => {
+                        let kept = match summaries.files() {
+                            Some(files) => sealed.kept(files, &address, &history, before).await,
+                            None => None,
+                        };
+                        kept.unwrap_or_else(|| SealedSummary::new(history, first_ordinal))
+                    }
+                };
+                #[cfg(test)]
+                summaries
+                    .read_by_builds
+                    .fetch_add(before - summary.before, Ordering::Relaxed);
+                sealed.summarize(summary, before, &stopped).await
             })
         });
         self.summary_build = Some(SummaryBuild { task, stop });

@@ -115,7 +115,8 @@ pub struct StoreRuntime {
     /// The facts of runs that have ended, which `run.status` and `run.result` serve again
     /// without reading the runs' records. Shared with each store actor, which serves them too.
     settled: Arc<crate::store_status::SettledRuns>,
-    /// Cut validation facts retained while sessions are parked without actors.
+    /// Cut validation facts retained while sessions are parked without actors, and on disk for
+    /// the next start.
     sealed_view_summaries: Arc<crate::store_actor::SealedSummaryCache>,
     /// Views of sessions no actor holds, kept by position (see `store_reads`).
     views: crate::store_reads::ViewCache<crate::store_read::StoredView<LocalBackend>>,
@@ -382,7 +383,9 @@ impl StoreRuntime {
                 .with_scratch(crate::store_import_stage::import_staging_root(state_root)),
             ),
             settled: Arc::default(),
-            sealed_view_summaries: Arc::default(),
+            sealed_view_summaries: Arc::new(crate::store_actor::SealedSummaryCache::kept_under(
+                state_root,
+            )),
             views: crate::store_reads::ViewCache::new(
                 crate::store_reads::ViewCache::MAX_ENTRIES,
                 crate::store_reads::ViewCache::MAX_BYTES,
@@ -553,8 +556,17 @@ impl StoreRuntime {
         &self.settled
     }
 
+    /// Forgets what the checks of the session at `address` kept of its sealed history, on disk
+    /// too: it was deleted, moved away or archived.
     pub(crate) fn forget_sealed_view_summary(&self, address: &SessionAddr) {
-        self.sealed_view_summaries.remove(address);
+        self.sealed_view_summaries.forget(address);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sealed_view_summaries_for_test(
+        &self,
+    ) -> &Arc<crate::store_actor::SealedSummaryCache> {
+        &self.sealed_view_summaries
     }
 
     /// The state root whose new storage this runtime serves.

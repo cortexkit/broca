@@ -255,17 +255,7 @@ impl Store {
             "prompt": self.session.conversation.held_messages().unwrap(),
         }))
         .unwrap();
-        self.index
-            .for_run()
-            .render(&image_render_config(), &opts, false, None)
-            .map(|body| String::from_utf8(body).unwrap())
-            .map_err(|error| {
-                format!(
-                    "{}: {}",
-                    error.provider_code.unwrap_or_default(),
-                    error.message
-                )
-            })
+        rendered(&self.index, &opts)
     }
 
     /// The names of the saved index objects the session holds.
@@ -283,6 +273,24 @@ impl Store {
         self.session.seal(None, 1_000).await.unwrap();
         self.index.absorb(&mut self.session, &self.parts);
     }
+}
+
+/// The body `index` renders for `opts`, under a model that takes images.
+fn rendered(
+    index: &SessionIndex,
+    opts: &broca_protocol::request::CallOptions,
+) -> Result<String, String> {
+    index
+        .for_run()
+        .render(&image_render_config(), opts, false, None)
+        .map(|body| String::from_utf8(body).unwrap())
+        .map_err(|error| {
+            format!(
+                "{}: {}",
+                error.provider_code.unwrap_or_default(),
+                error.message
+            )
+        })
 }
 
 fn shows(body: &str, n: u32) -> bool {
@@ -484,6 +492,218 @@ async fn an_open_of_a_sealed_session_reads_no_record_twice_at() {
     };
     assert_eq!(reopened.captured(), held);
     assert_eq!(reopened.render().unwrap(), body);
+}
+
+/// The state of `index`, as a session saves it, and where the bytes of its images are.
+fn held(index: &SessionIndex) -> String {
+    let Some(engine) = index.index() else {
+        return "no index".into();
+    };
+    let state = super::to_stored(&engine, &[]);
+    let objects = super::locked(&index.objects);
+    let placed: Vec<_> = state
+        .captures
+        .iter()
+        .map(|capture| {
+            objects
+                .get(&super::Digest::of(&capture.reference.sha256))
+                .cloned()
+        })
+        .collect();
+    format!("{:?} {state:?} {placed:?}", index.broken())
+}
+
+/// The index as of an earlier record, made from the index its log started from, is the one the
+/// session held then, and the one all records through it give: over chats with images, steers,
+/// cuts, seals that saved no index and undos. Both render the same requests.
+///
+/// Before the session captured an image, it holds no index, and all records give one that holds
+/// nothing. A request then can still name an image a compaction view inserted.
+///
+/// Once a run with a steer is undone, only the requests are compared. The record that accepted the
+/// steer stays in the ledger and the one that placed it goes, so an index built from all records
+/// holds the steer's image with no place, which the session's own index dropped at the undo.
+#[tokio::test]
+async fn an_index_as_of_a_record_is_the_one_held_then() {
+    use broca_session_store::session::Carry;
+    let (mut sealed, mut from_saved, mut whole, mut undone) = (0, 0, 0, 0);
+    let (mut steers_undone, mut compared, mut before_images) = (0, 0, 0);
+    // The request carries the bytes of the first image, as of one a view inserted. The other
+    // renders as a marker.
+    let mut uncaptured: broca_protocol::request::CallOptions = serde_json::from_value(json!({
+        "prompt": [photo("inserted", 98), photo("without bytes", 99)],
+    }))
+    .unwrap();
+    Arc::make_mut(&mut uncaptured.view_media).insert(reference(98).sha256, bytes(98).into());
+    for seed in 0..30u64 {
+        let mut state = seed;
+        let mut pick = move |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % bound
+        };
+        let mut store = Store::new().await;
+        // What the index held after each write, by the last record written.
+        let mut then: Vec<(u64, String)> = Vec::new();
+        // The ordinal and id of each run's input, and whether the run took a steer.
+        let mut inputs: Vec<(u64, String, bool)> = Vec::new();
+        let mut steer_undone = false;
+        // The first record to compare at.
+        let mut first = None;
+        for at in 0..14u32 {
+            let run = format!("r{at}");
+            match pick(10) {
+                0..=3 => {
+                    let ordinal = store.session.conversation.placed + 1;
+                    let mid = store.run(&run, photo("look", at), Some(at)).await;
+                    inputs.push((ordinal, mid, false));
+                }
+                4 => {
+                    let ordinal = store.session.conversation.placed + 1;
+                    let mid = store.run(&run, said("no image"), None).await;
+                    inputs.push((ordinal, mid, false));
+                }
+                5 => {
+                    let ordinal = store.session.conversation.placed + 1;
+                    let mid = store.session.message_id(2);
+                    inputs.push((ordinal, mid.clone(), true));
+                    let started = vec![
+                        start(&run, vec![store.config.clone()]),
+                        input(&run, Placement::RunInput, None, said("go on")),
+                        facts(ordinal, mid),
+                    ];
+                    store.append(started, true).await;
+                    store.append(vec![step_start(&run, 1)], true).await;
+                    let steered = store.session.next_seq();
+                    let message = photo("and this", at);
+                    store.append(vec![steer(vec![message.clone()])], true).await;
+                    store.append(vec![attempt(&run, 1)], true).await;
+                    let answered = vec![
+                        assistant(&run, 1),
+                        step_end(&run, 1, 0),
+                        facts(ordinal + 1, store.session.message_id(2)),
+                    ];
+                    store.append(answered, true).await;
+                    let placed = vec![
+                        input(&run, Placement::Steer, Some(steered), message),
+                        facts(ordinal + 2, store.session.message_id(1)),
+                    ];
+                    store.append(placed, true).await;
+                    store.step(&run, 2).await;
+                    store.append(vec![end(&run)], true).await;
+                }
+                6 => store.seal().await,
+                7 | 8 => {
+                    // A cut at one of the window's later runs.
+                    let window = store.session.conversation.window_start();
+                    let within: Vec<u64> = inputs
+                        .iter()
+                        .map(|(ordinal, ..)| *ordinal)
+                        .filter(|ordinal| *ordinal > window)
+                        .collect();
+                    let Some(cut) = within.get(pick(within.len().max(1))) else {
+                        continue;
+                    };
+                    if pick(4) == 0 {
+                        // As a change by a build that has no index to save.
+                        store.session.set_media_index_source(Box::new(|| None));
+                    }
+                    let carry = Carry::default();
+                    let cut = store.session.seal_at_entry(*cut, &carry, 1_000).await;
+                    assert!(cut.unwrap().is_some());
+                    store.index.absorb(&mut store.session, &store.parts);
+                    sealed += 1;
+                }
+                _ => {
+                    let window = store.session.conversation.window_start();
+                    let Some((ordinal, mid, steered)) = inputs
+                        .last()
+                        .filter(|(ordinal, ..)| *ordinal >= window && *ordinal > 1)
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let mut again = start(&run, vec![store.config.clone()]);
+                    if let Record::RunStart(start) = &mut again {
+                        start.send_id = Some(run.clone());
+                    }
+                    let resend = vec![
+                        again,
+                        input(&run, Placement::RunInput, None, said("instead")),
+                        facts(ordinal, "resent".into()),
+                    ];
+                    store
+                        .session
+                        .revert(&mid, resend, None, 2_000)
+                        .await
+                        .unwrap();
+                    store.index.absorb(&mut store.session, &store.parts);
+                    store.append(vec![end(&run)], true).await;
+                    inputs.pop();
+                    undone += 1;
+                    steer_undone |= steered;
+                    steers_undone += usize::from(steered);
+                    // An undo drops the records of what it took away.
+                    then.clear();
+                    first = None;
+                }
+            }
+            let last = store.session.next_seq() - 1;
+            first.get_or_insert(last);
+            if !steer_undone {
+                then.push((last, held(&store.index)));
+            }
+        }
+        let backend = store.backend;
+        let records = store.session.stored_records(backend);
+        let transcript: broca_protocol::request::CallOptions = serde_json::from_value(json!({
+            "prompt": store.session.conversation.held_messages().unwrap(),
+        }))
+        .unwrap();
+        for through in first.unwrap()..store.session.next_seq() {
+            let as_of = SessionIndex::as_of(&store.session, || backend, through, &store.parts)
+                .await
+                .unwrap();
+            let history = records.media_history(through).await.unwrap();
+            let all =
+                SessionIndex::from_history(&store.session, backend, history, through, &store.parts);
+            assert_eq!(
+                rendered(&as_of, &transcript),
+                rendered(&all, &transcript),
+                "seed {seed} through {through}"
+            );
+            let holds_nothing = |index: Arc<crate::store_media::MediaIndex>| {
+                index.session().facts().captures.is_empty()
+            };
+            if as_of.index().is_none() && all.index().is_some_and(holds_nothing) {
+                let body = rendered(&as_of, &uncaptured).unwrap();
+                assert!(shows(&body, 98) && !shows(&body, 99), "{body}");
+                assert_eq!(rendered(&all, &uncaptured), Ok(body));
+                before_images += 1;
+            } else if !steer_undone {
+                assert_eq!(held(&as_of), held(&all), "seed {seed} through {through}");
+            }
+            if let Some((_, then)) = then.iter().find(|(at, _)| *at == through) {
+                assert_eq!(held(&as_of), *then, "seed {seed} through {through}");
+                compared += 1;
+            }
+            match records.media_at(through).await.unwrap().saved {
+                broca_session_store::session::SavedIndex::Saved(_) => from_saved += 1,
+                broca_session_store::session::SavedIndex::NoCapture => {}
+                _ => whole += 1,
+            }
+        }
+    }
+    assert!(
+        steers_undone > 0 && compared > 100 && before_images > 0,
+        "{steers_undone} undone steers, {compared} compared with the session's own index, \
+         {before_images} before the first image"
+    );
+    assert!(
+        sealed > 20 && undone > 20 && from_saved > 100 && whole > 100,
+        "{sealed} cuts, {undone} undos, {from_saved} from a saved index, {whole} from all records"
+    );
 }
 
 /// An undo removes the images of the messages from the one it returns to, and a request after it

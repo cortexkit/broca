@@ -5,39 +5,31 @@ cd "$(dirname "$0")/../.."
 source scripts/lib/exit-guard.sh
 trap 'broca_exit_guard :' EXIT
 helper=scripts/release/release.py
-text_script=scripts/release/release_text.py
 docs_url=https://docs.cortexkit.io/broca/
 repo=${GITHUB_REPOSITORY:?missing Actions repository}
 tag=${TAG:?missing release tag}
 
-# release_text.py reads module-broca.md and release-manifest.json from a folder and
-# writes title.txt and text.md there. module-page gives it the tagged docs page.
-write_release_text() {
-    local out=release-text
-    rm -rf "$out"
-    mkdir -p "$out"
-    cp release-manifest.json "$out/release-manifest.json"
-    python3 "$helper" module-page docs/module/broca.md "$out"
-    python3 "$text_script" "$out" --module Broca --version "${tag#v}" \
-        --docs "$docs_url" --output "$out" "$@"
-}
-
 case "${1:-}" in
-    draft)
+    check)
         version=${tag#v}
         [[ $tag == "v$version" ]]
         python3 "$helper" inputs "$version"
         # available also checks the notes file against earlier published releases:
         # required and non-empty from the second public release on, absent on the first.
-        gh api --paginate --slurp "repos/$repo/releases?per_page=100" | python3 "$helper" available "$version"
-        notes=".cortexkit/release-notes/$tag.md"
-        set --
-        if [[ -f $notes ]]; then
-            set -- --changes "$notes"
-        fi
-        write_release_text "$@"
+        releases=$(gh api --paginate --slurp "repos/$repo/releases?per_page=100")
+        python3 "$helper" available "$version" <<<"$releases"
+        first_version=$(python3 "$helper" first-version "$version" <<<"$releases")
+        printf 'first-version=%s\n' "$first_version" >> "${GITHUB_OUTPUT:?missing Actions output file}"
+        ;;
+    draft)
+        version=${tag#v}
+        [[ $tag == "v$version" ]]
+        python3 "$helper" inputs "$version"
+        # Both come from the release-text step in the workflow.
+        : "${TITLE:?missing TITLE from release-text}" "${TEXT_FILE:?missing TEXT_FILE from release-text}"
+        [[ -s $TEXT_FILE ]] || { echo "release: missing or empty release text: $TEXT_FILE" >&2; exit 2; }
         gh release create "$tag" --repo "$repo" --verify-tag --draft \
-            --title "$(cat release-text/title.txt)" --notes-file release-text/text.md
+            --title "$TITLE" --notes-file "$TEXT_FILE"
         id=$(gh release view "$tag" --repo "$repo" --json databaseId,isDraft \
             --jq 'select(.isDraft) | .databaseId')
         [[ $id =~ ^[1-9][0-9]*$ ]]
@@ -83,11 +75,13 @@ case "${1:-}" in
                 exit 2
             fi
             # The docs page can still be unpublished when the draft is created. Only
-            # make the release public once the address its text links to answers 200.
-            write_release_text --check-docs
+            # make the release public once the address its text links to answers 200,
+            # and only with the title and text the release-text step wrote.
+            gh api "$endpoint" | python3 "$helper" draft-text "$tag" release-text/title.txt release-text/text.md
+            python3 "$helper" check-docs "$docs_url"
             gh api --method PATCH "$endpoint" -F draft=false --jq '.html_url'
         fi
         ;;
-    *) echo 'usage: github-assets.sh draft|verify|publish' >&2; exit 2 ;;
+    *) echo 'usage: github-assets.sh check|draft|verify|publish' >&2; exit 2 ;;
 esac
 BROCA_EXIT_GUARD_FINISHED=1

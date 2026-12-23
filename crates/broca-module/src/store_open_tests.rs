@@ -83,7 +83,19 @@ async fn startup_sweeps_stale_and_orphaned_restart_cache() {
             .unwrap();
         paths
     });
+    // A long chat's summary stands however long the chat rests.
+    let summaries = root.join("restart-cache/sealed-summaries");
+    broca_owner_only::create_dir_all(&summaries).unwrap();
+    let [rested, gone] = [&stale, &orphan].map(|bind| {
+        let path = summaries.join(broca_core::session_addr(bind));
+        std::fs::write(&path, b"a summary").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(90 * 24 * 60 * 60))
+            .unwrap();
+        path
+    });
     let _runtime = runtime(&root).await;
+    assert!(rested.is_file() && !gone.exists());
     for [fresh, stale, orphan] in files {
         assert!(fresh.is_file());
         assert!(!stale.exists(), "{}", stale.display());

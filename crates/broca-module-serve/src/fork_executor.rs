@@ -280,8 +280,10 @@ fn fork_is_routed(config: &broca_records::record::RunConfig) -> bool {
 }
 
 fn fork_service_tier(config: &broca_records::record::RunConfig) -> Option<&str> {
-    if let Some(level) = broca_protocol::frozen_applied_service_tier(&config.frozen_render_config) {
-        return Some(level);
+    // A head that asked for no level still records that it was sent at Standard. Its fork asks for
+    // no level either, so that routing sees the head's own request again.
+    if broca_protocol::frozen_applied_service_tier(&config.frozen_render_config).is_some() {
+        return frozen_abstract_routing_tier(config);
     }
     // Older runs recorded flex, default or priority directly; preserve their routing spelling.
     config

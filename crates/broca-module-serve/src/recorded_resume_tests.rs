@@ -224,8 +224,13 @@ impl broca_module_serve::account_routing::RoutingTransport for OpenAiPlatformRou
             json!({"provider":"openai", "account_id":"acct-chatgpt",
                 "credential_id":"chatgpt:openai", "method":"chatgpt"})
         } else {
-            json!({"provider":params["provider"], "account_id":OPENAI_ALIAS_KEY,
-                "credential_id":OPENAI_ALIAS_KEY, "method":"apikey"})
+            // A rig with keys at several providers offers only the asked provider's own keys.
+            let offered = params["candidates"]["accounts"].as_array().map_or(&[][..], |rows| rows);
+            let key = offered.iter().map(|row| &row["credential_id"])
+                .find(|id| **id == OPENAI_ALIAS_KEY)
+                .or_else(|| offered.first().map(|row| &row["credential_id"]))
+                .cloned().unwrap_or_else(|| json!(OPENAI_ALIAS_KEY));
+            json!({"provider":params["provider"], "account_id":key, "credential_id":key, "method":"apikey"})
         };
         let mut result = json!({"account":account});
         if let Some(output) = *self.output_limit.lock().unwrap() {
@@ -365,6 +370,24 @@ fn list_rows(
     })).unwrap());
 }
 
+/// An executor whose credentials come from `vault` and whose providers all answer at `url`.
+async fn alias_executor(
+    root: &std::path::Path,
+    vault: &CapturingVaultDaemon,
+    listing: Arc<broca_module_serve::account_routing::ListingCache>,
+    url: &str,
+) -> LiveLoopExecutor {
+    let host = serde_json::json!({"base_url":url});
+    let providers = serde_json::json!({"providers":{
+        "openai":host, "fireworks-ai":host, "google":host, "xai":host,
+    }});
+    executor_with_vault_addressing(
+        root, vault, Duration::from_secs(2), listing, supervised_broca_identity(),
+    ).await.with_provider_overrides(
+        broca_module_serve::provider_overrides::ProviderOverrides::parse(&providers.to_string()).unwrap(),
+    )
+}
+
 struct AliasTierRig {
     serve: TierServeRig,
     vault: CapturingVaultDaemon,
@@ -421,15 +444,9 @@ impl AliasTierRig {
         enable_routing: bool,
     ) -> Self {
         use broca_module_serve::account_routing::RoutingClient;
-        use serde_json::json;
 
         let routing = Arc::new(OpenAiPlatformRouting::default());
-        let mut executor = executor_with_vault_addressing(
-            root, &vault, Duration::from_secs(2), listing.clone(), supervised_broca_identity(),
-        ).await
-            .with_provider_overrides(broca_module_serve::provider_overrides::ProviderOverrides::parse(
-                &json!({"providers":{"openai":{"base_url":http.url}, "fireworks-ai":{"base_url":http.url}}}).to_string(),
-            ).unwrap());
+        let mut executor = alias_executor(root, &vault, listing.clone(), &http.url).await;
         if enable_routing {
             executor = executor.with_routing(Arc::new(RoutingClient::new(routing.clone(), Default::default())));
         }
