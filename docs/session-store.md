@@ -29,6 +29,12 @@ of the triple addresses a different session.
 | `setup/`, `setup-plain/` | Setup parts (tool definitions, system text), named by their content and shared by every session that uses them. `setup-plain/` holds the parts of plain sessions. |
 | `recovery-candidates/` | The sessions that may need recovery when broca starts (see Resume). |
 
+Beside these roots, `restart-cache/` holds small files per session address that only spare a
+restarted broca some work. `restart-cache/sealed-summaries/` keeps what the check of a compaction
+view needs of a long sealed history, so the first view after a start reads only what was sealed
+since. Each file counts only for the history it was made of, and a missing or damaged one is made
+again by reading that history once.
+
 ## The head
 
 A head holds pointers: the open log, the roots of the transcript and ledger directories, the
@@ -57,8 +63,9 @@ A new record kind or must-understand field takes the next `record-fields/vN` flo
 the session-store codec's coverage table in the same change, and add the name to `KNOWN_FEATURES`
 in a reader release at least one release before any build writes the new kind or field. The writer
 must raise that name in the state root's `feature-floor` before writing, so release placement
-refuses builds that cannot read those records. A frozen render config member that changes the
-bytes a run renders (such as `preserved_reasoning`) follows the same rule: it takes the next
+refuses builds that cannot read those records. The name also goes to the end of the ordered list
+`FORMAT_FEATURES`, which gives it the number `ck upgrade --undo` compares. A frozen render config
+member that changes the bytes a run renders (such as `preserved_reasoning`) follows the same rule: it takes the next
 `record-fields/vN`, listed in the coverage table's render-config member list, because a build
 that drops the member would resume the run with different requests. So does a member of the
 Claude refusal-fallback schedule (stored as JSON in a run start, step end or refusal) that
@@ -169,6 +176,13 @@ When a compaction view cuts the conversation, the records before the cut leave t
 are sealed into a segment, an immutable object made of a readable header, individually sealed
 blocks, a sealed index and a footer. The new log starts from a checkpoint of the conversation at
 the cut. A cut must fall where an input or an assistant message starts, with no tool turn open.
+
+The seal waits for a boundary between two steps: the step that applies a cut runs to its end on the
+log it started in, and the history is sealed before the next step starts, or once the run has ended.
+A step's own records, its start above all, therefore stay in the open log for as long as the step
+can still be sent again, and a log starts between steps. A cut still waiting when broca stops is
+sealed before the session's next step. Sessions written by earlier versions may hold logs that
+start inside a step.
 
 Blocks aim at 16 KiB of encoded records and never split a record. Each input or assistant message
 starts a group, and the tool replies and facts that follow it stay in its group, so a tool call and

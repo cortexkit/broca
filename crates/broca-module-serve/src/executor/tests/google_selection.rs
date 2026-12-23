@@ -83,6 +83,7 @@ async fn saved_gemini_model_uses_the_api_key_on_first_and_later_turns() {
         "\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":1,\"totalTokenCount\":4}}\n\n"
     ))).await;
     let routing = Arc::new(AnswersAdmission {
+        tierless: false,
         reply: Ok(
             json!({"result":{"account":{"account_id":"apikey:google","credential_id":"apikey:google","method":"apikey"}}}),
         ),

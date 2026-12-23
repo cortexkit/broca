@@ -3,6 +3,8 @@
 The `classifier/v1` route serves sessionless batches of decision-model requests.
 Its contract is `cortexkit-role-classifier` 0.6.3, using the shared model-batch
 0.3.4 rules; routed operations use `cortexkit-role-routing` 0.7.6.
+TypeSafe's Jev 1.13, 1.14 and 1.16 are available when the catalog lists their
+decision rows. Each uses its versioned provider model ID, not a moving alias.
 
 ## Routing readiness
 
@@ -162,6 +164,23 @@ the selected provider before anything is sent to it. An approved hold runs on
 the selection it was held with, without selecting again. The result names the
 model actually used; repeating a recorded `call_key` returns that outcome
 without calling routing or the provider again.
+A call that ended before anything was sent because routing gave no answer, or because
+broca couldn't use its own records, is not recorded: a repeat of the key runs it, and an
+approved hold stays approved and is tried again on its retry schedule.
+
+Programs and flows call the model tools (`llm_classify`, `llm_extract` and
+`llm_complete`); a model can't call them directly. The catalog lists them for the modes
+`codemode` and `flow`, and a call on a route in any other mode is refused as
+`call_mode_unsupported` with nothing spent. `tool.catalog` takes three optional parameters:
+
+- `tools`: the names wanted. A name broca doesn't serve now, such as `llm_classify`
+  without a usable sign-in, refuses the request.
+- `tools_missing: "omit"`: leave such names out instead and return them in `omitted`.
+- `direct`: which of the named tools the model may call itself. For these tools it is
+  `[]`, and the answer then lists none, because programs read the unfiltered catalog.
+
+`role.describe` declares the three as `tool-catalog-tools/v1`, `tool-catalog-tools-omit/v1`
+and `tool-catalog-direct/v1`.
 
 ## `extractor/v1`
 
@@ -238,6 +257,10 @@ the same `call_key` within 7 days answers the recorded result and is never bille
 A recorded refusal is final too, a transient one included: the repeat answers it with the
 same spend mark (`cost_usd`, `cost_unmeasured`, `cost_unknown` or `no_spend`) and runs
 nothing. A caller that wants another try sends a new `call_key`.
+A try the session runtime could not take at that moment (after a start, before the store's
+key has loaded; while broca stops; while routing doesn't answer) is not recorded: the repeat
+gets the answer of a run an earlier try started, or starts it. Such a refusal says
+`cost_unknown` when an earlier try may have started a run.
 A repeat after the 7 days is a new call: until the hourly sweep removes the old record it is
 refused as a transient `provider_error` that spent nothing, and once removed it runs in new
 sessions, since the admission time in the session name differs.

@@ -10,12 +10,48 @@ struct TierServeRig {
     session: BindIdentity,
     corr: u64,
     subc: Option<tokio::task::JoinHandle<()>>,
+    provider: &'static str,
+    vault: Option<CapturingVaultDaemon>,
 }
 
 impl TierServeRig {
     async fn start(root: &std::path::Path, url: &str) -> Self {
         let (live, subc) = stand_in_executor(root).await;
         Self::start_in(root, Some(url), live, Some(subc), None).await
+    }
+
+    async fn start_paid(root: &std::path::Path, url: &str) -> Self {
+        let (live, vault) = Self::paid_executor(root, url).await;
+        let mut rig = Self::start_with_executor(root, live).await;
+        rig.provider = OPENAI_ALIAS;
+        rig.vault = Some(vault);
+        rig
+    }
+
+    async fn paid_executor(
+        root: &std::path::Path,
+        url: &str,
+    ) -> (LiveLoopExecutor, CapturingVaultDaemon) {
+        use broca_module_serve::account_routing::{ListingCache, RoutingClient};
+        use serde_json::json;
+
+        let listing = Arc::new(ListingCache::default());
+        list_rows(&listing, vec![openai_alias_row(OPENAI_ALIAS, &["openai"])], "fixture");
+        let vault = CapturingVaultDaemon::start(root).await;
+        let live = executor_with_vault_addressing(
+            root, &vault, Duration::from_secs(2), listing, supervised_broca_identity(),
+        )
+        .await
+        .with_routing(Arc::new(RoutingClient::new(
+            Arc::new(OpenAiPlatformRouting::default()), Default::default(),
+        )))
+        .with_provider_overrides(
+            broca_module_serve::provider_overrides::ProviderOverrides::parse(
+                &json!({"providers":{"openai":{"base_url":url}}}).to_string(),
+            )
+            .unwrap(),
+        );
+        (live, vault)
     }
 
     /// A rig whose runs `live` executes, as it is configured.
@@ -136,6 +172,8 @@ impl TierServeRig {
             session,
             corr: 0,
             subc,
+            provider: "openai",
+            vault: None,
         };
         let bind = subc_protocol::session::ModuleControlRequest::RouteBind {
             route_channel: 7,
@@ -191,11 +229,21 @@ impl TierServeRig {
 
     async fn send(&mut self, id: &str, tier: Option<&str>) -> subc_protocol::Frame {
         let mut params = serde_json::json!({"prompt":"hello","send_id":id,
-            "model":{"provider":"openai","model":"test-ultrafast"}});
+            "model":self.model("test-ultrafast")});
         if let Some(tier) = tier {
             params["service_tier"] = serde_json::json!(tier);
         }
         self.call("session.send", params).await
+    }
+
+    fn model(&self, model: &str) -> serde_json::Value {
+        serde_json::json!({"provider": self.provider, "model":model})
+    }
+
+    fn fast_selection(&self) -> serde_json::Value {
+        let mut model = self.model("test-ultrafast");
+        model["service_tier"] = "fast".into();
+        model
     }
 
     async fn ended(&mut self, run: &str) -> (subc_protocol::Frame, subc_protocol::Frame) {
@@ -252,12 +300,23 @@ impl TierServeRig {
             subc.abort();
             let _ = subc.await;
         }
+        if let Some(vault) = self.vault {
+            vault.assert_healthy();
+        }
     }
 }
 
+/// Keep something this build wrote as a sample for the modules that read it.
 fn tier_sample(name: &str, bytes: &[u8]) {
+    tier_sample_in("writer", name, bytes);
+}
+
+/// `kind` is `writer` for what this build writes, and `reader` for what it only has to read, such
+/// as records of an older or a later build. The two are never mixed: a reader is checked against
+/// both before any writer ships.
+fn tier_sample_in(kind: &str, name: &str, bytes: &[u8]) {
     if let Some(dir) = std::env::var_os("BROCA_SERVICE_TIER_SAMPLES_DIR") {
-        let dir = std::path::PathBuf::from(dir);
+        let dir = std::path::PathBuf::from(dir).join(kind);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(name), bytes).unwrap();
     }
@@ -271,7 +330,7 @@ async fn head_selection_reader_samples() {
     let _catalog = install_queued_ultrafast_catalog();
     let root = fresh_vault_root("head-selection-readers");
     let http = resume_http_fixture().await;
-    let mut rig = TierServeRig::start(&root, &http.url).await;
+    let mut rig = TierServeRig::start_paid(&root, &http.url).await;
     let describe = rig.call("role.describe", serde_json::json!({})).await;
     tier_sample("role.describe.json", &describe.body);
     let unwritten = rig.call("session.head", serde_json::json!({})).await;
@@ -351,14 +410,10 @@ fn selection_plan(model: Option<serde_json::Value>) -> serde_json::Value {
     plan
 }
 
-fn fast_selection() -> serde_json::Value {
-    serde_json::json!({"provider":"openai","model":"test-ultrafast","service_tier":"fast"})
-}
-
 async fn selection_first(rig: &mut TierServeRig, plan: serde_json::Value) -> String {
     rig.registry.set_plan_admitter(Arc::new(HeadSelectionAdmitter));
     let sent = rig.call("session.send", serde_json::json!({"send_id":"first","prompt":"hello",
-        "model":{"provider":"openai","model":"test-standard-only"},"service_tier":"standard","plan":plan})).await;
+        "model":rig.model("test-standard-only"),"service_tier":"standard","plan":plan})).await;
     let run = tier_run(&sent);
     selection_completed(rig, &run).await;
     run
@@ -377,10 +432,10 @@ async fn head_selection_creating_send_plan_drives_first_run() {
     let _catalog = install_queued_ultrafast_catalog();
     let root = fresh_vault_root("selection-create");
     let http = resume_http_fixture().await;
-    let mut rig = TierServeRig::start(&root, &http.url).await;
+    let mut rig = TierServeRig::start_paid(&root, &http.url).await;
     rig.registry.set_plan_admitter(Arc::new(HeadSelectionAdmitter));
     let sent = rig.call("session.send", serde_json::json!({"send_id":"first","prompt":"hello",
-        "plan":selection_plan(Some(fast_selection()))})).await;
+        "plan":selection_plan(Some(rig.fast_selection()))})).await;
     let run = tier_run(&sent);
     selection_completed(&mut rig, &run).await;
     let body: serde_json::Value = serde_json::from_slice(&http.requests.lock().unwrap()[0].body).unwrap();
@@ -401,9 +456,9 @@ async fn head_selection_refreshed_model_is_used_by_next_run() {
     let _catalog = install_queued_ultrafast_catalog();
     let root = fresh_vault_root("selection-refresh-run");
     let http = resume_http_fixture().await;
-    let mut rig = TierServeRig::start(&root, &http.url).await;
+    let mut rig = TierServeRig::start_paid(&root, &http.url).await;
     selection_first(&mut rig, selection_plan(None)).await;
-    let refresh = rig.call("session.refresh", serde_json::json!({"plan":selection_plan(Some(fast_selection())),
+    let refresh = rig.call("session.refresh", serde_json::json!({"plan":selection_plan(Some(rig.fast_selection())),
         "generation":1,"policy":"on_prefix_rebuild"})).await;
     assert_eq!(refresh.header.ty, subc_protocol::FrameType::Response, "{refresh:?}");
     let head = rig.call("session.head", serde_json::json!({})).await;
@@ -422,7 +477,7 @@ async fn head_selection_refreshed_model_is_used_by_next_run() {
     assert_eq!(absent.header.ty, subc_protocol::FrameType::Response, "{absent:?}");
     assert_eq!(tier_reply(&rig.call("session.head", serde_json::json!({})).await)["result"]["service_tier"], "fast");
     rig.close().await;
-    let mut reopened = TierServeRig::start(&root, &http.url).await;
+    let mut reopened = TierServeRig::start_paid(&root, &http.url).await;
     let sent = reopened.call("session.send", serde_json::json!({"send_id":"after-restart","prompt":"hello"})).await;
     let run = tier_run(&sent);
     selection_completed(&mut reopened, &run).await;
@@ -441,8 +496,9 @@ async fn head_selection_send_model_overrides_plan_model() {
     let _catalog = install_queued_ultrafast_catalog();
     let root = fresh_vault_root("selection-send-model");
     let http = resume_http_fixture().await;
-    let mut rig = TierServeRig::start(&root, &http.url).await;
-    selection_first(&mut rig, selection_plan(Some(fast_selection()))).await;
+    let mut rig = TierServeRig::start_paid(&root, &http.url).await;
+    let plan = selection_plan(Some(rig.fast_selection()));
+    selection_first(&mut rig, plan).await;
     let body: serde_json::Value = serde_json::from_slice(&http.requests.lock().unwrap()[0].body).unwrap();
     assert_eq!(body["model"], "test-standard-only");
     assert_eq!(body["service_tier"], "default");
@@ -450,7 +506,7 @@ async fn head_selection_send_model_overrides_plan_model() {
     assert_eq!(head["result"]["model"]["model"], "test-ultrafast");
     assert_eq!(head["result"]["service_tier"], "fast");
     let sent = rig.call("session.send", serde_json::json!({"send_id":"own-model-default-tier","prompt":"hello",
-        "model":{"provider":"openai","model":"test-other-fast"}})).await;
+        "model":rig.model("test-other-fast")})).await;
     selection_completed(&mut rig, &tier_run(&sent)).await;
     let body: serde_json::Value = serde_json::from_slice(&http.requests.lock().unwrap().last().unwrap().body).unwrap();
     assert_eq!(body["model"], "test-other-fast");
@@ -476,15 +532,15 @@ async fn head_selection_refresh_does_not_change_running_tier() {
     let root = fresh_vault_root("selection-running-tier");
     let release = Arc::new(tokio::sync::Notify::new());
     let http = tier_http_fixture(vec![None, None], false, Some(release.clone())).await;
-    let mut rig = TierServeRig::start(&root, &http.url).await;
+    let mut rig = TierServeRig::start_paid(&root, &http.url).await;
     rig.registry.set_plan_admitter(Arc::new(HeadSelectionAdmitter));
     let sent = rig.call("session.send", serde_json::json!({"send_id":"first","prompt":"hello",
-        "plan":selection_plan(Some(fast_selection()))})).await;
+        "plan":selection_plan(Some(rig.fast_selection()))})).await;
     let run = tier_run(&sent);
     broca_test_support::wait_until("held selection request", || std::future::ready(
         if http.requests.lock().unwrap().is_empty() { Err("not requested".to_owned()) } else { Ok(()) }
     )).await;
-    let standard = selection_plan(Some(serde_json::json!({"provider":"openai","model":"test-ultrafast"})));
+    let standard = selection_plan(Some(rig.model("test-ultrafast")));
     let refreshed = rig.call("session.refresh", serde_json::json!({"plan":standard,"generation":1,"policy":"immediately"})).await;
     assert_eq!(refreshed.header.ty, subc_protocol::FrameType::Response, "{refreshed:?}");
     let refused = rig.call("session.send", serde_json::json!({"send_id":"change-tier","prompt":"hello",
@@ -512,7 +568,11 @@ async fn head_selection_refresh_does_not_change_running_tier() {
 async fn selection_refusal(model: serde_json::Value, detail: serde_json::Value) {
     let root = fresh_vault_root("selection-refusal");
     let http = resume_http_fixture().await;
-    let mut rig = TierServeRig::start(&root, &http.url).await;
+    let mut rig = if model["provider"] == OPENAI_ALIAS {
+        TierServeRig::start_paid(&root, &http.url).await
+    } else {
+        TierServeRig::start(&root, &http.url).await
+    };
     selection_first(&mut rig, selection_plan(None)).await;
     let before = rig.records().await;
     let head = rig.call("session.head", serde_json::json!({})).await;
@@ -556,12 +616,16 @@ async fn head_selection_missing_sign_in_is_unsupported_model_without_write() {
     }
     let _catalog = install_queued_ultrafast_catalog();
     let root = fresh_vault_root("selection-no-sign-in");
-    let (mut live, subc) = stand_in_executor(&root).await;
-    live.provider_base_url = None;
+    let http = resume_http_fixture().await;
+    let (mut live, vault) = TierServeRig::paid_executor(&root, &http.url).await;
+    let plan = selection_plan(Some(serde_json::json!({"provider":OPENAI_ALIAS,"model":"test-ultrafast","service_tier":"fast"})));
+    assert!(matches!(live.check_plan_selection(&plan).await, Ok(Some(_))));
     live.vault = None;
-    let result = live.check_plan_selection(&selection_plan(Some(fast_selection()))).await;
+    let result = live.check_plan_selection(&plan).await;
     assert_eq!(result, Err(cortexkit_role_llm_runner::head_selection::PlanModelProblem::UnsupportedModel));
-    subc.abort();
+    assert!(http.requests.lock().unwrap().is_empty());
+    vault.assert_healthy();
+    drop(vault);
     // The executor owns the SQLite store; Windows cannot delete its open database files.
     drop(live);
     std::fs::remove_dir_all(root).unwrap();
@@ -574,7 +638,7 @@ async fn head_selection_refuses_unsupported_tier_without_write() {
     }
     let _catalog = install_queued_ultrafast_catalog();
     for tier in ["unknown-tier", "fast"] {
-        selection_refusal(serde_json::json!({"provider":"openai","model":"test-standard-only","service_tier":tier}),
+        selection_refusal(serde_json::json!({"provider":OPENAI_ALIAS,"model":"test-standard-only","service_tier":tier}),
             serde_json::json!({"field":"plan.model.service_tier","reason":"unsupported_tier"})).await;
     }
 }
@@ -588,14 +652,18 @@ async fn head_selection_creating_refusals_do_not_create_a_session() {
     for (model, detail) in [
         (serde_json::json!({"provider":"openai"}), serde_json::json!({"field":"plan.model"})),
         (serde_json::json!({"provider":"openai","model":"missing-model"}), serde_json::json!({"field":"plan.model","reason":"unsupported_model"})),
-        (serde_json::json!({"provider":"openai","model":"test-standard-only","service_tier":"fast"}), serde_json::json!({"field":"plan.model.service_tier","reason":"unsupported_tier"})),
+        (serde_json::json!({"provider":OPENAI_ALIAS,"model":"test-standard-only","service_tier":"fast"}), serde_json::json!({"field":"plan.model.service_tier","reason":"unsupported_tier"})),
     ] {
         let root = fresh_vault_root("selection-create-refusal");
         let http = resume_http_fixture().await;
-        let mut rig = TierServeRig::start(&root, &http.url).await;
+        let mut rig = if model["provider"] == OPENAI_ALIAS {
+            TierServeRig::start_paid(&root, &http.url).await
+        } else {
+            TierServeRig::start(&root, &http.url).await
+        };
         rig.registry.set_plan_admitter(Arc::new(HeadSelectionAdmitter));
         let response = rig.call("session.send", serde_json::json!({"send_id":"refused","prompt":"hello",
-            "model":{"provider":"openai","model":"test-ultrafast"},"plan":selection_plan(Some(model))})).await;
+            "model":rig.model("test-ultrafast"),"plan":selection_plan(Some(model))})).await;
         assert_eq!(response.header.ty, subc_protocol::FrameType::Error, "{response:?}");
         assert_eq!(tier_reply(&response)["detail"], detail);
         assert!(
@@ -801,7 +869,7 @@ async fn service_tier_usage_reports_standard_absence_and_conflict_after_reopen()
     ] {
         let root = fresh_vault_root(&format!("tier-usage-{name}"));
         let http = tier_http_fixture(reports.clone(), reports.len() == 2, None).await;
-        let mut rig = TierServeRig::start(&root, &http.url).await;
+        let mut rig = TierServeRig::start_paid(&root, &http.url).await;
         let run = tier_run(&rig.send(name, Some("fast")).await);
         let (status, result) = rig.ended(&run).await;
         assert_eq!(http.requests.lock().unwrap().len(), reports.len());
@@ -821,7 +889,7 @@ async fn service_tier_usage_reports_standard_absence_and_conflict_after_reopen()
             tier_sample(&format!("run.result-{name}.json"), &result.body);
         }
         rig.close().await;
-        let mut reopened = TierServeRig::start(&root, &http.url).await;
+        let mut reopened = TierServeRig::start_paid(&root, &http.url).await;
         let (cold_status, cold_result) = reopened.ended(&run).await;
         assert_eq!(
             status.body, cold_status.body,
@@ -847,7 +915,7 @@ async fn service_tier_only_a_joining_send_is_fixed_to_the_running_tier() {
     let root = fresh_vault_root("tier-fixed-queue");
     let release = Arc::new(tokio::sync::Notify::new());
     let http = tier_http_fixture(vec![None, None], false, Some(release.clone())).await;
-    let mut rig = TierServeRig::start(&root, &http.url).await;
+    let mut rig = TierServeRig::start_paid(&root, &http.url).await;
     let run = tier_run(&rig.send("held-ultra", Some("ultrafast")).await);
     broca_test_support::wait_until("ultrafast request reaches HTTP", || {
         std::future::ready(if http.requests.lock().unwrap().len() == 1 {
@@ -888,7 +956,7 @@ async fn service_tier_only_a_joining_send_is_fixed_to_the_running_tier() {
             _ => None,
         })
         .expect("the queued send is recorded");
-    assert!(queued_request.get("service_tier_level").is_none(), "{queued_request}");
+    assert_eq!(queued_request.get("service_tier_level"), Some(&json!(null)), "{queued_request}");
     release.notify_one();
     rig.ended(&run).await;
     broca_test_support::wait_until("the queued send's run is sent", || {
@@ -923,9 +991,9 @@ async fn service_tier_only_a_joining_send_is_fixed_to_the_running_tier() {
 
 
 #[tokio::test]
-async fn service_tier_new_turn_uses_its_own_preference_or_latest_plan() {
+async fn service_tier_new_turn_uses_its_own_preference_or_plan_at_enqueue() {
     use serde_json::json;
-    if !run_catalog_drift_child("service_tier_new_turn_uses_its_own_preference_or_latest_plan") {
+    if !run_catalog_drift_child("service_tier_new_turn_uses_its_own_preference_or_plan_at_enqueue") {
         return;
     }
     let _catalog = install_queued_ultrafast_catalog();
@@ -939,11 +1007,13 @@ async fn service_tier_new_turn_uses_its_own_preference_or_latest_plan() {
         let root = fresh_vault_root(&format!("tier-{label}"));
         let release = Arc::new(tokio::sync::Notify::new());
         let http = tier_http_fixture(vec![None, None], false, Some(release.clone())).await;
-        let mut rig = TierServeRig::start(&root, &http.url).await;
+        let mut rig = TierServeRig::start_paid(&root, &http.url).await;
         rig.registry.set_plan_admitter(Arc::new(HeadSelectionAdmitter));
-        let model = json!({"provider":"openai","model":"test-ultrafast"});
+        let model = rig.model("test-ultrafast");
+        let plan_chooses_fast = explicit.is_none();
+        let initial = if plan_chooses_fast { rig.fast_selection() } else { model.clone() };
         let first = rig.call("session.send", json!({
-            "prompt":"first", "send_id":"first", "plan":selection_plan(Some(model.clone())),
+            "prompt":"first", "send_id":"first", "plan":selection_plan(Some(initial)),
             "service_tier":"ultrafast"
         })).await;
         let first = tier_run(&first);
@@ -960,8 +1030,15 @@ async fn service_tier_new_turn_uses_its_own_preference_or_latest_plan() {
         let next = tier_run(&queued);
         assert_ne!(first, next);
         if label != "interrupt" {
+            let refresh_model = if plan_chooses_fast {
+                let mut standard = rig.model("test-ultrafast");
+                standard["service_tier"] = json!("standard");
+                standard
+            } else {
+                rig.fast_selection()
+            };
             let refresh = rig.call("session.refresh", json!({
-                "generation":1, "plan":selection_plan(Some(fast_selection())), "policy":"immediately"
+                "generation":1, "plan":selection_plan(Some(refresh_model)), "policy":"immediately"
             })).await;
             assert_eq!(refresh.header.ty, subc_protocol::FrameType::Response, "{refresh:?}");
             assert_eq!(rig.call("session.send", request).await.body, queued.body);
@@ -996,7 +1073,7 @@ async fn service_tier_waiting_orders_join_only_a_matching_run_after_restart() {
     let _catalog = install_queued_ultrafast_catalog();
     let root = fresh_vault_root("tier-ordered-restart");
     let http = resume_http_fixture().await;
-    let mut rig = TierServeRig::start(&root, &http.url).await;
+    let mut rig = TierServeRig::start_paid(&root, &http.url).await;
     let run = tier_run(&rig.send("first", Some("standard")).await);
     selection_completed(&mut rig, &run).await;
     let mut waiting = Vec::new();
@@ -1004,7 +1081,7 @@ async fn service_tier_waiting_orders_join_only_a_matching_run_after_restart() {
         for tier in [Some("fast"), None] {
             let id = format!("{mode}-{}", tier.unwrap_or("any"));
             let mut request = json!({"send_id":id, "prompt":id, "delivery":[mode],
-                "model":{"provider":"openai","model":"test-ultrafast"}});
+                "model":rig.model("test-ultrafast")});
             if let Some(level) = tier {
                 request["service_tier"] = json!(level);
             }
@@ -1017,7 +1094,7 @@ async fn service_tier_waiting_orders_join_only_a_matching_run_after_restart() {
     let mut standard_run = None;
     for level in ["standard", "fast"] {
         let http = tier_http_fixture(vec![None, None], true, None).await;
-        let mut rig = TierServeRig::start(&root, &http.url).await;
+        let mut rig = TierServeRig::start_paid(&root, &http.url).await;
         let run = tier_run(&rig.send(level, Some(level)).await);
         selection_completed(&mut rig, &run).await;
         assert_eq!(http.requests.lock().unwrap().len(), 2);
@@ -1049,7 +1126,7 @@ async fn service_tier_writer_admits_maps_refuses_and_describes_through_serve() {
     let _catalog = install_queued_ultrafast_catalog();
     let root = fresh_vault_root("tier-writer-serve");
     let http = resume_http_fixture().await;
-    let mut rig = TierServeRig::start(&root, &http.url).await;
+    let mut rig = TierServeRig::start_paid(&root, &http.url).await;
     let describe = rig.call("role.describe", serde_json::json!({})).await;
     let value = tier_reply(&describe);
     let described = &value["result"];
@@ -1115,7 +1192,7 @@ async fn service_tier_writer_admits_maps_refuses_and_describes_through_serve() {
         "an idle send with no tier starts at standard, not the preceding run's fast tier"
     );
     let before = http.requests.lock().unwrap().len();
-    for tier in ["future-tier", "priority", "flex", "spot"] {
+    for tier in ["future-tier", "default", "priority", "flex", "spot"] {
         let refusal = rig.send(tier, Some(tier)).await;
         assert_eq!(refusal.header.ty, subc_protocol::FrameType::Error);
         let value = tier_reply(&refusal);
@@ -1124,7 +1201,11 @@ async fn service_tier_writer_admits_maps_refuses_and_describes_through_serve() {
             value["detail"],
             serde_json::json!({"field":"service_tier","reason":"unsupported_tier"})
         );
-        assert_eq!(value["message"], "Choose a service tier of standard, fast, or ultrafast and try again.");
+        if matches!(tier, "future-tier" | "default") {
+            assert_eq!(value["message"], "Choose a service tier of standard, fast, ultrafast, priority, flex, or spot and try again.");
+        } else {
+            assert!(value["message"].as_str().unwrap().contains(tier), "{value}");
+        }
         if tier == "future-tier" {
             tier_sample("unsupported-level.json", &refusal.body);
         }
@@ -1135,7 +1216,7 @@ async fn service_tier_writer_admits_maps_refuses_and_describes_through_serve() {
             .call(
                 "session.send",
                 serde_json::json!({"prompt":"hello","send_id":format!("unpriced-{tier}"),
-            "model":{"provider":"openai","model":"test-standard-only"},"service_tier":tier}),
+            "model":rig.model("test-standard-only"),"service_tier":tier}),
             )
             .await;
         let value = tier_reply(&refusal);
@@ -1173,37 +1254,13 @@ async fn chatgpt_service_tier_admission_does_not_require_api_prices() {
 
     let _catalog = install_queued_ultrafast_catalog();
     let root = fresh_vault_root("chatgpt-service-tier");
-    let vault = CapturingVaultDaemon::start_scripted(
-        &root,
-        RouteOpenScript::Accept,
-        false,
-        ReportScript::NotApplied,
-        ExpiryScript {
-            chatgpt_jwt: true,
-            account_id: Some("acct-chatgpt"),
-            ..Default::default()
-        },
-    )
-    .await;
-    let http = resume_http_fixture_with_body(Some(CHATGPT_TIER_REPLY)).await;
-    let executor = executor_with_capturing_vault(&root, &vault)
-        .await
-        .with_provider_overrides(
-            broca_module_serve::provider_overrides::ProviderOverrides::parse(
-                &json!({"providers": {"openai": {"base_url": http.url}}}).to_string(),
-            )
-            .unwrap(),
-        );
-    let export = Arc::new(broca_store::SqliteStore::open(root.join("run-index.db")).unwrap());
-    let billing = broca_module::store_billing::StoreBilling {
-        index: export.clone(),
-    };
-    let mut rig = TierServeRig::start_in(&root, None, executor, None, Some(billing)).await;
+    let rows = vec![chatgpt_row(), openai_alias_row(OPENAI_ALIAS, &["openai"])];
+    let mut rig = AliasTierRig::start(&root, rows, None).await;
 
-    let refusal = rig
+    let refusal = rig.serve
         .call("session.send", json!({
             "prompt":"hello", "send_id":"apikey-ultrafast",
-            "model":{"provider":"openai","model":"test-fast-only"},
+            "model":{"provider":OPENAI_ALIAS,"model":"test-fast-only"},
             "auth":{"method":"apikey"}, "service_tier":"ultrafast",
         }))
         .await;
@@ -1214,12 +1271,12 @@ async fn chatgpt_service_tier_admission_does_not_require_api_prices() {
         refusal["detail"],
         json!({"field":"service_tier","reason":"unsupported_tier"})
     );
-    assert!(!rig
+    assert!(!rig.serve
         .records()
         .await
         .iter()
         .any(|record| matches!(record, Record::RunStart(_))));
-    assert!(http.requests.lock().unwrap().is_empty());
+    assert!(rig.http.requests.lock().unwrap().is_empty());
 
     for (index, (auth, model, tier, wire)) in [
         ("chatgpt", "test-fast-only", "ultrafast", "ultrafast"),
@@ -1227,22 +1284,23 @@ async fn chatgpt_service_tier_admission_does_not_require_api_prices() {
         ("chatgpt", "test-standard-only", "fast", "priority"),
         ("apikey", "test-fast-responses", "fast", "priority"),
     ].into_iter().enumerate() {
-        let sent = rig
+        let api = auth == "apikey";
+        let provider = if api { OPENAI_ALIAS } else { "openai" };
+        let sent = rig.serve
             .call("session.send", json!({
                 "prompt":"hello", "send_id":format!("{model}-{tier}"),
-                "model":{"provider":"openai","model":model},
+                "model":{"provider":provider,"model":model},
                 "auth":{"method":auth}, "service_tier":tier,
             }))
             .await;
         let run = tier_run(&sent);
-        let (status, result) = rig.ended(&run).await;
-        let (segment, attempt) = exported_tier_usage(&export, &run).await;
+        let (status, result) = rig.serve.ended(&run).await;
+        let (segment, attempt) = exported_tier_usage(&rig.export, &run).await;
         if index == 0 {
             tier_sample("run.status.json", &status.body);
             tier_sample("export-segment.json", &segment);
             tier_sample("export-attempt.json", &attempt);
         }
-        let api = auth == "apikey";
         let abstract_tier = api.then(|| json!("standard"));
         let raw_tier = api.then(|| json!("default"));
         for frame in [&status, &result] {
@@ -1266,14 +1324,17 @@ async fn chatgpt_service_tier_admission_does_not_require_api_prices() {
             assert!(segment.get("usage_by_service_tier").is_none(), "{segment}");
         }
         let attempt: serde_json::Value = serde_json::from_slice(&attempt).unwrap();
-        assert_eq!(attempt["requested_service_tier"], tier);
+        assert!(attempt.get("requested_service_tier").is_none(), "{attempt}");
+        assert_eq!(attempt["service_tier_requested"], tier);
+        assert_eq!(attempt["service_tier_applied"], tier);
+        assert_eq!(attempt.get("service_tier_served"), abstract_tier.as_ref(), "{attempt}");
         let rows = attempt["usage_by_model"].as_array().unwrap();
         let [row] = rows.as_slice() else {
             panic!("expected one usage share: {attempt}");
         };
         assert_eq!(row["usage"]["output_tokens"], 1);
         assert_eq!(row.get("served_service_tier"), raw_tier.as_ref(), "{attempt}");
-        let requests = http.requests.lock().unwrap();
+        let requests = rig.http.requests.lock().unwrap();
         assert_eq!(requests.len(), index + 1);
         let request = &requests[index];
         assert_eq!(
@@ -1286,12 +1347,84 @@ async fn chatgpt_service_tier_admission_does_not_require_api_prices() {
         let body = std::str::from_utf8(&request.body).unwrap();
         assert!(body.contains(&format!(r#""service_tier":"{wire}""#)), "{body}");
     }
-    rig.close().await;
-    vault.assert_healthy();
-    drop(vault);
-    // The test's own handle keeps run-index.db open, and Windows refuses to delete an open file.
-    drop(export);
-    std::fs::remove_dir_all(root).unwrap();
+    rig.close(&root).await;
+}
+
+#[tokio::test]
+async fn chatgpt_fast_without_routing_is_refused_before_any_request() {
+    if !run_catalog_drift_child("chatgpt_fast_without_routing_is_refused_before_any_request") {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("chatgpt-fast-without-routing");
+    let mut rig = AliasTierRig::start_with_routing(&root, vec![chatgpt_row()], None, false).await;
+    let response = rig.serve.call("session.send", serde_json::json!({
+        "prompt":"hello", "send_id":"fast", "service_tier":"fast",
+        "model":{"provider":"openai", "model":"test-standard-only"},
+        "auth":{"method":"chatgpt"},
+    })).await;
+    assert_unsupported_tier(&response);
+    rig.assert_unsent(0).await;
+    rig.close(&root).await;
+}
+
+#[tokio::test]
+async fn chatgpt_reuse_during_routing_outage_keeps_only_the_confirmed_tier() {
+    use broca_records::record::ACCOUNT_DECISION_UNREACHABLE;
+    use broca_session_store::record::Record;
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+
+    if !run_catalog_drift_child("chatgpt_reuse_during_routing_outage_keeps_only_the_confirmed_tier") {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("chatgpt-tier-outage");
+    let mut rig = AliasTierRig::start(&root, vec![chatgpt_row()], None).await;
+    let send = |id, tier| json!({
+        "prompt":"hello", "send_id":id, "service_tier":tier,
+        "model":{"provider":"openai", "model":"test-standard-only"},
+        "auth":{"method":"chatgpt"},
+    });
+    let first = rig.serve.call("session.send", send("initial-fast", "fast")).await;
+    selection_completed(&mut rig.serve, &tier_run(&first)).await;
+
+    rig.routing.unavailable.store(true, Ordering::Relaxed);
+    let reused = rig.serve.call("session.send", send("reused-fast", "fast")).await;
+    let reused = tier_run(&reused);
+    selection_completed(&mut rig.serve, &reused).await;
+    let config = rig.config(&reused).await;
+    assert_eq!(config.frozen_render_config["service_tier_applied"], "fast");
+    let auth = config.auth_selection.unwrap();
+    assert_eq!(auth.resolved_credential_id.as_deref(), Some("chatgpt:openai"));
+    assert_eq!(auth.account_decision.unwrap().path, ACCOUNT_DECISION_UNREACHABLE);
+
+    let reads = rig.vault.scoped_reads();
+    let refused = rig.serve.call("session.send", send("not-proved", "ultrafast")).await;
+    assert_eq!(refused.header.ty, subc_protocol::FrameType::Error);
+    let refused = tier_reply(&refused);
+    assert_eq!(refused["code"], "routing_unavailable", "{refused}");
+    assert_eq!(refused["detail"]["reason"], "unreachable", "{refused}");
+    assert_eq!(refused["detail"]["class"], "transient", "{refused}");
+    assert_eq!(rig.vault.scoped_reads(), reads, "declined reuse reads no credential");
+    assert_eq!(rig.http.requests.lock().unwrap().len(), 2);
+    assert_eq!(rig.serve.records().await.iter().filter(|record| matches!(record, Record::RunStart(_))).count(), 2);
+
+    let standard = rig.serve.call("session.send", send("standard", "standard")).await;
+    let standard = tier_run(&standard);
+    selection_completed(&mut rig.serve, &standard).await;
+    let config = rig.config(&standard).await;
+    assert_eq!(config.frozen_render_config["service_tier_applied"], "standard");
+    {
+        let requests = rig.http.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for (request, wire) in requests.iter().zip(["priority", "priority", "default"]) {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["service_tier"], wire, "{body}");
+            assert!(chatgpt_header_is(&request.headers, "chatgpt-account-id", "acct-chatgpt"));
+        }
+    }
+    rig.close(&root).await;
 }
 
 /// Read committed facts, then encode their typed contents with the export serializer.
@@ -1327,16 +1460,16 @@ async fn exported_tier_usage(export: &broca_store::SqliteStore, run: &str) -> (V
 async fn tier_story() -> Vec<serde_json::Value> {
     let root = fresh_vault_root("tier-store");
     let http = resume_http_fixture().await;
-    let mut rig = TierServeRig::start(&root, &http.url).await;
+    let mut rig = TierServeRig::start_paid(&root, &http.url).await;
     rig.registry.set_plan_admitter(Arc::new(HeadSelectionAdmitter));
     let mut story = Vec::new();
     let sends = [
         serde_json::json!({"send_id":"first","prompt":"hello",
-            "plan":selection_plan(Some(fast_selection()))}),
+            "plan":selection_plan(Some(rig.fast_selection()))}),
         serde_json::json!({"send_id":"second","prompt":"again",
-            "model":{"provider":"openai","model":"test-ultrafast"},"service_tier":"fast"}),
+            "model":rig.model("test-ultrafast"),"service_tier":"fast"}),
         serde_json::json!({"send_id":"third","prompt":"once more",
-            "model":{"provider":"openai","model":"test-standard-only"},"service_tier":"fast"}),
+            "model":rig.model("test-standard-only"),"service_tier":"fast"}),
     ];
     for params in sends {
         let sent = rig.call("session.send", params).await;

@@ -25,6 +25,8 @@ mod delivery_rig;
 mod native_head_cut;
 #[path = "common/send_reply.rs"]
 mod send_reply;
+#[path = "llm_runner_conformance/service_tier_reader.rs"]
+mod service_tier_reader;
 mod step_transform_rig;
 #[path = "common/stored_log.rs"]
 mod stored_log;
@@ -782,6 +784,9 @@ async fn start_model(shared: Arc<Shared>) -> String {
 /// explicitly pinned to Chat rather than inheriting xAI's Responses default. Their capability
 /// facts below are synthetic test inputs, not claims about those production models.
 const STRUCTURED_OUTPUT_PROVIDER: &str = "xai";
+const SERVICE_TIER_PROVIDER: &str = "fireworks-ai";
+const SERVICE_TIER_MODEL: &str = "conformance-service-tier";
+const SERVICE_TIER_FAST_ID: &str = "conformance-service-tier-fast-wire";
 
 /// The catalog model a structured-output session resolves against, by what its route reports.
 fn structured_output_model(support: Option<bool>) -> &'static str {
@@ -850,11 +855,15 @@ fn seed_structured_output_catalog(state_root: &Path) -> std::io::Result<()> {
         models.insert(format!("xai/conformance-media-{accepts}"), facts);
     }
     let mut tier = row(None);
-    tier["rate.input.mode.priority"] =
+    tier["rate.input.mode.fast"] =
         json!({"currency":"USD","exponent":9,"state":"priced","units":2_000_000_000_u64});
-    tier["rate.output.mode.priority"] =
+    tier["rate.output.mode.fast"] =
         json!({"currency":"USD","exponent":9,"state":"priced","units":4_000_000_000_u64});
-    models.insert("xai/conformance-service-tier".into(), tier);
+    tier["route.mode_wire_ids"] = json!({"fast": SERVICE_TIER_FAST_ID});
+    models.insert(
+        format!("{SERVICE_TIER_PROVIDER}/{SERVICE_TIER_MODEL}"),
+        tier,
+    );
     models.insert(
         format!("{}/{}", output_refs::PROVIDER, output_refs::MODEL),
         output_refs::catalog_row(),
@@ -3322,7 +3331,7 @@ impl BrocaSubject {
             let mut fields = Map::new();
             fields.insert(
                 "model".into(),
-                json!({"provider":"xai","model":"conformance-service-tier"}),
+                json!({"provider":SERVICE_TIER_PROVIDER,"model":SERVICE_TIER_MODEL}),
             );
             // Cache scope carries fixture identity without adding system text beside a plan.
             fields.insert(
@@ -3735,11 +3744,11 @@ impl LlmRunnerSubject for BrocaSubject {
             broca_provider::hash::clamp_prompt_cache_key(&format!("tier-fixture-{session}")),
             session.into(),
         );
-        let mut selected = PlanModel::new("xai", "conformance-service-tier");
+        let mut selected = PlanModel::new(SERVICE_TIER_PROVIDER, SERVICE_TIER_MODEL);
         selected.service_tier = Some(ServiceTier::Fast);
         Ok(Some([
             selected,
-            PlanModel::new("xai", "head-selection-unavailable"),
+            PlanModel::new(SERVICE_TIER_PROVIDER, "head-selection-unavailable"),
         ]))
     }
 
@@ -4735,11 +4744,15 @@ impl LlmRunnerSubject for BrocaSubject {
                 } else {
                     observe_model_request(&request)
                 };
-                observation.service_tier_applied = request
-                    .get("service_tier")
-                    .and_then(Value::as_str)
-                    .filter(|tier| *tier != "default")
-                    .map(|tier| if tier == "priority" { "fast" } else { tier }.to_owned());
+                observation.service_tier_applied = if request["model"] == SERVICE_TIER_FAST_ID {
+                    Some("fast".into())
+                } else {
+                    request
+                        .get("service_tier")
+                        .and_then(Value::as_str)
+                        .filter(|tier| *tier != "default")
+                        .map(str::to_owned)
+                };
                 Ok(observation)
             })
             .collect()
@@ -5912,6 +5925,7 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         .chain(include_str!("golden/llm_runner_01029.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01033.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01040.applicability.txt").lines())
+        .chain(include_str!("golden/llm_runner_01053.applicability.txt").lines())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
             let (name, reason) = row.split_once(": ").unwrap_or((row, ""));
@@ -5948,6 +5962,31 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         })
         .chain(tool_result_cut::pins())
         .collect()
+}
+
+#[test]
+fn conformance_call_outcomes_declares_and_pins_all_cases() {
+    use cortexkit_role_llm_runner::{capabilities, describe::check_describe};
+    let response = serde_json::to_value(broca_wire::role::broca_role_describe("test")).unwrap();
+    let describe = check_describe(&response).unwrap();
+    // The conformance runner discovers this group from role.describe, not from a Capability variant.
+    assert!(describe.declares(capabilities::CALL_OUTCOMES));
+    assert!(describe.declares(capabilities::READ_DISPLAY_FACTS));
+    assert!(describe.declares(capabilities::HISTORY_DISPLAY));
+    let cases: BTreeSet<_> = cortexkit_role_llm_runner_conformance::CASES
+        .iter()
+        .filter_map(|case| case.name.starts_with("call_outcomes_").then_some(case.name))
+        .collect();
+    assert!(!cases.is_empty());
+    let pins: BTreeSet<_> = expected_native_case_pins()
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("call_outcomes_"))
+        .map(|(name, outcome)| {
+            assert_eq!(outcome, CaseOutcome::Passed, "{name}");
+            name
+        })
+        .collect();
+    assert_eq!(pins, cases);
 }
 
 fn check_native_case_pins(
@@ -6091,7 +6130,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 171);
+    assert_eq!(cases.len(), 175);
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
         for outcome in [
@@ -7288,12 +7327,14 @@ async fn production_executor_installs_hooks_and_describes_ordered_phases() {
     };
     let describe = response(route.request("role.describe", json!({})).await.unwrap());
     let served = route.describe_golden_bytes().await;
-    let golden = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../broca-wire/tests/golden")
-        .join("role_describe.json");
+    let golden =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/served_role_describe.json");
     if std::env::var_os("BROCA_REGENERATE_ROLE_DESCRIBE_GOLDEN").is_some() {
         std::fs::write(&golden, &served).unwrap();
-        println!("role_describe.json: {}", String::from_utf8_lossy(&served));
+        println!(
+            "served_role_describe.json: {}",
+            String::from_utf8_lossy(&served)
+        );
     }
     assert_eq!(
         served,

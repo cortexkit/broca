@@ -274,7 +274,7 @@ pub async fn build<B: SessionBackend>(
     parts: &dyn Parts,
     live: bool,
 ) -> Result<StoreHead, StoreHeadError> {
-    build_with_retry(session, parts, live, Default::default(), None, None).await
+    build_with_retry(session, parts, live, Default::default(), None, None, None).await
 }
 
 pub(crate) async fn build_with_retry<B: SessionBackend>(
@@ -284,6 +284,7 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
     labels: crate::store_awaits::Labels,
     retry: Option<&cortexkit_role_llm_runner::awaits::RunAwaits>,
     heads: Option<&KeptHeads>,
+    walks: Option<(&crate::store_status::KeptWalks, &str)>,
 ) -> Result<StoreHead, StoreHeadError> {
     let operations = &session.operations;
     let page = Box::pin(crate::store_read::read_page(session, None, Some(1)))
@@ -303,8 +304,31 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         .map(|latest| frozen_manifest(latest, parts))
         .transpose()?
         .flatten();
+    // An unfinished run's facts are worked out first: they say whether the run took a plan change
+    // at a step, which is otherwise found by reading the run's ledger back to its start. A
+    // failure is reported where the facts are used.
+    let mut unfinished = match latest.filter(|run| run.finished.is_none()) {
+        Some(run) => Some(
+            Box::pin(crate::store_status::unfinished_run_facts(
+                session,
+                parts,
+                &run.run_id,
+                live,
+                walks,
+            ))
+            .await,
+        ),
+        None => None,
+    };
+    let applied_none = match (&unfinished, latest) {
+        (Some(Ok(Some(facts))), _) => !facts.applied_mid_run,
+        (None, Some(run)) => {
+            session.kept_run_any(&run.run_id, crate::store_status::applied_at_a_step) == Some(false)
+        }
+        _ => false,
+    };
     let applied_in_run = if let Some(start) =
-        latest_start.filter(|start| start.declares_mid_run_apply())
+        latest_start.filter(|start| start.declares_mid_run_apply() && !applied_none)
     {
         use broca_session_loop::Writer as _;
         let applies = session
@@ -361,6 +385,7 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
     let updated_at = session
         .open_log_activity_ms()
         .or_else(|| latest_start.and_then(|start| start.written_at_ms.or(start.ts_ms)))
+        .max(operations.activity_watermark_ms)
         .ok_or(StoreHeadError::NoTime)?;
     let mut latest_model = latest_start.map(run_model);
     if let (Some(model), Some(run), Some(start)) = (&mut latest_model, latest, latest_start) {
@@ -432,15 +457,11 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
             let (snapshot, kept) = wait.for_head(&labels, retry, None, live);
             last.awaits = snapshot.awaits;
             clock = kept;
-        } else if let Some(facts) = Box::pin(crate::store_status::run_facts(
-            session,
-            parts,
-            &last.run_id,
-            live,
-            None,
-        ))
-        .await
-        .map_err(|error| StoreHeadError::Setup(format!("the latest run's wait: {error:?}")))?
+        } else if let Some(facts) = unfinished
+            .take()
+            .transpose()
+            .map_err(|error| StoreHeadError::Setup(format!("the latest run's wait: {error:?}")))?
+            .flatten()
         {
             let (wait, kept) = facts.wait.for_head(
                 &labels,

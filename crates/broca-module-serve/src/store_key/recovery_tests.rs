@@ -89,19 +89,16 @@ impl DeploymentKeySource for DelayedKey {
     async fn read(&self, _: &str) -> broca_subc::VaultGet {
         self.requested.notify_one();
         self.release.notified().await;
-        broca_subc::VaultGet {
-            result: Ok(broca_subc::VaultToken {
-                token: "07".repeat(32),
-                expires_at_ms: None,
-                record_version: 1,
-                project_id: None,
-                account_id: None,
-                resolved_credential_id: None,
-                hosts: None,
-                gateway: None,
-            }),
-            vault_replied: true,
-        }
+        broca_subc::VaultGet::replied(Ok(broca_subc::VaultToken {
+            token: "07".repeat(32),
+            expires_at_ms: None,
+            record_version: 1,
+            project_id: None,
+            account_id: None,
+            resolved_credential_id: None,
+            hosts: None,
+            gateway: None,
+        }))
     }
 }
 

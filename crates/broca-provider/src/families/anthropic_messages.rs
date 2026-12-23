@@ -244,7 +244,7 @@ pub fn cc_version_suffix_for_transcript(messages: &[Message], version: &str) -> 
     let id_map = crate::tool_id_alias::ToolIdMap::build(single, &id_grammar());
     let name_map = crate::tool_name_alias::ToolNameMap::build(&[], single);
     // The first user message carries no handoff block, so the fallback echo decision is moot.
-    let wire = convert_message(first_user, false, false, &id_map, &name_map, None).to_value();
+    let wire = convert_message(first_user, 0, false, false, &id_map, &name_map, None).to_value();
     Some(persona_rules::cc_version_suffix(
         &persona_rules::first_user_message_text(std::slice::from_ref(&wire)),
         version,
@@ -708,6 +708,7 @@ impl StreamNormalizer for AnthropicStreamNormalizer {
     fn push(&mut self, chunk: &[u8]) -> Result<Vec<NormalizedEvent>, NormalizeError> {
         let mut out = Vec::new();
         for payload in self.sse.push_parsed(chunk)? {
+            self.inner.record_starts(out.len());
             out.extend(self.push_payload(payload)?);
         }
         Ok(out)
@@ -832,6 +833,7 @@ fn rendered_conversation<'a>(
             (
                 convert_message(
                     m,
+                    prompt_index,
                     echo && echo_safe,
                     frozen.server_side_fallback,
                     id_map,
@@ -1363,12 +1365,14 @@ fn id_grammar() -> crate::tool_id_alias::IdGrammar {
 
 /// Convert one canonical message to an Anthropic message. A `Tool` role becomes a
 /// USER turn carrying `tool_result` blocks (Anthropic's shape). `keep_thinking` is
-/// true only for assistant messages of the current turn (the interleaved-thinking rule). `id_map` maps
-/// each canonical tool-call id to its Anthropic wire id (identity unless aliased).
+/// true only for assistant messages of the current turn (the interleaved-thinking rule). `id_map` gives
+/// the Anthropic wire id of each tool call and result of the prompt, in which `m` is the message
+/// at `prompt_index`.
 /// `echo_fallback` is true only when the request's frozen config opted into server-side
 /// fallback, which is the only case Anthropic's handoff block may be echoed back.
 fn convert_message<'a>(
     m: &'a Message,
+    prompt_index: usize,
     keep_thinking: bool,
     echo_fallback: bool,
     id_map: &'a crate::tool_id_alias::ToolIdMap,
@@ -1410,8 +1414,11 @@ fn convert_message<'a>(
             let mut content: Vec<Node<'a>> = m
                 .content
                 .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::ToolResult(tr) => Some(tool_result_block(tr, id_map, media)),
+                .enumerate()
+                .filter_map(|(block, b)| match b {
+                    ContentBlock::ToolResult(tr) => {
+                        Some(tool_result_block(tr, (prompt_index, block), id_map, media))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -1428,12 +1435,13 @@ fn convert_message<'a>(
         }
         Role::User => (
             "user",
-            convert_user_content(&m.content, id_map, name_map, media),
+            convert_user_content(&m.content, prompt_index, id_map, name_map, media),
         ),
         Role::Assistant => (
             "assistant",
             convert_content(
                 &m.content,
+                (prompt_index, 0),
                 keep_thinking,
                 echo_fallback,
                 id_map,
@@ -1443,7 +1451,15 @@ fn convert_message<'a>(
         ),
         Role::System => (
             "user",
-            convert_content(&m.content, false, echo_fallback, id_map, name_map, None),
+            convert_content(
+                &m.content,
+                (prompt_index, 0),
+                false,
+                echo_fallback,
+                id_map,
+                name_map,
+                None,
+            ),
         ),
     };
     Node::object([("role", Node::str(role)), ("content", Node::Array(content))])
@@ -1451,12 +1467,16 @@ fn convert_message<'a>(
 
 fn tool_result_block<'a>(
     tr: &'a broca_protocol::ToolResult,
+    at: crate::tool_id_alias::BlockAt,
     id_map: &'a crate::tool_id_alias::ToolIdMap,
     media: Option<&'a crate::media_render::MediaRender<'_>>,
 ) -> Node<'a> {
     Node::object([
         ("type", Node::str("tool_result")),
-        ("tool_use_id", Node::str(id_map.wire_id(&tr.tool_call_id.0))),
+        (
+            "tool_use_id",
+            Node::str(id_map.wire_id(at, &tr.tool_call_id.0)),
+        ),
         ("content", tool_output_content(&tr.output, media)),
         ("is_error", Node::value(Value::Bool(tr.is_error))),
     ])
@@ -1464,16 +1484,19 @@ fn tool_result_block<'a>(
 
 fn convert_user_content<'a>(
     blocks: &'a [ContentBlock],
+    prompt_index: usize,
     id_map: &'a crate::tool_id_alias::ToolIdMap,
     name_map: &'a crate::tool_name_alias::ToolNameMap,
     media: Option<&'a crate::media_render::MediaRender<'_>>,
 ) -> Vec<Node<'a>> {
     let mut content = Vec::new();
-    for block in blocks {
+    for (index, block) in blocks.iter().enumerate() {
+        let at = (prompt_index, index);
         match block {
-            ContentBlock::ToolResult(tr) => content.push(tool_result_block(tr, id_map, media)),
+            ContentBlock::ToolResult(tr) => content.push(tool_result_block(tr, at, id_map, media)),
             _ => content.extend(convert_content(
                 std::slice::from_ref(block),
+                at,
                 false,
                 // A `tool_result`-carrying user turn never holds a handoff block, so the
                 // fallback echo decision cannot matter here.
@@ -1487,8 +1510,10 @@ fn convert_user_content<'a>(
     content
 }
 
+/// `first` is where the first of `blocks` stands in the prompt.
 fn convert_content<'a>(
     blocks: &'a [ContentBlock],
+    first: crate::tool_id_alias::BlockAt,
     keep_thinking: bool,
     echo_fallback: bool,
     id_map: &'a crate::tool_id_alias::ToolIdMap,
@@ -1559,7 +1584,10 @@ fn convert_content<'a>(
             }
             ContentBlock::ToolCall(tc) => Some(Node::object([
                 ("type", Node::str("tool_use")),
-                ("id", Node::str(id_map.wire_id(&tc.tool_call_id.0))),
+                (
+                    "id",
+                    Node::str(id_map.wire_id((first.0, first.1 + idx), &tc.tool_call_id.0)),
+                ),
                 ("name", Node::str(name_map.wire_name(&tc.tool_name))),
                 ("input", Node::Json(&tc.input)),
             ])),

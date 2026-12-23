@@ -47,7 +47,7 @@ use crate::policy::{ReasoningEchoFormat, ReasoningEchoPolicy, ReasoningEchoTurns
 use crate::sse::SseDecoder;
 use crate::wire::{
     AuthHandle, CacheClass, FrozenRenderConfig, HttpMethod, HttpRequest, NormalizeError,
-    StreamNormalizer, WireFamily,
+    StreamNormalizer, WireFamily, MOONSHOT_HOUR_RETENTION,
 };
 
 /// The default base URL (no `base_url` override). The `/chat/completions` path is
@@ -189,7 +189,8 @@ impl WireFamily for OpenAiChat {
                 .with_reasoning_echo(frozen.reasoning_echo)
                 // The body renders the token-limit field from this same value.
                 .with_max_output_tokens(frozen.max_output_tokens)
-                .with_wire_mode(&frozen.wire_model_id, frozen.wire_mode.as_deref()),
+                .with_frozen_wire_mode(frozen)
+                .with_moonshot_writes(frozen),
         )
     }
 }
@@ -329,10 +330,18 @@ fn apply_prompt_cache_hints(body: &mut Value, frozen: &FrozenRenderConfig) {
         return;
     }
     body["prompt_cache_key"] = Value::String(cache_key.clone());
-    if let Some(retention) = retention {
-        body["prompt_cache_retention"] = Value::String(
-            crate::cache_hints::openai_prompt_cache_retention_wire_value(retention).to_string(),
-        );
+    // Moonshot's paid API takes a cache lifetime as `prompt_cache_options`, in place of OpenAI's
+    // `prompt_cache_retention`. `implicit` is the only mode it has.
+    if frozen.asks_moonshot_hour() {
+        body["prompt_cache_options"] =
+            json!({ "mode": "implicit", "ttl": MOONSHOT_HOUR_RETENTION });
+        return;
+    }
+    if let Some(retention) = retention
+        .as_deref()
+        .and_then(crate::cache_hints::openai_prompt_cache_retention_wire_value)
+    {
+        body["prompt_cache_retention"] = Value::String(retention.to_owned());
     }
 }
 
@@ -842,6 +851,8 @@ enum ReplyPart {
 /// finish reason or the `[DONE]` sentinel confirms the response completed. Usage is
 /// taken from the optional trailing usage chunk.
 pub struct OpenAiChatNormalizer {
+    /// How to tell a cache write's lifetime, on Moonshot's paid API only.
+    moonshot_writes: Option<MoonshotWrites>,
     response_evidence: Option<crate::normalize::SharedResponseEvidence>,
     display_parts: crate::display_parts::DisplayParts,
     arrival_order: bool,
@@ -874,13 +885,41 @@ pub struct OpenAiChatNormalizer {
     service_tier_used: Option<String>,
     /// The model a route serves the fast mode at, when the request went to it.
     mode_model: Option<String>,
+    logical_twin_level: Option<broca_protocol::LogicalServiceTier>,
     /// `fast` once a chunk names [`Self::mode_model`] as the model that served the step.
     speed_used: Option<String>,
+}
+
+/// Moonshot's usage object counts written tokens without saying how long they are kept. Its
+/// response headers do, and without them the lifetime the request asked for does: one hour under
+/// the run's frozen policy, five minutes when the request names none. None of this holds on the
+/// Kimi coding plan, which ignores the requested lifetime, so its writes name none.
+#[derive(Debug, Clone, Copy)]
+struct MoonshotWrites {
+    asked_hour: bool,
+    header_5m: Option<u64>,
+    header_1h: Option<u64>,
+}
+
+impl MoonshotWrites {
+    /// `written` tokens as (five-minute, one-hour) counts that sum to it. `None` when the headers
+    /// disagree with the total: then neither lifetime is known.
+    fn split(self, written: u64) -> Option<(u64, u64)> {
+        let (five, hour) = match (self.header_5m, self.header_1h) {
+            (Some(five), Some(hour)) => (five, hour),
+            (Some(five), None) => (five, written.checked_sub(five)?),
+            (None, Some(hour)) => (written.checked_sub(hour)?, hour),
+            (None, None) if self.asked_hour => (0, written),
+            (None, None) => (written, 0),
+        };
+        (five.checked_add(hour) == Some(written)).then_some((five, hour))
+    }
 }
 
 impl OpenAiChatNormalizer {
     pub fn new(step_id: StepId, usage_policy: UsagePolicy) -> Self {
         Self {
+            moonshot_writes: None,
             response_evidence: None,
             display_parts: Default::default(),
             arrival_order: false,
@@ -906,6 +945,7 @@ impl OpenAiChatNormalizer {
             emitted_final: false,
             service_tier_used: None,
             mode_model: None,
+            logical_twin_level: None,
             speed_used: None,
         }
     }
@@ -920,6 +960,43 @@ impl OpenAiChatNormalizer {
             .filter(|tier| *tier == crate::service_tier::ServiceTier::Priority)
             .map(|_| wire_model_id.to_owned());
         self
+    }
+
+    fn with_moonshot_writes(mut self, frozen: &FrozenRenderConfig) -> Self {
+        self.moonshot_writes = frozen.on_moonshot_paid_api().then(|| MoonshotWrites {
+            asked_hour: frozen.asks_moonshot_hour(),
+            header_5m: None,
+            header_1h: None,
+        });
+        self
+    }
+
+    fn with_frozen_wire_mode(mut self, frozen: &FrozenRenderConfig) -> Self {
+        if frozen.service_tier_applied.is_none() {
+            return self.with_wire_mode(&frozen.wire_model_id, frozen.wire_mode.as_deref());
+        }
+        self.logical_twin_level = crate::service_tier::levels::frozen_twin_level(frozen);
+        if self.logical_twin_level.is_some() {
+            self.mode_model = Some(frozen.wire_model_id.clone());
+        }
+        self
+    }
+
+    fn observe_twin(&mut self, response: &Value) {
+        let Some(level) = self.logical_twin_level else {
+            return;
+        };
+        if let Some(model) = response.get("model").and_then(Value::as_str) {
+            self.speed_used =
+                (Some(model) == self.mode_model.as_deref()).then(|| level.as_str().into());
+        }
+        if let Some(evidence) = &self.response_evidence {
+            evidence
+                .lock()
+                .unwrap()
+                .speed_used
+                .clone_from(&self.speed_used);
+        }
     }
 
     /// Record the rendered output cap so an output-ceiling error can name it.
@@ -956,7 +1033,9 @@ impl OpenAiChatNormalizer {
         out: &mut Vec<NormalizedEvent>,
     ) -> Result<(), NormalizeError> {
         if let Some(evidence) = &self.response_evidence {
-            evidence.lock().unwrap().observe_response(v);
+            let mut evidence = evidence.lock().unwrap();
+            evidence.record_starts(out.len());
+            evidence.observe_response(v);
         }
 
         if let Some(error) = openai_chat_stream_error(v) {
@@ -984,16 +1063,19 @@ impl OpenAiChatNormalizer {
         if let Some(tier) = v.get("service_tier").and_then(Value::as_str) {
             self.service_tier_used = Some(tier.to_owned());
         }
-        if let (Some(mode_model), Some(served)) =
-            (&self.mode_model, v.get("model").and_then(Value::as_str))
-        {
-            self.speed_used = (served == mode_model).then(|| "fast".to_owned());
+        if self.logical_twin_level.is_none() {
+            if let (Some(mode_model), Some(served)) =
+                (&self.mode_model, v.get("model").and_then(Value::as_str))
+            {
+                self.speed_used = (served == mode_model).then(|| "fast".to_owned());
+            }
         }
 
         // A trailing usage-only chunk has `choices: []` + a `usage` object.
         if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
             self.merge_usage(u);
         }
+        self.observe_twin(v);
 
         let choice = match v
             .get("choices")
@@ -1298,6 +1380,14 @@ impl OpenAiChatNormalizer {
             ),
             None => merge_inclusive_input_tokens(&mut self.usage, g("prompt_tokens"), cached),
         }
+        if let Some(writes) = self.moonshot_writes {
+            let split = self
+                .usage
+                .cache_write_tokens
+                .and_then(|written| writes.split(written));
+            self.usage.cache_write_5m_tokens = split.map(|(five, _)| five);
+            self.usage.cache_write_1h_tokens = split.map(|(_, hour)| hour);
+        }
         let completion = g("completion_tokens");
         let reasoning = u
             .get("completion_tokens_details")
@@ -1409,6 +1499,17 @@ impl OpenAiChatNormalizer {
 }
 
 impl StreamNormalizer for OpenAiChatNormalizer {
+    fn observe_response_headers(&mut self, headers: &crate::wire::ResponseHeaders) {
+        if let Some(writes) = &mut self.moonshot_writes {
+            let count = |name| {
+                headers
+                    .get(name)
+                    .and_then(|value| value.trim().parse().ok())
+            };
+            writes.header_5m = count("msh-usage-cache-write-tokens-5m");
+            writes.header_1h = count("msh-usage-cache-write-tokens-1h");
+        }
+    }
     fn observe_error_response(&mut self, response: &Value) {
         if self.response_evidence.is_none() {
             return;
@@ -1421,6 +1522,7 @@ impl StreamNormalizer for OpenAiChatNormalizer {
         if let Some(evidence) = &self.response_evidence {
             evidence.lock().unwrap().observe_response(response);
         }
+        self.observe_twin(response);
     }
     fn set_response_evidence(&mut self, evidence: crate::normalize::SharedResponseEvidence) {
         self.response_evidence = Some(evidence);
@@ -1704,6 +1806,112 @@ mod openai_chat_cache_write_tests {
             Some(17),
             "the nested value must win"
         );
+    }
+
+    /// A write on Moonshot's paid API names its lifetime from the response headers, else from the
+    /// lifetime the run froze. The two counts always sum to the reported total, or are both absent.
+    #[test]
+    fn a_kimi_write_names_its_lifetime() {
+        use crate::wire::{CacheClass, CachePolicy, ResponseHeaders, WireFamily as _};
+        const FIVE: &str = "Msh-Usage-Cache-Write-Tokens-5m";
+        const HOUR: &str = "Msh-Usage-Cache-Write-Tokens-1h";
+        let usage =
+            |paid: bool, hour_policy: bool, headers: &[(&str, &str)], written: Option<u64>| {
+                let mut frozen = crate::families::openai_chat_frozen_config("k3.1-pro");
+                frozen.moonshot_schema_types = true;
+                let paid_api = "https://api.moonshot.ai/v1";
+                let plan = "https://api.kimi.ai/coding/v1";
+                frozen.base_url = Some(if paid { paid_api } else { plan }.into());
+                frozen.cache = hour_policy.then(|| CachePolicy {
+                    version: 1,
+                    class: CacheClass::Hints {
+                        cache_key: "k".into(),
+                        retention: Some(super::MOONSHOT_HOUR_RETENTION.into()),
+                    },
+                });
+                let mut n = super::OpenAiChat.normalizer(&frozen, super::StepId(1));
+                n.observe_response_headers(&ResponseHeaders::new(headers.iter().copied()));
+                let mut details = json!({ "cached_tokens": 10 });
+                if let Some(written) = written {
+                    details["cache_write_tokens"] = json!(written);
+                }
+                let chunks = [
+                    json!({"id": "c", "choices": [{"index": 0, "delta": {"content": "OK"},
+                    "finish_reason": "stop"}]}),
+                    json!({"id": "c", "choices": [], "usage": {"prompt_tokens": 100,
+                    "completion_tokens": 1, "prompt_tokens_details": details}}),
+                ];
+                let mut events = Vec::new();
+                for chunk in chunks {
+                    events.extend(n.push(format!("data: {chunk}\n\n").as_bytes()).unwrap());
+                }
+                events.extend(n.push(b"data: [DONE]\n\n").unwrap());
+                events.extend(n.finish().unwrap());
+                let usage = events
+                    .into_iter()
+                    .find_map(|event| match event {
+                        broca_protocol::NormalizedEvent::Control(
+                            broca_protocol::ProviderControl::Finished { usage, .. },
+                        ) => Some(usage),
+                        _ => None,
+                    })
+                    .expect("the stream finishes with usage");
+                (
+                    usage.cache_write_tokens,
+                    usage.cache_write_5m_tokens,
+                    usage.cache_write_1h_tokens,
+                )
+            };
+        let all = |total, five, hour| (Some(total), Some(five), Some(hour));
+        // Without headers the policy decides.
+        assert_eq!(usage(true, true, &[], Some(80)), all(80, 0, 80));
+        assert_eq!(usage(true, false, &[], Some(80)), all(80, 80, 0));
+        // A prefix first written for five minutes keeps that lifetime, whatever the run asks.
+        let headers = [(FIVE, "80"), (HOUR, "0")];
+        assert_eq!(usage(true, true, &headers, Some(80)), all(80, 80, 0));
+        let headers = [(FIVE, "30"), (HOUR, "50")];
+        assert_eq!(usage(true, false, &headers, Some(80)), all(80, 30, 50));
+        assert_eq!(usage(true, false, &headers[1..], Some(80)), all(80, 30, 50));
+        assert_eq!(
+            usage(true, true, &headers, Some(81)),
+            (Some(81), None, None),
+            "headers that disagree with the total leave the lifetime unknown"
+        );
+        // Nothing reported stays absent, even when a header carries a count.
+        for headers in [&[][..], &[(HOUR, "80")][..]] {
+            assert_eq!(usage(true, true, headers, None), (None, None, None));
+        }
+        // The coding plan's writes name no lifetime, whatever the run froze.
+        for headers in [&[][..], &[(HOUR, "80")][..]] {
+            for hour_policy in [false, true] {
+                assert_eq!(
+                    usage(false, hour_policy, headers, Some(80)),
+                    (Some(80), None, None)
+                );
+            }
+        }
+    }
+
+    /// Kimi's usage as its caching guide defines it: reads, writes and the uncached remainder
+    /// are separate parts of `prompt_tokens`, and a full hit reports a write of zero.
+    #[test]
+    fn a_kimi_usage_splits_reads_writes_and_fresh_input() {
+        for (cached, written, fresh) in [(0, 8_000, 200), (8_000, 0, 200), (6_000, 2_000, 200)] {
+            let mut n =
+                OpenAiChatNormalizer::new(super::StepId(1), crate::policy::UsagePolicy::default());
+            n.merge_usage(&json!({
+                "prompt_tokens": 8_200,
+                "completion_tokens": 5,
+                "total_tokens": 8_205,
+                "cached_tokens": cached,
+                "prompt_tokens_details": {
+                    "cached_tokens": cached, "cache_write_tokens": written
+                },
+            }));
+            assert_eq!(n.usage.cached_input_tokens, Some(cached));
+            assert_eq!(n.usage.cache_write_tokens, Some(written));
+            assert_eq!(n.usage.input_tokens, Some(fresh));
+        }
     }
 
     #[test]

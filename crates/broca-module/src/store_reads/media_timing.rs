@@ -15,6 +15,11 @@ pub enum MediaIndexOutcome {
     Kept,
     /// This read waited for another read's build.
     Waited,
+    /// A record of the open log, held in memory, named the picture: no index was needed.
+    Recent,
+    /// The media index saved with the session's checkpoint named the picture, whether this read
+    /// loaded it or found it in memory.
+    Saved,
 }
 
 impl MediaIndexOutcome {
@@ -23,6 +28,8 @@ impl MediaIndexOutcome {
             Self::Built => "built",
             Self::Kept => "kept",
             Self::Waited => "waited",
+            Self::Recent => "recent",
+            Self::Saved => "saved",
         }
     }
 }

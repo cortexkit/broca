@@ -29,13 +29,18 @@ use std::sync::{Arc, Mutex};
 use broca_protocol::{BindPrincipal, RunId};
 use broca_session_loop::parts::Parts;
 use broca_session_store::backend::{LocalBackend, SessionBackend};
-use broca_session_store::session::{Position, Session, SessionView, StoredEntry};
+use broca_session_store::session::{
+    NamedMedium, Position, Session, SessionError, SessionView, StoredEntry,
+};
 
 use crate::serve::ServeError;
 use crate::store_status::{MediaReadGeneration, SettledRuns};
 
 pub(crate) mod media_index;
+#[cfg(test)]
+mod media_tests;
 pub mod media_timing;
+pub mod turn;
 
 #[cfg(test)]
 pub(crate) mod media_read_pause {
@@ -45,6 +50,7 @@ pub(crate) mod media_read_pause {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Phase {
         BeforeLookup,
+        LoadingSaved,
         BeforeKeep,
     }
 
@@ -290,7 +296,7 @@ pub enum StoreReadReply {
     /// `None` before the session's first run.
     Baseline(Result<Option<Box<crate::store_plan_change::BaselineFacts>>, String>),
     PlanView(Result<broca_wire::plan_view::PlanViewResponse, crate::store_plan_view::Error>),
-    HeldCalls(Result<crate::late_results_puller::HeldCallRecords, String>),
+    HeldCalls(Result<Arc<crate::late_results_puller::HeldCallRecords>, String>),
     /// The position of the session the read ran over.
     Position(Position),
 }
@@ -436,6 +442,7 @@ pub(crate) async fn execute_head<B: SessionBackend>(
                     .and_then(|live| live.step.as_ref())
                     .and_then(|step| step.retry_awaits.as_deref()),
                 ctx.heads,
+                ctx.settled.map(|(settled, addr)| (&settled.walks, addr)),
             )
             .await
             .map_err(|error| {
@@ -622,6 +629,7 @@ async fn execute_with_actor<B: SessionBackend>(
         StoreReadRequest::HeldCalls { call_keys } => StoreReadReply::HeldCalls(
             crate::late_results_puller::held_call_records(session, call_keys)
                 .await
+                .map(Arc::new)
                 .map_err(|error| format!("{error:?}")),
         ),
         StoreReadRequest::DurableView(_) => StoreReadReply::Position(session.position()),
@@ -632,6 +640,9 @@ async fn execute_with_actor<B: SessionBackend>(
 /// record stored is kept in `settled`, under the session's address there, once found, with its
 /// bytes once read and checked, so the next chunk of it reads neither the session's records nor
 /// its object again (see `store_status::SettledRuns::medium`).
+///
+/// A scan of every record takes seconds in a long session, so what is cheap to ask goes first
+/// (see [`unscanned_medium`]). Only the scan can tell that the session names no such medium.
 async fn stored_media<B: SessionBackend>(
     session: &Session<B>,
     sha256: &str,
@@ -656,27 +667,50 @@ async fn stored_media<B: SessionBackend>(
             .current(|| settled.medium(key, position))
             .flatten()
     });
-    let (medium, bytes) = match kept {
+    // An actor tries its own memory first; only a read delegated to storage reads the saved
+    // index, or starts or waits for a shared scan of the stored records.
+    let indices = settled
+        .filter(|_| from_store)
+        .map(|(settled, addr)| (&settled.media_indices, addr));
+    let (kept, unscanned) = match kept {
         Some((medium, Some(bytes))) => {
             media_timing::set_index(media_timing::MediaIndexOutcome::Kept);
-            drop(lookup);
-            (medium, Ok(bytes))
+            return Ok(Some(StoredMedia {
+                reference: medium.reference,
+                bytes: Ok(bytes),
+            }));
         }
-        found => {
-            let medium = match found {
-                Some((medium, None)) => {
-                    media_timing::set_index(media_timing::MediaIndexOutcome::Kept);
-                    medium
-                }
-                _ => {
-                    // An actor tries its own memory first; only a read delegated to storage
-                    // starts or waits for a shared scan of the stored records.
-                    let found = match settled.filter(|_| from_store) {
-                        Some((settled, addr)) => {
-                            settled
-                                .media_indices
-                                .get(addr, session, sha256, generation)
-                                .await
+        Some((medium, None)) => {
+            media_timing::set_index(media_timing::MediaIndexOutcome::Kept);
+            (Some(medium), None)
+        }
+        None => (
+            None,
+            unscanned_medium(session, sha256, indices, generation).await,
+        ),
+    };
+    drop(lookup);
+    let mut read = None;
+    if let Some(medium) = unscanned {
+        let bytes = medium_bytes(session, &medium).await;
+        // Another record may have stored bytes that are missing or damaged here again, and only
+        // the scan finds it.
+        if !matches!(bytes, Err(SessionError::Media(_))) {
+            // Without its bytes the medium isn't kept, so a later read can still reach the scan.
+            let keep = bytes.is_ok();
+            read = Some((medium, bytes, keep));
+        }
+    }
+    let (medium, bytes, keep) = match read {
+        Some(read) => read,
+        None => {
+            let lookup = media_timing::Phase::Lookup.start();
+            let medium = match kept {
+                Some(medium) => medium,
+                None => {
+                    let found = match indices {
+                        Some((indices, addr)) => {
+                            indices.get(addr, session, sha256, generation).await
                         }
                         None => {
                             media_timing::set_index(media_timing::MediaIndexOutcome::Kept);
@@ -692,38 +726,67 @@ async fn stored_media<B: SessionBackend>(
                 }
             };
             drop(lookup);
-            let (mut io, mut verify) = Default::default();
-            let bytes = session
-                .named_media_bytes_timed(
-                    &medium,
-                    media_timing::current()
-                        .is_some()
-                        .then_some((&mut io, &mut verify)),
-                )
-                .await
-                .map(Arc::new)
-                .map_err(|error| format!("{error:?}"));
-            media_timing::object(io, verify);
+            let bytes = medium_bytes(session, &medium).await;
             // Only a medium a record stored is kept: a later record may yet store one named
             // without its bytes, and the read then serves that one.
-            if let (Some((settled, _)), Some(key), true) = (settled, key, medium.stored()) {
-                #[cfg(test)]
-                media_read_pause::at(media_read_pause::Phase::BeforeKeep).await;
-                settled.keep_medium(
-                    key,
-                    position,
-                    medium.clone(),
-                    bytes.as_ref().ok().cloned(),
-                    generation,
-                );
-            }
-            (medium, bytes)
+            let keep = medium.stored();
+            (medium, bytes, keep)
         }
     };
+    let bytes = bytes.map_err(|error| format!("{error:?}"));
+    if let (Some((settled, _)), Some(key), true) = (settled, key, keep) {
+        #[cfg(test)]
+        media_read_pause::at(media_read_pause::Phase::BeforeKeep).await;
+        settled.keep_medium(
+            key,
+            position,
+            medium.clone(),
+            bytes.as_ref().ok().cloned(),
+            generation,
+        );
+    }
     Ok(Some(StoredMedia {
         reference: medium.reference,
         bytes,
     }))
+}
+
+/// The medium with digest `sha256` without a scan of the session's records: from the open log's
+/// records in memory, which name every medium of the newest messages, then from the media index
+/// saved with the session's checkpoint, which covers the records before them. Both only repeat
+/// what the session's own records name. `None` says nothing about whether the session names it.
+async fn unscanned_medium<B: SessionBackend>(
+    session: &Session<B>,
+    sha256: &str,
+    indices: Option<(&media_index::MediaIndices, &str)>,
+    generation: &MediaReadGeneration,
+) -> Option<NamedMedium> {
+    if let Some(medium) = session.open_log_medium(sha256) {
+        media_timing::set_index(media_timing::MediaIndexOutcome::Recent);
+        return Some(medium);
+    }
+    let (indices, addr) = indices?;
+    indices.saved(addr, session, sha256, generation).await
+}
+
+/// The checked bytes of `medium`, with how long reading and checking them took reported to the
+/// read's timing.
+async fn medium_bytes<B: SessionBackend>(
+    session: &Session<B>,
+    medium: &NamedMedium,
+) -> Result<Arc<Vec<u8>>, SessionError> {
+    let (mut io, mut verify) = Default::default();
+    let bytes = session
+        .named_media_bytes_timed(
+            medium,
+            media_timing::current()
+                .is_some()
+                .then_some((&mut io, &mut verify)),
+        )
+        .await
+        .map(Arc::new);
+    media_timing::object(io, verify);
+    bytes
 }
 
 /// A read output references make of the session that failed: a backend failure and damaged
@@ -735,11 +798,28 @@ fn output_refs_failed(error: String) -> ServeError {
     )
 }
 
+/// A failed append can leave changes in the writer's memory even when the log never kept them.
+/// Check the writer only: a healthy read-only view sets the same flag to disallow appends.
+pub(crate) fn refuse_poisoned_writer<B: SessionBackend>(
+    writer: &mut Session<B>,
+) -> Option<StoreReadOutcome> {
+    writer.poisoned().then(|| {
+        StoreReadOutcome::Refused(ServeError::Open(
+            "session_needs_recovery: a failed append makes the in-memory session unsafe to read"
+                .into(),
+            Some(broca_protocol::ErrorClass::Transient),
+        ))
+    })
+}
+
 /// Makes `session`'s latest records durable before a read reports them: the read's refusal when
 /// they can't be.
 pub(crate) async fn durable_for_read<B: SessionBackend>(
     session: &mut Session<B>,
 ) -> Option<StoreReadOutcome> {
+    if let Some(refused) = refuse_poisoned_writer(session) {
+        return Some(refused);
+    }
     if session.unsynced() {
         // A batch appended without a barrier isn't durable yet; a read must not report it until
         // it is. Making it durable early is harmless.

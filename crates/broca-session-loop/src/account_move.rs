@@ -134,6 +134,15 @@ pub struct Move<P> {
     pub provider: P,
 }
 
+/// A request about to be sent: the model it goes to and the render it was frozen with. Both are
+/// the refusal fallback's own when the step is sent to one.
+pub struct Sending<'a> {
+    pub admission: &'a Admission,
+    pub selection: Option<&'a broca_records::record::AuthSelection>,
+    pub model: &'a broca_protocol::request::ModelHandle,
+    pub render: &'a Value,
+}
+
 /// The executor's side of a move at a wall (see the module docs).
 #[async_trait::async_trait]
 pub trait AccountContinue<P>: Send + Sync {
@@ -158,6 +167,14 @@ pub trait AccountContinue<P>: Send + Sync {
         false
     }
     fn spend_budget(&self) -> Option<&crate::spend_limit::RunBudget> {
+        None
+    }
+    /// What to ask right before each attempt at sending `sending`, or `None` when nothing about
+    /// it can have changed since it was frozen.
+    fn before_attempt(
+        &self,
+        _sending: &Sending<'_>,
+    ) -> Option<std::sync::Arc<dyn broca_core::provider::BeforeAttempt>> {
         None
     }
     /// The account was not selected because routing reached a spend limit during admission.

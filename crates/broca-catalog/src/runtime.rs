@@ -789,6 +789,24 @@ impl CatalogSnapshot {
         self.0.catalog.wire_family(provider_id, model_id)
     }
 
+    /// Whether Moonshot's paid API serves this model's route. Of the APIs that serve Kimi, only
+    /// that one is documented to keep a cache for a requested lifetime. Applies the renderer's own
+    /// rule to the quirk and the base URL a run on the route freezes, so a choice made from this
+    /// answer and the frozen config agree. `false` for a model the catalog doesn't serve.
+    pub fn is_moonshot_paid_api(&self, provider_id: &str, model_id: &str) -> bool {
+        let route = self.catalog_route(provider_id, model_id).ok().or_else(|| {
+            let (provider, _) = self.model_for_serving(provider_id, model_id)?;
+            Some((provider.wire_family, provider.base_url))
+        });
+        route.is_some_and(|(family, base_url)| {
+            let quirks = crate::provider_quirks(provider_id, family, &base_url);
+            broca_provider::wire::is_moonshot_paid_api(
+                quirks.moonshot_schema_types,
+                Some(&base_url),
+            )
+        })
+    }
+
     /// Read the prompt-pressure limit retained for one model.
     pub fn context_limit(&self, provider_id: &str, model_id: &str) -> Option<u64> {
         self.0.catalog.context_limit(provider_id, model_id)
@@ -893,6 +911,16 @@ impl CatalogSnapshot {
             .unwrap_or_default()
     }
 
+    /// Modes with usable per-token quotes. A rate marked `priced` but missing its amount
+    /// cannot authorize a new abstract service level.
+    pub(crate) fn quoted_modes(&self, provider_id: &str, model_id: &str) -> Vec<String> {
+        self.0
+            .catalog
+            .provider_and_model(provider_id, model_id)
+            .map(|(_, model)| model.spend_mode_costs.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// The model ids this model's route serves its modes at (`route.mode_wire_ids`), by mode
     /// name. Empty when the row names none, or the catalog does not list the model.
     pub fn mode_wire_ids(&self, provider_id: &str, model_id: &str) -> BTreeMap<String, String> {
@@ -912,7 +940,8 @@ impl CatalogSnapshot {
             .map(|(_, model)| model.cost.clone())
     }
 
-    /// Rates for a single accelerated mode at this prompt size, with no fallback to another mode.
+    /// Rates for a single mode at this prompt size, with no fallback to another mode. Which
+    /// level reserves at them is decided by [`crate::live::reserved_rates`].
     pub fn spend_mode_rates(
         &self,
         provider_id: &str,
@@ -920,6 +949,11 @@ impl CatalogSnapshot {
         mode: &str,
         context: u64,
     ) -> Option<CostSchedule> {
+        // Only accelerated reservations use their mode schedule. Flex and Spot need usable
+        // quotes for eligibility, but reserve at the base schedule instead.
+        if !matches!(mode, "fast" | "priority" | "ultrafast") {
+            return None;
+        }
         let (_, model) = self.0.catalog.provider_and_model(provider_id, model_id)?;
         Some(
             model

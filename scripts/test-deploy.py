@@ -290,8 +290,9 @@ class DeployTests(DeployFixture):
     def test_no_publish_deploys_fully_but_never_starts_publication(self):
         result = self.deploy("--live-approved", "--no-publish")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assert_gated_steps(["place", "verify", "accept", "worker-accept", "scoped-accept"])
-        self.assertNotIn("--dev-origin-repo", dict(self.records())["place"])
+        self.assert_gated_steps(["ensure-origin", "place", "verify", "accept", "worker-accept", "scoped-accept"])
+        # The daemon marks only a commit that origin holds as first-party.
+        self.assertIn("--dev-origin-repo", dict(self.records())["place"])
         self.assertNotIn("publish", self.steps())
         self.assertIn(f"scripts/tag-when-green.sh {self.sha} 0.0.2", result.stdout)
         self.assertNotIn("CI log", result.stdout)
@@ -434,9 +435,13 @@ raise SystemExit(int(os.environ.get("CI_EXIT", "0")))
             self.assertEqual(self.remote("refs/tags/v0.0.2"), "")
         finally:
             release.touch()
-            while "published v0.0.2" not in log.read_text() and time.monotonic() < deadline:
+            # The job's last act. Leaving earlier would remove the repositories while it still
+            # pushes to them.
+            last = f"deleted refs/heads/train/deploy-{self.sha}"
+            while last not in log.read_text() and time.monotonic() < deadline:
                 time.sleep(.01)
         self.assertIn("published v0.0.2", log.read_text())
+        self.assertIn(last, log.read_text())
         self.assert_checkout_untouched()
 
 

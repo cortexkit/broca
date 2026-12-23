@@ -12,9 +12,9 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from lib.recent_sessions import recent_sessions
 from lib.state_root import StateRootError, default_state_root
 
-ADDRESS = re.compile(r"[0-9a-f]{16}")
 CODE = re.compile(r"[a-z][a-z0-9_]*")
 ROUTE_CODE = re.compile(r"tool/route rejected: ([a-z][a-z0-9_]*) — ")
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,25 +34,6 @@ def error_code(record):
             return code
     match = ROUTE_CODE.match(output.get("message", ""))
     return match[1] if match else "unclassified_error"
-
-
-def store_addresses(state_root, after_ms):
-    """Discover recent sessions using layout metadata, never encrypted file contents."""
-    addresses = set()
-    for folder in ("session-store", "session-store-durable", "session-store-ephemeral"):
-        logs = state_root / folder / "logs"
-        if not logs.exists():
-            continue
-        for path in logs.iterdir():
-            if not ADDRESS.fullmatch(path.name) or not path.is_dir():
-                continue
-            if not (state_root / folder / "heads" / path.name / "head").is_file():
-                continue
-            if (path.stat().st_mtime_ns // 1_000_000 >= after_ms
-                    or any(log.stat().st_mtime_ns // 1_000_000 >= after_ms for log in path.iterdir()
-                           if re.fullmatch(r"[0-9a-f]{32}", log.name) and log.is_file())):
-                addresses.add(path.name)
-    return addresses
 
 
 def invoke(command, timeout):
@@ -209,32 +190,19 @@ def summarize_store(base, messages, after_ms, deadline):
 def scan_store(state_root, after_ms, session_bin, subc, deadline):
     summaries, unavailable = {}, {}
     try:
-        addresses = store_addresses(state_root, after_ms)
-        if not addresses:
-            return summaries, unavailable
-        db = sqlite3.connect((state_root / "run-index.db").resolve().as_uri() + "?mode=ro", timeout=1, uri=True)
+        sessions = recent_sessions(state_root, after_ms)
+    except (sqlite3.Error, ValueError):
+        return summaries, {"usage_records": "unreadable usage records"}
+    for address, ((project, harness, session), _) in sorted(sessions.items()):
+        base = [str(session_bin), "--subc", str(subc), "--project-root", project,
+                "--harness", harness, "--session", session]
         try:
-            for address in sorted(addresses):
-                try:
-                    binds = db.execute("SELECT DISTINCT project_root,harness,session FROM agent_data_session_ref "
-                                       "WHERE address=?", (address,)).fetchall()
-                    if len(binds) != 1 or not all(isinstance(part, str) for part in binds[0]):
-                        raise ValueError("ambiguous or missing bind identity")
-                    project, harness, session = binds[0]
-                    base = [str(session_bin), "--subc", str(subc), "--project-root", project,
-                            "--harness", harness, "--session", session]
-                    messages = read_messages(base, deadline, after_ms)
-                    summaries[address] = summarize_store(base, messages, after_ms, deadline)
-                except ValueError as error:
-                    unavailable[address] = str(error)
-                except (KeyError, TypeError, AttributeError):
-                    unavailable[address] = "invalid daemon metadata"
-        finally:
-            db.close()
-    except sqlite3.Error:
-        unavailable["store_inventory"] = "unreadable store bind inventory"
-    except OSError:
-        unavailable["store_layout"] = "unreadable store layout metadata"
+            messages = read_messages(base, deadline, after_ms)
+            summaries[address] = summarize_store(base, messages, after_ms, deadline)
+        except ValueError as error:
+            unavailable[address] = str(error)
+        except (KeyError, TypeError, AttributeError):
+            unavailable[address] = "invalid daemon metadata"
     return summaries, unavailable
 
 

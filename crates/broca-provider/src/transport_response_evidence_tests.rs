@@ -104,6 +104,33 @@ fn take_evidence_envelope(trace: &mut AttemptTrace) -> broca_records::record::At
     envelope
 }
 
+#[test]
+fn logical_twin_evidence_requires_the_exact_returned_model_on_each_attempt() {
+    use broca_protocol::LogicalServiceTier::{Fast, Flex, Spot, Ultrafast};
+    let (_, renderer) = evidence_family("openai_chat");
+    for level in [Fast, Flex, Spot, Ultrafast] {
+        let mut frozen = families::frozen_config_for_family(WireFamilyId::OpenAiChat, "exact-twin-id");
+        frozen.service_tier_applied = Some(level);
+        frozen.wire_mode = Some(level.as_str().into());
+
+        let failed = Arc::new(Mutex::new(crate::normalize::ResponseEvidence::default()));
+        let mut normalizer = renderer.normalizer(&frozen, StepId(1));
+        normalizer.set_response_evidence(Arc::clone(&failed));
+        normalizer.observe_error_response(&json!({"model": "exact-twin-id", "service_tier": "odd-raw-tier"}));
+
+        let retried = Arc::new(Mutex::new(crate::normalize::ResponseEvidence::default()));
+        let mut normalizer = renderer.normalizer(&frozen, StepId(1));
+        normalizer.set_response_evidence(Arc::clone(&retried));
+        normalizer.push(b"data: {\"model\":\"exact-twin-id-next\",\"speed\":\"fast\",\"choices\":[]}\n\n").unwrap();
+        let failed = failed.lock().unwrap();
+        let retried = retried.lock().unwrap();
+        assert_eq!(failed.service_tier_used.as_deref(), Some("odd-raw-tier"));
+        assert_eq!(failed.speed_used.as_deref(), Some(level.as_str()));
+        assert_eq!(retried.service_tier_used, None);
+        assert_eq!(retried.speed_used, None);
+    }
+}
+
 #[tokio::test]
 async fn synthetic_response_evidence_family_usage_goldens_preserve_legacy_events() {
     let vectors: Vec<Value> =
@@ -278,6 +305,41 @@ fn synthetic_response_evidence_retains_metadata_before_stream_completion() {
     assert_eq!(evidence.lock().unwrap().usage, None);
 }
 
+/// Moonshot's usage object holds no lifetime, so the attempt takes the split its normalizer
+/// worked out, and it passes the record's own check that the parts sum to the total.
+#[test]
+fn a_kimi_attempt_records_the_lifetime_of_its_writes() {
+    let mut frozen = families::openai_chat_frozen_config("kimi-k3.1-pro");
+    frozen.moonshot_schema_types = true;
+    frozen.base_url = Some("https://api.moonshot.ai/v1".into());
+    for (written, five, hour) in [(Some(7), Some(2), Some(5)), (None, None, None)] {
+        let mut normalizer = families::OpenAiChat.normalizer(&frozen, StepId(1));
+        let evidence = crate::normalize::SharedResponseEvidence::default();
+        normalizer.set_response_evidence(evidence.clone());
+        normalizer.observe_response_headers(&crate::wire::ResponseHeaders::new([
+            ("msh-usage-cache-write-tokens-5m", "2"),
+            ("msh-usage-cache-write-tokens-1h", "5"),
+        ]));
+        let mut usage = json!({"prompt_tokens": 9, "completion_tokens": 1});
+        if let Some(written) = written {
+            usage["prompt_tokens_details"] = json!({"cache_write_tokens": written});
+        }
+        let chunk = json!({"id": "c", "choices": [], "usage": usage});
+        normalizer
+            .push(format!("data: {chunk}\n\n").as_bytes())
+            .unwrap();
+        let mut envelope = response_envelope(std::mem::take(&mut *evidence.lock().unwrap()), None);
+        envelope.outcome = broca_records::record::BillingAttemptOutcome::Complete;
+        assert_eq!(envelope.usage.unwrap().cache_write_tokens, written);
+        assert_eq!(envelope.cache_write_5m_tokens, five);
+        assert_eq!(envelope.cache_write_1h_tokens, hour);
+        serde_json::from_value::<broca_records::record::AttemptEnvelope>(
+            serde_json::to_value(envelope).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn synthetic_anthropic_response_evidence_merges_ttl_split_and_unknown_keys() {
     let start = json!({"input_tokens":3,"output_tokens":1,"cache_creation_input_tokens":12,"cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":7},"service_tier":"future-tier","speed":"future-speed","new_detail":{"a":false}});
@@ -400,6 +462,7 @@ async fn real_metered_capture_body_with_synthetic_http_headers_reaches_attempt_h
             seal: None,
             progress: None,
             first_attempt: 1,
+            before_attempt: None,
             attempt_hook: Some(hook.clone()),
         },
     )
@@ -440,6 +503,7 @@ async fn synthetic_http_refusal_keeps_reported_usage_and_missing_header_unknown(
             seal: None,
             progress: None,
             first_attempt: 1,
+            before_attempt: None,
             attempt_hook: Some(hook.clone()),
         },
     )
@@ -505,6 +569,7 @@ async fn synthetic_response_evidence_refresh_witness_is_sticky_but_served_accoun
                 seal: None,
                 progress: None,
                 first_attempt: 1,
+                before_attempt: None,
                 attempt_hook: Some(hook.clone()),
             },
         )

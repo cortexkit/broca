@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::cache_evidence::{compare_fingerprints, fingerprint, RequestFingerprint, TtlKind, View};
-use crate::wire::{CacheClass, CacheTtl};
+use crate::wire::{CacheClass, CacheTtl, MOONSHOT_HOUR_MS};
 use broca_core::provider::CacheEvidenceSource;
 use broca_records::account_identity::same_account;
 use std::{collections::HashMap, sync::Mutex};
@@ -209,6 +209,9 @@ struct Previous {
 }
 
 fn ttl(frozen: &FrozenRenderConfig) -> (Option<u64>, TtlKind) {
+    if frozen.asks_moonshot_hour() {
+        return (Some(MOONSHOT_HOUR_MS), TtlKind::Explicit);
+    }
     match frozen.cache.as_ref().map(|c| &c.class) {
         Some(CacheClass::Markers { ttl, .. }) => (
             Some(match ttl {
@@ -670,6 +673,27 @@ mod tests {
         assert_eq!(sessions.accepted_at_ms(&bind, "a"), Some(Some(1000)));
         // Each account is loaded on its own: a send accepted on "a" says nothing about "other".
         assert_eq!(sessions.accepted_at_ms(&bind, "other"), None);
+    }
+
+    #[test]
+    fn a_kimi_hour_is_an_explicit_lifetime_only_on_moonshots_paid_api() {
+        let mut frozen = crate::families::frozen_config_for_family(
+            crate::spec::WireFamilyId::OpenAiChat,
+            "k3.1-pro",
+        );
+        frozen.moonshot_schema_types = true;
+        frozen.base_url = Some("https://api.moonshot.cn/v1".into());
+        assert_eq!(ttl(&frozen), (None, TtlKind::Implicit), "no policy");
+        frozen.cache = Some(crate::wire::CachePolicy {
+            version: 1,
+            class: CacheClass::Hints {
+                cache_key: "k".into(),
+                retention: Some(crate::wire::MOONSHOT_HOUR_RETENTION.into()),
+            },
+        });
+        assert_eq!(ttl(&frozen), (Some(3_600_000), TtlKind::Explicit));
+        frozen.base_url = Some("https://api.kimi.com/coding/v1".into());
+        assert_eq!(ttl(&frozen), (None, TtlKind::Implicit), "the coding plan");
     }
 
     fn previous() -> Previous {

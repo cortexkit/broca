@@ -493,6 +493,13 @@ pub(crate) fn observability_surfaces() -> Vec<ObservabilitySurface> {
     }]
 }
 
+const ROUTING_DECLARATION_GROUPS: &[&str] = &[
+    cortexkit_role_routing::capabilities::SELECT_WORKLOAD,
+    cortexkit_role_routing::capabilities::CONSUMER_DECLARATIONS,
+    cortexkit_role_routing::capabilities::CONSUMER_TITLES,
+    cortexkit_role_routing::capabilities::CONSUMER_DESCRIPTIONS,
+];
+
 fn routing_declarations() -> ConsumerDeclarations {
     let mut runner = RunnerDeclaration::new();
     runner.follows_account_choice = true;
@@ -507,13 +514,19 @@ fn routing_declarations() -> ConsumerDeclarations {
         .expect("broca declares harness limits")
         .expect("broca's harness facts are valid producer data");
     let declarations = ConsumerDeclarations::new()
-        .with_consumers(vec![ConsumerDeclaration::new(
-            crate::llm_tools::complete::CONSUMER_ROOT,
-        )
-        .with_defaults(DemandDefaults::default().with_workload("quick"))])
+        .with_consumers(vec![
+            ConsumerDeclaration::new(crate::llm_tools::complete::CONSUMER_ROOT)
+                .with_defaults(DemandDefaults::default().with_workload("quick"))
+                .with_title("Text generation")
+                .with_description("Writes a reply for a program or automation"),
+            ConsumerDeclaration::new(crate::system_one::ROUTING_CONSUMER_ROOT)
+                .with_defaults(DemandDefaults::default().with_iq(0))
+                .with_title("Classification")
+                .with_description("Answers questions about a set of items"),
+        ])
         .with_runner(runner);
     declarations
-        .validate_serving(&[cortexkit_role_routing::capabilities::SELECT_WORKLOAD])
+        .validate_serving(ROUTING_DECLARATION_GROUPS)
         .expect("broca's routing declaration is valid");
     declarations
 }
@@ -684,6 +697,8 @@ pub fn manifest_configured(module_id: &str, consumer_routes: &ConsumerRoutes) ->
         // on its binds. New scoped sessions take workdir; the inventory preserves existing
         // addresses. Project id never keys a session.
         // `bind-no-project/v1` promises that only scope supplies project attribution.
+        // `call-modes/v1` promises that broca reads whether a route's calls come from the model,
+        // a program or a flow, and refuses a tool call in a mode its catalog doesn't list.
         provides: vec![
             subc_protocol::session::ACCEPTING_DRAIN_CAPABILITY.to_string(),
             broca_wire::LLM_RUNNER_V1.to_string(),
@@ -695,6 +710,7 @@ pub fn manifest_configured(module_id: &str, consumer_routes: &ConsumerRoutes) ->
             cortexkit_role_classifier::PROVIDES.to_string(),
             cortexkit_role_extractor::PROVIDES.to_string(),
             "tool-provider/v1".to_string(),
+            subc_protocol::call_mode::CALL_MODES_CAPABILITY.to_string(),
             "permissions/v1".to_string(),
             "grant-revoke/v1".to_string(),
             "doctor/v1".to_string(),
@@ -839,12 +855,12 @@ mod routing_tests {
         let manifest = serde_json::to_value(manifest("broca")).unwrap();
         let slot = &manifest["role_declarations"][cortexkit_role_routing::ROLE_DECLARATIONS_KEY];
         assert_eq!(*slot, serialized_routing_slot());
-        let parsed = parse_consumer_declarations_serving(
-            slot,
-            &[cortexkit_role_routing::capabilities::SELECT_WORKLOAD],
-        )
-        .expect("the entire routing slot validates");
-        assert_eq!(parsed.consumers.len(), 1);
+        let parsed = parse_consumer_declarations_serving(slot, ROUTING_DECLARATION_GROUPS)
+            .expect("the entire routing slot validates");
+        assert_eq!(parsed.consumers.len(), 2);
+        assert_eq!(parsed.consumers[1].name, "broca.classifier");
+        assert_eq!(parsed.consumers[1].defaults.iq, Some(0));
+        assert_eq!(parsed.consumers[1].defaults.workload, None);
         assert_eq!(parsed.consumers[0].name, "broca.complete");
         assert_eq!(
             parsed.consumers[0].defaults.workload.as_deref(),
@@ -868,7 +884,9 @@ mod routing_tests {
     #[test]
     fn routing_slot_declares_one_harness_and_only_supported_capabilities() {
         let expected = concat!(
-            r#"{"consumers":[{"name":"broca.complete","workload":"quick"}],"runner":{"follows_account_choice":true,"harness_limits":{"#,
+            r#"{"consumers":[{"description":"Writes a reply for a program or automation","name":"broca.complete","title":"Text generation","workload":"quick"},"#,
+            r#"{"description":"Answers questions about a set of items","iq":0,"name":"broca.classifier","title":"Classification"}],"#,
+            r#""runner":{"follows_account_choice":true,"harness_limits":{"#,
             r#""broca":{"capabilities":["one_off","fork_answer","submit_tool","final_text","plans","output_cap"]}},"#,
             r#""harnesses":["broca"]}}"#,
         );
@@ -877,13 +895,10 @@ mod routing_tests {
             String::from_utf8(serde_json::to_vec(&slot).unwrap()).unwrap(),
             expected
         );
-        let parsed = parse_consumer_declarations_serving(
-            &slot,
-            &[cortexkit_role_routing::capabilities::SELECT_WORKLOAD],
-        )
-        .expect("the entire routing slot validates");
+        let parsed = parse_consumer_declarations_serving(&slot, ROUTING_DECLARATION_GROUPS)
+            .expect("the entire routing slot validates");
         parsed
-            .validate_serving(&[cortexkit_role_routing::capabilities::SELECT_WORKLOAD])
+            .validate_serving(ROUTING_DECLARATION_GROUPS)
             .expect("the producer declaration validates");
         let limits = parsed
             .runner
@@ -952,7 +967,7 @@ mod provenance_tests {
         assert_eq!(
             obj["capabilities"],
             serde_json::json!({
-                "provides": ["accepting-drain/v1", "llm-runner/v1", "compaction-runner/v1", "agent-data/v1", "classifier/v1", "extractor/v1", "tool-provider/v1", "permissions/v1", "grant-revoke/v1", "doctor/v1", "flow-scopes/v1", "agent-run-scopes/v1", "scope-workdir/v1", "bind-no-project/v1"],
+                "provides": ["accepting-drain/v1", "llm-runner/v1", "compaction-runner/v1", "agent-data/v1", "classifier/v1", "extractor/v1", "tool-provider/v1", "call-modes/v1", "permissions/v1", "grant-revoke/v1", "doctor/v1", "flow-scopes/v1", "agent-run-scopes/v1", "scope-workdir/v1", "bind-no-project/v1"],
                 "requires": [],
                 "must_never_reach": [],
             }),

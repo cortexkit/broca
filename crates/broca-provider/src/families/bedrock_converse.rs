@@ -569,7 +569,8 @@ fn convert_messages_with_provenance<'a>(
     let mut wire_index = 0;
     opts.prompt
         .iter()
-        .filter_map(|message| {
+        .enumerate()
+        .filter_map(|(prompt_index, message)| {
             let echo_reasoning = frozen.bedrock_reasoning
                 && message.role == Role::Assistant
                 && opts.target_model.is_some()
@@ -577,8 +578,14 @@ fn convert_messages_with_provenance<'a>(
                     message.origin.as_ref(),
                     opts.target_model.as_ref(),
                 );
-            let (role, mut content) =
-                convert_message(message, name_map, id_map, echo_reasoning, media)?;
+            let (role, mut content) = convert_message(
+                message,
+                prompt_index,
+                name_map,
+                id_map,
+                echo_reasoning,
+                media,
+            )?;
             if echo_reasoning && is_arrival_order_reply(episodes, message) {
                 // Replay marked Chat replies as Bedrock would have seen them before Chat stored
                 // text first. Keep native and imported history in their original order.
@@ -616,9 +623,10 @@ fn is_arrival_order_reply(
 }
 
 /// A message's wire role and content blocks; `None` for a system message, which renders in the
-/// `system` member.
+/// `system` member. `prompt_index` is the message's place in the prompt `id_map` was built from.
 fn convert_message<'a>(
     message: &'a Message,
+    prompt_index: usize,
     name_map: &crate::tool_name_alias::ToolNameMap,
     id_map: &'a crate::tool_id_alias::ToolIdMap,
     echo_reasoning: bool,
@@ -628,20 +636,36 @@ fn convert_message<'a>(
         Role::System => None,
         Role::User => Some((
             "user",
-            convert_content(&message.content, name_map, id_map, false, media),
+            convert_content(
+                &message.content,
+                prompt_index,
+                name_map,
+                id_map,
+                false,
+                media,
+            ),
         )),
         Role::Assistant => Some((
             "assistant",
-            convert_content(&message.content, name_map, id_map, echo_reasoning, None),
+            convert_content(
+                &message.content,
+                prompt_index,
+                name_map,
+                id_map,
+                echo_reasoning,
+                None,
+            ),
         )),
         Role::Tool => Some((
             "user",
             message
                 .content
                 .iter()
-                .filter_map(|block| match block {
+                .enumerate()
+                .filter_map(|(index, block)| match block {
                     ContentBlock::ToolResult(result) => {
-                        Some(convert_tool_result(result, id_map, media))
+                        let at = (prompt_index, index);
+                        Some(convert_tool_result(result, at, id_map, media))
                     }
                     _ => None,
                 })
@@ -652,6 +676,7 @@ fn convert_message<'a>(
 
 fn convert_content<'a>(
     blocks: &'a [ContentBlock],
+    prompt_index: usize,
     name_map: &crate::tool_name_alias::ToolNameMap,
     id_map: &'a crate::tool_id_alias::ToolIdMap,
     echo_reasoning: bool,
@@ -659,7 +684,8 @@ fn convert_content<'a>(
 ) -> Vec<Node<'a>> {
     blocks
         .iter()
-        .filter_map(|block| match block {
+        .enumerate()
+        .filter_map(|(index, block)| match block {
             ContentBlock::Media(reference) => {
                 Some(Node::value(media_block(reference, media, false)))
             }
@@ -675,7 +701,10 @@ fn convert_content<'a>(
             ContentBlock::ToolCall(call) => Some(Node::object([(
                 "toolUse",
                 Node::object([
-                    ("toolUseId", Node::str(id_map.wire_id(&call.tool_call_id.0))),
+                    (
+                        "toolUseId",
+                        Node::str(id_map.wire_id((prompt_index, index), &call.tool_call_id.0)),
+                    ),
                     (
                         "name",
                         Node::string(name_map.wire_name(&call.tool_name).to_owned()),
@@ -683,7 +712,10 @@ fn convert_content<'a>(
                     ("input", Node::Json(&call.input)),
                 ]),
             )])),
-            ContentBlock::ToolResult(result) => Some(convert_tool_result(result, id_map, media)),
+            ContentBlock::ToolResult(result) => {
+                let at = (prompt_index, index);
+                Some(convert_tool_result(result, at, id_map, media))
+            }
             // AWS ReasoningTextBlock, Contents/signature: multi-turn reasoning text and its
             // signature must be returned unmodified. Keep empty signed blocks and source order.
             // https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ReasoningTextBlock.html
@@ -713,6 +745,7 @@ fn convert_content<'a>(
 
 fn convert_tool_result<'a>(
     result: &'a broca_protocol::content::ToolResult,
+    at: crate::tool_id_alias::BlockAt,
     id_map: &'a crate::tool_id_alias::ToolIdMap,
     media: Option<&crate::media_render::MediaRender<'_>>,
 ) -> Node<'a> {
@@ -721,7 +754,7 @@ fn convert_tool_result<'a>(
         Node::object([
             (
                 "toolUseId",
-                Node::str(id_map.wire_id(&result.tool_call_id.0)),
+                Node::str(id_map.wire_id(at, &result.tool_call_id.0)),
             ),
             (
                 "content",

@@ -94,6 +94,10 @@ pub struct Durable<'a, W, S> {
 }
 
 impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
+    fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
+        self.writer.record_tool_outcome_watermarks(records)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         self.writer.require_cycle_guidance().await
     }
@@ -132,6 +136,10 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.cut_records().await
     }
 
+    async fn newest_answered_step(&self) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.writer.newest_answered_step().await
+    }
+
     async fn mid_run_applies(
         &self,
         run_id: &str,
@@ -142,10 +150,11 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<crate::responses_reasoning::ResponsesReasoningRemovals, SessionError> {
         self.writer
-            .responses_reasoning_removals(run_id, before_seq)
+            .responses_reasoning_removals(run_id, from_ordinal, before_seq)
             .await
     }
 
@@ -260,12 +269,26 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.open_log_records().await
     }
 
+    async fn open_call_records(
+        &self,
+    ) -> Result<broca_session_store::session::OpenCallRecords, SessionError> {
+        self.writer.open_call_records().await
+    }
+
     async fn open_run_tail(
         &self,
         run_id: &str,
         first: u64,
     ) -> Result<Vec<(u64, Record)>, SessionError> {
         self.writer.open_run_tail(run_id, first).await
+    }
+
+    async fn newest_pause(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(u64, std::sync::Arc<broca_session_store::record::Pause>)>, SessionError>
+    {
+        self.writer.newest_pause(run_id).await
     }
 
     async fn enrollment(
@@ -279,6 +302,13 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         entries: &broca_session_store::record::EnrolledEntries,
     ) -> Result<broca_session_store::record::EnrollmentOverlayRef, SessionError> {
         self.writer.put_enrollment(entries).await
+    }
+
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        self.writer.run_starts(run_ids).await
     }
 
     async fn run_start(

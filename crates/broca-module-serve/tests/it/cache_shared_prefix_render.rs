@@ -213,7 +213,7 @@ fn a_key_only_cache_policy_resolves_on_every_wire_family() {
         (WireFamilyId::Gemini, "google"),
         (WireFamilyId::GoogleCodeAssist, "google"),
     ] {
-        let policy = resolve_cache_policy(family, provider, Some(&cache), &table, &session);
+        let policy = resolve_cache_policy(family, provider, false, Some(&cache), &table, &session);
         assert_eq!(
             resolve_prompt_cache_key(provider, Some(&cache), &table, &session).as_deref(),
             Some(SHARED_KEY),

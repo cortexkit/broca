@@ -7,12 +7,13 @@ use crate::head::Head;
 use crate::record::{self, PartKind, Record};
 use broca_records::floor::{
     CATALOG_TRUST_FEATURE as V16, CHAT_ARRIVAL_ORDER_FEATURE as V10, KNOWN_FEATURES,
-    PERSISTENT_REASONING_FEATURE as V8, RECORD_FIELDS_FEATURE_V1 as V1,
-    RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3, RECORD_FIELDS_FEATURE_V4 as V4,
-    RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6, RECORD_FIELDS_FEATURE_V7 as V7,
-    ROUTED_CONTEXT_WINDOW_FEATURE as V11, ROUTING_ADMISSION_FEATURE as V13,
-    SESSION_ADOPTED_FEATURE as V14, STOPPED_STEP_USAGE_FEATURE as V9, TOOL_REMOVALS_FEATURE as V12,
-    TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
+    LOGICAL_SERVICE_TIER_FEATURE as V15, PERSISTENT_REASONING_FEATURE as V8,
+    RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3,
+    RECORD_FIELDS_FEATURE_V4 as V4, RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6,
+    RECORD_FIELDS_FEATURE_V7 as V7, ROUTED_CONTEXT_WINDOW_FEATURE as V11,
+    ROUTING_ADMISSION_FEATURE as V13, SESSION_ADOPTED_FEATURE as V14,
+    STOPPED_STEP_USAGE_FEATURE as V9, TOOL_REMOVALS_FEATURE as V12, TOOL_ROUTES_FEATURE,
+    WRITTEN_RECORD_FIELDS_FEATURES,
 };
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -194,6 +195,8 @@ const RENDER_CONFIG_MEMBERS: &[(&str, &str)] = &[
     ("refusal_fallback_plan", V3),
     ("persistent_reasoning", V8),
     ("arrival_order", V10),
+    ("service_tier_requested", V15),
+    ("service_tier_applied", V15),
 ];
 
 // The repetition marker belongs to the runner, not the provider's FrozenRenderConfig. Earlier
@@ -266,14 +269,12 @@ fn session_adopted_floor_is_not_raised_on_open() {
 
 /// The fold keeps an undelivered run's end in a plain optional field: every build that knows
 /// this floor knows the field, so nothing has to refuse it. It is checked here because the
-/// coverage tables list only must-understand fields. Version 15 is reserved for
-/// another feature.
+/// coverage tables list only must-understand fields.
 #[test]
 fn catalog_trust_floor_is_not_raised_on_open() {
     assert_eq!(V16, "record-fields/v16");
     check_floor(V16);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V16));
-    assert!(!KNOWN_FEATURES.contains(&"record-fields/v15"));
     assert!(Operations::FIELDS.contains(&(37, "undelivered", false)));
 }
 
@@ -318,6 +319,13 @@ fn an_undelivered_sends_end_round_trips_as_must_understand() {
             super::DecodeErrorKind::MustUnderstand { field: 3 }
         );
     }
+}
+
+#[test]
+fn logical_service_tier_floor_is_reader_only() {
+    assert_eq!(V15, "record-fields/v15");
+    check_floor(V15);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V15));
 }
 
 #[test]

@@ -935,15 +935,20 @@ fn seed_entry(
     conversation: &broca_session_store::fold::conversation::Conversation,
     ordinal: u64,
 ) -> Result<Option<broca_session_store::session::StoredEntry>, ImportRefusal> {
-    // The entire import is folded at once, so the entry and any following tool result are held.
-    broca_session_store::session::window_entries(conversation, ordinal, 1)
-        .map(|mut entries| entries.pop())
-        .map_err(|not| {
-            ImportRefusal::new(
-                "import_source_unmapped",
-                format!("the import seed's message {} isn't held", not.ordinal),
-            )
-        })
+    let not_held = |not: broca_session_store::fold::conversation::NotHeld| {
+        ImportRefusal::new(
+            "import_source_unmapped",
+            format!("the import seed's message {} isn't held", not.ordinal),
+        )
+    };
+    // The entire import is folded at once, so the entry and the tool results after it are held.
+    let mut entries =
+        broca_session_store::session::window_entries(conversation, ordinal, 1).map_err(not_held)?;
+    // A turn whose results the source stored one per row is mapped with all of them, as
+    // `session.entries` serves it.
+    broca_session_loop::entries::join_window_turns(conversation, &mut entries, |_| None)
+        .map_err(not_held)?;
+    Ok(entries.pop())
 }
 
 fn newest_of_seed(
@@ -1052,6 +1057,7 @@ pub(crate) fn seed_with_source_map(
                         carrier: Some(call.carrier.as_str().into()),
                         dispatched_to: None,
                         tool_route: None,
+                        display_fact: None,
                         dispatched_at_ms: call.started_at,
                         finished_at_ms: call.finished_at,
                         unanswered: call

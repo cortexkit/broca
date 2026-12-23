@@ -34,13 +34,16 @@ use std::sync::{Arc, Mutex};
 
 mod media_generation;
 mod source;
+mod walks;
 pub use media_generation::MediaReadGeneration;
 pub(crate) use source::{project_record, StatusMemo, StatusSource};
+pub(crate) use walks::KeptWalks;
 
 use broca_core::{ReconciledRunState, RunIndexState};
 use broca_protocol::{RunFinishReason, RunId, ToolCallId};
 use broca_session_loop::parts::Parts;
 use broca_session_store::backend::SessionBackend;
+use broca_session_store::codec::Id128;
 use broca_session_store::fold::operations::{CallState, Resolution, Run};
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::{CallOutcome, Placement, Record, RunStart};
@@ -151,6 +154,8 @@ pub struct RunFacts {
     pub interrupt_reason: Option<String>,
     /// Whether the run's start asked for the trailing `wake` directive of its final message.
     pub wake_directive: bool,
+    /// Whether the run took a plan change at one of its steps.
+    pub(crate) applied_mid_run: bool,
     /// For a completed run: its final message, as `run.result` serves it, or why it can't be read.
     pub final_message: Option<Result<broca_wire::FinalMessage, FinalError>>,
 }
@@ -203,12 +208,14 @@ pub struct SettledRuns {
     media: Mutex<KeptMedia>,
     media_generations: media_generation::MediaGenerations,
     pub(crate) media_indices: crate::store_reads::media_index::MediaIndices,
+    /// Where the walks of unfinished runs' records got to (see [`KeptWalks`]).
+    pub(crate) walks: KeptWalks,
     capacity: usize,
     max_bytes: usize,
 }
 
 /// Media `session.media_read` found, under the session's address, incarnation and history version
-/// and the medium's digest: the medium as the first record that stored it names it, and its
+/// and the medium's digest: the medium as a record that stored it names it, and its
 /// bytes once read and checked against it. A client reads a medium in chunks, and each chunk
 /// used to find the medium among every record of the session and read, open and hash its whole
 /// object to serve a slice of it; an object is sealed and checked whole, so no part of it can be
@@ -353,6 +360,7 @@ impl SettledRuns {
             media: Mutex::new(KeptMedia::default()),
             media_generations: Default::default(),
             media_indices: Default::default(),
+            walks: Default::default(),
             capacity: capacity.max(1),
             max_bytes,
         }
@@ -575,13 +583,14 @@ impl SettledRuns {
                 .sum::<usize>()
         });
         let media = self.media.lock().map_or(0, |kept| kept.bytes);
+        let walks = self.walks.bytes();
         broca_wire::MemoryCache {
             entries: inner.facts.len() as u64,
             max_entries: self.capacity as u64,
             counted_bytes: Some(inner.bytes as u64),
             max_bytes: Some(self.max_bytes as u64),
-            // The kept media count toward the estimate only: they have their own caps.
-            estimated_bytes: (inner.bytes + spare + admissions + media) as u64,
+            // The kept media and walks count toward the estimate only: they have their own caps.
+            estimated_bytes: (inner.bytes + spare + admissions + media + walks) as u64,
             ..Default::default()
         }
     }
@@ -645,9 +654,9 @@ struct End {
 
 /// One run's own records walked in seq order. Records of other runs inside the range are walked
 /// too, by the same rules, so a run id that names several starts is read using those rules.
-struct Walk<'a> {
-    run_id: &'a str,
-    parts: &'a dyn Parts,
+#[derive(Clone)]
+struct Walk {
+    run_id: String,
     /// Usage over every start bearing the run's id, including stopped attempts.
     usage: broca_protocol::usage::RunUsage,
     usage_model: Option<(broca_protocol::ModelHandle, Option<String>)>,
@@ -672,7 +681,7 @@ struct Walk<'a> {
     budget_detail: Option<broca_protocol::BudgetExhaustedDetail>,
     context_ceiling: Option<broca_protocol::ContextCeilingDetail>,
     frozen_structured_output: Option<broca_protocol::structured_output::FrozenStructuredOutput>,
-    frozen_finish_config: Value,
+    frozen_finish_config: Arc<Value>,
     structured_output_result: Option<broca_protocol::structured_output::StructuredOutputResult>,
     interrupt_reason: Option<String>,
     wake_directive: bool,
@@ -688,11 +697,10 @@ struct Walk<'a> {
     unattributed: std::collections::BTreeMap<u64, String>,
 }
 
-impl<'a> Walk<'a> {
-    fn new(run_id: &'a str, parts: &'a dyn Parts) -> Self {
+impl Walk {
+    fn new(run_id: &str) -> Self {
         Self {
-            run_id,
-            parts,
+            run_id: run_id.to_owned(),
             usage: Default::default(),
             usage_model: None,
             steps: Default::default(),
@@ -713,7 +721,7 @@ impl<'a> Walk<'a> {
             budget_detail: None,
             context_ceiling: None,
             frozen_structured_output: None,
-            frozen_finish_config: Value::Null,
+            frozen_finish_config: Arc::new(Value::Null),
             structured_output_result: None,
             interrupt_reason: None,
             wake_directive: false,
@@ -726,13 +734,13 @@ impl<'a> Walk<'a> {
 
     /// Whether the records walked now are this run's.
     fn ours(&self) -> bool {
-        self.active_run.as_deref() == Some(self.run_id)
+        self.active_run.as_deref() == Some(self.run_id.as_str())
     }
 
-    fn record(&mut self, seq: u64, record: &Record) -> Result<(), StatusError> {
+    fn record(&mut self, seq: u64, record: &Record, parts: &dyn Parts) -> Result<(), StatusError> {
         let ours = self.ours();
         match record {
-            Record::RunStart(start) => self.run_start(start)?,
+            Record::RunStart(start) => self.run_start(start, parts)?,
             Record::Event(event) => self.event(event)?,
             Record::CeilingDecided(decided) if ours => {
                 let detail: Option<broca_protocol::ContextCeilingDetail> = decided
@@ -762,9 +770,9 @@ impl<'a> Walk<'a> {
                     .accumulate(&end.total_usage.or(end.usage).unwrap_or_default());
                 self.total_retries_used = self.total_retries_used.saturating_add(end.retries_used);
                 self.last_step_finish_reason = end.finish_reason;
+                let fallback = end.fallback.as_ref().map(broca_protocol::json::Json::parse);
+                let fallback = fallback.as_ref();
                 if ours {
-                    let fallback = end.fallback.as_ref().map(broca_protocol::json::Json::parse);
-                    let fallback = fallback.as_ref();
                     let refusal_fallback = fallback
                         .and_then(|fallback| fallback.get("refusal_fallback"))
                         .is_some_and(|value| !value.is_null());
@@ -789,6 +797,8 @@ impl<'a> Walk<'a> {
                             step_id: broca_protocol::StepId(end.step_id),
                             service_tier_used: end.service_tier_used.as_deref(),
                             speed_used: end.speed_used.as_deref(),
+                            refusal_fallback: fallback
+                                .is_some_and(|facts| facts["route"].is_object()),
                         }),
                         Some(&shares),
                     );
@@ -811,6 +821,10 @@ impl<'a> Walk<'a> {
                 }
             }
             Record::Attempt(attempt) if self.usage_active => {
+                let logical = broca_records::record::AttemptServiceTierEvidence::from_record(
+                    attempt.telemetry.as_ref(),
+                    attempt.billing.as_ref(),
+                );
                 if attempt.stopped_after_start == Some(true) {
                     if let Some((model, variant)) = &self.usage_model {
                         let routed = attempt
@@ -837,6 +851,7 @@ impl<'a> Walk<'a> {
                 let billing = attempt
                     .billing
                     .as_ref()
+                    .filter(|_| logical.is_none())
                     .map(broca_protocol::json::Json::parse);
                 let envelope = billing.as_ref().and_then(|billing| billing.get("envelope"));
                 let served = envelope.and_then(|envelope| {
@@ -852,6 +867,22 @@ impl<'a> Walk<'a> {
                     attempt.last_content_at_ms,
                     served,
                 );
+                if let Some(evidence) = logical {
+                    let fallback = attempt
+                        .telemetry
+                        .as_ref()
+                        .and_then(broca_session_loop::billing::routed_model)
+                        .is_some();
+                    self.steps.logical_attempt(
+                        &mut self.usage,
+                        evidence,
+                        fallback,
+                        matches!(
+                            attempt.outcome.as_str(),
+                            "complete" | "tool_args_trailing_garbage"
+                        ),
+                    );
+                }
             }
             Record::StepStart(_) => {
                 self.active_zero_step_seed = false;
@@ -902,7 +933,7 @@ impl<'a> Walk<'a> {
                         .extend(self.pending_steers.keys().copied()),
                 }
             }
-            Record::EntryFacts(facts) if facts.run_id.as_deref() == Some(self.run_id) => {
+            Record::EntryFacts(facts) if facts.run_id.as_deref() == Some(self.run_id.as_str()) => {
                 self.placed.insert(facts.ordinal, facts.mid.clone());
             }
             Record::EntryFacts(facts) if facts.run_id.is_none() && ours => {
@@ -984,7 +1015,7 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    fn run_start(&mut self, start: &RunStart) -> Result<(), StatusError> {
+    fn run_start(&mut self, start: &RunStart, parts: &dyn Parts) -> Result<(), StatusError> {
         let mine = start.run_id == self.run_id;
         self.usage_active = mine;
         if mine {
@@ -999,7 +1030,7 @@ impl<'a> Walk<'a> {
                     .map(str::to_owned),
             ));
             self.admission_error_detail = None;
-            let config = broca_session_loop::run::run_frozen_facts(start, self.parts)
+            let config = broca_session_loop::run::run_frozen_facts(start, parts)
                 .map_err(|error| damaged(format!("the run's start: {error:?}")))?;
             self.steps
                 .run_started(&mut self.usage, &config.frozen_render_config);
@@ -1011,7 +1042,7 @@ impl<'a> Walk<'a> {
                 names.contains(&cortexkit_role_llm_runner::directives::DirectiveName::Wake)
             });
             self.cleans_text = config.computed_rules().is_some_and(|rules| rules.clean);
-            self.frozen_finish_config = config.frozen_render_config;
+            self.frozen_finish_config = Arc::new(config.frozen_render_config);
             self.auth_selection = config.auth_selection;
             self.title.clone_from(&start.title);
         }
@@ -1068,8 +1099,9 @@ impl<'a> Walk<'a> {
                     .and_then(Value::as_array)
                     .map(Vec::as_slice)
                     .unwrap_or_default();
-                let named =
-                    |run: &Value| run.get("run_id").and_then(Value::as_str) == Some(self.run_id);
+                let named = |run: &Value| {
+                    run.get("run_id").and_then(Value::as_str) == Some(self.run_id.as_str())
+                };
                 let calls: Vec<ToolCallId> = runs
                     .iter()
                     .filter(|run| named(run))
@@ -1082,8 +1114,8 @@ impl<'a> Walk<'a> {
                     .filter_map(|call| call.get("tool_call_id").and_then(Value::as_str))
                     .map(|id| ToolCallId(id.to_owned()))
                     .collect();
-                let active =
-                    recovery.get("active_run").and_then(Value::as_str) == Some(self.run_id);
+                let active = recovery.get("active_run").and_then(Value::as_str)
+                    == Some(self.run_id.as_str());
                 if runs.iter().any(named) || active {
                     for call in &calls {
                         self.indeterminate.record_dispatch_terminal(call, true);
@@ -1091,7 +1123,7 @@ impl<'a> Walk<'a> {
                     self.recovered(calls);
                 }
             }
-            "recovery_call_closed" if event.run_id.as_deref() == Some(self.run_id) => {
+            "recovery_call_closed" if event.run_id.as_deref() == Some(self.run_id.as_str()) => {
                 let call = self.last_reply.clone().ok_or_else(|| {
                     damaged("a closed recovery call without the reply that closed it")
                 })?;
@@ -1155,7 +1187,7 @@ impl<'a> Walk<'a> {
             placed: self.placed,
             unattributed: self.unattributed,
         };
-        if self.active_run.as_deref() == Some(self.run_id) && self.active_zero_step_seed {
+        if self.active_run.as_deref() == Some(self.run_id.as_str()) && self.active_zero_step_seed {
             let mut state = fresh_state(RunIndexState::Interrupted);
             state.undelivered_steers = Some(self.pending_steers.into_values().collect());
             state.indeterminate_tool_calls = Some(Vec::new());
@@ -1180,6 +1212,82 @@ impl<'a> Walk<'a> {
             rest,
         ))
     }
+}
+
+/// Everything a run's status is worked out from, folded from the run's records in order, so a
+/// later read can go on from it with the records written since (see [`KeptWalks`]).
+#[derive(Clone)]
+struct RunWalk {
+    walk: Walk,
+    wait: crate::store_awaits::RunWait,
+    held: held::Calls,
+    /// Whether the run itself started. The records of an id that names only a queued send hold no
+    /// start.
+    started: bool,
+    /// Whether a model step of the run started.
+    model_started: bool,
+    applied_mid_run: bool,
+}
+
+impl RunWalk {
+    fn new(run_id: &str) -> Self {
+        Self {
+            walk: Walk::new(run_id),
+            wait: Default::default(),
+            held: Default::default(),
+            started: false,
+            model_started: false,
+            applied_mid_run: false,
+        }
+    }
+
+    fn record(&mut self, seq: u64, record: &Record, parts: &dyn Parts) -> Result<(), StatusError> {
+        self.walk.record(seq, record, parts)?;
+        // An undelivered send's record ends a run that never started, so in a started run's
+        // records it speaks of another run and says nothing of this one's wait.
+        let other_run = self.started
+            && matches!(record, Record::Retraction(retraction) if retraction.ended.is_some());
+        if !other_run {
+            self.wait.record(record).map_err(damaged)?;
+        }
+        self.held.record(record);
+        match record {
+            Record::RunStart(start) => self.started |= start.run_id == self.walk.run_id,
+            Record::StepStart(start) => self.model_started |= start.run_id == self.walk.run_id,
+            _ => self.applied_mid_run |= applied_at_a_step(record),
+        }
+        Ok(())
+    }
+
+    /// Keeps the walk through the record at `through` for the run's next read. The ids of the
+    /// messages the run placed are left out: they grow with the run, and only the read of a
+    /// completed run's final message uses them, which walks the ended run whole, once.
+    fn keep(&mut self, walks: &KeptWalks, key: &SettledKey, generation: Id128, through: u64) {
+        let placed = std::mem::take(&mut self.walk.placed);
+        let unattributed = std::mem::take(&mut self.walk.unattributed);
+        walks.keep(key, generation, through, self);
+        self.walk.placed = placed;
+        self.walk.unattributed = unattributed;
+    }
+
+    /// What the walk holds on the heap, as far as it can grow: the run's frozen config, its state
+    /// and usage, its undelivered steers, its wait, and its latest calls.
+    fn heap_bytes(&self) -> usize {
+        use broca_session_store::held::{serde_heap_bytes, HeldBytes};
+        let walk = &self.walk;
+        serde_heap_bytes(&*walk.frozen_finish_config)
+            + serde_heap_bytes(&walk.usage)
+            + walk.found.as_ref().map_or(0, state_heap_bytes)
+            + walk.pending_steers.heap_bytes()
+            + walk.placed_steers.capacity() * std::mem::size_of::<u64>()
+            + self.wait.heap_bytes()
+            + self.held.heap_bytes()
+    }
+}
+
+/// Whether a plan change was applied at a step of the run that applied it, not at its start.
+pub(crate) fn applied_at_a_step(record: &Record) -> bool {
+    matches!(record, Record::RefreshApplied(applied) if applied.at_step.is_some())
 }
 
 /// What a walk found besides the run's state.
@@ -1278,9 +1386,23 @@ pub async fn run_facts<B: SessionBackend>(
         run_id,
         live,
         settled,
+        settled.map(|(settled, addr)| (&settled.walks, addr)),
         false,
     )
     .await
+}
+
+/// [`run_facts`] of the session's unfinished latest run, for its head: read afresh each time, but
+/// for where the walk of the run's records got to (`walks`, with the session's address).
+pub(crate) async fn unfinished_run_facts<B: SessionBackend>(
+    session: &Session<B>,
+    parts: &dyn Parts,
+    run_id: &str,
+    live: bool,
+    walks: Option<(&KeptWalks, &str)>,
+) -> Result<Option<RunFacts>, StatusError> {
+    let source = StatusSource::session(session);
+    run_facts_from(&source, parts, run_id, live, None, walks, false).await
 }
 
 async fn run_facts_from<B: SessionBackend>(
@@ -1289,19 +1411,21 @@ async fn run_facts_from<B: SessionBackend>(
     run_id: &str,
     live: bool,
     settled: Option<(&SettledRuns, &str)>,
+    walks: Option<(&KeptWalks, &str)>,
     status_only: bool,
 ) -> Result<Option<RunFacts>, StatusError> {
     let status_at = status_only.then(|| source.position());
     // Keep cached results tied to the import display policy used to build their reply.
     let clean_imports = crate::store_exposure::clean_imports(source.operations());
-    let key = settled.map(|(_, addr)| {
+    let key_at = |addr: &str| -> SettledKey {
         (
             addr.to_owned(),
             source.head().incarnation.0,
             source.head().history_version,
             run_id.to_owned(),
         )
-    });
+    };
+    let key = settled.map(|(_, addr)| key_at(addr));
     if let (Some((cache, _)), Some(key)) = (settled, &key) {
         if let Some(facts) = cache.get_for(key, status_at, Some(clean_imports)) {
             return Ok(Some(facts));
@@ -1312,55 +1436,54 @@ async fn run_facts_from<B: SessionBackend>(
         .run
         .as_ref()
         .filter(|run| run.run_id == run_id);
-    // The latest run's start, when the session keeps it in memory, is the one the id index would
-    // find: a run id names one run start. Reading it from memory leaves the index unread.
-    let kept_start = latest.and_then(|_| source.kept_run_start(run_id));
-    let named = match kept_start {
-        Some(_) => Vec::new(),
-        None => source.find_id(IdKind::RunId, run_id).await?,
+    // Only a run that goes on or is paused is walked in stretches. An ended one is walked once and
+    // its facts are kept. One cut off with no end recorded is walked whole each time: the end its
+    // session's next open records is worked out below, and a completed one's final message needs
+    // the ids of the messages the run placed, which a kept walk leaves out.
+    let walks = walks
+        .filter(|_| {
+            latest.is_some_and(|run| run.finished.is_none() && (live || run.paused.is_some()))
+                && source.unrecorded().is_some()
+        })
+        .map(|(walks, addr)| (walks, key_at(addr)));
+    let generation = source.head().generation;
+    let next_seq = source.next_seq();
+    let kept = walks
+        .as_ref()
+        .and_then(|(walks, key)| walks.get(key, generation, next_seq));
+    let (mut walked, records) = match &kept {
+        Some((walked, through)) if through + 1 == next_seq => (RunWalk::clone(walked), Vec::new()),
+        Some((walked, through)) => (
+            RunWalk::clone(walked),
+            source.records_between(through + 1, u64::MAX, true).await?,
+        ),
+        None => (
+            RunWalk::new(run_id),
+            run_records(source, run_id, latest).await?,
+        ),
     };
-    let first = kept_start.or_else(|| {
-        named
-            .iter()
-            .find(|(_, record)| matches!(record, Record::RunStart(_)))
-            .map(|(seq, _)| *seq)
-    });
-    let records = match (first, latest) {
-        // No run started under this id: it may name a queued send that failed its admission.
-        (None, _) => {
-            source
-                .find_id(IdKind::SubmissionId, &format!("sub-{run_id}"))
-                .await?
-        }
-        // The walk reads ids, kinds and counts, so content released from memory stays out.
-        (Some(first), Some(_)) => source.records_between(first, u64::MAX, true).await?,
-        (Some(first), None) => {
-            let last = named
-                .iter()
-                .filter(|(_, record)| matches!(record, Record::RunEnd(_)))
-                .map(|(seq, _)| *seq)
-                .max()
-                .ok_or_else(|| {
-                    damaged(format!(
-                        "the run {run_id} has no end, yet a later run started"
-                    ))
-                })?;
-            source.records_between(first, last, true).await?
-        }
-    };
-    let mut walk = Walk::new(run_id, parts);
-    let mut wait = crate::store_awaits::RunWait::default();
+    #[cfg(test)]
+    walks::WALKED.set(walks::WALKED.get() + records.len());
     for (seq, record) in &records {
-        walk.record(*seq, record)?;
-        // An undelivered send's record ends a run that never started, so in a started run's
-        // records it speaks of another run and says nothing of this one's wait.
-        let other_run = first.is_some()
-            && matches!(record, Record::Retraction(retraction) if retraction.ended.is_some());
-        if !other_run {
-            wait.record(record).map_err(damaged)?;
+        walked.record(*seq, record, parts)?;
+    }
+    if let Some((walks, key)) = &walks {
+        if kept.is_none() || !records.is_empty() {
+            walked.keep(walks, key, generation, next_seq.saturating_sub(1));
         }
     }
-    let unfinished = latest.filter(|run| run.finished.is_none() && run.paused.is_none());
+    let RunWalk {
+        mut walk,
+        mut wait,
+        held,
+        started: _,
+        model_started,
+        applied_mid_run,
+    } = walked;
+    // A resumed run goes on before its next step clears the pause, for as long as the tool calls
+    // it still has to send take.
+    let going = live && source.operations().run_going;
+    let unfinished = latest.filter(|run| run.finished.is_none() && (run.paused.is_none() || going));
     let mut predicted = false;
     if let Some(run) = unfinished.filter(|_| !live) {
         if let Some(end) = match source.full() {
@@ -1387,7 +1510,7 @@ async fn run_facts_from<B: SessionBackend>(
         state.error = None;
     }
     if matches!(state.state, RunIndexState::Active | RunIndexState::Paused) {
-        state.held_calls = held::calls(latest, &records);
+        state.held_calls = held.waiting(latest);
     }
     let final_message =
         if state.state == RunIndexState::Completed && (!status_only || rest.wake_directive) {
@@ -1410,25 +1533,71 @@ async fn run_facts_from<B: SessionBackend>(
     let facts = RunFacts {
         wait,
         state,
-        model_started: records.iter().any(|(_, record)| {
-            matches!(record,
-                Record::StepStart(start) if start.run_id == run_id
-            )
-        }),
+        model_started,
         open_tools: latest.is_some_and(|run| run.open_batch.is_some()),
         admission_error_detail: rest.admission_error_detail,
         interrupt_reason: rest.interrupt_reason,
         wake_directive: rest.wake_directive,
+        applied_mid_run,
         final_message,
     };
     // A final message that couldn't be read is read again next time rather than kept refused.
     let complete = !matches!(facts.final_message, Some(Err(_)));
     if let (Some((cache, _)), Some(key)) = (settled, key) {
         if facts.settled() && !predicted && complete {
+            if latest.is_some() {
+                cache.walks.forget(&key.0);
+            }
             cache.put_for(key, facts.clone(), status_at, clean_imports);
         }
     }
     Ok(Some(facts))
+}
+
+/// The records of the run `run_id`, from its start on: through its end, or through the session's
+/// last record when it is the session's `latest` run. For an id no run started under, the records
+/// of the queued send it may name, which may have failed its admission.
+async fn run_records<B: SessionBackend>(
+    source: &StatusSource<'_, B>,
+    run_id: &str,
+    latest: Option<&Run>,
+) -> Result<Vec<(u64, Record)>, StatusError> {
+    // The latest run's start, when the session keeps it in memory, is the one the id index would
+    // find: a run id names one run start. Reading it from memory leaves the index unread.
+    let kept_start = latest.and_then(|_| source.kept_run_start(run_id));
+    let named = match kept_start {
+        Some(_) => Vec::new(),
+        None => source.find_id(IdKind::RunId, run_id).await?,
+    };
+    let first = kept_start.or_else(|| {
+        named
+            .iter()
+            .find(|(_, record)| matches!(record, Record::RunStart(_)))
+            .map(|(seq, _)| *seq)
+    });
+    Ok(match (first, latest) {
+        // No run started under this id: it may name a queued send that failed its admission.
+        (None, _) => {
+            source
+                .find_id(IdKind::SubmissionId, &format!("sub-{run_id}"))
+                .await?
+        }
+        // The walk reads ids, kinds and counts, so content released from memory stays out.
+        (Some(first), Some(_)) => source.records_between(first, u64::MAX, true).await?,
+        (Some(first), None) => {
+            let last = named
+                .iter()
+                .filter(|(_, record)| matches!(record, Record::RunEnd(_)))
+                .map(|(seq, _)| *seq)
+                .max()
+                .ok_or_else(|| {
+                    damaged(format!(
+                        "the run {run_id} has no end, yet a later run started"
+                    ))
+                })?;
+            source.records_between(first, last, true).await?
+        }
+    })
 }
 
 /// How the session's next open ends its unfinished latest run `run`, when the fold alone decides
@@ -1440,7 +1609,7 @@ async fn run_facts_from<B: SessionBackend>(
 fn predicted_end<B: SessionBackend>(
     session: &Session<B>,
     run: &Run,
-    walk: &mut Walk<'_>,
+    walk: &mut Walk,
 ) -> Result<Option<End>, StatusError> {
     use crate::executor::StoreRunMode;
     use broca_core::seal::SealCause;
@@ -1504,11 +1673,7 @@ fn predicted_end<B: SessionBackend>(
 /// Folds into `walk` the outcomes a crash resume records for the run's open batch, sending
 /// nothing: a call sent with no result recorded has an unknown outcome, and every other unanswered
 /// call didn't run. `false` when the run has no open batch.
-fn close_open_batch<B: SessionBackend>(
-    session: &Session<B>,
-    run: &Run,
-    walk: &mut Walk<'_>,
-) -> bool {
+fn close_open_batch<B: SessionBackend>(session: &Session<B>, run: &Run, walk: &mut Walk) -> bool {
     let Some(batch) = run.open_batch.as_ref() else {
         return false;
     };
@@ -1892,6 +2057,7 @@ impl Reader<'_> {
             run_id,
             self.live,
             self.settled,
+            self.settled.map(|(settled, addr)| (&settled.walks, addr)),
             status_only,
         )
         .await?;
@@ -2625,6 +2791,10 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
 
     /// The run the steer at `seq` joined: the run whose start precedes it.
     async fn joined_run(&self, seq: u64) -> Result<Option<RunId>, StatusError> {
+        if let Some(session) = self.source.unrecorded() {
+            let start = session.run_start_before(seq).await?;
+            return Ok(start.map(|(_, start)| RunId(start.run_id)));
+        }
         let mut last = seq;
         while last > 1 {
             let first = last.saturating_sub(STEP_SPAN).max(1);
@@ -3146,3 +3316,5 @@ mod held;
 mod cap_tests;
 #[cfg(test)]
 mod liveness_tests;
+#[cfg(test)]
+mod walk_tests;

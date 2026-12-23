@@ -56,6 +56,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         request: &crate::store_reads::StoreReadRequest,
     ) -> crate::store_reads::StoreReadOutcome {
+        if !request.is_authorization() {
+            if let Some(refused) = crate::store_reads::refuse_poisoned_writer(&mut self.session) {
+                return refused;
+            }
+        }
         let addr = broca_core::session_addr(&self.key);
         let live_step = self
             .run
@@ -171,7 +176,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some(store) = registry.store_runtime() else {
             return;
         };
-        if self.session.unsynced() {
+        if self.session.poisoned() || self.session.unsynced() {
             store.heads().count_not_kept("unsynced");
             return;
         }

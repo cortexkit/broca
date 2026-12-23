@@ -3819,7 +3819,7 @@
           ],
           "model": "meta/muse-wonder-full-1.0",
           "review_by_ms": 1798761600000,
-          "source_ref": "Display name confirmed 2026-10-26 at https://research.meta.ai/blog/muse-wonder: 'Muse Wonder Full'. Probes with the operator's Meta coding-plan login (vault credential oauth:meta) on 2026-10-13: GET https://api.meta.ai/v1/models at 16:42:35Z returned 200 with muse-wonder-full-1.0 among 12 ids; POST https://api.meta.ai/v1/responses with muse-wonder-full at 16:42:35Z returned 404 'The requested model was not found.'; POST with muse-wonder-full-1.0 at 16:42:45Z returned 200. Lab record meta/muse-wonder-full in https://models.dev/models.json read 2026-10-13: Muse Wonder Full, released 2026-10-12; https://research.meta.ai/blog/muse-wonder and https://research.meta.ai/static/muse-wonder-model-card. No cost published. Output limit 131072: the operator's statement on 2026-11-02 that Wonder Full's output limit is 128K, matching models.dev's 131072 for muse-wonder-1.0. Meta publishes no output limit for either Muse Wonder model: re-read 2026-11-02 at https://dev.meta.ai/models/muse-wonder, https://dev.meta.ai/docs/pricing-rate-limits and the 13-page model card, which give only 'Context Length 1M tokens at inference'; https://dev.meta.ai/docs/api-reference/responses/schemas says max_output_tokens counts 'both visible output and reasoning tokens' and 'values above the model's configured maximum ... return a 400 error'. Reasoning effort levels low, medium, high and xhigh: the operator's statement on 2026-10-16; the Muse Wonder blog shows Wonder Full at several reasoning efforts but does not name them, and the lab record carries no reasoning options."
+          "source_ref": "Display name confirmed 2026-10-26 at https://research.meta.ai/blog/muse-wonder: 'Muse Wonder Full'. Probes with a Meta coding-plan login on 2026-10-13: GET https://api.meta.ai/v1/models at 16:42:35Z returned 200 with muse-wonder-full-1.0 among 12 ids; POST https://api.meta.ai/v1/responses with muse-wonder-full at 16:42:35Z returned 404 'The requested model was not found.'; POST with muse-wonder-full-1.0 at 16:42:45Z returned 200. Lab record meta/muse-wonder-full in https://models.dev/models.json read 2026-10-13: Muse Wonder Full, released 2026-10-12; https://research.meta.ai/blog/muse-wonder and https://research.meta.ai/static/muse-wonder-model-card. No cost published. Output limit 131072: the maintainer's statement on 2026-11-02 that Wonder Full's output limit is 128K, matching models.dev's 131072 for muse-wonder-1.0. Meta publishes no output limit for either Muse Wonder model: re-read 2026-11-02 at https://dev.meta.ai/models/muse-wonder, https://dev.meta.ai/docs/pricing-rate-limits and the 13-page model card, which give only 'Context Length 1M tokens at inference'; https://dev.meta.ai/docs/api-reference/responses/schemas says max_output_tokens counts 'both visible output and reasoning tokens' and 'values above the model's configured maximum ... return a 400 error'. Reasoning effort levels low, medium, high and xhigh: the maintainer's statement on 2026-10-16; the Muse Wonder blog shows Wonder Full at several reasoning efforts but does not name them, and the lab record carries no reasoning options."
         }
       ],
       "models": {
@@ -7292,7 +7292,7 @@
           ],
           "model": "meta/muse-wonder-full-1.0",
           "review_by_ms": 1798761600000,
-          "source_ref": "Display name confirmed 2026-10-26 at https://research.meta.ai/blog/muse-wonder: 'Muse Wonder Full'. Probes with the operator's Meta coding-plan login (vault credential oauth:meta) on 2026-10-13: GET https://api.meta.ai/v1/models at 16:42:35Z returned 200 with muse-wonder-full-1.0 among 12 ids; POST https://api.meta.ai/v1/responses with muse-wonder-full at 16:42:35Z returned 404 'The requested model was not found.'; POST with muse-wonder-full-1.0 at 16:42:45Z returned 200. Lab record meta/muse-wonder-full in https://models.dev/models.json read 2026-10-13: Muse Wonder Full, released 2026-10-12; https://research.meta.ai/blog/muse-wonder and https://research.meta.ai/static/muse-wonder-model-card. No cost published. Output limit 131072: the operator's statement on 2026-11-02 that Wonder Full's output limit is 128K, matching models.dev's 131072 for muse-wonder-1.0. Meta publishes no output limit for either Muse Wonder model: re-read 2026-11-02 at https://dev.meta.ai/models/muse-wonder, https://dev.meta.ai/docs/pricing-rate-limits and the 13-page model card, which give only 'Context Length 1M tokens at inference'; https://dev.meta.ai/docs/api-reference/responses/schemas says max_output_tokens counts 'both visible output and reasoning tokens' and 'values above the model's configured maximum ... return a 400 error'. Reasoning effort levels low, medium, high and xhigh: the operator's statement on 2026-10-16; the Muse Wonder blog shows Wonder Full at several reasoning efforts but does not name them, and the lab record carries no reasoning options."
+          "source_ref": "Display name confirmed 2026-10-26 at https://research.meta.ai/blog/muse-wonder: 'Muse Wonder Full'. Probes with a Meta coding-plan login on 2026-10-13: GET https://api.meta.ai/v1/models at 16:42:35Z returned 200 with muse-wonder-full-1.0 among 12 ids; POST https://api.meta.ai/v1/responses with muse-wonder-full at 16:42:35Z returned 404 'The requested model was not found.'; POST with muse-wonder-full-1.0 at 16:42:45Z returned 200. Lab record meta/muse-wonder-full in https://models.dev/models.json read 2026-10-13: Muse Wonder Full, released 2026-10-12; https://research.meta.ai/blog/muse-wonder and https://research.meta.ai/static/muse-wonder-model-card. No cost published. Output limit 131072: the maintainer's statement on 2026-11-02 that Wonder Full's output limit is 128K, matching models.dev's 131072 for muse-wonder-1.0. Meta publishes no output limit for either Muse Wonder model: re-read 2026-11-02 at https://dev.meta.ai/models/muse-wonder, https://dev.meta.ai/docs/pricing-rate-limits and the 13-page model card, which give only 'Context Length 1M tokens at inference'; https://dev.meta.ai/docs/api-reference/responses/schemas says max_output_tokens counts 'both visible output and reasoning tokens' and 'values above the model's configured maximum ... return a 400 error'. Reasoning effort levels low, medium, high and xhigh: the maintainer's statement on 2026-10-16; the Muse Wonder blog shows Wonder Full at several reasoning efforts but does not name them, and the lab record carries no reasoning options."
         }
       ],
       "models": {
@@ -7329,7 +7329,7 @@
         "kind": "quota_proxy",
         "provider_id": "meta",
         "review_by_ms": 1797033600000,
-        "source_ref": "Probes with the operator's Meta coding-plan login (vault credential oauth:meta) on 2026-10-13: GET https://api.meta.ai/v1/models at 16:42:35Z returned 200 with 12 ids including muse-wonder-full-1.0; POST https://api.meta.ai/v1/responses with muse-wonder-full-1.0 at 16:42:45Z returned 200. Protocol: https://github.com/cortexkit/broca/blob/d75a77db7249d4eb094ba667d1fa0d649e2e1682/crates/broca-catalog/src/family.rs#L9-L17 credential_persona_route selects OpenAiResponses at https://api.meta.ai/v1 for meta/oauth. https://dev.meta.ai/docs/api-reference states 'Meta Model API is an HTTP API served at https://api.meta.ai/v1 and authenticated with a bearer token' and 'POST /v1/responses and related endpoints ... OpenAI-compatible'; https://dev.meta.ai/docs/protocols/responses says 'Call POST /v1/responses with a model and input.' The docs establish the protocol, not subscription credential eligibility; the pinned client policy and successful probe establish this plane."
+        "source_ref": "Probes with a Meta coding-plan login on 2026-10-13: GET https://api.meta.ai/v1/models at 16:42:35Z returned 200 with 12 ids including muse-wonder-full-1.0; POST https://api.meta.ai/v1/responses with muse-wonder-full-1.0 at 16:42:45Z returned 200. Protocol: https://github.com/cortexkit/broca/blob/d75a77db7249d4eb094ba667d1fa0d649e2e1682/crates/broca-catalog/src/family.rs#L9-L17 credential_persona_route selects OpenAiResponses at https://api.meta.ai/v1 for meta/oauth. https://dev.meta.ai/docs/api-reference states 'Meta Model API is an HTTP API served at https://api.meta.ai/v1 and authenticated with a bearer token' and 'POST /v1/responses and related endpoints ... OpenAI-compatible'; https://dev.meta.ai/docs/protocols/responses says 'Call POST /v1/responses with a model and input.' The docs establish the protocol, not subscription credential eligibility; the pinned client policy and successful probe establish this plane."
       },
       "quality_scores": {
         "graded_at_ms": 1794404263242,
@@ -11494,7 +11494,7 @@
         ],
         "model": "meta/muse-wonder-full-1.0",
         "review_by_ms": 1798761600000,
-        "source_ref": "Display name confirmed 2026-10-26 at https://research.meta.ai/blog/muse-wonder: 'Muse Wonder Full'. Probes with the operator's Meta coding-plan login (vault credential oauth:meta) on 2026-10-13: GET https://api.meta.ai/v1/models at 16:42:35Z returned 200 with muse-wonder-full-1.0 among 12 ids; POST https://api.meta.ai/v1/responses with muse-wonder-full at 16:42:35Z returned 404 'The requested model was not found.'; POST with muse-wonder-full-1.0 at 16:42:45Z returned 200. Lab record meta/muse-wonder-full in https://models.dev/models.json read 2026-10-13: Muse Wonder Full, released 2026-10-12; https://research.meta.ai/blog/muse-wonder and https://research.meta.ai/static/muse-wonder-model-card. No cost published. Output limit 131072: the operator's statement on 2026-11-02 that Wonder Full's output limit is 128K, matching models.dev's 131072 for muse-wonder-1.0. Meta publishes no output limit for either Muse Wonder model: re-read 2026-11-02 at https://dev.meta.ai/models/muse-wonder, https://dev.meta.ai/docs/pricing-rate-limits and the 13-page model card, which give only 'Context Length 1M tokens at inference'; https://dev.meta.ai/docs/api-reference/responses/schemas says max_output_tokens counts 'both visible output and reasoning tokens' and 'values above the model's configured maximum ... return a 400 error'. Reasoning effort levels low, medium, high and xhigh: the operator's statement on 2026-10-16; the Muse Wonder blog shows Wonder Full at several reasoning efforts but does not name them, and the lab record carries no reasoning options."
+        "source_ref": "Display name confirmed 2026-10-26 at https://research.meta.ai/blog/muse-wonder: 'Muse Wonder Full'. Probes with a Meta coding-plan login on 2026-10-13: GET https://api.meta.ai/v1/models at 16:42:35Z returned 200 with muse-wonder-full-1.0 among 12 ids; POST https://api.meta.ai/v1/responses with muse-wonder-full at 16:42:35Z returned 404 'The requested model was not found.'; POST with muse-wonder-full-1.0 at 16:42:45Z returned 200. Lab record meta/muse-wonder-full in https://models.dev/models.json read 2026-10-13: Muse Wonder Full, released 2026-10-12; https://research.meta.ai/blog/muse-wonder and https://research.meta.ai/static/muse-wonder-model-card. No cost published. Output limit 131072: the maintainer's statement on 2026-11-02 that Wonder Full's output limit is 128K, matching models.dev's 131072 for muse-wonder-1.0. Meta publishes no output limit for either Muse Wonder model: re-read 2026-11-02 at https://dev.meta.ai/models/muse-wonder, https://dev.meta.ai/docs/pricing-rate-limits and the 13-page model card, which give only 'Context Length 1M tokens at inference'; https://dev.meta.ai/docs/api-reference/responses/schemas says max_output_tokens counts 'both visible output and reasoning tokens' and 'values above the model's configured maximum ... return a 400 error'. Reasoning effort levels low, medium, high and xhigh: the maintainer's statement on 2026-10-16; the Muse Wonder blog shows Wonder Full at several reasoning efforts but does not name them, and the lab record carries no reasoning options."
       },
       "eras": [],
       "fact_key": "limit.context",
@@ -15620,7 +15620,7 @@
           },
           "provider_id": "openai",
           "quota_value": {
-            "refusal_reason": "No Plus account is measured.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -15670,7 +15670,7 @@
           },
           "provider_id": "openai",
           "quota_value": {
-            "refusal_reason": "Pro 100 is unmeasured: the one account possibly on it is not configured in astrocyte and its tier is unconfirmed.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -15711,8 +15711,8 @@
           "provider_id": "openai",
           "quota_value": {
             "as_of_ms": 1795996800000,
-            "basis": "List-price value of in-scope tokens divided by (weekly-window quota points used x fee per point), fee per point = monthly price x 7/30 / 100. One Pro 200 account, Codex weekly ('primary') window, pool scope all. Newest daily row per day, each covering the trailing 7 days. The routing-eligible days 2026-11-27, 11-29 and 11-30 (partial) read 33.5, 30.4 and 30.1. Excluded: 11-25 and 11-26 (source backlog) and 11-28 (too few clean hours). The value rose from about 22x a week earlier, so the review date is short.",
-            "established_by": "astrocyte daily multiplier rows, routing-eligible days",
+            "basis": "List-price value of the tokens used, divided by the fee share of the weekly allowance they consumed (monthly price x 7/30). Measured by CortexKit's spending tracker over trailing 7-day periods, leaving out days when the allowance ran out or the estimate was unstable. The value depends on the mix of models.",
+            "established_by": "CortexKit spending tracker",
             "high": {
               "exponent": 1,
               "units": 335
@@ -15722,7 +15722,7 @@
               "units": 301
             },
             "review_by_ms": 1796601600000,
-            "source_ref": "astrocyte spend.multiplier.report, routing-eligible daily rows, read 2026-11-30",
+            "source_ref": "CortexKit spending tracker, plan value report",
             "state": "measured",
             "token_mix": "Agentic coding through Codex; the mix was not restated in this read."
           },
@@ -15762,7 +15762,7 @@
           },
           "provider_id": "openai",
           "quota_value": {
-            "refusal_reason": "No Pro 500 account is measured.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -15956,7 +15956,7 @@
           },
           "provider_id": "openai",
           "quota_value": {
-            "refusal_reason": "No Plus account is measured.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -16006,7 +16006,7 @@
           },
           "provider_id": "openai",
           "quota_value": {
-            "refusal_reason": "Pro 100 is unmeasured: the one account possibly on it is not configured in astrocyte and its tier is unconfirmed.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -16047,8 +16047,8 @@
           "provider_id": "openai",
           "quota_value": {
             "as_of_ms": 1795996800000,
-            "basis": "List-price value of in-scope tokens divided by (weekly-window quota points used x fee per point), fee per point = monthly price x 7/30 / 100. One Pro 200 account, Codex weekly ('primary') window, pool scope all. Newest daily row per day, each covering the trailing 7 days. The routing-eligible days 2026-11-27, 11-29 and 11-30 (partial) read 33.5, 30.4 and 30.1. Excluded: 11-25 and 11-26 (source backlog) and 11-28 (too few clean hours). The value rose from about 22x a week earlier, so the review date is short.",
-            "established_by": "astrocyte daily multiplier rows, routing-eligible days",
+            "basis": "List-price value of the tokens used, divided by the fee share of the weekly allowance they consumed (monthly price x 7/30). Measured by CortexKit's spending tracker over trailing 7-day periods, leaving out days when the allowance ran out or the estimate was unstable. The value depends on the mix of models.",
+            "established_by": "CortexKit spending tracker",
             "high": {
               "exponent": 1,
               "units": 335
@@ -16058,7 +16058,7 @@
               "units": 301
             },
             "review_by_ms": 1796601600000,
-            "source_ref": "astrocyte spend.multiplier.report, routing-eligible daily rows, read 2026-11-30",
+            "source_ref": "CortexKit spending tracker, plan value report",
             "state": "measured",
             "token_mix": "Agentic coding through Codex; the mix was not restated in this read."
           },
@@ -16098,7 +16098,7 @@
           },
           "provider_id": "openai",
           "quota_value": {
-            "refusal_reason": "No Pro 500 account is measured.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -16164,7 +16164,7 @@
           },
           "provider_id": "openai",
           "quota_value": {
-            "refusal_reason": "No Plus account is measured.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -16214,7 +16214,7 @@
           },
           "provider_id": "openai",
           "quota_value": {
-            "refusal_reason": "Pro 100 is unmeasured: the one account possibly on it is not configured in astrocyte and its tier is unconfirmed.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -16255,8 +16255,8 @@
           "provider_id": "openai",
           "quota_value": {
             "as_of_ms": 1795996800000,
-            "basis": "List-price value of in-scope tokens divided by (weekly-window quota points used x fee per point), fee per point = monthly price x 7/30 / 100. One Pro 200 account, Codex weekly ('primary') window, pool scope all. Newest daily row per day, each covering the trailing 7 days. The routing-eligible days 2026-11-27, 11-29 and 11-30 (partial) read 33.5, 30.4 and 30.1. Excluded: 11-25 and 11-26 (source backlog) and 11-28 (too few clean hours). The value rose from about 22x a week earlier, so the review date is short.",
-            "established_by": "astrocyte daily multiplier rows, routing-eligible days",
+            "basis": "List-price value of the tokens used, divided by the fee share of the weekly allowance they consumed (monthly price x 7/30). Measured by CortexKit's spending tracker over trailing 7-day periods, leaving out days when the allowance ran out or the estimate was unstable. The value depends on the mix of models.",
+            "established_by": "CortexKit spending tracker",
             "high": {
               "exponent": 1,
               "units": 335
@@ -16266,7 +16266,7 @@
               "units": 301
             },
             "review_by_ms": 1796601600000,
-            "source_ref": "astrocyte spend.multiplier.report, routing-eligible daily rows, read 2026-11-30",
+            "source_ref": "CortexKit spending tracker, plan value report",
             "state": "measured",
             "token_mix": "Agentic coding through Codex; the mix was not restated in this read."
           },
@@ -16306,7 +16306,7 @@
           },
           "provider_id": "openai",
           "quota_value": {
-            "refusal_reason": "No Pro 500 account is measured.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -16497,7 +16497,7 @@
           },
           "provider_id": "anthropic",
           "quota_value": {
-            "refusal_reason": "Not measurable since 2026-10-27. Most Claude calls are recorded without their account, so a call can be valued only in hours when every pooled account's quota counter is unsaturated, and no day since then has passed that check. The earlier 57.4-60.8x reading came from a method that also counted saturated hours and could read up to 2x low, so it is withdrawn rather than kept.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1796774400000,
             "state": "not_established"
           },
@@ -16517,7 +16517,7 @@
           },
           "provider_id": "anthropic",
           "quota_value": {
-            "refusal_reason": "No Max 5x account is held, so astrocyte has measured none; the operator can state a figure.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -16537,7 +16537,7 @@
           },
           "provider_id": "anthropic",
           "quota_value": {
-            "refusal_reason": "No Pro account is measured.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -16557,7 +16557,7 @@
           },
           "provider_id": "google",
           "quota_value": {
-            "refusal_reason": "No AI Ultra 5x account is measured yet; astrocyte has no Antigravity multiplier readings. The operator can state a figure.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1798070400000,
             "state": "not_established"
           },
@@ -16577,7 +16577,7 @@
           },
           "provider_id": "kimi-code-plan-global",
           "quota_value": {
-            "refusal_reason": "No Kimi Code account is measured yet; astrocyte has no Kimi readings. The operator can state a figure.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1798329600000,
             "state": "not_established"
           },
@@ -16613,7 +16613,7 @@
           },
           "provider_id": "meta",
           "quota_value": {
-            "refusal_reason": "No Muse Code account is measured yet; the operator's login is new and astrocyte has no Meta readings. The operator can state a figure.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797033600000,
             "state": "not_established"
           },
@@ -16633,7 +16633,7 @@
           },
           "provider_id": "ollama-cloud",
           "quota_value": {
-            "refusal_reason": "A free plan has no fee to value usage against, and no Ollama Cloud account is measured. The operator can state a figure.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1799798400000,
             "state": "not_established"
           },
@@ -16653,7 +16653,7 @@
           },
           "provider_id": "openai",
           "quota_value": {
-            "refusal_reason": "No Plus account is measured.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -16703,7 +16703,7 @@
           },
           "provider_id": "openai",
           "quota_value": {
-            "refusal_reason": "Pro 100 is unmeasured: the one account possibly on it is not configured in astrocyte and its tier is unconfirmed.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -16744,8 +16744,8 @@
           "provider_id": "openai",
           "quota_value": {
             "as_of_ms": 1795996800000,
-            "basis": "List-price value of in-scope tokens divided by (weekly-window quota points used x fee per point), fee per point = monthly price x 7/30 / 100. One Pro 200 account, Codex weekly ('primary') window, pool scope all. Newest daily row per day, each covering the trailing 7 days. The routing-eligible days 2026-11-27, 11-29 and 11-30 (partial) read 33.5, 30.4 and 30.1. Excluded: 11-25 and 11-26 (source backlog) and 11-28 (too few clean hours). The value rose from about 22x a week earlier, so the review date is short.",
-            "established_by": "astrocyte daily multiplier rows, routing-eligible days",
+            "basis": "List-price value of the tokens used, divided by the fee share of the weekly allowance they consumed (monthly price x 7/30). Measured by CortexKit's spending tracker over trailing 7-day periods, leaving out days when the allowance ran out or the estimate was unstable. The value depends on the mix of models.",
+            "established_by": "CortexKit spending tracker",
             "high": {
               "exponent": 1,
               "units": 335
@@ -16755,7 +16755,7 @@
               "units": 301
             },
             "review_by_ms": 1796601600000,
-            "source_ref": "astrocyte spend.multiplier.report, routing-eligible daily rows, read 2026-11-30",
+            "source_ref": "CortexKit spending tracker, plan value report",
             "state": "measured",
             "token_mix": "Agentic coding through Codex; the mix was not restated in this read."
           },
@@ -16795,7 +16795,7 @@
           },
           "provider_id": "openai",
           "quota_value": {
-            "refusal_reason": "No Pro 500 account is measured.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797552000000,
             "state": "not_established"
           },
@@ -16846,7 +16846,7 @@
           },
           "provider_id": "opencode-go",
           "quota_value": {
-            "refusal_reason": "No OpenCode Go account is measured yet; astrocyte has no Go readings. The operator can state a figure.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1797811200000,
             "state": "not_established"
           },
@@ -16866,7 +16866,7 @@
           },
           "provider_id": "xai",
           "quota_value": {
-            "refusal_reason": "No xAI subscription account is measured yet; astrocyte has no Grok readings. The operator can state a figure.",
+            "refusal_reason": "Not measured yet.",
             "review_by_ms": 1800662400000,
             "state": "not_established"
           },

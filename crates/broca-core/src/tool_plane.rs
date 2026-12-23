@@ -129,6 +129,11 @@ pub trait ProviderHeldLifecycle: Send + Sync {
     /// acked); before this point a crash could still lose it.
     async fn terminal_synced(&self, _ctx: &BatchCtx, _tool_call_id: &ToolCallId) {}
 
+    /// The session `bind` waits for the calls whose keys are in `waiting` and for no others: a
+    /// late result deposited for any other call answers one that already has a durable terminal,
+    /// so no batch will take it. Forget it and tell whoever handed it over to stop waiting.
+    fn settle_ended_calls(&self, _bind: &BindIdentity, _waiting: &[&str]) {}
+
     /// The batch has synced the terminal of a call its provider, `carrier`, handed back for the
     /// person's steer ([`DispatchResult::Yielded`]). The provider still owes the call's own
     /// terminal, which arrives on its late-results feed and becomes a notice, so that feed must
@@ -763,11 +768,14 @@ pub struct CompatibleTool {
 pub trait ToolPlane: Send + Sync {
     /// Read only transport declarations for a fresh run. Legacy storage and resumed runs do
     /// not call this hook; adapters without discovery retain the plan's frozen declarations.
+    /// `asked_by` is the module waiting for this run to start: it sent the run's message and is
+    /// answered once the start is durable, so an adapter must not wait for it in turn.
     async fn run_transport(
         &self,
         _bind: &BindIdentity,
         _scope: Option<&broca_protocol::SessionScope>,
         _manifest: &broca_records::record::PlanManifest,
+        _asked_by: Option<&str>,
     ) -> std::collections::BTreeMap<String, broca_records::record::FrozenProviderDeclarations> {
         Default::default()
     }
@@ -775,7 +783,7 @@ pub trait ToolPlane: Send + Sync {
     /// The current definitions of `manifest`'s versioned tools that a fresh run at a prefix
     /// rebuild takes (llm-runner `tool_versions`): each tool whose provider now serves the same
     /// major as its frozen pin, under a different description, input schema or schema digest.
-    /// Read from what [`Self::run_transport`] just read for the same run (the same `bind`,
+    /// Read from what [`Self::run_transport`] just gave the same run (the same `bind`,
     /// `scope` and `manifest`), so it asks no provider again and never takes what another
     /// session's read returned. A tool whose provider could not be read, or that changed
     /// major, is not listed and keeps its frozen definition. Adapters without discovery list

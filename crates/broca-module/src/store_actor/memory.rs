@@ -54,6 +54,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             id_index: session.id_index as u64,
             sealed_entries: session.sealed_entries as u64,
             compaction_entries: compaction_entries as u64,
+            kept_window: self.compaction_session.window.bytes() as u64,
             media_fold: media_fold as u64,
             request_in_flight: request_in_flight as u64,
             rest: rest as u64,

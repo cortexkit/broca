@@ -142,6 +142,21 @@ impl Error {
     }
 }
 
+/// Whether a model tool's refusal decided nothing about the call: routing gave no answer, or
+/// broca couldn't read or write its own state. While nothing has been sent, recording such a
+/// refusal would answer the call key with it for good, and end a call the person approved.
+fn undecided(error: &Error) -> bool {
+    match error {
+        Error::Routing(refusal) => refusal.code == errors::ROUTING_UNAVAILABLE,
+        Error::Classifier(refusal) => {
+            refusal.detail.class == cortexkit_role_classifier::errors::ErrorClass::Transient
+        }
+        Error::Runner(_) => false,
+        Error::ToolRefusal(body) => serde_json::from_slice::<Value>(body)
+            .is_ok_and(|body| body["detail"]["class"] == "transient"),
+    }
+}
+
 fn unavailable(message: impl Into<String>) -> Error {
     Error::Routing(Box::new(RoutingRefusal::unavailable(message)))
 }
@@ -1728,9 +1743,12 @@ async fn run_on(
                     if choice.is_some() || journal.selected.is_some() {
                         return Err(Refusal::batch_in_progress(super::BATCH_IN_PROGRESS_RETRY_AFTER_MS).into());
                     }
-                    journal.tool_refusal = Some(refused.clone());
-                    save(service, &request.batch_id, &journal).await?;
-                    return Err(Error::ToolRefusal(refused));
+                    let error = Error::ToolRefusal(refused.clone());
+                    if !undecided(&error) {
+                        journal.tool_refusal = Some(refused);
+                        save(service, &request.batch_id, &journal).await?;
+                    }
+                    return Err(error);
                 }
                 ToolRoute::Chosen(selected) => {
                     if let Some(recorded) = choice.as_ref().or(journal.selected.as_ref()) {
@@ -1815,12 +1833,15 @@ async fn run_on(
             return match answer {
                 Ok(reply) => Ok(Some(reply)),
                 Err(error) => {
-                    let spend = if journal.runs.iter().any(|run| run.dispatched > 0) {
+                    let sent = journal.runs.iter().any(|run| run.dispatched > 0);
+                    if !sent && undecided(&error) {
+                        return Err(Error::ToolRefusal(error.tool_bytes(Spend::Nothing)));
+                    }
+                    let refused = error.tool_bytes(if sent {
                         Spend::Unknown
                     } else {
                         Spend::Nothing
-                    };
-                    let refused = error.tool_bytes(spend);
+                    });
                     journal.tool_refusal = Some(refused.clone());
                     save(service, &request.batch_id, &journal).await?;
                     Err(Error::ToolRefusal(refused))

@@ -25,6 +25,12 @@ fn bootstrap_path(name: &str) -> PathBuf {
     root.join("system-one.db")
 }
 
+#[test]
+fn the_system_one_schema_matches_its_number() {
+    let store = SystemOneStore::open(bootstrap_path("system-one-schema-digest")).unwrap();
+    crate::schema_digest::assert_recorded(&store.lock(), "system-one.db", SCHEMA_DIGEST);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn system_one_sqlite_writer_uses_full_flush() {

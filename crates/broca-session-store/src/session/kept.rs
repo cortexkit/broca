@@ -14,9 +14,10 @@
 //! grows.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::backend::SessionBackend;
-use crate::record::{Record, Stream};
+use crate::record::{Pause, Record, Stream};
 
 use super::{Session, SessionError};
 
@@ -47,6 +48,11 @@ pub(crate) struct KeptRecords {
     whole: bool,
     /// The seq and run id of the latest run start, when it is in `records`.
     latest_start: Option<(u64, String)>,
+    /// The newest pause written since the latest run start, with its seq. It is known for every
+    /// pause this session loaded or appended, whether or not `records` holds it, and stays known
+    /// across a seal. Unset when there is none, or when a seal before the session was opened put
+    /// it into sealed history: [`Session::newest_pause`] then finds it there once and sets it.
+    newest_pause: OnceLock<(u64, Arc<Pause>)>,
     /// Whether a new run start drops the records before it, as a writer's copy does to stay
     /// bounded by one run. A view keeps everything it read.
     per_run: bool,
@@ -70,6 +76,7 @@ impl KeptRecords {
             records: Vec::new(),
             whole,
             latest_start: None,
+            newest_pause: OnceLock::new(),
             per_run: true,
             checkpoint: None,
             released: Vec::new(),
@@ -86,6 +93,7 @@ impl KeptRecords {
             records: Vec::new(),
             whole: true,
             latest_start: None,
+            newest_pause: OnceLock::new(),
             per_run,
             checkpoint: None,
             released: Vec::new(),
@@ -102,6 +110,7 @@ impl KeptRecords {
         record: Record,
         mut dropped: impl FnMut(u64, Record),
     ) -> Option<Record> {
+        self.note_pause(seq, &record);
         if !self.per_run {
             if let Record::RunStart(start) = &record {
                 self.latest_start = Some((seq, start.run_id.clone()));
@@ -146,6 +155,7 @@ impl KeptRecords {
     /// before, which the caller may take over.
     pub(crate) fn note(&mut self, seq: u64, record: &Record) -> Vec<(u64, Record)> {
         let mut dropped = Vec::new();
+        self.note_pause(seq, record);
         if let Record::RunStart(start) = record {
             if self.per_run {
                 // The records before the new run belong to runs a caller reads from storage.
@@ -159,6 +169,27 @@ impl KeptRecords {
         }
         self.push(seq, record.clone());
         dropped
+    }
+
+    /// Follows the latest run's newest pause through one loaded or appended record.
+    fn note_pause(&mut self, seq: u64, record: &Record) {
+        match record {
+            Record::RunStart(_) => self.newest_pause = OnceLock::new(),
+            Record::Pause(pause) => {
+                self.newest_pause = OnceLock::from((seq, Arc::new(pause.clone())));
+            }
+            _ => {}
+        }
+    }
+
+    /// The records kept of the log a seal has just written, whose next record takes seq
+    /// `next_seq`: none, since those up to there were copied or carried, not appended. A seal
+    /// starts no run and writes no pause, so the newest pause is still the one known before it.
+    pub(crate) fn after_seal(&mut self, next_seq: u64) -> Self {
+        Self {
+            newest_pause: std::mem::take(&mut self.newest_pause),
+            ..Self::from_next(next_seq, false)
+        }
     }
 
     /// Keeps the appended `record` at `seq`. A full buffer grows by a quarter of its length, not
@@ -350,8 +381,9 @@ impl<B: SessionBackend> Session<B> {
     /// them sent the whole read to a load of the whole session: a lookup of an id in the sealed
     /// id index that names only a few records (see `Session::sealed_found`), one record read back
     /// from the open log (`Session::open_record`), a message id's ordinal from sealed facts
-    /// (`Session::facts_ordinal`), one sealed message (`Session::message`) and a page of a few
-    /// sealed messages (`Session::unjoined_entries`).
+    /// (`Session::facts_ordinal`), one sealed message (`Session::message`), a page of a few
+    /// sealed messages (`Session::unjoined_entries`), and the start of the run a ledger record was
+    /// written in when it stands close before it (`Session::run_start_before`).
     pub fn in_memory(&self) -> InMemory<'_> {
         *self.memory_refused.lock() = None;
         self.memory_only.store(true, Ordering::SeqCst);
@@ -416,6 +448,53 @@ impl<B: SessionBackend> Session<B> {
             .unwrap_or_default()
     }
 
+    /// The newest pause of the session's latest run `run_id`, with its seq, or `None` when the
+    /// run never paused. Answered from memory, so an owner that waits on a paused run can ask
+    /// again and again whatever the run's length. Only a pause already sealed when the session
+    /// was opened is looked for in storage, newest record first and once.
+    pub async fn newest_pause(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(u64, Arc<Pause>)>, SessionError> {
+        if let Some(known) = self.kept.newest_pause.get() {
+            if known.1.run_id == run_id {
+                return Ok(Some(known.clone()));
+            }
+        }
+        let tail = self
+            .ledger_tail_until(|record| match record {
+                Record::Pause(pause) => pause.run_id == run_id,
+                Record::RunStart(start) => start.run_id == run_id,
+                _ => false,
+            })
+            .await?;
+        let found = tail
+            .into_iter()
+            .next_back()
+            .and_then(|(seq, record)| match record {
+                Record::Pause(pause) if pause.run_id == run_id => Some((seq, Arc::new(pause))),
+                _ => None,
+            });
+        let latest = self.operations.run.as_ref().map(|run| &run.run_id);
+        if let Some(found) = found
+            .as_ref()
+            .filter(|_| latest.is_some_and(|id| id == run_id))
+        {
+            let _ = self.kept.newest_pause.set(found.clone());
+        }
+        Ok(found)
+    }
+
+    /// Whether `matches` holds for some record of the latest run `run_id`, from its start on, read
+    /// in memory without copying any. `None` when the run's start isn't kept, as after a seal.
+    /// `matches` sees a record whose content was released in its released form.
+    pub fn kept_run_any(&self, run_id: &str, matches: impl Fn(&Record) -> bool) -> Option<bool> {
+        let start = self.kept_run_start(run_id)?;
+        let (kept, _) = self.kept.tail();
+        let from = kept.partition_point(|(seq, _)| *seq < start);
+        Some(kept[from..].iter().any(|(_, record)| matches(record)))
+    }
+
     /// How many of the open log's records the session keeps in memory.
     pub fn kept_records(&self) -> usize {
         self.kept.len()
@@ -474,7 +553,10 @@ impl KeptRecords {
                 .iter()
                 .map(|(_, record)| record.heap_bytes() - shared_with_fold(record, in_fold))
                 .sum::<usize>()
-            + self.latest_start.heap_bytes();
+            + self.latest_start.heap_bytes()
+            + self.newest_pause.get().map_or(0, |(_, pause)| {
+                std::mem::size_of::<Pause>() + pause.heap_bytes()
+            });
         let spare = (self.records.capacity() - self.records.len()) * slot;
         (contents, spare)
     }

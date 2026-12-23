@@ -572,6 +572,7 @@ async fn send(
                     first_attempt: 0,
                     seal: None,
                     progress: None,
+                    before_attempt: None,
                     attempt_hook: Some(one_send.clone()),
                 },
             )

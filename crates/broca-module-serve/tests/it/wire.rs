@@ -1632,7 +1632,7 @@ async fn session_send_refuses_an_unknown_service_tier_before_starting_a_run() {
     let _ = read_one(&mut creader).await;
 
     for (corr, value) in [
-        (11, serde_json::json!("priority")),
+        (11, serde_json::json!("default")),
         (12, serde_json::json!("auto")),
         (13, serde_json::json!("FAST")),
     ] {
@@ -1664,7 +1664,7 @@ async fn session_send_refuses_an_unknown_service_tier_before_starting_a_run() {
         );
         assert_eq!(
             error.message,
-            "Choose a service tier of standard, fast, or ultrafast and try again."
+            "Choose a service tier of standard, fast, ultrafast, priority, flex, or spot and try again."
         );
         assert!(!error.message.contains(['(', '{']) && !error.message.contains("::"));
     }
@@ -2568,6 +2568,16 @@ async fn health_check_vault_gauge_flips_on_stamped_outcomes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The groups the live router serves. A reader without `consumer_declarations` refuses broca's whole
+/// slot over the classifier's `iq`, and one without the others drops the `workload`, titles and
+/// descriptions.
+const ROUTER_GROUPS: [&str; 4] = [
+    cortexkit_role_routing::capabilities::CONSUMER_DECLARATIONS,
+    cortexkit_role_routing::capabilities::CONSUMER_DESCRIPTIONS,
+    cortexkit_role_routing::capabilities::CONSUMER_TITLES,
+    cortexkit_role_routing::capabilities::SELECT_WORKLOAD,
+];
+
 /// HELLO carries the broca manifest with the ManagementSurface shape; route.bind acks;
 /// session.send + run.status dispatch and return Response frames.
 #[tokio::test]
@@ -2600,11 +2610,9 @@ async fn hello_bind_send_status_roundtrip() {
         .role_declarations
         .get(cortexkit_role_routing::ROLE_DECLARATIONS_KEY)
         .expect("HELLO publishes the routing runner declaration");
-    // Parse as the live router does: broca's consumer declares a `workload`, which a reader
-    // accepts only when it serves `select_workload`; an older reader refuses the whole slot.
     let declarations = cortexkit_role_routing::declarations::parse_consumer_declarations_serving(
         &serde_json::Value::Object(slot.clone()),
-        &[cortexkit_role_routing::capabilities::SELECT_WORKLOAD],
+        &ROUTER_GROUPS,
     )
     .expect("the HELLO routing slot validates as a whole");
     let runner = declarations
@@ -2616,6 +2624,12 @@ async fn hello_bind_send_status_roundtrip() {
     assert_eq!(
         declarations.consumers[0].defaults.workload.as_deref(),
         Some("quick")
+    );
+    assert_eq!(declarations.consumers[1].name, "broca.classifier");
+    assert!(
+        declarations.ignored.is_empty(),
+        "{:?}",
+        declarations.ignored
     );
     assert_eq!(
         body.control_ops,

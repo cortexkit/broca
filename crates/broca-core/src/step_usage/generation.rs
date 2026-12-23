@@ -35,6 +35,8 @@ pub struct StepServed<'a> {
     pub step_id: StepId,
     pub service_tier_used: Option<&'a str>,
     pub speed_used: Option<&'a str>,
+    /// Whether the committed response was produced by the client-side fallback.
+    pub refusal_fallback: bool,
 }
 
 impl<'a> StepServed<'a> {}
@@ -49,6 +51,7 @@ pub(super) fn record(
         step_id,
         service_tier_used,
         speed_used,
+        ..
     }) = served
     else {
         return;

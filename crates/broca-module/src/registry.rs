@@ -233,6 +233,9 @@ impl OpenGuard {
 
 impl Drop for OpenGuard {
     fn drop(&mut self) {
+        // A creation the open didn't take, because the session already existed or the open
+        // failed first, ends with the open: it must not decide a later one.
+        take_creation(&self.inner, &self.key, self.gen);
         if self.committed {
             return;
         }
@@ -250,12 +253,24 @@ impl Drop for OpenGuard {
     }
 }
 
+/// Takes what the request opening `key` as generation `gen` creates the session with. The
+/// creation another open left is not `gen`'s, and stays.
+fn take_creation(inner: &Inner, key: &LineageKey, gen: u64) -> Option<StoreCreation> {
+    let mut eligible = inner.store_eligible.lock().unwrap();
+    if eligible.get(key).is_none_or(|(owner, _)| *owner != gen) {
+        return None;
+    }
+    eligible.remove(key).map(|(_, creation)| creation)
+}
+
 /// One registry slot for a session.
 enum Entry {
     /// An open is in flight; waiters await `ready` (a `Result`, so an open FAILURE wakes
     /// them with the error instead of hanging).
     Opening {
         gen: u64,
+        /// Whether the request opening the session may create it.
+        creates: bool,
         ready: broadcast::Sender<Result<ActorHandle, OpenError>>,
     },
     /// An actor is live. `gen` is its identity (a finalizer/close only acts on its OWN
@@ -1324,6 +1339,7 @@ impl LineageRegistry {
                 idle_warm_stops: Mutex::new(HashSet::new()),
                 batches_in_flight: Arc::new(AtomicUsize::new(0)),
                 retention: std::sync::OnceLock::new(),
+                late_results: std::sync::OnceLock::new(),
                 forks: std::sync::OnceLock::new(),
                 owners: Mutex::new(HashMap::new()),
                 restore_fences: Default::default(),
@@ -1864,15 +1880,20 @@ impl LineageRegistry {
         key: &LineageKey,
         retention: Option<u64>,
     ) -> Result<ActorHandle, OpenError> {
-        self.actor_for_mode(key, retention, None, false).await
+        self.actor_for_mode(key, retention, None, false, None).await
     }
 
+    /// [`Self::actor_for`] for a request that may name the session's `retention` and class, and
+    /// may create it: `creation` says how. Only this request's own open can use it. A session is
+    /// placed once, for good, by the send or import that starts it, so an open that another
+    /// request began, which knows none of that, never creates it on this one's behalf.
     pub(crate) async fn actor_for_mode(
         &self,
         key: &LineageKey,
         retention: Option<u64>,
         session_class: Option<String>,
         status: bool,
+        creation: Option<StoreCreation>,
     ) -> Result<ActorHandle, OpenError> {
         // A refused creating send may still be removing its head. Wait before probing the
         // store, not after a Windows delete-pending error has been returned as an open error.
@@ -1887,7 +1908,8 @@ impl LineageRegistry {
             // open/await happens AFTER the lock is dropped.
             enum Action {
                 Open(broadcast::Sender<Result<ActorHandle, OpenError>>, u64),
-                Wait(broadcast::Receiver<Result<ActorHandle, OpenError>>),
+                /// Another request's open, and whether that request may create the session.
+                Wait(broadcast::Receiver<Result<ActorHandle, OpenError>>, bool),
                 WaitClose(broadcast::Receiver<()>),
                 Have(ActorHandle),
             }
@@ -1908,12 +1930,19 @@ impl LineageRegistry {
                             key.clone(),
                             Entry::Opening {
                                 gen,
+                                creates: creation.is_some(),
                                 ready: tx.clone(),
                             },
                         );
+                        if let Some(creation) = creation {
+                            let mut eligible = self.inner.store_eligible.lock().unwrap();
+                            eligible.insert(key.clone(), (gen, creation));
+                        }
                         Action::Open(tx, gen)
                     }
-                    Some(Entry::Opening { ready, .. }) => Action::Wait(ready.subscribe()),
+                    Some(Entry::Opening { ready, creates, .. }) => {
+                        Action::Wait(ready.subscribe(), *creates)
+                    }
                     // An actor that is gone without clearing its slot can't answer anything:
                     // the slot is cleared so this caller opens the session afresh, rather than
                     // every caller retrying a closed channel forever.
@@ -1928,8 +1957,12 @@ impl LineageRegistry {
             drop(cut_gate);
             match action {
                 Action::Have(handle) => return Ok(handle),
-                Action::Wait(mut rx) => {
+                Action::Wait(mut rx, creates) => {
                     return match rx.recv().await {
+                        // The open answered for a request that may not create the session: that
+                        // it doesn't exist, or, to a status read, that it expired. This one may
+                        // create it, so it opens the session itself.
+                        Ok(Err(_)) if creation.is_some() && !creates => continue,
                         Ok(result) => result,
                         Err(error) => Err(OpenError::Open(format!(
                             "opener result channel closed before resolving: {error}"
@@ -2134,17 +2167,9 @@ impl LineageRegistry {
             }
         }
         loop {
-            self.inner
-                .store_eligible
-                .lock()
-                .unwrap()
-                .insert(key.clone(), creation);
             let handle = self
-                .actor_for_mode(key, retention, session_class.clone(), false)
+                .actor_for_mode(key, retention, session_class.clone(), false, Some(creation))
                 .await;
-            // A mark the open didn't take, because the session was already open, must not
-            // decide a later open.
-            self.inner.store_eligible.lock().unwrap().remove(key);
             // Only the sender is needed here; don't carry the handle's other snapshots in the
             // send future while it waits on the actor.
             let tx = handle?.tx;
@@ -2188,14 +2213,9 @@ impl LineageRegistry {
     ) -> Result<crate::actor::ImportOutcome, OpenError> {
         use crate::actor::{ImportOutcome, LineageCmd};
         loop {
-            self.inner
-                .store_eligible
-                .lock()
-                .unwrap()
-                .insert(key.clone(), StoreCreation::Send);
-            let handle = self.actor_for(key).await;
-            self.inner.store_eligible.lock().unwrap().remove(key);
-            let handle = handle?;
+            let handle = self
+                .actor_for_mode(key, None, None, false, Some(StoreCreation::Send))
+                .await?;
             let (reply, rx) = tokio::sync::oneshot::channel();
             let cmd = LineageCmd::Import {
                 request: Box::new(request.clone()),
@@ -2234,19 +2254,11 @@ impl LineageRegistry {
         if creates {
             self.store_creating()?;
         }
+        let creation = creates.then_some(StoreCreation::Import);
         loop {
-            if creates {
-                self.inner
-                    .store_eligible
-                    .lock()
-                    .unwrap()
-                    .insert(key.clone(), StoreCreation::Import);
-            }
-            let handle = self.actor_for_mode(key, retention, None, false).await;
-            // A mark the open didn't take, because the session was already open, must not
-            // decide a later open.
-            self.inner.store_eligible.lock().unwrap().remove(key);
-            let handle = handle?;
+            let handle = self
+                .actor_for_mode(key, retention, None, false, creation)
+                .await?;
             let (reply, rx) = tokio::sync::oneshot::channel();
             let cmd = LineageCmd::Store {
                 command: command.clone(),
@@ -2751,7 +2763,7 @@ impl LineageRegistry {
                 // other closed session, or one the store doesn't hold, has nothing running.
                 if let Some(store) = self.store_holding(key)? {
                     if crate::store_status::status_needs_actor(&store, key).await? {
-                        self.actor_for_mode(key, None, None, true).await?;
+                        self.actor_for_mode(key, None, None, true, None).await?;
                         continue;
                     }
                 }
@@ -3201,22 +3213,23 @@ impl RegistryHandle {
         crate::store_head::finish_head(&registry, store, key, built, principal, scope).await
     }
 
-    /// Takes the mark that the send or import opening `key` is one the store actor serves, which
-    /// says how the session it creates is placed.
-    pub(crate) fn take_store_eligible(&self, key: &LineageKey) -> Option<StoreCreation> {
-        self.inner.store_eligible.lock().unwrap().remove(key)
+    /// Takes the mark that the request opening `key` as generation `gen` may create it, which
+    /// says how the session it creates is placed. `None` when the request opening it may not
+    /// create it.
+    pub(crate) fn take_store_eligible(&self, key: &LineageKey, gen: u64) -> Option<StoreCreation> {
+        take_creation(&self.inner, key, gen)
     }
 
-    /// Marks the next open of `key` as one a creating `creation` the store actor serves asked
-    /// for, as a send or import does before it opens its session, so a test can open the
-    /// session directly.
+    /// Marks the open of `key` as generation `gen` as one a creating `creation` the store actor
+    /// serves asked for, as a send or import does when it opens its session, so a test can open
+    /// the session directly.
     #[cfg(test)]
-    pub(crate) fn mark_store_eligible(&self, key: &LineageKey, creation: StoreCreation) {
+    pub(crate) fn mark_store_eligible(&self, key: &LineageKey, gen: u64, creation: StoreCreation) {
         self.inner
             .store_eligible
             .lock()
             .unwrap()
-            .insert(key.clone(), creation);
+            .insert(key.clone(), (gen, creation));
     }
 
     /// See [`LineageRegistry::scope_reservation`].
@@ -3445,6 +3458,19 @@ impl Drop for CloseToken {
 }
 
 impl LineageRegistry {
+    pub(crate) fn set_late_results(
+        &self,
+        intake: std::sync::Weak<crate::late_results_puller::LateResultsIntake>,
+    ) {
+        let _ = self.inner.late_results.set(intake);
+    }
+
+    pub(crate) fn late_results(
+        &self,
+    ) -> Option<Arc<crate::late_results_puller::LateResultsIntake>> {
+        self.inner.late_results.get()?.upgrade()
+    }
+
     /// Install before actors or requests can read retained sessions, so every reader and writer
     /// uses the same expiry clock.
     pub fn set_retention_service(&self, service: Arc<crate::retention::RetentionService>) {
@@ -3669,6 +3695,9 @@ struct Inner {
     /// Serialize refresh fetches without blocking sends or the actor's running episode.
     change_gates: Mutex<HashMap<LineageKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     retention: std::sync::OnceLock<Arc<crate::retention::RetentionService>>,
+    /// The late-results intake, which reads sessions through this registry and so is held weakly.
+    late_results:
+        std::sync::OnceLock<std::sync::Weak<crate::late_results_puller::LateResultsIntake>>,
     /// Serves the fork operations of the heads kept in the session store, made on the first one.
     forks: std::sync::OnceLock<Arc<crate::fork_answer::ForkManager>>,
     /// Who owns each session whose ownership was read lately, for the reader census, which
@@ -3681,10 +3710,11 @@ struct Inner {
     plan_admitter: std::sync::OnceLock<Arc<dyn broca_fetch_plan::PlanAdmitter>>,
     slots: Mutex<HashMap<LineageKey, Entry>>,
     next_gen: AtomicU64,
-    /// Sessions whose creating send or import the store actor serves, marked by it with how the
-    /// session it creates is placed, and taken by the opener, which starts such a session in the
-    /// new storage when it exists nowhere yet.
-    store_eligible: Mutex<HashMap<LineageKey, StoreCreation>>,
+    /// Sessions being opened by a creating send or import the store actor serves, with the
+    /// generation of that open and how the session it creates is placed. The opener takes it for
+    /// that generation only, and starts such a session in the new storage when it exists nowhere
+    /// yet.
+    store_eligible: Mutex<HashMap<LineageKey, (u64, StoreCreation)>>,
     opener: Arc<dyn LineageOpener>,
     run_index: Option<Arc<dyn broca_core::RunEventBodies>>,
     run_event_absences: run_event_fetch::AbsenceLog,
@@ -4021,7 +4051,14 @@ mod tests {
         let (dummy_tx, _rx) = mpsc::channel(1);
 
         let mut slots = reg.inner.slots.lock().unwrap();
-        slots.insert(opening_key, Entry::Opening { gen: 1, ready });
+        slots.insert(
+            opening_key,
+            Entry::Opening {
+                gen: 1,
+                creates: false,
+                ready,
+            },
+        );
         slots.insert(
             open_key,
             Entry::Open {

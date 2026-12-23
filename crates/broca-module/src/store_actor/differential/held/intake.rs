@@ -46,9 +46,10 @@ impl LateResultsFeed for Feed {
     }
 }
 
-struct Delivery {
+pub(super) struct Delivery {
     inner: SlotDelivery,
-    calls: AtomicUsize,
+    pub(super) calls: AtomicUsize,
+    registry: LineageRegistry,
 }
 
 #[async_trait]
@@ -62,18 +63,69 @@ impl HeldDelivery for Delivery {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.deliver(registration, id, entry).await
     }
+
+    /// Sends the notice as the module does: from the call's provider, with the settings the
+    /// session already has.
+    async fn notice(
+        &self,
+        registration: &LateResultRegistration,
+        call: &crate::late_results_puller::YieldedCall,
+        _: &LateEntry,
+    ) -> Result<crate::late_results_puller::NoticeOutcome, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut request = request(&format!("{} finished: late answer", call.tool_call_id.0));
+        request.tools = None;
+        request.inherit_frozen = broca_protocol::request::InheritedParam::ALL
+            .iter()
+            .map(|(param, _)| *param)
+            .collect();
+        request.message_marks = [("notice".to_owned(), json!(true))].into_iter().collect();
+        request.principal = Some(broca_protocol::BindPrincipal::Reserved {
+            module_id: registration.module.clone(),
+        });
+        request.scope = broca_protocol::SendScope::Internal;
+        let sent = self
+            .registry
+            .route_submission_with_order(
+                &registration.bind,
+                RunId("notice".into()),
+                request,
+                RunKind::FreshOrResume,
+                SendKey::SendId("notice".into()),
+                false,
+                broca_protocol::Delivery::Steer,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                serde_json::from_value(json!({"modes": ["tool_result", "steer", "idle_start"]}))
+                    .unwrap(),
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(
+            matches!(
+                sent,
+                SendOutcome::Active { .. } | SendOutcome::Pending { .. }
+            ),
+            "{sent:?}"
+        );
+        Ok(crate::late_results_puller::NoticeOutcome::Delivered)
+    }
 }
 
-struct Intake {
+pub(super) struct Intake {
     intake: Arc<LateResultsIntake>,
     feed: Arc<Feed>,
-    delivery: Arc<Delivery>,
+    pub(super) delivery: Arc<Delivery>,
     store: Arc<LateResultsStore>,
     key: String,
 }
 
 impl Intake {
-    async fn new(side: &Side) -> Self {
+    pub(super) async fn new(side: &Side) -> Self {
         let status = side.status().await;
         let key = status["held_calls"][0]["call_key"]
             .as_str()
@@ -82,7 +134,7 @@ impl Intake {
         Self::for_key(side, key).await
     }
 
-    async fn for_key(side: &Side, key: String) -> Self {
+    pub(super) async fn for_key(side: &Side, key: String) -> Self {
         let store = Arc::new(LateResultsStore::open(&side.dir.join("late-results.db")).unwrap());
         store
             .register_group(&[LateResultRegistration {
@@ -142,6 +194,7 @@ impl Intake {
                 }),
             ),
             calls: AtomicUsize::new(0),
+            registry: side.registry.clone(),
         });
         let intake = LateResultsIntake::new(store.clone(), "broca", delivery.clone(), feed.clone());
         intake.set_session_store(side.registry.store_runtime().unwrap());
@@ -155,7 +208,7 @@ impl Intake {
         }
     }
 
-    async fn tick(&self) {
+    pub(super) async fn tick(&self) {
         self.intake.tick_for_test("tools").await.unwrap();
     }
 }
@@ -975,14 +1028,23 @@ async fn new_storage_ended_run_does_not_deliver_into_later_run(cipher: Cipher) {
         .await
         .unwrap();
     let request = crate::store_reads::StoreReadRequest::HeldCalls { call_keys: keys };
-    let Some(crate::store_reads::StoreReadReply::HeldCalls(Ok(held))) = runtime
-        .read_own(Some(&side.registry), &side.key, &request)
-        .await
-        .unwrap()
-    else {
-        panic!("the earlier held call can be read at the actor's position");
+    let read = async || {
+        let Some(crate::store_reads::StoreReadReply::HeldCalls(Ok(held))) = runtime
+            .read_own(Some(&side.registry), &side.key, &request)
+            .await
+            .unwrap()
+        else {
+            panic!("the earlier held call can be read at the actor's position");
+        };
+        format!("{held:?}")
     };
-    assert_eq!(format!("{held:?}"), format!("{expected:?}"));
+    assert_eq!(read().await, format!("{expected:?}"));
+    // The run waits for its call and writes nothing, so asking again reads nothing again.
+    #[cfg(feature = "test-clock")]
+    let log_reads = runtime.log_reads.load(Ordering::Relaxed);
+    assert_eq!(read().await, format!("{expected:?}"));
+    #[cfg(feature = "test-clock")]
+    assert_eq!(runtime.log_reads.load(Ordering::Relaxed), log_reads);
     assert_eq!(
         loads(),
         before,
@@ -1028,5 +1090,110 @@ async fn unreadable_new_storage_blocks_feed_and_retirement() {
     assert_eq!(rig.intake.sweep_registrations().await.unwrap(), 0);
     assert_eq!(rig.store.registration_rows().unwrap().len(), 1);
     assert!(rig.intake.module_needs_feed("tools").await.unwrap());
+    assert!(side.registry.stop_and_seal().await);
+}
+
+/// A delivery whose chat's run the person stops after the intake read the chat as still waiting
+/// for the call, and before the result is handed over. With `replaced`, the person's next send
+/// has its own run waiting on a call by then.
+struct StoppedBeforeDelivery {
+    side: Arc<Side>,
+    replaced: bool,
+    inner: Arc<Delivery>,
+}
+
+#[async_trait]
+impl HeldDelivery for StoppedBeforeDelivery {
+    async fn deliver(
+        &self,
+        registration: &LateResultRegistration,
+        id: &ToolCallId,
+        entry: &LateEntry,
+    ) -> Result<(), String> {
+        assert_eq!(
+            self.side
+                .registry
+                .route_cancel(&self.side.key, RunId("r1".into()))
+                .await
+                .unwrap(),
+            CancelOutcome::Ack
+        );
+        cancelled(&self.side).await;
+        if self.replaced {
+            self.side.send_run("r2").await;
+            self.side.idle().await;
+        }
+        self.inner.deliver(registration, id, entry).await
+    }
+}
+
+/// A held call's result that arrives as the person stops its run has no run left to take it. The
+/// feed goes on with the provider's other entries at once, and the result isn't kept: a feed
+/// that waited for the stopped run would hold up every other chat's results from that provider.
+#[tokio::test]
+async fn a_result_arriving_as_its_run_is_stopped_does_not_hold_up_the_feed() {
+    a_result_arrives_as_its_run_is_stopped(false).await;
+}
+
+/// The same when another run already waits on a call of its own, under the same id: that call
+/// isn't answered with the stopped run's result, and still takes its own.
+#[tokio::test]
+async fn a_result_arriving_after_its_run_is_replaced_does_not_hold_up_the_feed() {
+    a_result_arrives_as_its_run_is_stopped(true).await;
+}
+
+async fn a_result_arrives_as_its_run_is_stopped(replaced: bool) {
+    let side = Arc::new(
+        Side::new(
+            true,
+            Cipher::XChaCha20Poly1305,
+            vec![
+                super::super::super::tests::read_step("m1"),
+                super::super::super::tests::read_step("m2"),
+                super::super::super::tests::text_step("m3", "done"),
+            ],
+        )
+        .await,
+    );
+    side.send().await;
+    side.idle().await;
+    let rig = Intake::new(&side).await;
+    let intake = LateResultsIntake::new(
+        rig.store.clone(),
+        "broca",
+        Arc::new(StoppedBeforeDelivery {
+            side: side.clone(),
+            replaced,
+            inner: rig.delivery.clone(),
+        }),
+        rig.feed.clone(),
+    );
+    intake.set_session_store(side.registry.store_runtime().unwrap());
+    intake.set_registry(Arc::new(side.registry.clone()));
+    let round = tokio::time::timeout(
+        SlotDelivery::DEFAULT_TIMEOUT / 2,
+        intake.tick_for_test("tools"),
+    )
+    .await;
+    if replaced {
+        side.idle().await;
+    }
+    assert!(
+        side.executor.slots.is_empty(),
+        "the stopped run's result is kept"
+    );
+    assert!(round.is_ok(), "the feed waited for a run that has ended");
+    assert_eq!(rig.delivery.calls.load(Ordering::SeqCst), 1);
+    if replaced {
+        let status = |side: Arc<Side>| async move {
+            let run = RunId("r2".into());
+            serde_json::to_value(side.registry.run_status(&side.key, run).await.unwrap()).unwrap()
+        };
+        let waiting = status(side.clone()).await;
+        let key = waiting["held_calls"][0]["call_key"].as_str().unwrap();
+        Intake::for_key(&side, key.to_owned()).await.tick().await;
+        side.idle().await;
+        assert_eq!(status(side.clone()).await["state"], "completed");
+    }
     assert!(side.registry.stop_and_seal().await);
 }

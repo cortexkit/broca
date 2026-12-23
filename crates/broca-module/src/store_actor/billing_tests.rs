@@ -325,9 +325,11 @@ async fn a_crash_before_billed_bills_again_on_open_with_no_duplicate_row() {
         true,
     )
     .await;
-    ran(&commands, "r1", "first").await;
-    drop(commands);
+    let sent = send(&commands, "r1", "first").await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    // The `Billed` record can't be written, and an actor whose write failed closes by itself.
     let _ = served.await;
+    drop(commands);
     backend.crash_after(None);
     let facts = export.facts();
     assert_eq!(run_ids(&facts), ["r1"], "the insert committed");
@@ -641,13 +643,12 @@ async fn a_refused_drain_whose_end_fails_still_bills_what_is_owed() {
     let queued = send_with(&commands, "r2", refused, crate::actor::SendKey::Minted).await;
     assert!(matches!(queued, SendOutcome::Pending { .. }), "{queued:?}");
     gate.notify_one();
-    // Idle once the refused send's run has ended: its end was the actor's last work.
-    idle(&commands).await;
+    // The refused send's end was the actor's last work: with its write failed, the actor closes.
+    let _ = served.await;
     assert_eq!(
         run_ids(&export.facts()),
         ["r1"],
         "the owed run was billed after the refused send's end failed"
     );
     drop(commands);
-    let _ = served.await;
 }

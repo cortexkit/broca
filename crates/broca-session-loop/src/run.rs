@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use broca_core::capability::ApprovalPolicy;
 use broca_core::capability::ToolManifest;
+use broca_core::compaction_v2::between_runs::RunFacts;
 use broca_core::delivery_order::{appended_text, choose_mode, Boundary};
 use broca_core::output_events::OutputEvent;
 use broca_core::provider::{Provider, StepRuntime};
@@ -85,6 +86,7 @@ mod call_plan;
 use call_plan::{hook_plan, plan_calls, CallPlan};
 mod dispatch;
 mod dispatch_records;
+mod fallback_send;
 use dispatch_records::{terminal, terminal_with_reason};
 mod client_fallback;
 mod live_step;
@@ -108,6 +110,7 @@ mod resolved;
 use resolved::{resolve, Resolved};
 mod stopped_usage;
 mod stops;
+mod waiting_cut;
 use stops::{
     append_end, closing_places, finish, finish_idle, hard_stop, name_resumed_from,
     pause_before_batch, stop_before_batch, stopped_batch, stopped_batch_in,
@@ -255,6 +258,9 @@ pub struct Admission {
     /// `crate::plan::take_compatible_tools`). Not frozen: a run read back from its start reads
     /// false, and keeps the tools its start recorded.
     pub rebuild_point: bool,
+    /// The module waiting for this run's start (`RunControl::asked_by`). Not frozen: a run read
+    /// back from its start has none.
+    pub asked_by: Option<String>,
     /// Whether the run is a head's turn (`RunRequest::head_turn`), which a continue request
     /// at a usage wall or sign-in loss tells routing. Not frozen: a run read back from its
     /// start reads false.
@@ -1084,7 +1090,7 @@ where
     if let Some(error) = seams.pause_for_auth_at_start.clone() {
         return sign_in_at_start(writer, parts, seams, &admission, None, error).await;
     }
-    let compaction = compaction_ctx(writer, parts, &admission, seams, false).await?;
+    let compaction = compaction_ctx(writer, parts, &admission, seams, false, None).await?;
     let finished = match resolution {
         Resolution::Idle(reason) => finish_idle(writer, seams, &admission, reason).await,
         Resolution::Interrupted(_) => close_interrupted(writer, seams, &admission, None).await,
@@ -1105,11 +1111,17 @@ where
                 seams,
                 compaction.as_ref(),
                 None,
+                None,
             ))
             .await
         }
         Resolution::Paused(_) => Err(LoopError::Unsupported("a paused run")),
     }?;
+    if let Some(ctx) = &compaction {
+        let after_input = crate::repetition::after_input(&admission.render_config);
+        waiting_cut::seal(writer, seams, ctx, after_input).await;
+    }
+    compaction_setup::leave_for_next_run(writer, seams, compaction);
     if let Some(transport) = &mut moved_transport {
         transport.finished(&finished);
     }
@@ -1556,6 +1568,7 @@ pub fn admission_of_start(
         applies_refresh: None,
         plan_notes: None,
         rebuild_point: false,
+        asked_by: None,
         head_turn: false,
         mid_run: Default::default(),
     })
@@ -1595,88 +1608,32 @@ pub(crate) struct RunTagRules {
     computed: Option<ComputedTagRules>,
 }
 
-/// What a run's start record froze about its part numbers: whether it renders them, and the
-/// number it continues after. A start record never changes once written.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct FrozenTags {
-    render_tags: bool,
-    computed: Option<ComputedTagRules>,
-}
-
-/// The frozen part-number choices of the window's runs, by run id, as a run has read them so
-/// far. Reading a run's start is a lookup in the session's id index, so a run reads each window
-/// run's start once rather than at every step: after its first step, only a run new to the window
-/// costs a lookup. When a seal moves the window's start, the runs that left the window are
-/// dropped; a run never comes back into the window.
-#[derive(Default)]
-pub(crate) struct TagRulesCache {
-    by_run: std::collections::HashMap<String, FrozenTags>,
-    /// The window start the map was last trimmed at.
-    window_start: u64,
-}
-
-/// The part-number choices `start` froze into its run config.
-fn frozen_tags(start: &RunStart) -> Result<FrozenTags, LoopError> {
-    let config = start
-        .run_choices
-        .as_ref()
-        .and_then(|choices| choices.get("config"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    Ok(FrozenTags {
-        render_tags: config["render_tags"].as_bool().unwrap_or(false),
-        computed: decode(config.get("computed_tags").cloned())?,
-    })
-}
-
 /// Each window run's frozen part-number rules, read from its start record: whether it renders
 /// numbers, the number it continues after, and its render config, combined by `rules_for`,
-/// which numbers the run's messages. A run's start is read once and kept in `cache` (see
-/// [`TagRulesCache`]); the render config and the run's place in the prompt are read from
-/// `episodes` at every call.
+/// which numbers the run's messages. A run's start is read once for the open session (see
+/// `run_facts`); the render config and the run's place in the prompt are read from `episodes`
+/// at every call.
 async fn run_tag_rules<W: Writer>(
     writer: &W,
+    parts: &dyn Parts,
     episodes: &[EpisodeRenderInput],
-    cache: &mut TagRulesCache,
+    facts: &RunFacts,
 ) -> Result<Vec<RunTagRules>, LoopError> {
     let conversation = writer.conversation();
     let window = &episodes[conversation.sealed_episodes.len()..];
     let first = (conversation.window_start() - 1) as usize;
-    if cache.window_start != conversation.window_start() {
-        cache.window_start = conversation.window_start();
-        let in_window: std::collections::HashSet<&str> = conversation
-            .episodes
-            .iter()
-            .map(|episode| episode.run_id.as_str())
-            .collect();
-        cache
-            .by_run
-            .retain(|run_id, _| in_window.contains(run_id.as_str()));
-    }
+    let runs = conversation.episodes.iter();
+    run_facts::learn(writer, parts, facts, runs, run_facts::Ask::Tags).await?;
     let mut out = Vec::with_capacity(window.len());
     for (episode, render) in conversation.episodes.iter().zip(window) {
-        let frozen = match cache.by_run.get(&episode.run_id) {
-            Some(frozen) => *frozen,
-            None => {
-                let start = writer.run_start(&episode.run_id).await?.ok_or_else(|| {
-                    LoopError::Parts(format!(
-                        "the window names run {} but the session holds no start for it",
-                        episode.run_id
-                    ))
-                })?;
-                let frozen = frozen_tags(&start)?;
-                cache.by_run.insert(episode.run_id.clone(), frozen);
-                frozen
-            }
-        };
+        let fact = run_facts::of(writer, parts, facts, &episode.run_id, run_facts::Ask::Tags)
+            .await?
+            .ok_or_else(|| run_facts::no_start("window", &episode.run_id))?;
+        let computed: Option<ComputedTagRules> = decode(fact.computed_tags)?;
         out.push(RunTagRules {
             start: render.prompt_start.saturating_sub(first),
-            rules: broca_core::tags::rules_for(
-                frozen.computed,
-                frozen.render_tags,
-                &render.frozen_config,
-            ),
-            computed: frozen.computed,
+            rules: broca_core::tags::rules_for(computed, fact.render_tags, &render.frozen_config),
+            computed,
         });
     }
     Ok(out)
@@ -1745,8 +1702,14 @@ pub fn offline_step_route(
     crate::refusal::recorded_route(operations, config, step, opts)
 }
 
+/// The time from a run's start to its first request's own preparation (`Phase::RunPrepare`),
+/// ended when it is dropped.
+type RunPreparing =
+    broca_session_store::metrics::ScopedTimer<Box<dyn FnOnce() -> Option<String> + Send>>;
+
 mod compaction_setup;
 mod preview;
+mod run_facts;
 use compaction_setup::{compaction_ctx, compaction_unavailable};
 pub use preview::{
     next_history_request, next_note_anchors, next_note_anchors_for, offline_media_request,
@@ -1765,6 +1728,7 @@ async fn drive<W, P, T>(
     seams: &Seams<'_, P, T>,
     compaction: Option<&crate::compaction::Ctx>,
     previous_cut_run: Option<Box<signed_floor::Prior>>,
+    mut preparing: Option<RunPreparing>,
 ) -> Result<Finished, LoopError>
 where
     W: Writer,
@@ -1772,7 +1736,7 @@ where
     T: ToolPlane,
 {
     let mut moving = None;
-    let mut tool_sets = ToolSetCache::with_previous(previous_cut_run);
+    let mut tool_sets = ToolSetCache::with_previous(previous_cut_run, run_facts::held(seams));
     let finished = drive_from(
         writer,
         parts,
@@ -1782,6 +1746,7 @@ where
         None,
         &mut moving,
         &mut tool_sets,
+        &mut preparing,
     )
     .await?;
     let Some(mut next) = moving.take() else {
@@ -1829,6 +1794,7 @@ where
             Some(reentry),
             &mut moving,
             &mut tool_sets,
+            &mut preparing,
         )
         .await?;
         let Some(again) = moving.take() else {
@@ -1853,6 +1819,7 @@ async fn drive_from<W, P, T>(
     reentry: Option<crate::account_move::Reentry>,
     moving: &mut Option<crate::account_move::Moving<P>>,
     tool_sets: &mut ToolSetCache,
+    preparing: &mut Option<RunPreparing>,
 ) -> Result<Finished, LoopError>
 where
     W: Writer,
@@ -1861,6 +1828,11 @@ where
 {
     // A return before the assistant is stored leaves its streamed display without a replacement.
     let mut live_display = display::LiveDisplay::default();
+    // A compacted run's stored prompt, kept between its steps and left to the session's next run
+    // (see `compaction::prompt`).
+    let mut kept_prompt = compaction
+        .map(|ctx| ctx.window.take_prompt())
+        .unwrap_or_default();
     let result = drive_from_inner(
         writer,
         parts,
@@ -1871,8 +1843,13 @@ where
         moving,
         &mut live_display,
         tool_sets,
+        preparing,
+        &mut kept_prompt,
     )
     .await;
+    if let (Some(ctx), Ok(_)) = (compaction, &result) {
+        ctx.window.keep_prompt(kept_prompt.between_runs());
+    }
     reset_live_display(display::Lanes::of(seams), &mut live_display).await;
     result
 }
@@ -1888,6 +1865,8 @@ async fn drive_from_inner<W, P, T>(
     moving: &mut Option<crate::account_move::Moving<P>>,
     live_display: &mut display::LiveDisplay,
     tool_sets: &mut ToolSetCache,
+    preparing: &mut Option<RunPreparing>,
+    kept_prompt: &mut crate::compaction::prompt::KeptPrompt,
 ) -> Result<Finished, LoopError>
 where
     W: Writer,
@@ -1923,18 +1902,17 @@ where
     ) {
         Some(
             writer
-                .responses_reasoning_removals(&admission.run_id, None)
+                .responses_reasoning_removals(
+                    &admission.run_id,
+                    writer.conversation().window_start(),
+                    None,
+                )
                 .await?,
         )
     } else {
         None
     };
-    // The changes a batch tells the compaction provider read the transcript the run's steps keep,
-    // and report the signed floor the run's requests carry.
-    let changes = crate::compaction::Changes::of(admission, seams, episodes.signed_floor)
-        .map(|changes| changes.sharing(compaction));
-    // Each window run's frozen part numbering, read from its start once for the whole run.
-    let mut tag_rules = TagRulesCache::default();
+    let facts = run_facts::held(seams);
     // Each waiting ordered send, read once while it waits rather than at every boundary.
     let mut sends_read = OrderedSendsRead::for_run(admission);
     // On the current compaction contract a request numbers its parts from the entries, so the
@@ -1943,9 +1921,7 @@ where
     // the window during the run.
     let contract = admission.compaction_plan_version.is_some();
     let mut tag_rules_read = false;
-    // A compacted run's stored prompt, kept between its steps (see `compaction::prompt`), and
-    // what its renders rendered of each entry, which the next reuses where unchanged.
-    let mut kept_prompt = crate::compaction::prompt::KeptPrompt::default();
+    // What the renders rendered of each entry, which the next reuses where unchanged.
     let rendered = broca_core::compaction_v2::render::RenderCache::default();
     let mut tools = Arc::clone(&admission.tools);
     let mut manifest = plan_notes::dispatch_manifest(writer, admission)?;
@@ -2066,6 +2042,8 @@ where
         if (seams.stop.is_cancelled() || seams.is_accepting_drain()) && known.is_empty() {
             return pause_before_batch(writer, seams, admission).await;
         }
+        let changes = crate::compaction::Changes::of(admission, seams, episodes.signed_floor)
+            .map(|changes| changes.sharing(compaction));
         match batch(
             writer,
             seams,
@@ -2178,6 +2156,29 @@ where
                 .as_ref()
                 .is_some_and(|run| run.cancel.is_some());
         if let (Some(ctx), false) = (compaction, ending || replaying_boundary) {
+            // A cut an earlier step applied is sealed before this one starts (see `waiting_cut`).
+            let after_input = crate::repetition::after_input(&admission.render_config);
+            if waiting_cut::seal(writer, seams, ctx, after_input).await {
+                // The seal moved the runs wholly before the cut out of the window and kept only
+                // those whose settings still shape a request (see `Conversation::seal_window`).
+                // The run's list is read again from the sealed conversation, as a run starting now
+                // would read it, so later steps carry the bounded list rather than every run the
+                // history held when this run started. Every renderer gives the same bytes for both
+                // lists (`openai_responses_chatgpt::reduce_episodes`).
+                episodes = match render_history(
+                    writer,
+                    parts,
+                    tool_sets,
+                    admission.mid_run.signed_floor.as_ref(),
+                )
+                .await
+                {
+                    Ok(history) => Arc::new(history),
+                    Err(error) => {
+                        return signed_floor::finish_error(writer, seams, admission, error).await
+                    }
+                };
+            }
             if let Err(message) = crate::compaction::apply_boundary(
                 writer,
                 admission,
@@ -2364,6 +2365,7 @@ where
             let due = persistent::boundary_due(writer, admission, step_id, now).await?;
             persistent::record_due(writer, &due, &run_id).await?;
         }
+        drop(preparing.take());
         let mut request_timing = broca_session_store::metrics::Phase::RequestPrepare
             .start()
             .with_session(|| Some(broca_core::session_addr(&seams.bind)));
@@ -2371,7 +2373,7 @@ where
             Vec::new()
         } else {
             tag_rules_read = true;
-            run_tag_rules(writer, &episodes, &mut tag_rules).await?
+            run_tag_rules(writer, parts, &episodes, &facts).await?
         };
         let enrollment = writer.enrollment().await?;
         if compaction.is_some() {
@@ -2395,7 +2397,7 @@ where
             compaction.is_some(),
             defer_media_tags,
             enrollment.as_ref(),
-            compaction.map(|_| &mut kept_prompt),
+            compaction.map(|_| &mut *kept_prompt),
             None,
         )?;
         if let Some(removals) = &mut responses_removals {
@@ -2457,7 +2459,7 @@ where
                 step_id,
                 opts,
                 &episodes,
-                &mut kept_prompt,
+                &mut *kept_prompt,
                 &rendered,
                 entering.as_ref().map(|entering| &*entering.accepted_under),
                 entering
@@ -2479,48 +2481,12 @@ where
                 std::ops::ControlFlow::Continue(ready) => opts = *ready,
                 std::ops::ControlFlow::Break(closed) => return Ok(closed),
             }
-            shown_tags = broca_session_store::record::TagRange::of_sorted(&rendered.shown_tags());
-            // The session's cut lies above the window's start: the history before its first kept
-            // entry is sealed now, before the request goes out. The request is already built, so
-            // this changes none of its bytes. The cut may be this step's, from a view the provider
-            // pushed between steps (applied at the step's start) or one it returned while the
-            // request was prepared, or one applied before the history was ever sealed.
-            if let Some(ordinal) = crate::compaction::cut_to_seal(writer, ctx) {
-                let start = writer.conversation().window_start();
-                crate::compaction::seal_at_cut(
-                    writer,
-                    seams,
-                    ctx,
-                    ordinal,
-                    crate::repetition::after_input(&admission.render_config),
-                )
-                .await?;
-                let sealed_from = writer.conversation().window_start();
-                ctx.session.sealed_at(ordinal, sealed_from);
-                if sealed_from != start {
-                    // The seal moved the runs wholly before the cut out of the window and kept
-                    // only those whose settings still shape a request (see
-                    // `Conversation::seal_window`). The run's list is read again from the sealed
-                    // conversation, as a run starting now would read it, so later steps carry the
-                    // bounded list rather than every run the history held when this run started.
-                    // Every renderer gives the same bytes for both lists
-                    // (`openai_responses_chatgpt::reduce_episodes`).
-                    episodes = match render_history(
-                        writer,
-                        parts,
-                        tool_sets,
-                        admission.mid_run.signed_floor.as_ref(),
-                    )
-                    .await
-                    {
-                        Ok(history) => Arc::new(history),
-                        Err(error) => {
-                            return signed_floor::finish_error(writer, seams, admission, error)
-                                .await
-                        }
-                    };
-                }
+            if let Some(removals) = &mut responses_removals {
+                removals
+                    .cover(writer, &admission.run_id, &mut opts, step_id)
+                    .await?;
             }
+            shown_tags = broca_session_store::record::TagRange::of_sorted(&rendered.shown_tags());
         }
         let opts = with_plan_system(writer, admission, &durable_system, opts);
         let mut fallback_opts = plan_notes::for_fallback(writer, admission, seams.provider, &opts)?;
@@ -2541,12 +2507,14 @@ where
             fallback_opts.as_ref(),
             overflowed,
         );
+        let blocked = fallback_send::blocked(seams, admission).await;
         let mut route = mid_run::first_route(
             writer,
             parts,
             &seams.bind,
             seams.provider,
             mid_run::FirstRoute {
+                blocked: &blocked,
                 cut_step: durable_media_step
                     .filter(|_| (next_boundary || replaying_spend_limit) && call_ready),
                 step: step_id,
@@ -2595,15 +2563,20 @@ where
                     seams,
                     compaction,
                     step_id,
-                    &mut kept_prompt,
+                    &mut *kept_prompt,
                     &rendered,
                     &mut media_step,
                 ))
                 .await?;
-                let rebuilt = match rebuilt {
+                let mut rebuilt = match rebuilt {
                     std::ops::ControlFlow::Continue(ready) => *ready,
                     std::ops::ControlFlow::Break(closed) => return Ok(closed),
                 };
+                if let Some(removals) = &mut responses_removals {
+                    removals
+                        .cover(writer, &admission.run_id, &mut rebuilt, step_id)
+                        .await?;
+                }
                 let rebuilt = with_plan_system(writer, &next, &durable_system, rebuilt);
                 opts = mid_run::prepare_applied_step(
                     writer,
@@ -2614,6 +2587,7 @@ where
                     mid_run::AppliedStepRoute {
                         route: &mut route,
                         step: step_id,
+                        blocked: &blocked,
                         overflowed,
                         fallback: &mut fallback_opts,
                         shown_tags: &mut shown_tags,
@@ -2677,7 +2651,11 @@ where
             .is_some_and(|client| client.probe_for_reasoning);
         let outcome = loop {
             if std::mem::take(&mut check_spend) {
-                match Box::pin(spend_limit::check(writer, seams, admission, step_id, &opts)).await {
+                match Box::pin(spend_limit::check(
+                    writer, seams, admission, step_id, &route, &opts,
+                ))
+                .await
+                {
                     Ok(Some(limit)) => {
                         return spend_limit::park(writer, seams, admission, limit, None).await
                     }
@@ -2714,6 +2692,7 @@ where
                 tool_sets.through(),
                 None,
                 route.routing(),
+                admission,
             )
             .await?;
             // A failed call may be retried on a downgraded grammar or another account.
@@ -2761,12 +2740,17 @@ where
             // it arms are durable before the same step is re-sent to the fallback model. The
             // refused answer is not kept. A resume after that barrier sends the step there.
             if let Ok(step) = &outcome {
-                if let Some(fallback) = route
-                    .resend_to(
-                        &step.message,
-                        step.finish_reason == FinishReason::ContentFilter,
-                    )
-                    .cloned()
+                let refused = step.finish_reason == FinishReason::ContentFilter;
+                let target = route.resend_to(&step.message, refused).cloned();
+                if let Some(fallback) = fallback_send::allowed_resend(
+                    target,
+                    writer,
+                    seams,
+                    admission,
+                    (step_id, step),
+                    &opts,
+                )
+                .await
                 {
                     let now = Some((seams.now_ms)()).filter(|at| *at != 0);
                     let schedule = broca_core::refusal_fallback::on_source_refusal(
@@ -3544,6 +3528,10 @@ where
         if seams.stop.is_cancelled() || seams.is_accepting_drain() {
             return pause_before_batch(writer, seams, admission).await;
         }
+        // A plan applied during the run changes the admission and can move the signed floor, so
+        // each batch reports under its own step's.
+        let changes = crate::compaction::Changes::of(admission, seams, episodes.signed_floor)
+            .map(|changes| changes.sharing(compaction));
         match batch(
             writer,
             seams,
@@ -4007,15 +3995,15 @@ fn call_options<W: Writer>(
     // This render copies the stored prompt rather than rendering through a view's plan, so the
     // placeholders the prompt holds for the global system messages an enrollment suppressed
     // (`compaction::prompt::contract_prompt`) come out of it.
-    let entries = broca_session_store::session::EnrollmentOverlay::serve(
-        enrollment,
-        broca_session_store::session::window_entries(conversation, 1, usize::MAX)
-            .map_err(crate::compaction::not_held)?,
-    )
-    .iter()
-    .map(crate::entries::project)
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(LoopError::Parts)?;
+    let mut window = broca_session_store::session::window_entries(conversation, 1, usize::MAX)
+        .map_err(crate::compaction::not_held)?;
+    crate::entries::join_window_turns(conversation, &mut window, |_| None)
+        .map_err(crate::compaction::not_held)?;
+    let entries = broca_session_store::session::EnrollmentOverlay::serve(enrollment, window)
+        .iter()
+        .map(crate::entries::project)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(LoopError::Parts)?;
     let mut rides = crate::entries::ride_envelopes(conversation);
     rides.set_after_results(rides_after_results(admission));
     let mut prompt = broca_core::compaction_v2::render::deliveries_only_with_rides(
@@ -4776,6 +4764,8 @@ fn no_dispatch(
     }));
     records.push(Record::ToolOutcome(ToolOutcome {
         yielded_by: None,
+        display_fact: None,
+        activity_watermark_ms: None,
         unsent_intent_key: None,
         run_id: run_id.into(),
         batch_id: batch_id.into(),

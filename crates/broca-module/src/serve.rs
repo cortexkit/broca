@@ -948,7 +948,6 @@ pub(crate) struct IndexedRunToolCall {
     /// batch is open.
     pub(crate) batch_end_seq: u64,
     pub(crate) ordinal: u64,
-    pub(crate) after_batch: Vec<RunToolCallsPosition>,
 }
 
 #[derive(Clone, Copy)]
@@ -959,6 +958,10 @@ pub(crate) struct RunToolCallsPageContext<'a> {
     pub(crate) run_end_seq: u64,
     pub(crate) seed: Option<&'a RunToolCallsCursor>,
 }
+
+#[cfg(test)]
+#[path = "store_tool_calls/page_tests.rs"]
+mod tool_calls_tests;
 
 pub(crate) fn run_tool_call_outcome(
     outcome: broca_records::record::DispatchOutcome,
@@ -1060,6 +1063,8 @@ fn run_tool_calls_cursor_token(
     run_start_seq: u64,
     run_end_seq: u64,
 ) -> Result<String, ServeError> {
+    #[cfg(test)]
+    tool_calls_tests::TOKENS.set(tool_calls_tests::TOKENS.get() + 1);
     let mut cursor = RunToolCallsCursor {
         version: 1,
         run_id: run_id.to_owned(),
@@ -1081,13 +1086,14 @@ fn run_tool_calls_cursor_token(
 fn next_run_tool_calls_cursor(
     entries: &[IndexedRunToolCall],
     index: usize,
+    after_batch: &[RunToolCallsPosition],
     context: &RunToolCallsPageContext<'_>,
 ) -> Result<Option<String>, ServeError> {
     if let Some(entry) = entries.get(index) {
         let position = indexed_run_tool_call_position(entry);
         return run_tool_calls_cursor_token(
             &position,
-            &entry.after_batch,
+            after_batch,
             context.run_id,
             context.lineage_id,
             context.run_start_seq,
@@ -1159,8 +1165,12 @@ pub(crate) fn run_tool_calls_answer(
     limit: usize,
     context: &RunToolCallsPageContext<'_>,
 ) -> Result<cortexkit_role_llm_runner::tool_calls::ToolCallsPage, ServeError> {
+    use broca_protocol::serialized_json_bytes;
     use cortexkit_role_llm_runner::tool_calls::ToolCallsPage;
 
+    // The first call of each batch, in order. A cursor names the ones after its own batch, which
+    // are the end of this list, so no call needs a list of its own.
+    let mut firsts: Vec<RunToolCallsPosition> = Vec::new();
     if let Some(cursor) = context.seed {
         let Some(index) = entries.iter().position(|entry| {
             entry.step_seq == cursor.step_seq && entry.call_index == cursor.call_index
@@ -1170,54 +1180,67 @@ pub(crate) fn run_tool_calls_answer(
             ));
         };
         entries.drain(..index);
-        for entry in &mut entries {
-            entry.after_batch = cursor.after_batch.clone();
-        }
     } else {
-        let mut future_batches = Vec::new();
         for entry in &entries {
-            if future_batches
+            if firsts
                 .last()
-                .is_none_or(|position: &RunToolCallsPosition| position.step_seq != entry.step_seq)
+                .is_none_or(|position| position.step_seq != entry.step_seq)
             {
-                future_batches.push(indexed_run_tool_call_position(entry));
+                firsts.push(indexed_run_tool_call_position(entry));
             }
         }
-        for entry in &mut entries {
-            entry.after_batch = future_batches
-                .iter()
-                .filter(|position| position.step_seq > entry.step_seq)
-                .cloned()
-                .collect();
-        }
     }
+    let next_cursor = |index: usize| {
+        let after_batch = match (context.seed, entries.get(index)) {
+            // A page that goes on from a cursor lists calls of the cursor's batch alone.
+            (Some(cursor), _) => &cursor.after_batch[..],
+            (None, Some(entry)) => {
+                &firsts[firsts.partition_point(|first| first.step_seq <= entry.step_seq)..]
+            }
+            (None, None) => &[],
+        };
+        next_run_tool_calls_cursor(&entries, index, after_batch, context)
+    };
 
     let run_id = context.run_id.to_owned();
     let max_bytes = broca_wire::role::READ_DEFAULT_MAX_BYTES;
-    let mut page_calls = Vec::new();
+    let empty_bytes = serialized_json_bytes(&ToolCallsPage::new(run_id.clone(), Vec::new()));
+    let next_bytes = |index: usize| -> Result<u64, ServeError> {
+        Ok(next_cursor(index)?.map_or(0, |next| {
+            let page = ToolCallsPage::new(run_id.clone(), Vec::new()).with_next(next);
+            serialized_json_bytes(&page) - empty_bytes
+        }))
+    };
+    // A long run's cursor is long, so its size is worked out only for a page that may be too
+    // large. No cursor is longer than the first call's, which names the most batches, but for the
+    // digits of its own position's four numbers.
+    let longest_next = if entries.is_empty() {
+        0
+    } else {
+        next_bytes(0)? + 4 * 20
+    };
+    let mut calls_bytes = 0;
     let mut consumed = 0usize;
-    while consumed < entries.len() && page_calls.len() < limit {
-        let entry = &entries[consumed];
-        let mut candidate_calls = page_calls.clone();
-        candidate_calls.push(entry.call.clone());
-        let mut candidate = ToolCallsPage::new(run_id.clone(), candidate_calls);
-        if let Some(next) = next_run_tool_calls_cursor(&entries, consumed + 1, context)? {
-            candidate = candidate.with_next(next);
+    while consumed < entries.len() && consumed < limit {
+        let call_bytes = serialized_json_bytes(&entries[consumed].call) + u64::from(consumed > 0);
+        let mut encoded_bytes = empty_bytes + calls_bytes + call_bytes;
+        if encoded_bytes + longest_next > max_bytes {
+            encoded_bytes += next_bytes(consumed + 1)?;
         }
-        let encoded_bytes = serde_json::to_vec(&candidate)
-            .map_err(|error| ServeError::Open(error.to_string(), None))?
-            .len() as u64;
-        if !page_calls.is_empty() && encoded_bytes > max_bytes {
+        if consumed > 0 && encoded_bytes > max_bytes {
             break;
         }
-        page_calls.push(entry.call.clone());
+        calls_bytes += call_bytes;
         consumed += 1;
         if encoded_bytes > max_bytes {
             break;
         }
     }
-    let mut page = ToolCallsPage::new(run_id.clone(), page_calls);
-    if let Some(next) = next_run_tool_calls_cursor(&entries, consumed, context)? {
+    let next = next_cursor(consumed)?;
+    entries.truncate(consumed);
+    let calls = entries.into_iter().map(|entry| entry.call).collect();
+    let mut page = ToolCallsPage::new(run_id.clone(), calls);
+    if let Some(next) = next {
         page = page.with_next(next);
     }
 
@@ -4776,10 +4799,23 @@ fn media_preflight_error(error: broca_core::RunError) -> ServeError {
             code: "media_unsupported",
             message,
         },
-        broca_core::RunError::Transient(message) => ServeError::Transient(message),
+        broca_core::RunError::Transient(message)
+        | broca_core::RunError::VaultReloadRefused(message) => ServeError::Transient(message),
         error => ServeError::InvalidParams {
             field: "content".into(),
             message: error.to_string(),
         },
     }
+}
+
+#[cfg(test)]
+#[test]
+fn vault_reload_refusal_matches_transient_for_media_preflight() {
+    use broca_core::RunError;
+
+    let text = "vault credential lookup failed";
+    let transient = media_preflight_error(RunError::Transient(text.into()));
+    let reload = media_preflight_error(RunError::VaultReloadRefused(text.into()));
+    assert!(matches!(&reload, ServeError::Transient(message) if message == text));
+    assert_eq!(reload.to_string(), transient.to_string());
 }

@@ -185,6 +185,11 @@ impl InProcessModuleEnd {
         self.terminal(request, FrameType::Response, body)
     }
 
+    /// Answer `request` with the refusal `body`.
+    pub(crate) fn refuse_with(&self, request: &Frame, body: &subc_protocol::ErrorBody) -> bool {
+        self.terminal(request, FrameType::Error, serde_json::to_vec(body).unwrap())
+    }
+
     pub(crate) fn refuse(&self, request: &Frame, code: &str) -> bool {
         self.terminal(
             request,

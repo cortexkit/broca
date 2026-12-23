@@ -209,13 +209,24 @@ async fn send(
     run: &str,
     plan: Option<broca_records::record::PlanManifest>,
 ) {
+    send_from("prefrontal-core", registry, bind, run, plan).await;
+}
+
+/// Sends the session its owner's next message, `owner` being the module that owns it.
+async fn send_from(
+    owner: &str,
+    registry: &LineageRegistry,
+    bind: &BindIdentity,
+    run: &str,
+    plan: Option<broca_records::record::PlanManifest>,
+) {
     let mut request: SubmissionRequest = serde_json::from_value(json!({
         "model":{"provider_module_id":"stub","model_id":"stub"},
         "input":[{"role":"user","content":[{"type":"text","text":"work"}]}]
     }))
     .unwrap();
     let owner = broca_protocol::BindPrincipal::Reserved {
-        module_id: "prefrontal-core".into(),
+        module_id: owner.into(),
     };
     request.principal = Some(owner.clone());
     request.scope = broca_protocol::SendScope::Stamped(broca_protocol::BindScope {
@@ -340,6 +351,56 @@ async fn starts(executor: &Executor, count: usize) {
         })
     })
     .await;
+}
+
+/// A later message is accepted without waiting for a provider that stopped answering while its
+/// program is the one read last, and one from the provider itself is accepted without waiting for
+/// it even then. Any other sender waits for a provider started again, up to the limit.
+#[tokio::test(start_paused = true)]
+async fn a_later_message_waits_only_for_a_provider_started_again_and_never_for_its_own_sender() {
+    let _serial = AFT_SESSION_TESTS.lock().await;
+    for (owner, restarted_wait) in [
+        ("prefrontal-core", Duration::from_secs(5)),
+        ("aft", Duration::ZERO),
+    ] {
+        let Session {
+            executor,
+            registry,
+            bind,
+            wire,
+            ..
+        } = session(&format!("no-wait-{owner}"), vec![step(false); 3], false).await;
+        *wire.spawn.lock().unwrap() = Some(1);
+        let frozen = crate::subc_plane::tests::run_transport_tests::plan("aft", true);
+        send_from(owner, &registry, &bind, "first", Some(frozen)).await;
+        starts(&executor, 1).await;
+        // A first message whose plan no admission just read has its own sender read beside it.
+        broca_test_support::wait_until("the provider's first read", || {
+            std::future::ready(match wire.catalog_reads.load(Ordering::SeqCst) {
+                1 => Ok(()),
+                reads => Err(format!("{reads} reads")),
+            })
+        })
+        .await;
+        wire.silent.store(true, Ordering::SeqCst);
+        for (run, spawn, wait) in [
+            ("same", 1, Duration::ZERO),
+            ("restarted", 2, restarted_wait),
+        ] {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            *wire.spawn.lock().unwrap() = Some(spawn);
+            let asked = Instant::now();
+            send_from(owner, &registry, &bind, run, None).await;
+            let waited = asked.elapsed();
+            assert!(
+                waited >= wait && waited < wait + Duration::from_secs(1),
+                "{owner}, {run}: accepted after {waited:?}"
+            );
+        }
+        assert_eq!(wire.catalog_reads.load(Ordering::SeqCst), 3, "{owner}");
+        starts(&executor, 3).await;
+        assert!(registry.stop_and_seal().await);
+    }
 }
 
 fn keyed_catalog(call_key: bool) -> serde_json::Value {

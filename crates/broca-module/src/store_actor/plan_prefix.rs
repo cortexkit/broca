@@ -522,17 +522,14 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         {
             phases.media_folds += 1;
         }
-        let records = self.session.stored_records(reader());
-        let history = Box::pin(records.media_history(through))
-            .await
-            .map_err(|error| format!("read the request's media history: {error:?}"))?;
-        let index = crate::store_media::SessionIndex::from_history(
+        let index = Box::pin(crate::store_media::SessionIndex::as_of(
             self.session,
-            reader(),
-            history,
+            || reader(),
             through,
             self.parts,
-        );
+        ))
+        .await
+        .map_err(|error| format!("read the request's media history: {error:?}"))?;
         Ok(index.for_run())
     }
 }
@@ -605,6 +602,7 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
                     config.cache.as_ref(),
                     config.family_id,
                     &model.provider_module_id,
+                    config.on_moonshot_paid_api(),
                 ) {
                     Some(CacheLifetime::Explicit(ttl)) => Some(ttl),
                     Some(CacheLifetime::Implicit) | None => None,
@@ -754,6 +752,8 @@ pub(super) fn render_config(
 
 #[cfg(test)]
 mod joined_tests;
+#[cfg(test)]
+mod media_cost_tests;
 #[cfg(test)]
 mod media_tests;
 

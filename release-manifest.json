@@ -1,7 +1,16 @@
 {
-  "requires_core": "0.24.99",
+  "requires_core": "0.25.12",
   "windows": {
     "status": "complete",
     "native_suite_passed": true
+  },
+  "stores": {
+    "grants.db": 1,
+    "late-results.db": 1,
+    "run-index.db": 1,
+    "system-one.db": 1
+  },
+  "formats": {
+    "sessions": 19
   }
 }

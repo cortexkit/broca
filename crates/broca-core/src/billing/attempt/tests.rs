@@ -7,6 +7,8 @@ use serde_json::json;
 use super::{compute_attempt_facts, AttemptEvidence, AttemptFact, StepAttemptBilling};
 use crate::billing::tests::{frame, started, step, synthetic_iteration_records, terminal, usage};
 
+mod logical_tiers;
+
 fn attempt(
     seq: u64,
     step_id: u64,
@@ -30,6 +32,7 @@ fn attempt(
         routed_model: None,
         estimated: Vec::new(),
         stopped_usage: None,
+        service_tiers: None,
     }
 }
 

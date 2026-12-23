@@ -235,8 +235,16 @@ pub struct StoreActor<B: SessionBackend> {
     /// What a cut still checks about sealed history, shared with the next actor to open it.
     sealed_view_summaries: Arc<SealedSummaryCache>,
     /// `session.apply_view` commands waiting for the compaction state, which a run holds while
-    /// it writes through this actor (see `apply_view`).
+    /// it writes through this actor, or for `summary_build` (see `apply_view`).
     pending_views: Vec<apply_view::PendingView>,
+    /// The read of sealed history the waiting views' check needs, off the actor.
+    summary_build: Option<apply_view::SummaryBuild>,
+    /// The last build failed, so the views that waited for it are checked with a read of the
+    /// actor's own.
+    summary_failed: bool,
+    /// Holds each `summary_build` until notified, so a test can act while one is running.
+    #[cfg(test)]
+    summary_build_gate: Option<Arc<tokio::sync::Notify>>,
     /// The module's stop, once the actor serves in a module: work a send waits on, such as its
     /// input transforms, gives up when it fires.
     seal: CancellationToken,
@@ -346,6 +354,10 @@ enum Exit {
     /// The session went idle at its idle deadline.
     Idle,
     Parked(Vec<crate::store_fanout::ParkedSubscription>),
+    /// A write failed, so nobody knows how much of it is in the log and the session accepts no
+    /// other. Opening the session again cuts the log back to what is known to be in it. The
+    /// subscriptions that were up to date wait for that open.
+    WriteFailed(Vec<crate::store_fanout::ParkedSubscription>),
     /// The module is stopping.
     Stop,
     Expired(u64),
@@ -453,6 +465,8 @@ struct Prepared {
 /// What a run drained from the queue starts from.
 struct Drained {
     submission: broca_protocol::SubmissionId,
+    /// The queued record selected a fresh-turn level, possibly Standard by omission.
+    frozen_tier: bool,
     /// When the queued send's message was accepted, which the message keeps.
     written_at_ms: Option<u64>,
     /// What the send's input transforms did when it was queued, as its record kept it.
@@ -478,6 +492,7 @@ enum Event {
     Request(Option<broca_session_loop::shared::Request>),
     Done(Result<StoreRunEnd, tokio::task::JoinError>),
     MediaBuilt(Result<MediaHistory, tokio::task::JoinError>),
+    SummaryBuilt(apply_view::SummaryBuilt),
     /// A warm's task ended.
     Warmed(
         Result<Result<broca_core::WarmSent, crate::executor::WarmError>, tokio::task::JoinError>,
@@ -562,7 +577,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.finish_pending_warm().await;
         self.stop_for_shutdown().await;
         self.collect_on_exit(&exit).await;
-        if !self.session.unsynced() {
+        if !self.session.unsynced() && !self.session.poisoned() {
             self.retire_recovery();
         }
         self.session
@@ -617,6 +632,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             compaction_session: Arc::default(),
             sealed_view_summaries: Arc::default(),
             pending_views: Vec::new(),
+            summary_build: None,
+            summary_failed: false,
+            #[cfg(test)]
+            summary_build_gate: None,
             held_release_pending: None,
             seal: CancellationToken::new(),
             fanout: None,
@@ -750,42 +769,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         crate::actor::SubscribeOutcome::Attached
     }
 
-    /// Work that keeps this session open past its idle deadline: a run, an owed sign-in
-    /// probe, a warm, an account-limit timer, or a subscriber.
-    /// A subscriber holds the actor until the stream can be parked without losing any controls.
-    fn idle_holds(&mut self) -> Vec<&'static str> {
-        let mut holds = Vec::new();
-        if self.sign_in_open_owed
-            && self
-                .sign_in_open_deadline
-                .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
-        {
-            // Waiting for readiness may hold an idle actor for at most two minutes.
-            // Shutdown still exits independently of idle holds.
-            holds.push("sign_in_probe");
-        }
-        if self.run.is_some() {
-            holds.push("active_run");
-        }
-        if self.warm.is_some() {
-            holds.push("manual_warm");
-        }
-        if self.account_limit_timer.is_some() {
-            holds.push("account_limit_pause");
-        }
-        if self.spend_limit_timer.is_some() {
-            holds.push("spend_limit_pause");
-        }
-        if self
-            .fanout
-            .as_mut()
-            .is_some_and(crate::store_fanout::StoreFanout::has_live_subscribers)
-        {
-            holds.push("live_subscriber");
-        }
-        holds
-    }
-
     /// The session's writer, storing setup parts not yet durable before each append.
     fn durable(
         &mut self,
@@ -850,7 +833,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             self.finish_pending_warm().await;
         }
         let stop_reason = match &exit {
-            Exit::Idle | Exit::Parked(_) => None,
+            Exit::Idle | Exit::Parked(_) | Exit::WriteFailed(_) => None,
             Exit::Expired(_) => Some("expired"),
             Exit::Cut(_) => Some("released_or_moving"),
             Exit::Closed => Some("released"),
@@ -861,9 +844,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             self.close_session_releases();
         }
         let close = match &exit {
-            Exit::Idle | Exit::Parked(_) | Exit::Expired(_) | Exit::Cut(_) => {
-                life.registry.begin_close(&self.key, life.gen)
-            }
+            Exit::Idle
+            | Exit::Parked(_)
+            | Exit::WriteFailed(_)
+            | Exit::Expired(_)
+            | Exit::Cut(_) => life.registry.begin_close(&self.key, life.gen),
             Exit::Closed | Exit::Stop => None,
         };
         // Sends still waiting for a sign-in probe's decision are answered so their callers
@@ -897,13 +882,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         )
         .await;
         let key = self.key.clone();
+        // After a failed write the session in memory can hold records its log doesn't, such as
+        // a run's end. Nothing durable may be decided from it: the next open reads the log.
+        let write_failed = self.session.poisoned();
         let untouched = self.created_and_untouched() && !matches!(exit, Exit::Cut(_));
         // Paused cancellation and queue retraction can finish without a run task returning.
         // Retire their registration while the lease is still held, only from durable state.
-        if !self.session.unsynced() {
+        if !self.session.unsynced() && !write_failed {
             self.retire_recovery();
         }
-        if matches!(exit, Exit::Idle | Exit::Parked(_)) && !untouched {
+        if matches!(exit, Exit::Idle | Exit::Parked(_)) && !untouched && !write_failed {
             self.keep_closing_head(&life.registry).await;
         }
         let release_waiter = self.release_waiter.take();
@@ -943,6 +931,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 "session closed idle"
             );
         }
+        if matches!(exit, Exit::WriteFailed(_)) {
+            tracing::warn!(
+                session = %broca_core::session_addr(&key),
+                "session closed after a failed write; the next request opens it again"
+            );
+        }
         life.registry.note_actor_close(exit.close_reason());
         match exit {
             Exit::Cut(reply) => {
@@ -960,7 +954,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     return;
                 }
             }
-            Exit::Parked(parked) if close.is_some() && !untouched => {
+            Exit::Parked(parked) | Exit::WriteFailed(parked) if close.is_some() && !untouched => {
                 // Publish under the lease, so a sweep cannot delete this session before it
                 // can find its subscribers, or a reopening actor start without them.
                 life.registry.park_subscribers(&key, parked);
@@ -1016,9 +1010,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // What the registry was last told holds the session open; `None` until it took a note,
         // which it refuses until this actor's slot reads open.
         let mut noted: Option<Vec<&'static str>> = None;
+        // Whether this actor answered a request that may write. A caller whose request raced a
+        // close opens the session again, so one that closed on a failed write before answering
+        // anyone would be opened and closed for that caller for as long as the disk stays full.
+        let mut answered = false;
         let clock = self.retention_clock.clone().unwrap_or_default();
         let mut clock_changes = clock.subscribe();
         loop {
+            if answered && self.run.is_none() && self.session.poisoned() {
+                return self.write_failed_exit().await;
+            }
             self.probe_sign_in_on_open().await;
             // What the last event's writes handed over, before anything else reads the index.
             self.absorb_media();
@@ -1052,6 +1053,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let spend_deadline = self.spend_deadline();
             let spend_due = spend_deadline.is_some_and(|deadline| deadline <= (self.now_ms)());
             let built = media_built(&mut self.media_build);
+            let summarized = apply_view::summary_built(&mut self.summary_build);
             let probe_wake = self
                 .sign_in_open_deadline
                 .filter(|_| self.sign_in_open_owed)
@@ -1096,6 +1098,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     end = &mut active.done => Event::Done(end),
                     result = warmed, if has_warm => Event::Warmed(result),
                     built = built => Event::MediaBuilt(built),
+                    summarized = summarized => Event::SummaryBuilt(summarized),
                     command = commands.recv(), if active.started => Event::Command(command),
                 },
                 None => tokio::select! {
@@ -1112,6 +1115,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     _ = expiry::wait(expiry_deadline, &clock) => continue,
                     result = warmed, if has_warm => Event::Warmed(result),
                     built = built => Event::MediaBuilt(built),
+                    summarized = summarized => Event::SummaryBuilt(summarized),
                     command = commands.recv() => Event::Command(command),
                     _ = expiry::wait(account_deadline, &clock) => {
                         Event::AccountLimit(timed_pause.expect("an account-limit timer is armed"))
@@ -1150,6 +1154,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
                 Event::Done(end) => self.finish_run(end).await,
                 Event::MediaBuilt(built) => self.media_built(built).await,
+                Event::SummaryBuilt(built) => self.take_summary(built),
                 Event::Warmed(result) => self.finish_warm(result).await,
                 Event::KeptWarm(record) => self.record_kept_warm(*record).await,
                 Event::Collect => self.collect_unreferenced().await,
@@ -1162,7 +1167,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 Event::Command(None) => return Exit::Closed,
                 Event::Command(Some(command)) => {
                     idle_deadline = idle_after(tokio::time::Instant::now());
+                    answered |= commands::may_write(&command);
                     if let LineageCmd::CutLock { reply, mode } = command {
+                        self.settle_views(commands).await;
                         use broca_wire::agent_data::busy::reason_codes::RUN_ACTIVE;
                         let mut busy = if self.run.is_some() {
                             Some(RUN_ACTIVE)
@@ -1216,7 +1223,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             self.report_event_hold(hold, commands, &phases);
             // Sends that waited for a sign-in probe's decision are handled once it has made it,
-            // oldest first.
+            // oldest first. They don't check `started`, as reading a new command does, because no
+            // run can be starting here: the probe's decision is a record, so they are handled as
+            // that record is written, while the probe's own task is still running and holds the
+            // session, or, when the probe leaves the pause as it was, on the paused run.
             if !self.awaiting_probe.is_empty() && !self.sign_in_probing() {
                 for command in std::mem::take(&mut self.awaiting_probe) {
                     let hold = Some((
@@ -1291,6 +1301,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 Event::MediaBuilt(built) => self.media_built(built).await,
                 Event::KeptWarm(record) => self.record_kept_warm(*record).await,
                 Event::Command(_)
+                | Event::SummaryBuilt(_)
                 | Event::Warmed(_)
                 | Event::IdleDeadline
                 | Event::Collect
@@ -1868,6 +1879,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     return false;
                 }
                 let mut request = *request;
+                if let Err(outcome) = service_tier::requested_level(&request) {
+                    let _ = reply.send(outcome);
+                    return false;
+                }
                 if matches!(
                     &request.scope,
                     broca_protocol::SendScope::Stamped(bind)
@@ -1899,6 +1914,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // sends name parameters in `inherit_frozen`. The fill comes after the retry
                 // lookup above, which matches the send as it arrived.
                 if !request.inherit_frozen.is_empty() {
+                    service_tier::own_level_wins(&mut request);
                     match send_phase!(phases, FrozenSettings, self.latest_run_config()) {
                         Ok(Some(config)) => {
                             crate::actor::inherit_frozen_parameters(&mut request, &config)
@@ -1985,19 +2001,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         }
                     }
                 }
-                // A send's service tier level is admitted once its model is known, before the
-                // plan's model-bearing items are checked.
-                let immediate_tier = match send_phase!(
-                    phases,
-                    FrozenSettings,
-                    self.admit_service_tier(&request, manifest.as_deref(), steering || joins)
-                ) {
-                    Ok(tier) => tier,
-                    Err(outcome) => {
-                        let _ = reply.send(outcome);
-                        return false;
-                    }
-                };
                 // A send that leaves its model to the session checks its plan's model-bearing
                 // items against the resolved model. A steer that still leaves its model to the
                 // session runs on the run it joins, so its plan is checked against the latest
@@ -2178,15 +2181,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     }
                 } else {
                     phases.details.branch = Some("start");
-                    self.start_or_defer_send(
-                        start,
-                        delivery,
-                        immediate_tier,
-                        reply,
-                        mailbox,
-                        phases,
-                    )
-                    .await;
+                    self.start_or_defer_send(start, delivery, reply, mailbox, phases)
+                        .await;
                 }
                 false
             }
@@ -3504,15 +3500,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 "store restart resume outcome");
             active.cancelling_pause = None;
         }
-        if self.restart_admitting
-            && self.session.operations().run.as_ref().is_some_and(|run| {
-                run.paused != Some(broca_protocol::PauseReason::Restart) || run.finished.is_some()
-            })
-        {
-            tracing::info!(target: "lifecycle", session = %broca_core::session_addr(&self.key),
-                run_id = %active.run_id.0, outcome = "continued",
-                "store restart resume outcome");
-            self.finish_restart_waiters(Ok(self.restart_recovery()));
+        if self.restart_admitting {
+            let run_id = active.run_id.clone();
+            if self.restart_wait_over() {
+                tracing::info!(target: "lifecycle", session = %broca_core::session_addr(&self.key),
+                    run_id = %run_id.0, outcome = "continued", "store restart resume outcome");
+                self.finish_restart_waiters(Ok(self.restart_recovery()));
+            }
         }
     }
 
@@ -3775,6 +3769,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // barrier, and the run's task has returned.
         self.release_finished_budget(&active.run_id).await;
         self.bill_owed().await;
+        // A result can be deposited for a held call while its run is being stopped, too late for
+        // the run to take it.
+        self.settle_ended_calls();
         let one_shot_ended = active.one_shot
             && completed
             && self
@@ -3988,7 +3985,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     Ok(class) => {
                         start.session_class = class;
                         let started = std::time::Instant::now();
-                        let result = match self.resolve_queued_tier(&mut start) {
+                        let result = match self.resolve_queued_tier(&mut start, drained.frozen_tier)
+                        {
                             Ok(()) => {
                                 self.freeze_plan(&mut start, mailbox.as_deref_mut(), phases)
                                     .await
@@ -4085,7 +4083,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .transpose()
                 .map_err(|error| format!("the queued send's {name}: {error}"))
         };
-        let mut request = queue::request_of(&send, &self.parts)?;
+        let frozen_tier = queue::has_frozen_tier(&send);
+        let mut request = queue::request_of_for_idle(&send, &self.parts)?;
         request.principal = principal("principal")?;
         // The send's marks, as its queued record kept them.
         let message_marks: Option<broca_protocol::MessageMarks> = send
@@ -4105,6 +4104,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         let identity = match queue::receipt_field(&send, "request_identity_digest") {
             Some(serde_json::Value::String(digest)) => digest.clone(),
+            // A frozen idle selection is admission state, not part of the caller's identity.
+            _ if frozen_tier => {
+                let mut original = request.clone();
+                original.service_tier_level = queue::service_tier_level(&send)?;
+                broca_core::submission_identity_digest(&original)
+            }
             // A send queued without a digest gets one computed from its request, as today.
             _ => broca_core::submission_identity_digest(&request),
         };
@@ -4165,6 +4170,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             start,
             Drained {
                 submission,
+                frozen_tier,
                 written_at_ms,
                 hooks,
                 media,
@@ -4258,6 +4264,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             system_note,
             accepted_at_ms: Some((self.now_ms)()),
         });
+        if service_tier::manifest_has_tier(&manifest) {
+            if let Err(error) = self.require_tier_floor().await {
+                return SessionRefreshOutcome::Error(error);
+            }
+        }
         match self.append_own(record).await {
             Ok(()) => {
                 if manifest
@@ -4895,6 +4906,8 @@ mod differential;
 mod entries_comparison;
 #[cfg(test)]
 mod head_turn_tests;
+#[cfg(test)]
+mod hold_cost;
 #[cfg(test)]
 mod import_tests;
 #[cfg(test)]

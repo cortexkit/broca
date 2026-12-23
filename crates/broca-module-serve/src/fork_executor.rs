@@ -81,6 +81,9 @@ impl LiveLoopExecutor {
                 AccountForOutcome::SelectionDisabled { .. } => {
                     Some(ForkCallRefusal::AccountBlocked { routing_code: "account_selection_disabled".into() })
                 }
+                AccountForOutcome::TierRefused(refusal) => {
+                    Some(ForkCallRefusal::AccountBlocked { routing_code: refusal.code().into() })
+                }
                 AccountForOutcome::ScopeEnded { .. } => {
                     // The routing route never opened, so routing admitted nothing to release.
                     Some(ForkCallRefusal::AccountHeld {
@@ -186,6 +189,9 @@ impl LiveLoopExecutor {
                     )))
                 }
             };
+        if let Err(error) = broca_module_serve::frozen_tier::check_run(config, job.base.route.is_some()) {
+            return ForkCallOutcome::Refused(ForkCallRefusal::Unsupported(error));
+        }
         if provider_id == "opencode-go" {
             frozen.opencode_go_session_id = Some(
                 broca_module_serve::opencode_go_identity::for_session(&job.head),
@@ -273,7 +279,12 @@ fn fork_is_routed(config: &broca_records::record::RunConfig) -> bool {
         .is_some_and(|decision| decision.path == broca_records::record::ACCOUNT_DECISION_ROUTED)
 }
 
-fn fork_service_tier(config: &broca_records::record::RunConfig) -> Option<&'static str> {
+fn fork_service_tier(config: &broca_records::record::RunConfig) -> Option<&str> {
+    // A head that asked for no level still records that it was sent at Standard. Its fork asks for
+    // no level either, so that routing sees the head's own request again.
+    if broca_protocol::frozen_applied_service_tier(&config.frozen_render_config).is_some() {
+        return frozen_abstract_routing_tier(config);
+    }
     // Older runs recorded flex, default or priority directly; preserve their routing spelling.
     config
         .service_tier

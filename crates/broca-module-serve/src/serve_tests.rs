@@ -2723,6 +2723,7 @@ async fn pending_bind_goodbye_cannot_publish_a_late_ack() {
                 scope: broca_protocol::SendScope::Unstamped,
                 stamped_project: None,
                 consumer_format: Default::default(),
+                call_mode: None,
             },
             cancel,
             refusal: Ok(None),
@@ -3174,6 +3175,11 @@ impl ServeHandler for BlockingProbeHandler {
 mod cancel_admission {
     use super::*;
     include!("serve_cancel_admission_tests.rs");
+}
+
+mod media_turn {
+    use super::*;
+    include!("serve_media_turn_tests.rs");
 }
 
 struct RetractPrincipalProbe;

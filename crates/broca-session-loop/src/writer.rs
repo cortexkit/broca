@@ -16,7 +16,9 @@ use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::fold::operations::Operations;
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::Record;
-use broca_session_store::session::{MediaError, NewInputMedia, Session, SessionError};
+use broca_session_store::session::{
+    is_cut_boundary, is_floor_anchor, MediaError, NewInputMedia, Session, SessionError,
+};
 
 /// A run appends one model attempt at a time. Its live observer takes the matching request
 /// facts during the append, without writing them to the session log.
@@ -71,6 +73,10 @@ pub trait Writer {
 
     /// Require the reader floor before storing a marked Chat run's render config.
     async fn require_chat_arrival_order(&mut self) -> Result<(), SessionError>;
+
+    /// Stamp new display-bearing terminal records under exclusive access to the actual writer.
+    /// The caller must keep that access until it appends this batch. Do not use for copied history.
+    fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError>;
 
     /// Appends `records` as one all-or-nothing batch and returns the first record's seq. With
     /// `barrier`, it returns only once the batch is durable.
@@ -189,6 +195,21 @@ pub trait Writer {
     /// whole when the folds keep only a summary of it, such as the compaction views.
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError>;
 
+    /// The ledger from the last attempt of the newest answered step on, oldest first, even if a
+    /// seal moved that step out of the open log.
+    async fn newest_answered_step(&self) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.open_log_records().await
+    }
+
+    /// The open batch's original replies and ledger records, even if a seal split them.
+    async fn open_call_records(
+        &self,
+    ) -> Result<broca_session_store::session::OpenCallRecords, SessionError> {
+        self.open_log_records()
+            .await
+            .map(broca_session_store::session::OpenCallRecords::open)
+    }
+
     /// The checkpoint and records needed to fold the session as it stood just before `seq`.
     async fn log_before(
         &self,
@@ -197,12 +218,14 @@ pub trait Writer {
         Err(SessionError::NotInMemory)
     }
 
-    /// Derive the session's Responses reasoning removals before `before_seq` (exclusive), or
-    /// through the current head when it is absent. A live session also reads attempts that a seal
-    /// moved from the open log into older, immutable ledger segments.
+    /// Derive the Responses reasoning removals of the message with ordinal `from_ordinal` and the
+    /// later ones, as reported before `before_seq` (exclusive), or through the current head when
+    /// it is absent. A live session also reads attempts that a seal moved from the open log into
+    /// older, immutable ledger segments, but none from before that message, which can't name it.
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        _from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<crate::responses_reasoning::ResponsesReasoningRemovals, SessionError> {
         let mut removals = crate::responses_reasoning::ResponsesReasoningRemovals::default();
@@ -279,12 +302,32 @@ pub trait Writer {
             .collect())
     }
 
+    /// The newest pause of the session's latest run `run_id`, with its seq. `None` when the run
+    /// never paused.
+    async fn newest_pause(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(u64, Arc<broca_session_store::record::Pause>)>, SessionError> {
+        Ok(self.open_log_records().await?.into_iter().rev().find_map(
+            |(seq, record)| match record {
+                Record::Pause(pause) if pause.run_id == run_id => Some((seq, Arc::new(pause))),
+                _ => None,
+            },
+        ))
+    }
+
     /// The start record of the session's run `run_id`, sealed or in the open log, found through
     /// the session's id lookup. `None` when the session has no such run.
     async fn run_start(
         &self,
         run_id: &str,
     ) -> Result<Option<broca_session_store::record::RunStart>, SessionError>;
+
+    /// [`Writer::run_start`] for each of `run_ids`, in their order, by one lookup for all.
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError>;
 
     /// The dispatch intent that recorded the call key `call_key`, sealed or in the open log,
     /// found through the session's id lookup. `None` when no intent of the session has it.
@@ -420,6 +463,10 @@ pub trait Writer {
 }
 
 impl<B: SessionBackend> Writer for Session<B> {
+    fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
+        Session::record_tool_outcome_watermarks(self, records)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         Session::require_cycle_guidance(self).await
     }
@@ -537,18 +584,49 @@ impl<B: SessionBackend> Writer for Session<B> {
     }
 
     async fn cut_records(&self) -> Result<Vec<Record>, SessionError> {
-        let records = self
-            .ledger_tail_until(|record| {
-                is_floor_anchor(record)
-                    || matches!(record, Record::RunStart(start) if start.renderer_version < 4 && self.operations.run.as_ref().is_none_or(|run| run.run_id != start.run_id))
-            })
-            .await?;
+        let stops = |record: &Record| {
+            is_floor_anchor(record)
+                || matches!(record, Record::RunStart(start) if start.renderer_version < 4 && self.operations.run.as_ref().is_none_or(|run| run.run_id != start.run_id))
+        };
+        if let Some(tail) = self.cut_tail() {
+            let from = tail
+                .iter()
+                .rposition(|(_, record)| stops(record))
+                .unwrap_or_default();
+            return Ok(tail[from..]
+                .iter()
+                .map(|(_, record)| record.clone())
+                .collect());
+        }
+        let records = self.ledger_tail_until(stops).await?;
         Ok(records
             .into_iter()
             .rev()
             .map(|(_, record)| record)
             .filter(is_cut_record)
             .collect())
+    }
+
+    async fn newest_answered_step(&self) -> Result<Vec<(u64, Record)>, SessionError> {
+        let mut answered: Option<(String, u64)> = None;
+        let mut records = self
+            .ledger_tail_until(|record| match (record, &answered) {
+                (Record::StepEnd(end), None) if end.stopped != Some(true) => {
+                    answered = Some((end.run_id.clone(), end.step_id));
+                    false
+                }
+                (Record::Attempt(attempt), Some((run_id, step_id))) => {
+                    attempt.run_id == *run_id && attempt.step_id == *step_id
+                }
+                // The step's start bounds the read when no attempt of it was recorded.
+                (Record::StepStart(start), Some((run_id, step_id))) => {
+                    start.run_id == *run_id && start.step_id == *step_id
+                }
+                _ => false,
+            })
+            .await?;
+        records.reverse();
+        Ok(records)
     }
 
     async fn run_has_attempt(&self, run_id: &str) -> Result<bool, SessionError> {
@@ -608,15 +686,19 @@ impl<B: SessionBackend> Writer for Session<B> {
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<crate::responses_reasoning::ResponsesReasoningRemovals, SessionError> {
-        let mut removals = crate::responses_reasoning::ResponsesReasoningRemovals::default();
-        for (seq, record) in self.ledger_tail_until(|_| false).await? {
-            if before_seq.is_none_or(|before| seq < before) {
-                removals.observe_record(run_id, &record);
-            }
-        }
-        Ok(removals)
+        let reports = self
+            .input_reports(from_ordinal, before_seq.unwrap_or(u64::MAX))
+            .await?;
+        Ok(
+            crate::responses_reasoning::ResponsesReasoningRemovals::from_reports(
+                run_id,
+                from_ordinal,
+                &reports,
+            ),
+        )
     }
 
     async fn accepted_send(
@@ -680,9 +762,10 @@ impl<B: SessionBackend> Writer for Session<B> {
                   + Send),
         barrier: bool,
     ) -> Result<Vec<Record>, SessionError> {
-        let records = build(&self.conversation, &self.operations, self.next_seq());
+        let mut records = build(&self.conversation, &self.operations, self.next_seq());
         if !records.is_empty() {
             let barrier = barrier || ends_run(&records);
+            self.record_tool_outcome_watermarks(&mut records)?;
             Session::append(self, &records, barrier).await?;
         }
         Ok(records)
@@ -716,6 +799,12 @@ impl<B: SessionBackend> Writer for Session<B> {
         Session::open_log_records(self).await
     }
 
+    async fn open_call_records(
+        &self,
+    ) -> Result<broca_session_store::session::OpenCallRecords, SessionError> {
+        Session::open_call_records(self).await
+    }
+
     async fn log_before(
         &self,
         seq: u64,
@@ -733,6 +822,13 @@ impl<B: SessionBackend> Writer for Session<B> {
         first: u64,
     ) -> Result<Vec<(u64, Record)>, SessionError> {
         Ok(self.kept_run_tail(run_id, first))
+    }
+
+    async fn newest_pause(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(u64, Arc<broca_session_store::record::Pause>)>, SessionError> {
+        Session::newest_pause(self, run_id).await
     }
 
     async fn enrollment(
@@ -809,6 +905,13 @@ impl<B: SessionBackend> Writer for Session<B> {
     ) -> Result<(), SessionError> {
         Session::keep_sealed_derived(self, value);
         Ok(())
+    }
+
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        self.find_run_starts(run_ids).await
     }
 
     async fn run_start(
@@ -966,20 +1069,9 @@ pub fn is_cut_attempt(record: &Record) -> bool {
     matches!(record, Record::Attempt(attempt) if attempt.is_cut())
 }
 
-// A restart's sealed_in_flight attempt records spend, not the request's signed floor
-// (see cut_attempt_record). Its missing floor is not evidence that no floor applied.
-// Keep walking across it so replay also sees any intervening configuration changes.
-fn is_floor_anchor(record: &Record) -> bool {
-    matches!(record, Record::Attempt(a) if a.is_cut() && a.outcome != "sealed_in_flight")
+fn is_cut_record(record: &Record) -> bool {
+    is_floor_anchor(record) || is_cut_boundary(record)
 }
 
-fn is_cut_record(record: &Record) -> bool {
-    is_floor_anchor(record)
-        || matches!(
-            record,
-            Record::RunStart(_)
-                | Record::ConfigRefrozen(_)
-                | Record::RefreshApplied(_)
-                | Record::TranscriptReverted(_)
-        )
-}
+#[cfg(test)]
+mod cut_tests;

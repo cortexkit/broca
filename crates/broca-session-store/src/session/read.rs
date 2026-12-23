@@ -341,7 +341,7 @@ impl<B: SessionBackend> Session<B> {
     /// The layout of sealed segment `object`: its header and index, read by ranges (the leading
     /// bytes, the footer, then the index), never its blocks. Kept while the session is open, so
     /// later reads of the segment fetch only their blocks. `None` when no such object is stored.
-    async fn sealed_layout(
+    pub(super) async fn sealed_layout(
         &self,
         object: &str,
         key: &crate::frame::FrameKey,
@@ -375,7 +375,7 @@ impl<B: SessionBackend> Session<B> {
 
     /// The records of block `position` of sealed segment `object`, whose layout is `layout`:
     /// fetches that block's bytes alone.
-    async fn sealed_block(
+    pub(super) async fn sealed_block(
         &self,
         object: &str,
         layout: &SegmentLayout,
@@ -1114,6 +1114,18 @@ impl<B: SessionBackend> Session<B> {
         kind: IdKind,
         id: &str,
     ) -> Result<Vec<(u64, Record)>, SessionError> {
+        let mut found = self.sealed_naming(kind, &[id]).await?;
+        found.retain(|(_, record)| idindex::names(record, kind, id));
+        Ok(found)
+    }
+
+    /// The sealed ledger records the id index holds for any of `ids` as a `kind`, in seq order. A
+    /// record of an id whose hash equals one of theirs is among them.
+    async fn sealed_naming(
+        &self,
+        kind: IdKind,
+        ids: &[&str],
+    ) -> Result<Vec<(u64, Record)>, SessionError> {
         let mut found = Vec::new();
         if let Some(root_name) = &self.head.id_index {
             let key = self.key.frame_key();
@@ -1124,19 +1136,18 @@ impl<B: SessionBackend> Session<B> {
                 key: &key,
             };
             let root: IndexRoot = index.read(root_name).await.map_err(SessionError::Index)?;
-            let hash = self.open_ids.hash(kind, id);
-            let seqs = index
-                .lookup(&root, &hash)
+            let hashes: Vec<_> = ids.iter().map(|id| self.open_ids.hash(kind, id)).collect();
+            let mut seqs = index
+                .lookup_all(&root, &hashes)
                 .await
-                .map_err(SessionError::Index)?;
+                .map_err(SessionError::Index)?
+                .concat();
+            seqs.sort_unstable();
+            seqs.dedup();
             if seqs.len() > SEALED_LOOKUP_IN_MEMORY {
                 self.storage_read()?;
             }
-            for (seq, record) in self.ledger_records(&seqs).await? {
-                if idindex::names(&record, kind, id) {
-                    found.push((seq, record));
-                }
-            }
+            found = self.ledger_records(&seqs).await?;
         }
         Ok(found)
     }
@@ -1152,15 +1163,8 @@ impl<B: SessionBackend> Session<B> {
         &self,
         run_id: &str,
     ) -> Result<Option<crate::record::RunStart>, SessionError> {
-        for (seq, at) in self.open_ids.find(IdKind::RunId, run_id) {
-            if matches!(at, idindex::OpenRecord::At(_)) {
-                continue;
-            }
-            if let Record::RunStart(start) = self.open_in_memory(seq, at)? {
-                if start.run_id == run_id {
-                    return Ok(Some((**start).clone()));
-                }
-            }
+        if let Some(start) = self.open_run_start(run_id)? {
+            return Ok(Some(start.clone()));
         }
         if self.head.id_index.is_none() {
             return Ok(None);
@@ -1179,6 +1183,60 @@ impl<B: SessionBackend> Session<B> {
             self.keep_sealed_run_start(start);
         }
         Ok(found)
+    }
+
+    /// The start of run `run_id` when the open log holds it, from memory.
+    fn open_run_start(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<&crate::record::RunStart>, SessionError> {
+        for (seq, at) in self.open_ids.find(IdKind::RunId, run_id) {
+            if matches!(at, idindex::OpenRecord::At(_)) {
+                continue;
+            }
+            if let Record::RunStart(start) = self.open_in_memory(seq, at)? {
+                if start.run_id == run_id {
+                    return Ok(Some(start));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`Self::find_run_start`] for each of `run_ids`, in their order. The sealed ones are looked
+    /// up together: each page of the id index and each block of the ledger is read once, where one
+    /// find after another reads the index's top pages again for every run.
+    pub async fn find_run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<crate::record::RunStart>>, SessionError> {
+        let mut starts = Vec::with_capacity(run_ids.len());
+        let mut sealed = std::collections::HashMap::<&str, Vec<usize>>::new();
+        for (at, run_id) in run_ids.iter().enumerate() {
+            let start = match self.open_run_start(run_id)? {
+                Some(start) => Some(start.clone()),
+                None => self
+                    .sealed_run_start_kept(run_id)
+                    .map(|start| (*start).clone()),
+            };
+            if start.is_none() {
+                sealed.entry(run_id).or_default().push(at);
+            }
+            starts.push(start);
+        }
+        if sealed.is_empty() || self.head.id_index.is_none() {
+            return Ok(starts);
+        }
+        let ids: Vec<&str> = sealed.keys().copied().collect();
+        for (_, record) in Box::pin(self.sealed_naming(IdKind::RunId, &ids)).await? {
+            let Record::RunStart(start) = record else {
+                continue;
+            };
+            for at in sealed.remove(start.run_id.as_str()).unwrap_or_default() {
+                starts[at] = Some((*start).clone());
+            }
+        }
+        Ok(starts)
     }
 
     /// The sealed start of run `run_id` an earlier [`Self::find_run_start`] kept, if any.
@@ -1442,10 +1500,49 @@ impl<B: SessionBackend> Session<B> {
         self.records_between_kept_as(first, last, false).await
     }
 
+    /// The records needed to restate the open batch's call facts. A ledger seal can move
+    /// the outcomes away from their replies, so read both streams from the batch's start
+    /// when that start predates the checkpoint. An ordinary batch needs only the open log.
+    pub async fn open_call_records(&self) -> Result<super::OpenCallRecords, SessionError> {
+        use super::OpenCallRecords;
+        let Some((run, batch, first)) = self.operations.run.as_ref().and_then(|run| {
+            let batch = run.open_batch.as_ref()?;
+            let first = minted_seq(batch.results_mid.as_deref()?)?;
+            Some((run, batch, first))
+        }) else {
+            return self.open_log_records().await.map(OpenCallRecords::open);
+        };
+        let sealed_before = self.attempt_position().tail_start;
+        if first >= sealed_before {
+            return self.open_log_records().await.map(OpenCallRecords::open);
+        }
+        let records = self.records_between(first, self.next_seq() - 1).await?;
+        match records.first() {
+            Some((seq, Record::BatchStart(start)))
+                if *seq == first
+                    && start.run_id == run.run_id
+                    && start.batch_id == batch.batch_id
+                    && start.mid == batch.results_mid =>
+            {
+                Ok(OpenCallRecords {
+                    records,
+                    sealed_before,
+                })
+            }
+            _ => Err(SessionError::Fold(format!(
+                "the start of open batch {} is missing at record {first}",
+                batch.batch_id
+            ))),
+        }
+    }
+
     /// [`Self::records_between`], except that a kept record whose content was released from
     /// memory comes in its released form (ids kept, content blocks released) rather than making
     /// the read go to storage. For a reader that reads only ids, kinds and counts, such as the
-    /// walk of a run's status, so a poll of a long run stays in memory.
+    /// walk of a run's status, so a poll of a long run stays in memory. The kept records serve it
+    /// whenever they are all there, on a writer too: the writer appended or loaded every one of
+    /// them, and reading its log back for each `session.head` of a running session read and
+    /// decoded the whole log.
     pub async fn records_between_released(
         &self,
         first: u64,
@@ -1468,8 +1565,7 @@ impl<B: SessionBackend> Session<B> {
         } else {
             BTreeMap::new()
         };
-        let kept = self
-            .reads_kept()
+        let kept = (released || self.reads_kept())
             .then(|| {
                 if released {
                     self.kept.between_released(first, last)

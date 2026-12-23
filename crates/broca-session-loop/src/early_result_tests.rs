@@ -238,16 +238,32 @@ async fn reload(backend: &'static MemoryBackend) -> Session<&'static MemoryBacke
         .unwrap()
 }
 
-/// The ids of the calls whose results the session holds, in the order they were written.
-async fn answered(session: &Session<&'static MemoryBackend>) -> Vec<String> {
+/// Finishes whose replies and outcomes were synced together, in append order.
+async fn committed_finishes(
+    session: &Session<&'static MemoryBackend>,
+) -> Vec<(String, u64, String, u64, u64)> {
     session
         .open_log_records()
         .await
         .unwrap()
-        .into_iter()
-        .filter_map(|(_, record)| match record {
-            Record::ToolOutcome(outcome) => Some(outcome.tool_call_id.0),
-            _ => None,
+        .windows(2)
+        .filter_map(|records| {
+            let (_, Record::ToolOutcome(outcome)) = &records[1] else {
+                return None;
+            };
+            let (_, Record::ToolReply(reply)) = &records[0] else {
+                panic!("a finish has no reply in its batch: {outcome:?}");
+            };
+            assert_eq!(reply.result.tool_call_id, outcome.tool_call_id);
+            let fact = outcome.display_fact.as_ref().expect("a stored finish");
+            assert_eq!(fact.unanswered, None);
+            Some((
+                outcome.tool_call_id.0.clone(),
+                fact.finished_at_ms.unwrap(),
+                fact.outcome.clone().unwrap(),
+                fact.output_bytes.unwrap(),
+                outcome.activity_watermark_ms.unwrap(),
+            ))
         })
         .collect()
 }
@@ -257,7 +273,17 @@ async fn a_calls_result_is_written_while_the_batchs_other_call_still_runs() {
     // Nothing is written after `bash` answers: whatever the session holds was written before.
     let backend = run_batch(true).await;
     let session = reload(backend).await;
-    assert_eq!(answered(&session).await, ["say-1"]);
+    assert_eq!(committed_finishes(&session).await, [say_finish()]);
+}
+
+fn say_finish() -> (String, u64, String, u64, u64) {
+    (
+        "say-1".into(),
+        1_800_000_000_000,
+        "ok".into(),
+        4,
+        1_800_000_000_000,
+    )
 }
 
 #[tokio::test]
@@ -267,7 +293,7 @@ async fn a_result_a_reader_could_see_survives_a_power_loss_before_the_batch_ends
     let backend = run_batch(true).await;
     let lost: &'static MemoryBackend = Box::leak(Box::new(backend.power_loss()));
     let session = reload(lost).await;
-    assert_eq!(answered(&session).await, ["say-1"]);
+    assert_eq!(committed_finishes(&session).await, [say_finish()]);
 }
 
 #[tokio::test]
@@ -275,8 +301,17 @@ async fn the_next_request_lists_the_results_in_the_calls_order() {
     let backend = run_batch(false).await;
     let session = reload(backend).await;
     assert_eq!(
-        answered(&session).await,
-        ["say-1", "bash-1"],
+        committed_finishes(&session).await,
+        [
+            say_finish(),
+            (
+                "bash-1".into(),
+                1_800_000_000_000,
+                "ok".into(),
+                5,
+                1_800_000_000_000
+            )
+        ],
         "written as they answered"
     );
     let results: Vec<String> = Writer::conversation(&session)

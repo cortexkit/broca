@@ -58,3 +58,16 @@ impl From<mpsc::UnboundedReceiver<LineageCmd>> for Commands {
         }
     }
 }
+
+/// Whether serving `command` can append to the session: everything but the reads and a
+/// subscription, which a session whose write failed still serves.
+pub(super) fn may_write(command: &LineageCmd) -> bool {
+    !matches!(
+        command,
+        LineageCmd::Status { .. }
+            | LineageCmd::RunState { .. }
+            | LineageCmd::StoreRead { .. }
+            | LineageCmd::MemoryReport { .. }
+            | LineageCmd::Subscribe { .. }
+    )
+}

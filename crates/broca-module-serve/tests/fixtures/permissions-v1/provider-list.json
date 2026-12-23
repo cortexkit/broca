@@ -1,0 +1,134 @@
+{
+  "method": "permissions.list",
+  "now_ms": 1060000,
+  "reply": {
+    "grants": [
+      {
+        "agent_id": "agent-alf",
+        "card_ref": "el_1",
+        "expires_at_ms": 2800000,
+        "granted_at_ms": 1000000,
+        "holder": {
+          "agent_id": "agent-alf",
+          "kind": "agent"
+        },
+        "id": "grt_01",
+        "module": "cerebellum",
+        "scope": "app",
+        "scope_label": "the app TextEdit",
+        "subject_label": "TextEdit"
+      },
+      {
+        "agent_id": "agent-alf",
+        "card_ref": "el_2",
+        "granted_at_ms": 1000000,
+        "group": "danger",
+        "holder": {
+          "agent_id": "agent-alf",
+          "kind": "agent"
+        },
+        "id": "grt_02",
+        "module": "cerebellum",
+        "scope": "whole_computer",
+        "scope_label": "the whole computer, including your mouse and keyboard",
+        "subject_label": "Whole computer"
+      },
+      {
+        "agent_id": "agent-alf",
+        "card_ref": "el_3",
+        "granted_at_ms": 1000000,
+        "holder": {
+          "agent_id": "agent-alf",
+          "kind": "agent"
+        },
+        "id": "grt_03",
+        "module": "cerebellum",
+        "scope": "site",
+        "scope_label": "the site github.com in the agent browser",
+        "subject_label": "github.com"
+      },
+      {
+        "agent_id": "agent-alf",
+        "card_ref": "el_4",
+        "expires_at_ms": 2800000,
+        "granted_at_ms": 1000000,
+        "group": "danger",
+        "holder": {
+          "agent_id": "agent-alf",
+          "kind": "agent"
+        },
+        "id": "grt_04",
+        "module": "cerebellum",
+        "scope": "all_sites",
+        "scope_label": "every site in the agent browser",
+        "subject_label": "All sites"
+      },
+      {
+        "agent_id": "agent-alf",
+        "card_ref": "el_5",
+        "expires_at_ms": 2800000,
+        "granted_at_ms": 1000000,
+        "holder": {
+          "agent_id": "agent-alf",
+          "kind": "worker",
+          "scope_ref": "scope:wkr-7f3a"
+        },
+        "id": "grt_05",
+        "module": "cerebellum",
+        "scope": "app",
+        "scope_label": "the app Preview",
+        "subject_label": "Preview"
+      },
+      {
+        "card_ref": "el_7",
+        "granted_at_ms": 1000000,
+        "holder": {
+          "flow_id": "flow_web_index",
+          "flow_install_id": "flowinst_9c41d2",
+          "flow_version": 3,
+          "kind": "flow"
+        },
+        "id": "grt_06",
+        "methods": [
+          "GET"
+        ],
+        "module": "claustrum",
+        "scope": "api_key",
+        "scope_label": "the search API key, for reads only",
+        "subject_label": "Search API"
+      },
+      {
+        "card_ref": "el_8",
+        "granted_at_ms": 1000000,
+        "holder": {
+          "flow_id": "flow_web_index",
+          "flow_install_id": "flowinst_1b77e0",
+          "flow_version": 4,
+          "kind": "flow"
+        },
+        "id": "grt_07",
+        "module": "claustrum",
+        "scope": "site_login",
+        "scope_label": "your news.example login",
+        "subject_label": "news.example"
+      },
+      {
+        "granted_at_ms": 1000000,
+        "holder": {
+          "kind": "schedule",
+          "schedule_ref": "sched_nightly"
+        },
+        "id": "grt_08",
+        "module": "claustrum",
+        "scope": "api_key",
+        "scope_label": "the archive API key",
+        "subject_label": "Archive"
+      }
+    ]
+  },
+  "request": {},
+  "route": {
+    "principal": "reserved:cingulate"
+  },
+  "tag": "permissions-v1"
+}

@@ -98,6 +98,7 @@ fn resolve(
     resolve_cache_policy(
         family,
         provider,
+        false,
         request,
         &CacheTtlTable::shipped_defaults(),
         &BindIdentity::new("/tmp/project", "runner", "session"),

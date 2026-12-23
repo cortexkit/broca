@@ -1,0 +1,1451 @@
+== the records, in order
+1 WriterOpened
+2 SetupStub
+3 RunStart
+4 Input
+5 Input
+6 EntryFacts
+7 EntryFacts
+8 StepStart
+9 Assistant
+10 StepEnd
+11 EntryFacts
+12 BatchStart
+13 ToolIntent
+14 ToolIntent
+15 ToolReply
+16 ToolOutcome
+17 ToolIntent
+18 ToolIntent
+19 ToolIntent
+20 DeliveryOrdered
+21 QueuedSend
+22 ToolReply
+23 ToolOutcome
+24 ToolReply
+25 ToolOutcome
+26 ToolReply
+27 ToolOutcome
+28 ToolReply
+29 ToolOutcome
+30 ToolReply
+31 ToolOutcome
+32 EntryFacts
+33 TurnFacts
+34 BatchEnd
+35 ResultAppend
+36 EntryFacts
+37 Delivery
+38 StepStart
+39 Assistant
+40 StepEnd
+41 EntryFacts
+42 RunEnd
+== a unit of the live stream
+{
+  "at": [
+    3,
+    0
+  ],
+  "event": {
+    "run_id": "r1",
+    "type": "run_started"
+  },
+  "record": "RunStart",
+  "unit": {
+    "run_id": "r1",
+    "type": "run_started"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    6,
+    0
+  ],
+  "event": {
+    "mid": "<generation>.6",
+    "type": "message_started"
+  },
+  "record": "EntryFacts",
+  "unit": {
+    "mid": "<generation>.6",
+    "type": "message_boundary"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    6,
+    1
+  ],
+  "event": {
+    "mid": "<generation>.6",
+    "type": "message_finished"
+  },
+  "record": "EntryFacts",
+  "unit": {
+    "mid": "<generation>.6",
+    "type": "message_boundary"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    7,
+    0
+  ],
+  "event": {
+    "mid": "<generation>.7",
+    "type": "message_started"
+  },
+  "record": "EntryFacts",
+  "unit": {
+    "mid": "<generation>.7",
+    "type": "message_boundary"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    7,
+    1
+  ],
+  "event": {
+    "mid": "<generation>.7",
+    "type": "message_finished"
+  },
+  "record": "EntryFacts",
+  "unit": {
+    "mid": "<generation>.7",
+    "type": "message_boundary"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    8,
+    0
+  ],
+  "event": {
+    "mid": "<generation>.8",
+    "type": "message_started"
+  },
+  "record": "StepStart",
+  "unit": {
+    "step_id": 1,
+    "type": "step_started"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    10,
+    0
+  ],
+  "event": {
+    "mid": "<generation>.8",
+    "type": "message_finished"
+  },
+  "record": "StepEnd",
+  "unit": {
+    "message": {
+      "content": [
+        {
+          "input": {},
+          "tool_call_id": "slow",
+          "tool_name": "read",
+          "type": "tool_call"
+        },
+        {
+          "input": {},
+          "tool_call_id": "clipped",
+          "tool_name": "read",
+          "type": "tool_call"
+        },
+        {
+          "input": {},
+          "tool_call_id": "forbidden",
+          "tool_name": "forbidden",
+          "type": "tool_call"
+        },
+        {
+          "input": {},
+          "tool_call_id": "failed",
+          "tool_name": "say",
+          "type": "tool_call"
+        },
+        {
+          "input": {},
+          "tool_call_id": "lost",
+          "tool_name": "read",
+          "type": "tool_call"
+        },
+        {
+          "input": {},
+          "tool_call_id": "noted",
+          "tool_name": "read",
+          "type": "tool_call"
+        }
+      ],
+      "message_id": "calls"
+    },
+    "type": "assistant_message"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    10,
+    1
+  ],
+  "event": null,
+  "record": "StepEnd",
+  "unit": {
+    "call": {
+      "input": {},
+      "tool_call_id": "slow",
+      "tool_name": "read"
+    },
+    "type": "tool_call"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    10,
+    2
+  ],
+  "event": null,
+  "record": "StepEnd",
+  "unit": {
+    "call": {
+      "input": {},
+      "tool_call_id": "clipped",
+      "tool_name": "read"
+    },
+    "type": "tool_call"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    10,
+    3
+  ],
+  "event": null,
+  "record": "StepEnd",
+  "unit": {
+    "call": {
+      "input": {},
+      "tool_call_id": "forbidden",
+      "tool_name": "forbidden"
+    },
+    "type": "tool_call"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    10,
+    4
+  ],
+  "event": null,
+  "record": "StepEnd",
+  "unit": {
+    "call": {
+      "input": {},
+      "tool_call_id": "failed",
+      "tool_name": "say"
+    },
+    "type": "tool_call"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    10,
+    5
+  ],
+  "event": null,
+  "record": "StepEnd",
+  "unit": {
+    "call": {
+      "input": {},
+      "tool_call_id": "lost",
+      "tool_name": "read"
+    },
+    "type": "tool_call"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    10,
+    6
+  ],
+  "event": null,
+  "record": "StepEnd",
+  "unit": {
+    "call": {
+      "input": {},
+      "tool_call_id": "noted",
+      "tool_name": "read"
+    },
+    "type": "tool_call"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    10,
+    7
+  ],
+  "event": null,
+  "record": "StepEnd",
+  "unit": {
+    "finish_reason": "tool_calls",
+    "step_id": 1,
+    "type": "step_finished",
+    "usage": {}
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    12,
+    0
+  ],
+  "event": {
+    "mid": "<generation>.12",
+    "type": "message_started"
+  },
+  "record": "BatchStart",
+  "unit": {
+    "mid": "<generation>.12",
+    "type": "message_boundary"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    13,
+    0
+  ],
+  "event": {
+    "arguments": "{}",
+    "call_key": "<sent calls>:13",
+    "mid": "<generation>.8",
+    "name": "read",
+    "schema_pin": "tp2:read:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:3",
+    "started_at": 4000000000000,
+    "tool_call_id": "slow",
+    "type": "tool_started"
+  },
+  "record": "ToolIntent",
+  "unit": {
+    "mid": "<generation>.8",
+    "type": "message_boundary"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    14,
+    0
+  ],
+  "event": {
+    "arguments": "{}",
+    "call_key": "<sent calls>:14",
+    "mid": "<generation>.8",
+    "name": "read",
+    "schema_pin": "tp2:read:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:3",
+    "started_at": 4000000000000,
+    "tool_call_id": "clipped",
+    "type": "tool_started"
+  },
+  "record": "ToolIntent",
+  "unit": {
+    "mid": "<generation>.8",
+    "type": "message_boundary"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    16,
+    0
+  ],
+  "event": {
+    "arguments": "{}",
+    "call_key": "<generation>.16",
+    "mid": "<generation>.8",
+    "name": "forbidden",
+    "started_at": 4000000000000,
+    "tool_call_id": "forbidden",
+    "type": "tool_started"
+  },
+  "record": "ToolOutcome",
+  "unit": {
+    "result": {
+      "is_error": true,
+      "output": {
+        "kind": "denied",
+        "reason": "not allowed"
+      },
+      "tool_call_id": "forbidden"
+    },
+    "type": "tool_result"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    16,
+    1
+  ],
+  "event": {
+    "tool_finished": "forbidden"
+  },
+  "record": "ToolOutcome",
+  "unit": {
+    "mid": "<generation>.8",
+    "type": "message_boundary"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    17,
+    0
+  ],
+  "event": {
+    "arguments": "{}",
+    "call_key": "<sent calls>:17",
+    "mid": "<generation>.8",
+    "name": "say",
+    "schema_pin": "tp2:say:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:3",
+    "started_at": 4000000000000,
+    "tool_call_id": "failed",
+    "type": "tool_started"
+  },
+  "record": "ToolIntent",
+  "unit": {
+    "mid": "<generation>.8",
+    "type": "message_boundary"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    18,
+    0
+  ],
+  "event": {
+    "arguments": "{}",
+    "call_key": "<sent calls>:18",
+    "mid": "<generation>.8",
+    "name": "read",
+    "schema_pin": "tp2:read:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:3",
+    "started_at": 4000000000000,
+    "tool_call_id": "lost",
+    "type": "tool_started"
+  },
+  "record": "ToolIntent",
+  "unit": {
+    "mid": "<generation>.8",
+    "type": "message_boundary"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    19,
+    0
+  ],
+  "event": {
+    "arguments": "{}",
+    "call_key": "<sent calls>:19",
+    "mid": "<generation>.8",
+    "name": "read",
+    "schema_pin": "tp2:read:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:3",
+    "started_at": 4000000000000,
+    "tool_call_id": "noted",
+    "type": "tool_started"
+  },
+  "record": "ToolIntent",
+  "unit": {
+    "mid": "<generation>.8",
+    "type": "message_boundary"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    23,
+    0
+  ],
+  "event": {
+    "tool_finished": "clipped"
+  },
+  "record": "ToolOutcome",
+  "unit": {
+    "result": {
+      "cut": {
+        "bytes_omitted": 5000,
+        "lines_omitted": 2
+      },
+      "is_error": false,
+      "output": {
+        "kind": "text",
+        "text": "kept"
+      },
+      "tool_call_id": "clipped"
+    },
+    "type": "tool_result"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    25,
+    0
+  ],
+  "event": {
+    "tool_finished": "noted"
+  },
+  "record": "ToolOutcome",
+  "unit": {
+    "result": {
+      "is_error": false,
+      "output": {
+        "kind": "text",
+        "text": "quick"
+      },
+      "tool_call_id": "noted"
+    },
+    "type": "tool_result"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    27,
+    0
+  ],
+  "event": {
+    "tool_finished": "failed"
+  },
+  "record": "ToolOutcome",
+  "unit": {
+    "result": {
+      "is_error": true,
+      "output": {
+        "kind": "error",
+        "message": "no voice"
+      },
+      "tool_call_id": "failed"
+    },
+    "type": "tool_result"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    29,
+    0
+  ],
+  "event": {
+    "tool_finished": "lost"
+  },
+  "record": "ToolOutcome",
+  "unit": {
+    "result": {
+      "is_error": true,
+      "output": {
+        "code": "outcome_unknown",
+        "kind": "error",
+        "message": "outcome_unknown: this tool call was sent and may have run, but no usable result was received: no reply came. Check before trying again."
+      },
+      "tool_call_id": "lost"
+    },
+    "type": "tool_result"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    31,
+    0
+  ],
+  "event": {
+    "tool_finished": "slow"
+  },
+  "record": "ToolOutcome",
+  "unit": {
+    "result": {
+      "is_error": false,
+      "output": {
+        "kind": "text",
+        "text": "done slowly"
+      },
+      "tool_call_id": "slow"
+    },
+    "type": "tool_result"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    34,
+    0
+  ],
+  "event": {
+    "mid": "<generation>.12",
+    "type": "message_finished"
+  },
+  "record": "BatchEnd",
+  "unit": {
+    "mid": "<generation>.12",
+    "type": "message_boundary"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    35,
+    0
+  ],
+  "event": {
+    "call_key": "<sent calls>:19",
+    "mid": "<generation>.12",
+    "part": 5,
+    "send_id": "sub-note",
+    "sender": "tools",
+    "text": "a note for the model",
+    "type": "notice_delivered"
+  },
+  "record": "ResultAppend",
+  "unit": {
+    "mid": "<generation>.12",
+    "type": "message_boundary"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    38,
+    0
+  ],
+  "event": {
+    "mid": "<generation>.38",
+    "type": "message_started"
+  },
+  "record": "StepStart",
+  "unit": {
+    "step_id": 2,
+    "type": "step_started"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    40,
+    0
+  ],
+  "event": {
+    "mid": "<generation>.38",
+    "type": "message_finished"
+  },
+  "record": "StepEnd",
+  "unit": {
+    "message": {
+      "content": [
+        {
+          "text": "done",
+          "type": "text"
+        }
+      ],
+      "message_id": "last"
+    },
+    "type": "assistant_message"
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    40,
+    1
+  ],
+  "event": null,
+  "record": "StepEnd",
+  "unit": {
+    "finish_reason": "stop",
+    "step_id": 2,
+    "type": "step_finished",
+    "usage": {
+      "input_tokens": 100,
+      "output_tokens": 20
+    }
+  }
+}
+== a unit of the live stream
+{
+  "at": [
+    42,
+    0
+  ],
+  "event": {
+    "reason": "completed",
+    "run_id": "r1",
+    "type": "run_finished"
+  },
+  "record": "RunEnd",
+  "unit": {
+    "final_step_finish_reason": "stop",
+    "reason": "completed",
+    "retries_used": 0,
+    "run_id": "r1",
+    "type": "run_finished",
+    "usage": {
+      "input_tokens": 100,
+      "output_tokens": 20
+    }
+  }
+}
+== the step's calls, as they end
+[
+  {
+    "call_key": "<sent calls>:13",
+    "dispatched_to": "tools",
+    "indeterminate": true,
+    "tool_call_id": "slow"
+  },
+  {
+    "call_key": "<sent calls>:14",
+    "dispatched_to": "tools",
+    "indeterminate": true,
+    "tool_call_id": "clipped"
+  },
+  {
+    "call_key": "<generation>.16",
+    "indeterminate": false,
+    "tool_call_id": "forbidden"
+  },
+  {
+    "call_key": "<sent calls>:17",
+    "dispatched_to": "tools",
+    "indeterminate": true,
+    "tool_call_id": "failed"
+  },
+  {
+    "call_key": "<sent calls>:18",
+    "dispatched_to": "tools",
+    "indeterminate": true,
+    "tool_call_id": "lost"
+  },
+  {
+    "call_key": "<sent calls>:19",
+    "dispatched_to": "tools",
+    "indeterminate": true,
+    "tool_call_id": "noted"
+  }
+]
+== the step's calls, as they end
+[
+  {
+    "call_key": "<sent calls>:13",
+    "dispatched_to": "tools",
+    "indeterminate": true,
+    "tool_call_id": "slow"
+  },
+  {
+    "call_key": "<sent calls>:14",
+    "dispatched_to": "tools",
+    "indeterminate": false,
+    "tool_call_id": "clipped"
+  },
+  {
+    "call_key": "<generation>.16",
+    "indeterminate": false,
+    "tool_call_id": "forbidden"
+  },
+  {
+    "call_key": "<sent calls>:17",
+    "dispatched_to": "tools",
+    "indeterminate": true,
+    "tool_call_id": "failed"
+  },
+  {
+    "call_key": "<sent calls>:18",
+    "dispatched_to": "tools",
+    "indeterminate": true,
+    "tool_call_id": "lost"
+  },
+  {
+    "call_key": "<sent calls>:19",
+    "dispatched_to": "tools",
+    "indeterminate": true,
+    "tool_call_id": "noted"
+  }
+]
+== the step's calls, as they end
+[
+  {
+    "call_key": "<sent calls>:13",
+    "dispatched_to": "tools",
+    "indeterminate": true,
+    "tool_call_id": "slow"
+  },
+  {
+    "call_key": "<sent calls>:14",
+    "dispatched_to": "tools",
+    "indeterminate": false,
+    "tool_call_id": "clipped"
+  },
+  {
+    "call_key": "<generation>.16",
+    "indeterminate": false,
+    "tool_call_id": "forbidden"
+  },
+  {
+    "call_key": "<sent calls>:17",
+    "dispatched_to": "tools",
+    "indeterminate": true,
+    "tool_call_id": "failed"
+  },
+  {
+    "call_key": "<sent calls>:18",
+    "dispatched_to": "tools",
+    "indeterminate": true,
+    "tool_call_id": "lost"
+  },
+  {
+    "call_key": "<sent calls>:19",
+    "dispatched_to": "tools",
+    "indeterminate": false,
+    "tool_call_id": "noted"
+  }
+]
+== the step's calls, as they end
+[
+  {
+    "call_key": "<sent calls>:13",
+    "dispatched_to": "tools",
+    "indeterminate": true,
+    "tool_call_id": "slow"
+  },
+  {
+    "call_key": "<sent calls>:14",
+    "dispatched_to": "tools",
+    "indeterminate": false,
+    "tool_call_id": "clipped"
+  },
+  {
+    "call_key": "<generation>.16",
+    "indeterminate": false,
+    "tool_call_id": "forbidden"
+  },
+  {
+    "call_key": "<sent calls>:17",
+    "dispatched_to": "tools",
+    "indeterminate": false,
+    "tool_call_id": "failed"
+  },
+  {
+    "call_key": "<sent calls>:18",
+    "dispatched_to": "tools",
+    "indeterminate": true,
+    "tool_call_id": "lost"
+  },
+  {
+    "call_key": "<sent calls>:19",
+    "dispatched_to": "tools",
+    "indeterminate": false,
+    "tool_call_id": "noted"
+  }
+]
+== the step's calls, as they end
+[
+  {
+    "call_key": "<sent calls>:13",
+    "dispatched_to": "tools",
+    "indeterminate": true,
+    "tool_call_id": "slow"
+  },
+  {
+    "call_key": "<sent calls>:14",
+    "dispatched_to": "tools",
+    "indeterminate": false,
+    "tool_call_id": "clipped"
+  },
+  {
+    "call_key": "<generation>.16",
+    "indeterminate": false,
+    "tool_call_id": "forbidden"
+  },
+  {
+    "call_key": "<sent calls>:17",
+    "dispatched_to": "tools",
+    "indeterminate": false,
+    "tool_call_id": "failed"
+  },
+  {
+    "call_key": "<sent calls>:18",
+    "dispatched_to": "tools",
+    "indeterminate": false,
+    "tool_call_id": "lost"
+  },
+  {
+    "call_key": "<sent calls>:19",
+    "dispatched_to": "tools",
+    "indeterminate": false,
+    "tool_call_id": "noted"
+  }
+]
+== a message, read
+{
+  "created_at": 4000000000000,
+  "message": {
+    "content": [
+      {
+        "text": "do work",
+        "type": "text"
+      }
+    ],
+    "role": "system"
+  },
+  "mid": "<generation>.6",
+  "ordinal": 1,
+  "part_keys": [
+    "m0#0"
+  ],
+  "role": "system",
+  "run": {
+    "episode": "r1",
+    "final": false,
+    "run_id": "r1"
+  },
+  "tool_times": null,
+  "written_at": 4000000000000
+}
+== its digests
+[
+  "6e51a93244ebc73d32d9547b0e62f0a86006292c9a1ee09a1fcac47adbe9fdc8",
+  [
+    {
+      "digest": "aa8be2b8a3932a2ac11d0bde1e562a226f869e9993332e1f9fe2b2e82fd10291",
+      "part": "m0#0"
+    }
+  ]
+]
+== a message, read
+{
+  "created_at": 4000000000000,
+  "message": {
+    "content": [
+      {
+        "text": "hello",
+        "type": "text"
+      }
+    ],
+    "role": "user"
+  },
+  "mid": "<generation>.7",
+  "ordinal": 2,
+  "part_keys": [
+    "m1#0"
+  ],
+  "role": "user",
+  "run": {
+    "episode": "r1",
+    "final": false,
+    "run_id": "r1"
+  },
+  "tool_times": null,
+  "written_at": 4000000000000
+}
+== its digests
+[
+  "605b2cd3bceaf2d08e7ba22785ed603b5cce260a16f3215a2b9751da809810e2",
+  [
+    {
+      "digest": "b8194519d144679feb0d9b340dc852bdd6a35ad28074e1ee3a3bae47a04a7f51",
+      "part": "m1#0"
+    }
+  ]
+]
+== a message, read
+sha256:dcfcfb72d5fc5c2fff8df540af6e08a5c9b99618630d75d5a510339c61522db2 (2095 bytes)
+== its digests
+[
+  "581651ce9ce557aa20b5db4b6d62ddaa3a9bf9de2b353162562e77cbeee80342",
+  [
+    {
+      "digest": "63482d1da13c33a18c97a2cd8995e90a46256b2bba85b847e2a3dac75274db72",
+      "part": "m2#0"
+    },
+    {
+      "digest": "ccb04d363b73390abfeaf19d5ea9b2dda8f19324d145a4af5183a41b28c4146a",
+      "part": "m2#1"
+    },
+    {
+      "digest": "5500a4d23da60cbfca2e14869089497b3ccc1540d2c1bb0048dd3ebfd663518e",
+      "part": "m2#2"
+    },
+    {
+      "digest": "2ef41e81e1a9d696b8435170605ca963943f6149c72a3d5c4c0f0110f58e7bf3",
+      "part": "m2#3"
+    },
+    {
+      "digest": "074bbe32633660f072fcaa19ad5480913c2fd8ffcaee103ce82e16b00bd25044",
+      "part": "m2#4"
+    },
+    {
+      "digest": "f07cc4cfac943053217c68e5596e7ff60c4fae8e909e1f3374d487b25bca6f30",
+      "part": "m2#5"
+    }
+  ]
+]
+== a call it made
+{
+  "call_key": "<sent calls>:13",
+  "finished_at": 4000000000050,
+  "schema_pin": "tp2:read:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:3",
+  "started_at": 4000000000000,
+  "tool_call_id": "slow"
+}
+== a call it made
+{
+  "call_key": "<sent calls>:14",
+  "finished_at": 4000000000010,
+  "schema_pin": "tp2:read:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:3",
+  "started_at": 4000000000000,
+  "tool_call_id": "clipped"
+}
+== a call it made
+{
+  "call_key": "<generation>.16",
+  "tool_call_id": "forbidden",
+  "unanswered": "denied"
+}
+== a call it made
+{
+  "call_key": "<sent calls>:17",
+  "finished_at": 4000000000030,
+  "schema_pin": "tp2:say:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:3",
+  "started_at": 4000000000000,
+  "tool_call_id": "failed"
+}
+== a call it made
+{
+  "call_key": "<sent calls>:18",
+  "schema_pin": "tp2:read:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:3",
+  "started_at": 4000000000000,
+  "tool_call_id": "lost",
+  "unanswered": "interrupted"
+}
+== a call it made
+{
+  "call_key": "<sent calls>:19",
+  "finished_at": 4000000000020,
+  "schema_pin": "tp2:read:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:3",
+  "started_at": 4000000000000,
+  "tool_call_id": "noted"
+}
+== a message, read
+{
+  "message": {
+    "content": [
+      {
+        "is_error": false,
+        "output": {
+          "kind": "text",
+          "text": "done slowly"
+        },
+        "tool_call_id": "slow",
+        "type": "tool_result"
+      },
+      {
+        "cut": {
+          "bytes_omitted": 5000,
+          "lines_omitted": 2
+        },
+        "is_error": false,
+        "output": {
+          "kind": "text",
+          "text": "kept"
+        },
+        "tool_call_id": "clipped",
+        "type": "tool_result"
+      },
+      {
+        "is_error": true,
+        "output": {
+          "kind": "denied",
+          "reason": "not allowed"
+        },
+        "tool_call_id": "forbidden",
+        "type": "tool_result"
+      },
+      {
+        "is_error": true,
+        "output": {
+          "kind": "error",
+          "message": "no voice"
+        },
+        "tool_call_id": "failed",
+        "type": "tool_result"
+      },
+      {
+        "is_error": true,
+        "output": {
+          "code": "outcome_unknown",
+          "kind": "error",
+          "message": "outcome_unknown: this tool call was sent and may have run, but no usable result was received: no reply came. Check before trying again."
+        },
+        "tool_call_id": "lost",
+        "type": "tool_result"
+      },
+      {
+        "is_error": false,
+        "output": {
+          "kind": "text",
+          "text": "quick"
+        },
+        "tool_call_id": "noted",
+        "type": "tool_result"
+      }
+    ],
+    "role": "tool"
+  },
+  "mid": "<generation>.12",
+  "notices": [
+    {
+      "call_key": "<sent calls>:19",
+      "delivered_as": "tool_result",
+      "part": 5,
+      "send_id": "sub-note",
+      "sender": "tools",
+      "text": "a note for the model"
+    }
+  ],
+  "ordinal": 4,
+  "part_keys": [
+    "m3#0",
+    "m3#1",
+    "m3#2",
+    "m3#3",
+    "m3#4",
+    "m3#5"
+  ],
+  "role": "tool",
+  "run": {
+    "episode": "r1",
+    "final": false,
+    "run_id": "r1"
+  },
+  "tool_times": null,
+  "written_at": 4000000000050
+}
+== its digests
+[
+  "1c092c28bb9197efcfdb14890bc58f6ebe30fd4f019fb2d5e5bd994a5e74fbd8",
+  [
+    {
+      "digest": "15b57818dcd291150caef6b5a29368c741e250cb28820d13046a3f35086abd50",
+      "part": "m3#0"
+    },
+    {
+      "digest": "f2c17762269f9effc382e2424780f5fd760a771801b45e0938a84807fa4c4105",
+      "part": "m3#1"
+    },
+    {
+      "digest": "afdf3059e5b00ba8d756928403356d282d5071d39f56d5e3a2cebe3c07f9ecdc",
+      "part": "m3#2"
+    },
+    {
+      "digest": "915071c26df90b56a69bfbe0ece224dec329640a80059f64931334442864fabe",
+      "part": "m3#3"
+    },
+    {
+      "digest": "a6fd0f5d97c80c4b91c00b67aa4afa2ab67066f67c947dbea1ad957085ecf914",
+      "part": "m3#4"
+    },
+    {
+      "digest": "381b47a93df79a67909d28a2743a9cff2d5ef0858178ff18416a5bbbe1b4ca8e",
+      "part": "m3#5"
+    }
+  ]
+]
+== a message, read
+{
+  "completed_at": 4000000000050,
+  "message": {
+    "content": [
+      {
+        "text": "done",
+        "type": "text"
+      }
+    ],
+    "origin": {
+      "model_id": "m",
+      "provider_module_id": "stub"
+    },
+    "role": "assistant"
+  },
+  "mid": "<generation>.38",
+  "ordinal": 5,
+  "part_keys": [
+    "m4#0"
+  ],
+  "role": "assistant",
+  "run": {
+    "episode": "r1",
+    "final": true,
+    "run_id": "r1"
+  },
+  "tool_times": null,
+  "written_at": 4000000000050
+}
+== its digests
+[
+  "db8b8f2db6ccc796c9763a078efdf7254b10f562db48ceef5f3bddcb34fe905f",
+  [
+    {
+      "digest": "d99890e1c8091fb3f500b540ce0831454e3dccf1888586f7938b278230daff93",
+      "part": "m4#0"
+    }
+  ]
+]
+== the head
+{
+  "first_ordinal": 1,
+  "history_version": 1,
+  "incarnation": "<incarnation>",
+  "last_ordinal": 5,
+  "last_run_state": {
+    "reason": "completed",
+    "run_id": "r1",
+    "state": "completed"
+  },
+  "model": {
+    "model": "m",
+    "provider": "stub"
+  },
+  "usage": {
+    "by_model": [
+      {
+        "input_tokens": 100,
+        "model": "m",
+        "output_tokens": 20,
+        "provider": "stub",
+        "steps": 2,
+        "unreported_steps": 1
+      }
+    ],
+    "input_tokens": 100,
+    "output_tokens": 20,
+    "since": "r1",
+    "steps": 2,
+    "unreported_steps": 1
+  }
+}
+== the next model request
+{
+  "generation": {},
+  "prompt": null,
+  "response_format": {
+    "type": "text"
+  },
+  "tool_choice": {
+    "type": "auto"
+  },
+  "tools": [
+    {
+      "description": "fixture",
+      "execution_mode": "parallel",
+      "input_schema": {
+        "type": "object"
+      },
+      "module": "fixture",
+      "name": "read"
+    },
+    {
+      "description": "fixture",
+      "execution_mode": "parallel",
+      "input_schema": {
+        "type": "object"
+      },
+      "module": "fixture",
+      "name": "say"
+    },
+    {
+      "description": "fixture",
+      "execution_mode": "parallel",
+      "input_schema": {
+        "type": "object"
+      },
+      "module": "fixture",
+      "name": "forbidden"
+    },
+    {
+      "description": "fixture",
+      "execution_mode": "parallel",
+      "input_schema": {
+        "type": "object"
+      },
+      "module": "fixture",
+      "name": "vetoed"
+    },
+    {
+      "description": "fixture",
+      "execution_mode": "parallel",
+      "input_schema": {
+        "type": "object"
+      },
+      "module": "fixture",
+      "name": "hook_down"
+    },
+    {
+      "description": "fixture",
+      "execution_mode": "parallel",
+      "input_schema": {
+        "type": "object"
+      },
+      "module": "fixture",
+      "name": "cut_in_hook"
+    }
+  ]
+}
+== a message it sends
+{
+  "content": [
+    {
+      "text": "do work",
+      "type": "text"
+    }
+  ],
+  "role": "system"
+}
+== a message it sends
+{
+  "content": [
+    {
+      "text": "hello",
+      "type": "text"
+    }
+  ],
+  "role": "user"
+}
+== a message it sends
+{
+  "content": [
+    {
+      "input": {},
+      "tool_call_id": "slow",
+      "tool_name": "read",
+      "type": "tool_call"
+    },
+    {
+      "input": {},
+      "tool_call_id": "clipped",
+      "tool_name": "read",
+      "type": "tool_call"
+    },
+    {
+      "input": {},
+      "tool_call_id": "forbidden",
+      "tool_name": "forbidden",
+      "type": "tool_call"
+    },
+    {
+      "input": {},
+      "tool_call_id": "failed",
+      "tool_name": "say",
+      "type": "tool_call"
+    },
+    {
+      "input": {},
+      "tool_call_id": "lost",
+      "tool_name": "read",
+      "type": "tool_call"
+    },
+    {
+      "input": {},
+      "tool_call_id": "noted",
+      "tool_name": "read",
+      "type": "tool_call"
+    }
+  ],
+  "origin": {
+    "model_id": "m",
+    "provider_module_id": "stub"
+  },
+  "role": "assistant"
+}
+== a message it sends
+{
+  "content": [
+    {
+      "is_error": false,
+      "output": {
+        "kind": "text",
+        "text": "done slowly"
+      },
+      "tool_call_id": "slow",
+      "type": "tool_result"
+    },
+    {
+      "cut": {
+        "bytes_omitted": 5000,
+        "lines_omitted": 2
+      },
+      "is_error": false,
+      "output": {
+        "kind": "text",
+        "text": "kept"
+      },
+      "tool_call_id": "clipped",
+      "type": "tool_result"
+    },
+    {
+      "is_error": true,
+      "output": {
+        "kind": "denied",
+        "reason": "not allowed"
+      },
+      "tool_call_id": "forbidden",
+      "type": "tool_result"
+    },
+    {
+      "is_error": true,
+      "output": {
+        "kind": "error",
+        "message": "no voice"
+      },
+      "tool_call_id": "failed",
+      "type": "tool_result"
+    },
+    {
+      "is_error": true,
+      "output": {
+        "code": "outcome_unknown",
+        "kind": "error",
+        "message": "outcome_unknown: this tool call was sent and may have run, but no usable result was received: no reply came. Check before trying again."
+      },
+      "tool_call_id": "lost",
+      "type": "tool_result"
+    },
+    {
+      "is_error": false,
+      "output": {
+        "kind": "text",
+        "text": "quick\n\na note for the model"
+      },
+      "tool_call_id": "noted",
+      "type": "tool_result"
+    }
+  ],
+  "role": "tool"
+}

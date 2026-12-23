@@ -21,6 +21,7 @@ cipher_tests!(
     a_seal_names_the_same_index_until_media_change_and_cleanup_deletes_the_old_one,
     a_session_without_media_keeps_its_step_counter_across_a_seal_without_an_index,
     media_history_reads_the_open_log_only_once_across_a_seal,
+    a_history_read_in_parts_folds_as_one_read_whole,
     a_missing_damaged_or_unknown_index_is_its_own_answer,
     restore_treats_the_named_index_as_part_of_the_session,
     an_undo_cuts_the_index_at_the_message_it_returns_to,
@@ -606,6 +607,84 @@ fn media_history_reads_the_open_log_only_once_across_a_seal(cipher: Cipher) {
     });
 }
 
+/// What the media fold hands over for the records through `through`, read all at once and folded
+/// over a conversation that keeps every message.
+async fn folded_whole<B: SessionBackend>(session: &Session<B>, through: u64) -> MediaFeed {
+    let place = session.place();
+    let mut feed = MediaFeed::default();
+    let mut fold = MediaFold::default();
+    let mut conversation = super::super::stored::first_log_checkpoint(place.head).conversation;
+    let mut operations = Operations::default();
+    let records = match through {
+        0 => Vec::new(),
+        through => place.records_between(1, through).await.unwrap(),
+    };
+    for (seq, record) in &records {
+        if operations.open_change.is_some() {
+            operations = place.log_start(*seq).await.unwrap().operational;
+        }
+        fold.apply(*seq, record, &conversation, &operations, &mut feed);
+        super::super::apply(&mut conversation, &mut operations, *seq, record).unwrap();
+    }
+    fold.flush(&mut feed);
+    if !fold.has_captured() {
+        feed.start = Some(fold.start(&operations));
+    }
+    feed
+}
+
+/// Through any record, a history read a part at a time hands over what one read whole does, and
+/// so does what the log holding the record started from, followed by that log's records.
+fn a_history_read_in_parts_folds_as_one_read_whole(cipher: Cipher) {
+    use crate::synthetic::{write_long, Long};
+    let backend = MemoryBackend::default();
+    block_on(async {
+        let mut session = Session::create(&backend, addr(), triple(), &deployment(cipher), false)
+            .await
+            .unwrap();
+        session.feed_media().await.unwrap();
+        let mut writer = Writer::new(session, StoredMediaIndex::default(), 0).await;
+        plain_run(&mut writer).await;
+        let steered = photo_run_until_a_steer(&mut writer).await;
+        writer.seal().await;
+        photo_run_from_the_steer(&mut writer, steered).await;
+        // Several cuts seal the images, and all but the last of the runs after them.
+        let long = Long {
+            run_messages: 8,
+            window: 12,
+            seal_in_run: true,
+            ..Long::new(90)
+        };
+        write_long(&mut writer.session, &long, |_| {})
+            .await
+            .unwrap();
+        let session = &writer.session;
+        assert!(session.conversation.window_start() > 60);
+        let records = session.stored_records(&backend);
+        let mut starts = std::collections::BTreeSet::new();
+        for through in 0..session.next_seq() {
+            let whole = folded_whole(session, through).await;
+            assert_eq!(
+                records.media_history(through).await.unwrap(),
+                whole,
+                "through {through}"
+            );
+            let loaded = records.media_at(through).await.unwrap();
+            starts.insert(loaded.through);
+            let mut before = folded_whole(session, loaded.through).await;
+            before.items.extend(loaded.feed.items);
+            before.objects.extend(loaded.feed.objects);
+            assert_eq!(
+                (before.items, before.objects),
+                (whole.items, whole.objects),
+                "through {through} from {}",
+                loaded.through
+            );
+        }
+        assert!(starts.len() > 4, "{starts:?}");
+    });
+}
+
 /// The index a checkpoint names reads back as three distinct answers when it isn't whole:
 /// missing, damaged (it doesn't open, doesn't decode, or its parts disagree), or of a version
 /// this build doesn't read. None of them reads as "no media".
@@ -626,11 +705,21 @@ fn a_missing_damaged_or_unknown_index_is_its_own_answer(cipher: Cipher) {
     });
     let saved = || {
         block_on(async {
-            Session::load_feeding_media(&backend, addr(), &triple(), &deployment(cipher))
+            let saved =
+                Session::load_feeding_media(&backend, addr(), &triple(), &deployment(cipher))
+                    .await
+                    .unwrap()
+                    .1
+                    .saved;
+            // A lookup of media by digest gets an index from a whole one only: any other answer
+            // sends it to the records.
+            let view = Session::view(&backend, addr(), &triple(), &deployment(cipher))
                 .await
-                .unwrap()
-                .1
-                .saved
+                .unwrap();
+            assert!(view.has_saved_named_media());
+            let named = view.saved_named_media().await.unwrap();
+            assert_eq!(named.is_some(), matches!(saved, SavedIndex::Saved(_)));
+            saved
         })
     };
     let whole = block_on(backend.get_object(&addr(), &name))

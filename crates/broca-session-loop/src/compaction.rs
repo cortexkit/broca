@@ -59,10 +59,17 @@ pub struct Ctx {
 /// `admission`'s made it, rebuilt from that run's start, which the session's id lookup finds
 /// sealed or open; `None` in place of the context when that run started outside the current
 /// compaction contract. A run the fold names but the session can't find is damage.
+///
+/// That run may have moved to another account after its start, so the account comes from
+/// `previous`, read before this run's start replaced it in the fold. Without it, as when this
+/// run is resumed after a restart, the account is unknown and the compaction call names no
+/// account change: one that didn't happen would have the provider rewrite a prompt whose cache
+/// still lives.
 pub async fn earlier_context<W: Writer>(
     writer: &W,
     admission: &Admission,
     parts: &dyn crate::parts::Parts,
+    previous: Option<&EndedOn>,
 ) -> Result<Option<(String, Option<v2::conditions::SendContext>)>, LoopError> {
     let Some(run) = writer
         .operations()
@@ -82,8 +89,39 @@ pub async fn earlier_context<W: Writer>(
         return Ok(Some((run, None)));
     }
     let earlier = crate::run::admission_of_start(&start, parts)?;
-    let context = send_context(&earlier);
+    let mut context = send_context(&earlier);
+    context.account = previous
+        .filter(|previous| previous.run == run)
+        .and_then(|previous| previous.account.clone());
     Ok(Some((run, Some(context))))
+}
+
+/// The account a session's latest run last sent on, by the label a compaction call names it by.
+pub struct EndedOn {
+    run: String,
+    /// `None` when the account is one the calls don't name (see
+    /// [`broca_core::compaction::view::selection_account_label`]).
+    account: Option<String>,
+}
+
+impl EndedOn {
+    /// The session's latest run, moves to another account included. `None` before any run.
+    pub fn of(operations: &Operations) -> Option<Self> {
+        let run = operations.run.as_ref()?;
+        let selection = run.refrozen_auth.as_ref().or_else(|| {
+            run.start
+                .as_ref()
+                .and_then(|start| start.auth_selection.as_ref())
+        });
+        Some(Self {
+            run: run.run_id.clone(),
+            account: selection
+                .and_then(|selection| serde_json::from_value(selection.clone()).ok())
+                .and_then(|selection| {
+                    broca_core::compaction::view::selection_account_label(&selection)
+                }),
+        })
+    }
 }
 
 /// Compaction state is rebuilt from the open log's records (see
@@ -463,9 +501,7 @@ pub async fn transcript<W: Writer>(writer: &W, ctx: &Ctx) -> Result<Transcript, 
     // system messages it suppressed as entries with no parts, which render nothing.
     let enrollment = writer.enrollment().await?;
     // Projecting a message reads its content, so the released ones it projects are read back.
-    let from = ctx
-        .window
-        .projects_from(writer.session_id(), conversation, enrollment.as_ref());
+    let from = ctx.window.projects_from(conversation);
     let mut whole = std::collections::HashMap::new();
     for ordinal in conversation.released_ordinals() {
         if ordinal >= from {
@@ -473,12 +509,9 @@ pub async fn transcript<W: Writer>(writer: &W, ctx: &Ctx) -> Result<Transcript, 
         }
     }
     ctx.window
-        .update(
-            writer.session_id(),
-            conversation,
-            enrollment.as_ref(),
-            |ordinal| whole.get(&ordinal).cloned(),
-        )
+        .update(conversation, enrollment.as_ref(), |ordinal| {
+            whole.get(&ordinal).cloned()
+        })
         .map_err(LoopError::Parts)?;
     let window_start = conversation.window_start();
     if window_start <= 1 {
@@ -571,7 +604,16 @@ async fn sealed_entries<W: Writer>(
             .collect()
     };
     let mut read = Vec::new();
-    for stored in writer.entries_by_mid(&missing).await? {
+    // An imported tool turn's results can span several rows; the projection reads all of them.
+    let named = crate::entries::join_read_turns(
+        conversation.placed,
+        writer.entries_by_mid(&missing).await?,
+        move |ordinal| async move {
+            Ok(writer.entry_at(ordinal).await?.map(|entry| entry.message))
+        },
+    )
+    .await?;
+    for stored in named {
         if stored.ordinal >= window_start {
             continue;
         }
@@ -622,8 +664,8 @@ async fn sealed_entries<W: Writer>(
 }
 
 /// Debug builds check the kept transcript against the window projected whole, as every read
-/// projected it before the run kept it: the same entries behind the sealed ones, and the same
-/// ride envelope for every text delivered with a window entry's calls.
+/// projected it before the run kept it: the same entries behind the sealed ones, and the ride
+/// envelopes of the texts delivered with these entries' calls and no others.
 #[cfg(debug_assertions)]
 fn matches_full_projection(
     transcript: &Transcript,
@@ -633,39 +675,35 @@ fn matches_full_projection(
 ) {
     // A window whose content is partly released can't be projected whole from memory; the
     // kept transcript holds only the shapes of those parts, so there is nothing to compare.
-    let Ok(served) = broca_session_store::session::served_window(conversation) else {
+    let Ok(mut served) = broca_session_store::session::served_window(conversation) else {
         return;
     };
+    if crate::entries::join_window_turns(conversation, &mut served, |_| None).is_err() {
+        return;
+    }
     let window = broca_session_store::session::EnrollmentOverlay::serve(enrollment, served);
     let full: Vec<_> = window
         .iter()
         .map(|stored| crate::entries::project(stored).expect("the kept entries projected"))
         .collect();
+    let (sealed, sealed_delivered) = ctx.window.sealed_front();
     assert!(
-        transcript.entries[ctx.window.sealed_count()..] == full[..],
+        transcript.entries[sealed..] == full[..],
         "the kept transcript's window entries differ from the window projected whole"
     );
     let mut rides = v2::entries::RideEnvelopes::default();
+    for (mid, delivered) in sealed_delivered.iter() {
+        crate::entries::push_rides(&mut rides, mid, delivered);
+    }
     for entry in &window {
         if let Some(facts) = &entry.state.facts {
             crate::entries::push_rides(&mut rides, &facts.mid, &entry.state.delivered);
         }
     }
-    for entry in &window {
-        let Some(facts) = &entry.state.facts else {
-            continue;
-        };
-        let mut index = std::collections::HashMap::<u32, usize>::new();
-        for delivered in &entry.state.delivered {
-            let at = index.entry(delivered.part).or_default();
-            let part = delivered.part.to_string();
-            assert!(
-                transcript.rides.get(&facts.mid, &part, *at) == rides.get(&facts.mid, &part, *at),
-                "the kept transcript's ride envelopes differ from the window's"
-            );
-            *at += 1;
-        }
-    }
+    assert!(
+        *transcript.rides == rides,
+        "the kept transcript's ride envelopes differ from those of its entries"
+    );
 }
 
 /// `opts` with the sealed messages a [`Transcript`] put in front of the window's prepended to its
@@ -693,10 +731,9 @@ fn with_sealed(
 
 /// The ordinal to seal the session's history before, if any: its marker's first kept entry when
 /// that lies above the window's start, or the newest placed message when the cut covers every
-/// message (a log can't start at a message not yet placed). A cut is sealed at the step that
-/// applies it, whether its view applied at the step's boundary or came with a ride, so an open
-/// session holds only the window the requests render from. A session whose history was never
-/// sealed at its cut is sealed at its next step.
+/// message (a log can't start at a message not yet placed). A cut waits for the end of the step
+/// that applied it (see `run::waiting_cut`), so from the next step on an open session holds only
+/// the window the requests render from.
 ///
 /// The store seals at the nearest earlier entry a log can start at, so the window may still
 /// start below the cut afterwards. The session remembers each cut it sealed at, with where the
@@ -713,8 +750,8 @@ pub fn cut_to_seal<W: Writer>(writer: &W, ctx: &Ctx) -> Option<u64> {
     (target > start && ctx.session.seal_due(target, start)).then_some(target)
 }
 
-/// Seals the session's history before a cut the step just applied, and starts the new open log
-/// with full copies of both view slots: a seal moves the ledger out, and a stored view is a
+/// Seals the session's history before an applied cut, and starts the new open log with full
+/// copies of both view slots: a seal moves the ledger out, and a stored view is a
 /// change against the views before it. The copies go applied view first, then the step that
 /// applied it, then the accepted view, so the fold rebuilds both slots from them.
 pub async fn seal_at_cut<W: Writer, P, T>(

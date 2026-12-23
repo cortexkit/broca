@@ -121,7 +121,7 @@ pub(super) async fn paused_at_start<W: Writer, P, T>(
     admission: &Admission,
     seams: &Seams<'_, P, T>,
 ) -> Result<Finished, LoopError> {
-    if let Err(error) = compaction_ctx(&*writer, parts, admission, seams, true).await {
+    if let Err(error) = compaction_ctx(&*writer, parts, admission, seams, true, None).await {
         tracing::warn!(target: "budget", run_id = %admission.run_id, ?error,
             "could not set up the compaction state of a run paused at its start");
     }
@@ -142,6 +142,15 @@ fn step_usage<P: Provider>(
     if let Some(usage) = previous {
         return Ok(usage);
     }
+    Ok(Usage {
+        input_tokens: Some((provider.try_render_request(opts)?.len() as u64) / 4),
+        output_tokens: Some(output_estimate(provider, opts)),
+        ..Usage::default()
+    })
+}
+
+/// The output tokens to expect of a run that has answered nothing yet.
+pub(super) fn output_estimate<P: Provider>(provider: &P, opts: &CallOptions) -> u64 {
     // Routing can lower the requested maximum. Only the provider knows whether the
     // selected renderer actually sends that cap, especially on an older resumed run.
     let requested = opts
@@ -149,33 +158,154 @@ fn step_usage<P: Provider>(
         .max_output_tokens
         .unwrap_or(4_096)
         .min(4_096);
-    let output = provider
+    provider
         .output_limits()
-        .map_or(requested, |limit| requested.min(u64::from(limit.max)));
-    Ok(Usage {
-        input_tokens: Some((provider.try_render_request(opts)?.len() as u64) / 4),
-        output_tokens: Some(output),
-        ..Usage::default()
-    })
+        .map_or(requested, |limit| requested.min(u64::from(limit.max)))
 }
 
-fn estimate_usage(
-    budget: &RunBudget,
-    admission: &Admission,
-    usage: Usage,
-    tier: Option<&str>,
-) -> Result<u64, Box<ProviderError>> {
-    let rates = if let Some(tier) = tier {
-        let context = usage
-            .input_tokens
-            .unwrap_or(0)
-            .saturating_add(usage.cached_input_tokens.unwrap_or(0))
-            .saturating_add(usage.cache_write_tokens.unwrap_or(0));
-        accelerated_rates(budget, admission, context).ok_or_else(|| unavailable(admission, tier))?
-    } else {
-        budget.rates(catalog_provider(admission), &admission.model.model_id)
-    };
-    Ok(estimate(&rates, usage))
+/// The model a request goes to and the render it is priced by.
+#[derive(Clone, Copy)]
+pub(super) struct Priced<'a> {
+    provider: &'a str,
+    model: &'a str,
+    render: &'a Value,
+    is_fallback: bool,
+}
+
+impl<'a> Priced<'a> {
+    fn own(admission: &'a Admission) -> Self {
+        Self {
+            provider: catalog_provider(admission),
+            model: &admission.model.model_id,
+            render: &admission.render_config,
+            is_fallback: false,
+        }
+    }
+
+    /// A fallback is served by the run's own provider, at its own model's prices.
+    pub(super) fn fallback(
+        admission: &'a Admission,
+        model: &'a ModelHandle,
+        render: &'a Value,
+    ) -> Self {
+        Self {
+            provider: catalog_provider(admission),
+            model: &model.model_id,
+            render,
+            is_fallback: true,
+        }
+    }
+
+    /// The step's own request, or the fallback it is routed to. A fallback frozen before runs
+    /// stored their service level keeps being priced as the run's own model.
+    fn step(admission: &'a Admission, routed: Option<&'a ModelHandle>) -> Self {
+        let fallback = routed.and_then(|model| {
+            crate::refusal::frozen_fallbacks(&admission.render_config)
+                .find_map(|(fallback, render)| (fallback == *model).then_some(render))
+                .filter(|render| broca_protocol::frozen_applied_service_tier(render).is_some())
+                .map(|render| Self::fallback(admission, model, render))
+        });
+        fallback.unwrap_or_else(|| Self::own(admission))
+    }
+
+    fn tier(&self) -> Option<&'a str> {
+        accelerated_tier(self.render)
+    }
+
+    fn accelerated_rates(&self, budget: &RunBudget, context: u64) -> Option<CostSchedule> {
+        budget.accelerated_rates(self.provider, self.model, self.render, context)
+    }
+
+    fn estimate(&self, budget: &RunBudget, usage: Usage) -> Result<u64, Box<ProviderError>> {
+        let rates = if self.tier().is_some() {
+            let context = usage
+                .input_tokens
+                .unwrap_or(0)
+                .saturating_add(usage.cached_input_tokens.unwrap_or(0))
+                .saturating_add(usage.cache_write_tokens.unwrap_or(0));
+            self.accelerated_rates(budget, context)
+                .ok_or_else(|| self.unavailable())?
+        } else {
+            budget.rates(self.provider, self.model)
+        };
+        Ok(estimate(&rates, usage))
+    }
+
+    /// Whether the catalog prices both input and output for this request, so its estimate is
+    /// not too small.
+    pub(super) fn has_price(&self, budget: &RunBudget) -> bool {
+        if self.tier().is_some() {
+            return self.accelerated_rates(budget, 0).is_some();
+        }
+        let rates = budget.rates(self.provider, self.model);
+        rates.input.is_some() && rates.output.is_some()
+    }
+
+    /// `usage` for a model that has not seen the prompt yet: whatever another model read from its
+    /// cache is billed here as new input or as a cache write, whichever costs more.
+    fn unseen(&self, budget: &RunBudget, usage: Usage) -> Usage {
+        let prompt = [
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.cache_write_tokens,
+        ];
+        let prompt = prompt.into_iter().flatten().fold(0, u64::saturating_add);
+        let without = Usage {
+            input_tokens: None,
+            cached_input_tokens: None,
+            cache_write_tokens: None,
+            ..usage
+        };
+        let new = Usage {
+            input_tokens: Some(prompt),
+            ..without
+        };
+        let written = Usage {
+            cache_write_tokens: Some(prompt),
+            ..without
+        };
+        let cost = |usage| self.estimate(budget, usage).unwrap_or(0);
+        if cost(written) > cost(new) {
+            written
+        } else {
+            new
+        }
+    }
+
+    /// The cost of sending `prompt` tokens to this model for the first time, or, when `credited`,
+    /// of a prompt the provider bills as a cache read. `None` without a usable price.
+    pub(super) fn first_send(
+        &self,
+        budget: &RunBudget,
+        prompt: u64,
+        output: u64,
+        credited: bool,
+    ) -> Option<u64> {
+        if !self.has_price(budget) {
+            return None;
+        }
+        let sent = Usage {
+            input_tokens: Some(prompt),
+            output_tokens: Some(output),
+            ..Usage::default()
+        };
+        let reads_priced =
+            self.tier().is_some() || budget.rates(self.provider, self.model).cache_read.is_some();
+        let usage = if credited && reads_priced {
+            Usage {
+                input_tokens: None,
+                cached_input_tokens: Some(prompt),
+                ..sent
+            }
+        } else {
+            self.unseen(budget, sent)
+        };
+        self.estimate(budget, usage).ok()
+    }
+
+    fn unavailable(&self) -> Box<ProviderError> {
+        unavailable(self.provider, self.model, self.tier().unwrap_or("standard"))
+    }
 }
 
 fn catalog_provider(admission: &Admission) -> &str {
@@ -185,7 +315,10 @@ fn catalog_provider(admission: &Admission) -> &str {
         .unwrap_or(&admission.model.provider_module_id)
 }
 
-fn accelerated_tier(render: &Value) -> Option<&'static str> {
+fn accelerated_tier(render: &Value) -> Option<&str> {
+    if let Some(level) = broca_protocol::frozen_applied_service_tier(render) {
+        return (level != "standard").then_some(level);
+    }
     if render.get("wire_mode").and_then(Value::as_str) == Some("ultrafast") {
         return Some("ultrafast");
     }
@@ -195,26 +328,11 @@ fn accelerated_tier(render: &Value) -> Option<&'static str> {
     }
 }
 
-fn accelerated_rates(
-    budget: &RunBudget,
-    admission: &Admission,
-    context: u64,
-) -> Option<CostSchedule> {
-    budget.accelerated_rates(
-        catalog_provider(admission),
-        &admission.model.model_id,
-        &admission.render_config,
-        context,
-    )
-}
-
-fn unavailable(admission: &Admission, tier: &str) -> Box<ProviderError> {
+fn unavailable(provider: &str, model: &str, tier: &str) -> Box<ProviderError> {
     Box::new(ProviderError {
         class: broca_protocol::ErrorClass::Permanent,
         message: format!(
-            "The catalog has no usable {tier} service tier price for {}/{}.",
-            catalog_provider(admission),
-            admission.model.model_id
+            "The catalog has no usable {tier} service tier price for {provider}/{model}."
         ),
         provider_code: Some(broca_provider::service_tier::SERVICE_TIER_UNAVAILABLE.into()),
         status: None,
@@ -239,6 +357,7 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
     seams: &Seams<'_, P, T>,
     admission: &Admission,
     step: u64,
+    route: &crate::refusal::Route,
     opts: &CallOptions,
 ) -> Result<Option<Box<SpendLimitPause>>, Box<ProviderError>> {
     let (Some(budget), Some(selection)) = (
@@ -252,19 +371,25 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
     if !budget.needs_check(selection) {
         return Ok(None);
     }
-    let tier = accelerated_tier(&admission.render_config);
+    let routed = route.fallback_target();
+    let priced = Priced::step(admission, routed.as_ref());
+    let tier = priced.tier();
     if budget.is_checked(step) {
         // Keep the existing reservation, but check whether the catalog still prices this mode.
         // Zero context checks the primary pair without rendering or estimating the step again.
-        if let Some(tier) = tier {
-            if accelerated_rates(budget, admission, 0).is_none() && !budget.owner_removed().await {
-                return Err(unavailable(admission, tier));
-            }
+        if tier.is_some()
+            && priced.accelerated_rates(budget, 0).is_none()
+            && !budget.owner_removed().await
+        {
+            return Err(priced.unavailable());
         }
         return Ok(None);
     }
-    let usage = step_usage(seams.provider, run_state(writer).last_step_usage, opts)?;
-    let estimate = match estimate_usage(budget, admission, usage, tier) {
+    let mut usage = step_usage(seams.provider, run_state(writer).last_step_usage, opts)?;
+    if priced.is_fallback && matches!(round_fallback(writer), Ok(Some((_, true)))) {
+        usage = priced.unseen(budget, usage);
+    }
+    let estimate = match priced.estimate(budget, usage) {
         Ok(cost) => cost,
         Err(_) if budget.owner_removed().await => return Ok(None),
         Err(error) => return Err(error),
@@ -288,13 +413,34 @@ pub(super) enum Wake<P> {
 }
 
 // Price the original request when waking. A missing price must not strand the
-// pause if the service that refused it has since been uninstalled.
-async fn missing_wake_price<P>(budget: &RunBudget) -> Wake<P> {
+// pause if the service that refused it has since been uninstalled, nor when the run's
+// service level is gone for good: then waking ends the run with that reason, unsent.
+async fn missing_wake_price<P: Provider, T>(
+    budget: &RunBudget,
+    seams: &Seams<'_, P, T>,
+    admission: &Admission,
+) -> Wake<P> {
+    let selection = run_selection(seams, admission);
+    if let Some(check) = fallback_send::before_attempt(seams, admission, selection, None) {
+        if matches!(check.check().await, Err(error) if error.class == broca_protocol::ErrorClass::Permanent)
+        {
+            return Wake::Ready(None);
+        }
+    }
     if budget.owner_removed().await {
         Wake::Ready(None)
     } else {
         Wake::Waiting
     }
+}
+
+/// The fallback the running refusal round goes to, if there is one, and whether the round has
+/// yet to send it anything.
+fn round_fallback<W: Writer>(writer: &W) -> Result<Option<(ModelHandle, bool)>, LoopError> {
+    use broca_core::refusal_fallback::round_running;
+    Ok(crate::refusal::schedule(writer)?
+        .filter(|schedule| round_running(Some(schedule)))
+        .map(|schedule| (schedule.fallback, schedule.deferred)))
 }
 
 /// A later listing can say who pays now, not whether we checked the first attempt.
@@ -322,17 +468,13 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
     else {
         return Ok(Wake::Waiting);
     };
-    let records = writer.open_log_records().await?;
-    let (pause_seq, pause) = records
-        .iter()
-        .rev()
-        .find_map(|(seq, record)| match record {
-            Record::Pause(pause) if pause.run_id == admission.run_id => Some((*seq, pause)),
-            _ => None,
-        })
-        .ok_or(LoopError::Unsupported(
-            "spend-limit pause with no recorded boundary",
-        ))?;
+    let (pause_seq, pause) =
+        writer
+            .newest_pause(&admission.run_id)
+            .await?
+            .ok_or(LoopError::Unsupported(
+                "spend-limit pause with no recorded boundary",
+            ))?;
     // A saved admission must not fall through to a different spending question or an older pause.
     let wire_mode_present = admission
         .render_config
@@ -372,16 +514,41 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
             if seams.pause_for_auth_at_start.is_some() {
                 return Ok(Wake::Waiting);
             }
-            let tier = accelerated_tier(&admission.render_config)
-                .filter(|_| budget.needs_check(selection));
+            // The route is decided only once the step runs again, so reserve for the dearer of
+            // the two models it can still go to.
+            let round = round_fallback(writer)?;
+            let priced = [
+                Priced::own(admission),
+                Priced::step(admission, round.as_ref().map(|(model, _)| model)),
+            ];
+            let unseen = matches!(round, Some((_, true)));
+            let tiered = budget.needs_check(selection)
+                && priced.iter().any(|priced| priced.tier().is_some());
+            let estimate_usage = |usage| {
+                let cost = |priced: &Priced<'_>| {
+                    let usage = if unseen && priced.is_fallback {
+                        priced.unseen(budget, usage)
+                    } else {
+                        usage
+                    };
+                    match tiered {
+                        true => priced.estimate(budget, usage).ok(),
+                        false => {
+                            let rates = budget.rates(priced.provider, priced.model);
+                            Some(estimate(&rates, usage))
+                        }
+                    }
+                };
+                priced.iter().filter_map(cost).max()
+            };
             let held = budget
                 .held_request(step)
-                .filter(|held| tier.is_none() || held.reprice_usage.is_some());
+                .filter(|held| !tiered || held.reprice_usage.is_some());
             let quote = match held {
                 Some(mut held) => {
-                    if let Some((tier, usage)) = tier.zip(held.reprice_usage) {
-                        let Ok(cost) = estimate_usage(budget, admission, usage, Some(tier)) else {
-                            return Ok(missing_wake_price(budget).await);
+                    if let Some(usage) = held.reprice_usage.filter(|_| tiered) {
+                        let Some(cost) = estimate_usage(usage) else {
+                            return Ok(missing_wake_price(budget, seams, admission).await);
                         };
                         held.request.est_cost_nanos = cost;
                     }
@@ -408,12 +575,12 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                     let Ok(usage) = usage else {
                         return Ok(Wake::Waiting);
                     };
-                    let Ok(cost) = estimate_usage(budget, admission, usage, tier) else {
-                        return Ok(missing_wake_price(budget).await);
+                    let Some(cost) = estimate_usage(usage) else {
+                        return Ok(missing_wake_price(budget, seams, admission).await);
                     };
                     Quote {
                         request: request(&evidence.request_id, selection, cost),
-                        reprice_usage: tier.map(|_| usage),
+                        reprice_usage: tiered.then_some(usage),
                     }
                 }
             };
@@ -438,6 +605,11 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                 error.parse()["continuation_wall"].clone(),
             )
             .map_err(|error| LoopError::Parts(format!("spend-limit continuation wall: {error}")))?;
+            let mut records = writer.open_run_tail(&admission.run_id, 0).await?;
+            if records.is_empty() {
+                // The run's start may be behind a seal; its newest step is in the open log.
+                records = writer.open_log_records().await?;
+            }
             if wall.attempt_seq != wall_attempt_seq || wall_attempt_seq >= pause_seq || !records.iter().any(|(seq, record)| {
                 *seq == wall_attempt_seq && matches!(record, Record::Attempt(attempt) if attempt.run_id == admission.run_id && attempt.step_id == step)
             }) {

@@ -117,6 +117,10 @@ struct Counting<'s, 'b> {
 }
 
 impl Writer for Counting<'_, '_> {
+    fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
+        self.session.record_tool_outcome_watermarks(records)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         self.session.require_cycle_guidance().await
     }
@@ -180,6 +184,16 @@ impl Writer for Counting<'_, '_> {
 
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError> {
         self.session.open_log_records().await
+    }
+
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        self.reads
+            .run_start
+            .fetch_add(run_ids.len(), Ordering::SeqCst);
+        Writer::run_starts(&*self.session, run_ids).await
     }
 
     async fn run_start(

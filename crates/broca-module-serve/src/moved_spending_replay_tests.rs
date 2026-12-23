@@ -336,6 +336,7 @@ async fn a_moved_runs_refused_readmission_is_replayed_after_a_reopen_and_sends_o
     let readmission = asked[1].1.clone();
     assert_eq!(readmission["admission_id"], RUN);
     assert_eq!(readmission["mode"], "admit");
+    assert!(readmission.get("service_tier").is_none(), "{readmission}");
     assert_eq!(
         readmission["candidates"]["view_digest"], "after-restart-view",
         "the readmission is the restarted process's own question"

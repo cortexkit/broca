@@ -402,6 +402,11 @@ impl<'a, W: Writer> Before<'a, W> {
 }
 
 impl<W: Writer> Writer for Before<'_, W> {
+    fn record_tool_outcome_watermarks(&self, _: &mut [Record]) -> Result<(), SessionError> {
+        // A historical request has a read-only view, not an appendable writer.
+        Err(SessionError::OwnerGone)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         Err(SessionError::OwnerGone)
     }
@@ -444,11 +449,13 @@ impl<W: Writer> Writer for Before<'_, W> {
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<crate::responses_reasoning::ResponsesReasoningRemovals, SessionError> {
         self.writer
             .responses_reasoning_removals(
                 run_id,
+                from_ordinal,
                 Some(before_seq.map_or(self.request_seq, |seq| seq.min(self.request_seq))),
             )
             .await
@@ -493,6 +500,13 @@ impl<W: Writer> Writer for Before<'_, W> {
             Some(ledger) => Ok(ledger.clone()),
             None => self.writer.open_log_records().await,
         }
+    }
+
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        self.writer.run_starts(run_ids).await
     }
 
     async fn run_start(

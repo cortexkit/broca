@@ -622,6 +622,19 @@ fn a_named_medium_read_still_checks_later_sealed_blocks(cipher: Cipher) {
         let (at, len) = layout.block_span(position).unwrap();
         let mut segment = backend.get_object(&addr(), &object).await.unwrap().unwrap();
         segment[(at + len - 1) as usize] ^= 1;
+
+        // The scan gives its thread back before each block, so whatever else the thread should
+        // run waits for one block at most.
+        let mut scan = std::pin::pin!(session.named_media_index());
+        let mut waits = 0;
+        while futures::poll!(scan.as_mut()).is_pending() {
+            waits += 1;
+        }
+        assert!(
+            waits > position,
+            "{waits} waits for {} blocks",
+            position + 1
+        );
         backend.set_object(&addr(), &object, segment);
 
         let digest = image(bytes).sha256;

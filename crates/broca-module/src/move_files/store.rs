@@ -560,17 +560,21 @@ impl FileCutArtifacts {
 }
 
 /// Why the session cannot move. Expired ordered sends do not hold a move: they travel in the
-/// log and the next queue drain ends them without delivering them.
+/// log and the next queue drain ends them without delivering them. Nor does the stored result of
+/// a handed-back call that only waits for the session's next run: it changes nothing until then,
+/// and that run takes it from the log wherever it happens.
 pub fn store_busy<B: broca_session_store::backend::SessionBackend>(
     view: &Session<B>,
 ) -> Option<&'static str> {
     let now_ms = broca_core::clock::epoch_millis().unwrap_or(0);
-    if view
-        .operations
-        .queue
-        .iter()
-        .any(|pending| !pending.expired_at(now_ms))
-    {
+    if view.operations.queue.iter().any(|pending| {
+        let stored_result = pending.waits_for_run == Some(true)
+            && pending
+                .send_id
+                .as_deref()
+                .is_some_and(crate::late_results_puller::is_notice_send_id);
+        !stored_result && !pending.expired_at(now_ms)
+    }) {
         Some("send_queued")
     } else if view
         .operations

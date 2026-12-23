@@ -50,6 +50,7 @@ mod authorization;
 mod expiry;
 mod parked_status;
 pub use crate::closed_view_load::view as load_stored_view;
+mod held_calls;
 mod plan_reads;
 pub(crate) use expiry::ExpiryRead;
 
@@ -83,6 +84,15 @@ type RecoveryHeadReadHook = Box<dyn Fn(&SessionAddr) + Send + Sync>;
 #[cfg(all(test, feature = "test-clock"))]
 type RecoveryInventoryReadHook = Box<dyn Fn(StorageClass) -> std::io::Result<()> + Send + Sync>;
 
+/// How long a session stays at the position a view of it is loaded at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stay {
+    /// Until something is sent to it: no run is going on.
+    UntilWritten,
+    /// Only until the next append of the run that goes on in it.
+    Passing,
+}
+
 /// What the module needs to serve sessions kept in the session store. Keys are installed into
 /// the shared runtime as they arrive, so already-open sessions see new setup name spaces too.
 pub struct StoreRuntime {
@@ -105,7 +115,8 @@ pub struct StoreRuntime {
     /// The facts of runs that have ended, which `run.status` and `run.result` serve again
     /// without reading the runs' records. Shared with each store actor, which serves them too.
     settled: Arc<crate::store_status::SettledRuns>,
-    /// Cut validation facts retained while sessions are parked without actors.
+    /// Cut validation facts retained while sessions are parked without actors, and on disk for
+    /// the next start.
     sealed_view_summaries: Arc<crate::store_actor::SealedSummaryCache>,
     /// Views of sessions no actor holds, kept by position (see `store_reads`).
     views: crate::store_reads::ViewCache<crate::store_read::StoredView<LocalBackend>>,
@@ -113,6 +124,7 @@ pub struct StoreRuntime {
     heads: crate::store_head::KeptHeads,
     authorization: crate::store_authorization::AuthorizationCache,
     plan_reads: plan_reads::PlanReads,
+    held_calls: held_calls::KeptHeldCalls,
     parked_pages: crate::store_read::parked_page::ParkedPages,
     parked_status: parked_status::ParkedStatus,
     startup_shapes: recovery::StartupShapes,
@@ -144,6 +156,8 @@ pub struct StoreRuntime {
     pub(crate) object_reads: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     held_reopen_projection: Option<(Arc<tokio::sync::Notify>, PathBuf)>,
+    #[cfg(test)]
+    summary_build_gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// One class root's setup parts.
@@ -365,7 +379,9 @@ impl StoreRuntime {
                 .with_scratch(crate::store_import_stage::import_staging_root(state_root)),
             ),
             settled: Arc::default(),
-            sealed_view_summaries: Arc::default(),
+            sealed_view_summaries: Arc::new(crate::store_actor::SealedSummaryCache::kept_under(
+                state_root,
+            )),
             views: crate::store_reads::ViewCache::new(
                 crate::store_reads::ViewCache::MAX_ENTRIES,
                 crate::store_reads::ViewCache::MAX_BYTES,
@@ -373,6 +389,7 @@ impl StoreRuntime {
             heads: Default::default(),
             authorization: Default::default(),
             plan_reads: Default::default(),
+            held_calls: Default::default(),
             parked_pages: Default::default(),
             parked_status: Default::default(),
             startup_shapes: Default::default(),
@@ -395,7 +412,17 @@ impl StoreRuntime {
             object_reads: Arc::default(),
             #[cfg(test)]
             held_reopen_projection: None,
+            #[cfg(test)]
+            summary_build_gate: None,
         })
+    }
+
+    /// Holds each summary of sealed history an opened session builds until `gate` is notified
+    /// (see `StoreActor::with_summary_build_gate`).
+    #[cfg(test)]
+    pub(crate) fn with_summary_build_gate(mut self, gate: Arc<tokio::sync::Notify>) -> Self {
+        self.summary_build_gate = Some(gate);
+        self
     }
 
     /// Holds background seeding on reopened actors and lets the test choose where their
@@ -523,8 +550,17 @@ impl StoreRuntime {
         &self.settled
     }
 
+    /// Forgets what the checks of the session at `address` kept of its sealed history, on disk
+    /// too: it was deleted, moved away or archived.
     pub(crate) fn forget_sealed_view_summary(&self, address: &SessionAddr) {
-        self.sealed_view_summaries.remove(address);
+        self.sealed_view_summaries.forget(address);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sealed_view_summaries_for_test(
+        &self,
+    ) -> &Arc<crate::store_actor::SealedSummaryCache> {
+        &self.sealed_view_summaries
     }
 
     /// The state root whose new storage this runtime serves.
@@ -658,6 +694,20 @@ impl StoreRuntime {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Whether the session `key` has moved to another computer or into an archive, by its move
+    /// fence alone. Every finished release leaves that file and only the session's return removes
+    /// it, so a caller that asks often needn't look for the session's head as
+    /// [`check_move`](Self::check_move) does. A fence that can't be read counts as still here.
+    pub(crate) fn has_left(&self, key: &BindIdentity) -> bool {
+        let fence = self
+            .state_root
+            .join("session-store-moves/fences")
+            .join(broca_core::session_addr(key))
+            .with_extension("moved");
+        broca_records::move_fence::read_json::<broca_records::move_fence::Tombstone>(&fence)
+            .is_ok_and(|tombstone| tombstone.is_some())
     }
 
     /// The class of the root holding the session `key`'s head, `None` when no root holds it.
@@ -874,7 +924,7 @@ impl StoreRuntime {
         reason: &'static str,
     ) -> Result<Arc<crate::store_read::StoredView<LocalBackend>>, SessionError> {
         let addr = broca_core::session_addr(key);
-        let load = self.load_view(key, class, position, None);
+        let load = self.load_view(key, class, position, None, Stay::UntilWritten);
         self.views.view(&addr, position, reason, load).await
     }
 
@@ -886,6 +936,7 @@ impl StoreRuntime {
         class: StorageClass,
         position: Position,
         stream_head: Option<Option<broca_core::Cursor>>,
+        stay: Stay,
     ) -> Result<crate::store_read::StoredView<LocalBackend>, SessionError> {
         let view = Session::view_at(
             self.backend(class),
@@ -905,8 +956,12 @@ impl StoreRuntime {
                 self.parts_for(class, view.head().cipher()),
                 None,
             );
-            Box::pin(self.learn_plan_reads(key, class, &view, false)).await;
-            Box::pin(self.learn_parked_status(key, class, &view, None)).await;
+            // What a later read at this position is answered from. A running session has left the
+            // position before one comes.
+            if stay == Stay::UntilWritten {
+                Box::pin(self.learn_plan_reads(key, class, &view, false)).await;
+                Box::pin(self.learn_parked_status(key, class, &view, None)).await;
+            }
         }
         Ok(crate::store_read::StoredView::lazy(
             view,
@@ -1055,6 +1110,10 @@ impl StoreRuntime {
             None => self.class_of(key)?,
         };
         let mut position = probe.map(|(_, position)| position);
+        if !request.is_authorization() && registry.open_handle(key).is_none() {
+            // No actor holds the session: from here the read loads it as stored, on its own.
+            crate::store_reads::turn::place_taken().await;
+        }
         let expiry_timing = Phase::Expiry.start();
         let expiry = registry
             .check_expired_with_view(key, run, Some(class))
@@ -1173,7 +1232,7 @@ impl StoreRuntime {
                 // The background inventory is only a liveness aid. This session's actor
                 // must recover before any read can observe state that recovery would change.
                 let _actor = Phase::Actor.start();
-                Box::pin(registry.actor_for_mode(key, None, None, true)).await?;
+                Box::pin(registry.actor_for_mode(key, None, None, true, None)).await?;
             }
         }
         let reached_actor = match self
@@ -1361,6 +1420,8 @@ impl StoreRuntime {
         ))
     }
 
+    /// The held calls `call_keys` as the session `key` stands at `position`, or now when no actor
+    /// names one. Read once for as long as the session stays there (see `held_calls`).
     async fn read_held_calls(
         &self,
         key: &BindIdentity,
@@ -1368,6 +1429,19 @@ impl StoreRuntime {
         call_keys: &[String],
         position: Option<Position>,
     ) -> Result<Option<crate::store_reads::StoreReadReply>, SessionError> {
+        use crate::store_reads::StoreReadReply;
+        let addr = SessionAddr(broca_core::session_addr(key));
+        // A position that can't be told, as of a session being moved, is the read's to report.
+        let at = match position {
+            Some(at) => Some(at),
+            None => Session::stored_position(&self.backend(class), &addr, self.deployment())
+                .await
+                .ok()
+                .flatten(),
+        };
+        if let Some(held) = at.and_then(|at| self.held_calls.get(&addr.0, at, call_keys)) {
+            return Ok(Some(StoreReadReply::HeldCalls(Ok(held))));
+        }
         let Some(ledger) = broca_session_store::session::StoredLedger::replay_at(
             self.backend(class),
             SessionAddr(broca_core::session_addr(key)),
@@ -1379,10 +1453,15 @@ impl StoreRuntime {
         else {
             return Ok(None);
         };
+        let at = ledger.position();
         let held = crate::late_results_puller::held_call_records_replayed(ledger, call_keys)
             .await
+            .map(Arc::new)
             .map_err(|error| format!("{error:?}"));
-        Ok(Some(crate::store_reads::StoreReadReply::HeldCalls(held)))
+        if let Ok(held) = &held {
+            self.held_calls.keep(addr.0, at, call_keys, held);
+        }
+        Ok(Some(StoreReadReply::HeldCalls(held)))
     }
 
     /// Asks the store actor of the session `key`, kept in the root of `class`, to serve
@@ -1417,7 +1496,12 @@ impl StoreRuntime {
                 .map(|operation| (operation, tokio::time::Instant::now()));
             let actor_timing = crate::store_reads::media_timing::Phase::Actor.start();
             let outcome = match handle.send(command).await {
-                Ok(()) => answer.await.ok(),
+                Ok(()) => {
+                    if !request.is_authorization() {
+                        crate::store_reads::turn::place_taken().await;
+                    }
+                    answer.await.ok()
+                }
                 Err(_) => None,
             };
             drop(actor_timing);
@@ -1468,7 +1552,8 @@ impl StoreRuntime {
                         // No run is running, so the session stays at this position until its
                         // next write, and the view serves the reads that follow, as a closed
                         // session's view does.
-                        let load = self.load_view(key, class, position, stream_head);
+                        let stay = Stay::UntilWritten;
+                        let load = self.load_view(key, class, position, stream_head, stay);
                         self.views.view(&addr, position, reason, load).await
                     } else {
                         // A running session moves past this position with its next append, so
@@ -1480,7 +1565,7 @@ impl StoreRuntime {
                             None => closed_view_load::load(
                                 &addr,
                                 reason,
-                                self.load_view(key, class, position, stream_head),
+                                self.load_view(key, class, position, stream_head, Stay::Passing),
                             )
                             .await
                             .map(|view| {
@@ -1675,7 +1760,7 @@ impl StoreRuntime {
                     Err(SessionError::NeedsRecovery) => {
                         // The lease excludes other openers while recovery replaces the log.
                         // Don't expose the actor or its reads until the replacement opens.
-                        Box::pin(Session::recover(
+                        Box::pin(Session::recover_with_display_facts(
                             self.backend(class),
                             addr.clone(),
                             &triple,
@@ -1759,6 +1844,10 @@ impl StoreRuntime {
             }
             _ => actor.with_readers(readers),
         };
+        #[cfg(test)]
+        if let Some(gate) = &self.summary_build_gate {
+            actor = actor.with_summary_build_gate(Arc::clone(gate));
+        }
         if let Some(billing) = &self.billing {
             actor = actor.with_billing(billing.clone());
         }

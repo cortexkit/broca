@@ -11,6 +11,7 @@ pub(super) async fn shown_high<W: Writer>(
     writer: &W,
     parts: &dyn Parts,
     checked: bool,
+    facts: &RunFacts,
 ) -> Result<u64, LoopError> {
     let conversation = writer.conversation();
     let start = conversation.window_start();
@@ -35,16 +36,20 @@ pub(super) async fn shown_high<W: Writer>(
         render_episodes(writer, parts)?
     };
     let window_runs = &rendered[conversation.sealed_episodes.len()..];
+    // A run that keeps earlier reasoning reads each run's tool set too, right after this
+    // (`signed_floor::old_tool_floor`): both come from one read of the run's start.
+    let ask = if checked {
+        run_facts::Ask::Tags
+    } else {
+        run_facts::Ask::ToolSetIfReadable
+    };
+    run_facts::learn(writer, parts, facts, conversation.episodes.iter(), ask).await?;
     let mut runs = Vec::new();
     for (episode, render_input) in conversation.episodes.iter().zip(window_runs) {
-        let start = writer.run_start(&episode.run_id).await?.ok_or_else(|| {
-            LoopError::Parts(format!(
-                "the window names run {} but the session holds no start for it",
-                episode.run_id
-            ))
-        })?;
-        let choices = start.run_choices.unwrap_or(Value::Null);
-        let render = choices["config"]["render_tags"].as_bool().unwrap_or(false);
+        let render = run_facts::of(writer, parts, facts, &episode.run_id, ask)
+            .await?
+            .ok_or_else(|| run_facts::no_start("window", &episode.run_id))?
+            .render_tags;
         let clean =
             broca_core::compaction_v2::metadata::clean_replies(render, &render_input.frozen_config);
         runs.push(((episode.start - 1) as usize, render, clean));

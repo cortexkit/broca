@@ -27,7 +27,7 @@ use broca_core::tool_media::MediaCapture;
 use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::fold::operations::Operations;
 use broca_session_store::record::{Record, RunStart};
-use broca_session_store::session::{Carry, SessionError, StoredEntry};
+use broca_session_store::session::{Carry, OpenCallRecords, SessionError, StoredEntry};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::writer::{AttemptRequests, Writer};
@@ -36,7 +36,7 @@ use crate::writer::{AttemptRequests, Writer};
 /// the folds hasn't folded yet.
 pub type Missed = Vec<(u64, Record)>;
 
-/// The folds and next seq as a seal left them.
+/// The folds and next seq as a seal left them, whether it succeeded or not.
 pub struct Snapshot {
     pub conversation: Conversation,
     pub operations: Operations,
@@ -55,7 +55,7 @@ pub struct HoldReply {
 struct HeldBatch {
     records: Vec<Record>,
     barrier: bool,
-    reply: Reply<u64>,
+    reply: Reply<(u64, Vec<Record>)>,
 }
 
 /// One call a run's writer makes to the actor that owns the session.
@@ -88,15 +88,20 @@ pub enum Request {
         reply: Reply<(Missed, Vec<Record>)>,
     },
     OpenLogRecords {
-        reply: Reply<Vec<(u64, Record)>>,
+        include_sealed_calls: bool,
+        reply: Reply<OpenCallRecords>,
     },
     ResponsesReasoningRemovals {
         run_id: String,
+        from_ordinal: u64,
         before_seq: Option<u64>,
         reply: Reply<crate::responses_reasoning::ResponsesReasoningRemovals>,
     },
     CutRecords {
         reply: Reply<Vec<Record>>,
+    },
+    NewestAnsweredStep {
+        reply: Reply<Vec<(u64, Record)>>,
     },
     ApplyMayEraseNotes {
         generation: u64,
@@ -119,6 +124,10 @@ pub enum Request {
         first: u64,
         reply: Reply<Vec<(u64, Record)>>,
     },
+    NewestPause {
+        run_id: String,
+        reply: Reply<Option<(u64, Arc<broca_session_store::record::Pause>)>>,
+    },
     AcceptedSend {
         account: String,
         since_ms: u64,
@@ -135,6 +144,10 @@ pub enum Request {
     RunStart {
         run_id: String,
         reply: Reply<Option<RunStart>>,
+    },
+    RunStarts {
+        run_ids: Vec<String>,
+        reply: Reply<Vec<Option<RunStart>>>,
     },
     MidRunApplies {
         run_id: String,
@@ -188,7 +201,7 @@ pub enum Request {
         carry: Vec<Record>,
         window_repetition: Option<serde_json::Value>,
         now_ms: u64,
-        reply: Reply<Snapshot>,
+        reply: Reply<(Snapshot, Result<(), SessionError>)>,
     },
 }
 
@@ -366,8 +379,6 @@ impl ActorWriter {
         self.operations = snapshot.operations;
         self.next_seq = snapshot.next_seq;
         self.message_id_prefix = snapshot.message_id_prefix;
-        // A seal commits the session's new log, synced, before it answers.
-        self.durable_through(self.next_seq.saturating_sub(1));
     }
 
     async fn seal(
@@ -376,7 +387,7 @@ impl ActorWriter {
         carry: &Carry<'_>,
         now_ms: u64,
     ) -> Result<(), SessionError> {
-        let snapshot = self
+        let (snapshot, sealed) = self
             .ask(|reply| Request::Seal {
                 ordinal,
                 carry: carry.records.to_vec(),
@@ -386,11 +397,20 @@ impl ActorWriter {
             })
             .await?;
         self.replace(snapshot);
+        sealed?;
+        // A seal commits the session's new log, synced, before it answers.
+        self.durable_through(self.next_seq.saturating_sub(1));
         Ok(())
     }
 }
 
 impl Writer for ActorWriter {
+    fn record_tool_outcome_watermarks(&self, _: &mut [Record]) -> Result<(), SessionError> {
+        // The run's copy does not own the writer or its current log activity. RunLink stamps
+        // held batches on the writer that will append them, after the run sends the batch.
+        Err(SessionError::OwnerGone)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         self.ask(|reply| Request::RequireCycleGuidance { reply })
             .await
@@ -429,6 +449,11 @@ impl Writer for ActorWriter {
         self.ask(|reply| Request::CutRecords { reply }).await
     }
 
+    async fn newest_answered_step(&self) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.ask(|reply| Request::NewestAnsweredStep { reply })
+            .await
+    }
+
     async fn apply_may_erase_notes(&self, generation: u64) -> Result<bool, SessionError> {
         self.ask(|reply| Request::ApplyMayEraseNotes { generation, reply })
             .await
@@ -455,10 +480,12 @@ impl Writer for ActorWriter {
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<crate::responses_reasoning::ResponsesReasoningRemovals, SessionError> {
         self.ask(|reply| Request::ResponsesReasoningRemovals {
             run_id: run_id.into(),
+            from_ordinal,
             before_seq,
             reply,
         })
@@ -526,12 +553,12 @@ impl Writer for ActorWriter {
         let (reply, receive) = oneshot::channel();
         batch
             .send(HeldBatch {
-                records: records.clone(),
+                records,
                 barrier,
                 reply,
             })
             .map_err(|_| SessionError::OwnerGone)?;
-        let first = receive.await.map_err(|_| SessionError::OwnerGone)??;
+        let (first, records) = receive.await.map_err(|_| SessionError::OwnerGone)??;
         self.fold_own(first, &records)?;
         if barrier && !records.is_empty() {
             self.durable_through(first + records.len() as u64 - 1);
@@ -604,7 +631,20 @@ impl Writer for ActorWriter {
     }
 
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError> {
-        self.ask(|reply| Request::OpenLogRecords { reply }).await
+        self.ask(|reply| Request::OpenLogRecords {
+            include_sealed_calls: false,
+            reply,
+        })
+        .await
+        .map(|read| read.records)
+    }
+
+    async fn open_call_records(&self) -> Result<OpenCallRecords, SessionError> {
+        self.ask(|reply| Request::OpenLogRecords {
+            include_sealed_calls: true,
+            reply,
+        })
+        .await
     }
 
     async fn log_before(
@@ -622,6 +662,25 @@ impl Writer for ActorWriter {
         self.ask(|reply| Request::OpenRunTail {
             run_id: run_id.to_owned(),
             first,
+            reply,
+        })
+        .await
+    }
+
+    async fn newest_pause(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(u64, Arc<broca_session_store::record::Pause>)>, SessionError> {
+        self.ask(|reply| Request::NewestPause {
+            run_id: run_id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    async fn run_starts(&self, run_ids: &[String]) -> Result<Vec<Option<RunStart>>, SessionError> {
+        self.ask(|reply| Request::RunStarts {
+            run_ids: run_ids.to_vec(),
             reply,
         })
         .await
@@ -837,16 +896,23 @@ impl RunLink {
                     batch,
                 }));
                 if let Ok(HeldBatch {
-                    records,
+                    mut records,
                     barrier,
                     reply,
                 }) = receive.await
                 {
                     let result = if records.is_empty() {
-                        Ok(session.next_seq())
+                        Ok((session.next_seq(), records))
+                    } else if let Err(error) = session.record_tool_outcome_watermarks(&mut records)
+                    {
+                        Err(error)
                     } else {
                         self.flush_display(&records).await;
-                        session.append(&records, barrier).await
+                        // The normal append stores any held input media named by the batch.
+                        session
+                            .append(&records, barrier)
+                            .await
+                            .map(|first| (first, records))
                     };
                     let _ = reply.send(result);
                 }
@@ -862,22 +928,34 @@ impl RunLink {
                 let _ =
                     reply.send(result.map(|records| (std::mem::take(&mut self.missed), records)));
             }
-            Request::OpenLogRecords { reply } => {
-                let _ = reply.send(session.open_log_records().await);
+            Request::OpenLogRecords {
+                include_sealed_calls,
+                reply,
+            } => {
+                let result = if include_sealed_calls {
+                    session.open_call_records().await
+                } else {
+                    session.open_log_records().await.map(OpenCallRecords::open)
+                };
+                let _ = reply.send(result);
             }
             Request::ResponsesReasoningRemovals {
                 run_id,
+                from_ordinal,
                 before_seq,
                 reply,
             } => {
                 let _ = reply.send(
                     session
-                        .responses_reasoning_removals(&run_id, before_seq)
+                        .responses_reasoning_removals(&run_id, from_ordinal, before_seq)
                         .await,
                 );
             }
             Request::CutRecords { reply } => {
                 let _ = reply.send(crate::writer::Writer::cut_records(session).await);
+            }
+            Request::NewestAnsweredStep { reply } => {
+                let _ = reply.send(session.newest_answered_step().await);
             }
             Request::ApplyMayEraseNotes { generation, reply } => {
                 let _ = reply
@@ -906,6 +984,9 @@ impl RunLink {
             } => {
                 let _ = reply.send(session.open_run_tail(&run_id, first).await);
             }
+            Request::NewestPause { run_id, reply } => {
+                let _ = reply.send(session.newest_pause(&run_id).await);
+            }
             Request::AcceptedSend {
                 account,
                 since_ms,
@@ -928,6 +1009,9 @@ impl RunLink {
             }
             Request::RunStart { run_id, reply } => {
                 let _ = reply.send(session.run_start(&run_id).await);
+            }
+            Request::RunStarts { run_ids, reply } => {
+                let _ = reply.send(session.run_starts(&run_ids).await);
             }
             Request::ToolIntent { call_key, reply } => {
                 let _ = reply.send(session.tool_intent(&call_key).await);
@@ -971,14 +1055,16 @@ impl RunLink {
                     Some(ordinal) => session.seal_at_entry(ordinal, &carry, now_ms).await,
                     None => session.seal_ledger(&carry, now_ms).await,
                 };
-                // The copy is replaced whole, so what it missed is in the snapshot.
+                // The copy is replaced whole, so what it missed is in the snapshot. A seal that
+                // failed moved the session too: it wrote that it began, and that it was undone.
                 self.missed.clear();
-                let _ = reply.send(sealed.map(|()| Snapshot {
+                let snapshot = Snapshot {
                     conversation: session.conversation().clone(),
                     operations: session.operations().clone(),
                     next_seq: session.next_seq(),
                     message_id_prefix: session.message_id_prefix(),
-                }));
+                };
+                let _ = reply.send(Ok((snapshot, sealed)));
             }
         }
     }
@@ -1282,6 +1368,93 @@ mod tests {
         assert_eq!(writer.operations().encode(), session.operations().encode());
         assert_eq!(writer.next_seq(), session.next_seq());
         assert_eq!(texts(&writer), ["one", "steer"]);
+    }
+
+    /// A seal that fails before it commits undoes itself in records of its own, which move the
+    /// session. The run goes on with a copy that knows them, and the actor's records before them:
+    /// a batch it builds next is built for the seq it takes.
+    #[tokio::test]
+    async fn a_failed_seal_leaves_the_runs_copy_with_the_session() {
+        let backend = MemoryBackend::default();
+        let mut session = session(&backend).await;
+        let (mut writer, mut link) = ActorWriter::new(&session, None);
+        let carry = broca_session_store::session::Carry {
+            records: &[],
+            window_repetition: None,
+        };
+        let run = async {
+            writer.append(&[input("one")], true).await.unwrap();
+            // The actor's steer and the seal's intent are written, and the first object the seal
+            // creates is not.
+            backend.fail_once(2);
+            assert!(writer.seal_ledger(&carry, 0).await.is_err());
+            assert_eq!(texts(&writer), ["one", "steer"]);
+            let mut built_for = 0;
+            writer
+                .append_with(
+                    &mut |_, _, first_seq| {
+                        built_for = first_seq;
+                        vec![input("two")]
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+            let took = writer.next_seq() - 1;
+            writer.seal_ledger(&carry, 0).await.unwrap();
+            (built_for, took)
+        };
+        let (built_for, took) = tokio::select! {
+            biased;
+            seqs = run => seqs,
+            () = actor(&mut session, &mut link, |n| if n == 1 { vec![input("steer")] } else { Vec::new() }) => unreachable!(),
+        };
+        assert_eq!(built_for, took, "the batch was built for the wrong seq");
+        assert_eq!(writer.next_seq(), session.next_seq());
+        assert_eq!(
+            writer.conversation().encode(),
+            session.conversation().encode()
+        );
+        assert_eq!(writer.operations().encode(), session.operations().encode());
+        assert_eq!(texts(&writer), ["one", "steer", "two"]);
+    }
+
+    /// The newest answered step reads the same after a seal moved it out of the open log, and the
+    /// read reaches no further back than that step.
+    #[tokio::test]
+    async fn the_newest_answered_step_is_read_across_a_seal() {
+        use broca_session_store::synthetic;
+        let backend = MemoryBackend::default();
+        let mut session = session(&backend).await;
+        let shape = synthetic::Shape {
+            runs: 2,
+            ..synthetic::Shape::production(12)
+        };
+        synthetic::write(&mut session, &shape).await.unwrap();
+        let open = Writer::newest_answered_step(&session).await.unwrap();
+        let ended = open.iter().rev().find_map(|(_, record)| match record {
+            Record::StepEnd(end) => Some((end.run_id.clone(), end.step_id)),
+            _ => None,
+        });
+        assert!(ended.is_some(), "the session answered a step");
+        assert!(
+            open.iter()
+                .filter(|(_, record)| matches!(record, Record::StepEnd(_)))
+                .count()
+                == 1
+        );
+        session.seal(None, 0).await.unwrap();
+        let (writer, mut link) = ActorWriter::new(&session, None);
+        let sealed = tokio::select! {
+            biased;
+            read = writer.newest_answered_step() => read.unwrap(),
+            () = actor(&mut session, &mut link, |_| Vec::new()) => unreachable!(),
+        };
+        let same: Vec<_> = sealed
+            .into_iter()
+            .filter(|(_, record)| !matches!(record, Record::ChangeIntent(_)))
+            .collect();
+        assert_eq!(same, open);
     }
 
     /// A batch that places a message mints the message's id from the seq its entry facts take.

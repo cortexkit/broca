@@ -117,7 +117,7 @@ async fn borrowed_rows_run_with(
     // The send names the API-key method, as a pool route's caller does.
     let auth = broca_protocol::AuthRequest { method: "apikey".into(), account: None, pool: None,
         credential_id: None };
-    let end = serve_store_run_with_control(&executor, &mut session, &parts, req,
+    let end = serve_store_run_with_control(&executor, &mut session, &parts, req.clone(),
         broca_module::executor::StoreRunMode::Fresh, Default::default(), Some(auth)).await;
     vault.assert_healthy();
     match end.result {
@@ -127,6 +127,9 @@ async fn borrowed_rows_run_with(
     let (writer, _link) = broca_session_loop::shared::ActorWriter::new(&session, None);
     let config = store_history(&writer, &parts).await.unwrap().prior_run
         .expect("the run started").config;
+    if provider == "anthropic-platform" && variant.is_none() {
+        Box::pin(recorded_tier_reader::assert_recovery(&executor, &session, &parts, req, &server)).await;
+    }
     let request = server.requests.lock().unwrap().pop().expect("one model call");
     drop(executor);
     let _ = std::fs::remove_dir_all(root);
@@ -181,6 +184,15 @@ async fn a_pool_key_run_borrows_anthropic_rows_and_renders_the_same_request() {
 struct OpenAiPlatformRouting {
     requests: Mutex<Vec<serde_json::Value>>,
     refuse: std::sync::atomic::AtomicBool,
+    unavailable: std::sync::atomic::AtomicBool,
+    /// Routing declares no service levels.
+    tierless: std::sync::atomic::AtomicBool,
+    /// Routing's description can't be read.
+    tiers_unreadable: std::sync::atomic::AtomicBool,
+    /// How often a run read routing's description for service levels.
+    tier_probes: std::sync::atomic::AtomicUsize,
+    /// The level routing answers instead of the one asked for; null leaves it out.
+    answered_tier: Mutex<Option<serde_json::Value>>,
     output_limit: Mutex<Option<u32>>,
     /// Runs once, while routing answers the next admission: after the run's listing was read
     /// for its candidates and before its first model call.
@@ -190,7 +202,12 @@ struct OpenAiPlatformRouting {
 #[async_trait::async_trait]
 impl broca_module_serve::account_routing::RoutingTransport for OpenAiPlatformRouting {
     async fn service_tier_supported(&self) -> Result<bool, String> {
-        Ok(true)
+        use std::sync::atomic::Ordering::Relaxed;
+        self.tier_probes.fetch_add(1, Relaxed);
+        if self.tiers_unreadable.load(Relaxed) {
+            return Err("fixture could not read routing's description".into());
+        }
+        Ok(!self.tierless.load(Relaxed))
     }
 
     async fn request(&self, body: Vec<u8>) -> broca_module_serve::account_routing::RoutingReply {
@@ -207,17 +224,27 @@ impl broca_module_serve::account_routing::RoutingTransport for OpenAiPlatformRou
             json!({"provider":"openai", "account_id":"acct-chatgpt",
                 "credential_id":"chatgpt:openai", "method":"chatgpt"})
         } else {
-            json!({"provider":OPENAI_ALIAS, "account_id":OPENAI_ALIAS_KEY,
-                "credential_id":OPENAI_ALIAS_KEY, "method":"apikey"})
+            // A rig with keys at several providers offers only the asked provider's own keys.
+            let offered = params["candidates"]["accounts"].as_array().map_or(&[][..], |rows| rows);
+            let key = offered.iter().map(|row| &row["credential_id"])
+                .find(|id| **id == OPENAI_ALIAS_KEY)
+                .or_else(|| offered.first().map(|row| &row["credential_id"]))
+                .cloned().unwrap_or_else(|| json!(OPENAI_ALIAS_KEY));
+            json!({"provider":params["provider"], "account_id":key, "credential_id":key, "method":"apikey"})
         };
         let mut result = json!({"account":account});
         if let Some(output) = *self.output_limit.lock().unwrap() {
             result["limits"] = json!({"output_tokens":output,"source":{"output_tokens":{"from":"rule"}}});
         }
-        if let Some(tier) = params["service_tier"].as_str() {
-            result["service_tier_chosen"] = json!(tier);
+        let tier = self.answered_tier.lock().unwrap().clone()
+            .unwrap_or_else(|| params["service_tier"].clone());
+        if !tier.is_null() {
+            result["service_tier_chosen"] = tier;
         }
         self.requests.lock().unwrap().push(request);
+        if self.unavailable.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("fixture could not open the routing route".into());
+        }
         if self.refuse.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(Err(br#"{"code":"no_eligible_account","message":"no eligible account"}"#.to_vec()));
         }
@@ -272,7 +299,7 @@ async fn openai_platform_account_route_uses_openai_wire_and_rates() {
         let parts = broca_session_loop::parts::SharedParts::new(Box::new(
             broca_session_loop::parts::MemoryParts::default(),
         ));
-        let end = serve_store_run_with_control(&executor, &mut session, &parts, req,
+        let end = serve_store_run_with_control(&executor, &mut session, &parts, req.clone(),
             broca_module::executor::StoreRunMode::Fresh, Default::default(), Some(broca_protocol::AuthRequest {
                 method: "apikey".into(), account: None, pool: None, credential_id: None,
             })).await;
@@ -286,6 +313,9 @@ async fn openai_platform_account_route_uses_openai_wire_and_rates() {
         let prices = broca_catalog::catalog().unwrap()
             .warm_cost_schedule(&spend.provider, &spend.model).unwrap();
         assert_eq!((prices.input, prices.output), (Some(1.0), Some(2.0)));
+        if provider == OPENAI_ALIAS {
+            Box::pin(recorded_tier_reader::assert_recovery(&executor, &session, &parts, req, &http)).await;
+        }
     }
 
     let requests = routing.requests.lock().unwrap();
@@ -340,6 +370,24 @@ fn list_rows(
     })).unwrap());
 }
 
+/// An executor whose credentials come from `vault` and whose providers all answer at `url`.
+async fn alias_executor(
+    root: &std::path::Path,
+    vault: &CapturingVaultDaemon,
+    listing: Arc<broca_module_serve::account_routing::ListingCache>,
+    url: &str,
+) -> LiveLoopExecutor {
+    let host = serde_json::json!({"base_url":url});
+    let providers = serde_json::json!({"providers":{
+        "openai":host, "fireworks-ai":host, "google":host, "xai":host,
+    }});
+    executor_with_vault_addressing(
+        root, vault, Duration::from_secs(2), listing, supervised_broca_identity(),
+    ).await.with_provider_overrides(
+        broca_module_serve::provider_overrides::ProviderOverrides::parse(&providers.to_string()).unwrap(),
+    )
+}
+
 struct AliasTierRig {
     serve: TierServeRig,
     vault: CapturingVaultDaemon,
@@ -355,7 +403,16 @@ impl AliasTierRig {
         rows: Vec<serde_json::Value>,
         budget: Option<&budget_request_samples::AdmissionBudget>,
     ) -> Self {
-        use broca_module_serve::account_routing::{ListingCache, RoutingClient};
+        Self::start_with_routing(root, rows, budget, true).await
+    }
+
+    async fn start_with_routing(
+        root: &std::path::Path,
+        rows: Vec<serde_json::Value>,
+        budget: Option<&budget_request_samples::AdmissionBudget>,
+        enable_routing: bool,
+    ) -> Self {
+        use broca_module_serve::account_routing::ListingCache;
         use serde_json::json;
 
         let chatgpt = rows.iter().any(|row| row["id"] == "chatgpt:openai");
@@ -375,13 +432,24 @@ impl AliasTierRig {
             headers.lines().next().unwrap().contains("/responses ")
                 .then(|| (200, CHATGPT_TIER_REPLY.to_owned()))
         }).await;
+        Self::start_on(root, listing, vault, http, budget, enable_routing).await
+    }
+
+    async fn start_on(
+        root: &std::path::Path,
+        listing: Arc<broca_module_serve::account_routing::ListingCache>,
+        vault: CapturingVaultDaemon,
+        http: ResumeHttpFixture,
+        budget: Option<&budget_request_samples::AdmissionBudget>,
+        enable_routing: bool,
+    ) -> Self {
+        use broca_module_serve::account_routing::RoutingClient;
+
         let routing = Arc::new(OpenAiPlatformRouting::default());
-        let mut executor = executor_with_vault_addressing(
-            root, &vault, Duration::from_secs(2), listing.clone(), supervised_broca_identity(),
-        ).await.with_routing(Arc::new(RoutingClient::new(routing.clone(), Default::default())))
-            .with_provider_overrides(broca_module_serve::provider_overrides::ProviderOverrides::parse(
-                &json!({"providers":{"openai":{"base_url":http.url}}}).to_string(),
-            ).unwrap());
+        let mut executor = alias_executor(root, &vault, listing.clone(), &http.url).await;
+        if enable_routing {
+            executor = executor.with_routing(Arc::new(RoutingClient::new(routing.clone(), Default::default())));
+        }
         if let Some(budget) = budget {
             executor = executor.with_spend_budget(budget.client.clone());
         }

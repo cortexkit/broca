@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use broca_core::provider::{Provider, StubProvider};
 use broca_core::stub_plane::StubToolPlane;
-use broca_core::OutputEvent;
+use broca_core::{OutputEvent, RunError};
 use broca_protocol::content::{AssistantMessage, ContentBlock, FinishReason};
 use broca_protocol::request::StopCondition;
 use broca_protocol::{
@@ -355,6 +355,7 @@ impl broca_core::provider::Provider for Gated {
 /// Runs each store job through the new loop's admission and run, over a scripted provider.
 pub(super) struct LoopExecutor {
     pub(super) provider: Gated,
+    admission_error: Option<RunError>,
     pub(super) next_render_config: std::sync::Mutex<Option<serde_json::Value>>,
     pub(super) next_readiness_error: std::sync::Mutex<Option<broca_protocol::ProviderError>>,
     /// Override admission's stored run-start time, including an unknown historical time.
@@ -442,6 +443,8 @@ pub(super) struct Planes {
     /// When set, `read`'s provider refuses each call because it now serves another major of
     /// the tool, with this refusal detail.
     pub(super) major_changed: Option<serde_json::Value>,
+    /// The request each fork question was asked on, in order. Every question is answered.
+    pub(super) fork_bases: Arc<std::sync::Mutex<Vec<broca_protocol::CallOptions>>>,
 }
 
 /// The test executors' tool plane: the stub plane answering the `read` tool with `text`, whose
@@ -545,6 +548,7 @@ pub(super) fn executor(
     gate: Option<Arc<Notify>>,
 ) -> LoopExecutor {
     LoopExecutor {
+        admission_error: None,
         next_render_config: Default::default(),
         next_readiness_error: Default::default(),
         start_time: None,
@@ -587,6 +591,18 @@ impl RunExecutor for LoopExecutor {
         requested: f64,
     ) -> Option<Option<f64>> {
         super::differential::temperature::current_temperature(model, frozen, requested)
+    }
+
+    async fn fork_call(
+        &self,
+        job: crate::executor::ForkCallJob,
+    ) -> crate::executor::ForkCallOutcome {
+        self.planes.fork_bases.lock().unwrap().push(job.base.opts);
+        crate::executor::ForkCallOutcome::Answered {
+            answer: "the fork's answer".into(),
+            finish: "end_turn".into(),
+            usage: Default::default(),
+        }
     }
 
     fn hook_plane(&self) -> Option<Arc<dyn broca_core::HookPlane>> {
@@ -675,6 +691,12 @@ impl LoopExecutor {
         if let (Some((reached, release)), Some(_)) = (&self.drain_gate, &req.submission_id) {
             reached.notify_one();
             release.notified().await;
+        }
+        if let Some(error) = &self.admission_error {
+            return StoreRunEnd {
+                parts,
+                result: Err(StoreRunError::Admission(error.clone())),
+            };
         }
         let result = async {
             let admission = if mode != StoreRunMode::Fresh {
@@ -1922,6 +1944,107 @@ async fn a_refused_queued_send_ends_and_the_next_one_runs() {
     assert_eq!(logged[0].fields["run_id"], "r2");
 }
 
+#[tokio::test]
+async fn vault_reload_refusal_matches_transient_for_queued_sends() {
+    async fn refused(error: RunError) -> (serde_json::Value, serde_json::Value) {
+        let reached = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut executor = executor(vec![], None);
+        executor.admission_error = Some(error);
+        executor.drain_gate = Some((Arc::clone(&reached), Arc::clone(&release)));
+        let parts = SharedParts::new(Box::new(MemoryParts::default()));
+        let (commands, served, _) = actor_with(executor, parts.clone()).await;
+        let mut answer = send_idle_start(&commands, "r1", untooled("first"), None);
+        broca_test_support::wait_for("queued run reached admission", reached.notified(), || {
+            format!("actor finished: {}", served.is_finished())
+        })
+        .await;
+        assert_eq!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        release.notify_one();
+        assert_eq!(
+            answer.await.unwrap(),
+            SendOutcome::Pending {
+                submission_id: broca_protocol::SubmissionId("sub-r1".into()),
+                send_awaits: None,
+            }
+        );
+        drop(commands);
+        let session = served.await.unwrap();
+        assert!(session.operations().queue.is_empty());
+        let records = session.open_log_records().await.unwrap();
+        let send_records: Vec<_> = records
+            .iter()
+            .map(|(_, record)| record)
+            .filter(|record| !matches!(record, Record::WriterOpened(_)))
+            .collect();
+        let [Record::DeliveryOrdered(_), Record::QueuedSend(_), Record::Retraction(retraction)] =
+            send_records.as_slice()
+        else {
+            let names: Vec<_> = send_records.iter().map(|record| record.name()).collect();
+            panic!("expected only the ordered send and its retraction: {names:?}");
+        };
+        assert_eq!(retraction.submission_id, "sub-r1");
+        let failure = retraction.failure.clone().expect("admission failure");
+        let reader = crate::store_status::Reader {
+            labels: Default::default(),
+            parts: &parts,
+            live: false,
+            settled: None,
+            session_name: ADDR,
+            live_step: None,
+        };
+        let status = reader
+            .run_status_reply(&session, &RunId("r1".into()))
+            .await
+            .unwrap();
+        (failure, serde_json::to_value(status).unwrap())
+    }
+
+    let text = "vault credential lookup failed";
+    let transient = refused(RunError::Transient(text.into())).await;
+    let reload = refused(RunError::VaultReloadRefused(text.into())).await;
+    assert_eq!(reload, transient);
+    let (failure, status) = reload;
+    assert_eq!(
+        failure,
+        serde_json::json!({
+            "run_id": "r1",
+            "error": {
+                "class": "transient",
+                "provider_code": "transient",
+                "message": crate::serve::ServeError::Transient(
+                    crate::serve::RUN_ADMISSION_RETRY.into()
+                ).to_string(),
+            },
+        })
+    );
+    assert_eq!(status["state"], "error");
+    assert_eq!(status["error"], failure["error"]);
+}
+
+#[tokio::test]
+async fn vault_reload_refusal_matches_transient_for_direct_sends() {
+    async fn refused(error: RunError) -> SendOutcome {
+        let mut executor = executor(vec![], None);
+        executor.admission_error = Some(error);
+        let (commands, served, _) = actor(executor).await;
+        let outcome = send(&commands, "r1", "first").await;
+        drop(commands);
+        let session = served.await.unwrap();
+        assert_eq!(starts(&session).await, 0);
+        outcome
+    }
+
+    let text = "vault credential lookup failed";
+    let transient = refused(RunError::Transient(text.into())).await;
+    let reload = refused(RunError::VaultReloadRefused(text.into())).await;
+    assert_eq!(reload, transient);
+    assert_eq!(
+        reload,
+        SendOutcome::Transient(crate::serve::RUN_ADMISSION_RETRY.into())
+    );
+}
+
 /// A run start decodes with the model list's trust id and without one. The id stays beside the
 /// run's render config, which reads the same either way.
 #[tokio::test]
@@ -2165,10 +2288,10 @@ async fn a_retraction_waits_for_a_drained_runs_start() {
 #[tokio::test]
 async fn a_send_whose_start_write_fails_is_never_answered_active() {
     let (commands, served, backend) = actor(executor(vec![text_step("a1", "hello")], None)).await;
-    // Let the first write save the session's requirement for a reader that knows cycle guidance.
-    // Fail the following log append, which contains RunStart.
+    // Let the first two writes save the session's requirements for a reader that knows service
+    // levels and cycle guidance. Fail the following log append, which contains RunStart.
     assert_eq!(status(&commands).await, LineageStatus::Idle);
-    backend.crash_after(Some(1));
+    backend.crash_after(Some(2));
     let outcome = send(&commands, "r1", "first").await;
     assert!(
         matches!(&outcome, SendOutcome::Error(error) if error == "broca could not start a run for your message. Retrying won't help."),

@@ -177,6 +177,13 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // `with_env_retention`, which applies those knobs to a config the caller has already
     // named; adopt it there and this paragraph goes away.
     //
+    // The logger makes its own `logs` folder readable only by the owner, but the folders above it
+    // as the process umask says, which on some Linux systems lets the owner's group in. The one
+    // above it is the state root, unless BROCA_STATE_ROOT names another, so that is made first.
+    // If it can't be made, its lock says so below, where the message reaches the log.
+    if let Ok(root) = broca_module_serve::state_root::resolve_state_root() {
+        let _ = broca_module_serve::state_root_lock::create_root_if_missing(&root);
+    }
     // The guard is bound for the whole of `main`: dropping it stops logging, so this must not
     // become a `let _ =`.
     let _log = cortexkit_log::init_with_crates(
@@ -911,7 +918,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
                 let typesafe = Arc::new(typesafe);
                 vec![
                     broca_module_serve::system_one::ModelPin::jev(typesafe.clone()),
-                    broca_module_serve::system_one::ModelPin::jev_1_14(typesafe),
+                    broca_module_serve::system_one::ModelPin::jev_1_14(typesafe.clone()),
+                    broca_module_serve::system_one::ModelPin::jev_1_16(typesafe),
                     broca_module_serve::system_one::ModelPin::clef(clef),
                     broca_module_serve::system_one::ModelPin::clef_flash(clef_flash),
                     broca_module_serve::system_one::ModelPin::openai_decisions(Arc::new(

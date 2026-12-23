@@ -68,6 +68,11 @@ async fn serve_store_run_with_control(
     control: broca_core::run::RunControl,
     auth: Option<broca_protocol::AuthRequest>,
 ) -> broca_module::executor::StoreRunEnd {
+    // The production actor fences fresh logical renders before handing the executor a job.
+    // This driver stands in for that actor; resume keeps the session's existing requirement.
+    if mode == broca_module::executor::StoreRunMode::Fresh && req.service_tier.is_none() {
+        session.require_logical_service_tier().await.unwrap();
+    }
     // The session's image index, handed to the run as its actor hands it over once built.
     let backend: &'static broca_session_store::backend::MemoryBackend = session.backend();
     let mut index = broca_module::store_media::SessionIndex::new(&*session, Some(backend));
@@ -142,16 +147,19 @@ fn request_kind(request: &broca_session_loop::shared::Request) -> &'static str {
         Request::SendRecords { .. } => "send records",
         Request::OpenLogRecords { .. } => "open log records",
         Request::CutRecords { .. } => "cut records",
+        Request::NewestAnsweredStep { .. } => "newest answered step",
         Request::ApplyMayEraseNotes { .. } => "apply may erase notes",
         Request::RunHasAttempt { .. } => "run has attempt",
         Request::SigningConfig { .. } => "signing config",
         Request::OpenRunTail { .. } => "open run tail",
+        Request::NewestPause { .. } => "newest pause",
         Request::LogBefore { .. } => "read log before a boundary",
         Request::AcceptedSend { .. } => "accepted send",
         Request::ResponsesReasoningRemovals { .. } => "responses reasoning removals",
         Request::RidingRefresh { .. } => "riding refresh",
         Request::CommitRidingRefresh { .. } => "commit riding refresh",
         Request::RunStart { .. } => "run start",
+        Request::RunStarts { .. } => "run starts",
         Request::MidRunApplies { .. } => "mid-run applies",
         Request::WindowMessageWhole { .. } => "window message whole",
         Request::Release { .. } => "release",
@@ -323,6 +331,27 @@ async fn a_store_session_runs_through_the_production_executor() {
         session.backend().log_reads(),
         reads,
         "admission must not reread the open log"
+    );
+
+    // Once that run has ended, the next run's admission reads the same account as the last used:
+    // its cache is the warm one, and the account the run started on is the full one.
+    let end = broca_session_store::record::RunEnd {
+        run_id: "moved-at-wall".into(),
+        reason: RunFinishReason::Completed,
+        usage: None,
+        ts_ms: None,
+        retries_used: 0,
+        interrupt_reason: None,
+        error: None,
+    };
+    session.append(&[Record::RunEnd(end)], true).await.unwrap();
+    let (writer, _link) = broca_session_loop::shared::ActorWriter::new(&session, None);
+    let prior = store_history(&writer, &parts).await.unwrap();
+    let prior = prior.prior_run.unwrap();
+    assert!(prior.idle && !prior.moved);
+    assert_eq!(
+        prior.config.auth_selection.unwrap().credential_id,
+        "apikey:deepseek:other"
     );
 
     drop(executor);

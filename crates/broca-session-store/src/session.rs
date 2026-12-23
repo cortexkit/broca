@@ -531,6 +531,22 @@ pub struct AttemptPosition {
     pub synced: bool,
 }
 
+/// A batch's original records used at closure, distinguishing outcomes in sealed storage
+/// from outcomes in the open log. Only the latter inform the run's ordinary resume path.
+pub struct OpenCallRecords {
+    pub records: Vec<(u64, Record)>,
+    pub sealed_before: u64,
+}
+
+impl OpenCallRecords {
+    pub fn open(records: Vec<(u64, Record)>) -> Self {
+        Self {
+            records,
+            sealed_before: 0,
+        }
+    }
+}
+
 fn replay_next_seq(head: &Head, checkpoint_next_seq: u64, last_seq: Option<u64>) -> u64 {
     head.next_seq
         .max(checkpoint_next_seq)
@@ -1516,6 +1532,10 @@ impl<B: SessionBackend> Session<B> {
     }
 }
 
+mod cut_tail;
+pub use cut_tail::{is_cut_boundary, is_floor_anchor};
+mod input_reports;
+pub use input_reports::InputReport;
 mod kept;
 mod model_fallback;
 mod request_history;
@@ -1558,6 +1578,7 @@ pub use stored::{replay_start, LogFrom, StoredRecords};
 pub use tail::{LedgerTail, ProjectedLedger, ReplayedLedger, StoredLedger};
 mod cold;
 pub use cold::Cold;
+mod display_activity;
 mod recover;
 pub use recover::{Recovered, Recovery, REMOVED_KEEP_MS};
 mod revert;

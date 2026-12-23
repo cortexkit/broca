@@ -12,16 +12,62 @@ use crate::account_routing::is_readable_gateway;
 use crate::auth_routing::{catalog_provider, CatalogProvider};
 use crate::manifest::{BROCA_HARNESS, BROCA_HARNESSES};
 
+/// Route support is a mapping declaration. Placeability, current prices and eligibility are
+/// checked separately for each model and account.
+pub fn with_account_service_tiers(
+    describe: broca_wire::RoleDescribeResponse,
+) -> broca_wire::RoleDescribeResponse {
+    use broca_provider::service_tier::levels::TierRoute;
+    use broca_provider::spec::WireFamilyId::*;
+    use cortexkit_role_llm_runner::service_tier::{Served, ServiceTier, Support};
+
+    let mut support = BTreeMap::new();
+    for provider in [
+        "anthropic",
+        "anthropic-platform",
+        "fireworks-ai",
+        "google",
+        "openai",
+        "openai-platform",
+    ] {
+        let wires: BTreeMap<_, _> = [
+            AnthropicMessages,
+            Gemini,
+            OpenAiChat,
+            OpenAiResponses,
+            OpenAiResponsesChatgpt,
+        ]
+        .into_iter()
+        .filter_map(|family| {
+            let route = TierRoute::new(provider, None, family, true);
+            let levels: Vec<_> = route
+                .mappings()
+                .iter()
+                .map(|row| ServiceTier::parse(row.level.as_str()).expect("role service tier"))
+                .collect();
+            let served = if route.reports_served() {
+                Served::Reported
+            } else {
+                Served::Unknown
+            };
+            (!levels.is_empty()).then(|| (route.wire_api.to_owned(), Support::new(levels, served)))
+        })
+        .collect();
+        support.insert(provider.to_owned(), wires);
+    }
+    describe.with_account_service_tiers(support)
+}
+
 pub(crate) async fn describe(
     handler: &impl broca_module::serve::ServeHandler,
     source: Option<&Source>,
 ) -> broca_wire::RoleDescribeResponse {
-    let mut describe = broca_wire::broca_role_describe_with_writers(
+    let mut describe = with_account_service_tiers(broca_wire::broca_role_describe_with_writers(
         env!("CARGO_PKG_VERSION"),
         handler.compaction_supported(),
         crate::RETENTION_WRITER_ENABLED,
         handler.hook_plane_available(),
-    );
+    ));
     if !handler.tag_read_history_supported() {
         describe.role.capabilities.retain(|capability| {
             capability != cortexkit_role_llm_runner::capabilities::TAG_READ_HISTORY
@@ -274,6 +320,10 @@ fn add_entry<'a>(
     entries.insert(provider, entry);
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "serves/describe_tests.rs"]
+mod describe_tests;
 
 #[cfg(test)]
 mod tests {

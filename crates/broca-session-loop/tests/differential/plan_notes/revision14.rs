@@ -235,8 +235,16 @@ async fn a_floorless_attempt_reopens_after_a_compaction_seal_without_stripping_i
         let b = compacted_scenario(vec![signed("floorless", false)]);
         let b = ROUTE.scope(modern.clone(), FRESH_RUN.scope("r2", Box::pin(new_source(&b, Some(a), b.steps.clone())))).await;
         assert_eq!(b.outcome.requests[0].render_episodes.signed_floor, None);
-        let snapshot = b.snapshots.last().unwrap().snapshot();
-        let store = Session::load(&snapshot, SessionAddr("0123456789abcdef".into()), &SessionTriple { project_root:"/project".into(), harness:"differential".into(), session:"s1".into() }, &DeploymentKey::new(1, &[7;32])).await.unwrap();
+        // Earlier versions sealed the history inside the step that applied the cut, between its
+        // start and its attempt, and sessions they wrote still hold such logs.
+        let sent = b.records.iter().position(|record| matches!(record, Record::StepStart(step) if step.run_id == "r2")).unwrap() + 1;
+        let mut store = historical::session_at(&b.records[..sent]).await;
+        let open = store.open_log_records().await.unwrap();
+        let state = broca_session_loop::compaction::restore(&open, &bind(), &store.operations).unwrap();
+        let carry = broca_session_loop::compaction::carried_views(&state, &store.operations).unwrap();
+        store.seal_at_entry(3, &broca_session_store::session::Carry { records: &carry, window_repetition: None }, 0).await.unwrap();
+        store.append(&b.records[sent..], true).await.unwrap();
+        let snapshot = store.backend().snapshot();
         assert_eq!(store.conversation.window_start(), 3);
         let log = store.open_log_records().await.unwrap();
         assert!(!log.iter().any(|(_, record)| matches!(record, Record::StepStart(step) if step.run_id == "r2")));

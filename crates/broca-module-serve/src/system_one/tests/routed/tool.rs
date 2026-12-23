@@ -340,6 +340,113 @@ async fn classify_tool_private_content_holds_before_account_admission_and_resume
     assert!(!rig.router.pin_held.load(Ordering::SeqCst));
 }
 
+/// The person approved a held call, and routing gives no answer the moment it runs, as when broca
+/// starts before routing does. Nothing was sent and nothing was decided about the call, so the
+/// approval stands and the call runs on its retry schedule.
+#[tokio::test]
+async fn classify_tool_approved_call_waits_out_a_routing_outage() {
+    let rig = ToolRig::new(Arc::new(Marked));
+    let scope = stamp();
+    rig.call(&scope, "approved", None).await.unwrap();
+    let row = rig
+        .grants
+        .recovering(rig.router.now() as i64)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.call_key == "approved")
+        .expect("routed call held");
+    *rig.io.answer.lock().unwrap() = Some(ConsentRecord {
+        elicitation_id: "card".into(),
+        state: ConsentState::Answered,
+        fields: BTreeMap::from([
+            ("requester_ref".into(), json!(row.dedup_key)),
+            ("answered_choice_id".into(), json!("allow_run")),
+        ]),
+    });
+    rig.consent
+        .wait_once(&row.dedup_key, rig.router.now() as i64)
+        .await
+        .unwrap();
+
+    rig.router.clear();
+    rig.router.unreachable.store(true, Ordering::SeqCst);
+    rig.tools.recover_authorized().unwrap();
+    wait_for("the approved call asks routing", || {
+        !rig.router.calls.lock().unwrap().is_empty()
+    })
+    .await;
+    rig.router.unreachable.store(false, Ordering::SeqCst);
+    let current = || {
+        rig.grants
+            .lookup(&row.batch_id, rig.router.now() as i64)
+            .unwrap()
+            .unwrap()
+    };
+    // Each round is one retry interval. More than one, because the first attempt may end only
+    // after the clock moved.
+    for _ in 0..10 {
+        if current().state == HeldState::Final {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_millis(
+            crate::llm_tools::held::RETRY_FIRST_MS as u64 + 1,
+        ))
+        .await;
+        tokio::time::resume();
+        rig.tools.recover_authorized().unwrap();
+    }
+    let settled = current().final_result.expect("the approved call settles");
+    assert!(
+        !settled.is_error,
+        "the approved call never ran: {}",
+        settled.body
+    );
+    assert_eq!(rig.provider.calls("sample"), 1);
+}
+
+/// A call routing gave no answer to spent nothing and settled nothing: its key stays open, and a
+/// repeat runs it once.
+#[tokio::test]
+async fn classify_tool_routing_outage_leaves_the_call_key_open() {
+    let rig = ToolRig::new(Arc::new(Unmarked));
+    let scope = stamp();
+    rig.router.unreachable.store(true, Ordering::SeqCst);
+    let refused = rig.call(&scope, "outage", None).await.unwrap_err();
+    let refused: Value = serde_json::from_slice(&refused).unwrap();
+    assert_eq!(refused["detail"]["class"], "transient", "{refused}");
+    assert_eq!(refused["detail"]["no_spend"], true, "{refused}");
+    rig.router.unreachable.store(false, Ordering::SeqCst);
+    let answer = rig.call(&scope, "outage", None).await.unwrap();
+    assert_eq!(rig.provider.calls("sample"), 1);
+    let again = rig.call(&scope, "outage", None).await.unwrap();
+    assert_eq!(again.get(), answer.get());
+    assert_eq!(rig.provider.calls("sample"), 1);
+}
+
+/// Once an attempt has gone out the call may have cost something. When it then breaks off with
+/// nothing recorded, the call ends: the same key gets the same refusal, which doesn't claim that
+/// nothing was spent, and nothing more is sent.
+#[tokio::test]
+async fn classify_tool_failure_after_a_sent_attempt_ends_the_call() {
+    let rig = ToolRig::new(Arc::new(Unmarked));
+    let scope = stamp();
+    rig.provider.script(
+        "sample",
+        vec![Script::Panic, Script::Answer(answered(Some(19)))],
+    );
+    let bytes = rig.call(&scope, "broken", None).await.unwrap_err();
+    let refused: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(refused["detail"]["class"], "transient", "{refused}");
+    assert!(refused["detail"].get("no_spend").is_none(), "{refused}");
+    assert_eq!(rig.provider.calls("sample"), 1);
+    let again = rig.call(&scope, "broken", None).await.unwrap_err();
+    let again: Value = serde_json::from_slice(&again).unwrap();
+    assert_eq!(again, refused);
+    assert_eq!(rig.provider.calls("sample"), 1);
+}
+
 #[tokio::test]
 async fn classify_tool_routing_refusal_keeps_detail_and_replays_no_spend() {
     let rig = ToolRig::new(Arc::new(Unmarked));

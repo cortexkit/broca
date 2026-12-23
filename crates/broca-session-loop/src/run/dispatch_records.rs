@@ -36,6 +36,8 @@ pub(super) fn terminal_with_reason(
     }));
     records.push(Record::ToolOutcome(ToolOutcome {
         yielded_by: None,
+        display_fact: None,
+        activity_watermark_ms: None,
         unsent_intent_key: None,
         run_id: run_id.into(),
         batch_id: batch_id.into(),

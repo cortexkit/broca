@@ -2,16 +2,24 @@
 //! enough to park. If the subscriber leaves first, the actor closes on the next deadline.
 //! A module stop closes the actor and ends the subscription.
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use broca_core::FileLeaseStore;
 use broca_protocol::caller::ControlUnit;
-use tokio::sync::mpsc;
+use broca_records::session_storage::StorageClass;
+use tokio::sync::{mpsc, Notify};
 
-use super::new_heads_tests::{module, send, Module, IDLE};
+use super::new_heads_tests::{module, module_opened_by, send, Module, IDLE};
 use super::tests::{request, text_step};
 use crate::actor::{SendOutcome, SubscribeOutcome};
 use crate::fanout::{Delivery, FromCursor};
-use crate::registry::HEAD_SESSION_CLASS;
+use crate::opener::DefaultOpener;
+use crate::registry::{
+    ActorHandle, LineageKey, LineageOpener, OpenError, RegistryHandle, StoreCreation,
+    HEAD_SESSION_CLASS,
+};
 
 /// A subscription to the module's head from the start of its stream, through the registry.
 async fn subscribed(module: &Module) -> mpsc::Receiver<Delivery> {
@@ -193,4 +201,202 @@ async fn a_module_stop_ends_a_subscription_holding_a_head_open() {
         String::new,
     )
     .await;
+}
+
+/// Where a [`HeldOpener`] holds an open: before it decides whether the session exists, or
+/// with that decided and not yet told to the callers waiting for it.
+#[derive(Clone, Copy, PartialEq)]
+enum HeldAt {
+    Undecided,
+    Decided,
+}
+
+/// The module's opener, holding its first opens until the test lets them go on, oldest first.
+struct HeldOpener {
+    opener: DefaultOpener<FileLeaseStore>,
+    /// Where each of the next opens is held; the opens after them aren't.
+    holds: Mutex<VecDeque<HeldAt>>,
+    reached: Notify,
+    go_on: Notify,
+}
+
+impl HeldOpener {
+    async fn hold(&self) {
+        self.reached.notify_one();
+        self.go_on.notified().await;
+    }
+}
+
+#[async_trait::async_trait]
+impl LineageOpener for HeldOpener {
+    fn store_slot(&self) -> &Arc<crate::store_open::StoreSlot> {
+        self.opener.store_slot()
+    }
+
+    async fn open(
+        &self,
+        key: &LineageKey,
+        gen: u64,
+        registry: RegistryHandle,
+    ) -> Result<ActorHandle, OpenError> {
+        self.open_with_class(key, gen, registry, None, None).await
+    }
+
+    async fn open_with_class(
+        &self,
+        key: &LineageKey,
+        gen: u64,
+        registry: RegistryHandle,
+        retention: Option<u64>,
+        session_class: Option<String>,
+    ) -> Result<ActorHandle, OpenError> {
+        let held_at = self.holds.lock().unwrap().pop_front();
+        if held_at == Some(HeldAt::Undecided) {
+            self.hold().await;
+        }
+        let opened = self
+            .opener
+            .open_with_class(key, gen, registry, retention, session_class)
+            .await;
+        if held_at == Some(HeldAt::Decided) {
+            self.hold().await;
+        }
+        opened
+    }
+}
+
+/// The module, whose registry's first open is held at `at`.
+async fn holding_its_first_open(at: HeldAt) -> (Module, Arc<HeldOpener>) {
+    holding_its_first_opens([at]).await
+}
+
+/// The module, whose registry's first opens are held where `holds` says, one after the other.
+async fn holding_its_first_opens(holds: impl Into<VecDeque<HeldAt>>) -> (Module, Arc<HeldOpener>) {
+    let mut held = None;
+    let module = module_opened_by(vec![text_step("a1", "hello")], None, |opener| {
+        let opener = Arc::new(HeldOpener {
+            opener,
+            holds: Mutex::new(holds.into()),
+            reached: Notify::new(),
+            go_on: Notify::new(),
+        });
+        held = Some(Arc::clone(&opener));
+        opener
+    })
+    .await;
+    (module, held.unwrap())
+}
+
+/// A head's first send, arriving while a subscriber to the head still waits for the registry to
+/// find that the head doesn't exist, as when an app subscribes to a new chat and sends to it at
+/// once. The subscriber's open is held at `at` until the send waits on that open.
+async fn first_send_joins_a_subscribers_open(at: HeldAt) {
+    let (module, held) = holding_its_first_open(at).await;
+    let (mut deliveries, first) = tokio::join!(subscribed(&module), async {
+        held.reached.notified().await;
+        let mut first = std::pin::pin!(send(
+            &module,
+            "r1",
+            request("first"),
+            Some(HEAD_SESSION_CLASS),
+            None,
+            None,
+        ));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        held.go_on.notify_one();
+        first.await
+    });
+    assert!(
+        matches!(first, Ok(SendOutcome::Active { .. })),
+        "the first send of a new head: {first:?}"
+    );
+    finished(&mut deliveries, "r1").await;
+    assert_eq!(
+        module.store_class(),
+        Some(StorageClass::Durable),
+        "a head starts in the folder backups copy"
+    );
+}
+
+#[tokio::test]
+async fn a_first_send_that_joins_a_subscribers_decided_open_creates_the_head() {
+    first_send_joins_a_subscribers_open(HeldAt::Decided).await;
+}
+
+#[tokio::test]
+async fn a_first_send_that_joins_a_subscribers_undecided_open_creates_the_head() {
+    first_send_joins_a_subscribers_open(HeldAt::Undecided).await;
+}
+
+/// An import or an adoption, like a send, says where the session it creates belongs. It too
+/// opens the session itself when it arrives during a subscriber's open, which can't know that.
+#[tokio::test]
+async fn an_import_that_joins_a_subscribers_open_places_the_session_itself() {
+    for at in [HeldAt::Undecided, HeldAt::Decided] {
+        let (module, held) = holding_its_first_open(at).await;
+        let creation = Some(StoreCreation::Import);
+        let (_deliveries, opened) = tokio::join!(subscribed(&module), async {
+            held.reached.notified().await;
+            let mut importing = std::pin::pin!(module.registry.actor_for_mode(
+                &module.key,
+                None,
+                None,
+                false,
+                creation
+            ));
+            assert!(futures::poll!(importing.as_mut()).is_pending());
+            held.go_on.notify_one();
+            importing.await
+        });
+        assert!(opened.is_ok(), "{:?}", opened.err());
+        assert_eq!(module.store_class(), Some(StorageClass::Durable));
+    }
+}
+
+/// A chat's first send starts opening it while an earlier creating open hasn't returned yet,
+/// though the actor it opened has already closed again and deleted the chat nobody wrote to. The
+/// earlier open then ends: it clears away what its own request would have created the chat with,
+/// and must leave the send's, or the send is refused as if the chat were unknown.
+#[tokio::test]
+async fn an_ended_open_leaves_the_creation_of_the_open_after_it() {
+    let (module, held) = holding_its_first_opens([HeldAt::Decided, HeldAt::Undecided]).await;
+    let earlier_ended = Notify::new();
+    let (_, first) = tokio::join!(
+        async {
+            let creation = Some(StoreCreation::Send);
+            let opened = module
+                .registry
+                .actor_for_mode(&module.key, None, None, false, creation)
+                .await;
+            assert!(opened.is_ok(), "{:?}", opened.err());
+            earlier_ended.notify_one();
+        },
+        async {
+            held.reached.notified().await;
+            module.closed().await;
+            assert_eq!(module.store_class(), None, "nobody wrote to the chat");
+            let (first, ()) = tokio::join!(
+                send(
+                    &module,
+                    "r1",
+                    request("first"),
+                    Some(HEAD_SESSION_CLASS),
+                    None,
+                    None,
+                ),
+                async {
+                    held.reached.notified().await;
+                    held.go_on.notify_one();
+                    earlier_ended.notified().await;
+                    held.go_on.notify_one();
+                }
+            );
+            first
+        }
+    );
+    assert!(
+        matches!(first, Ok(SendOutcome::Active { .. })),
+        "the chat's first send: {first:?}"
+    );
+    assert_eq!(module.store_class(), Some(StorageClass::Durable));
 }

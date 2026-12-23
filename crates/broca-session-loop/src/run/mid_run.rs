@@ -254,6 +254,8 @@ mod close_out_tests;
 pub(super) struct AppliedStepRoute<'a> {
     pub route: &'a mut crate::refusal::Route,
     pub step: u64,
+    /// The fallbacks this step may not be sent to (see `fallback_send::blocked`).
+    pub blocked: &'a [broca_protocol::request::ModelHandle],
     pub overflowed: bool,
     pub fallback: &'a mut Option<CallOptions>,
     pub shown_tags: &'a mut Vec<broca_session_store::record::TagRange>,
@@ -287,7 +289,7 @@ pub(super) fn prepare_applied_step<W: Writer, P: Provider, T>(
         at.overflowed,
     );
     at.route
-        .refresh_legacy_resend(writer, seams.provider, allowed);
+        .refresh_legacy_resend(writer, seams.provider, allowed, at.blocked);
     Ok(client_fallback::routed_options(
         writer,
         seams,

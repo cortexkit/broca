@@ -61,6 +61,7 @@ mod google_codeassist_render_golden;
 mod media_profile_frozen;
 #[cfg(feature = "live")]
 mod mixed_family_concurrency_e2e;
+mod moonshot_cache_ttl;
 mod moonshot_schema_types;
 mod native_media_render;
 mod normalize_fixture;
@@ -84,6 +85,7 @@ mod reasoning_context_legacy;
 mod refusal_fallback_untouched_requests;
 mod render_golden_version_enforcement;
 mod renderer_version_reproduction;
+mod repeated_tool_ids;
 mod responses_cache_write_usage;
 mod ride_placement_render;
 mod runner_tags_render;

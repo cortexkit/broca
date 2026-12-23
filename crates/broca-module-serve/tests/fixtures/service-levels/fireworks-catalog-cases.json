@@ -1,0 +1,351 @@
+{
+ "catalog.get \u2014 speed twin Fireworks DeepSeek Flash 1214 Spot twin": {
+  "request": {
+   "arguments": {
+    "model_id": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-spot",
+    "provider_id": "fireworks-ai"
+   },
+   "name": "catalog.get"
+  },
+  "response": {
+   "catalog_version": 0,
+   "models": {
+    "fireworks-ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-spot": {
+     "capability.attachment": true,
+     "capability.input_modalities": [
+      "image",
+      "text"
+     ],
+     "capability.output_modalities": [
+      "text"
+     ],
+     "capability.reasoning": true,
+     "capability.reasoning_options": [
+      {
+       "type": "toggle"
+      },
+      {
+       "type": "effort",
+       "values": [
+        "low",
+        "high",
+        "max"
+       ]
+      }
+     ],
+     "capability.structured_output": true,
+     "capability.temperature": true,
+     "capability.tool_call": true,
+     "existence": "present",
+     "limit.context": 1048576,
+     "limit.output": 384000,
+     "model.canonical_id": "deepseek/deepseek-v4.1-flash-1214",
+     "model.family": "deepseek-flash",
+     "model.lineage": "deepseek",
+     "model.mode_of": {
+      "mode": "spot",
+      "model_id": "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+     },
+     "model.name": "DeepSeek V4.1 Flash 1214 Spot",
+     "model.open_weights": true,
+     "model.status": null,
+     "model.type": "chat",
+     "provider.name": "Fireworks AI",
+     "rate.cache_read": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 1500000
+     },
+     "rate.input": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 75000000
+     },
+     "rate.output": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 300000000
+     },
+     "wire.api": {
+      "from": "model",
+      "value": "https://api.fireworks.ai/inference/v1"
+     },
+     "wire.family": "openai.chat_completions",
+     "wire.npm": {
+      "from": "model",
+      "value": "@ai-sdk/openai-compatible"
+     }
+    }
+   },
+   "resolved_at_ms": -1,
+   "source": "models.dev",
+   "speed_twins": [
+    {
+     "label": "Spot",
+     "mode": "spot",
+     "model": "fireworks-ai/accounts/fireworks/models/deepseek-v4p1-flash-1214",
+     "review_by_ms": 1802908800000,
+     "source_ref": "https://app.fireworks.ai/models/fireworks/deepseek-v4p1-flash-1214 ; https://app.fireworks.ai/models/fireworks/kimi-k3 ; https://app.fireworks.ai/models/fireworks/glm-5p3 ; https://docs.fireworks.ai/serverless/serverless-modes",
+     "twin": "fireworks-ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-spot"
+    }
+   ]
+  }
+ },
+ "catalog.get \u2014 speed twin Fireworks DeepSeek Flash 1214 base": {
+  "request": {
+   "arguments": {
+    "model_id": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "provider_id": "fireworks-ai"
+   },
+   "name": "catalog.get"
+  },
+  "response": {
+   "catalog_version": 0,
+   "models": {
+    "fireworks-ai/accounts/fireworks/models/deepseek-v4p1-flash-1214": {
+     "capability.attachment": true,
+     "capability.input_modalities": [
+      "image",
+      "text"
+     ],
+     "capability.output_modalities": [
+      "text"
+     ],
+     "capability.reasoning": true,
+     "capability.reasoning_options": [
+      {
+       "type": "toggle"
+      },
+      {
+       "type": "effort",
+       "values": [
+        "low",
+        "high",
+        "max"
+       ]
+      }
+     ],
+     "capability.structured_output": true,
+     "capability.temperature": true,
+     "capability.tool_call": true,
+     "existence": "present",
+     "limit.context": 1048576,
+     "limit.output": 384000,
+     "model.canonical_id": "deepseek/deepseek-v4.1-flash-1214",
+     "model.family": "deepseek-flash",
+     "model.lineage": "deepseek",
+     "model.name": "DeepSeek V4.1 Flash 1214",
+     "model.open_weights": true,
+     "model.status": null,
+     "model.type": "chat",
+     "provider.name": "Fireworks AI",
+     "rate.cache_read": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 3000000
+     },
+     "rate.cache_read.mode.flex": {
+      "state": "stated_zero"
+     },
+     "rate.cache_read.mode.priority": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 3750000
+     },
+     "rate.cache_read.mode.spot": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 1500000
+     },
+     "rate.cache_read.mode.ultrafast": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 7500000
+     },
+     "rate.input": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 150000000
+     },
+     "rate.input.mode.flex": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 75000000
+     },
+     "rate.input.mode.priority": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 187500000
+     },
+     "rate.input.mode.spot": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 75000000
+     },
+     "rate.input.mode.ultrafast": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 375000000
+     },
+     "rate.output": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 600000000
+     },
+     "rate.output.mode.flex": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 600000000
+     },
+     "rate.output.mode.priority": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 750000000
+     },
+     "rate.output.mode.spot": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 300000000
+     },
+     "rate.output.mode.ultrafast": {
+      "currency": "USD",
+      "exponent": 9,
+      "state": "priced",
+      "unit_provenance": {
+       "kind": "assumed_by_policy",
+       "policy": "models-dev-usd-v1"
+      },
+      "units": 1500000000
+     },
+     "route.mode_labels": {
+      "flex": "Flex",
+      "spot": "Spot",
+      "ultrafast": "Ultra-fast"
+     },
+     "route.mode_wire_ids": {
+      "flex": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex",
+      "spot": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-spot",
+      "ultrafast": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+     },
+     "wire.api": {
+      "from": "model",
+      "value": "https://api.fireworks.ai/inference/v1"
+     },
+     "wire.family": "openai.chat_completions",
+     "wire.npm": {
+      "from": "model",
+      "value": "@ai-sdk/openai-compatible"
+     }
+    }
+   },
+   "resolved_at_ms": -1,
+   "source": "models.dev",
+   "speed_twins": [
+    {
+     "label": "Flex",
+     "mode": "flex",
+     "model": "fireworks-ai/accounts/fireworks/models/deepseek-v4p1-flash-1214",
+     "review_by_ms": 1802908800000,
+     "source_ref": "https://app.fireworks.ai/models/fireworks/deepseek-v4p1-flash-1214 ; https://app.fireworks.ai/models/fireworks/kimi-k3 ; https://app.fireworks.ai/models/fireworks/glm-5p3 ; https://docs.fireworks.ai/serverless/serverless-modes",
+     "twin": "fireworks-ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex"
+    },
+    {
+     "label": "Spot",
+     "mode": "spot",
+     "model": "fireworks-ai/accounts/fireworks/models/deepseek-v4p1-flash-1214",
+     "review_by_ms": 1802908800000,
+     "source_ref": "https://app.fireworks.ai/models/fireworks/deepseek-v4p1-flash-1214 ; https://app.fireworks.ai/models/fireworks/kimi-k3 ; https://app.fireworks.ai/models/fireworks/glm-5p3 ; https://docs.fireworks.ai/serverless/serverless-modes",
+     "twin": "fireworks-ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-spot"
+    },
+    {
+     "label": "Ultra-fast",
+     "mode": "ultrafast",
+     "model": "fireworks-ai/accounts/fireworks/models/deepseek-v4p1-flash-1214",
+     "review_by_ms": 1802908800000,
+     "source_ref": "https://app.fireworks.ai/models/fireworks/deepseek-v4p1-flash-1214 ; https://app.fireworks.ai/models/fireworks/kimi-k3 ; https://app.fireworks.ai/models/fireworks/glm-5p3 ; https://docs.fireworks.ai/serverless/serverless-modes",
+     "twin": "fireworks-ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+    }
+   ]
+  }
+ }
+}

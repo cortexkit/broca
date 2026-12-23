@@ -561,6 +561,9 @@ struct BindObservation {
     /// What the consumer declared about reading tool replies, under either version's name for
     /// the reply format.
     consumer_format: crate::llm_tools::ConsumerFormat,
+    /// Whether the model, a program or a flow makes the calls on this route, as the daemon
+    /// derived it from the scope. `None` only before a bind.
+    call_mode: Option<subc_protocol::call_mode::CallMode>,
 }
 
 /// Preserve the scope identity, including the agent and run identifiers of an agent-run scope
@@ -1379,7 +1382,22 @@ where
                 ));
                 return Ok(true);
             }
-            if matches!(bind.role, RouteRole::ToolProvider | RouteRole::Permissions) {
+            // The manifest also offers permissions on ordinary management routes. A management
+            // bind with the LlmRunner role uses the management request format here. Other roles
+            // keep their own formats and unknown-method behaviour; a non-management route never
+            // qualifies.
+            let management_permissions = bind.management
+                && bind.role == RouteRole::LlmRunner
+                && matches!(
+                    request_operation(&frame.body).as_str(),
+                    "permissions.list" | "permissions.revoke"
+                );
+            if management_permissions
+                || matches!(bind.role, RouteRole::ToolProvider | RouteRole::Permissions)
+            {
+                if management_permissions {
+                    count_management_operation(&request_operation(&frame.body));
+                }
                 let service = routes.llm_tools.clone();
                 let in_flight =
                     (bind.role == RouteRole::ToolProvider).then(|| routes.drain.sessionless_call());
@@ -1408,6 +1426,14 @@ where
                                                 .permissions()
                                                 .answer(&frame.body, bind.principal.as_ref())
                                                 .await
+                                        } else if management_permissions {
+                                            service
+                                                .permissions()
+                                                .answer_management(
+                                                    &frame.body,
+                                                    bind.principal.as_ref(),
+                                                )
+                                                .await
                                         } else {
                                             service
                                                 .answer_for_consumer_in_project(
@@ -1415,6 +1441,7 @@ where
                                                     bind.principal.as_ref(),
                                                     &bind.scope,
                                                     bind.consumer_format,
+                                                    bind.call_mode.as_ref(),
                                                     bind.stamped_project.as_ref().and_then(
                                                         |stamp| stamp.project_id.as_deref(),
                                                     ),
@@ -1698,6 +1725,7 @@ async fn handle_control_request(
             target,
             role_versions,
             consumer_capabilities,
+            call_mode,
             ..
         } => {
             stall::method_context(1);
@@ -1754,6 +1782,12 @@ async fn handle_control_request(
                     .map(crate::scope_workdir::StampedProject::from_stamp),
                 consumer_format: crate::llm_tools::ConsumerFormat::from_capabilities(
                     consumer_capabilities.as_deref(),
+                ),
+                // A daemon that predates call modes sends none; the scope gives the same answer.
+                call_mode: Some(
+                    call_mode.unwrap_or_else(|| {
+                        subc_protocol::call_mode::derive_call_mode(scope.as_ref())
+                    }),
                 ),
             };
             if !serves_bind_target(&target, bind.role, routes.llm_tools.is_some()) {
@@ -2688,8 +2722,9 @@ where
     let serves = matches!(&prepared, PreparedRouteRequest::Request(req)
         if describe && crate::serves::requested(&req.params))
     .then(|| Arc::clone(serves));
-    let fork_operation =
-        matches!(&prepared, PreparedRouteRequest::Request(req) if is_fork_operation(&req.method));
+    let frees_turn = matches!(&prepared, PreparedRouteRequest::Request(req)
+        if is_fork_operation(&req.method)
+            || req.method == cortexkit_role_llm_runner::ops::SESSION_MEDIA_READ);
 
     request_tasks.spawn(reply_on_panic(writer.clone(), (ver, channel, epoch, corr), terminal, async move {
         let method = match &prepared {
@@ -2710,8 +2745,10 @@ where
         let turn = dispatch_ticket.wait().await;
         // A fork operation reads its head without waiting on it and may hold a model call for
         // seconds: it gives the session's turn back once it has started, so the head's own
-        // requests, and the fork's other operations, are never queued behind it.
-        let _turn = (!fork_operation).then_some(turn);
+        // requests, and the fork's other operations, are never queued behind it. A media read
+        // may search the whole history for seconds: its turn makes it see every request before
+        // it, and no later one waits for it.
+        let turn = (!frees_turn).then_some(turn);
         let _permit = request_slots.acquire_owned().await
             .map_err(|_| ServeIoError("request concurrency limiter closed".into()))?;
         drop(wait_timing);
@@ -2839,7 +2876,7 @@ where
                 }
             }
         };
-        request.await
+        dispatch_lane::run_in_turn(turn, &operation, request).await
         }).await
     }));
     Ok(())

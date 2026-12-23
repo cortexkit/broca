@@ -37,26 +37,44 @@ mod durable_view_tests;
 /// A memory backend that records how far the session's log is written and how far a barrier
 /// made it durable, and can fail the next barrier.
 #[derive(Default)]
-struct Recording {
+pub(super) struct Recording {
     inner: MemoryBackend,
     /// Per log: its length, and its length at its last barrier.
     logs: Mutex<HashMap<Id128, (u64, u64)>>,
     last_log: Mutex<Option<Id128>>,
     barriers: AtomicUsize,
     fail_barrier: AtomicBool,
+    refuse_logical_tier: AtomicBool,
+    logical_tier_checks: AtomicUsize,
 }
 
 impl Recording {
     /// The newest log's length, its durable length, and how many barriers were appended.
-    fn log_state(&self) -> (u64, u64, usize) {
+    pub(super) fn log_state(&self) -> (u64, u64, usize) {
         let log = self.last_log.lock().unwrap().expect("a log was written");
         let (len, durable) = self.logs.lock().unwrap()[&log];
         (len, durable, self.barriers.load(Ordering::SeqCst))
+    }
+
+    pub(super) fn refuse_logical_tier(&self, refuse: bool) {
+        self.refuse_logical_tier.store(refuse, Ordering::SeqCst);
+    }
+
+    pub(super) fn logical_tier_checks(&self) -> usize {
+        self.logical_tier_checks.load(Ordering::SeqCst)
     }
 }
 
 impl SessionBackend for Recording {
     fn require_features(&self, features: &[&str]) -> Result<(), BackendError> {
+        if features.contains(&broca_records::floor::LOGICAL_SERVICE_TIER_FEATURE) {
+            self.logical_tier_checks.fetch_add(1, Ordering::SeqCst);
+            if self.refuse_logical_tier.load(Ordering::SeqCst) {
+                return Err(BackendError::Io(std::io::Error::other(
+                    "could not raise the service tier floor",
+                )));
+            }
+        }
         self.inner.require_features(features)
     }
 
@@ -317,6 +335,70 @@ async fn a_read_whose_sync_fails_is_refused_with_no_answer() {
     assert!(durable < len);
     drop(commands);
     served.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_poisoned_actor_refuses_a_head_snapshot_without_flushing() {
+    use broca_session_store::record::SessionAdopted;
+
+    let backend: &'static Recording = Box::leak(Box::default());
+    let mut session = Session::create(
+        backend,
+        SessionAddr(ADDR.into()),
+        super::tests::triple(),
+        &deployment(),
+        false,
+    )
+    .await
+    .unwrap();
+    let adoption = |send_id: &str, at_ms| {
+        Record::SessionAdopted(Box::new(SessionAdopted {
+            send_id: send_id.into(),
+            plan_identity: "test-plan".into(),
+            last_ordinal: None,
+            opening: None,
+            retention_policy: None,
+            at_ms: Some(at_ms),
+            request_plan_digest: None,
+        }))
+    };
+    session
+        .append(&[adoption("saved", 20)], true)
+        .await
+        .unwrap();
+
+    let parts = SharedParts::new(Box::new(MemoryParts::default()));
+    let mut actor = StoreActor::new(
+        bind(),
+        session,
+        Arc::new(executor(vec![], None)),
+        Box::new(parts),
+    );
+    let head = StoreReadRequest::Head;
+    let StoreReadOutcome::Served(reply) = actor.store_read_snapshot(&head).await else {
+        panic!("a healthy actor serves its snapshot");
+    };
+    let StoreReadReply::Head(Ok(reply)) = *reply else {
+        panic!("the snapshot contains the durable head");
+    };
+    assert_eq!(reply.reply.updated_at, Some(20));
+
+    backend.fail_barrier.store(true, Ordering::SeqCst);
+    assert!(actor
+        .session
+        .append(&[adoption("failed", 21)], true)
+        .await
+        .is_err());
+    assert!(actor.session.poisoned());
+    let before = backend.log_state();
+    assert!(matches!(
+        actor.store_read_snapshot(&head).await,
+        StoreReadOutcome::Refused(crate::serve::ServeError::Open(
+            message,
+            Some(broca_protocol::ErrorClass::Transient),
+        )) if message.starts_with("session_needs_recovery:")
+    ));
+    assert_eq!(backend.log_state(), before, "a snapshot does not flush");
 }
 
 async fn authorization_owner(commands: &super::tests::Commands) -> broca_core::SessionOwnershipV1 {
@@ -829,6 +911,7 @@ async fn real_actor_work_publishes_nonzero_phase_timings() {
         "sync",
         "seal",
         "media_wait",
+        "run_prepare",
         "request_prepare",
         "media_fold",
         "read",
@@ -1043,8 +1126,19 @@ async fn input_of(session: &Session<LocalBackend>, run: &str) -> u64 {
 /// a step that called a tool, once the run ended with the actor still open, and once closed. Then
 /// after a seal at a compaction cut, with an actor open over the sealed history and closed again,
 /// and after a revert, closed and open.
-#[tokio::test]
-async fn every_read_equals_a_fresh_views_at_every_step() {
+#[test]
+fn every_read_equals_a_fresh_views_at_every_step() {
+    // In a debug build on Linux these reads take a little more stack than a test thread's 2 MiB.
+    let reads = std::thread::Builder::new().stack_size(8 * 1024 * 1024);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ran = reads.spawn(move || runtime.block_on(compare_reads_at_every_step()));
+    ran.unwrap().join().unwrap();
+}
+
+async fn compare_reads_at_every_step() {
     let m = module(vec![
         read_step("a1"),
         text_step("a2", "one"),
@@ -1342,7 +1436,7 @@ async fn an_open_paused_head_with_a_sealed_run_start_loads_no_view() {
     writer.seal(None, 1).await.unwrap();
     writer.close().await.unwrap();
     m.registry
-        .actor_for_mode(&m.key, None, None, true)
+        .actor_for_mode(&m.key, None, None, true, None)
         .await
         .unwrap();
     assert_eq!(m.registry.slot_state(&m.key), Some("open"));
@@ -1592,7 +1686,7 @@ async fn paused_actor_with_sealed_pages(cursor_read_fails: bool) -> (Module, Str
     writer.close().await.unwrap();
 
     m.registry
-        .actor_for_mode(&m.key, None, None, true)
+        .actor_for_mode(&m.key, None, None, true, None)
         .await
         .unwrap();
     assert_eq!(m.status("paused").await["state"], "paused");
@@ -2495,4 +2589,155 @@ async fn busy_session_operations_read_none_of_its_log(policy: bool) {
              and a page"
         );
     }
+}
+
+/// A read of an open session gives its turn back once its command is in the actor's queue, while
+/// the actor is still busy with something else, so whatever is sent next only follows it there.
+#[tokio::test]
+async fn a_read_of_an_open_session_gives_its_turn_back_once_the_actor_has_it() {
+    use crate::serve::ServeHandler;
+    let m = module(vec![text_step("a1", "one")]).await;
+    active(m.send("r1", "hello").await);
+    m.gate.notify_one();
+    m.ended("r1", "completed").await;
+    let handle = m.registry.open_handle(&m.key).expect("the actor is open");
+    let (reply, locked) = oneshot::channel();
+    let lock = LineageCmd::CutLock {
+        mode: crate::registry::CutLockMode::Inspect,
+        reply,
+    };
+    assert!(handle.send(lock).await.is_ok(), "the actor takes commands");
+    let busy = locked.await.unwrap();
+
+    let turn = Arc::new(());
+    let head = {
+        let (registry, key, turn) = (m.registry.clone(), m.key.clone(), Arc::clone(&turn));
+        tokio::spawn(async move {
+            let read = async { ServeHandler::head(&registry, &key).await };
+            crate::store_reads::turn::giving_back(turn, read).await
+        })
+    };
+    broca_test_support::wait_until("the read gives its turn back", || {
+        std::future::ready(match Arc::strong_count(&turn) {
+            1 => Ok(()),
+            _ => Err("it still holds the turn".to_owned()),
+        })
+    })
+    .await;
+    assert!(!head.is_finished(), "the actor hasn't answered it");
+    drop(busy);
+    let head = head.await.unwrap().unwrap();
+    assert_eq!(head.last_run_state.unwrap().run_id, "r1");
+}
+
+/// A read of a session no actor holds gives its turn back before it loads the session. It counts
+/// log reads, which the store runtime keeps only under `test-clock`.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn a_read_of_a_closed_session_gives_its_turn_back_before_it_loads_the_session() {
+    struct Turn(Arc<crate::store_open::StoreRuntime>, Arc<AtomicUsize>);
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            self.1
+                .store(self.0.log_reads.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+    let m = module(vec![text_step("a1", "one")]).await;
+    active(m.send("r1", "hello").await);
+    m.gate.notify_one();
+    m.ended("r1", "completed").await;
+    m.close().await;
+    let runtime = m.runtime();
+    runtime.log_reads.store(0, Ordering::Relaxed);
+    let given_back_after = Arc::new(AtomicUsize::new(usize::MAX));
+    let turn = Turn(Arc::clone(&runtime), Arc::clone(&given_back_after));
+    let read = runtime.read(&m.registry, &m.key, entries());
+    let reply = crate::store_reads::turn::giving_back(turn, read)
+        .await
+        .unwrap();
+    assert!(matches!(reply, Some(StoreReadReply::Entries(Ok(entries))) if entries.len() == 2));
+    assert_eq!(given_back_after.load(Ordering::Relaxed), 0);
+    assert!(
+        runtime.log_reads.load(Ordering::Relaxed) > 0,
+        "it loaded the session"
+    );
+}
+
+/// A send that overtakes a read of a session no actor holds opens the session under the read. At
+/// whichever of its waits the read was overtaken, it answers with the session as it stood at one
+/// moment, before the send or after it, never with some of each: the page's messages, ordinals and
+/// history version, and the state of the run beside them, belong together.
+#[tokio::test]
+async fn a_read_overtaken_by_a_send_answers_from_one_moment() {
+    let steps = (0..80).map(|n| text_step(&format!("a{n}"), &format!("answer {n}")));
+    let m = module(steps.collect()).await;
+    let mut sent = 0;
+    let mut send = async |m: &Module| {
+        sent += 1;
+        let run = format!("r{sent}");
+        active(m.send(&run, &format!("message {sent}")).await);
+        m.in_step(&run, 1).await;
+        run
+    };
+    let finish = async |m: &Module, run: &str| {
+        m.gate.notify_one();
+        m.ended(run, "completed").await;
+        m.close().await;
+    };
+    let mut latest = send(&m).await;
+    finish(&m, &latest).await;
+    let (mut older, mut newer) = (0, 0);
+    for read in 0..6 {
+        for waits in 1.. {
+            let request = match read {
+                0 => StoreReadRequest::Head,
+                1 => StoreReadRequest::RunStatusReply(RunId(latest.clone())),
+                2 => entries(),
+                3 => StoreReadRequest::PlanView,
+                page => StoreReadRequest::Page(opted(pages()[page - 4].clone())),
+            };
+            let before = shape(m.fresh(&request).await);
+            let runtime = m.runtime();
+            let turn = Arc::new(());
+            let mut overtaken = Box::pin(crate::store_reads::turn::giving_back(
+                Arc::clone(&turn),
+                runtime.read(&m.registry, &m.key, request.clone()),
+            ));
+            let mut answer = None;
+            for _ in 0..waits {
+                if let std::task::Poll::Ready(reply) = futures::poll!(overtaken.as_mut()) {
+                    answer = Some(reply);
+                    break;
+                }
+                assert_eq!(
+                    Arc::strong_count(&turn),
+                    1,
+                    "it holds no turn while it waits"
+                );
+            }
+            let answered = answer.is_some();
+            latest = send(&m).await;
+            let after = shape(m.served(&request).await);
+            let answer = match answer {
+                Some(reply) => reply,
+                None => overtaken.await,
+            };
+            let answer = shape(answer.expect("the read is served").expect("the session"));
+            if answer == before {
+                older += 1;
+            } else {
+                assert_eq!(answer, after, "{request:?}, overtaken at wait {waits}");
+                newer += 1;
+            }
+            finish(&m, &latest).await;
+            if answered {
+                break;
+            }
+        }
+    }
+    assert!(newer > 0, "a send overtook some read before it looked");
+    assert!(
+        older > 0,
+        "and some read was done, or past its look, when it did"
+    );
 }

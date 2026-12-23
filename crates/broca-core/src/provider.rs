@@ -107,6 +107,18 @@ pub struct StepRuntime {
     /// No production caller sets this hook today, so every model step runs without it. When
     /// present, it gates a physical send on the reservation's durable receipt.
     pub attempt_hook: Option<Arc<dyn crate::run::AttemptHook>>,
+    /// Asked right before each provider attempt of this call, retries included. `None` asks
+    /// nothing and sends as it always did.
+    pub before_attempt: Option<Arc<dyn BeforeAttempt>>,
+}
+
+/// Decides whether a request may still leave the computer. What was allowed when the call
+/// started may have changed by the time a retry is due.
+#[async_trait]
+pub trait BeforeAttempt: Send + Sync {
+    /// `Err` ends the call with exactly that error: nothing is sent, nothing is retried, and no
+    /// attempt is recorded for the request that was held back.
+    async fn check(&self) -> Result<(), broca_protocol::ProviderError>;
 }
 
 /// Why ChatGPT's models endpoint couldn't be read ([`Provider::read_chatgpt_models`]): it was

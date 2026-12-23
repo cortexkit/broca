@@ -17,16 +17,8 @@ impl<B: SessionBackend> Session<B> {
     ) -> Result<(), SessionError> {
         if self.place().sealed_reach(0) {
             self.storage_read()?;
-            self.visit_sealed_with(
-                0,
-                u64::MAX,
-                &[Stream::Ledger, Stream::Transcript],
-                select,
-                |seq, record| {
-                    visit(seq, &record);
-                },
-            )
-            .await?;
+            self.scan_sealed(0, u64::MAX, select, |seq, record| visit(seq, &record))
+                .await?;
         }
         if let Some(records) = self.reads_kept().then(|| self.kept.whole()).flatten() {
             for (seq, record) in records {
@@ -49,6 +41,25 @@ impl<B: SessionBackend> Session<B> {
         Ok(())
     }
 
+    /// Visits the sealed records of `first` through `last` whose kind `select` accepts, letting
+    /// other tasks run before each block (see [`yield_once`]). For a scan that may read
+    /// the whole history. It never completes in a single poll, so a read answered from memory
+    /// can't use it.
+    pub(in crate::session) async fn scan_sealed(
+        &self,
+        first: u64,
+        last: u64,
+        select: Option<fn(u32) -> bool>,
+        visit: impl FnMut(u64, Record),
+    ) -> Result<(), SessionError> {
+        let streams = [Stream::Ledger, Stream::Transcript];
+        self.visit_sealed_with(first, last, &streams, select, true, visit)
+            .await
+    }
+
+    /// Visits the sealed records of `first` through `last` in `streams`. It yields to no other
+    /// task, so over a backend that answers at once it completes in a single poll, which small
+    /// reads answered between a writer's commands rely on.
     pub(in crate::session) async fn visit_sealed(
         &self,
         first: u64,
@@ -56,16 +67,18 @@ impl<B: SessionBackend> Session<B> {
         streams: &[Stream],
         visit: impl FnMut(u64, Record),
     ) -> Result<(), SessionError> {
-        self.visit_sealed_with(first, last, streams, None, visit)
+        self.visit_sealed_with(first, last, streams, None, false, visit)
             .await
     }
 
-    async fn visit_sealed_with(
+    /// [`Self::visit_sealed`], decoding only the records of the kinds `select` accepts.
+    pub(in crate::session) async fn visit_sealed_with(
         &self,
         first: u64,
         last: u64,
         streams: &[Stream],
         select: Option<fn(u32) -> bool>,
+        yields: bool,
         mut visit: impl FnMut(u64, Record),
     ) -> Result<(), SessionError> {
         let key = self.key.frame_key();
@@ -109,6 +122,9 @@ impl<B: SessionBackend> Session<B> {
                     {
                         continue;
                     }
+                    if yields {
+                        yield_once().await;
+                    }
                     let records = if let Some(select) = select {
                         let (offset, len) =
                             layout.block_span(position).map_err(SessionError::Segment)?;
@@ -145,4 +161,25 @@ impl<B: SessionBackend> Session<B> {
         }
         Ok(())
     }
+}
+
+/// Gives the thread back to the runtime once, so other tasks waiting for it run first.
+///
+/// The backend on disk reads files without ever waiting, so a scan of a long history would
+/// otherwise keep its thread for as long as it takes, many seconds, and a task that only this
+/// thread can run next would wait for all of it: a runtime may reserve the task a thread woke
+/// last for that thread. Once per block is enough, because a block is little work: at most about
+/// [`crate::segment::BLOCK_TARGET`] encoded bytes (16 KiB) to read, decrypt and decode, or a
+/// single group of records when that alone is larger. It costs one poll.
+async fn yield_once() {
+    let mut yielded = false;
+    std::future::poll_fn(|context| {
+        if yielded {
+            return std::task::Poll::Ready(());
+        }
+        yielded = true;
+        context.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await
 }

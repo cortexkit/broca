@@ -48,7 +48,7 @@ content, and files approval cards through **Approvals**.
 
 ## How to use it
 
-You don't start the Model Runner yourself. The CortexKit daemon starts and supervises it, and
+You don't start the Model Runner yourself. The CortexKit service starts and supervises it, and
 connects it to the other modules. You use it when you chat with a Fonso in Alfonso.
 
 **Check that it's running:**
@@ -215,7 +215,7 @@ On every platform:
 ### macOS
 
 - Releases are built for Apple silicon (`darwin-arm64`). The programs are signed and notarized.
-- A successful in-place upgrade of the CortexKit daemon keeps the Model Runner and its active
+- A successful in-place upgrade of the CortexKit service keeps the Model Runner and its active
   runs in the same process. If it can't reconnect, it stops and recovers as usual at its next
   start.
 - [`/storage_sync/full_flush`](#/storage_sync/full_flush) can make each session-store sync also
@@ -225,7 +225,7 @@ On every platform:
 
 - Releases are built for `linux-x64` and `linux-arm64`. The release build checks that neither
   program needs glibc symbols newer than 2.34.
-- A successful in-place upgrade of the CortexKit daemon keeps the Model Runner and its active
+- A successful in-place upgrade of the CortexKit service keeps the Model Runner and its active
   runs in the same process. If it can't reconnect, it stops and recovers as usual at its next
   start.
 
@@ -234,8 +234,8 @@ On every platform:
 - Releases are built for `windows-x64` and `windows-arm64`.
 - Private files are protected with access lists that give only your account and the system
   access.
-- The Model Runner doesn't take part in an in-place daemon upgrade. When it starts again, it
-  recovers its sessions from disk, as after any restart.
+- The Model Runner doesn't take part in an in-place upgrade of the CortexKit service. When it
+  starts again, it recovers its sessions from disk, as after any restart.
 
 ## Security
 
@@ -244,14 +244,14 @@ On every platform:
 - **Model providers**, usually over HTTPS or a WebSocket. The Model Catalog supplies the usual
   addresses. A provider override ([`/providers/base_url`](#/providers/base_url)) can use plain
   HTTP, and a gateway login supplies its own address.
-- **Other modules, through the CortexKit daemon.** The daemon tells the Model Runner who is
+- **Other modules, through the CortexKit service.** The service tells the Model Runner who is
   calling, and decides which calls reach it.
 - **The message broker**, when the Message Bus is installed. The Model Runner publishes run
   notices there so other modules can react without polling. It gets bus credentials through
-  the daemon and then connects to the broker directly.
+  the service and then connects to the broker directly.
 - **Credential Vault.** The Model Runner reads a login only when the vault has granted it access
   to that login. Knowing a login's id is not enough.
-- **Files.** It keeps session data in its data folder. Its settings file, the daemon's
+- **Files.** It keeps session data in its data folder. Its settings file, the service's
   connection file and optional request dumps can live elsewhere. Its file access is not limited
   to these folders.
 
@@ -295,8 +295,8 @@ provider:
   call for a limited time. The card names the provider, the model and where the private content
   came from. A caller that can't wait is refused.
 - On the card you can deny the call, allow it for this run, or allow the provider for 24 hours.
-  When the daemon identifies the project, you can also choose **Always allow for this Fonso
-  in this project**.
+  When the CortexKit service identifies the project, you can also choose **Always allow for
+  this Fonso in this project**.
 - If Browser and Computer Use can't verify the session, the Model Runner stops the call
   without sending anything to the provider or filing a card. The caller can retry with the
   same call key. Other failures to find out what the run read leave the existing consent rules
@@ -312,13 +312,13 @@ outage does not suspend saved approvals. The direct `permissions.revoke` operati
 
 ### Known limits
 
-- Unless a session restricts who can read it, any caller the daemon lets in can read the
+- Unless a session restricts who can read it, any caller the service lets in can read the
   session, follow it and see its run status.
-- In a session whose owning module the daemon has verified, only the owner can cancel runs or
+- In a session whose owning module the service has verified, only the owner can cancel runs or
   take back messages, along with callers allowed to interrupt it and a caller taking back its own
   message. Other sessions don't have this check.
 - The vault's grants don't protect against a program running as your own user account. Such a
-  program can read files your account can read. Protect your account, the daemon, the vault and
+  program can read files your account can read. Protect your account, the service, the vault and
   the installed programs together.
 - Session runs have no dollar cap. One-off model calls can carry a dollar limit.
 - Two environment variables change where data goes. They are unset in a normal install, and
@@ -347,8 +347,8 @@ A setting that a run has already fixed in place, such as its provider address, k
 value for that run.
 
 Invalid settings are refused, and the error or the health details name the setting or the
-section. When the daemon manages settings, the Model Runner may stay unready until it gets valid
-settings, or keep running with its previous ones.
+section. When the CortexKit service manages settings, the Model Runner may stay unready until
+it gets valid settings, or keep running with its previous ones.
 
 The app groups settings into sections. **Simple** shows the everyday choices, **Advanced** adds
 provider and project policy, and **Expert** shows every setting. See [settings](../settings.md)
@@ -450,7 +450,7 @@ past the point where that cache expires. Set a whole number of minutes from 0 th
 - `60`: wait as long as the prompt cache lasts.
 
 Older tagged values still load: `{"kind":"minutes","minutes":N}` becomes `N`, capped at
-60, and `{"kind":"max"}` becomes 60. The file is converted before the daemon reads it.
+60, and `{"kind":"max"}` becomes 60. The file is converted before the service reads it.
 
 - Default: 15 minutes
 - Takes effect: restart
@@ -513,6 +513,13 @@ built-in behaviour. Each entry takes one form, chosen with
 
 OpenAI's own API always uses `24h` for a `long` cache. Some providers use their own caching
 instead.
+
+Kimi on Moonshot's paid API (`api.moonshot.ai` and `api.moonshot.cn`) always uses 1 hour for a
+`long` cache. A run that asks for a `short` cache, or for none in particular, gets that API's
+default of 5 minutes. A `/cache/provider_ttl` entry doesn't change that hour. This follows Kimi's
+documentation and hasn't been tested live. The Kimi coding plan ignores the setting (measured 22
+December 2026), so a `long` cache changes nothing there. Providers that only resell a Kimi model
+keep their own caching.
 
 - Default: no entries
 - Takes effect: restart
@@ -616,8 +623,8 @@ The Model Runner has no `ck` commands of its own. Use `ck health broca --verbose
 health.
 
 Releases also ship `broca-session`, a command-line client for looking at and managing sessions
-on a running Model Runner. It talks to the module through the CortexKit daemon, so pass the
-daemon's connection file (`subc-connection.json`) with `--subc`. For session commands, pick the
+on a running Model Runner. It talks to the module through the CortexKit service, so pass the
+service's connection file (`subc-connection.json`) with `--subc`. For session commands, pick the
 session with `--project-root` and `--session`, and add `--harness` if the session uses a harness
 other than `broca`. Use the `broca-session` from the same release as your `ck-broca`;
 `broca-session --version` shows its version.
@@ -648,9 +655,9 @@ healthy. For details, run:
 ck health broca --verbose
 ```
 
-**It reports "degraded" right after it starts.** When the daemon manages settings, the Model
-Runner waits for usable settings before it serves sessions. Until then, health says what it is
-waiting for, and session calls are asked to retry.
+**It reports "degraded" right after it starts.** When the CortexKit service manages settings,
+the Model Runner waits for usable settings before it serves sessions. Until then, health says
+what it is waiting for, and session calls are asked to retry.
 
 **A settings change didn't take effect.** Most settings apply only the next time the Model
 Runner starts with the new settings. Health can list settings waiting for a restart, but not for

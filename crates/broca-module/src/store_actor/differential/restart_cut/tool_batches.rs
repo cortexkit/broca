@@ -258,6 +258,63 @@ fn cut_after_step(dir: &Path, key: &BindIdentity, step: u64) {
     crate::store_open::recovery::register_candidate(&root, &addr).unwrap();
 }
 
+/// A restart can come between a model's tool call and its dispatch. The continued run sends the
+/// call first, and it may take an hour before the next model step starts. The run goes on all
+/// that time, so callers read it as active, and the start-up sweep doesn't wait for the tool.
+#[tokio::test]
+async fn a_run_continued_with_an_unsent_call_is_readable_while_the_call_runs() {
+    let (dir, key) = subject();
+    let (executor, _) = instrumented(vec![
+        tool_step(1, vec![read_call("c1")]),
+        text_step("a2", "done"),
+    ]);
+    let live = Rig::at_with_executor(dir, key, executor, None, CIPHER).await;
+    start(&live, request("read it")).await;
+    live.ended().await;
+    live.stop().await;
+    let cut = live.snapshot_dir(false);
+    cut_after_step(&cut, &live.key, 1);
+
+    let (mut executor, sent) = instrumented(vec![text_step("next", "after the cut")]);
+    let (running, finish) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    executor.base.planes.tool_gate = Some((Arc::clone(&running), Arc::clone(&finish)));
+    let continued = Rig::at_with_executor(cut, live.key.clone(), executor, None, CIPHER).await;
+    let sweep = {
+        let registry = continued.registry.clone();
+        registry.enable_restart_resumes();
+        tokio::spawn(async move { registry.recover_store_crash_orphans().await })
+    };
+    tokio::time::timeout(Duration::from_secs(30), running.notified())
+        .await
+        .expect("the continued run sends the call");
+    assert_eq!(*sent.lock().unwrap(), ["c1"]);
+    assert_eq!(continued.status().await["state"], "active");
+    let page = continued
+        .registry
+        .read(crate::serve::SessionReadRequest::new(
+            continued.key.clone(),
+            None,
+            Some(10),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(page).unwrap()["lineage_state"]["state"],
+        "active"
+    );
+    tokio::time::timeout(Duration::from_secs(30), sweep)
+        .await
+        .expect("the sweep ends while the call runs")
+        .unwrap()
+        .unwrap();
+
+    finish.notify_one();
+    continued.ended().await;
+    assert_single_result(&continued).await;
+    assert_eq!(continued.replies().await, ["after the cut"]);
+    continued.stop().await;
+}
+
 #[tokio::test]
 async fn crash_before_dispatch_of_the_twentieth_repeat_keeps_the_tool_loop_limit() {
     let (dir, key) = subject();

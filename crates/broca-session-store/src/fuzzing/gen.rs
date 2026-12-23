@@ -664,6 +664,11 @@ mod records {
         sha256,
     });
     crate::fuzzing::gen::fields!(TurnFacts { ordinal, calls });
+    crate::fuzzing::gen::fields!(CallDisplayFact {
+        finished_at_ms,
+        outcome,
+        output_bytes,
+    });
     crate::fuzzing::gen::fields!(CallFacts {
         tool_call_id,
         call_key,
@@ -674,6 +679,7 @@ mod records {
         finished_at_ms,
         unanswered,
         tool_route,
+        display_fact,
     });
     crate::fuzzing::gen::fields!(ResultAppend {
         run_id,
@@ -896,6 +902,14 @@ mod records {
         call_key,
         yielded_by,
         unsent_intent_key,
+        display_fact,
+        activity_watermark_ms,
+    });
+    crate::fuzzing::gen::fields!(OutcomeDisplayFact {
+        finished_at_ms,
+        outcome,
+        output_bytes,
+        unanswered,
     });
     crate::fuzzing::gen::fields!(Compaction { version, body });
     crate::fuzzing::gen::fields!(Marker {
@@ -1322,7 +1336,11 @@ mod operations {
         args,
         routed,
         wake_at_ms,
-        slept_from_ms
+        slept_from_ms,
+        display_fact,
+        outcome_call_key,
+        schema_pin,
+        legacy_answered,
     });
     crate::fuzzing::gen::fields!(OpenBatch {
         batch_id,
@@ -1453,6 +1471,7 @@ mod operations {
         retention_policy,
         released_at_ms,
         refusal_round_started_at_ms,
+        activity_watermark_ms,
         undelivered,
     } runtime {
         pending_refusal_time,

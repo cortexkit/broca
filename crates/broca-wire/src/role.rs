@@ -347,6 +347,21 @@ pub struct RoleDescribeResponse {
     pub session_class: SessionClassCapability,
 }
 
+impl RoleDescribeResponse {
+    /// Add exact account routes when the writer is enabled. Keep the legacy speed-only
+    /// declaration for consumers that do not yet read account-provider support.
+    pub fn with_account_service_tiers(
+        mut self,
+        tiers: std::collections::BTreeMap<
+            String,
+            cortexkit_role_llm_runner::service_tier::ServiceTiers,
+        >,
+    ) -> Self {
+        self.role.service_tiers_by_provider = Some(tiers);
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionClassCapability {
     pub backup_classes: Vec<String>,
@@ -452,6 +467,7 @@ pub fn broca_role_describe_with_writers(
         "streaming",
         cortexkit_role_llm_runner::capabilities::LIVE_EVENTS,
         cortexkit_role_llm_runner::capabilities::BLOCK_ORDER,
+        cortexkit_role_llm_runner::capabilities::CALL_OUTCOMES,
         "steer",
         "queue",
         "interrupt",
@@ -1736,7 +1752,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "0147480972464385235226b5c1f2b75d143372e91b55eb4be336ae41180b40fb",
+            "4fecfe7a544cbe70c4b15628a236672e87eae163834c6bec1afb7f47c13113da",
         );
     }
 
@@ -1940,7 +1956,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "d2345afbfb91c23da02c58ff9b9012a3681b7c7ebaabdc3c13effb674a4b14e5";
+        "3a8ffba8333f2a28fc1e9d3819c884d444b39bb140693746f63c46ecbe651c6c";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

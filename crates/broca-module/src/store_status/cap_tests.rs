@@ -15,6 +15,7 @@ fn completed(n: u64, text: String) -> RunFacts {
         open_tools: false,
         interrupt_reason: None,
         wake_directive: false,
+        applied_mid_run: false,
         final_message: Some(Ok(broca_wire::FinalMessage {
             ordinal: n,
             mid: format!("g0.{n}"),
@@ -84,6 +85,7 @@ fn errored(text: String) -> RunFacts {
         open_tools: false,
         interrupt_reason: None,
         wake_directive: false,
+        applied_mid_run: false,
         final_message: None,
     }
 }

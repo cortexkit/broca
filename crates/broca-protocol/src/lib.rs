@@ -66,6 +66,7 @@ pub mod text;
 pub mod tool_addition;
 pub mod tool_name_alias;
 pub mod tool_repetition;
+pub mod tool_turn;
 pub mod usage;
 pub mod wire_node;
 
@@ -92,6 +93,7 @@ pub use cortexkit_role_llm_runner::errors::ContextCeilingDetail;
 pub use cortexkit_role_llm_runner::message_marks::{MessageMarks, SpeaksFor};
 pub use cortexkit_role_llm_runner::rich_ui::RichUiStamp;
 pub use cortexkit_role_llm_runner::run::BudgetExhaustedDetail;
+pub use cortexkit_role_llm_runner::service_tier::ServiceTier as LogicalServiceTier;
 pub use diagnostic::diag;
 pub use display::DisplayEvent;
 pub use error::{
@@ -100,8 +102,8 @@ pub use error::{
 pub use ids::{BatchId, MessageId, RunId, StepId, StreamGen, SubmissionId, ToolCallId};
 pub use provider::{
     AttemptAccountLimit, AttemptAccountObservation, AttemptModelRetired, AttemptOutcome,
-    CredentialRefresh, InputTransformation, ModelAttempt, NormalizedEvent, ProviderControl,
-    RATELIMIT_UNIFIED_HEADER_PREFIX,
+    AttemptTierObservation, CredentialRefresh, InputTransformation, ModelAttempt, NormalizedEvent,
+    ProviderControl, RATELIMIT_UNIFIED_HEADER_PREFIX,
 };
 pub use request::{
     AuthRequest, BudgetConfig, BudgetKind, BudgetNudge, CacheTail, CallOptions, Delivery,
@@ -155,8 +157,22 @@ pub fn serve_tool_routes_for_test() {
 /// `fork_idle_s`: how long a fork lives after its prepare or its last answered ask.
 pub const FORK_IDLE_S: u64 = 600;
 
-/// Recover the abstract applied level from the recorded request bytes, not the current catalog.
-pub fn frozen_service_tier(render: &serde_json::Value) -> &'static str {
+/// The original logical request, if explicitly recorded. An absent request stays absent.
+pub fn frozen_requested_service_tier(render: &serde_json::Value) -> Option<&str> {
+    render.get("service_tier_requested")?.as_str()
+}
+
+/// The explicitly recorded logical applied level. This is a stored fact, not a request check.
+pub fn frozen_applied_service_tier(render: &serde_json::Value) -> Option<&str> {
+    render.get("service_tier_applied")?.as_str()
+}
+
+/// Recover the applied level without consulting the current catalog. Preserve unfamiliar
+/// stored levels; only renders without a recorded logical level use the old wire inference.
+pub fn frozen_service_tier(render: &serde_json::Value) -> &str {
+    if let Some(level) = frozen_applied_service_tier(render) {
+        return level;
+    }
     match render
         .get("service_tier")
         .and_then(serde_json::Value::as_str)

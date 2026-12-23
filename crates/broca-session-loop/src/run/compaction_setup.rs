@@ -76,13 +76,15 @@ pub(super) async fn compaction_unavailable<W: Writer, P, T>(
 
 /// Recover a run's compaction state when its admission names both a compaction contract version
 /// and a provider. The session keeps the state after the first read of its open log; a fresh
-/// run starts its step history again.
+/// run starts its step history again. `previous` is the run before a fresh one, read before
+/// this run's start was written.
 pub(super) async fn compaction_ctx<W: Writer, P, T>(
     writer: &W,
     parts: &dyn Parts,
     admission: &Admission,
     seams: &Seams<'_, P, T>,
     fresh: bool,
+    previous: Option<&crate::compaction::EndedOn>,
 ) -> Result<Option<crate::compaction::Ctx>, LoopError> {
     if admission.compaction_plan_version.is_none() {
         return Ok(None);
@@ -108,14 +110,37 @@ pub(super) async fn compaction_ctx<W: Writer, P, T>(
     }
     let has_view = session.state.lock().await.applied().is_some();
     session.runtime.begin_send(has_view).await;
-    // The run keeps one transcript for its life; its owner gets a weak handle on it, once.
-    let window = crate::compaction::WindowTranscript::default();
+    // The run keeps one transcript for its life, which it takes over from the session's last run
+    // when that left one; its owner gets a weak handle on it, once.
+    let window = session
+        .window
+        .take()
+        .and_then(crate::compaction::WindowTranscript::left)
+        .unwrap_or_default();
     writer.share_window(window.downgrade());
     Ok(Some(crate::compaction::Ctx {
-        earlier: crate::compaction::earlier_context(writer, admission, parts).await?,
+        earlier: crate::compaction::earlier_context(writer, admission, parts, previous).await?,
         session,
         provider,
         preset,
         window,
     }))
+}
+
+/// Leaves what the session's next run would derive again: the run's transcript, and what it
+/// read of the runs its conversation lists. A run that fails leaves no transcript.
+pub(super) fn leave_for_next_run<W: Writer, P, T>(
+    writer: &W,
+    seams: &Seams<'_, P, T>,
+    compaction: Option<crate::compaction::Ctx>,
+) {
+    let Some(session) = &seams.compaction_session else {
+        return;
+    };
+    run_facts::trim(&session.run_facts, writer.conversation());
+    if let Some(ctx) = compaction {
+        if let Some((window, bytes)) = ctx.window.leave(writer.conversation()) {
+            session.window.keep(window, bytes);
+        }
+    }
 }

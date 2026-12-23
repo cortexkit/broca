@@ -178,11 +178,11 @@ async fn rebuild_registrations(
     if waiting.iter().any(|key| !keys.contains(*key)) {
         return Err("open call has no durable intent".into());
     }
-    let lineage = StoredLineage::Readable {
+    let lineage = StoredLineage::from(HeldCallRecords {
         records,
         run: Some(Box::new(latest.clone())),
         foreign: Vec::new(),
-    };
+    });
     let mut registrations = Vec::new();
     for key in &keys {
         let call = lineage
@@ -244,14 +244,68 @@ async fn rebuild_registrations(
     Ok(registrations)
 }
 
+/// How long a call handed back because the person sent a message while it ran keeps its session
+/// from moving. Nothing tells broca that a provider was uninstalled or dropped the result, and
+/// without a bound such a session could never move again. The provider contract keeps a settled
+/// result for the same 24 hours (`CONTRACT.md` §7, "Retention").
+pub const HANDED_BACK_HOLDS_SESSION: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Whether a provider still owes `session` the final result of a call handed back because the
+/// person sent a message while it ran: a background job whose result broca would write into the
+/// session as a notice.
+///
+/// The debt ends when the notice is in the session, which every terminal of the provider brings
+/// about, its own `expired` included, and when the intake retired the call's registration
+/// without one. A Stop doesn't end it: it ends the turn, and the provider works on. It counts for
+/// [`HANDED_BACK_HOLDS_SESSION`] after the hand-back at most; a result that comes after the
+/// session has moved is acknowledged without delivery.
+pub async fn owes_result<B: SessionBackend>(
+    registry: &crate::LineageRegistry,
+    bind: &BindIdentity,
+    session: &Session<B>,
+) -> Result<bool, SessionError> {
+    let registered = registry
+        .late_results()
+        .and_then(|intake| intake.registered_calls(bind));
+    let (keys, lineage): (Vec<String>, StoredLineage) = match registered {
+        Some(keys) if keys.is_empty() => return Ok(false),
+        Some(keys) => {
+            let lineage = held_call_records(session, &keys).await?.into();
+            (keys, lineage)
+        }
+        // Without registrations to go by, as while a lost database is rebuilt, the session's own
+        // records say which calls were handed back.
+        None => {
+            let mut records = session.ledger_tail_until(|_| false).await?;
+            records.reverse();
+            let keys = records
+                .iter()
+                .filter_map(|(_, record)| match record {
+                    Record::ToolIntent(intent) => intent.call_key.clone(),
+                    _ => None,
+                })
+                .collect();
+            let lineage = StoredLineage::from(HeldCallRecords {
+                records,
+                run: None,
+                foreign: Vec::new(),
+            });
+            (keys, lineage)
+        }
+    };
+    let since_ms =
+        crate::actor::epoch_ms().saturating_sub(HANDED_BACK_HOLDS_SESSION.as_millis() as u64);
+    Ok(keys.iter().any(|key| {
+        lineage.call(key).is_some_and(|call| {
+            call.yielded_by.is_some()
+                && !call.noticed
+                && call.finished_at_ms.is_some_and(|at| at > since_ms)
+        })
+    }))
+}
+
 pub(super) enum StoredLineage {
-    Readable {
-        records: Vec<(u64, Record)>,
-        run: Option<Box<Run>>,
-        /// Registered keys an earlier session at this triple minted: that session was deleted,
-        /// so nothing of theirs can be delivered any more.
-        foreign: Vec<String>,
-    },
+    Readable(Arc<HeldCallRecords>),
     Unreadable,
 }
 
@@ -269,6 +323,8 @@ struct Call<'a> {
     /// The provider the call was handed back from for the person's steer, whose terminal for
     /// it is delivered as a notice.
     yielded_by: Option<&'a str>,
+    /// When its terminal was recorded: for a handed-back call, when it was handed back.
+    finished_at_ms: Option<u64>,
     /// Whether that notice is already in the session.
     noticed: bool,
 }
@@ -294,8 +350,35 @@ pub fn is_notice_send_id(send_id: &str) -> bool {
 pub struct HeldCallRecords {
     records: Vec<(u64, Record)>,
     run: Option<Box<Run>>,
-    /// The keys that belong to an earlier session at this triple (see [`held_call_records`]).
+    /// The keys that belong to an earlier session at this triple (see [`held_call_records`]): that
+    /// session was deleted, so nothing of theirs can be delivered any more.
     foreign: Vec<String>,
+}
+
+impl HeldCallRecords {
+    /// Records that hold nothing but `foreign`, for tests of what keeps them.
+    #[cfg(test)]
+    pub(crate) fn of_foreign(foreign: Vec<String>) -> Self {
+        Self {
+            records: Vec::new(),
+            run: None,
+            foreign,
+        }
+    }
+
+    /// What the records hold, estimated by walking them (see `broca_session_store::held`).
+    pub(crate) fn held_bytes(&self) -> usize {
+        use broca_session_store::held::HeldBytes;
+        let slot = std::mem::size_of::<(u64, Record)>();
+        self.records.capacity() * slot
+            + self
+                .records
+                .iter()
+                .map(|(_, record)| record.heap_bytes())
+                .sum::<usize>()
+            + self.run.heap_bytes()
+            + self.foreign.heap_bytes()
+    }
 }
 
 /// The [`HeldCallRecords`] of the calls `call_keys` names in `session`. The read walks the ledger
@@ -464,11 +547,11 @@ async fn projected_watches<B: SessionBackend>(
     records.reverse();
     // Only intake needs the latest run to decide whether to deliver a result. A watch is
     // settled solely by the records of its own call and run.
-    Ok(StoredLineage::Readable {
+    Ok(StoredLineage::from(HeldCallRecords {
         records,
         run: None,
         foreign,
-    })
+    }))
 }
 
 impl StoredLineage {
@@ -521,7 +604,9 @@ impl StoredLineage {
         let request = crate::store_reads::StoreReadRequest::HeldCalls { call_keys: keys };
         match runtime.read_own(registry, bind, &request).await {
             Ok(None) => None,
-            Ok(Some(crate::store_reads::StoreReadReply::HeldCalls(Ok(held)))) => Some(held.into()),
+            Ok(Some(crate::store_reads::StoreReadReply::HeldCalls(Ok(held)))) => {
+                Some(Self::Readable(held))
+            }
             Ok(Some(_)) | Err(_) => Some(Self::Unreadable),
         }
     }
@@ -529,13 +614,14 @@ impl StoredLineage {
     /// Whether the call `key` names was made in a session deleted from this triple before the
     /// one there now was created.
     fn foreign(&self, key: &str) -> bool {
-        matches!(self, Self::Readable { foreign, .. } if foreign.iter().any(|foreign| foreign == key))
+        matches!(self, Self::Readable(held) if held.foreign.iter().any(|foreign| foreign == key))
     }
 
     fn call(&self, key: &str) -> Option<Call<'_>> {
-        let Self::Readable { records, .. } = self else {
+        let Self::Readable(held) = self else {
             return None;
         };
+        let records = &held.records;
         let intent = records.iter().find_map(|(_, record)| match record {
             Record::ToolIntent(intent) if intent.call_key.as_deref() == Some(key) => Some(intent),
             _ => None,
@@ -559,6 +645,7 @@ impl StoredLineage {
             closing: false,
             held_closed: false,
             yielded_by: None,
+            finished_at_ms: None,
             noticed: false,
         };
         let notice = notice_send_id(key);
@@ -573,6 +660,7 @@ impl StoredLineage {
                     {
                         call.terminal = true;
                         call.yielded_by = outcome.yielded_by.as_deref();
+                        call.finished_at_ms = outcome.finished_at_ms;
                         call.held_closed = held.is_some()
                             && matches!(
                                 outcome.outcome,
@@ -677,9 +765,10 @@ impl StoredLineage {
         entry: &LateEntry,
         row: &RegistrationRow,
     ) -> Classified {
-        let Self::Readable { run, .. } = self else {
+        let Self::Readable(held) = self else {
             return Classified::Blocked("session_store_unreadable".into());
         };
+        let run = &held.run;
         // As for a session no root holds any more: nothing of a deleted session can be delivered.
         if self.foreign(&entry.call_key) {
             return settled_without_delivery(module, entry, "session_deleted");
@@ -744,11 +833,7 @@ impl StoredLineage {
 
 impl From<HeldCallRecords> for StoredLineage {
     fn from(held: HeldCallRecords) -> Self {
-        Self::Readable {
-            records: held.records,
-            run: held.run,
-            foreign: held.foreign,
-        }
+        Self::Readable(Arc::new(held))
     }
 }
 

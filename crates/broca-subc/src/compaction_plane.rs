@@ -227,7 +227,9 @@ pub(crate) fn describe_refusal_is_routing(code: &str) -> bool {
 fn log_unanswered(provider: &str, method: &str, error: &FetchError) {
     let (kind, code) = match error {
         FetchError::UnknownModule => ("unknown_module", ""),
-        FetchError::Refused { code, .. } => ("refused", code.as_str()),
+        FetchError::Refused { code, .. } | FetchError::NotReturning { code } => {
+            ("refused", code.as_str())
+        }
         FetchError::ProviderRefused { code, .. } => ("provider_refused", code.as_str()),
         FetchError::Lost(reason) => ("lost", reason.as_str()),
     };

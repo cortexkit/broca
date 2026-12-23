@@ -12,7 +12,13 @@ use std::sync::{Arc, Mutex};
 use broca_protocol::BindIdentity;
 use rusqlite::{config::DbConfig, Connection, OpenFlags};
 
-const STORE_SCHEMA_VERSION: i64 = 1;
+/// The schema number of `run-index.db`, which `release-manifest.json` declares under `stores`:
+/// `ck` copies the database before an upgrade that changes it.
+pub const STORE_SCHEMA_VERSION: i64 = 1;
+/// The [`schema_digest`] of the schema numbered [`STORE_SCHEMA_VERSION`].
+#[cfg(test)]
+const STORE_SCHEMA_DIGEST: &str =
+    "26a9622c6b0614f99fa6dd31ed7a1b52e76cc4d73c9507103cf3f4993eb419c3";
 /// The size run-index.db's WAL file is cut back to after a checkpoint resets it.
 const WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
@@ -81,6 +87,8 @@ pub use system_one::SystemOneStore;
 
 #[cfg(any(test, feature = "test-conformance"))]
 pub mod conformance;
+#[cfg(any(test, feature = "test-conformance"))]
+pub mod schema_digest;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -407,6 +415,16 @@ mod sqlite_writer_sites_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_run_index_schema_matches_its_number() {
+        let store = super::SqliteStore::open_in_memory().unwrap();
+        super::schema_digest::assert_recorded(
+            &store.conn.lock().unwrap(),
+            "run-index.db",
+            super::STORE_SCHEMA_DIGEST,
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn run_index_sqlite_writer_uses_full_flush() {

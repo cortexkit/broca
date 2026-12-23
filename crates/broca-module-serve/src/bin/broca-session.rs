@@ -1445,14 +1445,14 @@ fn memory_table(report: &broca_module_serve::wire::MemoryReport) -> String {
     let mut out = String::new();
     let header =
         format!(
-        "{:<18} {:>3} {:>7} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8}\n",
+        "{:<18} {:>3} {:>7} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8}\n",
         "session", "run", "msgs", "messages", "facts", "kept", "spare", "ids", "sealed",
-        "entries", "media", "request", "rest", "total MiB"
+        "entries", "between", "media", "request", "rest", "total MiB"
     );
     out.push_str(&header);
     let row = |name: &str, run: &str, messages: String, h: &MemoryHolders| {
         format!(
-            "{:<18} {:>3} {:>7} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8}\n",
+            "{:<18} {:>3} {:>7} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8}\n",
             name,
             run,
             messages,
@@ -1463,6 +1463,7 @@ fn memory_table(report: &broca_module_serve::wire::MemoryReport) -> String {
             mib(h.id_index),
             mib(h.sealed_entries),
             mib(h.compaction_entries),
+            mib(h.kept_window),
             mib(h.media_fold),
             mib(h.request_in_flight),
             mib(h.rest),

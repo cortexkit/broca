@@ -112,6 +112,7 @@ fn session_facts(flow: bool) -> RunAttemptFacts {
         },
     ];
     let attempts = [AttemptEvidence {
+        service_tiers: None,
         seq: 15,
         step_id: 1,
         attempt: 1,

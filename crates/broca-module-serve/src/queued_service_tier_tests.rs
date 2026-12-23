@@ -6,6 +6,22 @@ fn install_tier_catalog(second_provider: bool) -> TestCatalog {
     install_tier_catalog_under(second_provider, None)
 }
 fn install_tier_catalog_under(second_provider: bool, trust_id: Option<&str>) -> TestCatalog {
+    install_catalog(tier_catalog_under(second_provider, trust_id, |_| {}))
+}
+
+/// The tier test catalog, with its model rows as `edit` leaves them.
+fn tier_catalog(
+    second_provider: bool,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> Arc<broca_catalog::CatalogCache> {
+    tier_catalog_under(second_provider, None, edit)
+}
+
+fn tier_catalog_under(
+    second_provider: bool,
+    trust_id: Option<&str>,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> Arc<broca_catalog::CatalogCache> {
     let rate = |units: u64| {
         serde_json::json!({
             "currency": "USD", "exponent": 9, "state": "priced", "units": units
@@ -37,6 +53,10 @@ fn install_tier_catalog_under(second_provider: bool, trust_id: Option<&str>) -> 
     value["models"]["openai/test-fast-responses"] = responses;
     value["models"]["openai/test-fast-only"] = fast_only;
     value["models"]["openai/test-other-fast"] = value["models"]["openai/test-ultrafast"].clone();
+    let mut every = value["models"]["openai/test-ultrafast"].clone();
+    every["rate.input.mode.flex"] = rate(500_000_000);
+    every["rate.output.mode.flex"] = rate(1_000_000_000);
+    value["models"]["openai/test-every-tier"] = every;
     if second_provider {
         value["models"]["anthropic/test-ultrafast"] = serde_json::json!({
             "existence":"present", "limit.context":200000, "limit.output":64000,
@@ -45,11 +65,12 @@ fn install_tier_catalog_under(second_provider: bool, trust_id: Option<&str>) -> 
         });
     }
     value["trust_id"] = trust_id.into();
+    edit(&mut value["models"]);
     let response = serde_json::from_value(value).unwrap();
     let cache = Arc::new(broca_catalog::CatalogCache::empty());
     cache
         .install_for_test(response, broca_catalog::CatalogSource::Fusiform)
         .unwrap();
-    install_catalog(cache)
+    cache
 }
 

@@ -5,6 +5,7 @@ use super::*;
 use crate::executor::{StoreRunEnd, StoreRunError, StoreRunJob, StoreRunMode};
 use crate::held_slots::{HeldRunResumer, HeldSlots};
 use crate::serve::ServeHandler;
+use broca_core::capability::ApprovalPolicy;
 use broca_core::tool_plane::{
     BatchCtx, DispatchKey, DispatchResult, ProviderHeldReply, ToolPlane, ToolPlaneError,
 };
@@ -14,6 +15,7 @@ use broca_session_store::keys::{Cipher, DeploymentKey};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod call_outcomes;
 #[path = "held/intake.rs"]
 mod intake;
 mod provider_code;
@@ -114,13 +116,15 @@ async fn run_awaits_unknown_error_code_keeps_every_surface_readable() {
 
 /// Holds every call it dispatches. `.1` holds a call only once the runner stops; `.2` answers
 /// the call `c2` with an unknown outcome instead, as a sibling that timed out does; `.3` lists
-/// each held call's id and key.
+/// each held call's id and key; `.4` answers each call as its script says, and holds only the
+/// calls the script says are held.
 #[derive(Default)]
 struct HoldingTools(
     AtomicUsize,
     std::sync::atomic::AtomicBool,
     std::sync::atomic::AtomicBool,
     std::sync::Mutex<Vec<(ToolCallId, String)>>,
+    std::sync::OnceLock<Arc<call_outcomes::Script>>,
 );
 
 #[async_trait]
@@ -131,13 +135,24 @@ impl ToolPlane for HoldingTools {
         _: &[broca_protocol::ToolCall],
         _: &broca_core::ToolManifest,
     ) -> Result<(), ToolPlaneError> {
-        Ok(())
+        self.4.get().map_or(Ok(()), |script| script.batch_started())
     }
     async fn batch_finished(&self, _: &BatchCtx) -> Result<(), ToolPlaneError> {
+        if let Some(script) = self.4.get() {
+            script.batch_finished().await;
+        }
         Ok(())
     }
     fn dispatch_target(&self, _: &BatchCtx, _: &ToolCallId) -> Option<String> {
         Some("tools".into())
+    }
+    fn dispatch_schema_pin(
+        &self,
+        _: &BatchCtx,
+        _: &ToolCallId,
+        _: &str,
+    ) -> Option<broca_records::record::DispatchSchemaPin> {
+        self.4.get().map(|script| script.schema_pin())
     }
     async fn dispatch(&self, _: &BatchCtx, _: &broca_protocol::ToolCall) -> DispatchResult {
         panic!("held calls require their durable key")
@@ -179,6 +194,12 @@ impl ToolPlane for HoldingTools {
         key: Option<DispatchKey<'_>>,
         guard: &broca_core::tool_plane::ToolOpenGuard,
     ) -> DispatchResult {
+        if let Some(script) = self.4.get() {
+            script.note_dispatch(call, key.as_ref().map(|key| key.call_key));
+            if let Some(answer) = script.answer(ctx, call).await {
+                return answer;
+            }
+        }
         if self.1.load(Ordering::SeqCst) {
             // Stand in for a provider that returns its held final only after runner stop.
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -206,6 +227,32 @@ struct HeldExecutor {
 }
 
 impl HeldExecutor {
+    fn new(
+        steps: Vec<Vec<NormalizedEvent>>,
+        tools: Arc<HoldingTools>,
+        gate: Option<Arc<Notify>>,
+    ) -> Self {
+        Self {
+            provider: Gated {
+                inner: broca_core::provider::StubProvider::new(steps),
+                gate,
+                render_config: None,
+                notes_sends: false,
+                hold: None,
+                attempt_digest: None,
+                draft_shape: None,
+            },
+            tools,
+            slots: HeldSlots::new(),
+            pause_as: Default::default(),
+            pause_age_ms: Default::default(),
+            refuse_restart: false.into(),
+            signed_out: false.into(),
+            sign_in_fixture: false.into(),
+            auth_selection: Default::default(),
+        }
+    }
+
     /// The time a pause written through `pause_as` records: a restart pause's time, as the run
     /// loop records it, and none for the other reasons, which the fixture leaves as they were.
     fn pause_ts_ms(&self, reason: broca_protocol::PauseReason) -> Option<u64> {
@@ -229,6 +276,9 @@ impl RunExecutor for HeldExecutor {
         &self,
     ) -> Option<Arc<dyn broca_core::tool_plane::ProviderHeldLifecycle>> {
         Some(self.slots.clone())
+    }
+    fn hook_plane(&self) -> Option<Arc<dyn broca_core::HookPlane>> {
+        self.tools.4.get().map(|script| script.clone() as _)
     }
     async fn execute_on_store(
         &self,
@@ -269,6 +319,15 @@ impl RunExecutor for HeldExecutor {
                     .unwrap_or_else(sign_in::selection),
             );
         }
+        let script = self.tools.4.get();
+        let now = || match script {
+            Some(script) => script.now_ms(),
+            None => broca_core::clock::epoch_millis().unwrap_or(0),
+        };
+        if let Some(script) = script {
+            // The actor took this from the wall clock.
+            req.input_written_at_ms = Some(script.now_ms());
+        }
         let result = async {
             let admission = if mode == StoreRunMode::Fresh {
                 Some(
@@ -277,14 +336,13 @@ impl RunExecutor for HeldExecutor {
                         &control,
                         &self.provider,
                         writer.operations(),
-                        Some(1),
+                        Some(script.map_or(1, |script| script.now_ms())),
                     )
                     .map_err(StoreRunError::Admission)?,
                 )
             } else {
                 None
             };
-            let now = || broca_core::clock::epoch_millis().unwrap_or(0);
             let seams = broca_session_loop::run::Seams {
                 ordered: None,
                 steer_yields: None,
@@ -295,8 +353,8 @@ impl RunExecutor for HeldExecutor {
                 cancel: control.cancel.clone().unwrap_or_default(),
                 stop: control.stop_requested.clone().unwrap_or_default(),
                 held: Some(self.slots.as_ref()),
-                approval: &AllowAll,
-                hook_plane: None,
+                approval: script.map_or(&AllowAll as &dyn ApprovalPolicy, |script| script.as_ref()),
+                hook_plane: control.hook_plane.clone(),
                 now_ms: &now,
                 session_address: None,
                 compaction_plane: None,
@@ -380,25 +438,7 @@ impl Side {
         tools: Arc<HoldingTools>,
         gate: Option<Arc<Notify>>,
     ) -> Self {
-        let executor = Arc::new(HeldExecutor {
-            provider: Gated {
-                inner: broca_core::provider::StubProvider::new(steps),
-                gate,
-                render_config: None,
-                notes_sends: false,
-                hold: None,
-                attempt_digest: None,
-                draft_shape: None,
-            },
-            tools,
-            slots: HeldSlots::new(),
-            pause_as: Default::default(),
-            pause_age_ms: Default::default(),
-            refuse_restart: false.into(),
-            signed_out: false.into(),
-            sign_in_fixture: false.into(),
-            auth_selection: Default::default(),
-        });
+        let executor = Arc::new(HeldExecutor::new(steps, tools, gate));
         let runtime = crate::store_open::StoreRuntime::open(
             &dir,
             DeploymentKey::new(1, &[7; 32]).creating(cipher),
@@ -429,12 +469,20 @@ impl Side {
         Self::at(dir, key, store, cipher, steps, Arc::default(), None).await
     }
     async fn send(&self) {
+        self.send_run("r1").await;
+    }
+    async fn send_run(&self, run_id: &str) {
+        let mut request = request("hello");
+        if run_id != "r1" {
+            // The session's first send froze its tools, so a later one names none.
+            request.tools = None;
+        }
         assert!(matches!(
             self.registry
                 .route_submission_with_order(
                     &self.key,
-                    RunId("r1".into()),
-                    request("hello"),
+                    RunId(run_id.into()),
+                    request,
                     RunKind::FreshOrResume,
                     SendKey::Minted,
                     false,

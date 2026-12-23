@@ -37,7 +37,15 @@ async fn production_describe_advertises_archive_and_release_succeeds() {
     assert!(!sidecar.with_extension("moving").exists());
     assert!(!sidecar.with_extension("moved").exists());
 
+    // What a view's check kept of the chat's history goes with it.
+    let summary = rig
+        .root
+        .join("restart-cache/sealed-summaries")
+        .join(broca_core::session_addr(&session));
+    broca_owner_only::create_dir_all(summary.parent().unwrap()).unwrap();
+    std::fs::write(&summary, b"a summary").unwrap();
     archive(&rig, &mut mover, &session).await;
+    assert!(!summary.exists());
     assert!(authority.exists());
     assert!(!sidecar.with_extension("moving").exists());
     assert!(sidecar.with_extension("moved").exists());

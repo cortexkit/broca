@@ -880,8 +880,8 @@ async fn attach_part_orders<B: SessionBackend>(
 /// with the key, dispatch time and schema pin its intent recorded (found through the session's
 /// id lookup, as the run loop finds it, and as `store_calls` attributes the same call). A call
 /// answered without an intent is named with the key its outcome recorded, and one without
-/// either with none. The open batch doesn't keep a call's finish time or why it has no answer,
-/// so those wait for the turn's facts.
+/// either with none. A recorded display fact belongs to the same copy as its finish and key,
+/// even if an unrouted intent put its key on every copy of the model id.
 async fn open_turn_times<B: SessionBackend>(
     session: &Session<B>,
     message: &broca_protocol::Message,
@@ -908,17 +908,25 @@ async fn open_turn_times<B: SessionBackend>(
         let mut time = ToolTime::new(&call.tool_call_id.0);
         // The fold marks every copy of an id with the intent that anchored its first copy
         // (`store_calls::open_call`): only that copy is the intent's.
-        let (key, dispatched) = batch
-            .zip(position)
-            .map_or((None, false), |(batch, position)| {
-                let first = (0..batch.calls.len())
-                    .find(|at| batch.id(*at) == &call.tool_call_id && batch.calls[*at].intent);
-                let own = &batch.calls[position];
-                match first == Some(position) {
-                    true => (batch.key(position), true),
-                    false => (own.key.as_deref().filter(|_| !own.intent), false),
-                }
-            });
+        let (key, dispatched, fact) =
+            batch
+                .zip(position)
+                .map_or((None, false, None), |(batch, position)| {
+                    let first = (0..batch.calls.len())
+                        .find(|at| batch.id(*at) == &call.tool_call_id && batch.calls[*at].intent);
+                    let own = &batch.calls[position];
+                    let dispatched = first == Some(position);
+                    let fact = own.display_fact.as_ref();
+                    let key = if dispatched {
+                        batch.key(position)
+                    } else {
+                        own.outcome_call_key
+                            .as_deref()
+                            .filter(|_| fact.is_some())
+                            .or_else(|| own.key.as_deref().filter(|_| !own.intent))
+                    };
+                    (key, dispatched, fact)
+                });
         if let (Some(key), false) = (key, dispatched) {
             time = time.with_call_key(key);
         } else if let Some(key) = key {
@@ -943,6 +951,12 @@ async fn open_turn_times<B: SessionBackend>(
             }) {
                 time = time.with_schema_pin(pin);
             }
+        }
+        if let Some(fact) = fact {
+            time.finished_at = fact.finished_at_ms;
+            time.unanswered = fact.unanswered.map(|why| why.as_str().to_owned());
+            time.outcome.clone_from(&fact.outcome);
+            time.output_bytes = fact.output_bytes;
         }
         times.push(time);
     }
@@ -1226,7 +1240,7 @@ pub(crate) fn latest_undelivered(
         .run
         .as_ref()
         .is_some_and(|run| run.finished.is_none());
-    operations.undelivered.as_ref().filter(|_| !open)
+    operations.undelivered.as_deref().filter(|_| !open)
 }
 
 /// The session's lifecycle beside a page: its latest run's state, and for an ended or paused
@@ -1261,7 +1275,9 @@ fn lineage_state<B: SessionBackend>(session: &Session<B>) -> SessionReadLineageS
             .clone()
             .and_then(|error| serde_json::from_value(error).ok())
     };
-    match (run.finished, run.paused) {
+    // A resumed run goes on before its next step clears the pause.
+    let paused = run.paused.filter(|_| !session.operations.run_going);
+    match (run.finished, paused) {
         (Some(reason), _) => SessionReadLineageState {
             last_run_id,
             state: broca_core::state_for_terminal(reason),
@@ -1449,6 +1465,11 @@ pub fn turn_times(
             time.started_at = call.dispatched_at_ms;
             time.finished_at = call.finished_at_ms;
             time.unanswered = call.unanswered.map(|why| why.as_str().to_owned());
+            if let Some(fact) = &call.display_fact {
+                time.finished_at = fact.finished_at_ms.or(time.finished_at);
+                time.outcome.clone_from(&fact.outcome);
+                time.output_bytes = fact.output_bytes;
+            }
             if let Some(serde_json::Value::String(pin)) = call.schema_pin.as_deref() {
                 time = time.with_schema_pin(pin);
             }

@@ -8,6 +8,8 @@ pub(in crate::run) struct FirstRoute<'a> {
     pub(in crate::run) cut_step: Option<u64>,
     pub(in crate::run) step: u64,
     pub(in crate::run) applied_eligibility: bool,
+    /// The fallbacks this step may not be sent to (see `fallback_send::blocked`).
+    pub(in crate::run) blocked: &'a [broca_protocol::request::ModelHandle],
     pub(in crate::run) prompt: &'a [Message],
     pub(in crate::run) admission: &'a Admission,
 }
@@ -24,6 +26,7 @@ pub(in crate::run) async fn first_route<W: Writer, P: Provider>(
         cut_step,
         step,
         applied_eligibility,
+        blocked,
         prompt,
         admission,
     } = at;
@@ -41,7 +44,15 @@ pub(in crate::run) async fn first_route<W: Writer, P: Provider>(
         ))
         .await;
     }
-    Route::decide(writer, provider, step, applied_eligibility, prompt, clock)
+    Route::decide(
+        writer,
+        provider,
+        step,
+        applied_eligibility,
+        blocked,
+        prompt,
+        clock,
+    )
 }
 
 async fn choose_before_apply<W: Writer, P: Provider>(
@@ -76,12 +87,15 @@ async fn choose_before_apply<W: Writer, P: Provider>(
             provider,
             at.step,
             allowed && same_account,
+            at.blocked,
             &prompt,
             || clock,
         )
     } else {
-        Route::decide(&before, provider, at.step, allowed, &prompt, clock)
+        Route::decide(
+            &before, provider, at.step, allowed, at.blocked, &prompt, clock,
+        )
     }?;
-    route.refresh_legacy_resend(writer, provider, at.applied_eligibility);
+    route.refresh_legacy_resend(writer, provider, at.applied_eligibility, at.blocked);
     Ok(route)
 }

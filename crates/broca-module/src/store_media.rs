@@ -225,6 +225,26 @@ impl SessionIndex {
         self.slot().broken.clone()
     }
 
+    /// The index as it stood after `session`'s record `through`, for rendering a request sent
+    /// then, reading the records and the images' bytes over `reader`. It feeds on nothing after.
+    /// It starts from the index the log holding `through` started from, as an open does, and reads
+    /// the session's whole history only when no index was saved there.
+    pub async fn as_of<B: SessionBackend, R: SessionBackend + Send + Sync + 'static>(
+        session: &Session<B>,
+        reader: impl Fn() -> R,
+        through: u64,
+        parts: &dyn Parts,
+    ) -> Result<Self, broca_session_store::session::SessionError> {
+        let records = session.stored_records(reader());
+        let mut index = Self::new(session, Some(reader()));
+        index.start_from(records.media_at(through).await?, through, parts);
+        if let Some(before) = index.start_build() {
+            let history = records.media_history(before).await?;
+            index.built(Ok(history), through, parts);
+        }
+        Ok(index)
+    }
+
     /// The index `history` builds, which the media fold handed over for `session`'s records
     /// through `last` (see `Session::media_history`), reading bytes over `reader`. It feeds on
     /// nothing after: for rendering a session as it stands.
@@ -311,6 +331,12 @@ impl SessionIndex {
                 return;
             }
         };
+        self.start_from(loaded, last, parts);
+    }
+
+    /// Starts the index from `loaded`, whose feed ends at record `last`: from the saved index,
+    /// or waiting for a build when no saved index carries it there.
+    fn start_from(&mut self, loaded: LoadedMedia, last: u64, parts: &dyn Parts) {
         let LoadedMedia {
             saved,
             through,
@@ -923,6 +949,10 @@ impl<B: SessionBackend> RunAppends<'_, B> {
 }
 
 impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
+    fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
+        self.session.record_tool_outcome_watermarks(records)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         self.session.require_cycle_guidance().await
     }
@@ -969,14 +999,24 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         self.session.cut_records().await
     }
 
+    async fn newest_answered_step(&self) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.session.newest_answered_step().await
+    }
+
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<broca_session_loop::responses_reasoning::ResponsesReasoningRemovals, SessionError>
     {
-        broca_session_loop::Writer::responses_reasoning_removals(&*self.session, run_id, before_seq)
-            .await
+        broca_session_loop::Writer::responses_reasoning_removals(
+            &*self.session,
+            run_id,
+            from_ordinal,
+            before_seq,
+        )
+        .await
     }
 
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
@@ -1026,13 +1066,14 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
                   + Send),
         barrier: bool,
     ) -> Result<Vec<Record>, SessionError> {
-        let records = build(
+        let mut records = build(
             &self.session.conversation,
             &self.session.operations,
             self.session.next_seq(),
         );
         if !records.is_empty() {
             let barrier = barrier || broca_session_loop::writer::ends_run(&records);
+            self.session.record_tool_outcome_watermarks(&mut records)?;
             broca_session_loop::Writer::append(self, &records, barrier).await?;
         }
         Ok(records)
@@ -1066,12 +1107,25 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         self.session.open_log_records().await
     }
 
+    async fn open_call_records(
+        &self,
+    ) -> Result<broca_session_store::session::OpenCallRecords, SessionError> {
+        self.session.open_call_records().await
+    }
+
     async fn open_run_tail(
         &self,
         run_id: &str,
         first: u64,
     ) -> Result<Vec<(u64, Record)>, SessionError> {
         Ok(self.session.kept_run_tail(run_id, first))
+    }
+
+    async fn newest_pause(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(u64, Arc<broca_session_store::record::Pause>)>, SessionError> {
+        self.session.newest_pause(run_id).await
     }
 
     async fn enrollment(
@@ -1086,6 +1140,13 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         entries: &broca_session_store::record::EnrolledEntries,
     ) -> Result<broca_session_store::record::EnrollmentOverlayRef, SessionError> {
         broca_session_loop::Writer::put_enrollment(&mut *self.session, entries).await
+    }
+
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        broca_session_loop::Writer::run_starts(&*self.session, run_ids).await
     }
 
     async fn run_start(

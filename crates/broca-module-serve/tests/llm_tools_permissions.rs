@@ -219,7 +219,8 @@ async fn list_filters_agent_expiry_and_run_liveness_and_projects_labels() {
         json!({"grants":[{
             "id":live.id, "agent_id":"agent", "holder":{"kind":"agent","agent_id":"agent"},
             "module":"broca", "subject_label":"Private content", "scope":"provider",
-            "scope_label":"Send private content to typesafe for this program run", "granted_at_ms":at, "card_ref":"card-live"
+            "scope_label":"Send private content to typesafe for this program run", "granted_at_ms":at, "card_ref":"card-live",
+            "ends_with_holder":true
         }]})
     );
 }

@@ -6,8 +6,51 @@ use super::{Exit, StoreActor};
 use crate::store_fanout::ParkedSubscription;
 
 pub(super) const PARK_AFTER: Duration = Duration::from_secs(5 * 60);
+/// How long an actor closing on a failed write waits for its subscribers to take what is already
+/// published. Kept short: the session's next request waits for the close.
+const CATCH_UP: Duration = Duration::from_millis(500);
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    /// Work that keeps this session open past its idle deadline: a run, an owed sign-in
+    /// probe, a warm, a view whose check reads sealed history, an account-limit timer, or a
+    /// subscriber.
+    /// A subscriber holds the actor until the stream can be parked without losing any controls.
+    pub(super) fn idle_holds(&mut self) -> Vec<&'static str> {
+        let mut holds = Vec::new();
+        if self.sign_in_open_owed
+            && self
+                .sign_in_open_deadline
+                .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
+        {
+            // Waiting for readiness may hold an idle actor for at most two minutes.
+            // Shutdown still exits independently of idle holds.
+            holds.push("sign_in_probe");
+        }
+        if self.run.is_some() {
+            holds.push("active_run");
+        }
+        if self.warm.is_some() {
+            holds.push("manual_warm");
+        }
+        if self.summary_build.is_some() {
+            holds.push("compaction_view");
+        }
+        if self.account_limit_timer.is_some() {
+            holds.push("account_limit_pause");
+        }
+        if self.spend_limit_timer.is_some() {
+            holds.push("spend_limit_pause");
+        }
+        if self
+            .fanout
+            .as_mut()
+            .is_some_and(crate::store_fanout::StoreFanout::has_live_subscribers)
+        {
+            holds.push("live_subscriber");
+        }
+        holds
+    }
+
     /// Attach the waiting subscribers to the live ring before recovery or the first command
     /// can write or announce an admission change. No records were added while closed because
     /// only the actor writes them.
@@ -25,7 +68,32 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self
     }
 
+    /// The exit of an actor whose session failed a write, with the subscriptions that can wait
+    /// for the session's next open. The run that met the failure has usually just published its
+    /// last records, so subscribers get a moment to take them. One still behind after that ends
+    /// with the actor instead, and resumes from its last cursor.
+    pub(super) async fn write_failed_exit(&mut self) -> Exit {
+        let caught_up_by = tokio::time::Instant::now() + CATCH_UP;
+        let parked = match &mut self.fanout {
+            Some(fanout) if self.registry.is_some() => loop {
+                if let Some(parked) = fanout.try_park().await {
+                    break parked;
+                }
+                if tokio::time::Instant::now() >= caught_up_by {
+                    break Vec::new();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            },
+            _ => Vec::new(),
+        };
+        Exit::WriteFailed(parked)
+    }
+
     pub(super) async fn at_idle_deadline(&mut self, idle_for: Duration) -> Option<Exit> {
+        // A timer or a subscriber that would hold the session open gets nothing more from it.
+        if self.run.is_none() && self.session.poisoned() {
+            return Some(self.write_failed_exit().await);
+        }
         match self.idle_holds().as_slice() {
             [] => Some(Exit::Idle),
             ["live_subscriber"] if idle_for >= PARK_AFTER && self.registry.is_some() => {
@@ -48,6 +116,7 @@ impl Exit {
             Self::Closed => "channel_closed",
             Self::Idle => "idle",
             Self::Parked(_) => "parked",
+            Self::WriteFailed(_) => "write_failed",
             Self::Stop => "shutdown",
             Self::Expired(_) => "expired",
         }

@@ -5,6 +5,9 @@
 use super::*;
 use broca_core::refusal_fallback::{ClientPlan, ClientTarget};
 
+#[path = "client_fallback/spending.rs"]
+pub(super) mod spending;
+
 tokio::task_local! {
     /// A real frozen render config for the run, carrying its client plan, for the tests that
     /// rebuild a recorded request from the session's records.

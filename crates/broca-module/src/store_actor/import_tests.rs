@@ -37,6 +37,8 @@ mod move_edits;
 mod repetition;
 #[path = "import_stage_tests.rs"]
 mod staged;
+#[path = "import_tool_result_reads_tests.rs"]
+mod tool_result_reads;
 
 const ADDR: &str = "fedcba9876543210";
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
@@ -1212,6 +1214,10 @@ fn compacted_manifest() -> broca_records::record::PlanManifest {
 struct Unsealed<'a>(&'a mut Session<&'static MemoryBackend>);
 
 impl Writer for Unsealed<'_> {
+    fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
+        self.0.record_tool_outcome_watermarks(records)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         self.0.require_cycle_guidance().await
     }
@@ -1288,6 +1294,13 @@ impl Writer for Unsealed<'_> {
         entries: &broca_session_store::record::EnrolledEntries,
     ) -> Result<broca_session_store::record::EnrollmentOverlayRef, SessionError> {
         Writer::put_enrollment(&mut *self.0, entries).await
+    }
+
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        Writer::run_starts(&*self.0, run_ids).await
     }
 
     async fn run_start(

@@ -1,47 +1,27 @@
 #!/usr/bin/env python3
-"""Verify a worker completed after admission recorded how providers can return tool results."""
+"""Verify a worker did its work after admission recorded how providers can return tool results."""
 import argparse
 from collections import Counter
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 import subprocess
 import sys
 import time
 
+from lib.recent_sessions import recent_sessions
 from lib.state_root import StateRootError, default_state_root
 
 ROOT = Path(__file__).resolve().parents[1]
 # Core labels its worker and research sessions mason and sidekick.
 WORKER_CLASSES = ("mason", "sidekick")
-ADDRESS = re.compile(r"[0-9a-f]{16}")
 # Only RunFinishReason spellings from broca-protocol may reach diagnostic output.
 FINISH_REASONS = frozenset(("completed", "max_steps", "budget_exhausted", "context_ceiling",
                             "cancelled", "interrupted", "error", "transform_unavailable"))
-
-
-def store_addresses(state_root, after_ms):
-    """The sessions with a log written since `after_ms`, each with when it was last written."""
-    addresses = {}
-    # Appending to an existing log changes the file mtime, not its folder's mtime.
-    # Stat both; neither the encrypted head nor log bytes belong in this observer.
-    for folder in ("session-store", "session-store-durable", "session-store-ephemeral"):
-        logs = state_root / folder / "logs"
-        if not logs.exists():
-            continue
-        for path in logs.iterdir():
-            if not ADDRESS.fullmatch(path.name) or not path.is_dir():
-                continue
-            if not (state_root / folder / "heads" / path.name / "head").is_file():
-                continue
-            written = max([path.stat().st_mtime_ns] + [
-                log.stat().st_mtime_ns for log in path.iterdir()
-                if re.fullmatch(r"[0-9a-f]{32}", log.name) and log.is_file()])
-            if written // 1_000_000 >= after_ms:
-                addresses[path.name] = written
-    return addresses
+# A run starts another step only after the tool calls of the one before have their results, so a
+# worker with this many finished steps has used its tools, however long its run still takes.
+WORKING_STEPS = 2
 
 
 def store_summary(admission, status, after_ms):
@@ -60,77 +40,62 @@ def store_summary(admission, status, after_ms):
                             or fetch["declarations_frozen"].get("result_formats")) for fetch in aft):
         error = "RunStart AFT fetch has no frozen result formats or late_results declaration"
     reason = status["state"]
+    steps = (status.get("usage") or {}).get("steps")
+    working = reason == "active" and type(steps) is int and steps >= WORKING_STEPS
     if reason in ("active", "paused"):
         reason = None
     elif not isinstance(reason, str) or reason not in FINISH_REASONS:
         reason = "unclassified_terminal"
     # The store has a record schema rather than log feature requirements or a log sequence.
     return {"ts_ms": timestamp, "seq": "store", "class": session_class,
-            "candidate": bool(aft), "reason": reason, "error": error}
+            "candidate": bool(aft), "reason": reason, "error": error, "working": working}
 
 
 def scan_store_workers(state_root, after_ms, session_bin, subc, deadline, seen=None):
-    """The latest runs of the sessions written since `after_ms`. `seen` holds when each session
-    was last written as of an earlier scan, and is updated: a session not written since then is
-    not asked about again, since its latest run can't have changed. Each question costs the daemon a
-    read of the session, and a check polls for minutes."""
+    """The latest runs of the sessions that sent a request since `after_ms`. `seen` holds each
+    session's newest request as of an earlier scan, and is updated: a session that sent nothing
+    since is not asked about again unless its run was still going. Each question costs the daemon
+    a read of the session, and a check polls for minutes."""
     summaries = {}
     seen = {} if seen is None else seen
     try:
-        addresses = store_addresses(state_root, after_ms)
-    except OSError:
-        return summaries, {"unreadable_store_layout"}
-    if not addresses:
-        return summaries, set()
+        sessions = recent_sessions(state_root, after_ms)
+    except sqlite3.Error:
+        return summaries, {"unreadable_usage_records"}
+    except ValueError:
+        return summaries, {"invalid_usage_records"}
     try:
-        # mode=ro refuses missing databases and never creates or migrates inventory tables.
-        db = sqlite3.connect((state_root / "run-index.db").resolve().as_uri() + "?mode=ro", timeout=1, uri=True)
-        try:
-            for address in sorted(addresses):
-                if seen.get(address) == addresses[address]:
-                    continue
-                binds = db.execute("SELECT DISTINCT project_root,harness,session FROM agent_data_session_ref "
-                                   "WHERE address=?", (address,)).fetchall()
-                if len(binds) != 1 or not all(isinstance(part, str) for part in binds[0]):
-                    return summaries, {"unreadable_store_inventory"}
-                project, harness, session = binds[0]
-                base = [str(session_bin), "--subc", str(subc), "--project-root", project,
-                        "--harness", harness, "--session", session]
-                # The run index is a log projection; new-storage runs never appear in it. Ask the
-                # daemon for the session's latest run instead. A log also changes without a new
-                # run (idle warm-ups, seals, cleanup), and run.admission's start time then rules
-                # that run out as a candidate.
+        for address, ((project, harness, session), newest) in sorted(sessions.items()):
+            if seen.get(address) == newest:
+                continue
+            base = [str(session_bin), "--subc", str(subc), "--project-root", project,
+                    "--harness", harness, "--session", session]
+
+            def ask(op, params):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return summaries, {"store_observation_timeout"}
-                head = json.loads(invoke(base + ["raw", "--op", "session.head", "--params", "{}"],
+                    raise TimeoutError
+                return json.loads(invoke(base + ["raw", "--op", op, "--params", json.dumps(params)],
                                          min(30, remaining)))["result"]
-                latest = (head.get("last_run_state") or {}).get("run_id")
-                if latest is None:
-                    seen[address] = addresses[address]
-                    continue
-                if not isinstance(latest, str):
-                    return summaries, {"unreadable_store_run_inventory"}
-                for run_id in (latest,):
-                    params = json.dumps({"run_id": run_id})
-                    replies = []
-                    for op in ("run.admission", "run.status"):
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            return summaries, {"store_observation_timeout"}
-                        replies.append(json.loads(invoke(base + ["raw", "--op", op, "--params", params],
-                                                         min(30, remaining)))["result"])
-                    admission, status = replies
-                    if admission["run_id"] != run_id:
-                        return summaries, {"unverified_store_admission"}
-                    summary = store_summary(admission, status, after_ms)
-                    if summary is not None:
-                        summaries[(address, run_id)] = summary
-                seen[address] = addresses[address]
-        finally:
-            db.close()
-    except sqlite3.Error:
-        return summaries, {"unreadable_store_inventory"}
+
+            latest = (ask("session.head", {}).get("last_run_state") or {}).get("run_id")
+            if latest is None:
+                seen[address] = newest
+                continue
+            if not isinstance(latest, str):
+                return summaries, {"unreadable_store_run_inventory"}
+            admission, status = (ask(op, {"run_id": latest}) for op in ("run.admission", "run.status"))
+            if admission["run_id"] != latest:
+                return summaries, {"unverified_store_admission"}
+            summary = store_summary(admission, status, after_ms)
+            if summary is not None:
+                summaries[(address, latest)] = summary
+            # A run's end is written after its last request's usage record, so a run seen going
+            # is asked about again even when no newer record names its session.
+            if summary is None or summary["reason"] is not None:
+                seen[address] = newest
+    except TimeoutError:
+        return summaries, {"store_observation_timeout"}
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
         # Client errors can contain session content or connection details; print only our reason.
         return summaries, {"unreadable_store_client"}
@@ -147,6 +112,7 @@ def worker_counts(observed):
     terminal_counts = ",".join(f"{reason}:{reasons[reason]}" for reason in sorted(set(reasons) | {"completed"}))
     return (f"classes={','.join(WORKER_CLASSES)} candidates={len(candidates)} "
             f"class_counts={class_counts} pending={len(candidates) - sum(reasons.values())} "
+            f"working={sum(summary['working'] for summary in candidates)} "
             f"terminal_counts={terminal_counts} ignored_counts={ignored_counts}")
 
 
@@ -170,12 +136,14 @@ def wait_for_worker(state_root, after_ms, timeout=600, poll=5, *, session_bin=No
                       f"class={summary['class']} start_seq={summary['seq']}; {summary['error']}; {counts}",
                       file=sys.stderr)
                 return 1
-        completed = next((summary for summary in observed.values()
-                          if summary["candidate"] and summary["reason"] == "completed"), None)
-        if completed is not None and not unavailable:
-            print(f"acceptance-worker-turn: PASS -- admitted, completed; session={completed['address']} "
-                   f"class={completed['class']}; RunStart frozen declarations verified via run.admission; "
-                   f"{counts}", flush=True)
+        served = next((summary for summary in observed.values()
+                       if summary["candidate"] and (summary["reason"] == "completed" or summary["working"])),
+                      None)
+        if served is not None and not unavailable:
+            how = "completed" if served["reason"] == "completed" else f"{WORKING_STEPS} or more steps finished"
+            print(f"acceptance-worker-turn: PASS -- admitted, {how}; session={served['address']} "
+                  f"class={served['class']}; RunStart frozen declarations verified via run.admission; "
+                  f"{counts}", flush=True)
             return 0
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -184,7 +152,7 @@ def wait_for_worker(state_root, after_ms, timeout=600, poll=5, *, session_bin=No
     has_candidates = any(summary["candidate"] for summary in observed.values())
     failure = (",".join(sorted(unavailable)) if unavailable
                else "worker_completion_timeout" if has_candidates else "no_worker_candidate")
-    print(f"acceptance-worker-turn: FAILED -- {failure}; no completed post-restart AFT candidate "
+    print(f"acceptance-worker-turn: FAILED -- {failure}; no completed or working post-restart AFT candidate "
           f"within {timeout:g}s; {worker_counts(observed)}", file=sys.stderr)
     return 1
 

@@ -31,13 +31,13 @@ impl broca_module_serve::llm_tools::complete::Gate for AnyProvider {
 
 fn completion_on(
     root: &std::path::Path,
-    rig: &TierServeRig,
+    registry: &Arc<broca_module::LineageRegistry>,
 ) -> Arc<broca_module_serve::llm_tools::complete::Complete> {
     use cortexkit_role_routing::price::{Price, RatesPerMtok};
     use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer};
     // A completion's session has a retention policy, which the daemon's registry serves with its
     // retention service; this rig's registry has none until it is given one.
-    rig.registry.set_retention_service(Arc::new(
+    registry.set_retention_service(Arc::new(
         broca_module::retention::RetentionService::new(
             root,
             Arc::new(broca_core::FileLeaseStore::new(root.join("leases"))),
@@ -64,7 +64,7 @@ fn completion_on(
             ),
             "test-owner",
             select,
-            rig.registry.clone(),
+            registry.clone(),
             "broca",
         )
         .with_poll(Duration::from_millis(10)),
@@ -107,7 +107,7 @@ async fn llm_complete_runs_one_tool_free_run_through_the_session_runtime() {
     let root = fresh_vault_root("llm-complete");
     let http = tier_http_fixture(vec![None], false, None).await;
     let rig = TierServeRig::start(&root, &http.url).await;
-    let complete = completion_on(&root, &rig);
+    let complete = completion_on(&root, &rig.registry);
     let basal = broca_protocol::BindPrincipal::Reserved {
         module_id: "basal".into(),
     };
@@ -145,7 +145,7 @@ async fn llm_complete_runs_one_tool_free_run_through_the_session_runtime() {
     // them go before the rig closes, or Windows refuses to remove the folder they are in.
     drop(complete);
     rig.close().await;
-    std::fs::remove_dir_all(root).unwrap();
+    broca_test_support::remove_rig_dir(root);
 }
 
 #[tokio::test]
@@ -199,7 +199,7 @@ async fn completion_after_partial_stream(retry_refused: bool) -> serde_json::Val
     })
     .await;
     let rig = TierServeRig::start(&root, &http.url).await;
-    let complete = completion_on(&root, &rig);
+    let complete = completion_on(&root, &rig.registry);
     let basal = broca_protocol::BindPrincipal::Reserved {
         module_id: "basal".into(),
     };
@@ -219,7 +219,7 @@ async fn completion_after_partial_stream(retry_refused: bool) -> serde_json::Val
     assert_eq!(http.requests.lock().unwrap().len(), 2, "replay sends nothing");
     drop(complete);
     rig.close().await;
-    std::fs::remove_dir_all(root).unwrap();
+    broca_test_support::remove_rig_dir(root);
     serde_json::from_slice(&body).unwrap()
 }
 
@@ -235,7 +235,7 @@ async fn llm_complete_reports_no_spend_only_after_withdrawing_a_restart_queued_s
     let root = fresh_vault_root("llm-complete-restart");
     let http = resume_http_fixture().await;
     let rig = TierServeRig::start(&root, &http.url).await;
-    let complete = completion_on(&root, &rig);
+    let complete = completion_on(&root, &rig.registry);
     let basal = broca_protocol::BindPrincipal::Reserved {
         module_id: "basal".into(),
     };
@@ -267,7 +267,7 @@ async fn llm_complete_reports_no_spend_only_after_withdrawing_a_restart_queued_s
     rig.close().await;
 
     let reopened = TierServeRig::start(&root, &http.url).await;
-    let complete = completion_on(&root, &reopened);
+    let complete = completion_on(&root, &reopened.registry);
     // Open the actor in the replacement runtime so it can recover any remaining queued send.
     reopened.registry.route_warm(&session, None).await.unwrap();
     broca_test_support::wait_until("the queued completion is withdrawn or has run", || async {
@@ -297,7 +297,293 @@ async fn llm_complete_reports_no_spend_only_after_withdrawing_a_restart_queued_s
     );
     drop(complete);
     reopened.close().await;
-    std::fs::remove_dir_all(root).unwrap();
+    broca_test_support::remove_rig_dir(root);
+}
+
+/// A restarted broca whose deployment key hasn't loaded yet: until the vault answers, a session
+/// kept encrypted is refused `key_unavailable`, and no encrypted session can be created.
+struct AwaitingKey {
+    registry: Arc<broca_module::LineageRegistry>,
+    slot: Arc<broca_module::store_open::StoreSlot>,
+    setup: broca_module::store_open::StoreRuntimeSetup,
+    subc: tokio::task::JoinHandle<()>,
+}
+
+impl AwaitingKey {
+    async fn start(root: &std::path::Path, url: &str) -> Self {
+        let (mut live, subc) = stand_in_executor(root).await;
+        live.provider_base_url = Some(url.to_owned());
+        let executor: Arc<dyn RunExecutor> = Arc::new(live);
+        let setup = broca_module::store_open::StoreRuntimeSetup {
+            state_root: root.to_path_buf(),
+            executor: executor.clone(),
+            idle_ttl: Duration::from_secs(600),
+            import_roots: None,
+            omp_agent_folders: Default::default(),
+            billing: None,
+            run_events: None,
+            send_states: None,
+        };
+        let slot = Arc::new(broca_module::store_open::StoreSlot::awaiting_key(root, 1));
+        slot.open_without_key(&setup).await.unwrap();
+        let registry = Arc::new(broca_module::LineageRegistry::new(Arc::new(
+            broca_module::DefaultOpener::new(
+                Arc::new(broca_core::FileLeaseStore::new(root.join("leases"))),
+                executor,
+                slot.clone(),
+            ),
+        )));
+        // The daemon connection registers before the vault hands out the key.
+        registry.enable_restart_resumes();
+        Self {
+            registry,
+            slot,
+            setup,
+            subc,
+        }
+    }
+
+    /// The key arrives, and the sessions refused while it was missing are opened, as the key
+    /// loader does it.
+    async fn load_key(&self) {
+        // The key `TierServeRig` creates its sessions under.
+        let key = broca_session_store::keys::DeploymentKey::new(1, &[7; 32]);
+        self.slot.load(&self.setup, key).await.unwrap();
+        let (_, failed) = self
+            .registry
+            .reopen_key_deferred_sessions(self.slot.take_refused(), 1)
+            .await;
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    async fn close(self) {
+        assert!(self.registry.stop_and_seal().await);
+        self.subc.abort();
+        let _ = self.subc.await;
+    }
+}
+
+/// broca stops while a completion's model call is out, and the caller repeats its `call_key`
+/// before the restarted broca has its deployment key. The refusal it gets says nothing about the
+/// run the key already started: that run goes on once the key loads, and it is billed. So the
+/// refusal must not become the key's answer, and a later repeat must get the run's.
+#[tokio::test]
+async fn llm_complete_repeated_before_the_key_loads_still_gets_its_runs_answer() {
+    if !run_catalog_drift_child(
+"llm_complete_repeated_before_the_key_loads_still_gets_its_runs_answer",
+) {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("llm-complete-key");
+    let release = Arc::new(tokio::sync::Notify::new());
+    let http = tier_http_fixture(vec![None, None], false, Some(release.clone())).await;
+    let sent = || http.requests.lock().unwrap().len();
+    let basal = broca_protocol::BindPrincipal::Reserved {
+        module_id: "basal".into(),
+    };
+    let call = |complete: &Arc<broca_module_serve::llm_tools::complete::Complete>| {
+        let (complete, basal) = (complete.clone(), basal.clone());
+        async move {
+            let (scope, arguments) = (completion_scope(&basal), completion_arguments());
+            complete
+                .answer(Some(&basal), &scope, &arguments, Some("k1"), &AnyProvider, None)
+                .await
+        }
+    };
+
+    let first = TierServeRig::start(&root, &http.url).await;
+    let complete = completion_on(&root, &first.registry);
+    let cut = tokio::spawn(call(&complete));
+    broca_test_support::wait_until("the completion's model call", || {
+        std::future::ready((sent() == 1).then_some(()).ok_or_else(|| "not sent".to_owned()))
+    })
+    .await;
+    // The process stops: the call's caller is cut off, and the run pauses for the restart.
+    cut.abort();
+    let _ = cut.await;
+    drop(complete);
+    first.close().await;
+    release.notify_one();
+
+    let second = AwaitingKey::start(&root, &http.url).await;
+    let complete = completion_on(&root, &second.registry);
+    let early = call(&complete).await.expect_err("the key hasn't loaded");
+    second.load_key().await;
+    broca_test_support::wait_until("the resumed run's model call", || {
+        std::future::ready((sent() == 2).then_some(()).ok_or_else(|| "not sent".to_owned()))
+    })
+    .await;
+
+    let answer = call(&complete).await.unwrap_or_else(|body| {
+        panic!(
+            "the run answered and was billed, but its key answers {}",
+            String::from_utf8_lossy(&body)
+        )
+    });
+    let answer: serde_json::Value = serde_json::from_str(answer.get()).unwrap();
+    assert_eq!(answer["text"], "done");
+    let early: serde_json::Value = serde_json::from_slice(&early).unwrap();
+    assert!(
+        early["detail"].get("no_spend").is_none(),
+        "a run the key already started may have been billed: {early}"
+    );
+    assert_eq!(sent(), 2, "the cut request and its one resend");
+    drop(complete);
+    second.close().await;
+    broca_test_support::remove_rig_dir(root);
+}
+
+/// A person approved a held completion, and broca restarted before it ran. The start dispatches
+/// every approved call at once, before the vault has handed out the deployment key, so its first
+/// attempt can't open a session. The approval stands: the call runs once the key is there.
+#[tokio::test]
+async fn llm_complete_approved_before_a_restart_runs_once_the_key_loads() {
+    use broca_module_serve::llm_tools::{complete::held_batch_id, held::HeldCalls, LlmTools};
+    use broca_module_serve::system_one::{SystemOne, LLM_CLASSIFY_STORE_ROLE};
+    use broca_store::grants::{
+        Card, CardAnswer, CardState, Decision, GrantsStore, HeldState, HoldRequest, ScopeIdentity,
+    };
+    if !run_catalog_drift_child(
+"llm_complete_approved_before_a_restart_runs_once_the_key_loads",
+) {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("llm-complete-approved");
+    let http = tier_http_fixture(vec![None], false, None).await;
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(
+        i64::try_from(broca_core::clock::epoch_millis().unwrap()).unwrap(),
+    ));
+    let now = || clock.load(std::sync::atomic::Ordering::SeqCst);
+
+    // What the stopped broca left: the held call, approved and not yet run.
+    let grants = Arc::new(GrantsStore::open(root.join("grants.db")).unwrap());
+    let scope = ScopeIdentity {
+        owner: "reserved:owner".into(),
+        scope_ref: "run-scope".into(),
+        scope_epoch: 1,
+    };
+    let batch_id = held_batch_id("approved-key");
+    let card = Card {
+        project_id: None,
+        dedup_key: "card-key".into(),
+        scope: scope.clone(),
+        agent_id: "agent".into(),
+        provider: "openai".into(),
+        content: "{}".into(),
+        card_id: None,
+        state: CardState::Filing,
+    };
+    grants
+        .hold_with_card(
+            HoldRequest {
+                batch_id: batch_id.clone(),
+                project_id: None,
+                scope: scope.clone(),
+                batch_scope: broca_store::system_one::BatchScope::Run {
+                    agent_id: "agent".into(),
+                    run_id: "run".into(),
+                },
+                principal: "reserved:owner".into(),
+                call_key: "k1".into(),
+                agent_id: "agent".into(),
+                provider: "openai".into(),
+                model: "openai/test-ultrafast".into(),
+                request: completion_arguments().get().to_owned(),
+                args_digest: "digest".into(),
+                frozen_row: serde_json::json!({
+                    "model": {"provider": "openai", "model": "test-ultrafast"},
+                    "decision_id": "decision-1", "basis": "metered",
+                    "input_rate": 3_000_000_000_u64, "output_rate": 15_000_000_000_u64,
+                })
+                .to_string(),
+                dedup_key: "card-key".into(),
+                admitted_at_ms: now(),
+            },
+            Some(&card),
+        )
+        .unwrap();
+    grants
+        .apply_answer(
+            &scope,
+            CardAnswer {
+                dedup_key: "card-key".into(),
+                card_id: "card-1".into(),
+                decision: Decision::Allow24h,
+                run_live: true,
+            },
+            now(),
+        )
+        .unwrap();
+    assert!(grants.authorize(&batch_id, "card-1", 0, now()).unwrap());
+
+    let restarted = AwaitingKey::start(&root, &http.url).await;
+    struct NoRows;
+    impl broca_module_serve::system_one::BatchCatalog for NoRows {
+        fn row(&self, _: &str) -> Option<broca_catalog::ModelBatchRow> {
+            None
+        }
+    }
+    let tool_clock = clock.clone();
+    let system = SystemOne::new(
+        Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap()),
+        "classify-owner",
+        Arc::new(NoRows),
+        Vec::new(),
+        Default::default(),
+        Arc::default(),
+    )
+    .with_store_role(LLM_CLASSIFY_STORE_ROLE)
+    .with_clock(Arc::new(move || {
+        tool_clock.load(std::sync::atomic::Ordering::SeqCst)
+    }));
+    let held = Arc::new(HeldCalls::new(grants.clone(), "restarted".into()));
+    let tools = Arc::new(
+        LlmTools::new(
+            Arc::new(system),
+            Default::default(),
+            Arc::new(broca_module_serve::llm_tools::NoPrivateContent),
+        )
+        .with_held(held.clone())
+        .with_complete(completion_on(&root, &restarted.registry)),
+    );
+    let row = || grants.lookup(&batch_id, now()).unwrap().unwrap();
+    tools.recover_authorized().unwrap();
+    // The attempt claims the call's completion record and lets go of it when it ends.
+    let records =
+        broca_store::system_one::SystemOneStore::open(root.join("system-one.db")).unwrap();
+    broca_test_support::wait_until("the first attempt to end", || async {
+        records
+            .lookup(broca_module_serve::llm_tools::complete::STORE_ROLE, "approved-key")
+            .unwrap()
+            .is_some_and(|record| !record.running)
+            .then_some(())
+            .ok_or_else(|| "the attempt is still running".to_owned())
+    })
+    .await;
+    restarted.load_key().await;
+    broca_test_support::wait_until("the approved call to settle", || async {
+        // The held-call timer, with its next retry due.
+        clock.fetch_add(
+            broca_module_serve::llm_tools::held::RETRY_FIRST_MS,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        held.expire_due(now()).unwrap();
+        (row().state == HeldState::Final)
+            .then_some(())
+            .ok_or_else(|| "still approved".to_owned())
+    })
+    .await;
+    let settled = row().final_result.unwrap();
+    assert!(!settled.is_error, "the approved call never ran: {}", settled.body);
+    let answer: serde_json::Value = serde_json::from_str(&settled.body).unwrap();
+    assert_eq!(answer["text"], "done");
+    assert_eq!(http.requests.lock().unwrap().len(), 1);
+    // Windows removes no folder with an open database in it, and this is the last holder of one.
+    drop((tools, held, records, grants));
+    restarted.close().await;
+    broca_test_support::remove_rig_dir(root);
 }
 
 /// A completion's run asks routing for its account with the select's decision, so the account it
@@ -466,5 +752,5 @@ async fn llm_complete_asks_routing_for_the_account_its_decision_priced() {
     router.abort();
     let _ = router.await;
     drop(daemon);
-    std::fs::remove_dir_all(root).unwrap();
+    broca_test_support::remove_rig_dir(root);
 }

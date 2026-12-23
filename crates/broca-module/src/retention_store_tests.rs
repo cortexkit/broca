@@ -146,10 +146,7 @@ impl Rig {
     /// actor discard it as soon as the last sender is dropped.
     async fn open_for_retained_send(&self, key: &BindIdentity) {
         self.registry
-            .handle()
-            .mark_store_eligible(key, StoreCreation::Send);
-        self.registry
-            .actor_for_mode(key, Some(SECONDS), None, false)
+            .actor_for_mode(key, Some(SECONDS), None, false, Some(StoreCreation::Send))
             .await
             .unwrap();
         assert!(self.registry.open_sessions().contains(key));
@@ -2042,6 +2039,8 @@ async fn a_deletion_withdraws_the_calls_a_provider_still_holds_first() {
     let outcome = |id: &str, outcome: CallOutcome| {
         Record::ToolOutcome(ToolOutcome {
             yielded_by: None,
+            display_fact: None,
+            activity_watermark_ms: None,
             unsent_intent_key: None,
             run_id: "r1".into(),
             batch_id: "b".into(),

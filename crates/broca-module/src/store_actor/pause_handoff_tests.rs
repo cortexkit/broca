@@ -92,6 +92,11 @@ impl Fixture {
         release
     }
 
+    async fn next_request(&mut self) -> broca_session_loop::shared::Request {
+        let active = self.actor.run.as_mut().unwrap();
+        active.link.next().await.unwrap()
+    }
+
     async fn request_end(&mut self, stop: Option<RunCancelAt>) {
         if let Some(at) = stop {
             assert_eq!(
@@ -292,4 +297,92 @@ async fn pause_handoff_idle_held_interrupt_is_still_refused() {
     );
     assert!(f.actor.session.operations().queue.is_empty());
     assert_eq!(f.actor.unfinished_run().unwrap().cancel, None);
+}
+
+/// The run decides to pause on a held call, and before its pause is written the actor accepts an
+/// interrupt. The caller hears `pending`, as for any running run, so the run must end for it
+/// rather than keep it waiting for the provider's late result.
+#[tokio::test]
+async fn pause_handoff_interrupt_accepted_before_the_held_pause_is_written() {
+    let mut f = Fixture::new("handoff-before-held-pause", Lane::ToolHeld, vec![]).await;
+    let _admission = f.begin(RUN, Delivery::Queue).await;
+    let recorded_hold = |f: &Fixture| {
+        let batch = f.actor.unfinished_run()?.open_batch.as_ref()?;
+        batch.held_reply(0).cloned()
+    };
+    // Once the hold is recorded, only that call is left, so the run's next request asks to write
+    // its pause. The actor takes the caller's interrupt first.
+    let pausing = loop {
+        let active = f.actor.run.as_mut().unwrap();
+        let request = active.link.next().await.unwrap();
+        if recorded_hold(&f).is_some() {
+            break request;
+        }
+        f.actor.serve_request(request).await;
+    };
+    assert_eq!(f.actor.unfinished_run().unwrap().paused, None);
+    f.request_end(None).await;
+    f.actor.serve_request(pausing).await;
+    f.actor.run_to_end().await;
+    f.assert_cancelled_once().await;
+    assert!(f.actor.session.operations().queue.is_empty());
+    assert_eq!(
+        f.actor.session.operations().run.as_ref().unwrap().run_id,
+        "replacement"
+    );
+}
+
+/// The same moment for every pause and every way to end a run: the run has asked for its pause
+/// to be written, and the actor takes the caller's stop or interrupt first. A pause can follow
+/// any number of the run's requests, so a first run counts them and a second, alike, is stopped
+/// before the last. The spending limit is met by a run already going: one met at admission is
+/// written with the run's start, before which there is no run to end.
+#[tokio::test]
+async fn pause_handoff_end_accepted_before_the_pause_is_written() {
+    for reason in PAUSES {
+        for stop in [
+            Some(RunCancelAt::Now),
+            Some(RunCancelAt::StepBoundary),
+            None,
+        ] {
+            let name = format!("handoff-before-{reason:?}-{stop:?}");
+            let lane = match reason {
+                PauseReason::SpendLimit => Lane::Continuation,
+                reason => lane(reason),
+            };
+            // One budget answer for each model call that could ask for one, the replacement's
+            // included.
+            let replies = || {
+                let answer = || {
+                    BudgetReply::answer(Verdict::allow_with_hold("example-hold", RESET + 600_000))
+                };
+                std::iter::repeat_with(answer).take(4).collect()
+            };
+            let mut counted = Fixture::new(&format!("{name}-counted"), lane, replies()).await;
+            let _admission = counted.begin(RUN, Delivery::Queue).await;
+            let mut before_pause = 0;
+            loop {
+                let request = counted.next_request().await;
+                counted.actor.serve_request(request).await;
+                if counted.actor.unfinished_run().and_then(|run| run.paused) == Some(reason) {
+                    break;
+                }
+                before_pause += 1;
+            }
+
+            let mut f = Fixture::new(&name, lane, replies()).await;
+            let _admission = f.begin(RUN, Delivery::Queue).await;
+            for _ in 0..before_pause {
+                let request = f.next_request().await;
+                f.actor.serve_request(request).await;
+            }
+            let pausing = f.next_request().await;
+            assert_eq!(f.actor.unfinished_run().unwrap().paused, None, "{name}");
+            f.request_end(stop).await;
+            f.actor.serve_request(pausing).await;
+            f.actor.run_to_end().await;
+            f.assert_cancelled_once().await;
+            assert!(f.actor.session.operations().queue.is_empty(), "{name}");
+        }
+    }
 }

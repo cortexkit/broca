@@ -3,17 +3,24 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import sys
+import time
 import tomllib
+import urllib.error
+import urllib.request
 import zipfile
 
 
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+FORMAT_NAME = re.compile(r"[a-z0-9._-]{1,64}")
+NOTICES = "THIRD-PARTY-NOTICES.md"
+# Each release ZIP and the one executable it ships beside its third-party notices.
 ARCHIVES = {
-    f"{binary}-{platform}.zip"
+    f"{binary}-{platform}.zip": binary + (".exe" if platform.startswith("windows-") else "")
     for binary in ("ck-broca", "broca-session")
     for platform in ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 }
@@ -21,7 +28,7 @@ ARCHIVES = {
 # can show the page that matches the installed version.
 MODULE_PAGE_SOURCE = Path("docs/module/broca.md")
 MODULE_PAGE = "module-broca.md"
-CHECKSUMMED = ARCHIVES | {MODULE_PAGE}
+CHECKSUMMED = {*ARCHIVES, MODULE_PAGE}
 ASSETS = CHECKSUMMED | {name + ".sha256" for name in CHECKSUMMED} | {"release-manifest.json"}
 
 
@@ -31,12 +38,30 @@ def version_key(value):
     return tuple(map(int, value.split(".")))
 
 
+def data_format_numbers(manifest):
+    """Check `stores` and `formats`, which `ck upgrade` compares between releases."""
+    for member in ("stores", "formats"):
+        numbers = manifest.get(member)
+        if not isinstance(numbers, dict) or not numbers:
+            raise ValueError(f"release-manifest.json {member} must be a non-empty JSON object")
+        for name, number in numbers.items():
+            if type(number) is not int or number < 1:
+                raise ValueError(f"release-manifest.json {member}: {name!r} must be an integer from 1, "
+                                 f"got {number!r}")
+    for path in manifest["stores"]:
+        # A plain path below the data folder, spelled the same on every platform.
+        if any(part in ("", ".", "..") for part in path.split("/")) or re.search(r'[\\:\x00-\x1f]', path):
+            raise ValueError(f"release-manifest.json stores: {path!r} must be a path relative to the data folder")
+    for name in manifest["formats"]:
+        if not FORMAT_NAME.fullmatch(name):
+            raise ValueError(f"release-manifest.json formats: {name!r} must be 1 to 64 lowercase letters, "
+                             "digits, '.', '_' or '-'")
+        if name in manifest["stores"]:
+            raise ValueError(f"release-manifest.json formats: {name!r} is also in stores")
+
+
 def inputs(version):
     version_key(version)
-    notes = Path(f".cortexkit/release-notes/v{version}.md")
-    body = notes.read_text() if notes.is_file() else ""
-    if not body.strip():
-        raise ValueError(f"missing or empty release notes: {notes}")
     manifest = json.loads(Path("release-manifest.json").read_text())
     if not isinstance(manifest, dict):
         raise ValueError("release-manifest.json must be a JSON object")
@@ -49,6 +74,7 @@ def inputs(version):
     if (not isinstance(windows, dict) or set(windows) != {"status", "native_suite_passed"}
             or windows["status"] != "complete" or windows["native_suite_passed"] is not True):
         raise ValueError('release-manifest.json must set windows to {"status": "complete", "native_suite_passed": true}')
+    data_format_numbers(manifest)
     page = MODULE_PAGE_SOURCE.read_text() if MODULE_PAGE_SOURCE.is_file() else ""
     if not page.strip():
         raise ValueError(f"missing or empty module page: {MODULE_PAGE_SOURCE}")
@@ -65,11 +91,31 @@ def workspace_version(version):
         raise ValueError(f"broca-module-serve version is {resolved}, not {version}")
 
 
-def release_available(version, pages):
-    proposed = version_key(version)
+def release_pages(pages):
     if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
         raise ValueError("cannot read the GitHub release list")
-    for page in pages:
+    return pages
+
+
+def has_public_release(pages):
+    """Drafts and prereleases don't count as public releases."""
+    return any(not release.get("draft") and not release.get("prerelease", False)
+               for page in release_pages(pages) for release in page)
+
+
+def first_version(version, pages):
+    """The `first-version` input that gives this version no `What's new` only on the first public release.
+
+    The shared release-text step omits `What's new` only when `version == first-version`;
+    once a public release exists, an empty `first-version` makes it require the notes file.
+    """
+    version_key(version)
+    return version if not has_public_release(pages) else ""
+
+
+def release_available(version, pages):
+    proposed = version_key(version)
+    for page in release_pages(pages):
         for release in page:
             tag = release["tag_name"]
             if tag == "v" + version:
@@ -78,6 +124,23 @@ def release_available(version, pages):
             if not release["draft"] and tag.startswith("v") and VERSION.fullmatch(tag[1:]):
                 if proposed <= version_key(tag[1:]):
                     raise ValueError(f"v{version} must be newer than published release {tag}")
+
+
+def check_notes(version, pages):
+    """`What's new` lines come from .cortexkit/release-notes, only once a public release exists.
+
+    Drafts and prereleases are not public releases. The first public release has no
+    `What's new` section, so its notes file must not exist at all.
+    """
+    published = has_public_release(pages)
+    notes = Path(f".cortexkit/release-notes/v{version}.md")
+    if published:
+        body = notes.read_text(encoding="utf-8") if notes.is_file() else ""
+        if not body.strip():
+            raise ValueError(f"missing or empty release notes: {notes} "
+                             "(required for What's new once a public release exists)")
+    elif notes.exists():
+        raise ValueError(f"{notes} must not exist for the first public release (it holds only What's new lines)")
 
 
 def digest(path):
@@ -92,6 +155,81 @@ def check_sidecar(asset):
         raise ValueError(f"{sidecar.name} must name exactly {asset.name}")
     if digest(asset) != match[1].lower():
         raise ValueError(f"{asset.name} checksum mismatch")
+
+
+def check_archive(archive):
+    """Require a ZIP holding only its program's executable and notices, both at the root."""
+    if archive.name not in ARCHIVES:
+        raise ValueError(f"not a release archive: {archive.name}")
+    expected = sorted([ARCHIVES[archive.name], NOTICES])
+    with zipfile.ZipFile(archive) as bundle:
+        entries = bundle.infolist()
+    names = sorted(entry.filename for entry in entries)
+    if names != expected:
+        raise ValueError(f"{archive.name} must contain exactly {expected}, found {names}")
+    if empty := sorted(entry.filename for entry in entries if not entry.file_size):
+        raise ValueError(f"{archive.name} has empty files: {empty}")
+
+
+def folder_names():
+    """The build machine's folders as a program could name them, on any of the five platforms."""
+    home = Path.home()
+    cargo_home = os.environ.get("CARGO_HOME") or str(home / ".cargo")
+    # aws-lc's C code on Windows uses the short forms of `runneradmin` and `.cargo`.
+    return list(dict.fromkeys([str(Path.cwd()), cargo_home, str(home), "RUNNER~1", "CARGO~1"]))
+
+
+def check_paths(archives):
+    """Refuse a program that names a folder of this machine, which must be the one that built it."""
+
+    def flat(text):
+        # Windows ignores case and its compilers write either separator.
+        return text.lower().replace(b"\\", b"/")
+
+    found = []
+    for archive in map(Path, archives):
+        if archive.name not in ARCHIVES:
+            raise ValueError(f"not a release archive: {archive.name}")
+        program = ARCHIVES[archive.name]
+        with zipfile.ZipFile(archive) as bundle:
+            contents = flat(bundle.read(program))
+        for name in folder_names():
+            if count := contents.count(flat(name.encode())):
+                found.append(f"{program} in {archive.name} contains {name} {count} times")
+    if found:
+        raise ValueError("a program names folders of the build machine:\n  " + "\n  ".join(found))
+
+
+def check_draft_text(tag, title_path, text_path, release):
+    """Refuse to publish a draft whose title or text changed since `release-text` wrote it."""
+    if release.get("tag_name") != tag or release.get("draft") is not True:
+        raise ValueError(f"expected the draft for {tag}")
+    # GitHub's REST release names the title `name` (not `title`) and may change line
+    # endings or trim whitespace around the stored body.
+    title = Path(title_path).read_text(encoding="utf-8").strip()
+    body = Path(text_path).read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n").strip()
+    name = (release.get("name") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    draft_body = (release.get("body") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if name != title or draft_body != body:
+        raise ValueError("draft title or text differs from release-text; leaving draft unpublished")
+
+
+def check_docs(address):
+    """Refuse a release whose text would carry a dead link."""
+    request = urllib.request.Request(address, headers={"User-Agent": "cortexkit-release"})
+    for attempt in range(3):
+        if attempt:
+            time.sleep(5)
+        try:
+            with urllib.request.urlopen(request, timeout=20) as answer:
+                status = answer.status
+        except urllib.error.HTTPError as error:
+            status = error.code
+        except OSError as error:
+            status = error
+        if status == 200:
+            return
+    raise ValueError(f"the docs page {address} answers {status}, not 200")
 
 
 def module_page(source, directory):
@@ -131,6 +269,8 @@ def check_assets(directory):
     assert_names([entry.name for entry in directory.iterdir() if entry.is_file()])
     for name in sorted(CHECKSUMMED):
         check_sidecar(directory / name)
+    for name in sorted(ARCHIVES):
+        check_archive(directory / name)
 
 
 def inventory(tag, release):
@@ -151,11 +291,25 @@ def main():
     elif command == "inputs":
         inputs(args[0])
     elif command == "available":
-        release_available(args[0], json.load(sys.stdin))
+        pages = json.load(sys.stdin)
+        release_available(args[0], pages)
+        check_notes(args[0], pages)
+    elif command == "first-version":
+        print(first_version(args[0], json.load(sys.stdin)))
+    elif command == "draft-text":
+        check_draft_text(args[0], args[1], args[2], json.load(sys.stdin))
+    elif command == "check-docs":
+        check_docs(args[0])
     elif command == "unpack-core":
         unpack_core(*args)
     elif command == "module-page":
         module_page(*args)
+    elif command == "check-archive":
+        check_archive(Path(args[0]))
+    elif command == "check-paths":
+        if not args:
+            raise ValueError("check-paths needs at least one archive")
+        check_paths(args)
     elif command == "check-assets":
         check_assets(Path(args[0]))
     elif command == "inventory":

@@ -2209,6 +2209,14 @@ async fn catalog_and_every_declared_tool_operation_answer_on_real_daemon() {
     )
     .unwrap();
     assert_eq!(describe["majors"][0]["version"], "tool-provider/v1");
+    assert_eq!(
+        describe["capabilities"],
+        json!([
+            "tool-catalog-direct/v1",
+            "tool-catalog-tools-omit/v1",
+            "tool-catalog-tools/v1"
+        ])
+    );
     let catalog: Value = serde_json::from_slice(
         &route
             .request("tool.catalog", json!({"params":{}}), None)
@@ -2276,12 +2284,26 @@ async fn scope_and_argument_refusals_precede_all_writes() {
     let Some(rig) = Rig::start("refusals", true, Some(42_000_000), 0, false).await else {
         return;
     };
-    let unscoped = rig.open(false, false).await;
-    refused_without_writes(&rig, &unscoped, json!({}), "no-scope", "scope_required").await;
-    for scoped in [false, true] {
-        let basal = rig.open(scoped, true).await;
-        refused_without_writes(&rig, &basal, json!({}), "basal", "flow_scope_required").await;
+    // Without a run or a flow on its scope, a call comes from the model itself.
+    for basal in [false, true] {
+        let direct = rig.open(false, basal).await;
+        let before = artifacts(&rig);
+        let error = direct.call(args(), Some("direct")).await.unwrap_err();
+        assert_eq!(error["code"], "call_mode_unsupported", "{error}");
+        assert_eq!(
+            error["detail"],
+            json!({"tool": "llm_classify", "mode": "classic", "no_spend": true})
+        );
+        assert_eq!(artifacts(&rig), before);
+        assert_eq!(rig.calls(), 0);
+        // The provider's own operations aren't tool calls, so they answer in every mode.
+        direct
+            .request("tool.catalog", json!({"params": {}}), None)
+            .await
+            .unwrap();
     }
+    let basal = rig.open(true, true).await;
+    refused_without_writes(&rig, &basal, json!({}), "basal", "flow_scope_required").await;
     let route = rig.open(true, false).await;
     for (field, value) in [("extra", json!(1)), ("max_cost_usd", json!(-1))] {
         let mut arguments = args();
@@ -2567,6 +2589,83 @@ async fn memory_catalog_digest_covers_composition_and_refusals_name_catalog_fiel
         .unwrap();
         assert_eq!(failure["code"], "invalid_request");
         assert_eq!(failure["detail"]["field"], field);
+    }
+}
+
+#[tokio::test]
+async fn a_catalog_request_can_name_its_tools_and_keep_them_from_the_model() {
+    let tools = direct_tools(
+        Arc::new(std::sync::atomic::AtomicI64::new(1000)),
+        Arc::new(CountedProvider::default()),
+        Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap()),
+        Arc::new(broca_store::SqliteStore::open_in_memory().unwrap()),
+    );
+    let ask = |params: Value, digest_only: bool| {
+        let tools = tools.clone();
+        async move {
+            let body = json!({"name": "tool.catalog", "arguments": {"params": params, "digest_only": digest_only}});
+            tools
+                .answer(
+                    body.to_string().as_bytes(),
+                    None,
+                    &broca_protocol::SendScope::default(),
+                )
+                .await
+                .map(|answer| serde_json::from_str::<Value>(answer.get()).unwrap())
+                .map_err(|error| serde_json::from_slice::<Value>(&error).unwrap())
+        }
+    };
+    let full = ask(json!({}), false).await.unwrap();
+    let offered: Vec<&str> = full["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(offered, ["llm_classify"]);
+    assert!(full.get("omitted").is_none());
+
+    // Naming every tool is the full answer.
+    let named = ask(json!({"tools": ["llm_classify"]}), false)
+        .await
+        .unwrap();
+    assert_eq!(named, full);
+
+    // A tool only programs may call isn't in the answer, which the model gets whole.
+    let programs_only =
+        json!({"tools": ["llm_classify", "llm_gone"], "tools_missing": "omit", "direct": []});
+    let narrowed = ask(programs_only.clone(), false).await.unwrap();
+    assert_eq!(narrowed["tools"], json!([]));
+    assert_eq!(narrowed["omitted"], json!(["llm_gone"]));
+    assert_eq!(narrowed["generation"], full["generation"]);
+    assert_ne!(narrowed["catalog_digest"], full["catalog_digest"]);
+    assert_eq!(
+        ask(programs_only, true).await.unwrap(),
+        json!({"generation": narrowed["generation"], "catalog_digest": narrowed["catalog_digest"]})
+    );
+    // What was left out doesn't change what is served.
+    let kept = json!({"tools": ["llm_gone", "llm_classify"], "tools_missing": "omit"});
+    let kept = ask(kept, false).await.unwrap();
+    assert_eq!(kept["tools"], full["tools"]);
+    assert_eq!(kept["catalog_digest"], full["catalog_digest"]);
+
+    for (params, field) in [
+        (json!({"tools": ["llm_gone"]}), "params.tools[0]"),
+        (json!({"tools": []}), "params.tools"),
+        (json!({"direct": []}), "params.direct"),
+        (
+            json!({"tools": ["llm_classify"], "direct": ["llm_gone"]}),
+            "params.direct[0]",
+        ),
+        (json!({"tools_missing": "omit"}), "params.tools_missing"),
+        (
+            json!({"tools": ["llm_classify"], "model": {}}),
+            "params.model",
+        ),
+    ] {
+        let error = ask(params, false).await.unwrap_err();
+        assert_eq!(error["code"], "invalid_request", "{error}");
+        assert_eq!(error["detail"]["field"], field, "{error}");
     }
 }
 

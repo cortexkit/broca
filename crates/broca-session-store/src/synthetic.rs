@@ -32,6 +32,9 @@ use crate::record::{
 };
 use crate::session::{Session, SessionError};
 
+mod long;
+pub use long::{reasoning_id, with_reasoning, write_long, Long};
+
 /// The shape of a synthetic session. [`Shape::production`] gives the measured one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shape {
@@ -122,6 +125,60 @@ pub async fn write<B: SessionBackend>(
     Ok(writer.written)
 }
 
+/// The records of runs one part at a time, for a test that needs a run still going on, or other
+/// records between a run's own. Each method returns the batches to append, in order.
+pub struct Runs(Writer);
+
+impl Runs {
+    /// Runs of texts sized as `shape` says, for a session whose last message is at ordinal
+    /// `placed`.
+    pub fn new(shape: &Shape, placed: u64) -> Self {
+        Self(Writer {
+            text: Text::new(0x5eed),
+            ordinal: placed,
+            written: Written::default(),
+            shape: shape.clone(),
+        })
+    }
+
+    /// Begins the run `run_id`.
+    pub fn start(&mut self, run_id: &str) -> Vec<Vec<Record>> {
+        self.0.opening(run_id, format!("sub-{run_id}"))
+    }
+
+    /// Step `step_id` of the run `run_id`, which makes `calls` calls: the step's own records,
+    /// those that dispatch its calls, and those that answer them.
+    pub fn tool_step(&mut self, run_id: &str, step_id: u64, calls: usize) -> Vec<Vec<Record>> {
+        self.0.tool_step(run_id, step_id, calls)
+    }
+
+    /// A message `text` placed into the run `run_id` for the steer at `receipt_seq`.
+    pub fn steered(&mut self, run_id: &str, text: &str, receipt_seq: Option<u64>) -> Vec<Record> {
+        self.0.ordinal += 1;
+        let text = ContentBlock::Text { text: text.into() };
+        vec![
+            Record::Input(Input {
+                media: Vec::new(),
+                run_id: run_id.to_owned(),
+                placement: Placement::Steer,
+                message: Message::new(Role::User, vec![text]).into(),
+                written_at_ms: Some(self.0.now()),
+                submission_id: None,
+                notice: None,
+                tags_v1: None,
+                receipt_seq,
+                pruned: Vec::new(),
+            }),
+            Record::EntryFacts(self.0.facts(run_id, false).into()),
+        ]
+    }
+
+    /// Ends the run `run_id` with an answer as its step `step_id`.
+    pub fn finish(&mut self, run_id: &str, step_id: u64) -> Vec<Vec<Record>> {
+        self.0.closing(run_id.to_owned(), step_id)
+    }
+}
+
 /// Deterministic made-up text: words of a small invented vocabulary, picked by a linear
 /// congruential sequence.
 struct Text {
@@ -182,30 +239,7 @@ impl Writer {
     /// a final answer.
     fn run(&mut self, run: usize, messages: usize) -> Vec<Vec<Record>> {
         let run_id = format!("run-{run:04}");
-        let mut batches = vec![vec![run_start(&run_id)]];
-        let input = Message::new(
-            Role::User,
-            vec![ContentBlock::Text {
-                text: self.text.words(self.shape.input_text_bytes).into(),
-            }],
-        );
-        self.ordinal += 1;
-        batches.push(vec![
-            Record::Input(Input {
-                media: Vec::new(),
-                run_id: run_id.clone(),
-                placement: Placement::RunInput,
-                message: input.into(),
-                written_at_ms: Some(self.now()),
-                submission_id: Some(format!("sub-{run:04}")),
-                notice: None,
-                tags_v1: None,
-                receipt_seq: None,
-                pruned: Vec::new(),
-            }),
-            Record::EntryFacts(self.facts(&run_id, false).into()),
-        ]);
-        self.written.messages += 1;
+        let mut batches = self.opening(&run_id, format!("sub-{run:04}"));
         // Tool steps take two messages each; the input and the answer take the other two.
         let steps = messages.saturating_sub(2).div_ceil(2);
         let calls = (messages * self.shape.calls_per_1000)
@@ -217,7 +251,42 @@ impl Writer {
             let two = doubled > 0 && (step * doubled) / steps != ((step + 1) * doubled) / steps;
             batches.extend(self.tool_step(&run_id, step as u64 + 1, if two { 2 } else { 1 }));
         }
-        batches.extend(self.answer_step(&run_id, steps as u64 + 1));
+        batches.extend(self.closing(run_id, steps as u64 + 1));
+        batches
+    }
+
+    /// The batches that begin a run: its start and its input.
+    fn opening(&mut self, run_id: &str, submission_id: String) -> Vec<Vec<Record>> {
+        let mut batches = vec![vec![run_start(run_id)]];
+        let input = Message::new(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: self.text.words(self.shape.input_text_bytes).into(),
+            }],
+        );
+        self.ordinal += 1;
+        batches.push(vec![
+            Record::Input(Input {
+                media: Vec::new(),
+                run_id: run_id.to_owned(),
+                placement: Placement::RunInput,
+                message: input.into(),
+                written_at_ms: Some(self.now()),
+                submission_id: Some(submission_id),
+                notice: None,
+                tags_v1: None,
+                receipt_seq: None,
+                pruned: Vec::new(),
+            }),
+            Record::EntryFacts(self.facts(run_id, false).into()),
+        ]);
+        self.written.messages += 1;
+        batches
+    }
+
+    /// The batches that end a run: its answer, as step `step_id`, and its end.
+    fn closing(&mut self, run_id: String, step_id: u64) -> Vec<Vec<Record>> {
+        let mut batches = self.answer_step(&run_id, step_id);
         batches.push(vec![Record::RunEnd(RunEnd {
             run_id,
             reason: RunFinishReason::Completed,
@@ -461,6 +530,8 @@ impl Writer {
                 media: Vec::new(),
             }));
             answers.push(Record::ToolOutcome(ToolOutcome {
+                display_fact: None,
+                activity_watermark_ms: None,
                 yielded_by: None,
                 unsent_intent_key: None,
                 run_id: run_id.to_owned(),
@@ -476,6 +547,7 @@ impl Writer {
                 call_key: None,
             }));
             call_facts.push(CallFacts {
+                display_fact: None,
                 tool_call_id: id.clone(),
                 call_key: key,
                 schema_pin: Some(Self::schema_pin(name).into()),

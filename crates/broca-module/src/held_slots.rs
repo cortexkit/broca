@@ -19,6 +19,11 @@
 //! A deposit nobody takes in time is answered as not delivered and stays in place. The entry
 //! is not acknowledged, so the next pull hands it over again, and a later resume still finds
 //! this deposit.
+//!
+//! The run can end between the intake's read of the session and the deposit, or before its batch
+//! takes the deposit. The call then has its terminal, written with the run's end, and no batch
+//! will look in the slot again. The session's actor says so (`settle_ended_calls`), which
+//! empties the slot and lets the delivery go on to the feed's next entry.
 
 use std::{
     collections::HashMap,
@@ -50,7 +55,8 @@ struct Slot {
     result: Option<ToolResult>,
     /// Wakes a waiting batch when a result is deposited.
     arrived: Arc<Notify>,
-    /// Answered once the batch has synced the terminal.
+    /// Answered once the call's terminal is durable: the one the batch wrote from this result, or
+    /// the one the call already had.
     delivered: Vec<oneshot::Sender<()>>,
 }
 
@@ -295,6 +301,36 @@ impl ProviderHeldLifecycle for HeldSlots {
                 let _ = delivered.send(());
             }
         }
+    }
+
+    fn settle_ended_calls(&self, bind: &BindIdentity, waiting: &[&str]) {
+        self.slots
+            .lock()
+            .expect("held slots")
+            .retain(|(session, _), slot| {
+                let key = slot.call_key.as_deref();
+                let ended = session == bind
+                    && slot.result.is_some()
+                    && !key.is_some_and(|key| waiting.contains(&key));
+                if !ended {
+                    return true;
+                }
+                tracing::info!(
+                    target: "late_results",
+                    session_address = broca_core::session_addr(bind),
+                    call_key = key,
+                    "late result dropped from its slot: its call already has a terminal"
+                );
+                slot.result = None;
+                slot.call_key = None;
+                for delivered in slot.delivered.drain(..) {
+                    let _ = delivered.send(());
+                }
+                // Two runs can ask for calls under one `tool_call_id`, and so share a slot. A
+                // batch waiting in it now is woken through it, so the slot stays until that
+                // batch leaves.
+                Arc::strong_count(&slot.arrived) > 1
+            });
     }
 }
 

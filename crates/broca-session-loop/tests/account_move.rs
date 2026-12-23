@@ -170,6 +170,7 @@ fn attempt(ordinal: u32, account: &str, failed: Option<AttemptAccountLimit>) -> 
         credential_refresh: None,
         served_account_ref: Some(account.into()),
         stopped_usage: None,
+        tier_observation: None,
         account_observation: Box::new(AttemptAccountObservation {
             failure_received_at_ms: None,
             ratelimit_headers: Default::default(),
@@ -573,6 +574,10 @@ impl Logging<'_, '_> {
 }
 
 impl Writer for Logging<'_, '_> {
+    fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
+        self.session.record_tool_outcome_watermarks(records)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         self.session.require_cycle_guidance().await
     }
@@ -677,6 +682,13 @@ impl Writer for Logging<'_, '_> {
             self.log.lock().unwrap().push("open-log-read".into());
         }
         self.session.open_log_records().await
+    }
+
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        Writer::run_starts(&*self.session, run_ids).await
     }
 
     async fn run_start(
@@ -798,6 +810,8 @@ struct Case {
     route_decision: Option<&'static str>,
     /// The send is a head's turn.
     head_turn: bool,
+    /// The account a second run of the session is admitted on, once the first has ended.
+    next: Option<&'static str>,
 }
 
 impl Case {
@@ -814,6 +828,7 @@ impl Case {
             output_limits: None,
             context_limit: None,
             compaction: None,
+            next: None,
             route_decision: None,
             head_turn: false,
         }
@@ -991,6 +1006,9 @@ async fn run_case(case: Case) -> Ran {
     };
     let finished = broca_session_loop::run::run(&mut writer, &mut parts, admission, &seams).await;
     drop(seams);
+    if let Some(next) = case.next {
+        run_next(&mut session, &mut parts, next, case.compaction.as_deref()).await;
+    }
     let records = session.open_log_records().await.unwrap();
     let rebuilt = broca_session_loop::billing::run_records(&session, RUN, &bind(), &parts)
         .await
@@ -1009,6 +1027,69 @@ async fn run_case(case: Case) -> Ran {
         segments,
         operations: Operations::clone(&session.operations),
     }
+}
+
+/// Runs a second, answered run of the session on `account`.
+async fn run_next(
+    session: &mut Session<&MemoryBackend>,
+    parts: &mut MemoryParts,
+    account: &'static str,
+    compactor: Option<&Compactor>,
+) {
+    let log: Log = Arc::default();
+    let provider: Box<dyn Provider> = Box::new(Account::new(
+        account,
+        vec![Reply::Answer],
+        &Arc::default(),
+        &log,
+    ));
+    let mut request = request();
+    request.run_id = RunId("next-run".into());
+    request.context_limit = Some(COMPACTED_LIMIT);
+    let selection = routed(account, "decision-next");
+    let control = broca_core::RunControl {
+        cancel: Some(Default::default()),
+        auth_selection: Some(selection.clone()),
+        admitted_context_limit: Some(COMPACTED_LIMIT),
+        manifest: Some(compacted_manifest(&request.tools)),
+        new_log_compaction_plan_version: Some(cortexkit_compaction_view::PLAN_VERSION),
+        ..Default::default()
+    };
+    let now = || NOW;
+    let operations = Writer::operations(session);
+    let admission = broca_session_loop::admit::admission(
+        &mut request,
+        &control,
+        &provider,
+        operations,
+        Some(NOW),
+    )
+    .unwrap();
+    // A restart loses what the runner held of the previous run: the account is unknown then.
+    let (run, context) =
+        broca_session_loop::compaction::earlier_context(&*session, &admission, parts, None)
+            .await
+            .unwrap()
+            .expect("the first run sent");
+    assert_eq!(run, RUN);
+    assert_eq!(context.unwrap().account, None);
+    let tools = StubToolPlane::new();
+    let mut seams = seams(
+        &provider,
+        &tools,
+        &now,
+        None,
+        &log,
+        selection,
+        Default::default(),
+        Default::default(),
+    );
+    seams.session_address = Some(broca_core::session_refs::session_addr(&bind()));
+    seams.compaction_plane = compactor.map(|plane| plane as &dyn broca_core::CompactionPlane);
+    let finished = broca_session_loop::run::run(session, parts, admission, &seams)
+        .await
+        .unwrap();
+    assert_eq!(finished.reason, RunFinishReason::Completed);
 }
 
 impl Ran {
@@ -2157,6 +2238,25 @@ async fn a_move_on_a_compacted_session_rides_with_account_change() {
         .records
         .iter()
         .any(|(_, record)| matches!(record, Record::ViewApplied(_))));
+}
+
+/// The next run of a compacted session compares its account with the one the run before it moved
+/// to, not with the one that run started on: staying there is no change, and going back is one.
+#[tokio::test]
+async fn the_next_run_compares_with_the_account_the_moved_run_ended_on() {
+    for (next, expected) in [("B", None), ("A", Some(json!(["account_change"])))] {
+        let compactor = Arc::new(Compactor::default());
+        let mut case = Case::new(
+            vec![("A", vec![Reply::Tool, wall()]), ("B", vec![Reply::Answer])],
+            vec![offer("B")],
+        );
+        case.compaction = Some(Arc::clone(&compactor));
+        case.next = Some(next);
+        run_case(case).await;
+        let rides = compactor.rides.lock().unwrap().clone();
+        let after_the_move = rides.get(1).map(|ride| ride["causes"].clone());
+        assert_eq!(after_the_move, expected, "next run on {next}: {rides:#?}");
+    }
 }
 
 /// On a compacted session whose provider answers the move's ride with a newer view, the re-sent

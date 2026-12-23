@@ -430,7 +430,10 @@ impl Driver {
         )
         .await
         .map_err(|e| unavailable(format!("{e:?}")))?;
-        let busy = store_busy(&view);
+        let busy = match op {
+            Op::Busy | Op::Prepare => self.busy_reason(session, &view).await?,
+            _ => store_busy(&view),
+        };
         // A prepare of a session with pending work is refused before any door traffic.
         if let (Op::Prepare, Some(reason)) = (op, busy) {
             return Err(broca_module::move_files::busy(
@@ -557,6 +560,22 @@ impl Driver {
         }))
     }
 
+    /// Why the session can't move now: the work its own state shows, or a call that runs on at
+    /// its provider and whose result only this computer can write into the session.
+    async fn busy_reason<B: broca_session_store::backend::SessionBackend>(
+        &self,
+        session: &BindIdentity,
+        view: &Session<B>,
+    ) -> Result<Option<&'static str>, ErrorBody> {
+        if let Some(reason) = store_busy(view) {
+            return Ok(Some(reason));
+        }
+        broca_module::late_results_puller::owes_result(&self.registry, session, view)
+            .await
+            .map(|owed| owed.then_some("background_job"))
+            .map_err(|error| unavailable(format!("{error:?}")))
+    }
+
     /// The plan a `busy` probe needs for a stored session that lives here, unfrozen: its state
     /// read from a view of the session's open window and its format from the head. A probe never
     /// builds an export, so it costs what reading the session's window costs, whatever the
@@ -584,7 +603,7 @@ impl Driver {
             .ok_or_else(|| unavailable("store head missing"))?;
         let (head, _) = broca_session_store::head::open(&stored, deployment)
             .map_err(|e| unavailable(format!("{e:?}")))?;
-        let busy = store_busy(&view);
+        let busy = self.busy_reason(session, &view).await?;
         Ok(PlannedSession {
             store_prefix: None,
             reference: reference.into(),

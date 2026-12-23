@@ -32,7 +32,29 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         true
     }
 
+    /// Answers the late results deposited for calls of this session that no longer wait for
+    /// one, because their run was stopped or replaced: nothing else would empty their slots,
+    /// and the feed that delivered them would wait for a run that has ended. A call's terminal
+    /// and its run's end are always written durably, so what the session holds in memory is
+    /// enough, unless a write failed: then the end may be in memory only, and the next open
+    /// decides.
+    pub(super) fn settle_ended_calls(&self) {
+        if self.session.poisoned() {
+            return;
+        }
+        if let Some(lifecycle) = self.executor.provider_held_lifecycle() {
+            let waiting: Vec<&str> = self
+                .unfinished_run()
+                .into_iter()
+                .flat_map(held_release::open_holds)
+                .map(|held| held.call_key.as_str())
+                .collect();
+            lifecycle.settle_ended_calls(&self.key, &waiting);
+        }
+    }
+
     pub(super) async fn resume_held(&mut self) -> Result<(), String> {
+        self.settle_ended_calls();
         if self.is_accepting_drain() && self.run.is_none() {
             return Ok(());
         }

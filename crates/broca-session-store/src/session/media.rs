@@ -15,11 +15,13 @@ use std::collections::{BTreeMap, HashMap};
 use broca_protocol::content::{MediaRef, ToolOutput, ToolOutputPart, ToolResult};
 use sha2::{Digest as _, Sha256};
 
-use super::{AttemptPosition, Session, SessionError};
+use super::cut_tail::CutTail;
+use super::input_reports::OpenReports;
+use super::{AttemptPosition, SavedIndex, Session, SessionError};
 use crate::backend::SessionBackend;
 use crate::codec::hex;
 use crate::head::Head;
-use crate::record::{ChangeKind, InputMedia, MediaObject, Record, SendMedia, Stream};
+use crate::record::{ChangeKind, InputMedia, MediaObject, Record, SendMedia};
 
 /// Attempt evidence from records at or after the open log's checkpoint.
 #[derive(Debug, Default)]
@@ -70,6 +72,10 @@ pub(crate) struct OpenLogIndex {
     pub facts: BTreeMap<u64, u64>,
     /// The object each media digest the open log names is stored as.
     pub media: BTreeMap<String, MediaObject>,
+    /// The attempts whose provider reported changing the request's input (see `input_reports`).
+    pub(super) reports: OpenReports,
+    /// What a starting run reads its signed floor from (see `cut_tail`).
+    pub(super) cuts: CutTail,
     /// The checkpoint's activity advanced by the open log's fresh records
     /// ([`Record::activity_ms`]), which `session.head` serves as the session's last update.
     pub newest_activity_ms: Option<u64>,
@@ -91,16 +97,9 @@ impl OpenLogIndex {
     /// Takes in one record of the open log.
     pub fn note(&mut self, seq: u64, record: &Record) {
         self.attempts.note(seq, record);
+        self.cuts.note(seq, record);
         if seq >= self.activity_from_seq {
-            if let Record::Moved(moved) = record {
-                // The move freezes the served activity time, so times in records converted from
-                // the old log format must not outrank it. Only records after this boundary can
-                // advance the session's activity again.
-                self.newest_activity_ms = Some(moved.source_activity_ms);
-            } else if let Some(at) = record.activity_ms() {
-                self.newest_activity_ms =
-                    Some(self.newest_activity_ms.map_or(at, |newest| newest.max(at)));
-            }
+            self.newest_activity_ms = real_activity_after(self.newest_activity_ms, record);
         }
         match record {
             Record::EntryFacts(facts) => {
@@ -109,12 +108,22 @@ impl OpenLogIndex {
                     self.facts.entry(announced).or_insert(facts.ordinal);
                 }
             }
+            Record::Attempt(attempt) => self.reports.note(seq, attempt),
             _ => {
                 for (sha256, object) in record_objects(record) {
                     self.media.entry(sha256).or_insert(object);
                 }
             }
         }
+    }
+}
+
+pub(super) fn real_activity_after(previous: Option<u64>, record: &Record) -> Option<u64> {
+    if let Record::Moved(moved) = record {
+        // A move freezes activity. Records converted from the source log must not outrank it.
+        Some(moved.source_activity_ms)
+    } else {
+        previous.max(record.activity_ms())
     }
 }
 
@@ -330,6 +339,15 @@ impl NamedMediaIndex {
 /// first reference within a record when several have the same digest and storage status.
 fn prefer(seq: u64, stored: Option<StoredAt>, old: &(u64, NamedMedium)) -> bool {
     (stored.is_none(), seq) < (old.1.stored.is_none(), old.0)
+}
+
+/// Whether `record` can take earlier records out of the session's history. A recovery can remove
+/// ledger media without advancing the history version, so the version alone doesn't tell.
+fn cuts_history(record: &Record) -> bool {
+    matches!(
+        record,
+        Record::RecoveryCut(_) | Record::TranscriptReverted(_)
+    )
 }
 
 /// The media parts of a tool result, with their positions in its parts.
@@ -835,6 +853,77 @@ impl<B: SessionBackend> Session<B> {
         Ok(index)
     }
 
+    /// The open log's records, when they are all kept in memory and none of them cuts the
+    /// history. After a cut, what an earlier record or an index saved before it names may no
+    /// longer be part of the session, and only a scan of every record decides.
+    fn kept_without_cut(&self) -> Option<&[(u64, Record)]> {
+        self.kept
+            .whole()
+            .filter(|records| !records.iter().any(|(_, record)| cuts_history(record)))
+    }
+
+    /// The medium with digest `sha256` as the first record of the open log that stored its bytes
+    /// names it, from the records kept in memory: never touches storage, so a session answering
+    /// from memory only may ask it too. `None` says only that this can't answer, never that the
+    /// session has no such medium: sealed history may name the digest, the log may cut the
+    /// history, or its records may not all be kept (a view keeps all of them, a writer only its
+    /// latest run's). A sealed record can name the same bytes with another reference, which
+    /// [`Self::named_media`] then prefers; both name the same bytes.
+    pub fn open_log_medium(&self, sha256: &str) -> Option<NamedMedium> {
+        let mut found = None;
+        for (_, record) in self.kept_without_cut()? {
+            visit_named_in(record, Some(sha256), |reference, stored| {
+                if found.is_none() && stored.is_some() {
+                    found = Some(NamedMedium {
+                        reference: reference.clone(),
+                        stored,
+                    });
+                }
+            });
+            if found.is_some() {
+                break;
+            }
+        }
+        found
+    }
+
+    /// Whether [`Self::saved_named_media`] has an index to read: the open log's checkpoint names
+    /// one, and nothing in the open log cuts the history the index describes. Touches no storage.
+    /// A caller that keeps the index must ask this again before each use of it.
+    pub fn has_saved_named_media(&self) -> bool {
+        self.media.named_object().is_some() && self.kept_without_cut().is_some()
+    }
+
+    /// The media the saved media index says are stored, by digest, without reading any record.
+    /// The index covers the records through the open log's checkpoint. `None` when there is no
+    /// whole index of a version this build reads, or when the open log cuts the history it
+    /// describes. A digest the index holds no capture of, or no object for, is left out, so a
+    /// digest missing here may still be named by a record.
+    pub async fn saved_named_media(&self) -> Result<Option<NamedMediaIndex>, SessionError> {
+        if !self.has_saved_named_media() {
+            return Ok(None);
+        }
+        let SavedIndex::Saved(saved) = self.read_media_index().await? else {
+            return Ok(None);
+        };
+        let mut objects = HashMap::with_capacity(saved.objects.len());
+        for stored in saved.objects {
+            objects.entry(stored.sha256).or_insert(stored.object);
+        }
+        let mut index = NamedMediaIndex::default();
+        // Captures are in record order, so the first of a digest is its earliest.
+        for capture in saved.captures {
+            let reference = capture.reference;
+            if let Some(object) = objects.get(&reference.sha256) {
+                index.0.entry(reference.sha256.clone()).or_insert_with(|| {
+                    let stored = Some((object.log, object.generation, object.seq));
+                    (capture.id.record, NamedMedium { reference, stored })
+                });
+            }
+        }
+        Ok(Some(index))
+    }
+
     /// The bytes of `medium`, checked against its reference: `Missing` when no record stored
     /// them. Reading them touches storage, so a session answering from memory only refuses.
     pub async fn named_media_bytes(&self, medium: &NamedMedium) -> Result<Vec<u8>, SessionError> {
@@ -902,13 +991,6 @@ impl<B: SessionBackend> Session<B> {
         };
         let start = records.partition_point(|(seq, _)| *seq < first);
         let open = &records[start..];
-        // Recovery can remove ledger media without advancing the history version.
-        let cuts_history = |record: &Record| {
-            matches!(
-                record,
-                Record::RecoveryCut(_) | Record::TranscriptReverted(_)
-            )
-        };
         if open.iter().any(|(_, record)| cuts_history(record)) {
             return Ok(None);
         }
@@ -937,29 +1019,24 @@ impl<B: SessionBackend> Session<B> {
         let mut seqs = Vec::new();
         let mut sealed = false;
         let mut cut = false;
-        self.visit_sealed(
-            scan_from,
-            next - 1,
-            &[Stream::Ledger, Stream::Transcript],
-            |seq, record| {
-                match &record {
-                    Record::ChangeIntent(intent)
-                        if seq == change.intent_seq && intent.change == change.change =>
-                    {
-                        sealed = matches!(
-                            intent.kind,
-                            ChangeKind::Cut | ChangeKind::LedgerSeal | ChangeKind::Cold
-                        );
-                    }
-                    _ => {}
+        self.scan_sealed(scan_from, next - 1, None, |seq, record| {
+            match &record {
+                Record::ChangeIntent(intent)
+                    if seq == change.intent_seq && intent.change == change.change =>
+                {
+                    sealed = matches!(
+                        intent.kind,
+                        ChangeKind::Cut | ChangeKind::LedgerSeal | ChangeKind::Cold
+                    );
                 }
-                cut |= cuts_history(&record);
-                if seq >= first {
-                    seqs.push(seq);
-                    index.note(seq, &record);
-                }
-            },
-        )
+                _ => {}
+            }
+            cut |= cuts_history(&record);
+            if seq >= first {
+                seqs.push(seq);
+                index.note(seq, &record);
+            }
+        })
         .await?;
         if !sealed || cut {
             return Ok(None);
@@ -979,7 +1056,10 @@ impl<B: SessionBackend> Session<B> {
 
 impl crate::held::HeldBytes for OpenLogIndex {
     fn heap_bytes(&self) -> usize {
-        self.facts.heap_bytes() + self.media.heap_bytes()
+        self.facts.heap_bytes()
+            + self.media.heap_bytes()
+            + self.reports.heap_bytes()
+            + self.cuts.heap_bytes()
     }
 }
 

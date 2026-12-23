@@ -49,14 +49,18 @@ check_checkout() {
 sha=$(git rev-parse --verify 'HEAD^{commit}')
 check_checkout
 floor=$("$python" "$helper" inputs "$version")
-git ls-files --error-unmatch -- "$notes" >/dev/null || refuse "$notes must be committed"
 source scripts/lib/operator-gh.sh
 # ci-status.sh also invokes gh; keep it on the same upstream CLI as dispatch.
 gh_dir=$(dirname "$OPERATOR_GH")
 export PATH="$gh_dir:$PATH"
 check_available() {
+    # available also checks the notes file: required and non-empty once a public release
+    # exists, absent on the first. Whenever notes are required (so present), commit them.
     "$OPERATOR_GH" api --paginate --slurp "repos/$repo/releases?per_page=100" \
         | "$python" "$helper" available "$version"
+    if [[ -e $notes ]]; then
+        git ls-files --error-unmatch -- "$notes" >/dev/null || refuse "$notes must be committed"
+    fi
 }
 check_available
 bash scripts/release-ci-gate.sh "$sha"

@@ -149,7 +149,9 @@ builds broca from source in a clean environment meets it as an admission failure
 The catalog is served by `fusiform` and cached on disk at
 `$BROCA_STATE_ROOT/catalog/fusiform-lkg.json`. The LKG survives restarts and the
 poller refreshes it every 30 minutes. A new state root needs a catalog before it
-can serve models.
+can serve models. After such a start the poller reads again every 2 minutes for the
+first 10, because a newly installed `fusiform` serves its current models before the
+rows it derives from the price history.
 
 Either of these satisfies it:
 
@@ -678,12 +680,14 @@ available. With no pinned or readable key, `key_id` is `null` and `loaded` is `f
 `new_sessions` is `"encrypted"` or `"plain"`.
 
 `phases` reports process-lifetime monotonic timings for `open`, `append`, `sync`, `seal`,
-`media_wait`, `request_prepare`, `media_fold`, `read`, `entries_page`, `collection` and
-`collection_sweep`. Each has `{count, total_us, max_us, last_us}`, initially zero. An elapsed
+`media_wait`, `run_prepare`, `request_prepare`, `media_fold`, `read`, `entries_page`, `collection`
+and `collection_sweep`. Each has `{count, total_us, max_us, last_us}`, initially zero. An elapsed
 duration smaller than one microsecond is reported as one; snapshots read independent relaxed
 atomics, so concurrent completions can be partially reflected. Counts include failed operations
 that entered a measured phase. `sync` measures the local log's disk barrier separately from
-append; memory backends have no disk barrier. `request_prepare` ends at the run loop's final
+append; memory backends have no disk barrier. `run_prepare` runs from a run's start to the
+preparation of its first request, without the questions the run asks the tool plane.
+`request_prepare` ends at the run loop's final
 `CallOptions` handoff, excludes its media wait, and does not include provider rendering or
 transport. `seal` also sums `transcript_records`, `ledger_records`, `kept_records`,
 `transcript_bytes`, `ledger_bytes`, `index_entries`, `merged_entries` and `forced_merges` from
@@ -692,7 +696,7 @@ new-storage slot, `metrics.store` remains null.
 
 A phase exceeding its budget emits one WARN on `session_storage`, with `phase`, `elapsed_us`,
 `elapsed_ms` and the hashed session address (absent for a whole sweep). Budgets are open/seal
-500 ms, sync 100 ms, request preparation 50 ms, media fold 1 s, read/entries page 200 ms and
+500 ms, sync 100 ms, run and request preparation 50 ms, media fold 1 s, read/entries page 200 ms and
 collection/sweep 1 s. Append and media wait have counters but no slow-line policy. Normal phases
 emit no lines.
 
@@ -994,8 +998,14 @@ covered by a plan. A missing, unknown, invalidated or older-than-60-second answe
 metered, as does a plan answer whose `charge_basis_until_ms` has passed. Prices still come
 from the catalog.
 Resuming a run keeps the recorded speed. If its required prices are no longer available,
-broca stops before sending with `service_tier_unavailable`. A run already paused on the
-Spending Tracker's verdict stays paused if broca cannot rebuild its estimate.
+broca stops before sending with `service_tier_unavailable`, also between two attempts of one
+request. A run already paused on the Spending Tracker's verdict ends that way too once its level
+is gone, and stays paused while broca cannot rebuild its estimate for any other reason.
+Flex reserves at the Standard price, though it needs its own.
+
+A refusal fallback is a second paid request: before broca sends one, it needs a price for its own
+model and a reservation of its own (`<run id>:step-<n>:fallback-<k>`, on the run's hold, asked for
+with `card: "never"`). Without either, the fallback is not sent and the model's refusal stands.
 
 Tier-bearing queued sends retain the open `service_tier_level` string and require a reader
 supporting `service-tier-queue/v1`, available since broca 0.3.298. The legacy closed
@@ -1417,6 +1427,18 @@ submissions, and is ignored on resume because the prior frozen render config is 
 `prompt_cache_retention: "24h"`; the ChatGPT/Codex backend rejects that field with HTTP 400, so
 there, and on every other provider, the send is refused at admission.
 
+A cache policy with `ttl: "long"` asks each route for the longest lifetime it offers. On
+Moonshot's paid API, which serves Kimi, that is 1 hour. The request carries `prompt_cache_options:
+{"mode": "implicit", "ttl": "1h"}` and a `prompt_cache_key`. This holds for every provider whose
+base URL is on `api.moonshot.ai` or `api.moonshot.cn`. With `short`, or with no lifetime, the
+request has neither member and the API's default of 5 minutes applies. A cached beginning keeps the
+lifetime it was first written with, and each hit renews it. Beginnings cached for 5 minutes and
+for 1 hour are separate, so a chat that changes its policy writes its beginning again. These rules
+follow Kimi's documentation and haven't been tested live on the paid API. The Kimi coding plan
+(`api.kimi.ai/coding` and `api.kimi.com/coding`) accepts the setting but ignores it (measured 22
+December 2026), so Model Runner doesn't send it there and `long` changes nothing. Model Runner
+doesn't keep a Kimi cache warm.
+
 `session.send.context_management` is OPTIONAL and picks how the session stays inside the model's
 context window (design and rationale: `docs/context-management-design.md`):
 
@@ -1593,8 +1615,9 @@ never dispatched to a tool module. A sleeping run stays `active`. An API key's t
 
 broca also serves the `classifier/v1` role (`cortexkit-role-classifier`, with the
 batch rules of `cortexkit-model-batch`) from the same management surface, for the
-decision models it routes: TypeSafe's `typesafe/jev-1.13.0`, Cloudflare Workers
-AI's `cloudflare-workers-ai/@cf/cloudflare/clef` and `.../clef-flash`, and OpenAI's
+decision models it routes: TypeSafe's `typesafe/jev-1.13.0`, `typesafe/jev-1.14.0`
+and `typesafe/jev-1.16.0`, Cloudflare Workers AI's
+`cloudflare-workers-ai/@cf/cloudflare/clef` and `.../clef-flash`, and OpenAI's
 `openai/gpt-6-luna-decisions` in this build.
 The manifest lists `classifier/v1` in `capabilities.provides`.
 
@@ -2611,7 +2634,9 @@ route, with `reason: "runner_restart"`. Admission freezes `yield_tools` in each 
 declarations only when its catalog snapshot declares `call-yield/v1` and its tool catalog
 declares `late_results`; the set contains only canonical tool names tagged `call.yield/v1`
 using `tool-result/v1`. Dispatch also requires a call key and a route declaring `call-yield/v1`.
-Older manifests without the set never yield. The yield answer does not settle the call: its
+Older manifests without the set never yield. A provider that answers `not_yieldable` is asked
+again every five seconds until it agrees or the call ends, because one call that stays holds the
+restart up for its whole drain. The yield answer does not settle the call: its
 original terminal frame does. A result is recorded normally; a held final frame follows the
 same durable hold and recovery path below. Refusals and accepted yields without a final frame
 within grace keep the existing abort, CANCEL and unknown-outcome seal. An accepted yield
@@ -2692,6 +2717,13 @@ also retires old inline-terminal registrations as it encounters them. A maintena
 checks at most 64 registrations every 3 s, starting after recovery, even for modules without
 a running puller. It lazily retires stale terminal rows without scanning every log at startup;
 held calls that still owe a batch commit keep their registrations for recovery.
+A session that is owed the result of a handed-back call answers `busy` (`background_job`) to
+an agent-data move until that result is stored as a notice, the session refuses the notice for
+good, or the registration is retired, and for at most 24 hours after the call was handed back,
+since broca can't tell that a provider is gone for good. A stored notice that only waits for the next run doesn't
+hold the move. An entry for a session that has moved away or was archived is acked without
+delivery, and its registration is retired as `session_moved`, so it can't hold back the ack of
+the provider's later entries.
 The intake reads the durable intent, held and terminal records and the operational run state. Delivery uses the same slots and the store actor's `ResumeHeld`
 continuation; a cancelling or ended run cannot take an answer, nor can a later run take an
 earlier run's key. Deferred entries and retired registrations log their session address,

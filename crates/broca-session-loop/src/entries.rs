@@ -14,6 +14,12 @@
 #[cfg(test)]
 #[path = "entries/message_ids_tests.rs"]
 mod message_ids_tests;
+#[path = "entries/split_turns.rs"]
+mod split_turns;
+pub use split_turns::{join_read_turns, join_split_turns, join_window_turns};
+#[cfg(test)]
+#[path = "entries/reader_turn_tests.rs"]
+mod reader_turn_tests;
 
 use std::collections::HashMap;
 
@@ -21,13 +27,13 @@ use broca_core::compaction_v2::metadata::{numbered_parts, step_usage};
 use broca_protocol::content::{ContentBlock, Message, Role};
 use broca_protocol::ToolCallId;
 use broca_session_store::fold::conversation::{Conversation, Delivered};
-use broca_session_store::fold::operations::{CallState, Operations};
+use broca_session_store::fold::operations::{CallState, OpenBatch, Operations};
 use broca_session_store::placement::{entry_facts, runner_notice};
 pub use broca_session_store::placement::{lifetime_tag_high, native};
 use broca_session_store::record::{
-    CallFacts, CallOutcome, EntryFacts, Notice, Placement, ReasoningSummary, Record, ResultAppend,
-    RichUi, RideForm, RideNotice, StepUsage, ToolIntent, ToolOutcome, ToolReply, TurnFacts,
-    Unanswered, ViewRef,
+    CallDisplayFact, CallFacts, CallOutcome, EntryFacts, Notice, OutcomeDisplayFact, Placement,
+    ReasoningSummary, Record, ResultAppend, RichUi, RideForm, RideNotice, StepUsage, ToolIntent,
+    ToolOutcome, ToolReply, TurnFacts, Unanswered, ViewRef,
 };
 use broca_session_store::session::{SessionError, StoredEntry};
 use cortexkit_role_compaction::read::Entry;
@@ -85,14 +91,15 @@ fn runner_high_after(
 
 /// What a tool turn's facts name about its calls that the operational fold doesn't keep, as far
 /// as this writer has seen it appended or looked it up: each dispatch intent, by the call key it
-/// recorded, with its seq where known (the fold keeps only that an intent was recorded, and its
-/// key), and each call's terminal in the open batch, in the order they were recorded (the fold
-/// keeps only the kind).
+/// recorded, with its seq where known, and each call's terminal in the open batch, in recorded
+/// order. These records supply details the fold does not keep, such as the reply's old time.
 #[derive(Debug, Default)]
 pub struct OpenCalls {
     intents: HashMap<String, (ToolIntent, Option<u64>)>,
     /// The batch the terminals were recorded in, and the terminals.
     terminals: Option<(String, Vec<Terminal>)>,
+    /// The batch and scheduler terminal count covered by the most recent storage read.
+    loaded_terminals: Option<(String, usize)>,
 }
 
 /// What a tool call's terminal says about it, as reads serve it.
@@ -112,6 +119,9 @@ pub struct Terminal {
     call_key: Option<String>,
     unsent_intent_key: Option<String>,
     nothing_sent: bool,
+    display_fact: Option<Box<OutcomeDisplayFact>>,
+    /// Sealed outcomes are read back for closure only, not for the run's resume decisions.
+    open_proof: bool,
 }
 
 impl Terminal {
@@ -121,14 +131,18 @@ impl Terminal {
     /// validation is `not_executed`, one abandoned or sent without an answer is `interrupted`, and
     /// one stopped by a step limit is `cancelled`.
     pub fn of(reply: &ToolReply, outcome: &ToolOutcome, seq: u64) -> Self {
+        Self::recorded(Some(reply), outcome, seq)
+    }
+
+    fn recorded(reply: Option<&ToolReply>, outcome: &ToolOutcome, seq: u64) -> Self {
         use broca_protocol::content::ToolOutput;
         let unanswered = match outcome.outcome {
-            CallOutcome::Completed => match &reply.result.output {
-                ToolOutput::Denied { .. } => Some(Unanswered::Denied),
-                ToolOutput::Error {
+            CallOutcome::Completed => match reply.map(|reply| &reply.result.output) {
+                Some(ToolOutput::Denied { .. }) => Some(Unanswered::Denied),
+                Some(ToolOutput::Error {
                     nothing_sent: Some(true),
                     ..
-                } => Some(Unanswered::NotExecuted),
+                }) => Some(Unanswered::NotExecuted),
                 _ => None,
             },
             CallOutcome::Unknown | CallOutcome::Interrupted => Some(Unanswered::Interrupted),
@@ -148,20 +162,27 @@ impl Terminal {
         };
         Self {
             tool_call_id: outcome.tool_call_id.clone(),
-            answered: outcome.outcome == CallOutcome::Completed && unanswered.is_none(),
-            finished_at_ms: reply.finished_at_ms,
+            answered: reply.is_some()
+                && outcome.outcome == CallOutcome::Completed
+                && unanswered.is_none(),
+            // A display-only finish must never become visible through the old time field.
+            finished_at_ms: reply
+                .and_then(|reply| reply.finished_at_ms)
+                .filter(|_| outcome.display_fact.is_none() || outcome.finished_at_ms.is_some()),
             unanswered,
             refused: outcome.outcome == CallOutcome::NotDispatched,
             seq,
             call_key: outcome.call_key.clone(),
             unsent_intent_key: outcome.unsent_intent_key.clone(),
             nothing_sent: matches!(
-                reply.result.output,
-                ToolOutput::Error {
+                reply.map(|reply| &reply.result.output),
+                Some(ToolOutput::Error {
                     nothing_sent: Some(true),
                     ..
-                }
+                })
             ),
+            display_fact: outcome.display_fact.clone().map(Box::new),
+            open_proof: reply.is_some(),
         }
     }
 }
@@ -169,19 +190,30 @@ impl Terminal {
 /// The terminals of batch `batch` among `records`, each a reply followed by its outcome, in order.
 fn terminals_in<'r>(
     records: impl IntoIterator<Item = (u64, &'r Record)>,
+    run: &str,
     batch: &str,
+    sealed_before: u64,
 ) -> Vec<Terminal> {
     let mut reply = None;
     let mut terminals = Vec::new();
     for (seq, record) in records {
         match record {
             Record::ToolReply(next) => reply = Some(next),
-            Record::ToolOutcome(outcome) if outcome.batch_id == batch => {
-                if let Some(reply) = reply
+            Record::ToolOutcome(outcome)
+                if outcome.run_id == run
+                    && (outcome.batch_id == batch
+                        || outcome.batch_id.is_empty()
+                            && outcome.display_fact.is_some()
+                            && outcome.call_key.is_none()
+                            && outcome.unsent_intent_key.is_none()) =>
+            {
+                let reply = reply
                     .take()
-                    .filter(|reply| reply.result.tool_call_id == outcome.tool_call_id)
-                {
-                    terminals.push(Terminal::of(reply, outcome, seq));
+                    .filter(|reply| reply.result.tool_call_id == outcome.tool_call_id);
+                if reply.is_some() || outcome.display_fact.is_some() {
+                    let mut terminal = Terminal::recorded(reply, outcome, seq);
+                    terminal.open_proof &= seq >= sealed_before && outcome.batch_id == batch;
+                    terminals.push(terminal);
                 }
             }
             _ => {}
@@ -215,16 +247,16 @@ impl OpenCalls {
                 _ => {}
             }
         }
-        let Some(batch) = records.iter().rev().find_map(|record| match record {
-            Record::ToolOutcome(outcome) => Some(outcome.batch_id.clone()),
+        let Some((run, batch)) = records.iter().rev().find_map(|record| match record {
+            Record::ToolOutcome(outcome) => Some((&outcome.run_id, &outcome.batch_id)),
             _ => None,
         }) else {
             return;
         };
-        let terminals = terminals_in((first_seq..).zip(records), &batch);
+        let terminals = terminals_in((first_seq..).zip(records), run, batch, 0);
         match &mut self.terminals {
-            Some((known, noted)) if *known == batch => noted.extend(terminals),
-            _ => self.terminals = Some((batch, terminals)),
+            Some((known, noted)) if known == batch => noted.extend(terminals),
+            _ => self.terminals = Some((batch.clone(), terminals)),
         }
     }
 
@@ -240,15 +272,15 @@ impl OpenCalls {
 impl<W: Writer> Placed<'_, W> {
     /// Learns what the open batch's calls recorded before this writer was made (by a run a
     /// resume continues, say): the intent of every call that has one, found through the
-    /// session's id lookup since it may already be sealed, and the terminals, read from the open
-    /// log, which holds every record of a batch still open.
+    /// session's id lookup since it may already be sealed, and any terminals this writer has not
+    /// seen. A seal can move those outcomes out of the open log while leaving the batch open.
     async fn learn_open_calls(&mut self) -> Result<(), SessionError> {
-        let Some(batch) = self
+        let Some((run, batch)) = self
             .inner
             .operations()
             .run
             .as_ref()
-            .and_then(|run| run.open_batch.as_ref())
+            .and_then(|run| Some((run, run.open_batch.as_ref()?)))
         else {
             return Ok(());
         };
@@ -265,6 +297,7 @@ impl<W: Writer> Placed<'_, W> {
             .filter(|position| batch.state(*position) == CallState::Terminated)
             .count();
         let batch_id = batch.batch_id.clone();
+        let run_id = run.run_id.clone();
         let session = self.inner.session_id();
         for key in missing {
             let intent = self.inner.tool_intent(&key).await?.ok_or_else(|| {
@@ -273,13 +306,22 @@ impl<W: Writer> Placed<'_, W> {
             let seq = key_seq(&key, &session);
             self.calls.intents.insert(key, (intent, seq));
         }
-        if self.calls.terminals_of(&batch_id).len() < answered {
-            let records = self.inner.open_log_records().await?;
+        if self.calls.terminals_of(&batch_id).len() < answered
+            && !self
+                .calls
+                .loaded_terminals
+                .as_ref()
+                .is_some_and(|(batch, count)| batch == &batch_id && *count == answered)
+        {
+            let read = self.inner.open_call_records().await?;
             let terminals = terminals_in(
-                records.iter().map(|(seq, record)| (*seq, record)),
+                read.records.iter().map(|(seq, record)| (*seq, record)),
+                &run_id,
                 &batch_id,
+                read.sealed_before,
             );
-            self.calls.terminals = Some((batch_id, terminals));
+            self.calls.terminals = Some((batch_id.clone(), terminals));
+            self.calls.loaded_terminals = Some((batch_id, answered));
         }
         Ok(())
     }
@@ -360,6 +402,10 @@ fn written_under(operations: &Operations) -> Option<ViewRef> {
 }
 
 impl<W: Writer> Writer for Placed<'_, W> {
+    fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
+        self.inner.record_tool_outcome_watermarks(records)
+    }
+
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         self.inner.require_cycle_guidance().await
     }
@@ -405,13 +451,18 @@ impl<W: Writer> Writer for Placed<'_, W> {
     async fn cut_records(&self) -> Result<Vec<Record>, SessionError> {
         self.inner.cut_records().await
     }
+
+    async fn newest_answered_step(&self) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.inner.newest_answered_step().await
+    }
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,
+        from_ordinal: u64,
         before_seq: Option<u64>,
     ) -> Result<crate::responses_reasoning::ResponsesReasoningRemovals, SessionError> {
         self.inner
-            .responses_reasoning_removals(run_id, before_seq)
+            .responses_reasoning_removals(run_id, from_ordinal, before_seq)
             .await
     }
 
@@ -476,7 +527,11 @@ impl<W: Writer> Writer for Placed<'_, W> {
             .append_with(
                 &mut |conversation, operations, first_seq| {
                     first = first_seq;
-                    let batch = build(conversation, operations, first_seq);
+                    let mut batch = build(conversation, operations, first_seq);
+                    if let Err(error) = record_display_facts(&mut batch, operations) {
+                        failure = Some(error);
+                        return Vec::new();
+                    }
                     let placing = Placing {
                         conversation,
                         first_seq,
@@ -580,6 +635,22 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.inner.open_log_records().await
     }
 
+    async fn open_run_tail(
+        &self,
+        run_id: &str,
+        first: u64,
+    ) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.inner.open_run_tail(run_id, first).await
+    }
+
+    async fn newest_pause(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(u64, std::sync::Arc<broca_session_store::record::Pause>)>, SessionError>
+    {
+        self.inner.newest_pause(run_id).await
+    }
+
     async fn enrollment(
         &self,
     ) -> Result<Option<broca_session_store::session::EnrollmentOverlay>, SessionError> {
@@ -591,6 +662,13 @@ impl<W: Writer> Writer for Placed<'_, W> {
         entries: &broca_session_store::record::EnrolledEntries,
     ) -> Result<broca_session_store::record::EnrollmentOverlayRef, SessionError> {
         self.inner.put_enrollment(entries).await
+    }
+
+    async fn run_starts(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<Option<broca_session_store::record::RunStart>>, SessionError> {
+        self.inner.run_starts(run_ids).await
     }
 
     async fn run_start(
@@ -622,7 +700,7 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.calls
             .terminals_of(batch)
             .iter()
-            .find(|terminal| &terminal.tool_call_id == id)
+            .find(|terminal| terminal.open_proof && &terminal.tool_call_id == id)
             .is_some_and(|terminal| terminal.nothing_sent || terminal.unsent_intent_key.is_some())
     }
 
@@ -793,6 +871,49 @@ pub struct Placing<'a> {
 /// last turn's facts with the calls it abandoned as cancelled.
 pub fn with_facts(batch: Vec<Record>, at: &Placing<'_>) -> Result<Vec<Record>, String> {
     with_facts_and_messages(batch, at).map(|(records, _)| records)
+}
+
+/// New loop terminals put their reply immediately before the outcome. Classify them only
+/// after the builder has set the final reason and detail, while append ordering is protected
+/// against concurrent cancellation. Historical records bypass this step.
+fn record_display_facts(records: &mut [Record], operations: &Operations) -> Result<(), String> {
+    let mut cancelled = operations
+        .run
+        .as_ref()
+        .filter(|run| run.finished.is_none() && run.cancel.is_some())
+        .map(|run| run.run_id.as_str());
+    let mut reply = None;
+    for record in records {
+        match record {
+            Record::ToolReply(record) => reply = Some(&*record),
+            Record::ToolOutcome(outcome) if outcome.display_fact.is_none() => {
+                let reply = reply.take().filter(|reply| {
+                    reply.run_id == outcome.run_id
+                        && reply.batch_id.as_deref() == Some(outcome.batch_id.as_str())
+                        && reply.result.tool_call_id == outcome.tool_call_id
+                });
+                let closed_at = outcome
+                    .finished_at_ms
+                    .or_else(|| reply.and_then(|reply| reply.finished_at_ms))
+                    .ok_or_else(|| {
+                        format!(
+                            "new tool outcome for {} has no closure time",
+                            outcome.tool_call_id.0
+                        )
+                    })?;
+                outcome.display_fact = Some(OutcomeDisplayFact::for_terminal(
+                    outcome,
+                    reply,
+                    closed_at,
+                    cancelled == Some(outcome.run_id.as_str()),
+                ));
+            }
+            Record::CancelRequest(cancel) => cancelled = Some(&cancel.run_id),
+            Record::RunStart(_) | Record::RunEnd(_) => cancelled = None,
+            _ => reply = None,
+        }
+    }
+    Ok(())
 }
 
 /// The final stored id of a step's assistant message, not the provider's message id.
@@ -1076,11 +1197,15 @@ pub fn with_facts_and_messages(
                         .entry(outcome.tool_call_id.clone())
                         .or_insert_with(|| key.clone());
                 }
-                if let Some(reply) = reply
+                let reply = reply
                     .take()
-                    .filter(|reply| reply.result.tool_call_id == outcome.tool_call_id)
-                {
-                    events.push(CallEvent::Terminal(Terminal::of(&reply, outcome, seq)));
+                    .filter(|reply| reply.result.tool_call_id == outcome.tool_call_id);
+                if reply.is_some() || outcome.display_fact.is_some() {
+                    events.push(CallEvent::Terminal(Terminal::recorded(
+                        reply.as_ref(),
+                        outcome,
+                        seq,
+                    )));
                 }
             }
             Record::RunEnd(end) if end.reason == broca_protocol::RunFinishReason::Cancelled => {
@@ -1257,7 +1382,8 @@ pub fn with_facts_and_messages(
         }
         if !continues {
             if let Some((ordinal, assistant)) = placed_turn.take() {
-                let turn = turn_facts(ordinal, &assistant, &events);
+                let turn =
+                    turn_facts_with_open(ordinal, &assistant, &events, open_batch, at.first_seq);
                 out.push(Record::TurnFacts(turn.clone().into()));
                 latest_turn = Some(turn);
                 inserted = true;
@@ -1267,7 +1393,7 @@ pub fn with_facts_and_messages(
     flush(&mut out, &mut pending, at);
     if let Some((ordinal, assistant)) = placed_turn.take() {
         out.push(Record::TurnFacts(
-            turn_facts(ordinal, &assistant, &events).into(),
+            turn_facts_with_open(ordinal, &assistant, &events, open_batch, at.first_seq).into(),
         ));
     }
     let messages = assistants
@@ -1308,15 +1434,18 @@ impl CallEvent {
 }
 
 /// The facts of the tool turn whose assistant message, at `ordinal`, made the calls in
-/// `assistant`, from what its calls recorded (`events`), using `broca_core::display_facts`:
-///
-/// - Each copy of a call id has its own identity: an intent takes the first copy not yet sent or
-///   closed, a refusal the first without a key, and a result the first not yet closed. A copy
-///   that took no intent takes the key its outcome recorded (`ToolOutcome::call_key`). A copy
-///   with neither has no facts.
-/// - Times and why a call has no answer go to the first copy of its id, each later record
-///   overwriting what an earlier one set.
+/// `assistant`, from what its calls recorded (`events`). A copy without a key has no closed facts.
 pub fn turn_facts(ordinal: u64, assistant: &Message, events: &[CallEvent]) -> TurnFacts {
+    turn_facts_with_open(ordinal, assistant, events, None, 0)
+}
+
+fn turn_facts_with_open(
+    ordinal: u64,
+    assistant: &Message,
+    events: &[CallEvent],
+    open_batch: Option<&OpenBatch>,
+    first_seq: u64,
+) -> TurnFacts {
     struct Slot<'a> {
         id: &'a ToolCallId,
         tool_name: &'a str,
@@ -1329,6 +1458,25 @@ pub fn turn_facts(ordinal: u64, assistant: &Message, events: &[CallEvent]) -> Tu
         started: Option<u64>,
         finished: Option<u64>,
         unanswered: Option<Unanswered>,
+        display_fact: Option<Box<CallDisplayFact>>,
+    }
+    impl Slot<'_> {
+        fn carry(&mut self, fact: &OutcomeDisplayFact) {
+            self.unanswered = fact.unanswered;
+            self.display_fact = Some(Box::new(CallDisplayFact {
+                finished_at_ms: fact.finished_at_ms,
+                outcome: fact.outcome.clone(),
+                output_bytes: fact.output_bytes,
+            }));
+        }
+
+        fn legacy_times(&mut self, terminal: &Terminal) {
+            if terminal.answered {
+                self.finished = terminal.finished_at_ms;
+            } else if terminal.unanswered.is_some() {
+                self.unanswered = terminal.unanswered;
+            }
+        }
     }
     let mut slots: Vec<Slot<'_>> = assistant
         .content
@@ -1346,21 +1494,55 @@ pub fn turn_facts(ordinal: u64, assistant: &Message, events: &[CallEvent]) -> Tu
                 started: None,
                 finished: None,
                 unanswered: None,
+                display_fact: None,
             }),
             _ => None,
         })
         .collect();
+    let per_copy = events.iter().any(|event| {
+        matches!(event,
+            CallEvent::Terminal(terminal) if terminal.display_fact.is_some()
+        )
+    }) || open_batch.is_some_and(|batch| {
+        batch
+            .calls
+            .iter()
+            .any(|call| call.display_fact.is_some() || call.legacy_answered.is_some())
+    });
+    // The fold owns placement of committed facts, including when a checkpoint is all that
+    // remains of an outcome. Original records supply legacy times, not a second placement.
+    let mut folded = open_batch.filter(|_| per_copy);
+    let carry_folded = |slots: &mut [Slot<'_>], batch: &OpenBatch| {
+        for (slot, call) in slots.iter_mut().zip(&batch.calls) {
+            if slot.id != &call.id {
+                continue;
+            }
+            slot.closed = call.display_answered();
+            if let Some(key) = &call.outcome_call_key {
+                slot.key = Some(key.clone());
+            }
+            if let Some(fact) = &call.display_fact {
+                slot.carry(fact);
+            }
+        }
+    };
     // Intents whose seq isn't known were recorded when their batch started, before anything the
     // writer saw after.
     let mut ordered: Vec<&CallEvent> = events.iter().collect();
     ordered.sort_by_key(|event| event.seq().map_or((0, 0), |seq| (1, seq)));
     for event in ordered {
+        let fresh = event.seq().is_some_and(|seq| seq >= first_seq);
+        if fresh {
+            if let Some(batch) = folded.take() {
+                carry_folded(&mut slots, batch);
+            }
+        }
         match event {
             CallEvent::Intent(intent, _) => {
                 let id = &intent.tool_call_id;
                 if let Some(slot) = slots
                     .iter_mut()
-                    .find(|slot| slot.id == id && !slot.dispatched && !slot.closed)
+                    .find(|slot| slot.id == id && (per_copy || !slot.dispatched && !slot.closed))
                 {
                     slot.dispatched = true;
                     if intent.call_key.is_some() {
@@ -1374,15 +1556,60 @@ pub fn turn_facts(ordinal: u64, assistant: &Message, events: &[CallEvent]) -> Tu
                             &(*pin).parse(),
                         )
                     });
+                    if per_copy {
+                        slot.started = intent.dispatched_at_ms;
+                    }
                 }
-                if let Some(first) = slots.iter_mut().find(|slot| slot.id == id) {
+                if let Some(first) = slots.iter_mut().find(|slot| !per_copy && slot.id == id) {
                     first.started = intent.dispatched_at_ms;
                 }
             }
             CallEvent::Terminal(terminal) => {
                 let id = &terminal.tool_call_id;
                 let open = |slot: &Slot<'_>| slot.id == id && !slot.closed;
-                let position = if let Some(key) = terminal.unsent_intent_key.as_deref() {
+                let recorded = folded.zip(terminal.display_fact.as_deref());
+                let position = if let Some((batch, fact)) = recorded {
+                    // The original answer supplies only the old fields. If the fold could
+                    // not place its fact, this outcome does not answer any of the slots.
+                    slots.iter().zip(&batch.calls).position(|(slot, call)| {
+                        open(slot)
+                            && &call.id == id
+                            && call.display_fact.as_ref() == Some(fact)
+                            && if let Some(key) = &terminal.unsent_intent_key {
+                                slot.dispatched && call.key.as_ref() == Some(key)
+                            } else if let Some(key) = &terminal.call_key {
+                                !slot.dispatched && call.outcome_call_key.as_ref() == Some(key)
+                            } else {
+                                slot.dispatched
+                            }
+                    })
+                } else if per_copy {
+                    // A keyed intentless answer never belongs to the dispatched copy, even
+                    // when the scheduler's first-open assignment marked that copy closed.
+                    if let Some(key) = terminal.unsent_intent_key.as_deref() {
+                        slots.iter().position(|slot| {
+                            open(slot) && slot.dispatched && slot.key.as_deref() == Some(key)
+                        })
+                    } else if let Some(key) = terminal.call_key.as_deref() {
+                        if slots.iter().any(|slot| {
+                            slot.id == id && !slot.dispatched && slot.key.as_deref() == Some(key)
+                        }) {
+                            None
+                        } else {
+                            slots.iter().enumerate().position(|(position, slot)| {
+                                open(slot)
+                                    && !slot.dispatched
+                                    && folded.is_none_or(|batch| {
+                                        batch.calls.get(position).is_none_or(|call| {
+                                            call.id != *id || call.display_fact.is_none()
+                                        })
+                                    })
+                            })
+                        }
+                    } else {
+                        slots.iter().position(|slot| open(slot) && slot.dispatched)
+                    }
+                } else if let Some(key) = terminal.unsent_intent_key.as_deref() {
                     slots
                         .iter()
                         .position(|slot| open(slot) && slot.key.as_deref() == Some(key))
@@ -1404,16 +1631,25 @@ pub fn turn_facts(ordinal: u64, assistant: &Message, events: &[CallEvent]) -> Tu
                     {
                         slot.dispatched_to = None;
                     }
-                }
-                if let Some(first) = slots.iter_mut().find(|slot| slot.id == id) {
-                    if terminal.answered {
-                        first.finished = terminal.finished_at_ms;
-                    } else if terminal.unanswered.is_some() {
-                        first.unanswered = terminal.unanswered;
+                    if per_copy {
+                        slot.legacy_times(terminal);
+                        if fresh || open_batch.is_none() {
+                            if let Some(fact) = &terminal.display_fact {
+                                slot.carry(fact);
+                            }
+                        }
                     }
+                }
+                // Old turns shared times and unanswered by id, with later records overwriting
+                // earlier ones. Keep that assignment for turns with no display facts.
+                if let Some(first) = slots.iter_mut().find(|slot| !per_copy && slot.id == id) {
+                    first.legacy_times(terminal);
                 }
             }
         }
+    }
+    if let Some(batch) = folded {
+        carry_folded(&mut slots, batch);
     }
     let calls = slots
         .into_iter()
@@ -1430,6 +1666,7 @@ pub fn turn_facts(ordinal: u64, assistant: &Message, events: &[CallEvent]) -> Tu
                 finished_at_ms: slot.finished,
                 unanswered: slot.unanswered,
                 tool_route: slot.tool_route,
+                display_fact: slot.display_fact,
             })
         })
         .collect();

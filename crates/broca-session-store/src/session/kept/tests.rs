@@ -13,8 +13,8 @@ use crate::head::SessionTriple;
 use crate::idindex::{self, IdKind};
 use crate::keys::{Cipher, DeploymentKey};
 use crate::record::{
-    Assistant, BatchEnd, BatchStart, CallOutcome, EntryFacts, Event, Input, Placement, QueuedSend,
-    Record, RunEnd, RunStart, StepEnd, StepStart, ToolIntent, ToolOutcome, ToolReply,
+    Assistant, BatchEnd, BatchStart, CallOutcome, EntryFacts, Event, Input, Pause, Placement,
+    QueuedSend, Record, RunEnd, RunStart, StepEnd, StepStart, ToolIntent, ToolOutcome, ToolReply,
 };
 use crate::session::{Session, SessionError};
 
@@ -29,6 +29,7 @@ cipher_tests!(
     the_kept_buffer_is_sized_for_what_it_keeps,
     an_id_lookup_reads_the_log_only_outside_the_latest_run,
     a_queued_sends_records_stay_in_memory_after_its_run_starts,
+    the_newest_pause_is_known_without_reading_the_run,
 );
 
 fn triple() -> SessionTriple {
@@ -562,6 +563,73 @@ async fn poll_reads_nothing(
     assert_eq!(reads(backend), before, "{when}: read nothing from storage");
 }
 
+fn pause(run: &str, ts_ms: u64) -> Record {
+    Record::Pause(Pause {
+        run_id: run.into(),
+        reason: broca_protocol::PauseReason::Restart,
+        ts_ms: Some(ts_ms),
+        error: None,
+        account_limit: None,
+        spend_limit: None,
+        routing_admission: None,
+    })
+}
+
+/// When `session` last paused `run`, and whether finding out read anything stored.
+async fn paused_at(
+    session: &Session<&MemoryBackend>,
+    backend: &MemoryBackend,
+    run: &str,
+) -> (Option<u64>, bool) {
+    let stored = || backend.object_bytes_read() + backend.log_bytes_read();
+    let before = stored();
+    let pause = session.newest_pause(run).await.unwrap();
+    (pause.and_then(|(_, pause)| pause.ts_ms), stored() != before)
+}
+
+/// The latest run's newest pause is answered from memory after an append, a seal and a load. One
+/// sealed before the session was loaded is read once and then remembered, and a new run starts
+/// without one.
+fn the_newest_pause_is_known_without_reading_the_run(cipher: Cipher) {
+    let backend = MemoryBackend::default();
+    let deployment = deployment(cipher);
+    block_on(async {
+        let mut session = Session::create(&backend, addr(), triple(), &deployment, false)
+            .await
+            .unwrap();
+        session.append(&[start("r1")], true).await.unwrap();
+        assert_eq!(paused_at(&session, &backend, "r1").await, (None, false));
+        let records = [pause("r1", 1), step_start("r1", 1), pause("r1", 2)];
+        session.append(&records, true).await.unwrap();
+        assert_eq!(paused_at(&session, &backend, "r1").await, (Some(2), false));
+
+        // In the open log when the session is loaded.
+        session.close().await.unwrap();
+        let mut session = Session::load(&backend, addr(), &triple(), &deployment)
+            .await
+            .unwrap();
+        assert_eq!(paused_at(&session, &backend, "r1").await, (Some(2), false));
+
+        // Sealed by this session, and then before it was loaded.
+        session.seal(None, 3).await.unwrap();
+        assert_eq!(paused_at(&session, &backend, "r1").await, (Some(2), false));
+        session.close().await.unwrap();
+        let mut session = Session::load(&backend, addr(), &triple(), &deployment)
+            .await
+            .unwrap();
+        assert_eq!(paused_at(&session, &backend, "r1").await, (Some(2), true));
+        assert_eq!(paused_at(&session, &backend, "r1").await, (Some(2), false));
+        session.append(&[pause("r1", 4)], true).await.unwrap();
+        assert_eq!(paused_at(&session, &backend, "r1").await, (Some(4), false));
+
+        session
+            .append(&[end("r1"), start("r2")], true)
+            .await
+            .unwrap();
+        assert_eq!(paused_at(&session, &backend, "r2").await, (None, false));
+    });
+}
+
 /// A send queued while a run runs has its records in that run. A poll of the send reads them
 /// from memory only, without touching storage, during the run the send started, after a later
 /// run started, and in a writer loaded after that.
@@ -766,6 +834,8 @@ fn tool_step(run: &str, step: u64, ordinal: &mut u64) -> Vec<Vec<Record>> {
         ],
         vec![
             Record::ToolOutcome(ToolOutcome {
+                display_fact: None,
+                activity_watermark_ms: None,
                 yielded_by: None,
                 unsent_intent_key: None,
                 run_id: run.into(),

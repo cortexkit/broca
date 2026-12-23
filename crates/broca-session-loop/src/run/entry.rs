@@ -58,10 +58,20 @@ where
     // it moves onto it at the first run whose plan names a compaction provider: that run enrolls
     // it (see `crate::enroll`).
     let mut admission = admission;
+    let bind = seams.bind.clone();
+    let mut preparing: RunPreparing = broca_session_store::metrics::Phase::RunPrepare
+        .start()
+        .with_session(Box::new(move || Some(broca_core::session_addr(&bind))));
     if let Some(manifest) = admission.manifest.clone() {
+        preparing.pause();
         admission.transport = seams
             .tools
-            .run_transport(&seams.bind, admission.send.scope.as_ref(), &manifest)
+            .run_transport(
+                &seams.bind,
+                admission.send.scope.as_ref(),
+                &manifest,
+                admission.asked_by.as_deref(),
+            )
             .await;
         // A prefix rebuild writes the prompt afresh, so the run takes a versioned tool's
         // same-major definition there; its start records the tools it took.
@@ -77,6 +87,7 @@ where
                 admission.tools = tools;
             }
         }
+        preparing.resume();
     }
     let contract =
         crate::admit::session_contract(writer.operations(), admission.compaction_plan_version);
@@ -119,6 +130,7 @@ where
         writer,
         parts,
         signed_floor::drops_reasoning(&admission.render_config),
+        &run_facts::held(seams),
     )
     .await?;
     // The enrolling run decides what the session serves about the messages placed before it,
@@ -149,6 +161,8 @@ where
         rules,
         checkpoint,
     });
+    // Once this run's start is written, the fold no longer knows the run before it.
+    let previous = crate::compaction::EndedOn::of(writer.operations());
     let mut placed = Placed::for_run(writer, &admission, contract, runner);
     // A run routing refused at a spending limit is started in one batch with its pause, or with
     // its end when its caller already cancelled it: a start is never durable without either.
@@ -175,7 +189,8 @@ where
         }
         None => {}
     }
-    let compaction = compaction_ctx(&placed, parts, &admission, seams, true).await?;
+    let compaction =
+        compaction_ctx(&placed, parts, &admission, seams, true, previous.as_ref()).await?;
     let finished = match &admission.pre_model_error {
         Some(error) => {
             end_with_error(
@@ -207,16 +222,22 @@ where
                     seams,
                     compaction.as_ref(),
                     previous_cut_run,
+                    Some(preparing),
                 ))
                 .await?
             }
         },
     };
+    if let Some(ctx) = &compaction {
+        let after_input = crate::repetition::after_input(&admission.render_config);
+        waiting_cut::seal(&mut placed, seams, ctx, after_input).await;
+    }
     // Every end a run writes is followed by a notice of the session's changes; a pause isn't
     // an end.
     if finished.paused.is_none() {
         tell_run_end(&placed, parts, &admission, seams, compaction.as_ref()).await;
     }
+    compaction_setup::leave_for_next_run(&placed, seams, compaction);
     transport.finished(&finished);
     Ok(finished)
 }

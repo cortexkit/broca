@@ -3,8 +3,8 @@
 
 /// A subc daemon stand-in hosting only the credentials module. It answers the catalog and
 /// route-open control requests a `VaultClient` makes, answers every `credential.get_scoped`
-/// with a token for the credential's current record_version (or a scoped `not_found`, when
-/// told to), and keeps the method and params of every vault request exactly as they arrived.
+/// with a token for the credential's current record_version or a scripted reply, and keeps
+/// the method and params of every vault request exactly as they arrived.
 /// A `credential.get` is answered too, so a regression that sends one is recorded and seen by
 /// the assertions rather than failing somewhere less legible.
 struct CapturingVaultDaemon {
@@ -196,6 +196,12 @@ impl CapturingVaultDaemon {
         (request, release)
     }
 
+    /// Refuse successive scoped reads before forwarding them. Keep refusing with the last
+    /// code if extra reads arrive, so an unexpected read cannot admit a run with a fake token.
+    fn refuse_scoped_reads_from_daemon(&self, codes: [&'static str; 2]) {
+        self.record.lock().unwrap().scoped_daemon_refusals = codes.into();
+    }
+
     /// The params of every `credential.get_scoped`, in arrival order.
     fn scoped_reads(&self) -> Vec<serde_json::Value> {
         self.requests
@@ -279,6 +285,7 @@ const REFRESHED_TTL_MS: i64 = 60 * 60 * 1000;
 #[derive(Default)]
 struct StandInRecord {
     listing: Option<ListingReply>,
+    scoped_daemon_refusals: std::collections::VecDeque<&'static str>,
     /// Per-credential read scripts; the final reply remains until the test changes it.
     credential_replies: std::collections::HashMap<String, std::collections::VecDeque<serde_json::Value>>,
     /// Bumped by each refresh; 0 means "not read yet" and is shown as version 1.
@@ -525,7 +532,7 @@ async fn serve_capturing_vault(
                     "class": "permanent",
                     "code": "not_found"
                 }}});
-                if method == "credential.get_scoped" {
+                let daemon_refusal = if method == "credential.get_scoped" {
                     let held = record.lock().unwrap().held_read.take();
                     if let Some(held) = held {
                         let _ = held.arrived.send(());
@@ -536,6 +543,33 @@ async fn serve_capturing_vault(
                         state.scoped_reads += 1;
                         return Ok(());
                     }
+                    let codes = &mut state.scoped_daemon_refusals;
+                    let code = if codes.len() > 1 { codes.pop_front() } else { codes.front().copied() };
+                    if code.is_some() { state.scoped_reads += 1; }
+                    code
+                } else {
+                    None
+                };
+                if let Some(code) = daemon_refusal {
+                    requests.lock().unwrap().push((method, request["params"].clone()));
+                    let body = serde_json::to_vec(&serde_json::json!({
+                        "code": code,
+                        "message": "stand-in refusal"
+                    }))
+                    .map_err(|error| error.to_string())?;
+                    let refused = Frame::build(
+                        FrameType::Error,
+                        Flags::new(false, Priority::Interactive, false).with_daemon_origin(),
+                        frame.header.channel,
+                        frame.header.epoch,
+                        frame.header.corr,
+                        body,
+                    )
+                    .map_err(|error| format!("build scoped read refusal: {error}"))?;
+                    write_frame(&mut stream, &refused)
+                        .await
+                        .map_err(|error| format!("write scoped read refusal: {error}"))?;
+                    continue;
                 }
                 let scripted = if method == "credential.get_scoped" {
                     let mut state = record.lock().unwrap();
@@ -1008,6 +1042,214 @@ async fn an_undecodable_vault_reply_refuses_even_with_a_cached_token() {
     drop(executor);
     drop(daemon);
     let _ = std::fs::remove_dir_all(root);
+}
+
+const DOUBLE_VAULT_RELOAD: [&str; 2] = ["module_reloading"; 2];
+const VAULT_RELOAD_TRANSIENT_TEXT: &str = "credentials service unreachable (transient — retry): \
+    vault transport error: vault route remained unavailable: module_reloading — stand-in refusal";
+
+fn assert_scoped_refusal_pair(daemon: &CapturingVaultDaemon) {
+    daemon.assert_healthy();
+    assert_eq!(methods(&daemon.requests()), ["credential.get_scoped"; 2]);
+    assert_eq!(daemon.route_open_count(), 2);
+}
+
+fn vault_reload_test_request(root: &std::path::Path) -> broca_core::RunRequest {
+    let mut req = drift_request(root);
+    req.model = broca_protocol::request::ModelHandle::new("deepseek", "alias-model");
+    req.input = vec![broca_protocol::Message::new(
+        broca_protocol::Role::User,
+        vec![broca_protocol::ContentBlock::Text { text: "hello".into() }],
+    )];
+    req
+}
+
+async fn fresh_store_run_refused_by_vault(
+    label: &str,
+    codes: [&'static str; 2],
+    queued: bool,
+) -> RunError {
+    use broca_module::executor::{StoreRunError, StoreRunMode};
+    let root = fresh_vault_root(label);
+    let daemon = CapturingVaultDaemon::start(&root).await;
+    daemon.refuse_scoped_reads_from_daemon(codes);
+    let provider = resume_http_fixture().await;
+    let executor = executor_with_capturing_vault(&root, &daemon)
+        .await
+        .with_provider_overrides(runtime_overrides(&provider.url));
+    let mut session = store_session().await;
+    let parts = broca_session_loop::parts::SharedParts::new(Box::new(
+        broca_session_loop::parts::MemoryParts::default(),
+    ));
+    let mut req = vault_reload_test_request(&root);
+    if queued {
+        req.submission_id = Some(broca_protocol::SubmissionId("fixture-submission".into()));
+    }
+    let end = serve_store_run(&executor, &mut session, &parts, req, StoreRunMode::Fresh).await;
+    assert_scoped_refusal_pair(&daemon);
+    assert!(session.operations.run.is_none(), "refused admission must not write RunStart");
+    assert!(provider.requests.lock().unwrap().is_empty());
+
+    drop(executor);
+    drop(daemon);
+    std::fs::remove_dir_all(root).unwrap();
+    match end.result {
+        Err(StoreRunError::Admission(error)) => error,
+        other => panic!("expected a pre-start admission refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn vault_reload_proof_requires_both_scoped_refusals_on_a_fresh_queued_run() {
+    let _catalog = install_deepseek_test_catalog();
+    let proved = fresh_store_run_refused_by_vault("queued-double-reload", DOUBLE_VAULT_RELOAD, true).await;
+    let control = fresh_store_run_refused_by_vault(
+        "queued-mixed-refusals",
+        ["unknown_channel", "module_reloading"],
+        true,
+    ).await;
+    let RunError::VaultReloadRefused(proved_text) = &proved else {
+        panic!("expected the double reload proof, got {proved:?}");
+    };
+    let RunError::Transient(control_text) = &control else {
+        panic!("a stale route then reload must stay transient, got {control:?}");
+    };
+    assert_eq!(proved_text, VAULT_RELOAD_TRANSIENT_TEXT);
+    assert_eq!(proved_text, control_text);
+    assert_eq!(proved.to_string(), control.to_string());
+}
+
+#[tokio::test]
+async fn vault_reload_proof_also_marks_fresh_direct_admission() {
+    let _catalog = install_deepseek_test_catalog();
+    let error = fresh_store_run_refused_by_vault("direct-double-reload", DOUBLE_VAULT_RELOAD, false).await;
+    assert!(matches!(error, RunError::VaultReloadRefused(ref text) if text == VAULT_RELOAD_TRANSIENT_TEXT), "{error:?}");
+}
+
+#[tokio::test]
+async fn vault_reload_proof_does_not_change_resume_refusal() {
+    use broca_module::executor::{StoreRunError, StoreRunMode};
+    let _catalog = install_deepseek_test_catalog();
+    let root = fresh_vault_root("resume-double-reload");
+    let daemon = CapturingVaultDaemon::start_handling_reports(&root, ReportScript::NeedsReauth).await;
+    daemon.record.lock().unwrap().reported = true;
+    let provider = resume_http_fixture().await;
+    let executor = executor_with_capturing_vault(&root, &daemon)
+        .await
+        .with_provider_overrides(runtime_overrides(&provider.url));
+    let mut session = store_session().await;
+    let parts = broca_session_loop::parts::SharedParts::new(Box::new(
+        broca_session_loop::parts::MemoryParts::default(),
+    ));
+    // Let the first admission write a real RunStart but pause without calling the provider.
+    let mut req = vault_reload_test_request(&root);
+    let paused = serve_store_run(&executor, &mut session, &parts, req.clone(), StoreRunMode::Fresh)
+        .await.result.unwrap();
+    assert_eq!(paused.paused, Some(broca_protocol::PauseReason::AuthRequired));
+    assert_eq!(methods(&daemon.requests()), ["credential.get_scoped"]);
+    assert_eq!(daemon.route_open_count(), 1);
+
+    daemon.refuse_scoped_reads_from_daemon(DOUBLE_VAULT_RELOAD);
+    req.input.clear();
+    let end = serve_store_run(&executor, &mut session, &parts, req, StoreRunMode::Resume).await;
+    daemon.assert_healthy();
+    assert_eq!(methods(&daemon.requests()), ["credential.get_scoped"; 3]);
+    assert_eq!(daemon.route_open_count(), 2);
+    assert!(provider.requests.lock().unwrap().is_empty());
+    let Err(StoreRunError::Admission(error @ RunError::Transient(_))) = end.result else {
+        panic!("a resumed run must keep the original transient refusal, got {:?}", end.result);
+    };
+    let original = RunError::Transient(VAULT_RELOAD_TRANSIENT_TEXT.into());
+    assert_eq!(error.to_string(), original.to_string());
+    assert_eq!(format!("{error:?}"), format!("{original:?}"));
+
+    drop(executor);
+    drop(daemon);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn vault_reload_proof_does_not_survive_serving_a_cached_token() {
+    if !run_catalog_drift_child("vault_reload_proof_does_not_survive_serving_a_cached_token") {
+        return;
+    }
+    let root = fresh_vault_root("cached-double-reload");
+    let daemon = CapturingVaultDaemon::start(&root).await;
+    daemon.refuse_scoped_reads_from_daemon(DOUBLE_VAULT_RELOAD);
+    let executor = executor_with_capturing_vault(&root, &daemon).await;
+    let vault = executor.vault.as_ref().unwrap();
+    let token = cached_token(None);
+    vault.cache.insert("apikey:deepseek".into(), token.clone());
+
+    let auth = executor
+        .decide_auth("deepseek", None, true, Some(AuthMethod::ApiKey), None)
+        .await
+        .unwrap_or_else(|error| panic!("the cached credential must admit the run: {error}"));
+    assert_scoped_refusal_pair(&daemon);
+    assert!(matches!(auth.mode, AuthMode::Secret(served) if served == token.token));
+    assert_eq!(auth.selection.unwrap().vault_request, None);
+    assert_vault_health_serving_cached(&root, Arc::clone(&vault.gauge)).await;
+
+    drop(executor);
+    drop(daemon);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Observe the executor's vault gauge through the same health probe as a daemon would.
+async fn assert_vault_health_serving_cached(
+    root: &std::path::Path,
+    gauge: Arc<broca_module_serve::serve::VaultGauge>,
+) {
+    use subc_protocol::session::{HealthStatus, ModuleControlRequest, ModuleControlResponse};
+    use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, Priority, PROTOCOL_VERSION};
+    use subc_transport::{read_frame, write_frame};
+
+    let opener = broca_module::DefaultOpener::new(
+        Arc::new(broca_core::FileLeaseStore::new(root.join("leases"))),
+        Arc::new(NeverRuns),
+        Arc::new(broca_module::store_open::StoreSlot::awaiting_key(root, None)),
+    );
+    let registry = Arc::new(broca_module::LineageRegistry::new(Arc::new(opener)));
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(server);
+    let serve = broca_module_serve::serve_connection(read, write, "broca", registry.clone(), registry, gauge);
+    let probe = async move {
+        let flags = Flags::new(false, Priority::Passive, false);
+        let hello = read_frame(&mut client).await.unwrap().unwrap();
+        assert_eq!(hello.header.ty, FrameType::Hello);
+        let ack = Frame::build(
+            FrameType::HelloAck, flags, 0, 0, hello.header.corr,
+            serde_json::to_vec(&ModuleHelloAckBody {
+                resume_token: None,
+                negotiated_ver: PROTOCOL_VERSION,
+                subc_ops: vec![],
+                subc_capabilities: vec![],
+                storage: None,
+                machine_id: None,
+            }).unwrap(),
+        ).unwrap();
+        write_frame(&mut client, &ack).await.unwrap();
+        let probe = Frame::build(
+            FrameType::Request, flags, 0, 0, 2,
+            serde_json::to_vec(&ModuleControlRequest::HealthCheck {}).unwrap(),
+        ).unwrap();
+        write_frame(&mut client, &probe).await.unwrap();
+        let reply = read_frame(&mut client).await.unwrap().unwrap();
+        assert_eq!((reply.header.ty, reply.header.channel, reply.header.corr), (FrameType::Response, 0, 2));
+        serde_json::from_slice::<ModuleControlResponse>(&reply.body).unwrap()
+    };
+    let (served, health) = broca_test_support::wait_for(
+        "the vault health reply",
+        async { tokio::join!(serve, probe) },
+        || "the health probe uses an in-memory connection".into(),
+    ).await;
+    served.unwrap();
+    let ModuleControlResponse::HealthCheck { status, detail, metrics, .. } = health else {
+        panic!("expected a health.check response");
+    };
+    assert_eq!(status, HealthStatus::Degraded);
+    assert_eq!(detail.as_deref(), Some("vault unreachable; serving cached credentials"));
+    assert_eq!(metrics.unwrap()["vault"], "broken");
 }
 
 /// Rows for scoped-read tests: the synthetic key has one metadata match whose id differs,

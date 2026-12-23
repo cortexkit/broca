@@ -35,6 +35,7 @@ use crate::codec::{
 use crate::interned::{Interned, SharedJson};
 use crate::{message, values};
 
+mod outcome_display;
 mod tool_removals;
 use broca_protocol::session_change::ToolRemoval;
 use tool_removals::{moved_subject, validate_refresh_applied};
@@ -522,7 +523,18 @@ message! {
 }
 
 message! {
-    /// One tool call's identity and times, as reads serve them.
+    /// A terminal's display facts, separate from the times used by older readers.
+    #[derive(Debug, Clone, PartialEq, Serialize)]
+    pub struct CallDisplayFact {
+        1 opt finished_at_ms: u64,
+        /// The event's open outcome string, including values this reader doesn't recognize.
+        2 opt outcome: String,
+        3 opt output_bytes: u64,
+    }
+}
+
+message! {
+    /// One tool call's stored identity and display facts.
     #[derive(Debug, Clone, PartialEq, Serialize)]
     pub struct CallFacts {
         /// The call's id in the message.
@@ -548,6 +560,8 @@ message! {
         /// after the tool turn's results have been placed without rereading the intent.
         #[serde(skip_serializing_if = "Option::is_none")]
         9 opt tool_route: broca_protocol::json::Json,
+        #[serde(skip_serializing)]
+        10 opt display_fact: Box<CallDisplayFact>,
     }
 }
 
@@ -1168,6 +1182,18 @@ values! {
 }
 
 message! {
+    /// The display facts recorded with a tool outcome, before the turn places its results.
+    #[derive(Debug, Clone, PartialEq, Serialize)]
+    pub struct OutcomeDisplayFact {
+        1 opt finished_at_ms: u64,
+        2 opt outcome: String,
+        3 opt output_bytes: u64,
+        /// Closed call facts keep this classification in their own `unanswered` field.
+        4 opt unanswered: Unanswered,
+    }
+}
+
+message! {
     /// A tool call's terminal: the ledger half of its `ToolReply`.
     #[derive(Debug, Clone, PartialEq, Serialize)]
     pub struct ToolOutcome {
@@ -1200,6 +1226,11 @@ message! {
         /// It does not mint a new key. Older readers can still settle the outcome by call order.
         #[serde(skip_serializing_if = "Option::is_none")]
         13 opt unsent_intent_key: String,
+        #[serde(skip_serializing)]
+        14 opt display_fact: OutcomeDisplayFact,
+        /// The display-only activity recorded with this outcome, not the log's activity time.
+        #[serde(skip_serializing)]
+        15 opt activity_watermark_ms: u64,
     }
 }
 

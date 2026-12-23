@@ -122,6 +122,8 @@ struct Executor {
     lane: Lane,
     requests: Arc<Mutex<Vec<Vec<u8>>>>,
     rechecks: AtomicUsize,
+    /// Routing keeps refusing the continuation at its spending limit on every check.
+    hold_continuation: std::sync::atomic::AtomicBool,
     recheck_waited: Mutex<Option<bool>>,
     walls: Mutex<Vec<(u64, u64, Option<u64>)>>,
     held: Arc<crate::held_slots::HeldSlots>,
@@ -207,7 +209,7 @@ impl AccountContinue<Model> for Accounts<'_> {
             wall.observed_at_ms,
             wall.retry_after_s,
         ));
-        if self.recheck {
+        if self.recheck && !self.executor.hold_continuation.load(Ordering::SeqCst) {
             Answer::Move(Box::new(Move {
                 selection: selection(self.executor.lane, "next-sign-in"),
                 account: "next-sign-in".into(),
@@ -448,6 +450,7 @@ impl Fixture {
             lane,
             requests: Default::default(),
             rechecks: AtomicUsize::new(0),
+            hold_continuation: Default::default(),
             recheck_waited: Mutex::new(None),
             walls: Default::default(),
             held: crate::held_slots::HeldSlots::new(),
@@ -699,6 +702,16 @@ async fn spend_limit_writer_admission_starts_without_an_account_and_refreezes_on
     .await;
     fixture.start().await;
     assert_eq!(fixture.count_sends(), 0);
+    assert!(
+        fixture
+            .actor
+            .session
+            .head()
+            .features
+            .iter()
+            .any(|feature| { feature == broca_records::floor::LOGICAL_SERVICE_TIER_FEATURE }),
+        "a fresh Standard run has the feature floor even while spending is paused"
+    );
     let sample = fixture.sample("admission").await;
     assert_eq!(sample.result["reason"], "spend_limit");
     assert!(sample.result.get("auth_selection").is_none());
@@ -988,4 +1001,130 @@ async fn spend_limit_writer_does_not_consult_the_owner_for_a_subscription() {
     fixture.start().await;
     assert_eq!(fixture.count_sends(), 1);
     assert!(fixture.executor.budget.requests.lock().unwrap().is_empty());
+}
+
+/// A run that `lane` paused after `records` ledger records. With `sealed`, those were sealed
+/// before the pause, and the session was opened again since.
+async fn paused_after(
+    lane: Lane,
+    replies: Vec<BudgetReply>,
+    records: usize,
+    sealed: bool,
+) -> Fixture {
+    let name = format!("pause-cost-{}-{records}-{sealed}", lane as u8);
+    let mut fixture = Fixture::new(&name, lane, replies).await;
+    fixture.start().await;
+    let session = &mut fixture.actor.session;
+    let (_, pause) = session.newest_pause(RUN).await.unwrap().unwrap();
+    // Stands in for the records of the run's earlier steps. A long run's are sealed while it
+    // still runs; its pause comes after them.
+    let step = Record::StructuredDowngraded(broca_session_store::record::StructuredDowngraded {
+        run_id: RUN.into(),
+    });
+    session.append(&vec![step; records], true).await.unwrap();
+    if sealed {
+        session.seal(None, START).await.unwrap();
+    }
+    session
+        .append(&[Record::Pause((*pause).clone())], true)
+        .await
+        .unwrap();
+    if sealed {
+        fixture = fixture.reopen().await;
+    }
+    fixture
+}
+
+/// The stored bytes `backend` has read so far, from sealed history and the open log.
+fn stored_bytes_read(backend: &MemoryBackend) -> usize {
+    backend.object_bytes_read() + backend.log_bytes_read()
+}
+
+/// A run can wait at a spending limit for as long as the limit's period lasts, and its actor
+/// checks once a minute whether it may go on. Everything the check needs is in memory, so it
+/// reads nothing stored, however long the run is: every send, read and stop of the session waits
+/// while it reads.
+#[tokio::test]
+async fn spend_limit_check_of_a_waiting_run_reads_nothing_stored() {
+    let refuse = || BudgetReply::answer(Verdict::Refuse { limit: limit(21) });
+    let hold = || BudgetReply::answer(Verdict::allow_with_hold("example-hold", RESET + 600_000));
+    let allow = || BudgetReply::answer(Verdict::allow());
+    let mut read = Vec::new();
+    // The question is the spending service's own, or routing's about moving to another account.
+    // A continuation reads the step's attempts too; a process that opened the session after
+    // they were sealed has them only in storage, so it is measured in the process that paused.
+    for (lane, sealed) in [
+        (Lane::Api, true),
+        (Lane::Api, false),
+        (Lane::Continuation, false),
+    ] {
+        for records in [1_000, 50_000] {
+            let replies = match (lane, sealed) {
+                (Lane::Continuation, _) => vec![allow()],
+                // The new process asks for the run's hold again.
+                (_, true) => vec![hold(), refuse(), hold(), refuse(), refuse()],
+                (_, false) => vec![hold(), refuse(), refuse(), refuse()],
+            };
+            let mut fixture = paused_after(lane, replies, records, sealed).await;
+            fixture
+                .executor
+                .hold_continuation
+                .store(true, Ordering::SeqCst);
+            let sends = fixture.count_sends();
+            if !sealed {
+                fixture.actor.arm_spend_limit(true).await;
+            }
+            // The check at the open asks at once; the next is the one the minute timer makes.
+            fixture.tick(START).await;
+            assert_eq!(fixture.executor.rechecks.load(Ordering::SeqCst), 1);
+            let before = stored_bytes_read(fixture.backend);
+            fixture.tick(START + 60_000).await;
+            let bytes = stored_bytes_read(fixture.backend) - before;
+            read.push((lane as u8, sealed, records, bytes));
+            assert_eq!(fixture.executor.rechecks.load(Ordering::SeqCst), 2);
+            assert_eq!(*fixture.executor.recheck_waited.lock().unwrap(), Some(true));
+            assert_eq!(fixture.count_sends(), sends);
+            let _ = std::fs::remove_dir_all(&fixture.root);
+        }
+    }
+    assert!(
+        read.iter().all(|(_, _, _, bytes)| *bytes == 0),
+        "stored bytes read by one check, by (lane, sealed, records): {read:?}"
+    );
+}
+
+/// A pause for an account limit or a sign-in is found in memory too. Only the attempt that met
+/// the account limit can need storage, when it was sealed before the session was opened: then
+/// one block is read for it, not the run.
+#[tokio::test]
+async fn account_pauses_of_a_long_run_are_found_without_reading_the_run() {
+    let mut read = Vec::new();
+    for lane in [Lane::AccountLimit, Lane::AuthRequired] {
+        for sealed in [true, false] {
+            for records in [1_000, 50_000] {
+                let fixture = paused_after(lane, Vec::new(), records, sealed).await;
+                let before = stored_bytes_read(fixture.backend);
+                let pause = match lane {
+                    Lane::AccountLimit => fixture.actor.current_account_limit().await,
+                    _ => fixture.actor.current_sign_in().await,
+                };
+                assert!(pause.unwrap().is_some());
+                let bytes = stored_bytes_read(fixture.backend) - before;
+                read.push((lane as u8, sealed, records, bytes));
+                let _ = std::fs::remove_dir_all(&fixture.root);
+            }
+        }
+    }
+    println!("stored bytes read, by (lane, sealed, records): {read:?}");
+    for (lane, sealed, _, bytes) in &read {
+        let bound = if *lane == Lane::AccountLimit as u8 && *sealed {
+            32 * 1024
+        } else {
+            0
+        };
+        assert!(
+            *bytes <= bound,
+            "stored bytes read, by (lane, sealed, records): {read:?}"
+        );
+    }
 }

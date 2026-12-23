@@ -1084,6 +1084,7 @@ impl ProjectRig {
                     result_format: None,
                     held_reply: true,
                 },
+                Some(&subc_protocol::call_mode::CallMode::Codemode),
                 project,
             )
             .await
@@ -1223,6 +1224,7 @@ async fn revoke_start_gate_does_not_delay_a_standing_deny() {
                 result_format: None,
                 held_reply: true,
             },
+            Some(&subc_protocol::call_mode::CallMode::Codemode),
             Some("project-a"),
         )
         .await
@@ -1316,6 +1318,7 @@ async fn always_grants_are_project_scoped_listed_and_revocable_through_the_tool_
         list["grants"][0]["scope_label"],
         "Send private content to typesafe always in project-a"
     );
+    assert_eq!(list["grants"][0].get("ends_with_holder"), None);
     let revoke = permissions
         .answer(
             br#"{"name":"permissions.revoke","arguments":{"id":"card-1"}}"#,

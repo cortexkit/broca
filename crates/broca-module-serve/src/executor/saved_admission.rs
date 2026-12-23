@@ -13,6 +13,7 @@ use super::{
 use broca_module_serve::account_routing::replay_saved_admission;
 use broca_module_serve::serves::GatewayListing;
 use broca_protocol::SessionScope;
+use broca_provider::service_tier::levels::TierRoute;
 use broca_provider::wire::FrozenRenderConfig;
 use broca_session_store::record::{Record, SpendLimitQuestion, ValidatedRoutingAdmission};
 use std::borrow::Cow;
@@ -184,6 +185,7 @@ pub(super) fn approved_render(
         Saved::Ready(saved),
         AccountChoice::Routed {
             service_tier_chosen: Some(level),
+            method,
             ..
         },
         Some(prior),
@@ -197,11 +199,26 @@ pub(super) fn approved_render(
         .served_provider
         .as_deref()
         .unwrap_or(prior.config.model.provider_module_id.as_str());
+    // A service tier belongs to the account's own provider id, not to the catalog's vendor.
+    let account_provider = prior
+        .config
+        .account_route
+        .as_ref()
+        .map_or(prior.config.model.provider_module_id.as_str(), |route| {
+            route.provider.as_str()
+        });
+    let route = TierRoute::new(
+        account_provider,
+        None,
+        frozen.family_id,
+        *method != broca_module_serve::AuthMethod::Gateway,
+    );
     let changed = broca_catalog::live::apply_approved_service_tier(
         model_list.for_run(&prior.config),
         &mut frozen,
         level,
         saved.admission.base_wire_model_id.as_deref(),
+        route,
         provider,
         prior.config.model.model_id.as_str(),
     )?;

@@ -8,9 +8,15 @@
 //! ([`contract_prompt`]). Deriving it copies every window message, so a compacted run keeps it
 //! and at each step takes in only the messages placed since the last one. A placed message
 //! changes only when delivered text is joined into it, which the conversation fold records
-//! (`Conversation::changes`); that, a new window start, a new enrollment or a new list of the
-//! window's runs derives it again from the window's first message. Debug builds compare it with
-//! the prompt derived whole at every step.
+//! (`Conversation::changes`); that or a new window start derives it again from the window's first
+//! message. Debug builds compare it with the prompt derived whole at every step.
+//!
+//! A run leaves its stored prompt to the session's next run with its transcript (see
+//! `compaction::window`). That run reads another copy of the conversation, so it keeps the prompt
+//! when each message taken in still came from the same records. Everything else that shapes these
+//! messages follows from that: their runs started at the same messages, under the warning rules
+//! their starts froze; the repetition counters a cut kept belong to the window's start; and the
+//! session enrolled before the first run that keeps a prompt, or never.
 
 use std::sync::Arc;
 
@@ -23,6 +29,7 @@ use broca_records::record::ComputedTagRules;
 use broca_session_store::fold::conversation::{ChangeMark, Conversation};
 use broca_session_store::session::EnrollmentOverlay;
 
+use super::window::Content;
 use crate::run::LoopError;
 use crate::writer::Writer;
 
@@ -42,32 +49,20 @@ struct KeptEpisodes {
 }
 
 /// What the kept prompt was derived under: a change to any of it derives it again.
+#[derive(PartialEq)]
 struct Key {
     session: String,
-    window_start: u64,
-    /// The newest message placed before the session enrolled, for a session that enrolled.
-    enrolled_through: Option<u64>,
-    /// The window's runs, by the list the run holds.
-    episodes: Arc<RenderHistory>,
     after_input: bool,
-}
-
-impl PartialEq for Key {
-    fn eq(&self, other: &Self) -> bool {
-        self.session == other.session
-            && self.after_input == other.after_input
-            && self.window_start == other.window_start
-            && self.enrolled_through == other.enrolled_through
-            && Arc::ptr_eq(&self.episodes, &other.episodes)
-    }
 }
 
 struct Kept {
     key: Key,
+    window_start: u64,
     /// Where the conversation's record of changes stood when the last messages were taken in.
     seen: ChangeMark,
-    /// How many window messages were taken in.
+    /// How many window messages were taken in, and what tells the content of each.
     taken: usize,
+    contents: Vec<Content>,
     /// The sealed messages a transcript put in front (`front` of them), then the window's.
     prompt: Vec<Message>,
     front: usize,
@@ -162,6 +157,10 @@ fn suppressed_placeholder(position: u64) -> Message {
 thread_local! {
     /// How many window messages this thread copied into a stored prompt on the contract.
     pub(crate) static TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Has this thread's runs derive their stored prompt whole at every step, so a test can compare
+    /// the requests of a kept prompt with those of a prompt derived whole.
+    pub(crate) static DERIVED_AT_EVERY_STEP: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// Counts `count` window messages copied into a stored prompt, for the tests that check how
@@ -206,31 +205,81 @@ impl KeptPrompt {
     pub(crate) fn window_moved(&self, window_start: u64) -> bool {
         self.0
             .as_ref()
-            .is_some_and(|kept| kept.key.window_start != window_start)
-    }
-
-    fn key<W: Writer>(
-        writer: &W,
-        conversation: &Conversation,
-        episodes: &Arc<RenderHistory>,
-        enrollment: Option<&EnrollmentOverlay>,
-        after_input: bool,
-    ) -> Key {
-        Key {
-            session: writer.session_id(),
-            window_start: conversation.window_start(),
-            enrolled_through: enrollment.map(EnrollmentOverlay::through_ordinal),
-            episodes: Arc::clone(episodes),
-            after_input,
-        }
+            .is_some_and(|kept| kept.window_start != window_start)
     }
 
     fn keeps(&self, key: &Key, conversation: &Conversation) -> bool {
+        #[cfg(test)]
+        if DERIVED_AT_EVERY_STEP.with(std::cell::Cell::get) {
+            return false;
+        }
         self.0.as_ref().is_some_and(|kept| {
             kept.key == *key
-                && kept.taken <= conversation.messages.len()
-                && conversation.changes.messages_since(kept.seen).is_none()
+                && match conversation.changes.messages_since(kept.seen) {
+                    None => true,
+                    // The conversation can't tell: it is another copy of the one the last step
+                    // read, or a seal or an undo replaced its messages. A window that starts
+                    // elsewhere starts with a message of other records.
+                    Some(0) => conversation
+                        .messages
+                        .get(..kept.taken)
+                        .is_some_and(|messages| {
+                            kept.contents
+                                .iter()
+                                .zip(messages)
+                                .all(|(kept, message)| kept.is(message))
+                        }),
+                    Some(_) => false,
+                }
         })
+    }
+
+    /// The bytes the kept prompt holds beside the texts it shares with the window's messages.
+    pub(crate) fn held_bytes(&self) -> usize {
+        fn unshared(text: &broca_protocol::text::Text) -> usize {
+            if text.is_shared() {
+                0
+            } else {
+                text.len()
+            }
+        }
+        let Some(kept) = &self.0 else {
+            return 0;
+        };
+        let content = |block: &ContentBlock| match block {
+            ContentBlock::Text { text } | ContentBlock::TextWithState { text, .. } => {
+                unshared(text)
+            }
+            ContentBlock::ToolCall(call) => {
+                call.tool_call_id.0.capacity() + call.tool_name.capacity()
+            }
+            ContentBlock::ToolResult(result) => {
+                let text = match &result.output {
+                    broca_protocol::content::ToolOutput::Text { text } => unshared(text),
+                    _ => 0,
+                };
+                result.tool_call_id.0.capacity() + text
+            }
+            _ => 0,
+        };
+        let messages: usize = kept
+            .prompt
+            .iter()
+            .map(|message| {
+                message.content.capacity() * std::mem::size_of::<ContentBlock>()
+                    + message.content.iter().map(content).sum::<usize>()
+            })
+            .sum();
+        kept.prompt.capacity() * std::mem::size_of::<Message>()
+            + kept.contents.capacity() * std::mem::size_of::<Content>()
+            + messages
+    }
+
+    /// This prompt as a run leaves it for the next: without the copy of the run's own list of
+    /// runs its requests carried, which the next run's list replaces.
+    pub(crate) fn between_runs(mut self) -> Self {
+        self.1 = None;
+        self
     }
 
     /// Brings the kept prompt up to `writer`'s window, read under `enrollment` with the window's
@@ -244,8 +293,15 @@ impl KeptPrompt {
         after_input: bool,
     ) -> Result<(), LoopError> {
         let conversation = writer.conversation();
-        let key = Self::key(writer, conversation, episodes, enrollment, after_input);
+        let key = Key {
+            session: writer.session_id(),
+            after_input,
+        };
         let keeps = self.keeps(&key, conversation);
+        // Where the writer's own record of changes stands. A copy that holds everything keeps a
+        // record of its own, whose marks the next step's comparison would read as "everything
+        // changed", so that every later step derived the prompt again.
+        let seen = conversation.changes.mark();
         let whole;
         let conversation = if !keeps && !conversation.released_ordinals().is_empty() {
             whole = crate::writer::whole_conversation(writer).await?;
@@ -256,8 +312,10 @@ impl KeptPrompt {
         if !keeps {
             self.0 = Some(Kept {
                 key,
+                window_start: conversation.window_start(),
                 seen: ChangeMark::default(),
                 taken: 0,
+                contents: Vec::new(),
                 prompt: Vec::new(),
                 front: 0,
                 front_of: None,
@@ -267,7 +325,7 @@ impl KeptPrompt {
             });
         }
         let kept = self.0.as_mut().expect("set above");
-        kept.seen = conversation.changes.mark();
+        kept.seen = seen;
         let first = conversation.window_start() - 1;
         let from = kept.taken;
         let corrected_starts = after_input.then(|| {
@@ -284,6 +342,7 @@ impl KeptPrompt {
         });
         let start = conversation.window_start();
         for (index, placed) in conversation.messages.iter().enumerate().skip(from) {
+            let content = Content::of(placed);
             let placed = placed
                 .held()
                 .ok_or(broca_session_store::fold::conversation::NotHeld {
@@ -301,6 +360,7 @@ impl KeptPrompt {
             let position = first + index as u64;
             message.ordinal = Some(position);
             kept.taken = index + 1;
+            kept.contents.push(content);
             if enrollment.is_some_and(|overlay| overlay.suppressed(position + 1)) {
                 message = suppressed_placeholder(position);
             }
