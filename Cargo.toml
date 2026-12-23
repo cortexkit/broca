@@ -25,6 +25,7 @@ members = [
     "crates/broca-memory-relief",
     "crates/broca-session-store",
     "crates/broca-session-loop",
+    "crates/broca-neutral",
 ]
 # The session store's fuzz targets build on nightly with cargo-fuzz, in a workspace of their
 # own, so the normal build, the gate and CI never build them.
@@ -56,9 +57,10 @@ repository = "https://github.com/cortexkit/broca"
 
 [workspace.dependencies]
 broca-owner-only = { path = "crates/broca-owner-only" }
-# broca-session-store is linked from Git by other programs. The shared crates it reaches
-# (itself, broca-protocol, broca-records and broca-owner-only) take a range here, so that such a
-# program can resolve its own patch version; Cargo.lock fixes the version broca builds with.
+# broca-session-store and broca-neutral are linked from Git by other programs. The shared crates
+# they reach (their own, and those of broca-protocol, broca-records and broca-owner-only) take a
+# range here, so that such a program can resolve its own patch version; Cargo.lock fixes the
+# version broca builds with.
 # Everything only broca's own programs use keeps an exact version.
 cortexkit-anthropic-policy = "0.1.4"
 cortexkit-chatgpt-policy = "=0.1.1"
