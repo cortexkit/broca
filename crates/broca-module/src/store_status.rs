@@ -1623,6 +1623,8 @@ fn predicted_end<B: SessionBackend>(
         interrupt_reason,
         error,
     };
+    // A frozen run with anything left to recover never gets here: the reader has its actor open
+    // the session first. The freeze is passed so that both decide by the same rule.
     match crate::store_actor::recovery_mode(run, session.operations.harness_freeze.is_some()) {
         None => Ok(None),
         // The writer must close out a recorded submit or decide whether to resume the cut run.

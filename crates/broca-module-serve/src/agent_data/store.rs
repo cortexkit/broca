@@ -444,6 +444,7 @@ impl Driver {
         )
         .await
         .map_err(|e| unavailable(format!("{e:?}")))?;
+        // The busy check below would refuse this too, but as pending work.
         if op == Op::Prepare && view.operations.harness_freeze.is_some() {
             return Err(harness_freeze_refusal(reference));
         }

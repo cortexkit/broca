@@ -283,7 +283,8 @@ impl StoreRuntime {
 
     /// The deadline of the session `key`, kept in the ephemeral root and read as `view`, by the
     /// rule retention's pass deletes it by (`retention::store::session_deadline`): a storage
-    /// policy its starter froze, else its older retention seconds, ended sooner by a release.
+    /// policy its starter froze, else its older retention seconds, ended sooner by a release. That
+    /// rule gives a session frozen for a move to another harness no deadline.
     /// The session's records are read only when `retention` doesn't already know its deadline at
     /// the view's position; what they give is kept there, so each operation on a closed session
     /// doesn't read its whole history again.
@@ -294,9 +295,6 @@ impl StoreRuntime {
         retention: Option<&crate::retention::RetentionService>,
     ) -> Result<Option<u64>, OpenError> {
         let operations = &view.operations;
-        if operations.harness_freeze.is_some() {
-            return Ok(None);
-        }
         // A session whose first run set no retention seconds, with no storage policy and no
         // release, has no deadline, which its folded state alone says.
         if operations.retention_policy.is_none()

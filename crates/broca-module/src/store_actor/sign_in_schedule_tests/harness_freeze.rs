@@ -184,3 +184,29 @@ async fn harness_freeze_keeps_a_new_pause_from_an_interrupt_that_waits() {
         }
     }
 }
+
+/// A turn that was running when the freeze came may still pause. No timer is started for that
+/// pause, because it could resume nothing.
+#[tokio::test]
+async fn harness_freeze_arms_no_timer_for_a_pause() {
+    for frozen in [false, true] {
+        let mut fixture = Fixture::new(
+            &format!("unarmed-{frozen}"),
+            vec![RoutingReply::Hold(Some(2_000))],
+        )
+        .await;
+        fixture.check().await;
+        if frozen {
+            fixture
+                .actor
+                .append_own(Record::HarnessFrozen(HarnessFrozen {
+                    move_id: "move-one".into(),
+                    request_key: "freeze-one".into(),
+                }))
+                .await
+                .unwrap();
+        }
+        fixture.actor.arm_account_limit().await;
+        assert_eq!(fixture.actor.account_limit_timer.is_some(), !frozen);
+    }
+}

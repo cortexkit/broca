@@ -176,3 +176,102 @@ async fn an_adoption_is_recorded_and_starts_nothing() {
     assert!(!starts(&session));
     assert!(executor.provider.inner.calls().is_empty());
 }
+
+/// Until its owner's first send, an imported chat answers everybody else by who owns it. The
+/// freeze doesn't change that answer, whichever kind of send asks.
+#[tokio::test]
+async fn harness_freeze_answers_strangers_to_an_imported_chat_as_before() {
+    let owner = BindPrincipal::Reserved {
+        module_id: "prefrontal-core".into(),
+    };
+    let executor = Arc::new(executor(vec![text_step("a1", "never sent")], None));
+    let (session, parts) = create().await;
+    let (commands, actor) = serve(session, &executor, &parts);
+    let (reply, answer) = oneshot::channel();
+    commands
+        .send(LineageCmd::Import {
+            request: Box::new(broca_core::ImportRequest {
+                project_id: None,
+                principal: Some(owner),
+                run_id: broca_protocol::RunId("import".into()),
+                session: bind(),
+                messages: vec![broca_protocol::Message::new(
+                    broca_protocol::Role::User,
+                    vec![broca_protocol::ContentBlock::Text {
+                        text: "from another runner".into(),
+                    }],
+                )],
+                origin: broca_core::import::ImportOrigin {
+                    source_ref: "fixture:transcript".into(),
+                },
+            }),
+            reply,
+        })
+        .unwrap();
+    let imported = answer.await.unwrap();
+    assert!(
+        matches!(imported, crate::actor::ImportOutcome::Imported(_)),
+        "{imported:?}"
+    );
+    drop(commands);
+    let mut records: Vec<Record> = (actor.await.unwrap().records_from(0).await.unwrap())
+        .into_iter()
+        .map(|(_, record)| record)
+        .filter(|record| !matches!(record, Record::WriterOpened(_)))
+        .collect();
+    for record in &mut records {
+        if let Record::RunStart(start) = record {
+            // An import from a file also names its messages' ids, and only such an import waits
+            // for its owner.
+            start.imported_ids = Some(broca_session_store::record::ImportedIds {
+                log: broca_session_store::codec::Id128([1; 16]),
+                generation: broca_session_store::codec::Id128([2; 16]),
+                seq: 1,
+            });
+        }
+    }
+
+    let mut answers = Vec::new();
+    for frozen in [false, true] {
+        let (mut session, _) = create().await;
+        session.append(&records, true).await.unwrap();
+        if frozen {
+            session.append(&[freeze()], true).await.unwrap();
+        }
+        assert!(session.operations.owner.awaiting_import_admission());
+        let before = session.next_seq();
+        let (commands, actor) = serve(session, &executor, &parts);
+        for order in [None, Some(json!({"modes": ["steer", "idle_start"]}))] {
+            let mut message = request("let me in");
+            message.principal = Some(BindPrincipal::Reserved {
+                module_id: "stranger".into(),
+            });
+            message.scope = SendScope::Unstamped;
+            let (reply, answer) = oneshot::channel();
+            commands
+                .send(LineageCmd::Send {
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(broca_protocol::RunId("stranger".into())),
+                    request: Box::new(message),
+                    kind: crate::RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: order.map(|order| Box::new(serde_json::from_value(order).unwrap())),
+                    reply,
+                })
+                .unwrap();
+            let answer = answer.await.unwrap();
+            assert!(matches!(answer, SendOutcome::ScopeRefused(_)), "{answer:?}");
+            answers.push(answer);
+        }
+        drop(commands);
+        assert_eq!(actor.await.unwrap().next_seq(), before);
+    }
+    assert_eq!(answers[..2], answers[2..]);
+}

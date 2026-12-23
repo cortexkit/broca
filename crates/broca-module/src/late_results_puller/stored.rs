@@ -180,13 +180,8 @@ async fn rebuild_registrations(
     if waiting.iter().any(|key| !keys.contains(*key)) {
         return Err("open call has no durable intent".into());
     }
-    let lineage = StoredLineage::from(HeldCallRecords {
-        records,
-        run: Some(Box::new(latest.clone())),
-        foreign: Vec::new(),
-        confirmed_through: u64::MAX,
-        frozen: view.operations.harness_freeze.is_some(),
-    });
+    let run = Some(Box::new(latest.clone()));
+    let lineage = StoredLineage::from(HeldCallRecords::of_calls(records, run, Vec::new()));
     let mut registrations = Vec::new();
     for key in &keys {
         let call = lineage
@@ -289,13 +284,7 @@ pub async fn owes_result<B: SessionBackend>(
                     _ => None,
                 })
                 .collect();
-            let lineage = StoredLineage::from(HeldCallRecords {
-                records,
-                run: None,
-                foreign: Vec::new(),
-                confirmed_through: u64::MAX,
-                frozen: session.operations.harness_freeze.is_some(),
-            });
+            let lineage = HeldCallRecords::of_calls(records, None, Vec::new()).into();
             (keys, lineage)
         }
     };
@@ -380,16 +369,23 @@ impl std::fmt::Debug for HeldCallRecords {
 }
 
 impl HeldCallRecords {
-    /// Records that hold nothing but `foreign`, for tests of what keeps them.
-    #[cfg(test)]
-    pub(crate) fn of_foreign(foreign: Vec<String>) -> Self {
+    /// Records read only for what became of single calls, as the rebuild and the withdrawals
+    /// do. Whether the chat is frozen and how far its log is synced decide only how a
+    /// provider's entry is settled ([`StoredLineage::classify`]), which nobody asks of these.
+    fn of_calls(records: Vec<(u64, Record)>, run: Option<Box<Run>>, foreign: Vec<String>) -> Self {
         Self {
-            records: Vec::new(),
-            run: None,
+            records,
+            run,
             foreign,
             confirmed_through: u64::MAX,
             frozen: false,
         }
+    }
+
+    /// Records that hold nothing but `foreign`, for tests of what keeps them.
+    #[cfg(test)]
+    pub(crate) fn of_foreign(foreign: Vec<String>) -> Self {
+        Self::of_calls(Vec::new(), None, foreign)
     }
 
     /// What the records hold, estimated by walking them (see `broca_session_store::held`).
@@ -557,7 +553,6 @@ async fn projected_watches<B: SessionBackend>(
     keys: &[String],
 ) -> Result<StoredLineage, SessionError> {
     let own = broca_session_store::codec::hex(&ledger.head().session_id.0);
-    let frozen = ledger.operations().harness_freeze.is_some();
     let mut foreign = Vec::new();
     {
         let mut suspects =
@@ -580,13 +575,7 @@ async fn projected_watches<B: SessionBackend>(
     records.reverse();
     // Only intake needs the latest run to decide whether to deliver a result. A watch is
     // settled solely by the records of its own call and run.
-    Ok(StoredLineage::from(HeldCallRecords {
-        records,
-        run: None,
-        foreign,
-        confirmed_through: u64::MAX,
-        frozen,
-    }))
+    Ok(HeldCallRecords::of_calls(records, None, foreign).into())
 }
 
 impl StoredLineage {

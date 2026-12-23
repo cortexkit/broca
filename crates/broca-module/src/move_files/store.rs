@@ -268,9 +268,6 @@ impl FileCutArtifacts {
                 let view = Session::view(&memory, addr.clone(), &head.triple, runtime.deployment())
                     .await
                     .map_err(|e| unavailable(format!("{e:?}")))?;
-                if view.operations.harness_freeze.is_some() {
-                    return Err(harness_freeze_refusal(&plan.reference));
-                }
                 if let Some(reason) = store_busy(&view) {
                     return Err(busy(
                         vec![busy_ref(&plan.reference, reason, "source has pending work")],

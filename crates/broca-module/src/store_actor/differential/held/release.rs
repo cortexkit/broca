@@ -767,3 +767,39 @@ async fn shutdown_abandons_a_release_still_waiting_to_be_sent() {
         .await;
     assert_eq!(open, Some(false), "the release was abandoned, not sent");
 }
+
+/// A person's message that waits behind a held call has the provider asked to hand the call back
+/// when the chat opens. A frozen chat doesn't ask, because nothing could go on with the answer.
+#[tokio::test]
+async fn harness_freeze_asks_for_no_held_call_until_the_thaw() {
+    use super::harness_freeze::{freeze, seed, thaw};
+    let initial = held().await;
+    let answer = send(&initial, "steer", person("before the freeze"), None, false).await;
+    assert!(matches!(answer, SendOutcome::Active { .. }), "{answer:?}");
+    let frozen = initial.restarted().await;
+    seed(&frozen, &[freeze()]).await;
+    let thawed = frozen.restarted().await;
+    seed(&thawed, &[thaw()]).await;
+    for (side, asks) in [(&frozen, false), (&thawed, true)] {
+        let (asked, mut seen) = mpsc::unbounded_channel();
+        side.executor.slots.with_releases(HeldReleases::new(
+            "broca".into(),
+            Arc::new(Asked(asked)),
+            |_| {},
+        ));
+        side.registry.actor_for(&side.key).await.unwrap();
+        side.idle().await;
+        if asks {
+            let key = broca_test_support::wait_for("the thawed hold asked", seen.recv(), || {
+                "the waiting message asked for nothing after the thaw".into()
+            })
+            .await;
+            assert_eq!(key, Some(held_key(side, "c1")));
+        } else {
+            // A request goes out on a task of its own, which gets its turn here.
+            side.idle().await;
+            assert!(seen.try_recv().is_err(), "a frozen chat asked its provider");
+        }
+        assert!(side.registry.stop_and_seal().await);
+    }
+}
