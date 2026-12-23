@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use broca_core::capability::ApprovalPolicy;
 use broca_core::capability::ToolManifest;
+use broca_core::compaction_v2::between_runs::RunFacts;
 use broca_core::delivery_order::{appended_text, choose_mode, Boundary};
 use broca_core::output_events::OutputEvent;
 use broca_core::provider::{Provider, StepRuntime};
@@ -1103,6 +1104,7 @@ where
                 seams,
                 compaction.as_ref(),
                 None,
+                None,
             ))
             .await
         }
@@ -1112,6 +1114,7 @@ where
         let after_input = crate::repetition::after_input(&admission.render_config);
         waiting_cut::seal(writer, seams, ctx, after_input).await;
     }
+    compaction_setup::leave_for_next_run(writer, seams, compaction);
     if let Some(transport) = &mut moved_transport {
         transport.finished(&finished);
     }
@@ -1597,88 +1600,32 @@ pub(crate) struct RunTagRules {
     computed: Option<ComputedTagRules>,
 }
 
-/// What a run's start record froze about its part numbers: whether it renders them, and the
-/// number it continues after. A start record never changes once written.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct FrozenTags {
-    render_tags: bool,
-    computed: Option<ComputedTagRules>,
-}
-
-/// The frozen part-number choices of the window's runs, by run id, as a run has read them so
-/// far. Reading a run's start is a lookup in the session's id index, so a run reads each window
-/// run's start once rather than at every step: after its first step, only a run new to the window
-/// costs a lookup. When a seal moves the window's start, the runs that left the window are
-/// dropped; a run never comes back into the window.
-#[derive(Default)]
-pub(crate) struct TagRulesCache {
-    by_run: std::collections::HashMap<String, FrozenTags>,
-    /// The window start the map was last trimmed at.
-    window_start: u64,
-}
-
-/// The part-number choices `start` froze into its run config.
-fn frozen_tags(start: &RunStart) -> Result<FrozenTags, LoopError> {
-    let config = start
-        .run_choices
-        .as_ref()
-        .and_then(|choices| choices.get("config"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    Ok(FrozenTags {
-        render_tags: config["render_tags"].as_bool().unwrap_or(false),
-        computed: decode(config.get("computed_tags").cloned())?,
-    })
-}
-
 /// Each window run's frozen part-number rules, read from its start record: whether it renders
 /// numbers, the number it continues after, and its render config, combined by `rules_for`,
-/// which numbers the run's messages. A run's start is read once and kept in `cache` (see
-/// [`TagRulesCache`]); the render config and the run's place in the prompt are read from
-/// `episodes` at every call.
+/// which numbers the run's messages. A run's start is read once for the open session (see
+/// `run_facts`); the render config and the run's place in the prompt are read from `episodes`
+/// at every call.
 async fn run_tag_rules<W: Writer>(
     writer: &W,
+    parts: &dyn Parts,
     episodes: &[EpisodeRenderInput],
-    cache: &mut TagRulesCache,
+    facts: &RunFacts,
 ) -> Result<Vec<RunTagRules>, LoopError> {
     let conversation = writer.conversation();
     let window = &episodes[conversation.sealed_episodes.len()..];
     let first = (conversation.window_start() - 1) as usize;
-    if cache.window_start != conversation.window_start() {
-        cache.window_start = conversation.window_start();
-        let in_window: std::collections::HashSet<&str> = conversation
-            .episodes
-            .iter()
-            .map(|episode| episode.run_id.as_str())
-            .collect();
-        cache
-            .by_run
-            .retain(|run_id, _| in_window.contains(run_id.as_str()));
-    }
+    let runs = conversation.episodes.iter();
+    run_facts::learn(writer, parts, facts, runs, run_facts::Ask::Tags).await?;
     let mut out = Vec::with_capacity(window.len());
     for (episode, render) in conversation.episodes.iter().zip(window) {
-        let frozen = match cache.by_run.get(&episode.run_id) {
-            Some(frozen) => *frozen,
-            None => {
-                let start = writer.run_start(&episode.run_id).await?.ok_or_else(|| {
-                    LoopError::Parts(format!(
-                        "the window names run {} but the session holds no start for it",
-                        episode.run_id
-                    ))
-                })?;
-                let frozen = frozen_tags(&start)?;
-                cache.by_run.insert(episode.run_id.clone(), frozen);
-                frozen
-            }
-        };
+        let fact = run_facts::of(writer, parts, facts, &episode.run_id, run_facts::Ask::Tags)
+            .await?
+            .ok_or_else(|| run_facts::no_start("window", &episode.run_id))?;
+        let computed: Option<ComputedTagRules> = decode(fact.computed_tags)?;
         out.push(RunTagRules {
             start: render.prompt_start.saturating_sub(first),
-            rules: broca_core::tags::rules_for(
-                frozen.computed,
-                frozen.render_tags,
-                &render.frozen_config,
-            ),
-            computed: frozen.computed,
+            rules: broca_core::tags::rules_for(computed, fact.render_tags, &render.frozen_config),
+            computed,
         });
     }
     Ok(out)
@@ -1747,8 +1694,14 @@ pub fn offline_step_route(
     crate::refusal::recorded_route(operations, config, step, opts)
 }
 
+/// The time from a run's start to its first request's own preparation (`Phase::RunPrepare`),
+/// ended when it is dropped.
+type RunPreparing =
+    broca_session_store::metrics::ScopedTimer<Box<dyn FnOnce() -> Option<String> + Send>>;
+
 mod compaction_setup;
 mod preview;
+mod run_facts;
 use compaction_setup::{compaction_ctx, compaction_unavailable};
 pub use preview::{
     next_history_request, next_note_anchors, next_note_anchors_for, offline_media_request,
@@ -1767,6 +1720,7 @@ async fn drive<W, P, T>(
     seams: &Seams<'_, P, T>,
     compaction: Option<&crate::compaction::Ctx>,
     previous_cut_run: Option<Box<signed_floor::Prior>>,
+    mut preparing: Option<RunPreparing>,
 ) -> Result<Finished, LoopError>
 where
     W: Writer,
@@ -1774,7 +1728,7 @@ where
     T: ToolPlane,
 {
     let mut moving = None;
-    let mut tool_sets = ToolSetCache::with_previous(previous_cut_run);
+    let mut tool_sets = ToolSetCache::with_previous(previous_cut_run, run_facts::held(seams));
     let finished = drive_from(
         writer,
         parts,
@@ -1784,6 +1738,7 @@ where
         None,
         &mut moving,
         &mut tool_sets,
+        &mut preparing,
     )
     .await?;
     let Some(mut next) = moving.take() else {
@@ -1831,6 +1786,7 @@ where
             Some(reentry),
             &mut moving,
             &mut tool_sets,
+            &mut preparing,
         )
         .await?;
         let Some(again) = moving.take() else {
@@ -1855,6 +1811,7 @@ async fn drive_from<W, P, T>(
     reentry: Option<crate::account_move::Reentry>,
     moving: &mut Option<crate::account_move::Moving<P>>,
     tool_sets: &mut ToolSetCache,
+    preparing: &mut Option<RunPreparing>,
 ) -> Result<Finished, LoopError>
 where
     W: Writer,
@@ -1863,6 +1820,11 @@ where
 {
     // A return before the assistant is stored leaves its streamed display without a replacement.
     let mut live_display = display::LiveDisplay::default();
+    // A compacted run's stored prompt, kept between its steps and left to the session's next run
+    // (see `compaction::prompt`).
+    let mut kept_prompt = compaction
+        .map(|ctx| ctx.window.take_prompt())
+        .unwrap_or_default();
     let result = drive_from_inner(
         writer,
         parts,
@@ -1873,8 +1835,13 @@ where
         moving,
         &mut live_display,
         tool_sets,
+        preparing,
+        &mut kept_prompt,
     )
     .await;
+    if let (Some(ctx), Ok(_)) = (compaction, &result) {
+        ctx.window.keep_prompt(kept_prompt.between_runs());
+    }
     reset_live_display(display::Lanes::of(seams), &mut live_display).await;
     result
 }
@@ -1890,6 +1857,8 @@ async fn drive_from_inner<W, P, T>(
     moving: &mut Option<crate::account_move::Moving<P>>,
     live_display: &mut display::LiveDisplay,
     tool_sets: &mut ToolSetCache,
+    preparing: &mut Option<RunPreparing>,
+    kept_prompt: &mut crate::compaction::prompt::KeptPrompt,
 ) -> Result<Finished, LoopError>
 where
     W: Writer,
@@ -1935,8 +1904,7 @@ where
     } else {
         None
     };
-    // Each window run's frozen part numbering, read from its start once for the whole run.
-    let mut tag_rules = TagRulesCache::default();
+    let facts = run_facts::held(seams);
     // Each waiting ordered send, read once while it waits rather than at every boundary.
     let mut sends_read = OrderedSendsRead::for_run(admission);
     // On the current compaction contract a request numbers its parts from the entries, so the
@@ -1945,9 +1913,7 @@ where
     // the window during the run.
     let contract = admission.compaction_plan_version.is_some();
     let mut tag_rules_read = false;
-    // A compacted run's stored prompt, kept between its steps (see `compaction::prompt`), and
-    // what its renders rendered of each entry, which the next reuses where unchanged.
-    let mut kept_prompt = crate::compaction::prompt::KeptPrompt::default();
+    // What the renders rendered of each entry, which the next reuses where unchanged.
     let rendered = broca_core::compaction_v2::render::RenderCache::default();
     let mut tools = Arc::clone(&admission.tools);
     let mut manifest = plan_notes::dispatch_manifest(writer, admission)?;
@@ -2391,6 +2357,7 @@ where
             let due = persistent::boundary_due(writer, admission, step_id, now).await?;
             persistent::record_due(writer, &due, &run_id).await?;
         }
+        drop(preparing.take());
         let mut request_timing = broca_session_store::metrics::Phase::RequestPrepare
             .start()
             .with_session(|| Some(broca_core::session_addr(&seams.bind)));
@@ -2398,7 +2365,7 @@ where
             Vec::new()
         } else {
             tag_rules_read = true;
-            run_tag_rules(writer, &episodes, &mut tag_rules).await?
+            run_tag_rules(writer, parts, &episodes, &facts).await?
         };
         let enrollment = writer.enrollment().await?;
         if compaction.is_some() {
@@ -2422,7 +2389,7 @@ where
             compaction.is_some(),
             defer_media_tags,
             enrollment.as_ref(),
-            compaction.map(|_| &mut kept_prompt),
+            compaction.map(|_| &mut *kept_prompt),
             None,
         )?;
         if let Some(removals) = &mut responses_removals {
@@ -2484,7 +2451,7 @@ where
                 step_id,
                 opts,
                 &episodes,
-                &mut kept_prompt,
+                &mut *kept_prompt,
                 &rendered,
                 entering.as_ref().map(|entering| &*entering.accepted_under),
                 entering
@@ -2588,7 +2555,7 @@ where
                     seams,
                     compaction,
                     step_id,
-                    &mut kept_prompt,
+                    &mut *kept_prompt,
                     &rendered,
                     &mut media_step,
                 ))

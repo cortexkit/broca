@@ -465,32 +465,52 @@ impl<B: SessionBackend> IndexPages<'_, B> {
 
     /// The seqs every run in `root` holds for `hash`, ascending.
     pub async fn lookup(&self, root: &IndexRoot, hash: &Id128) -> Result<Vec<u64>, IndexError> {
-        let mut seqs = Vec::new();
-        for level in &root.levels {
-            for run in &level.runs {
-                for info in run
-                    .refs
-                    .iter()
-                    .filter(|info| in_range(&info.first, &info.last, hash))
-                {
-                    let refs: RefPage = self.read(&info.object).await?;
-                    for page in refs.pages.iter().filter(|page| {
-                        in_range(&page.first, &page.last, hash) && may_hold(&page.filter.0, hash)
-                    }) {
-                        let data: DataPage = self.read(&page.object).await?;
-                        seqs.extend(
-                            data.entries
-                                .iter()
-                                .filter(|entry| &entry.hash == hash)
-                                .map(|entry| entry.seq),
-                        );
+        let mut found = self.lookup_all(root, std::slice::from_ref(hash)).await?;
+        Ok(found.pop().unwrap_or_default())
+    }
+
+    /// [`Self::lookup`] for each of `hashes`, in their order, reading each page once however many
+    /// of them it may hold.
+    pub async fn lookup_all(
+        &self,
+        root: &IndexRoot,
+        hashes: &[Id128],
+    ) -> Result<Vec<Vec<u64>>, IndexError> {
+        let mut found = vec![Vec::new(); hashes.len()];
+        for run in root.levels.iter().flat_map(|level| &level.runs) {
+            for info in &run.refs {
+                let within: Vec<usize> = (0..hashes.len())
+                    .filter(|at| in_range(&info.first, &info.last, &hashes[*at]))
+                    .collect();
+                if within.is_empty() {
+                    continue;
+                }
+                let refs: RefPage = self.read(&info.object).await?;
+                for page in &refs.pages {
+                    let held: Vec<usize> = within
+                        .iter()
+                        .copied()
+                        .filter(|at| {
+                            in_range(&page.first, &page.last, &hashes[*at])
+                                && may_hold(&page.filter.0, &hashes[*at])
+                        })
+                        .collect();
+                    if held.is_empty() {
+                        continue;
+                    }
+                    let data: DataPage = self.read(&page.object).await?;
+                    for at in held {
+                        let named = data.entries.iter().filter(|entry| entry.hash == hashes[at]);
+                        found[at].extend(named.map(|entry| entry.seq));
                     }
                 }
             }
         }
-        seqs.sort_unstable();
-        seqs.dedup();
-        Ok(seqs)
+        for seqs in &mut found {
+            seqs.sort_unstable();
+            seqs.dedup();
+        }
+        Ok(found)
     }
 
     /// Adds a run of `entries` at level 0, then gives every merging level its share of work.

@@ -101,6 +101,24 @@ impl Want {
     }
 }
 
+impl<'a, B> Place<'a, B> {
+    /// This place for a reader of many parts, which keeps in `kept` what each read learned for
+    /// the next, unless the place's owner keeps that already.
+    pub(super) fn keeping<'k>(&self, kept: &'k Kept) -> Place<'k, B>
+    where
+        'a: 'k,
+    {
+        Place {
+            backend: self.backend,
+            addr: self.addr,
+            head: self.head,
+            key: self.key,
+            log: self.log,
+            kept: self.kept.or(Some(kept)),
+        }
+    }
+}
+
 impl<B: SessionBackend> Place<'_, B> {
     /// The open log read back: its checkpoint and its records. The writer appended every one of
     /// them, so a log that no longer reads clean means something else wrote it, and the read

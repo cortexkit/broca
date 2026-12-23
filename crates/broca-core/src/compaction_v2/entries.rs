@@ -40,7 +40,7 @@ pub type Deliveries = HashMap<(String, String), Vec<Delivered>>;
 
 /// Render-only metadata absent from the public compaction part. It stays aligned
 /// with each part's delivered list and is recovered from the durable source frame.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RideEnvelopes(
     HashMap<(String, String), Vec<Option<broca_records::record::RideMetadata>>>,
     /// Whether the render holds each ride out of its result, beside the tool message (see

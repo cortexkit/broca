@@ -13,14 +13,16 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const RUNNING_LIMIT: usize = 64;
+use super::summary_files::SummaryFiles;
+
+pub(super) const RUNNING_LIMIT: usize = 64;
 const SESSION_LIMIT: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct History {
-    incarnation: [u8; 16],
-    version: u64,
-    enrollment: Option<EnrollmentOverlayRef>,
+    pub(super) incarnation: [u8; 16],
+    pub(super) version: u64,
+    pub(super) enrollment: Option<EnrollmentOverlayRef>,
 }
 
 impl History {
@@ -53,14 +55,24 @@ pub(in crate::store_actor) struct SealedSummary {
     /// a sealed tool call can read its result from the next message.
     pub(super) before: u64,
     /// `None` when the running entries do not fit. Check against the full transcript instead.
-    running: Option<Vec<u64>>,
-    last_visible: Option<u64>,
-    last_non_system: Option<u64>,
+    pub(super) running: Option<Vec<u64>>,
+    pub(super) last_visible: Option<u64>,
+    pub(super) last_non_system: Option<u64>,
+    /// The newest summarized message that has an id, and its id, which tells whether a summary
+    /// read back from disk still fits (see `summary_files`).
+    pub(super) newest: Option<(u64, String)>,
 }
 
 /// Shared across actors. Closing an idle actor leaves its summary available for reopen.
 #[derive(Default)]
-pub(crate) struct SealedSummaryCache(Mutex<Cache>);
+pub(crate) struct SealedSummaryCache {
+    cache: Mutex<Cache>,
+    /// Where the summaries of long histories are kept for the next start.
+    files: Option<Arc<SummaryFiles>>,
+    /// How many messages the builds beside the actors have read.
+    #[cfg(test)]
+    pub(in crate::store_actor) read_by_builds: std::sync::atomic::AtomicU64,
+}
 
 #[derive(Default)]
 struct Cache {
@@ -74,13 +86,25 @@ struct Cached {
 }
 
 impl SealedSummaryCache {
+    /// A cache that also keeps the summaries of long histories on disk under `state_root`.
+    pub(crate) fn kept_under(state_root: &std::path::Path) -> Self {
+        Self {
+            files: Some(Arc::new(SummaryFiles::under(state_root))),
+            ..Self::default()
+        }
+    }
+
+    pub(in crate::store_actor) fn files(&self) -> Option<&Arc<SummaryFiles>> {
+        self.files.as_ref()
+    }
+
     pub(super) fn get(
         &self,
         address: &SessionAddr,
         history: &History,
         before: u64,
     ) -> Option<Arc<SealedSummary>> {
-        let mut cache = self.0.lock().unwrap();
+        let mut cache = self.cache.lock().unwrap();
         let summary = &cache.summaries.get(address)?.summary;
         if summary.history != *history || summary.before > before {
             cache.summaries.remove(address);
@@ -93,8 +117,15 @@ impl SealedSummaryCache {
         Some(Arc::clone(&cached.summary))
     }
 
+    /// Keeps `summary`, just built or extended.
     pub(super) fn put(&self, address: SessionAddr, summary: Arc<SealedSummary>) {
-        let mut cache = self.0.lock().unwrap();
+        if let Some(files) = &self.files {
+            // The actor reads a shorter history again itself (see `build`).
+            if summary.before > super::build::SUMMARIZED_INLINE {
+                files.save(address.clone(), Arc::clone(&summary));
+            }
+        }
+        let mut cache = self.cache.lock().unwrap();
         if cache.summaries.len() == SESSION_LIMIT && !cache.summaries.contains_key(&address) {
             // Only eviction scans the table; finding or refreshing a hot summary does not.
             let oldest = cache
@@ -110,17 +141,25 @@ impl SealedSummaryCache {
         cache.summaries.insert(address, Cached { used, summary });
     }
 
+    /// Forgets the session at `address`, which was deleted, moved away or archived.
+    pub(crate) fn forget(&self, address: &SessionAddr) {
+        self.remove(address);
+        if let Some(files) = &self.files {
+            files.remove(address);
+        }
+    }
+
     pub(crate) fn remove(&self, address: &SessionAddr) {
-        self.0.lock().unwrap().summaries.remove(address);
+        self.cache.lock().unwrap().summaries.remove(address);
     }
 
     #[cfg(test)]
     pub(in crate::store_actor) fn contains(&self, address: &SessionAddr) -> bool {
-        self.0.lock().unwrap().summaries.contains_key(address)
+        self.cache.lock().unwrap().summaries.contains_key(address)
     }
 
     pub(super) fn forget_stale(&self, address: &SessionAddr, history: &History, before: u64) {
-        let mut cache = self.0.lock().unwrap();
+        let mut cache = self.cache.lock().unwrap();
         if cache.summaries.get(address).is_some_and(|cached| {
             cached.summary.history != *history || cached.summary.before > before
         }) {
@@ -137,6 +176,7 @@ impl SealedSummary {
             running: Some(Vec::new()),
             last_visible: None,
             last_non_system: None,
+            newest: None,
         }
     }
 
@@ -155,6 +195,15 @@ impl SealedSummary {
                 }),
             )
         };
+        if let Some(facts) = &stored.state.facts {
+            match &mut self.newest {
+                Some((ordinal, mid)) => {
+                    *ordinal = stored.ordinal;
+                    mid.clone_from(&facts.mid);
+                }
+                none => *none = Some((stored.ordinal, facts.mid.clone())),
+            }
+        }
         if visible {
             // The planner protects these original entries, not the last entries that
             // survive the view. Refusing their removal doesn't search for replacements.
@@ -190,6 +239,7 @@ impl SealedSummary {
             + self.running.as_ref().map_or(0, |ordinals| {
                 ordinals.capacity() * std::mem::size_of::<u64>()
             })
+            + self.newest.as_ref().map_or(0, |(_, mid)| mid.capacity())
     }
 }
 
@@ -238,6 +288,6 @@ mod tests {
         assert!(cache.get(&addr(1), &history, 42).is_none());
         assert!(cache.get(&addr(0), &history, 42).is_some());
         assert!(cache.get(&addr(SESSION_LIMIT), &history, 42).is_some());
-        assert_eq!(cache.0.lock().unwrap().summaries.len(), SESSION_LIMIT);
+        assert_eq!(cache.cache.lock().unwrap().summaries.len(), SESSION_LIMIT);
     }
 }

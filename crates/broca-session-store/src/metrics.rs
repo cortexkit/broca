@@ -19,6 +19,9 @@ pub enum Phase {
     Sync,
     Seal,
     MediaWait,
+    /// What a run does from its start to its first request's own preparation, excluding the
+    /// questions it asks the tool plane.
+    RunPrepare,
     /// Run-loop preparation through the final CallOptions handoff, excluding media waits.
     /// Provider rendering and transport are not included.
     RequestPrepare,
@@ -37,7 +40,7 @@ struct Spec {
 
 // Append and media wait have counters but no slow-line policy. Page reads and sweep passes use
 // the same budgets as their corresponding read and per-session collection work.
-const PHASE_THRESHOLDS: [Spec; 11] = [
+const PHASE_THRESHOLDS: [Spec; 12] = [
     Spec {
         phase: Phase::Open,
         name: "open",
@@ -62,6 +65,11 @@ const PHASE_THRESHOLDS: [Spec; 11] = [
         phase: Phase::MediaWait,
         name: "media_wait",
         slow_us: None,
+    },
+    Spec {
+        phase: Phase::RunPrepare,
+        name: "run_prepare",
+        slow_us: Some(50_000),
     },
     Spec {
         phase: Phase::RequestPrepare,

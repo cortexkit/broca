@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use broca_core::compaction_v2 as v2;
 use broca_core::provider::StubProvider;
 use broca_core::stub_plane::StubToolPlane;
 use broca_protocol::content::{AssistantMessage, ContentBlock, FinishReason, ToolCall};
@@ -91,6 +92,10 @@ fn manifest() -> Arc<broca_records::record::PlanManifest> {
 }
 
 fn tool_step(call: &str) -> Vec<NormalizedEvent> {
+    tool_step_on(call, &format!("src/{call}.rs"))
+}
+
+fn tool_step_on(call: &str, path: &str) -> Vec<NormalizedEvent> {
     vec![
         NormalizedEvent::Control(ProviderControl::AssistantMessage {
             message: AssistantMessage {
@@ -100,7 +105,7 @@ fn tool_step(call: &str) -> Vec<NormalizedEvent> {
                     provider_state: None,
                     tool_call_id: ToolCallId(call.into()),
                     tool_name: "read".into(),
-                    input: json!({"path": format!("src/{call}.rs")}).into(),
+                    input: json!({"path": path}).into(),
                 })],
             },
         }),
@@ -138,6 +143,17 @@ fn answer_step(id: &str) -> Vec<NormalizedEvent> {
     ]
 }
 
+/// A step whose model request fails for good.
+fn failed_step() -> Vec<NormalizedEvent> {
+    vec![NormalizedEvent::Control(ProviderControl::Error {
+        error: serde_json::from_value(json!({
+            "class": "permanent", "message": "refused", "status": 400,
+        }))
+        .unwrap(),
+        retries_used: 0,
+    })]
+}
+
 /// Runs `run_id` on `session` under a plan naming a compaction provider, the model answering
 /// `steps` in turn, and answers the requests the model was sent.
 async fn compacted_run(
@@ -157,10 +173,54 @@ async fn compacted_run_as(
     steps: Vec<Vec<NormalizedEvent>>,
     render_config: Option<&Value>,
 ) -> Vec<broca_protocol::request::CallOptions> {
+    compacted_run_in(None, session, parts, run_id, steps, render_config).await
+}
+
+/// [`compacted_run_as`] under the compaction state `compaction`, which an open session keeps for
+/// all its runs.
+async fn compacted_run_in(
+    compaction: Option<&Arc<v2::session::Session>>,
+    session: &mut Session<&MemoryBackend>,
+    parts: &mut MemoryParts,
+    run_id: &str,
+    steps: Vec<Vec<NormalizedEvent>>,
+    render_config: Option<&Value>,
+) -> Vec<broca_protocol::request::CallOptions> {
+    let task =
+        json!({"role": "user", "content": [{"type": "text", "text": format!("task {run_id}")}]});
+    let starts = Starts {
+        input: vec![task],
+        contract: true,
+        render_config,
+        after_input: false,
+    };
+    run_in(compaction, session, parts, run_id, steps, starts).await
+}
+
+/// What a run starts with.
+struct Starts<'a> {
+    input: Vec<Value>,
+    /// Whether the run is on the current compaction contract, under a plan naming a compaction
+    /// provider. A session's first such run enrolls the session when it had runs before.
+    contract: bool,
+    /// The frozen render config in place of the stub's own.
+    render_config: Option<&'a Value>,
+    /// Whether the run counts repeated calls from its first answer after its input on.
+    after_input: bool,
+}
+
+async fn run_in(
+    compaction: Option<&Arc<v2::session::Session>>,
+    session: &mut Session<&MemoryBackend>,
+    parts: &mut MemoryParts,
+    run_id: &str,
+    steps: Vec<Vec<NormalizedEvent>>,
+    starts: Starts<'_>,
+) -> Vec<broca_protocol::request::CallOptions> {
     let provider = StubProvider::new(steps);
     let request: SubmissionRequest = serde_json::from_value(json!({
         "model": {"provider_module_id": "stub", "model_id": "m"},
-        "input": [{"role": "user", "content": [{"type": "text", "text": format!("task {run_id}")}]}],
+        "input": starts.input,
         "stop_when": [{"type": "step_count", "n": 50}],
         "context_limit": 1_000_000,
     }))
@@ -173,11 +233,11 @@ async fn compacted_run_as(
     );
     let control = broca_core::RunControl {
         cancel: Some(Default::default()),
-        manifest: Some(manifest()),
+        manifest: starts.contract.then(manifest),
         admitted_context_limit: Some(1_000_000),
-        new_log_compaction_plan_version: Some(
-            broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION,
-        ),
+        new_log_compaction_plan_version: starts
+            .contract
+            .then_some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
         ..Default::default()
     };
     let now = || 1_000;
@@ -189,8 +249,14 @@ async fn compacted_run_as(
         Some(now()),
     )
     .unwrap();
-    if let Some(config) = render_config {
+    if let Some(config) = starts.render_config {
         admission.render_config = Arc::new(config.clone());
+    }
+    if starts.after_input {
+        Arc::make_mut(&mut admission.render_config)
+            .as_object_mut()
+            .unwrap()
+            .insert("repetition_after_input".into(), true.into());
     }
     let tools = StubToolPlane::new().with_canned_text("read", "fn main() {}");
     let seams = Seams {
@@ -208,7 +274,7 @@ async fn compacted_run_as(
         now_ms: &now,
         session_address: None,
         compaction_plane: Some(&Quiet),
-        compaction_session: None,
+        compaction_session: compaction.cloned(),
         compaction_changes: true,
         keep_warm: None,
         account_reports: None,
@@ -223,7 +289,7 @@ async fn compacted_run_as(
     };
     crate::run::run(session, parts, admission, &seams)
         .await
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{run_id}: {error:?}"));
     provider.calls()
 }
 
@@ -408,7 +474,7 @@ fn a_kept_transcripts_estimate_matches_the_allocator_and_its_handle_keeps_nothin
     let (window, built) = measure(|| {
         let window = super::WindowTranscript::default();
         window
-            .update(session.session_id(), &session.conversation, None, |_| None)
+            .update(&session.conversation, None, |_| None)
             .unwrap();
         window
     });
@@ -598,4 +664,6 @@ async fn a_view_that_shows_a_sealed_message_again_hides_its_removed_reasoning() 
     );
 }
 
+mod between_runs;
+mod changed_in_place;
 mod step_cost;

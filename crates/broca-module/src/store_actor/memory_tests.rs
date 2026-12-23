@@ -192,7 +192,7 @@ fn the_estimate_of_an_idle_actor_matches_the_allocator() {
 }
 
 /// The actor's answer to the memory report.
-async fn report(commands: &Commands) -> broca_wire::MemorySession {
+pub(super) async fn report(commands: &Commands) -> broca_wire::MemorySession {
     let (reply, answer) = tokio::sync::oneshot::channel();
     commands.send(LineageCmd::MemoryReport { reply }).unwrap();
     match answer.await.unwrap() {

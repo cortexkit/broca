@@ -131,7 +131,7 @@ pub fn acquire(root: &Path) -> Result<StateRootLock, StateRootLockError> {
 /// The state-format marker rules depend on that sync: they write the marker into a root that
 /// already exists, and they skip the parent sync for an existing root, so the sync must happen
 /// here when this function is the one that created it.
-fn create_root_if_missing(root: &Path) -> Result<(), StateRootLockError> {
+pub fn create_root_if_missing(root: &Path) -> Result<(), StateRootLockError> {
     let io_error = |action: &'static str, path: &Path| {
         let path = path.to_path_buf();
         move |error| StateRootLockError::Io {

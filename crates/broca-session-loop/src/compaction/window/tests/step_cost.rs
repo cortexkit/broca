@@ -14,16 +14,17 @@
 use broca_core::compaction_v2::protocol::view::{Edit, EditOp, View};
 use broca_core::compaction_v2::received::ReceivedView;
 use broca_session_store::record::Record;
-use broca_session_store::synthetic::{write_long, Long};
+use broca_session_store::synthetic::{write_long, Long, Shape};
 
 use super::*;
 
 /// A session on the compaction contract with `messages` messages in its window, and an accepted
 /// view that cuts the first few and drops every third of the rest but the newest ones.
-async fn edited_window<'b>(
+pub(super) async fn edited_window<'b>(
     backend: &'b MemoryBackend,
     parts: &mut MemoryParts,
     messages: usize,
+    shape: Shape,
 ) -> Session<&'b MemoryBackend> {
     let mut session = Session::create(
         backend,
@@ -48,6 +49,7 @@ async fn edited_window<'b>(
     let long = Long {
         // No seal: the whole chat is the window.
         window: messages * 2,
+        shape,
         ..Long::new(messages)
     };
     write_long(&mut session, &long, |batch| {
@@ -100,7 +102,8 @@ async fn a_step_behind_released_content_takes_in_only_the_messages_it_added() {
             DERIVED_AT_EVERY_STEP.with(|each| each.set(derived));
             let backend = MemoryBackend::default();
             let mut parts = MemoryParts::default();
-            let mut session = edited_window(&backend, &mut parts, messages).await;
+            let mut session =
+                edited_window(&backend, &mut parts, messages, Long::new(messages).shape).await;
             let mut requests = Vec::new();
             for (run, tool_steps) in [("seals", 0), ("releases", 1), ("later", 6)] {
                 let mut steps: Vec<_> = (0..tool_steps)
@@ -150,8 +153,10 @@ async fn what_preparing_each_more_step_costs() {
     for messages in windows.split(',').map(|size| size.trim().parse().unwrap()) {
         let backend = MemoryBackend::default();
         let mut parts = MemoryParts::default();
-        let mut session = edited_window(&backend, &mut parts, messages).await;
+        let mut session =
+            edited_window(&backend, &mut parts, messages, Shape::production(messages)).await;
         let mut costs = Vec::new();
+        let compaction = Arc::new(v2::session::Session::default());
         // The first run applies the view and seals its cut, and the second releases what the view
         // drops: the last two then start from the same state.
         for (run, tool_steps) in [("seals", 0), ("releases", 1), ("short", 1), ("long", 9)] {
@@ -160,17 +165,28 @@ async fn what_preparing_each_more_step_costs() {
                 .collect();
             steps.push(answer_step(&format!("{run}-last")));
             let (before, started) = (prepared_us(), std::time::Instant::now());
-            compacted_run(&mut session, &mut parts, run, steps).await;
+            compacted_run_in(
+                Some(&compaction),
+                &mut session,
+                &mut parts,
+                run,
+                steps,
+                None,
+            )
+            .await;
             costs.push((prepared_us() - before, started.elapsed().as_micros() as u64));
         }
         let (short, long) = (costs[2], costs[3]);
+        let kept = compaction.window.bytes();
         let per_step = |short: u64, long: u64| long.saturating_sub(short) as f64 / 8e3;
         let step = per_step(short.0, long.0);
         eprintln!(
             "{messages} messages: {:.2} ms to prepare a run's first request, {step:.2} ms each \
-             later one, {:.2} ms a step in all",
+             later one, {:.2} ms a step in all, {:.2} ms a run of two steps in all, {kept} bytes \
+             kept between runs",
             short.0 as f64 / 1e3 - step,
             per_step(short.1, long.1),
+            short.1 as f64 / 1e3,
         );
     }
 }
@@ -179,12 +195,10 @@ async fn what_preparing_each_more_step_costs() {
 #[tokio::test]
 #[ignore = "writes windows of up to ten thousand large messages to time what a run's start reads"]
 async fn what_a_runs_start_reads_of_its_window() {
-    use broca_session_store::synthetic::Shape;
-
     for messages in [1_000, 3_000, 10_000] {
         let backend = MemoryBackend::default();
         let mut parts = MemoryParts::default();
-        let mut session = edited_window(&backend, &mut parts, 10).await;
+        let mut session = edited_window(&backend, &mut parts, 10, Long::new(10).shape).await;
         let long = Long {
             window: messages * 2,
             shape: Shape::production(messages),

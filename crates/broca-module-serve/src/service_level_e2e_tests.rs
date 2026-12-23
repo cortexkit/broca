@@ -413,8 +413,29 @@ async fn openai_sells_priority_bytes_as_fast_and_google_as_priority() {
                     (sent.len() as u64 / 4 * input_rate + 100 * output_rate) * 1_000,
                     "{label} {asked:?}"
                 );
+                let facts = rig.attempt_facts(&run, 1).await;
+                // The spending tracker prices a call by these names. Standard is never named as
+                // applied, and a call for which nobody named a level names none as requested.
+                let applied = asked.filter(|asked| *asked != "standard");
+                for (name, expected) in [
+                    ("service_tier_requested", asked),
+                    ("service_tier_applied", applied),
+                    ("requested_service_tier", None),
+                ] {
+                    assert_eq!(
+                        facts[0].get(name).and_then(Value::as_str),
+                        expected,
+                        "{label} {name}: {}",
+                        facts[0]
+                    );
+                }
+                if asked != Some(level) {
+                    tier_sample(
+                        &format!("{vendor}-{}-attempt.json", asked.unwrap_or("unnamed")),
+                        &serde_json::to_vec(&facts[0]).unwrap(),
+                    );
+                }
                 if asked == Some(level) {
-                    let facts = rig.attempt_facts(&run, 1).await;
                     assert_eq!(
                         facts[0]["service_tier_served"], level,
                         "{label}: {}",

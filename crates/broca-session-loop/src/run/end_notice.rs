@@ -28,7 +28,7 @@ pub(super) async fn tell_run_end<W: Writer, P, T>(
     let Ok(floor) = signed_floor::report_floor(
         writer,
         parts,
-        &mut ToolSetCache::default(),
+        &mut ToolSetCache::with_previous(None, run_facts::held(seams)),
         admission.mid_run.signed_floor.as_ref(),
     )
     .await
