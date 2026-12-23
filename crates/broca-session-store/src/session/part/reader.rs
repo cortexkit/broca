@@ -44,7 +44,7 @@ pub(super) struct Pinned {
     stored: Vec<u8>,
     head: Head,
     key: DataKey,
-    state: SealedState,
+    pub(super) state: SealedState,
     kept: Kept,
     pages: Mutex<PageMemo>,
     imported_ids: Mutex<Option<Arc<ImportedIdMap>>>,
@@ -227,9 +227,9 @@ impl<'p, B: SessionBackend> Attempt<'p, B> {
 
 /// The reads of a part, over one pinned head. Each stays within the part's messages.
 pub(super) struct Reader<'a, 'p, B: SessionBackend> {
-    place: Place<'a, ReadOnly<'p, B>>,
-    pinned: &'a Pinned,
-    part: &'a PartRef,
+    pub(super) place: Place<'a, ReadOnly<'p, B>>,
+    pub(super) pinned: &'a Pinned,
+    pub(super) part: &'a PartRef,
 }
 
 impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
@@ -237,7 +237,7 @@ impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
         (self.part.first..=self.part.through.ordinal).contains(&ordinal)
     }
 
-    fn range(&self) -> SealedRange<'a, ReadOnly<'p, B>> {
+    pub(super) fn range(&self) -> SealedRange<'a, ReadOnly<'p, B>> {
         SealedRange::ending(
             self.place,
             self.pinned.state.rules(&self.place),
@@ -245,11 +245,11 @@ impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
         )
     }
 
-    fn take_pages(&self) -> PageMemo {
+    pub(super) fn take_pages(&self) -> PageMemo {
         std::mem::take(&mut self.pinned.pages.lock().expect("a part's pages"))
     }
 
-    fn keep_pages(&self, pages: PageMemo) {
+    pub(super) fn keep_pages(&self, pages: PageMemo) {
         if pages.len() <= PAGES_KEPT {
             *self.pinned.pages.lock().expect("a part's pages") = pages;
         }
@@ -280,8 +280,9 @@ impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
     }
 
     /// `read` with each call joined to its results, as a session serves them, except that the
-    /// part's last entry never brings the message after it.
-    async fn whole_turns(
+    /// part's last entry never brings the message after it. Each message comes with what a reader
+    /// needs to show it (see `shown`).
+    pub(super) async fn whole_turns(
         &self,
         range: &SealedRange<'_, ReadOnly<'p, B>>,
         read: Vec<StoredEntry>,
@@ -293,6 +294,7 @@ impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
         {
             last.next = None;
         }
+        self.attach_tags(&mut entries)?;
         Ok(entries)
     }
 

@@ -6,16 +6,13 @@
 //! never how many messages the session holds, nor where the message stands in a page: the first
 //! follows from [`Served`], the second from the number of the page's first message.
 //!
-//! Reads don't open the earlier parts yet. A page asked for below the border starts at the
-//! session's first message, as a page asked for before message 1 always did, and a lookup of
-//! something an earlier part holds finds nothing. A page, and a lookup of a message, a part or a
-//! tool call, goes through one function here, one for each kind of read, so answering it from an
-//! earlier part means changing that function. A picture's one lookup by its digest is
-//! `store_reads::stored_media`.
+//! The lookups here answer from the session's own messages: a page asked for below the border
+//! starts at the session's first message, and something an earlier part holds isn't found. A read
+//! that serves the earlier parts too asks those beside it, through `chat_parts`.
 //!
-//! Two questions about an id do reach the earlier parts: whether a view's cut, or the message an
-//! undo names, lies before the border. They ask an [`EarlierMessages`], and only once neither the
-//! session nor its head knows the id.
+//! Two changes to a session ask the earlier parts about an id: whether a view's cut, or the
+//! message an undo names, lies before the border. They ask an [`EarlierMessages`], and only once
+//! neither the session nor its head knows the id.
 
 use async_trait::async_trait;
 use broca_core::compaction_v2::{protocol::read::Entry, views::MovedThrough};

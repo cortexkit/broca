@@ -91,6 +91,7 @@ async fn module_with(name: &str, billing: Option<StoreBilling>, new_sessions: Ci
         billing,
         run_events: None,
         send_states: None,
+        part_folders: Vec::new(),
     };
     Module {
         dir,

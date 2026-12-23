@@ -24,6 +24,10 @@ fn message(ordinal: u64, len: usize) -> SessionReadMessage {
         delivered_as: None,
         part_keys: None,
         part_orders: Vec::new(),
+        host_parts: Vec::new(),
+        host_frames: None,
+        runner_entry: None,
+        file_names: Vec::new(),
         ordinal,
         mid: format!("m{ordinal}"),
         message: Message::new(

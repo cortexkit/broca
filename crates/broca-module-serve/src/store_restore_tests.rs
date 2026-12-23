@@ -174,6 +174,7 @@ async fn a_restored_chat_keeps_the_messages_it_needs_in_another_session() {
         idle_ttl: Duration::from_secs(600),
         import_roots: None,
         omp_agent_folders: Default::default(),
+        part_folders: Vec::new(),
         billing: None,
         run_events: None,
         send_states: None,
