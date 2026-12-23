@@ -59,7 +59,7 @@ impl Clock {
             clock.refresh()?;
             tracing::info!(
                 offset_ms = *clock.inner.changes.borrow(),
-                "{TEST_CLOCK_BINARY_MARKER}: test clock offset at boot"
+                "BROCA_TEST_CLOCK_RETENTION_CLOCK_OVERRIDE_V1: test clock offset at boot",
             );
             Ok(clock)
         }

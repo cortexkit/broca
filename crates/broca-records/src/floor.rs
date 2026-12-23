@@ -119,6 +119,17 @@ pub const LOGICAL_SERVICE_TIER_FEATURE: &str = "record-fields/v15";
 /// holds a trust id: a reader that drops that id can use a list that is no longer trusted.
 pub const CATALOG_TRUST_FEATURE: &str = "record-fields/v16";
 
+/// A session may be frozen for a move to another harness. Older readers cannot honor the
+/// freeze, whether it is in the ledger or carried by a checkpoint.
+pub const HARNESS_FREEZE_FEATURE: &str = "record-fields/v17";
+
+/// State roots that may hold an archive: a session made from another runner's messages. It can
+/// start at a later message than the first, answer a call on the row that made it, and carry
+/// display facts and part numbers of its own. An older reader would count its messages from 1
+/// and misread the rest. The store adds this name to the state root's floor before it writes an
+/// archive's first byte.
+pub const SEALED_IMPORT_FEATURE: &str = "sealed-import/v1";
+
 /// Feature names this build accepts from session logs, store cuts and session moves. A name
 /// added here also goes to the end of [`FORMAT_FEATURES`].
 pub const KNOWN_FEATURES: &[&str] = &[
@@ -138,6 +149,8 @@ pub const KNOWN_FEATURES: &[&str] = &[
     SESSION_ADOPTED_FEATURE,
     LOGICAL_SERVICE_TIER_FEATURE,
     CATALOG_TRUST_FEATURE,
+    HARNESS_FREEZE_FEATURE,
+    SEALED_IMPORT_FEATURE,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];
@@ -186,6 +199,8 @@ pub const FORMAT_FEATURES: &[&str] = &[
     TOOL_ROUTES_FEATURE,
     USAGE_FACTS_FEATURE,
     CATALOG_TRUST_FEATURE,
+    SEALED_IMPORT_FEATURE,
+    HARNESS_FREEZE_FEATURE,
 ];
 
 /// The `sessions` format number this build reads, which `release-manifest.json` declares.

@@ -1,4 +1,5 @@
 use super::chunk_error_tests::ProviderWarnings;
+use super::retry_warn::warn_private_failure;
 use super::*;
 use crate::families::{frozen_config_for_family, openai_responses_frozen_config, OpenAiResponses};
 use crate::spec::WireFamilyId;
@@ -286,7 +287,8 @@ async fn forever_https_keeps_provider_error_diagnostics_unchanged() {
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0]["code"], "invalid_prompt");
     assert_eq!(logs[0]["error_type"], MARKER);
-    assert_eq!(logs[0]["message"], MARKER);
+    assert_eq!(logs[0]["message"], "OpenAI Responses stream error");
+    assert_eq!(logs[0]["error_message"], MARKER);
     assert_eq!(logs[0]["event_type"], "response.failed");
     assert!(format!("{logs:?}").contains(MARKER));
 }
@@ -319,8 +321,16 @@ async fn retention_chunk_error_logs_only_safe_error_metadata() {
     let keys: Vec<_> = logs[0].keys().map(String::as_str).collect();
     assert_eq!(
         keys,
-        ["class", "max_gap_after_event", "message", "provider_code"]
+        [
+            "class",
+            "max_gap_after_event",
+            "message",
+            "operation",
+            "provider_code"
+        ]
     );
+    assert_eq!(logs[0]["message"], "model attempt failed");
+    assert_eq!(logs[0]["operation"], "model attempt ended chunk_error");
     assert_eq!(logs[0]["max_gap_after_event"], "private");
     assert_eq!(logs[0]["provider_code"], "none");
     assert!(!format!("{logs:?}").contains(MARKER));
@@ -350,11 +360,14 @@ fn retention_error_log_filters_backend_codes_and_preserves_status() {
                 "class",
                 "max_gap_after_event",
                 "message",
+                "operation",
                 "provider_code",
                 "status"
             ]
         );
         assert_eq!(logs[0]["max_gap_after_event"], "private");
+        assert_eq!(logs[0]["message"], "model attempt failed");
+        assert_eq!(logs[0]["operation"], "provider failure");
         assert_eq!(logs[0]["status"], "429");
         assert_eq!(
             logs[0]["provider_code"],

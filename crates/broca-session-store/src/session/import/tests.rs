@@ -153,6 +153,7 @@ fn facts(ordinal: u64, mid: &str) -> Record {
         reasoning_summaries: Vec::new(),
         rich_ui: None,
         reply_method: None,
+        imported_display: None,
         notices: Vec::new(),
         runner_tag_base: None,
         legacy_view_seq: None,
@@ -657,7 +658,7 @@ fn a_replacement_keeps_the_session_and_takes_its_place_once_published(cipher: Ci
             })
         }));
         let (replaced, _) = session.open_log();
-        let mut staged = session.stage_replacement(&staging, 77).await.unwrap();
+        let mut staged = session.stage_replacement(&staging, 77, None).await.unwrap();
         assert_eq!(staged.head().session_id, session.head().session_id);
         assert_eq!(staged.head().triple, session.head().triple);
         assert_eq!(staged.head().incarnation, session.head().incarnation);
@@ -702,6 +703,6 @@ fn a_replacement_keeps_the_session_and_takes_its_place_once_published(cipher: Ci
 
         // The published session changed its log once sealed, so it is never replaced.
         session.seal(None, 0).await.unwrap();
-        assert!(session.stage_replacement(&staging, 78).await.is_err());
+        assert!(session.stage_replacement(&staging, 78, None).await.is_err());
     });
 }

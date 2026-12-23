@@ -1,0 +1,343 @@
+//! Sessions whose chat runs in another session now (`broca_records::move_fence::left`), and the
+//! names that keep the parts such sessions hold.
+
+use super::*;
+use broca_records::move_fence::left::{self, Left};
+use broca_records::part_names;
+
+/// Why a session frozen for a move to another harness isn't done yet, or `None` when it is. A
+/// queued send that only waits for a run to ride on starts none, so it stays behind with the
+/// session.
+pub(crate) fn unfinished(
+    operations: &broca_session_store::fold::operations::Operations,
+) -> Option<&'static str> {
+    if operations
+        .run
+        .as_ref()
+        .is_some_and(|run| run.finished.is_none())
+    {
+        return Some(broca_wire::agent_data::busy::reason_codes::RUN_ACTIVE);
+    }
+    operations
+        .queue
+        .iter()
+        .any(starts_a_run)
+        .then_some("send_queued")
+}
+
+/// Whether the queued send `pending` starts a run of its own on an idle session. One that doesn't
+/// only rides along with a run that something else starts.
+pub(crate) fn starts_a_run(pending: &broca_session_store::fold::operations::Pending) -> bool {
+    !pending.waits_for_run.unwrap_or(false)
+}
+
+/// The name this store has in a part's reference.
+pub const PART_STORE: &str = "broca";
+
+/// What reading the sessions' heads for the parts they need came to.
+#[derive(Default)]
+struct PartNamesRead {
+    /// The sessions whose head can't be read, and why.
+    unread: Vec<(SessionAddr, String)>,
+    /// How many sessions' heads wait for a deployment key to load.
+    waiting: usize,
+}
+
+/// Why a session can't be copied to another computer or into an archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotCarried {
+    /// The session is only a part of its chat.
+    Parts,
+    /// Whether it is one couldn't be told.
+    Unknown(String),
+}
+
+/// What an open of a session would do with it, as [`StoreRuntime::check_move_for`] decides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveAccess {
+    Write,
+    Read,
+    /// Answer what became of a message sent to the session, or of a run in it. A session that
+    /// was left still answers that, under its own name: whoever moved the chat asks about the
+    /// messages sent just before.
+    Fate,
+}
+
+impl StoreRuntime {
+    /// The mark that the session at `addr` was left, or `None` when it wasn't.
+    ///
+    /// A mark names one incarnation, so one that outlived its session says nothing about a
+    /// session created at the address since. Where that can't be decided, because the mark or
+    /// the session's head can't be read, the session is not taken for one that runs: a mark that
+    /// is damaged or from a later build is an error, and an unreadable head leaves the mark in
+    /// force.
+    pub(crate) fn left_mark(&self, addr: &SessionAddr) -> Result<Option<Left>, OpenError> {
+        let Some(mark) = left::read_left(&self.state_root, &addr.0).map_err(|error| {
+            tracing::warn!(session = %addr.0, %error, "read the mark that a session was left");
+            OpenError::Open(
+                "broca could not check whether this session's chat went on elsewhere.".into(),
+            )
+        })?
+        else {
+            return Ok(None);
+        };
+        Ok(match self.stored_incarnation(addr) {
+            Ok(None) => None,
+            Ok(Some(incarnation)) if incarnation != mark.incarnation => None,
+            Ok(Some(_)) | Err(_) => Some(mark),
+        })
+    }
+
+    /// Whether broca keeps off the session at `addr` in what it does by itself: the session was
+    /// left, or that can't be told.
+    pub(crate) fn keeps_off(&self, addr: &SessionAddr) -> bool {
+        !matches!(self.left_mark(addr), Ok(None))
+    }
+
+    /// Refuses a session that was left.
+    pub fn refuse_left(&self, addr: &SessionAddr) -> Result<(), OpenError> {
+        match self.left_mark(addr)? {
+            Some(_) => Err(OpenError::SessionLeft),
+            None => Ok(()),
+        }
+    }
+
+    /// The incarnation of the session at `addr` in lowercase hex, or `None` when no root holds
+    /// its head.
+    pub(crate) fn stored_incarnation(&self, addr: &SessionAddr) -> Result<Option<String>, String> {
+        let Some(stored) = self.stored_head_bytes(addr)? else {
+            return Ok(None);
+        };
+        let incarnation = broca_session_store::head::stored_incarnation(&stored)
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(Some(broca_session_store::codec::hex(&incarnation.0)))
+    }
+
+    fn stored_head_bytes(&self, addr: &SessionAddr) -> Result<Option<Vec<u8>>, String> {
+        let Some(class) =
+            broca_records::session_storage::session_storage_class(&self.state_root, &addr.0)
+                .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .backend(class)
+            .read_stored_head(addr)
+            .map_err(|error| format!("{error:?}"))?
+            .map(|(stored, _)| stored))
+    }
+
+    /// The head of the session at `addr`, or `None` when no root holds one.
+    pub(crate) fn stored_head_at(
+        &self,
+        addr: &SessionAddr,
+    ) -> Result<Option<broca_session_store::head::Head>, String> {
+        let Some(stored) = self.stored_head_bytes(addr)? else {
+            return Ok(None);
+        };
+        broca_session_store::head::open(&stored, self.deployment())
+            .map(|(head, _)| Some(head))
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    /// Records that the session at `naming` needs each of `parts` that this store holds, before
+    /// that session exists or starts to need them. The names are durable when this returns.
+    ///
+    /// No part is deleted while the returned guard lives. A session that doesn't exist yet can't
+    /// be told from one that is gone, so whoever creates it keeps the guard until its head is
+    /// published; from then on the name protects the part by itself.
+    pub async fn name_parts(
+        &self,
+        parts: &[broca_session_store::head::EarlierPart],
+        naming: &SessionAddr,
+    ) -> Result<PartsNamed<'_>, String> {
+        let guard = self.part_names.read().await;
+        self.name_all(parts, naming)?;
+        Ok(PartsNamed { _names: guard })
+    }
+
+    /// Reads which parts the sessions here need, once in a state root's life, so that a part
+    /// without a name can be told from one whose name was lost with a restore from a backup.
+    /// Until that is done no part is released. Once it was, this does nothing.
+    ///
+    /// Only durable sessions are read. A name is written before the session that needs it, so
+    /// names are missing only where a backup brought sessions back, and it brings back no
+    /// others.
+    ///
+    /// A session whose head can't be read may need any part, so then the names stay incomplete.
+    pub(crate) async fn complete_part_names(
+        self: &Arc<Self>,
+        stopping: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), String> {
+        let complete = || part_names::complete(&self.state_root).map_err(|error| error.to_string());
+        if complete()? {
+            return Ok(());
+        }
+        let (runtime, reading) = (Arc::clone(self), stopping.clone());
+        let read = tokio::task::spawn_blocking(move || runtime.name_stored_parts(&reading))
+            .await
+            .map_err(|error| error.to_string())??;
+        for (addr, error) in &read.unread {
+            tracing::warn!(target: "lifecycle", session = %addr.0, %error,
+                "could not read which other sessions' messages a session needs; no part of a chat is released until it can be read");
+        }
+        if read.waiting > 0 {
+            tracing::info!(target: "lifecycle", waiting = read.waiting,
+                "the sessions that need other sessions' messages are read once their deployment key loads");
+        }
+        if !read.unread.is_empty() || read.waiting > 0 || stopping.is_cancelled() {
+            return Ok(());
+        }
+        // Whoever is writing a name now has chosen the folder it goes to.
+        let _names = self.part_names_exclusively().await;
+        if !complete()? {
+            part_names::finish(&self.state_root).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Writes a name for every part of this store that a durable session's head lists, and
+    /// answers which heads couldn't be read. Stops early once `stopping` is set.
+    fn name_stored_parts(
+        &self,
+        stopping: &tokio_util::sync::CancellationToken,
+    ) -> Result<PartNamesRead, String> {
+        use broca_session_store::head::HeadError;
+        let backend = self.backend(StorageClass::Durable);
+        let mut read = PartNamesRead::default();
+        // Every folder, not only those that seem to have a head: a head that can't be looked at
+        // would be passed over as missing.
+        for addr in backend
+            .session_folders()
+            .map_err(|error| format!("{error:?}"))?
+        {
+            if stopping.is_cancelled() {
+                break;
+            }
+            if !part_names::is_address(&addr.0) {
+                continue;
+            }
+            let earlier = match backend.read_stored_head(&addr) {
+                Ok(None) => continue,
+                Ok(Some((stored, _))) => {
+                    match broca_session_store::head::open(&stored, self.deployment()) {
+                        Ok((head, _)) => self.name_all(head.earlier(), &addr),
+                        // The keys load after the store opens, and this runs again then.
+                        Err(HeadError::NotLoaded) => {
+                            read.waiting += 1;
+                            continue;
+                        }
+                        Err(HeadError::NoKey) if self.deployment().has_pending_keys() => {
+                            read.waiting += 1;
+                            continue;
+                        }
+                        Err(error) => Err(format!("{error:?}")),
+                    }
+                }
+                Err(error) => Err(format!("{error:?}")),
+            };
+            if let Err(error) = earlier {
+                read.unread.push((addr, error));
+            }
+        }
+        Ok(read)
+    }
+
+    fn name_all(
+        &self,
+        parts: &[broca_session_store::head::EarlierPart],
+        naming: &SessionAddr,
+    ) -> Result<(), String> {
+        for earlier in parts.iter().filter(|earlier| earlier.store == PART_STORE) {
+            let part = broca_session_store::session::PartSession::of(
+                &earlier.part.locator,
+                &earlier.part.incarnation,
+            )
+            .map_err(|error| format!("an earlier part's reference can't be read: {error}"))?;
+            part_names::add(&self.state_root, &part.addr().0, &naming.0)
+                .map_err(|error| format!("a part's name couldn't be recorded: {error}"))?;
+        }
+        Ok(())
+    }
+
+    /// Whether a session names the part in the session at `part`. Names of sessions that are
+    /// gone are removed on the way. A session whose head can't be read still names the part, and
+    /// while the names aren't complete any part may be named.
+    ///
+    /// The caller holds [`Self::part_names_exclusively`], so that no session begins to name the
+    /// part after this looked.
+    pub(crate) fn part_is_named(&self, part: &SessionAddr) -> std::io::Result<bool> {
+        let Some(names) = part_names::list(&self.state_root, &part.0)? else {
+            return Ok(true);
+        };
+        let mut named = false;
+        for name in names {
+            let mut gone = true;
+            for class in StorageClass::ALL {
+                gone &= matches!(
+                    self.backend(class)
+                        .read_stored_head(&SessionAddr(name.clone())),
+                    Ok(None)
+                );
+            }
+            if gone {
+                part_names::remove(&self.state_root, &part.0, &name)?;
+            } else {
+                named = true;
+            }
+        }
+        Ok(named)
+    }
+
+    /// The head of the session `key` as `view` holds it, before what the registry adds.
+    pub(crate) async fn head_of(
+        &self,
+        key: &BindIdentity,
+        view: &crate::store_read::StoredView<LocalBackend>,
+    ) -> Result<crate::store_head::StoreHead, OpenError> {
+        use crate::store_reads::{StoreReadReply, StoreReadRequest};
+        let class = self
+            .class_of(key)?
+            .ok_or_else(|| view_error(key, SessionError::Missing))?;
+        match self
+            .read_stored(key, class, view, None, &StoreReadRequest::Head, 0)
+            .await
+        {
+            StoreReadReply::Head(Ok(head)) => Ok(*head),
+            StoreReadReply::Head(Err(error)) => Err(crate::store_reads::open_error(error)),
+            _ => Err(crate::store_reads::open_error(
+                crate::store_reads::mismatched(),
+            )),
+        }
+    }
+
+    /// Refuses the session `key` for a copy of the chat on another computer or in an archive, when
+    /// `head`, the state that would be copied or replaced, is only a part of the chat: older
+    /// messages are in other sessions, or the chat went on in another one. Neither travels yet.
+    pub fn check_carried(
+        &self,
+        key: &BindIdentity,
+        head: &broca_session_store::head::Head,
+    ) -> Result<(), NotCarried> {
+        if !head.earlier().is_empty() {
+            return Err(NotCarried::Parts);
+        }
+        match self.refuse_left(&SessionAddr(broca_core::session_addr(key))) {
+            Ok(()) => Ok(()),
+            Err(OpenError::SessionLeft) => Err(NotCarried::Parts),
+            Err(error) => Err(NotCarried::Unknown(error.to_string())),
+        }
+    }
+
+    /// Keeps sessions from starting to name parts until the guard is dropped.
+    pub(crate) async fn part_names_exclusively(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.part_names.write().await
+    }
+}
+
+/// Parts that a session about to be created names, kept until this is dropped
+/// ([`StoreRuntime::name_parts`]).
+#[must_use = "the names protect the parts only once the naming session exists"]
+pub struct PartsNamed<'a> {
+    _names: tokio::sync::RwLockReadGuard<'a, ()>,
+}

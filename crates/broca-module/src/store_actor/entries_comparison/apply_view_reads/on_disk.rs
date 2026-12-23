@@ -24,24 +24,30 @@ pub(super) fn deployment() -> DeploymentKey {
     DeploymentKey::new(1, &[7; 32]).creating(Cipher::XChaCha20Poly1305)
 }
 
+/// A provider that answers one run.
+fn answering() -> Gated {
+    Gated {
+        inner: broca_core::provider::StubProvider::new(vec![text_step("a1", "Done.")]),
+        gate: None,
+        render_config: None,
+        notes_sends: false,
+        hold: None,
+        attempt_digest: None,
+        draft_shape: None,
+    }
+}
+
 impl OnDisk {
-    /// Broca started over `dir`, whose provider answers one run, and whose summary builds wait
-    /// for `gate` when one is given.
+    /// Broca started over `dir` with the provider `store`, whose summary builds wait for `gate`
+    /// when one is given.
     async fn started(
         dir: std::path::PathBuf,
         gate: Option<&BuildGate>,
         caller: Arc<Caller>,
+        store: Gated,
     ) -> Self {
         let executor: Arc<dyn RunExecutor> = Arc::new(Loops {
-            store: Gated {
-                inner: broca_core::provider::StubProvider::new(vec![text_step("a1", "Done.")]),
-                gate: None,
-                render_config: None,
-                notes_sends: false,
-                hold: None,
-                attempt_digest: None,
-                draft_shape: None,
-            },
+            store,
             compaction: Some(Arc::new(ReadyProvider)),
             hooks: None,
         });
@@ -72,9 +78,14 @@ impl OnDisk {
 
     /// Broca over a new state root, with one chat whose run froze a compaction plan, closed.
     pub(super) async fn seeded(name: &str, gate: Option<&BuildGate>) -> Self {
+        Self::seeded_with(name, gate, answering()).await
+    }
+
+    /// [`OnDisk::seeded`], with the provider `store`.
+    pub(super) async fn seeded_with(name: &str, gate: Option<&BuildGate>, store: Gated) -> Self {
         let dir = broca_test_support::scratch_root().join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let chat = Self::started(dir, gate, Arc::default()).await;
+        let chat = Self::started(dir, gate, Arc::default(), store).await;
         chat.run("seed", Some(compacting_manifest(false))).await;
         chat
     }
@@ -82,7 +93,12 @@ impl OnDisk {
     /// Broca started again over the same files, holding nothing in memory. The chat must be
     /// closed.
     pub(super) async fn restarted(&self) -> Self {
-        Self::started(self.dir.clone(), None, Arc::clone(&self.caller)).await
+        self.restarted_with(answering()).await
+    }
+
+    /// [`OnDisk::restarted`], with the provider `store`.
+    pub(super) async fn restarted_with(&self, store: Gated) -> Self {
+        Self::started(self.dir.clone(), None, Arc::clone(&self.caller), store).await
     }
 
     /// Runs the chat's next run, `run_id`, to its end, and waits until the chat closed.

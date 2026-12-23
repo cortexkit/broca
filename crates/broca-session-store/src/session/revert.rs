@@ -31,7 +31,7 @@ use super::media::OpenLogIndex;
 use crate::backend::SessionBackend;
 use crate::checkpoint::Checkpoint;
 use crate::codec::{hex, Id128, Message as _};
-use crate::directory::{Pages, FANOUT};
+use crate::directory::{DirEntry, PageRef, Pages, FANOUT};
 use crate::fold::conversation::Conversation;
 use crate::fold::operations::Resolution;
 use crate::idindex::{self, IdKind, IndexPages, OpenIds, Retired};
@@ -304,25 +304,8 @@ impl<B: SessionBackend> Session<B> {
             .await
             .map_err(SessionError::Directory)?
             .ok_or_else(damaged)?;
-        let bytes = self
-            .backend
-            .get_object(&self.addr, &entry.object)
-            .await?
-            .ok_or_else(damaged)?;
-        let segment =
-            Segment::open(&bytes, &key, entry.object.as_bytes()).map_err(SessionError::Segment)?;
-        let leading = segment.index.leading.as_ref().ok_or_else(damaged)?;
-        let before = Conversation::decode(&leading.0).map_err(SessionError::Checkpoint)?;
-        let mut records = Vec::new();
-        for position in 0..segment.index.blocks.len() {
-            records.extend(
-                segment
-                    .block(position)
-                    .map_err(SessionError::Segment)?
-                    .into_iter()
-                    .filter(|(seq, _)| entry.keeps(*seq)),
-            );
-        }
+        let (leading, records) = self.segment_records(&entry).await?;
+        let before = leading.ok_or_else(damaged)?;
         // The branch's last transcript record before this segment ends the segment before it.
         let prev = pages
             .find_before(root, entry.first_seq)
@@ -336,6 +319,96 @@ impl<B: SessionBackend> Session<B> {
             prev,
             true,
         )
+    }
+
+    /// The records of sealed segment `entry` that the branch keeps, and in a transcript segment
+    /// the conversation they are folded onto. Reads the whole segment.
+    pub(super) async fn segment_records(
+        &self,
+        entry: &DirEntry,
+    ) -> Result<(Option<Conversation>, Vec<(u64, Record)>), SessionError> {
+        let key = self.key.frame_key();
+        let bytes = self
+            .backend
+            .get_object(&self.addr, &entry.object)
+            .await?
+            .ok_or_else(|| {
+                SessionError::Fold(format!("sealed segment {} is missing", entry.object))
+            })?;
+        let segment =
+            Segment::open(&bytes, &key, entry.object.as_bytes()).map_err(SessionError::Segment)?;
+        let leading = match &segment.index.leading {
+            Some(leading) => {
+                let mut leading =
+                    Conversation::decode(&leading.0).map_err(SessionError::Checkpoint)?;
+                leading.session = self.conversation.session;
+                Some(leading)
+            }
+            None => None,
+        };
+        let mut records = Vec::new();
+        for position in 0..segment.index.blocks.len() {
+            records.extend(
+                segment
+                    .block(position)
+                    .map_err(SessionError::Segment)?
+                    .into_iter()
+                    .filter(|(seq, _)| entry.keeps(*seq)),
+            );
+        }
+        Ok((leading, records))
+    }
+
+    /// The transcript directory cut before the record at `cut`, for the change `name`: its new
+    /// root, `None` when nothing sealed is left, and the names of the pages and segments the cut
+    /// branch no longer names. `last_kept` is the last message before the cut, if there is one.
+    pub(super) async fn cut_directory(
+        &self,
+        name: &str,
+        cut: u64,
+        last_kept: Option<u64>,
+    ) -> Result<(Option<PageRef>, Vec<String>), SessionError> {
+        let key = self.key.frame_key();
+        let pages = Pages {
+            backend: &self.backend,
+            addr: &self.addr,
+            session: self.head.session_id,
+            key: &key,
+            fanout: FANOUT,
+        };
+        let old = self.head.transcript_dir.as_ref();
+        let root = pages
+            .truncate(old, cut, last_kept, &format!("{name}/dt"), self.version)
+            .await
+            .map_err(SessionError::Directory)?;
+        let gone = pages
+            .abandoned(old, cut)
+            .await
+            .map_err(SessionError::Directory)?;
+        let mut refs = gone.segments;
+        refs.extend(gone.pages);
+        Ok((root, refs))
+    }
+
+    /// Stores the list of the objects the change `name` drops, which their deletion reads after
+    /// the grace period. A list of its own keeps the head small however many they are.
+    pub(super) async fn list_abandoned(
+        &self,
+        name: &str,
+        refs: Vec<String>,
+    ) -> Result<String, SessionError> {
+        let list = format!("{name}/ab");
+        let key = self.key.frame_key();
+        IndexPages {
+            backend: &self.backend,
+            addr: &self.addr,
+            session: self.head.session_id,
+            key: &key,
+        }
+        .write(&list, &Retired { refs }, self.version)
+        .await
+        .map_err(SessionError::Index)?;
+        Ok(list)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -384,42 +457,10 @@ impl<B: SessionBackend> Session<B> {
             .map_err(|e| SessionError::Fold(format!("operations: {e:?}")))?;
         // The transcript: cut the directory at the message if it's sealed; otherwise keep the
         // open log's records before it.
-        let pages = Pages {
-            backend: &self.backend,
-            addr: &self.addr,
-            session: self.head.session_id,
-            key: &key,
-            fanout: FANOUT,
-        };
         let (transcript_dir, abandoned, mut conversation, base) = if located.sealed {
-            let old = self.head.transcript_dir.as_ref();
             let last_kept = ordinal.checked_sub(1).filter(|last| *last >= 1);
-            let root = pages
-                .truncate(
-                    old,
-                    located.seq,
-                    last_kept,
-                    &format!("{name}/dt"),
-                    self.version,
-                )
-                .await
-                .map_err(SessionError::Directory)?;
-            let gone = pages
-                .abandoned(old, located.seq)
-                .await
-                .map_err(SessionError::Directory)?;
-            let list = format!("{name}/ab");
-            let mut refs = gone.segments;
-            refs.extend(gone.pages);
-            IndexPages {
-                backend: &self.backend,
-                addr: &self.addr,
-                session: self.head.session_id,
-                key: &key,
-            }
-            .write(&list, &Retired { refs }, self.version)
-            .await
-            .map_err(SessionError::Index)?;
+            let (root, gone) = self.cut_directory(&name, located.seq, last_kept).await?;
+            let list = self.list_abandoned(&name, gone).await?;
             let mut start = located.before;
             start.clear_window();
             start.window_pending = true;
@@ -445,7 +486,7 @@ impl<B: SessionBackend> Session<B> {
         }
         .encode();
         let ledger_sealed = self
-            .seal_ledger(&name, &ledger, &settled, &checkpoint_body, now_ms)
+            .seal_ledger(&name, &ledger, &[], &settled, &checkpoint_body, now_ms)
             .await?;
         let mut replaced = ledger_sealed.replaced;
         replaced.extend(media_replaced);

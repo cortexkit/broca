@@ -43,6 +43,8 @@ pub struct SessionReadRequest {
     pub include_rich_ui: bool,
     pub include_reply_method: bool,
     pub include_display_facts: bool,
+    /// The caller reads pages of closed rows too, which another module wrote.
+    pub include_sealed: bool,
     /// Continue after a mid only while the history snapshot is unchanged.
     pub after_mid: Option<String>,
     pub history_version: Option<u64>,
@@ -69,6 +71,7 @@ impl SessionReadRequest {
             include_rich_ui: false,
             include_reply_method: false,
             include_display_facts: false,
+            include_sealed: false,
             after_mid: None,
             history_version: None,
             lineage_id: None,
@@ -309,6 +312,8 @@ pub enum SessionChangeError {
     CompactionNotAddable(broca_session_loop::enroll::Refusal),
     /// The session has no baseline yet, or the writer failed. Retryable when transient.
     Transient(String),
+    /// The session was left, and a chat may still need its messages.
+    SealedPartInUse,
     /// The op is not served (no session-change state, or the handler cannot tell).
     Unsupported(String),
 }
@@ -333,6 +338,7 @@ impl SessionChangeError {
             Self::FetchRefused(refusal) => refusal.code(),
             Self::CompactionNotAddable(_) => cortexkit_role_llm_runner::errors::INVALID_PARAMS,
             Self::Transient(_) => cortexkit_role_llm_runner::errors::TRANSIENT,
+            Self::SealedPartInUse => cortexkit_role_llm_runner::errors::SEALED_PART_IN_USE,
             Self::Unsupported(_) => "open_failed",
         }
     }
@@ -656,6 +662,7 @@ pub fn session_read_response(
         None => (None, None),
     };
     SessionReadResponse {
+        row_shape: None,
         history_version: 0,
         incarnation: "unwritten".into(),
         next_late_after: None,
@@ -689,6 +696,10 @@ pub fn session_read_response(
                 mid: format!("m{}", message.ordinal),
                 part_keys: Some(broca_wire::part_keys(message.ordinal, &message.message)),
                 part_orders: Vec::new(),
+                host_parts: Vec::new(),
+                host_frames: None,
+                runner_entry: None,
+                file_names: Vec::new(),
                 message: message.message,
                 run: message.run,
                 tool_calls: Vec::new(),
@@ -1586,6 +1597,7 @@ pub enum ServeError {
     MediaTooLarge(cortexkit_role_llm_runner::errors::MediaTooLargeDetail),
     ContextCeiling(broca_protocol::ContextCeilingDetail),
     UnknownSend,
+    HarnessFrozen,
     SessionMoving {
         cut_id: String,
     },
@@ -1595,6 +1607,8 @@ pub enum ServeError {
     SessionArchived {
         archive: String,
     },
+    /// The session's chat runs in another session now, for good.
+    SessionLeft,
     Expired {
         expired_at_ms: u64,
     },
@@ -1710,6 +1724,17 @@ pub enum ServeError {
     HistoryRewriting,
     /// `after_mid` names no message of the lineage.
     UnknownMid(String),
+    /// The page asked for holds rows that another module wrote, and the request didn't say that
+    /// its reader knows them. `through` is the last of them.
+    SealedHistoryNotRequested {
+        through: cortexkit_role_llm_runner::sealed::SealedThrough,
+    },
+    /// An earlier part of the chat, which ends at `through`, can't be read. The messages after it
+    /// can.
+    SealedPartUnreadable {
+        through: cortexkit_role_llm_runner::sealed::SealedThrough,
+        reason: broca_session_store::session::PartError,
+    },
     /// `run.result` names no run of the session.
     UnknownRun(String),
     /// The session doesn't exist, and the request doesn't create it.
@@ -1730,6 +1755,17 @@ pub enum ServeError {
 
 impl ServeError {
     /// The answer to a keyed send that ended undelivered for `reason`.
+    /// The queued send `submission_id` waits in a session whose chat went on in another one, so
+    /// it is never delivered. The same words may be sent again, to that other session.
+    pub(crate) fn send_moved(submission_id: String) -> Self {
+        use cortexkit_role_llm_runner::send;
+        Self::SendEnded {
+            submission_id,
+            outcome: send::states::NOT_DELIVERED,
+            reason: Some(send::REASON_SESSION_MOVED),
+        }
+    }
+
     fn send_ended(
         submission_id: broca_protocol::SubmissionId,
         reason: &broca_records::record::SendEndReason,
@@ -1754,6 +1790,7 @@ impl From<OpenError> for ServeError {
             OpenError::SessionMoving { cut_id } => Self::SessionMoving { cut_id },
             OpenError::SessionMoved { holder } => Self::SessionMoved { holder },
             OpenError::SessionArchived { archive } => Self::SessionArchived { archive },
+            OpenError::SessionLeft => Self::SessionLeft,
             OpenError::Expired { expired_at_ms } => ServeError::Expired { expired_at_ms },
             OpenError::RetentionInvalid(detail) => ServeError::RetentionInvalid(detail),
             OpenError::SessionClassInvalid(message) => ServeError::InvalidParams {
@@ -1783,12 +1820,16 @@ impl std::fmt::Display for ServeError {
             Self::Upload(error) => f.write_str(&admission_refusal::upload_message(error)),
             Self::MediaTooLarge(_) => f.write_str("committed image exceeds a reported image limit"),
             ServeError::UnknownSend => write!(f, "send_id is not recorded for this caller"),
+            ServeError::HarnessFrozen => write!(f, "the session is frozen for a harness move"),
             ServeError::SessionMoving { cut_id } => write!(f, "session is moving under cut {cut_id}"),
             ServeError::SessionMoved { .. } => {
                 write!(f, "this session moved to another computer and is held there")
             }
             ServeError::SessionArchived { archive } => {
                 write!(f, "This Fonso is archived in {archive}.")
+            }
+            ServeError::SessionLeft => {
+                f.write_str("this session's chat went on in another session; nothing can use it here")
             }
             ServeError::Expired { expired_at_ms } => write!(f, "lineage expired at {expired_at_ms}"),
             ServeError::RetentionInvalid(_) => write!(f, "invalid retention"),
@@ -1861,6 +1902,16 @@ impl std::fmt::Display for ServeError {
             ServeError::HistoryChanged => f.write_str("the session's history changed; read its newest page"),
             ServeError::CursorExpired => f.write_str("the subscribe cursor is not held in this session log"),
             ServeError::UnknownMid(mid) => write!(f, "the lineage has no message '{mid}'"),
+            ServeError::SealedHistoryNotRequested { through } => write!(
+                f,
+                "the messages through {} were written by another runner; ask with include_sealed",
+                through.ordinal
+            ),
+            ServeError::SealedPartUnreadable { through, reason } => write!(
+                f,
+                "the part of the chat that ends at message {} can't be read: {reason}",
+                through.ordinal
+            ),
             ServeError::UnknownRun(run_id) => write!(f, "the session has no run '{run_id}'"),
             ServeError::UnknownSession => f.write_str("session does not exist"),
             ServeError::AccountSelectionRefused(refusal) => write!(
@@ -1875,6 +1926,34 @@ impl std::fmt::Display for ServeError {
             ),
             ServeError::WarmRefused(refusal) => f.write_str(&refusal.message),
         }
+    }
+}
+
+/// What a refusal of a read across a chat's earlier parts carries.
+pub struct SealedRefusal {
+    pub code: String,
+    pub message: String,
+    pub detail: Option<serde_json::Value>,
+}
+
+impl ServeError {
+    /// The refusal as the contract names it, when a chat's earlier parts are its subject.
+    pub fn sealed_refusal(&self) -> Option<SealedRefusal> {
+        use cortexkit_role_llm_runner::errors::SealedHistoryRefusal;
+        let refusal = match self {
+            Self::SealedHistoryNotRequested { through } => {
+                SealedHistoryRefusal::sealed_history_not_requested(through)
+            }
+            Self::SealedPartUnreadable { through, reason } => {
+                SealedHistoryRefusal::sealed_part_unreadable(through, reason.reason())
+            }
+            _ => return None,
+        };
+        Some(SealedRefusal {
+            code: refusal.code,
+            message: self.to_string(),
+            detail: refusal.detail,
+        })
     }
 }
 
@@ -1945,10 +2024,27 @@ pub trait ServeHandler: Send + Sync {
     async fn check_migration(&self, _session: &LineageKey, _write: bool) -> Result<(), ServeError> {
         Ok(())
     }
+    /// [`check_migration`](Self::check_migration) for a request that only asks what became of a
+    /// message or a run. A session whose chat went on in another session still answers it.
+    async fn check_fate_migration(&self, session: &LineageKey) -> Result<(), ServeError> {
+        self.check_migration(session, false).await
+    }
     /// Honor move fences before release. A handler with a retention store can let a repeat
     /// proceed when it proves the session was deleted rather than moved.
     async fn check_release_migration(&self, session: &LineageKey) -> Result<(), ServeError> {
         self.check_migration(session, true).await
+    }
+    /// Answers `method` when it leaves a session or releases a part, or `None` when it doesn't,
+    /// or when this build doesn't serve those yet (`crate::sealed_history`).
+    async fn sealed_history(
+        &self,
+        _session: &LineageKey,
+        _principal: Option<&broca_protocol::BindPrincipal>,
+        _scope: &broca_protocol::SendScope,
+        _method: &str,
+        _params: &serde_json::Value,
+    ) -> Option<Result<serde_json::Value, crate::registry::leaving::SealedHistoryError>> {
+        None
     }
     /// Whether the executor has installed the writer's compaction plane.
     fn compaction_supported(&self) -> bool {
@@ -2690,6 +2786,23 @@ pub trait ServeHandler: Send + Sync {
 }
 
 impl crate::LineageRegistry {
+    /// The answer of a read's move check, except that a session without a head has none to
+    /// check. The read then answers for an absent session: a media read, for example, refuses
+    /// unknown_media rather than unknown_session.
+    fn unless_deleted(
+        &self,
+        session: &LineageKey,
+        checked: Result<(), OpenError>,
+    ) -> Result<(), ServeError> {
+        let result = checked.map_err(ServeError::from);
+        if matches!(&result, Err(ServeError::Open(..)))
+            && self.retention_refusal_without_head(session).is_some()
+        {
+            return Ok(());
+        }
+        result
+    }
+
     /// The preflight's check of a refresh's compaction item against the latest plan the session
     /// accepted (`ChangeFacts::latest_manifest`). Keeping the item is always fine; removing or
     /// changing it is refused. On the session store a session may gain one: the window must be
@@ -2835,7 +2948,7 @@ impl ServeHandler for crate::LineageRegistry {
         // returning expiry, just as a read that found the address empty would.
         broca_core::scope_admission::decide_sender_access(access.principal.as_ref(), None)
             .map_err(ServeError::ScopeRefused)?;
-        self.check_migration(session, false).await?;
+        self.check_fate_migration(session).await?;
         Err(expired.into())
     }
 
@@ -2918,22 +3031,36 @@ impl ServeHandler for crate::LineageRegistry {
         Some(crate::LineageRegistry::memory_report(self).await)
     }
     async fn check_migration(&self, session: &LineageKey, write: bool) -> Result<(), ServeError> {
-        let result = self.check_move(session, write).map_err(ServeError::from);
-        if !write
-            && matches!(&result, Err(ServeError::Open(..)))
-            && self.retention_refusal_without_head(session).is_some()
-        {
-            // There is no head to check for a move. Let the read answer for an absent session:
-            // for example, a media read refuses unknown_media rather than unknown_session.
-            return Ok(());
+        let result = self.check_move(session, write);
+        if write {
+            return result.map_err(ServeError::from);
         }
-        result
+        self.unless_deleted(session, result)
+    }
+    async fn check_fate_migration(&self, session: &LineageKey) -> Result<(), ServeError> {
+        self.unless_deleted(session, self.check_move_for_fate(session))
+    }
+    async fn sealed_history(
+        &self,
+        session: &LineageKey,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        scope: &broca_protocol::SendScope,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Option<Result<serde_json::Value, crate::registry::leaving::SealedHistoryError>> {
+        use crate::sealed_history::{decode, run, SERVED};
+        Some(match decode(method, params, SERVED)? {
+            Ok(operation) => Box::pin(run(self, session, principal, scope, operation)).await,
+            Err(error) => Err(error),
+        })
     }
     async fn check_release_migration(&self, session: &LineageKey) -> Result<(), ServeError> {
         match self.check_move(session, true) {
             // A directory pending deletion can fail a head lookup instead of appearing absent.
             // Let release answer only if retention can establish that no live head remains.
             Err(OpenError::Open(_)) if self.policy_deleted_without_head(session) => Ok(()),
+            // The release itself decides whether a session that was left may go.
+            Err(OpenError::SessionLeft) => Ok(()),
             result => result.map_err(ServeError::from),
         }
     }
@@ -3342,6 +3469,7 @@ impl ServeHandler for crate::LineageRegistry {
                 pause_reason: reason,
                 delivered,
             }),
+            SendOutcome::HarnessFrozen => Err(ServeError::HarnessFrozen),
             SendOutcome::SessionMoving { cut_id } => Err(ServeError::SessionMoving { cut_id }),
             SendOutcome::SessionMoved { holder } => Err(ServeError::SessionMoved { holder }),
             SendOutcome::Active { run_id, delivered } => Ok(SendResponse::Active {
@@ -3449,10 +3577,15 @@ impl ServeHandler for crate::LineageRegistry {
         principal: Option<&broca_protocol::BindPrincipal>,
     ) -> Result<broca_wire::SendReplyWire, ServeError> {
         if let Some(store) = self.read_store_holding(session)? {
-            return crate::store_status::StoreRead::new(&store, session, self)
+            // Asked before the read: what is still queued in a session that was left stays so,
+            // while a queue read before the leave may have been delivered since.
+            let addr = broca_session_store::backend::SessionAddr(broca_core::session_addr(session));
+            let left = store.left_mark(&addr);
+            let reply = crate::store_status::StoreRead::new(&store, session, self)
                 .send_status(None, send_id, principal)
                 .await
-                .map_err(|error| self.read_error_after_retention(session, error));
+                .map_err(|error| self.read_error_after_retention(session, error))?;
+            return crate::registry::leaving::send_status_when_left(reply, left);
         }
         Err(ServeError::UnknownSend)
     }
@@ -3617,13 +3750,14 @@ impl ServeHandler for crate::LineageRegistry {
                 message: format!("no call has key {}", request.call_key),
             });
         };
-        let resolved = crate::store_tag_read::resolve(&view, request).await?;
+        let resolved = crate::store_tag_read::resolve(&view, Some(&store), request).await?;
         // The entry as `session.read` serves it, with display facts, as the contract asks.
         let mut read = SessionReadRequest::new(session.clone(), Some(resolved.ordinal), Some(1));
         read.include_display_facts = true;
-        let message = self
-            .read(read)
-            .await?
+        read.include_sealed = true;
+        let page = self.read(read).await?;
+        let row_shape = page.row_shape;
+        let message = page
             .messages
             .into_iter()
             .find(|message| message.ordinal == resolved.ordinal)
@@ -3641,9 +3775,20 @@ impl ServeHandler for crate::LineageRegistry {
                     Some(broca_protocol::ErrorClass::Permanent),
                 )
             })?;
-        Ok(Some(
-            cortexkit_role_llm_runner::tag_read::TagReadAnswer::new(entry, resolved.part),
-        ))
+        let mut answer =
+            cortexkit_role_llm_runner::tag_read::TagReadAnswer::new(entry, resolved.part);
+        if let Some(row_shape) = row_shape {
+            answer = answer.with_row_shape(row_shape);
+            let part =
+                crate::chat_parts::closed_rows::part_name(resolved.ordinal, resolved.part as usize);
+            if let Some(host) = message.host_parts.iter().find(|host| host.part == part) {
+                answer = match &host.host_code {
+                    Some(code) => answer.with_host_code(code.as_str()),
+                    None => answer.with_host(true),
+                };
+            }
+        }
+        Ok(Some(answer))
     }
 
     async fn request_dump(
@@ -4360,6 +4505,7 @@ impl ServeHandler for crate::LineageRegistry {
                 Err(SessionChangeError::RevisionChanged(head))
             }
             Ok(ReleaseOutcome::RunActive(state)) => Err(SessionChangeError::RunActive(state)),
+            Ok(ReleaseOutcome::PartInUse) => Err(SessionChangeError::SealedPartInUse),
             Ok(ReleaseOutcome::Unowned) => Err(SessionChangeError::Unsupported(
                 "session.release: the session's first send recorded no principal, so no caller \
                  presenting one owns it"

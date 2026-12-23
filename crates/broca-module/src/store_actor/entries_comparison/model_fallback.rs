@@ -91,6 +91,9 @@ async fn refused_reply_exposes_recorded_model_fallback_on_read_and_history() {
     send(&store, "ordinary").await;
     send(&store, "fallback").await;
     send(&store, "round").await;
+    let messages = super::super::differential::exported(&store.registry, &store.key).await;
+    let messages = messages.unwrap();
+    assert_eq!(messages[5].facts["model_fallback"]["cause"], "round");
     let mut reads = Vec::new();
     for include_display_facts in [false, true] {
         let mut request = SessionReadRequest::new(store.key.clone(), Some(1), None);

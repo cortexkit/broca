@@ -69,6 +69,9 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
             return Err("run_active_or_closing".into());
         }
         let operations = self.session.operations();
+        if operations.harness_freeze.is_some() {
+            return Err("session_moving".into());
+        }
         // Its owner ended a released session: nothing keeps its cache.
         if operations.released_at_ms.is_some() {
             return Err("released".into());

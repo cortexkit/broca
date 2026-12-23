@@ -91,8 +91,11 @@ pub async fn follow_scoped_watch(
                         ScopedWatchEvent::Refused(error) => {
                             tracker.refused();
                             listing.invalidate_charge_basis();
-                            tracing::warn!(target: "accounts",
-                                "the vault refused the scoped inventory watch ({error}); the listing is refreshed on its timer only");
+                            tracing::warn!(
+                                target: "accounts",
+                                error = %error,
+                                "the vault refused the scoped inventory watch; the listing is refreshed on its timer only",
+                            );
                             return;
                         }
                         ScopedWatchEvent::Unsupported => {

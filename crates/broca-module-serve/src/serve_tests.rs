@@ -2,6 +2,7 @@ include!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/common/address_inventory.rs"
 ));
+use super::request_log::emit_request_log;
 use super::*;
 
 #[test]
@@ -648,6 +649,35 @@ async fn panicked_management_request_logs_the_wire_refusal_code() {
 }
 
 #[test]
+fn management_request_over_two_seconds_warns_with_the_fixed_message_and_fields() {
+    use tracing_subscriber::prelude::*;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::new("requests=debug"))
+        .with(RequestLogCapture(events.clone()));
+    tracing::subscriber::with_default(subscriber, || {
+        emit_request_log(
+            "session.read",
+            "bind-session-id",
+            None,
+            "ok",
+            "reply",
+            true,
+            2_000_001,
+        );
+    });
+    let logs = events.lock().unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].level, tracing::Level::WARN);
+    assert_eq!(logs[0].target, "requests");
+    assert_eq!(logs[0].fields["message"], "served management request");
+    assert_eq!(logs[0].fields["operation"], "session.read");
+    assert_eq!(logs[0].fields["session"], "bind-session-id");
+    assert_eq!(logs[0].fields["elapsed_us"], "2000001");
+    assert_eq!(logs[0].fields["elapsed_ms"], "2000");
+}
+
+#[test]
 fn management_request_at_two_seconds_remains_debug() {
     use tracing_subscriber::prelude::*;
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -971,6 +1001,7 @@ fn result_envelope_preserves_legacy_json_shape() {
     use broca_wire::{CursorWire, SessionReadLineageState, SessionReadMessage};
 
     let response = SessionReadResponse {
+        row_shape: None,
         history_version: 1,
         incarnation: "00112233445566778899aabbccddeeff".into(),
         next_late_after: None,
@@ -1010,6 +1041,10 @@ fn result_envelope_preserves_legacy_json_shape() {
                 tool_calls: Vec::new(),
                 part_keys: None,
                 part_orders: Vec::new(),
+                host_parts: Vec::new(),
+                host_frames: None,
+                runner_entry: None,
+                file_names: Vec::new(),
                 described: None,
                 digest: None,
                 part_digests: None,
@@ -1043,6 +1078,10 @@ fn result_envelope_preserves_legacy_json_shape() {
                 tool_calls: Vec::new(),
                 part_keys: None,
                 part_orders: Vec::new(),
+                host_parts: Vec::new(),
+                host_frames: None,
+                runner_entry: None,
+                file_names: Vec::new(),
                 described: None,
                 digest: None,
                 part_digests: None,
@@ -3181,6 +3220,9 @@ mod media_turn {
     use super::*;
     include!("serve_media_turn_tests.rs");
 }
+
+#[path = "serve_harness_freeze_tests.rs"]
+mod harness_freeze;
 
 struct RetractPrincipalProbe;
 

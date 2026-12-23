@@ -87,6 +87,25 @@ pub async fn offline_next_media_request<W: Writer>(
     Ok(opts)
 }
 
+/// The settings the session's latest run would send its next step with: what its start froze, with
+/// every refreeze and plan change it took since.
+pub(crate) async fn latest_settings<W: Writer>(
+    writer: &W,
+    parts: &dyn Parts,
+) -> Result<Admission, LoopError> {
+    let run = writer
+        .operations()
+        .run
+        .as_ref()
+        .ok_or(LoopError::Unsupported("a session with no run"))?;
+    let step = run.completed_steps + 1;
+    let mut admission = frozen_admission(run, parts)?;
+    mid_run::read(writer, parts, &run.run_id, step)
+        .await?
+        .overlay(&mut admission, step);
+    Ok(admission)
+}
+
 /// The previous attempt's settings needed to build the next history, without its prompt.
 #[derive(Clone, Copy)]
 pub struct HistoryRequestConfig<'a> {

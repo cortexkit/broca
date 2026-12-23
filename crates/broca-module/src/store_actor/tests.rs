@@ -1928,16 +1928,10 @@ async fn a_refused_queued_send_ends_and_the_next_one_runs() {
         .expect("the refused send's retraction carries its refusal");
     assert_eq!(failure["run_id"], "r2");
     assert!(session.operations().queue.is_empty());
-    // This build only reads a run's model-list id and an undelivered send's end: it writes
-    // neither for a started run or for a refused send.
+    // A refused send ends as before: this build only reads an undelivered send's end.
     for (_, record) in &records {
-        match record {
-            Record::RunStart(start) => {
-                let config = &start.run_choices.as_ref().unwrap()["config"];
-                assert!(config.get("trust_id").is_none(), "{config}");
-            }
-            Record::Retraction(retraction) => assert!(retraction.ended.is_none()),
-            _ => {}
+        if let Record::Retraction(retraction) = record {
+            assert!(retraction.ended.is_none());
         }
     }
     // Its sender heard `pending`, so the log names the send that ran nothing.
@@ -3610,4 +3604,26 @@ async fn a_run_refused_before_it_exists_lets_its_staged_media_go() {
     assert!(matches!(refused, SendOutcome::Error(_)), "{refused:?}");
     assert!(actor.run.is_none(), "no run started");
     assert!(actor.held.is_empty(), "the staged media is still held");
+}
+
+#[test]
+fn warn_refusal_logs_fixed_sentence_with_operation_field() {
+    let session = BindIdentity::new("/p", "harness", "s1");
+    let capture = broca_test_support::LogCapture::new();
+    capture.in_scope(|| {
+        super::warn_refusal(&session, Some("run-1"), "admit a queued send", "disk full");
+    });
+    let events = capture.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].target, "broca.store_actor");
+    assert_eq!(events[0].level, tracing::Level::WARN);
+    assert_eq!(events[0].message(), "store actor operation failed");
+    assert_eq!(
+        events[0].fields.get("operation").map(String::as_str),
+        Some("admit a queued send")
+    );
+    assert!(events[0]
+        .fields
+        .get("error")
+        .is_some_and(|e| e.contains("disk full")));
 }

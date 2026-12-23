@@ -245,7 +245,8 @@ pub(super) fn freeze_client_fallback_plan(
                         target: "broca::refusal_fallback",
                         source = %format!("{provider_id}/{model_id}"),
                         fallback = %format!("{provider_id}/{model}"),
-                        "refusal fallback target not frozen for this episode: {reason}"
+                        reason = %reason,
+                        "refusal fallback target not frozen for this episode",
                     );
                     refused.push(model);
                 }

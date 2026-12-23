@@ -10,6 +10,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         request: &crate::store_reads::StoreReadRequest,
     ) -> crate::store_reads::StoreReadOutcome {
+        if self.session.poisoned()
+            && matches!(
+                request,
+                crate::store_reads::StoreReadRequest::HeldCalls { .. }
+            )
+        {
+            // The ledger's sync claims can still prove earlier deliveries, but the writer's
+            // in-memory fold might already include the failed append.
+            return crate::store_reads::StoreReadOutcome::Reopen;
+        }
         // Dependency admission may ask for immutable ownership through this same actor.
         // Keep authorization available while caller reads wait for the restart decision.
         if self.restart_admitting && !request.is_authorization() {
@@ -22,7 +32,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             && self.run.is_none()
             && self.session.operations().run.as_ref().is_some_and(|run| {
                 run.finished.is_none()
-                    && recovery_mode(run).is_some()
+                    && recovery_mode(run, self.harness_frozen()).is_some()
                     // The draining process has its dependencies, but cannot resume the run.
                     // Serve the durable pause just as when the replacement is still starting.
                     && !(run.paused == Some(broca_protocol::PauseReason::Restart)
@@ -91,6 +101,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             stream_head: self.fanout.as_ref().and_then(|fanout| fanout.head()),
             entry_speaks_for,
             class: self.class_placement.as_ref().map(|(class, _)| *class),
+            store: None,
         };
         if matches!(request, crate::store_reads::StoreReadRequest::Head) {
             // The actor has the folded head facts already. Missing pieces come from the newest
@@ -238,6 +249,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             stream_head,
             entry_speaks_for: crate::store_entries::EntryAttribution::Known(false),
             class: Some(class),
+            store: None,
         };
         // Idle close can beat background seeding. Use the cursor the close head resolves,
         // without rereading the log or changing which head error takes precedence. The

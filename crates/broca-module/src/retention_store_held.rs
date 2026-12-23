@@ -63,8 +63,12 @@ pub(super) fn held_at_deletion(
                 call_key: held.call_key.clone(),
                 session_identity,
             }),
-            Err(error) => tracing::warn!(target: "late_results", call_key = %held.call_key,
-                "a held call of a deleted session is not withdrawn: {error}"),
+            Err(error) => tracing::warn!(
+                target: "late_results",
+                call_key = %held.call_key,
+                error = %error,
+                "a held call of a deleted session is not withdrawn",
+            ),
         }
     }
     calls

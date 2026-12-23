@@ -76,9 +76,8 @@ pub(super) fn known_calls<W: Writer>(writer: &W) -> Vec<Known> {
         .collect()
 }
 
-/// A call of a batch that already has an intent, from before the run paused or crashed: it is
-/// sent with the key its intent recorded, and a call a provider holds is waited on again, never
-/// sent again.
+/// A call of a batch that already has an intent, from before the run paused or crashed: its
+/// recorded key still names it. A held call takes its answer without being sent again.
 pub(crate) struct Known {
     pub id: ToolCallId,
     pub routed: bool,
@@ -218,7 +217,7 @@ pub(super) struct DispatchPlan<'p> {
     pub(super) route_facts: &'p HashMap<ToolCallId, ToolRoute>,
     pub(super) recorded_targets: &'p HashMap<ToolCallId, Option<String>>,
     /// Per call, in order: the provider's held reply when the call was held before the run
-    /// paused; that call waits for its late result again instead of being sent.
+    /// paused; that call takes its saved result or waits for its late result, never sends again.
     pub(super) held: &'p [Option<&'p ProviderHeldReply>],
     /// If registering the group failed, new calls cannot be sent safely.
     pub(super) registration_error: Option<&'p str>,
@@ -369,16 +368,19 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
             let held = plan.held[index];
             let scope_end = scope_end.clone();
             let key = key_of(call);
+            let saved = match held {
+                Some(reply) => saved_held_answer(writer, plan, call, reply, key)?,
+                None => None,
+            };
             let (job, abort) = futures::future::abortable(async move {
                 if let Some(reply) = held {
-                    match seams.held {
-                        Some(lifecycle) => {
-                            let waited = lifecycle.wait(plan.ctx, call, reply).await;
-                            returned[index].store(true, Ordering::Relaxed);
-                            answered(plan, call, key, checked(plan.ctx, waited)).await
-                        }
-                        None => std::future::pending().await,
-                    }
+                    let answer = match (saved, seams.held) {
+                        (Some(saved), _) => DispatchResult::Completed(*saved),
+                        (None, Some(lifecycle)) => lifecycle.wait(plan.ctx, call, reply).await,
+                        (None, None) => std::future::pending().await,
+                    };
+                    returned[index].store(true, Ordering::Relaxed);
+                    answered(plan, call, key, checked(plan.ctx, answer)).await
                 } else if let Some(reason) = scope_end {
                     answered(
                         plan,
@@ -517,6 +519,49 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
             }
         }
     }
+}
+
+pub(super) const FROZEN_HELD_RESUME: LoopError =
+    LoopError::Unsupported("resuming a frozen run with a saved held result");
+
+/// Takes an owned copy only for a saved answer, so the job can run its hooks without borrowing
+/// the writer or increasing the size of every job by a result. The ordinary outcome removes the
+/// saved result from the ledger state; merely starting the job leaves it available after a crash.
+fn saved_held_answer<W: Writer>(
+    writer: &W,
+    plan: &DispatchPlan<'_>,
+    call: &ToolCall,
+    reply: &ProviderHeldReply,
+    key: &str,
+) -> Result<Option<Box<ToolResult>>, LoopError> {
+    let run = run_state(writer);
+    let Some(batch) = run.open_batch.as_ref() else {
+        return Ok(None);
+    };
+    // Only the first occurrence of a repeated call ID can have been sent.
+    let saved = (0..batch.calls.len())
+        .find(|&position| batch.id(position) == &call.tool_call_id)
+        .and_then(|position| batch.saved_held_result(position));
+    let Some(saved) = saved else {
+        return Ok(None);
+    };
+    if writer.operations().harness_freeze.is_some() && !writer.started_unfrozen() {
+        return Err(FROZEN_HELD_RESUME);
+    }
+    if saved.run_id != plan.run_id
+        || saved.batch_id != plan.batch_id
+        || saved.tool_call_id != call.tool_call_id
+        || saved.tool_call_id != reply.tool_call_id
+        || saved.module != reply.module
+        || saved.call_key != reply.call_key
+        || saved.call_key != key
+        || saved.result.tool_call_id != call.tool_call_id
+    {
+        return Err(LoopError::Unsupported(
+            "a saved held result that does not match the resumed call",
+        ));
+    }
+    Ok(Some(Box::new(saved.result.clone())))
 }
 
 /// Takes call `index`'s answer. A held call's answer is appended durably at once, and the plane

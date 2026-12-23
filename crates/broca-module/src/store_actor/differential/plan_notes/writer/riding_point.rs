@@ -261,11 +261,18 @@ async fn ordered_start(markers: bool, history: DrainHistory) -> (Vec<u8>, Vec<Ve
     let (mut reply, answer) = tokio::sync::oneshot::channel();
     if matches!(history, DrainHistory::Reuse | DrainHistory::StartupWarm) {
         actor
-            .queue_ordered(start, order, None, reply, None, &mut phases)
+            .queue_ordered(start, order, Default::default(), reply, None, &mut phases)
             .await;
     } else {
         let submission = actor
-            .admit_ordered(start, order, None, &mut reply, None, &mut phases)
+            .admit_ordered(
+                start,
+                order,
+                Default::default(),
+                &mut reply,
+                None,
+                &mut phases,
+            )
             .await
             .unwrap()
             .unwrap();

@@ -568,8 +568,9 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
             tracing::warn!(
                 target: "cache_warm",
                 session = %self.key.session,
-                "a keep-warm on the new storage was sent but not recorded: {error}",
-            );
+                error = %error,
+                "a keep-warm on the new storage was sent but not recorded",
+            )
         }
         let _ = kept.durable.send(result);
     }

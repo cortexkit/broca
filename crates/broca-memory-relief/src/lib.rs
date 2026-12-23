@@ -104,6 +104,28 @@ pub fn release_freed_memory() -> Released {
     sys::release()
 }
 
+/// From this size on, [`map_large_buffers`] has glibc map a buffer on its own.
+pub const MAPPED_FROM_BYTES: usize = 256 * 1024;
+
+/// Has glibc give every buffer of [`MAPPED_FROM_BYTES`] or more a mapping of its own, for as long
+/// as the process runs.
+///
+/// By itself, glibc learns not to. It maps a large buffer on its own at first, but when one is
+/// freed it raises the threshold to that size, up to 32 MiB. Later buffers up to there come from
+/// the heap of whichever thread asks, and their pages stay with that heap: `malloc_trim` does not
+/// return the free end of a thread's heap. The model list arrives in replies of 3 MiB, read by
+/// whichever worker is free, so each worker's heap came to keep one. Over 20 polls of a changed
+/// list, resident memory after a trim grew from 60 to 101 MiB without this setting, and from 54
+/// to 60 MiB with it. Setting the threshold also stops the learning.
+///
+/// The price is that a mapped buffer's pages are faulted in anew on every use.
+///
+/// Call it at the start of `main`, before large buffers come and go. Returns
+/// whether the allocator took the setting; other allocators have none and return false.
+pub fn map_large_buffers() -> bool {
+    sys::map_from(MAPPED_FROM_BYTES)
+}
+
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod sys {
@@ -122,6 +144,10 @@ mod sys {
         // SAFETY: a null zone is documented to mean all zones; the call takes no other pointer.
         super::Released::Bytes(unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) })
     }
+
+    pub(super) fn map_from(_bytes: usize) -> bool {
+        false
+    }
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -133,11 +159,24 @@ mod sys {
         // glibc: trims the top of the main heap and returns whole free pages of every arena
         // with madvise. A pad of 0 keeps nothing in reserve. Returns 1 when memory was released.
         fn malloc_trim(pad: usize) -> c_int;
+        // glibc: sets one allocator parameter. Returns 1 when it was accepted.
+        fn mallopt(param: c_int, value: c_int) -> c_int;
     }
+
+    // `M_MMAP_THRESHOLD` in glibc's <malloc.h>.
+    const M_MMAP_THRESHOLD: c_int = -3;
 
     pub(super) fn release() -> super::Released {
         // SAFETY: malloc_trim takes no pointer and is safe to call from any thread.
         super::Released::Some(unsafe { malloc_trim(0) } != 0)
+    }
+
+    pub(super) fn map_from(bytes: usize) -> bool {
+        let Ok(bytes) = c_int::try_from(bytes) else {
+            return false;
+        };
+        // SAFETY: mallopt takes no pointer and is safe to call from any thread.
+        unsafe { mallopt(M_MMAP_THRESHOLD, bytes) == 1 }
     }
 }
 
@@ -145,6 +184,10 @@ mod sys {
 mod sys {
     pub(super) fn release() -> super::Released {
         super::Released::Unsupported
+    }
+
+    pub(super) fn map_from(_bytes: usize) -> bool {
+        false
     }
 }
 

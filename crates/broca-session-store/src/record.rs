@@ -35,9 +35,13 @@ use crate::codec::{
 use crate::interned::{Interned, SharedJson};
 use crate::{message, values};
 
+mod harness_move;
 mod outcome_display;
 mod tool_removals;
 use broca_protocol::session_change::ToolRemoval;
+pub(crate) use harness_move::validate_held_result;
+pub(crate) use harness_move::validate_move_keys;
+pub use harness_move::{HarnessFrozen, HarnessHeldResult, HarnessThawed};
 use tool_removals::{moved_subject, validate_refresh_applied};
 pub(crate) use tool_removals::{validate_plan_notes, validate_removals};
 
@@ -414,7 +418,7 @@ message! {
         /// on. A steer that wasn't queued, and every other message, has none.
         13 opt delivery_mode: Interned<str>,
         /// For a send that rode on a tool result: the call whose result carried it.
-        14 opt delivery_tool_call_id: String,
+        14 opt delivery_tool_call_id: Interned<str>,
         /// The `client_message_id` of the send that placed the message, as `session.read`
         /// serves it in the message's display facts.
         15 opt client_message_id: String,
@@ -474,10 +478,21 @@ message! {
         /// own source stamp. A reader that predates reply methods can omit it safely.
         #[serde(skip_serializing_if = "Option::is_none")]
         27 opt reply_method: Interned<str>,
+        /// Display metadata from the archive's source that is not stored in other fields.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        28 opt [must] imported_display: Box<broca_protocol::json::Json>,
     }
 }
 
 impl EntryFacts {
+    /// Whether every reader is shown the message without the part numbers that the model wrote
+    /// into it, when the message is a reply: its run cleans replies, or it came in with an import,
+    /// whose replies can repeat numbers of the chat they are from. `imported` says whether an
+    /// import wrote messages into the session. A reply that a request replays keeps its numbers.
+    pub fn cleans_reply(&self, imported: bool) -> bool {
+        self.clean_reply || (imported && !self.native && self.run_id.is_none())
+    }
+
     pub fn reply_method(&self) -> Option<broca_protocol::reply_method::ReplyMethod> {
         self.reply_method
             .as_deref()
@@ -1771,7 +1786,7 @@ message! {
 message! {
     /// A session that ran outside the current compaction contract moved onto it: the run whose
     /// start shares this record's batch is its first run on the contract. The messages already
-    /// placed, ordinals 1 through `through_ordinal`, keep their records and their facts; what
+    /// placed, the session's first through `through_ordinal`, keep their records and their facts; what
     /// `session.entries` serves about them on the contract was decided here, once, and is stored
     /// in the session object `overlay` names. Written after the run's input records, so the run's
     /// start is still followed directly by its input. A session enrolls at most once.
@@ -1828,7 +1843,8 @@ message! {
 
 message! {
     /// An enrollment's per-message decisions, the body of the object [`EnrollmentOverlayRef`]
-    /// names: one entry per ordinal from 1 through the enrollment's `through_ordinal`, in order.
+    /// names: one entry per ordinal from the session's first message through the enrollment's
+    /// `through_ordinal`, in order.
     #[derive(Debug, Clone, PartialEq, Serialize)]
     pub struct EnrolledEntries {
         1 rep entries: EnrolledEntry,
@@ -2656,6 +2672,9 @@ records! {
         108 Retention,
         109 PlanNotes,
         110 SessionAdopted boxed,
+        111 HarnessFrozen,
+        112 HarnessThawed,
+        113 HarnessHeldResult shared,
     }
 }
 

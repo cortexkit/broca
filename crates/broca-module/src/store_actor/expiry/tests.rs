@@ -475,3 +475,59 @@ async fn a_calls_end_keeps_the_heads_time_and_the_deadline_together() {
         }
     }
 }
+
+/// A chat frozen for a move to another harness has no deadline from its older retention seconds,
+/// and the thaw brings the same deadline back. Its owner's release ends the frozen session: that
+/// is how the old session of a chat that moved as a copy goes.
+#[tokio::test]
+async fn harness_freeze_suspends_the_deadline_of_an_open_session_until_its_release() {
+    use broca_session_store::record::{HarnessFrozen, HarnessThawed};
+    for released in [false, true] {
+        let backend: &'static MemoryBackend = Box::leak(Box::default());
+        let address = SessionAddr(ADDR.into());
+        let mut session = Session::create(backend, address, triple(), &deployment(), false)
+            .await
+            .unwrap();
+        let mut records = vec![start("r1", 10_000), end("r1", 11_000)];
+        if released {
+            records.push(Record::Retention(Retention {
+                event: RetentionEvent::Released,
+                at_ms: 12_000,
+                policy: None,
+            }));
+        }
+        session.append(&records, true).await.unwrap();
+        let clock = broca_core::clock::Clock::default();
+        let mut timer = Timer::default();
+        let due = timer.deadline(&session, false, Some(&clock)).await;
+        assert!(due.is_some());
+        assert_eq!(timer.known(&session), Some(due));
+
+        let freeze = HarnessFrozen {
+            move_id: "move-one".into(),
+            request_key: "freeze-one".into(),
+        };
+        session
+            .append(&[Record::HarnessFrozen(freeze)], true)
+            .await
+            .unwrap();
+        let frozen = due.filter(|_| released);
+        assert_eq!(
+            timer.deadline(&session, false, Some(&clock)).await,
+            frozen,
+            "released: {released}"
+        );
+        assert_eq!(timer.known(&session), Some(frozen));
+
+        let thaw = HarnessThawed {
+            move_id: "move-one".into(),
+            request_key: "abort-one".into(),
+        };
+        session
+            .append(&[Record::HarnessThawed(thaw)], true)
+            .await
+            .unwrap();
+        assert_eq!(timer.deadline(&session, false, Some(&clock)).await, due);
+        assert_eq!(timer.known(&session), Some(due));
+    }
+}

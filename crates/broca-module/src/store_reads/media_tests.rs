@@ -40,7 +40,7 @@ async fn read(
 ) -> Option<StoredMedia> {
     let generation = settled.media_generation(&addr().0);
     let kept = Some((settled, &*addr().0));
-    stored_media(session, &reference(n).sha256, kept, true, &generation)
+    stored_media(session, None, &reference(n).sha256, kept, true, &generation)
         .await
         .unwrap()
 }
@@ -241,6 +241,10 @@ async fn tool_step(store: &mut Store, run: &str, n: u32) {
 /// which hands the read to a view at its position, nor the closed one reads anything sealed.
 #[tokio::test]
 async fn a_picture_in_the_open_log_reads_only_its_own_object() {
+    crate::chat_start::at_each_start(a_picture_in_the_open_log_reads_only_its_own_object_at).await;
+}
+
+async fn a_picture_in_the_open_log_reads_only_its_own_object_at() {
     let mut store = sealed_pictures(3).await;
     store.run("newest", photo("look", 9), Some(9)).await;
     let backend = store.backend;
@@ -261,6 +265,7 @@ async fn a_picture_in_the_open_log_reads_only_its_own_object() {
         stream_head: None,
         entry_speaks_for: crate::store_entries::EntryAttribution::Known(false),
         class: None,
+        store: None,
     };
     let request = StoreReadRequest::Media {
         sha256: reference(9).sha256,
@@ -293,6 +298,10 @@ async fn a_picture_in_the_open_log_reads_only_its_own_object() {
 /// steer and a tool result.
 #[tokio::test]
 async fn each_way_to_store_a_picture_is_found_in_the_open_log() {
+    crate::chat_start::at_each_start(each_way_to_store_a_picture_is_found_in_the_open_log_at).await;
+}
+
+async fn each_way_to_store_a_picture_is_found_in_the_open_log_at() {
     let mut store = Store::new().await;
     let mid = store.session.message_id(2);
     let mut sent = blocks(1);
@@ -340,6 +349,11 @@ async fn each_way_to_store_a_picture_is_found_in_the_open_log() {
 /// A sealed picture is found in the saved index, which is read once for the session.
 #[tokio::test]
 async fn a_sealed_picture_reads_the_saved_index_once_and_no_segment() {
+    crate::chat_start::at_each_start(a_sealed_picture_reads_the_saved_index_once_and_no_segment_at)
+        .await;
+}
+
+async fn a_sealed_picture_reads_the_saved_index_once_and_no_segment_at() {
     let mut store = sealed_pictures(3).await;
     tool_run(&mut store, "tool", 7).await;
     seal_behind(&mut store, "after-tool").await;
@@ -460,6 +474,10 @@ async fn an_unknown_digest_is_answered_by_a_scan() {
 /// from memory, and what the undo kept still is.
 #[tokio::test]
 async fn an_undone_picture_is_not_served_from_an_older_index() {
+    crate::chat_start::at_each_start(an_undone_picture_is_not_served_from_an_older_index_at).await;
+}
+
+async fn an_undone_picture_is_not_served_from_an_older_index_at() {
     let mut store = Store::new().await;
     store.run("r1", photo("look", 1), Some(1)).await;
     let undone = store.run("r2", photo("and this", 2), Some(2)).await;
@@ -502,6 +520,10 @@ async fn an_undone_picture_is_not_served_from_an_older_index() {
 /// scan finds them. The index saved before the cut, still in memory, is not used again.
 #[tokio::test]
 async fn after_a_recovery_cut_every_read_agrees_with_the_scan() {
+    crate::chat_start::at_each_start(after_a_recovery_cut_every_read_agrees_with_the_scan_at).await;
+}
+
+async fn after_a_recovery_cut_every_read_agrees_with_the_scan_at() {
     let mut store = sealed_pictures(1).await;
     store.run("r8", photo("kept", 8), Some(8)).await;
     begin(&mut store, "r9").await;
@@ -653,6 +675,11 @@ async fn a_session_forgotten_while_its_index_loads_keeps_none_of_it() {
 /// agrees with a scan of the session as it stands, with one cache kept throughout.
 #[tokio::test]
 async fn every_read_agrees_with_a_scan_over_generated_sessions() {
+    crate::chat_start::at_each_start(every_read_agrees_with_a_scan_over_generated_sessions_at)
+        .await;
+}
+
+async fn every_read_agrees_with_a_scan_over_generated_sessions_at() {
     const PICTURES: u32 = 6;
     let (mut unscanned, mut undone) = (0, 0);
     for seed in 1..=12u64 {

@@ -1,4 +1,7 @@
-use super::{AuthMethod, ResolutionError, WireFamilyId};
+use super::{
+    AuthMethod, ResolutionError, WireFamilyId, FALLBACK_MAX_OUTPUT_TOKENS,
+    MAX_DEFAULT_OUTPUT_TOKENS,
+};
 
 /// The catalog context window a fresh episode of `model` freezes without an explicit limit, as
 /// [`super::resolve_catalog_episode_with_client`] and the other fresh resolutions put it in
@@ -46,6 +49,34 @@ pub fn episode_context_limit(
         variant,
         None,
     ))
+}
+
+/// The output cap for a send that set none, from the model's catalog limits.
+///
+/// The model's own `limit.output` is used when it is known AND strictly below the same model's
+/// `limit.context`. A published output limit that is not below the context window is a
+/// placeholder, not a cap: over a thousand live rows publish output equal to or greater than
+/// context (grok-4.6 at 500,000/500,000, an image model with 32,768 context and 64,000 output),
+/// and requesting it would reserve the whole window, or more, for output. Those are treated
+/// exactly like an unknown limit. When the context window itself is unknown there is nothing to
+/// compare against, so the output limit is used as served.
+///
+/// Zero is treated as an unknown output limit too. A limit that does not fit the wire's
+/// u32 is not a real cap either and falls back. The fallback stays strictly below a known
+/// positive context window; an unknown or zero context does not constrain it.
+pub fn default_max_output_tokens(output_limit: Option<u64>, context_limit: Option<u64>) -> u32 {
+    output_limit
+        .filter(|&output| output > 0)
+        .filter(|&output| context_limit.is_none_or(|context| output < context))
+        .and_then(|output| u32::try_from(output).ok())
+        .map(|output| output.min(MAX_DEFAULT_OUTPUT_TOKENS))
+        .unwrap_or_else(|| {
+            context_limit
+                .filter(|&context| context > 0)
+                .map_or(FALLBACK_MAX_OUTPUT_TOKENS, |context| {
+                    u64::from(FALLBACK_MAX_OUTPUT_TOKENS).min(context - 1) as u32
+                })
+        })
 }
 
 /// The context window the catalog gives a fresh episode of `provider_id`/`model_id`. Under a

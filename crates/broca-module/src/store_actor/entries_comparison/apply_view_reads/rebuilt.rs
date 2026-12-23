@@ -10,7 +10,7 @@ use broca_provider::wire::WireFamily;
 use broca_session_store::synthetic::Long;
 
 /// A reply whose attempt the provider reports, as a real one does.
-fn sent_step() -> Vec<NormalizedEvent> {
+pub(super) fn sent_step() -> Vec<NormalizedEvent> {
     let mut step = text_step("a1", "Done.");
     let attempt = serde_json::from_value(json!({
         "attempt": 1, "request_body_len": 40, "request_body_sha256": "00".repeat(32),

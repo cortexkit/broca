@@ -1068,8 +1068,8 @@ fn classify_reply(
             tracing::info!(
                 target: "accounts",
                 code = %error.code,
-                message = error.message.as_deref().filter(|_| log_message).unwrap_or("<none>"),
-                "route.account_for refusal"
+                error_message = error.message.as_deref().filter(|_| log_message).unwrap_or("<none>"),
+                "route.account_for refusal",
             );
             // A spending refusal carries only the limit and an optional approval card ID.
             // Keep valid detail verbatim. Reject malformed detail before reading any
@@ -1393,9 +1393,10 @@ impl UnmappedCredentials {
             if !known.contains_key(id) {
                 tracing::warn!(
                     target: "accounts",
-                    "vault credential {id} has no {missing} metadata, so it is never offered \
-                     for account selection until the vault lists it with both"
-                );
+                    credential_id = %id,
+                    missing = %missing,
+                    "vault credential has incomplete metadata, so it is never offered for account selection until the vault lists it with both",
+                )
             }
         }
         *known = current;
@@ -1993,9 +1994,9 @@ impl RoutingClient {
         tracing::info!(
             target: "accounts",
             refusal_hint = outcome.refusal_hint(params),
-            "route.account_for round trip {} us ({})",
-            started.elapsed().as_micros(),
-            outcome.kind()
+            elapsed_us = started.elapsed().as_micros(),
+            outcome = %outcome.kind(),
+            "route.account_for round trip",
         );
         outcome
     }
@@ -2171,27 +2172,39 @@ impl RoutingClient {
                 }
                 self.counters.bump("observe_failed");
                 if let Some(code) = code.filter(|code| is_message_plane_code(code)) {
-                    tracing::warn!(target: "accounts", "a {kind} account report was not delivered: {code}");
+                    tracing::warn!(
+                        target: "accounts",
+                        kind = %kind,
+                        code = %code,
+                        "account report was not delivered",
+                    );
                     return false;
                 }
                 tracing::warn!(
                     target: "accounts",
-                    "routing refused a {kind} account report: {}",
-                    String::from_utf8_lossy(&error)
+                    kind = %kind,
+                    error = %String::from_utf8_lossy(&error),
+                    "routing refused an account report",
                 );
                 true
             }
             Ok(Err(cause)) => {
                 self.counters.bump("observe_failed");
-                tracing::warn!(target: "accounts", "a {kind} account report was not delivered: {cause}");
+                tracing::warn!(
+                    target: "accounts",
+                    kind = %kind,
+                    error = %cause,
+                    "account report was not delivered",
+                );
                 false
             }
             Err(_) => {
                 self.counters.bump("observe_failed");
                 tracing::warn!(
                     target: "accounts",
-                    "a {kind} account report got no reply within {} s",
-                    OBSERVE_BUDGET.as_secs()
+                    kind = %kind,
+                    timeout_s = OBSERVE_BUDGET.as_secs(),
+                    "account report got no reply",
                 );
                 false
             }
@@ -2902,12 +2915,13 @@ where
                 client.counters.bump("invalid_pick");
                 tracing::error!(
                     target: "accounts",
-                    "routing picked credential {credential_id} (account {account_id}), which is \
-                     not one of the {} candidates broca offered for {provider} {}; run {} is \
-                     refused routing_unavailable",
-                    candidates.accounts.len(),
-                    method.as_token(),
-                    inputs.run_id
+                    credential_id = %credential_id,
+                    account_id = %account_id,
+                    candidate_count = candidates.accounts.len(),
+                    provider = %provider,
+                    auth_method = method.as_token(),
+                    run_id = %inputs.run_id,
+                    "routing picked a credential or account outside the candidates broca offered for this provider; the run is refused routing_unavailable",
                 );
                 record_diagnostic_refusal(provider, "routing_unavailable");
                 return Err(ChoiceRefusal::Unavailable(
@@ -2944,9 +2958,9 @@ where
             tracing::warn!(
                 target: "accounts",
                 reuse_declined = declined.as_str(),
-                "routing gave no account for run {} ({cause}); the send is refused \
-                 routing_unavailable",
-                inputs.run_id
+                run_id = %inputs.run_id,
+                error = %cause,
+                "routing gave no account; the send is refused routing_unavailable",
             );
             Err(ChoiceRefusal::Unavailable(RoutingUnavailable::unreachable()))
         }
@@ -2957,9 +2971,8 @@ where
                 target: "accounts",
                 session = %broca_core::session_addr(inputs.session),
                 scope_refusal = %code,
-                "routing could not be asked for run {} because the session's scope ended; the \
-                 send is refused as transient without reusing the previous account",
-                inputs.run_id
+                run_id = %inputs.run_id,
+                "routing could not be asked because the session's scope ended; the send is refused as transient without reusing the previous account",
             );
             Err(ChoiceRefusal::ScopeEnded { code })
         }
@@ -2970,7 +2983,8 @@ where
                 target: "accounts",
                 session = %broca_core::session_addr(inputs.session),
                 run_id = %inputs.run_id,
-                "{refusal} The send is refused without reusing the previous account"
+                refusal = %refusal,
+                "the send is refused without reusing the previous account",
             );
             Err(ChoiceRefusal::ServiceTier(refusal))
         }
@@ -2989,8 +3003,9 @@ where
                 provider = %provider,
                 auth_method = method.as_token(),
                 reuse_declined = declined.as_str(),
-                "routing did not provide an account decision within the {budget_ms} ms admission budget; run {} is refused routing_unavailable",
-                inputs.run_id
+                budget_ms,
+                run_id = %inputs.run_id,
+                "routing did not provide an account decision within the admission budget; the send is refused routing_unavailable",
             );
             Err(ChoiceRefusal::Unavailable(
                 RoutingUnavailable::no_decision_within_budget(budget_ms),
@@ -3063,11 +3078,11 @@ where
                 // routing could not accept: a defect in broca, not a state of the account pool.
                 tracing::error!(
                     target: "accounts",
-                    "routing refused run {}'s account request as {} (decision {:?})",
-                    inputs.run_id,
-                    refusal.routing_code,
-                    refusal.decision_id
-                );
+                    run_id = %inputs.run_id,
+                    routing_code = %refusal.routing_code,
+                    decision_id = ?refusal.decision_id,
+                    "routing refused the run's account request",
+                )
             }
             Err(ChoiceRefusal::Refused(refusal))
         }
@@ -3513,8 +3528,9 @@ impl RunReporter {
                             client.counters.bump("observe_failed");
                             tracing::warn!(
                                 target: "accounts",
-                                "run {run_id}'s attempt record {wal_seq} never became durable; \
-                                 its account report is dropped"
+                                run_id = %run_id,
+                                wal_seq,
+                                "a run's attempt record never became durable; its account report is dropped",
                             );
                             continue;
                         }
@@ -3775,8 +3791,9 @@ fn event_id_or_count(
         client.counters.bump("observe_failed");
         tracing::warn!(
             target: "accounts",
-            "record {seq} has no session id to name it by; its account report is dropped"
-        );
+            seq = seq,
+            "record has no session id to name it by; its account report is dropped",
+        )
     }
     id
 }
@@ -3835,9 +3852,10 @@ pub fn report_scoped_not_found<F>(
                 client.counters.bump("scoped_not_found_still_listed");
                 tracing::warn!(
                     target: "accounts",
-                    "the vault refused credential {credential_id} for admission {admission_id} \
-                     although its listing still names it"
-                );
+                    credential_id = %credential_id,
+                    admission_id = %admission_id,
+                    "the vault refused a credential although its listing still names it",
+                )
             }
         }
     });

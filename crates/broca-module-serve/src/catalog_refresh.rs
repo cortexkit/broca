@@ -1,18 +1,29 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use broca_catalog::{
-    CatalogCache, CatalogSnapshot, FusiformCatalogResponse, FUSIFORM_FACT_PREFIXES,
+    CatalogCache, CatalogSnapshot, InstallStep, PackedCatalogResponse, FUSIFORM_FACT_PREFIXES,
 };
+use broca_diagnostics::JobKind;
 use broca_protocol::BindIdentity;
 use broca_subc::{ConnError, RouteHandle, SubcConnection};
+use fusiform_protocol::CODE_CATALOG_WITHDRAWN;
+use serde::de::value::MapDeserializer;
 use serde::Deserialize;
+use serde_json::value::RawValue;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{sleep_until, timeout_at, Instant};
+
+use crate::catalog_trust::{CatalogTrustReader, TrustCheck, TrustDecision};
 
 mod chatgpt;
+mod list_thread;
+
+use list_thread::ListThread;
 
 pub const FUSIFORM_MODULE_ID: &str = "fusiform";
 pub const FUSIFORM_CATALOG_TOOL: &str = "catalog.get";
@@ -20,7 +31,15 @@ pub const CATALOG_POLL_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const CATALOG_WARMUP: Duration = Duration::from_secs(10 * 60);
 const MAX_CATALOG_PAGES: usize = 256;
 const MAX_CATALOG_BYTES: usize = 64 * 1024 * 1024;
-const MAX_CATALOG_RESTARTS: usize = 2;
+const MAX_CATALOG_PASSES: usize = 3;
+/// A reply up to this size is checked where it arrives. Changing threads for it costs more than
+/// it saves, and only a page of the list is larger.
+const SMALL_REPLY_BYTES: usize = 64 * 1024;
+// Bound the delay for work that needs the catalog before it can proceed.
+const REQUESTED_REFRESH_BUDGET: Duration = Duration::from_secs(10);
+// Startup and periodic polls have no caller to delay. A busy host should still be able to
+// finish reading its first list rather than timing out on each poll.
+const BACKGROUND_REFRESH_BUDGET: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PollError {
@@ -31,6 +50,9 @@ pub enum PollError {
         code: Option<String>,
         reason: String,
     },
+    Withdrawn,
+    TimedOut,
+    WaitTimedOut,
     Cache(String),
 }
 
@@ -42,6 +64,9 @@ impl std::fmt::Display for PollError {
             }
             Self::Protocol(error) => write!(f, "fusiform protocol: {error}"),
             Self::Refused { reason, .. } => write!(f, "fusiform refused: {reason}"),
+            Self::Withdrawn => write!(f, "fusiform refused: {CODE_CATALOG_WITHDRAWN}"),
+            Self::TimedOut => write!(f, "fusiform catalog refresh exceeded its time limit"),
+            Self::WaitTimedOut => write!(f, "timed out waiting for the fusiform catalog refresh"),
             Self::Cache(error) => write!(f, "catalog cache: {error}"),
         }
     }
@@ -74,12 +99,13 @@ trait CatalogRoute: Send + Sync {
         identity: &'a BindIdentity,
     ) -> Pin<Box<dyn Future<Output = Result<PollRouteHandle, ConnError>> + Send + 'a>>;
 
+    /// The reply's undecoded JSON.
     fn call<'a>(
         &'a self,
         route: &'a PollRouteHandle,
         name: &'a str,
         arguments: &'a serde_json::Value,
-    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, ConnError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ConnError>> + Send + 'a>>;
 }
 
 impl CatalogRoute for SubcConnection {
@@ -100,14 +126,13 @@ impl CatalogRoute for SubcConnection {
         route: &'a PollRouteHandle,
         name: &'a str,
         arguments: &'a serde_json::Value,
-    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, ConnError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ConnError>> + Send + 'a>> {
         match route {
             PollRouteHandle::Subc(route) => {
-                // THE HONEST `None`. This borrows the tool-call envelope shape to reach a
-                // module operation; no model asked for it and no provider minted an id, so
-                // there is nothing to supply. Passing a synthesized id here would put a
-                // value on the wire that looks like a provider tool-call id and is not.
-                Box::pin(self.tool_call(route, name, arguments, None))
+                // This borrows the tool-call envelope shape to reach a module operation; no
+                // model asked for it and no provider minted an id, so the request carries none.
+                // The reply stays bytes until the list's own thread decodes it.
+                Box::pin(self.tool_call_body(route, name, arguments))
             }
             #[cfg(test)]
             PollRouteHandle::Fake => unreachable!("real subc connection received fake route"),
@@ -124,24 +149,102 @@ pub struct CatalogPoller {
     handle: Mutex<Option<PollRouteHandle>>,
     first_refresh: Mutex<Option<FirstRefreshHook>>,
     chatgpt_plane_failed: AtomicBool,
+    trust: Option<Arc<CatalogTrustReader>>,
+    flight: Mutex<Option<(RefreshKey, RefreshReceiver)>>,
+    /// Started by the first page read.
+    list_thread: Arc<OnceLock<ListThread>>,
+    #[cfg(test)]
+    before_refresh_key: Mutex<Option<BeforeRefreshKey>>,
+    #[cfg(test)]
+    before_replace: Mutex<Option<BeforeReplace>>,
+    #[cfg(test)]
+    while_replacing: Mutex<Option<WhileReplacing>>,
 }
 
 /// Work that needs a loaded catalog and cannot run at boot because none is loaded yet.
 type FirstRefreshHook = Box<dyn FnOnce(&CatalogSnapshot) + Send>;
+type RefreshReceiver = watch::Receiver<Option<Result<(), PollError>>>;
+#[cfg(test)]
+type BeforeRefreshKey = Box<dyn FnOnce(&CatalogTrustReader) + Send>;
+#[cfg(test)]
+type BeforeReplace = Pin<Box<dyn Future<Output = ()> + Send>>;
+#[cfg(test)]
+type WhileReplacing = Box<dyn FnOnce() + Send>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RefreshKey {
+    Verified(String),
+    LiveLegacy,
+}
+
+impl RefreshKey {
+    /// The key a list must be read under for `decision` to permit it.
+    fn of(decision: &TrustDecision) -> Result<Self, PollError> {
+        match decision {
+            TrustDecision::Verified(record) => Ok(Self::Verified(record.id.clone())),
+            TrustDecision::Legacy => Ok(Self::LiveLegacy),
+            TrustDecision::Withdrawn => Err(PollError::Withdrawn),
+            TrustDecision::Pending | TrustDecision::SavedLegacy | TrustDecision::Unreadable => {
+                Err(no_current_trust())
+            }
+        }
+    }
+
+    fn matches(&self, id: Option<&str>) -> bool {
+        match self {
+            Self::Verified(expected) => id == Some(expected),
+            Self::LiveLegacy => id.is_none(),
+        }
+    }
+}
+
+struct FinishedPass {
+    response: PackedCatalogResponse,
+    overlays: broca_catalog::runtime::AuthMethodContextLimits,
+    page_count: usize,
+    /// The key checked against every reply. The pass may replace disk and memory only while the
+    /// newest usable trust result still gives this key.
+    key: Option<RefreshKey>,
+}
+
+struct ReadBudget {
+    deadline: Instant,
+    passes_left: usize,
+    pages_left: usize,
+    bytes_left: usize,
+    transport_retried: bool,
+}
+
+#[derive(Clone, Copy)]
+enum RefreshKind {
+    Requested,
+    Background,
+}
+
+impl RefreshKind {
+    fn budget(self) -> Duration {
+        match self {
+            Self::Requested => REQUESTED_REFRESH_BUDGET,
+            Self::Background => BACKGROUND_REFRESH_BUDGET,
+        }
+    }
+}
 
 impl CatalogPoller {
     pub fn new(
         connection: Arc<SubcConnection>,
         identity: BindIdentity,
         cache: Arc<CatalogCache>,
+        trust: Option<Arc<CatalogTrustReader>>,
     ) -> Self {
-        Self::with_route(connection, identity, cache)
+        Self::from_route(connection, identity, cache, trust)
     }
 
-    fn with_route(
+    fn from_route(
         route: Arc<dyn CatalogRoute>,
         identity: BindIdentity,
         cache: Arc<CatalogCache>,
+        trust: Option<Arc<CatalogTrustReader>>,
     ) -> Self {
         Self {
             route,
@@ -150,7 +253,40 @@ impl CatalogPoller {
             handle: Mutex::new(None),
             first_refresh: Mutex::new(None),
             chatgpt_plane_failed: AtomicBool::new(false),
+            trust,
+            flight: Mutex::new(None),
+            list_thread: Arc::default(),
+            #[cfg(test)]
+            before_refresh_key: Mutex::new(None),
+            #[cfg(test)]
+            before_replace: Mutex::new(None),
+            #[cfg(test)]
+            while_replacing: Mutex::new(None),
         }
+    }
+
+    /// Runs `work` on the thread kept for the list, holding no async worker meanwhile. Dropping
+    /// this future leaves work that has begun to finish by itself; work still waiting for the
+    /// thread never runs. An error means `work` panicked or the runtime is stopping.
+    async fn on_list_thread<R: Send + 'static>(
+        &self,
+        kind: JobKind,
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<R, tokio::task::JoinError> {
+        let thread = self.list_thread.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let (caller, job) = list_thread::job(move || {
+            // The work may ask the runtime's clock, as it could on a blocking thread.
+            let _runtime = runtime.enter();
+            work()
+        });
+        // A blocking job waits for the thread, so the watchdog's job counts include this work.
+        let result = broca_diagnostics::spawn_blocking(kind, move || {
+            thread.get_or_init(ListThread::start).run(job)
+        })
+        .await?;
+        drop(caller);
+        Ok(result.expect("only a job whose caller is gone has no result"))
     }
 
     /// Run `hook` once, with the cache's catalog, after the first poll that succeeds.
@@ -159,14 +295,124 @@ impl CatalogPoller {
         self
     }
 
-    pub async fn poll(&self) -> Result<(), PollError> {
-        let result = self.poll_inner().await;
+    pub async fn poll(self: &Arc<Self>) -> Result<(), PollError> {
+        self.poll_with_limits(MAX_CATALOG_PAGES, MAX_CATALOG_BYTES, RefreshKind::Requested)
+            .await
+    }
+
+    async fn poll_background(self: &Arc<Self>) -> Result<(), PollError> {
+        self.poll_with_limits(
+            MAX_CATALOG_PAGES,
+            MAX_CATALOG_BYTES,
+            RefreshKind::Background,
+        )
+        .await
+    }
+
+    async fn poll_with_limits(
+        self: &Arc<Self>,
+        max_pages: usize,
+        max_bytes: usize,
+        kind: RefreshKind,
+    ) -> Result<(), PollError> {
+        let started = Instant::now();
+        let deadline = started + kind.budget();
+        let mut budget = ReadBudget {
+            deadline,
+            passes_left: MAX_CATALOG_PASSES,
+            pages_left: max_pages,
+            bytes_left: max_bytes,
+            transport_retried: false,
+        };
+        let key = match within_refresh(deadline, self.refresh_key()).await {
+            Ok(Some(key)) => key,
+            // Unchecked polls have no trust key to share with other callers.
+            Ok(None) => {
+                let done = Self::record_outcome(self.run_poll(None, &mut budget, started).await);
+                give_back_read(&budget, max_bytes).await;
+                return done;
+            }
+            Err(error) => return Self::record_outcome(Err(error)),
+        };
+        let mut result = {
+            let mut active = self.flight.lock().unwrap();
+            match active
+                .as_ref()
+                .filter(|(other, rx)| *other == key && rx.has_changed().is_ok())
+            {
+                Some((_, rx)) => rx.clone(),
+                None => {
+                    let (tx, rx) = watch::channel(None);
+                    *active = Some((key.clone(), rx.clone()));
+                    let poller = Arc::clone(self);
+                    // Dropping one wait must not cancel the shared catalog read.
+                    tokio::spawn(async move {
+                        let done = Self::record_outcome(
+                            poller.run_poll(Some(key), &mut budget, started).await,
+                        );
+                        {
+                            let mut active = poller.flight.lock().unwrap();
+                            if active
+                                .as_ref()
+                                .is_some_and(|(_, rx)| rx.same_channel(&tx.subscribe()))
+                            {
+                                *active = None;
+                            }
+                            tx.send_replace(Some(done));
+                        }
+                        // After the answer, so that no caller waits for this.
+                        give_back_read(&budget, max_bytes).await;
+                    });
+                    rx
+                }
+            }
+        };
+        // The flight keeps the deadline of the poll that started it. Only a requesting caller
+        // stops waiting at its own deadline; it must not report a shared failure or end the flight.
+        let wait = result.wait_for(Option::is_some);
+        let completed = match kind {
+            RefreshKind::Requested => {
+                let result = timeout_at(deadline, wait).await;
+                if Instant::now() >= deadline {
+                    return Err(PollError::WaitTimedOut);
+                }
+                result.map_err(|_| PollError::WaitTimedOut)?
+            }
+            RefreshKind::Background => wait.await,
+        };
+        let finished = completed
+            .map_err(|error| PollError::Transport(format!("catalog refresh stopped: {error}")))?
+            .clone();
+        finished.expect("refresh published its result")
+    }
+
+    async fn refresh_key(&self) -> Result<Option<RefreshKey>, PollError> {
+        let Some(trust) = &self.trust else {
+            return Ok(None);
+        };
+        let check = trust.check().await;
+        // Let tests publish a newer observation in the gap between the check and its use.
+        #[cfg(test)]
+        if let Some(before_key) = self.before_refresh_key.lock().unwrap().take() {
+            before_key(trust);
+        }
+        let key = RefreshKey::of(&check.decision)?;
+        if !trust.is_current(&check) {
+            return Err(no_current_trust());
+        }
+        Ok(Some(key))
+    }
+
+    fn record_outcome(result: Result<(), PollError>) -> Result<(), PollError> {
         if let Err(error) = &result {
             let code = match error {
-                PollError::Transport(_) | PollError::RouteProtocol(_) => "catalog_transport",
+                PollError::Transport(_) | PollError::RouteProtocol(_) | PollError::TimedOut => {
+                    "catalog_transport"
+                }
                 PollError::Protocol(_) => "catalog_protocol",
-                PollError::Refused { .. } => "catalog_refused",
+                PollError::Refused { .. } | PollError::Withdrawn => "catalog_refused",
                 PollError::Cache(_) => "catalog_cache_refused",
+                PollError::WaitTimedOut => return result,
             };
             broca_module::diagnostics::CATALOG_REFUSALS.record(broca_module::diagnostics::Event {
                 at_ms: broca_module::diagnostics::now_ms(),
@@ -177,39 +423,125 @@ impl CatalogPoller {
         result
     }
 
-    async fn poll_inner(&self) -> Result<(), PollError> {
-        let poll_started = std::time::Instant::now();
-        let (response, page_count) = self
-            .read_catalog(MAX_CATALOG_PAGES, MAX_CATALOG_BYTES)
-            .await?;
-        let overlay_updates = match self.read_chatgpt_context_limits(&response).await {
-            Ok(updates) => {
-                self.chatgpt_plane_failed.store(false, Ordering::Relaxed);
-                updates
+    async fn run_poll(
+        &self,
+        mut key: Option<RefreshKey>,
+        budget: &mut ReadBudget,
+        started: Instant,
+    ) -> Result<(), PollError> {
+        loop {
+            let pass = within_refresh(budget.deadline, self.read_passes(key, budget)).await?;
+            match self
+                .install_pass(pass, budget.deadline, started.into_std())
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(ReadError::Changed(reason)) => key = self.restart_key(budget, reason).await?,
+                Err(ReadError::Failed(error)) => return Err(error),
             }
-            Err(ReadError::Changed(reason)) => {
-                return Err(PollError::Refused { code: None, reason });
+        }
+    }
+
+    /// The key for another pass after one was discarded for `reason`, if the limits allow one.
+    async fn restart_key(
+        &self,
+        budget: &ReadBudget,
+        reason: String,
+    ) -> Result<Option<RefreshKey>, PollError> {
+        if budget.passes_left == 0 {
+            return Err(PollError::Refused {
+                code: None,
+                reason: format!("catalog.get snapshot restart limit exceeded: {reason}"),
+            });
+        }
+        within_refresh(budget.deadline, self.refresh_key()).await
+    }
+
+    /// Install a complete pass, unless trust or time runs out before it replaces anything.
+    /// [`ReadError::Changed`] means that the list is now another one, so the pass is discarded.
+    ///
+    /// The install waits for other writers and for the disk on the list's thread, which cannot be
+    /// cancelled. So that thread asks here before each step, and once this function has given up,
+    /// it finds nobody to answer and writes nothing.
+    async fn install_pass(
+        &self,
+        pass: FinishedPass,
+        deadline: Instant,
+        poll_started: std::time::Instant,
+    ) -> Result<(), ReadError> {
+        let FinishedPass {
+            response,
+            overlays,
+            page_count,
+            key,
+        } = pass;
+        debug_assert!(key
+            .as_ref()
+            .is_none_or(|key| key.matches(response.trust_id.as_deref())));
+        let (ask, mut asked) = mpsc::channel::<(InstallStep, oneshot::Sender<_>)>(1);
+        let trust = self.trust.clone();
+        #[cfg(test)]
+        let mut while_replacing = self.while_replacing.lock().unwrap().take();
+        let may_install = move |step| loop {
+            let (answer, answered) = oneshot::channel::<Option<TrustCheck>>();
+            if ask.blocking_send((step, answer)).is_err() {
+                return false;
             }
-            Err(ReadError::Failed(error)) => {
-                if !self.chatgpt_plane_failed.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(target: "catalog", %error, "ChatGPT catalog plane refresh failed; retaining any prior plane limits");
+            let Ok(check) = answered.blocking_recv() else {
+                return false;
+            };
+            // The answer may have expired or been overtaken on its way to this thread. Then ask
+            // for a newer one instead of losing a pass that may still be right.
+            if Instant::now() < deadline
+                && trust
+                    .as_ref()
+                    .zip(check.as_ref())
+                    .is_none_or(|(trust, check)| trust.is_current(check))
+            {
+                // Let tests hold the thread after its last question, as a slow disk would.
+                #[cfg(test)]
+                if step == InstallStep::Replace {
+                    if let Some(hold) = while_replacing.take() {
+                        hold();
+                    }
                 }
-                Default::default()
+                return true;
             }
         };
-        // Only a complete, pinned read reaches the existing parser and durable cache path. The
-        // install waits for the disk under a standard mutex, so it must not hold up a Tokio
-        // worker.
         let cache = self.cache.clone();
         let span = tracing::Span::current();
-        broca_diagnostics::spawn_blocking(broca_diagnostics::JobKind::StoreWrite, move || {
+        let mut install = std::pin::pin!(self.on_list_thread(JobKind::StoreWrite, move || {
             span.in_scope(|| {
-                cache.refresh_polled(response, overlay_updates, page_count, poll_started)
+                cache.refresh_polled(response, overlays, page_count, poll_started, may_install)
             })
-        })
-        .await
-        .map_err(|error| PollError::Cache(format!("catalog install stopped: {error}")))?
-        .map_err(|error| PollError::Cache(error.to_string()))?;
+        }));
+        // Once the last step is allowed, the pass may already be replacing the old list. Wait for
+        // that to end rather than report a time-out for a list that was installed.
+        let mut replacing = false;
+        let installed = loop {
+            tokio::select! {
+                installed = &mut install => break installed,
+                Some((step, answer)) = asked.recv() => {
+                    // Let tests hold a pass whose new copy is on disk beside the old one.
+                    #[cfg(test)]
+                    if step == InstallStep::Replace {
+                        let hold = self.before_replace.lock().unwrap().take();
+                        if let Some(hold) = hold {
+                            hold.await;
+                        }
+                    }
+                    let check = self.confirm_key(key.as_ref(), deadline).await?;
+                    replacing = step == InstallStep::Replace;
+                    let _ = answer.send(check);
+                }
+                () = sleep_until(deadline), if !replacing => {
+                    return Err(PollError::TimedOut.into());
+                }
+            }
+        };
+        installed
+            .map_err(|error| PollError::Cache(format!("catalog install stopped: {error}")))?
+            .map_err(|error| PollError::Cache(error.to_string()))?;
         if let Ok(catalog) = self.cache.snapshot() {
             let hook = self.first_refresh.lock().unwrap().take();
             if let Some(hook) = hook {
@@ -219,12 +551,46 @@ impl CatalogPoller {
         Ok(())
     }
 
-    async fn read_catalog(
+    /// A trust check under which a list read under `key` may still be installed. The check is
+    /// read again if the last one has expired. `None` means that trust is not checked at all.
+    async fn confirm_key(
         &self,
-        max_pages: usize,
-        max_bytes: usize,
-    ) -> Result<(FusiformCatalogResponse, usize), PollError> {
-        let arguments = serde_json::json!({
+        key: Option<&RefreshKey>,
+        deadline: Instant,
+    ) -> Result<Option<TrustCheck>, ReadError> {
+        within_refresh(deadline, async {
+            let Some(trust) = &self.trust else {
+                return Ok(Ok(None));
+            };
+            let check = trust.check().await;
+            let current = RefreshKey::of(&check.decision)?;
+            Ok(if key == Some(&current) {
+                Ok(Some(check))
+            } else {
+                Err(ReadError::Changed(
+                    "the catalog trust id changed before the list was installed".into(),
+                ))
+            })
+        })
+        .await?
+    }
+
+    /// Remember that Model Catalog refused a read as withdrawn, and wait until that is saved.
+    /// A write that fails or stalls holds the caller for a bounded time only; the refusal then
+    /// stays in memory while the write is retried.
+    async fn remember_withdrawal(&self, deadline: Instant) {
+        if let Some(trust) = &self.trust {
+            trust.note_withdrawal();
+            let _ = timeout_at(deadline, trust.check()).await;
+        }
+    }
+
+    async fn read_passes(
+        &self,
+        mut key: Option<RefreshKey>,
+        budget: &mut ReadBudget,
+    ) -> Result<FinishedPass, PollError> {
+        let filters = serde_json::json!({
             "fact_prefixes": FUSIFORM_FACT_PREFIXES,
             // Preserve the known-negative state. With the default false, an upstream withdrawal
             // is indistinguishable from a model id that never existed.
@@ -253,96 +619,116 @@ impl CatalogPoller {
             );
         }
         let mut handle = handle.expect("route was opened above");
-        let mut transport_retried = false;
-        // Charge abandoned attempts too: a changing producer must not bypass the read bounds.
-        let mut pages = 0;
-        let mut bytes = 0;
-        for restart in 0..=MAX_CATALOG_RESTARTS {
-            let mut arguments = arguments.clone();
-            let mut tokens = BTreeSet::new();
-            let mut assembled: Option<FusiformCatalogResponse> = None;
-            let mut snapshot_pages = 0;
-            loop {
-                let result = self
-                    .call_page(
-                        &mut handle,
-                        &mut transport_retried,
-                        &arguments,
-                        &mut pages,
-                        max_pages,
-                    )
-                    .await;
-                let page = match result {
-                    Ok(value) => {
-                        bytes += serde_json::to_vec(&value)
-                            .map_err(|error| PollError::Protocol(error.to_string()))?
-                            .len();
-                        if bytes > max_bytes {
-                            return Err(PollError::Refused {
-                                code: None,
-                                reason: "catalog.get byte limit exceeded".into(),
-                            });
-                        }
-                        decode_tool_response(value)
-                    }
-                    Err(error) => Err(error),
-                };
-                let page = match page.and_then(|page| {
-                    if let Some(first) = &assembled {
-                        if page.catalog.trust_id != first.trust_id {
-                            return Err(ReadError::Changed(
-                                "catalog.get trust id changed between pages".into(),
-                            ));
-                        }
-                        if page.catalog.catalog_version != first.catalog_version
-                            || page.catalog.resolved_at_ms != first.resolved_at_ms
-                        {
-                            return Err(ReadError::Changed(
-                                "catalog.get version or resolved instant changed between pages"
-                                    .into(),
-                            ));
-                        }
-                    }
-                    Ok(page)
-                }) {
-                    Ok(page) => page,
-                    Err(ReadError::Changed(reason)) => {
-                        if restart == MAX_CATALOG_RESTARTS {
-                            return Err(PollError::Refused {
-                                code: None,
-                                reason: format!(
-                                    "catalog.get snapshot restart limit exceeded: {reason}"
-                                ),
-                            });
-                        }
-                        break;
-                    }
-                    Err(ReadError::Failed(error)) => return Err(error),
-                };
-                match &mut assembled {
-                    Some(first) => merge_page(first, page.catalog)?,
-                    None => {
-                        validate_qualifications(&page.catalog)?;
-                        assembled = Some(page.catalog);
-                    }
+        // Keep one budget across all passes, including discarded pages and transport attempts.
+        loop {
+            budget.passes_left -= 1;
+            let result = self
+                .read_pass(&mut handle, filters.clone(), key.as_ref(), budget)
+                .await;
+            match result {
+                Ok((response, overlays, page_count)) => {
+                    return Ok(FinishedPass {
+                        response,
+                        overlays,
+                        page_count,
+                        key,
+                    });
                 }
-                snapshot_pages += 1;
-                match page.next_page_token {
-                    Some(token) => {
-                        if !tokens.insert(token.clone()) {
-                            return Err(PollError::Protocol(
-                                "catalog.get repeated next_page_token".into(),
-                            ));
-                        }
-                        arguments["page_token"] = token.into();
+                Err(ReadError::Changed(reason)) => key = self.restart_key(budget, reason).await?,
+                Err(ReadError::Failed(error)) => {
+                    if error == PollError::Withdrawn {
+                        self.remember_withdrawal(budget.deadline).await;
                     }
-                    None => {
-                        return Ok((assembled.expect("first page was assembled"), snapshot_pages))
-                    }
+                    return Err(error);
                 }
             }
         }
-        unreachable!("the last restart either completes or refuses")
+    }
+
+    async fn read_pass(
+        &self,
+        handle: &mut PollRouteHandle,
+        mut arguments: serde_json::Value,
+        key: Option<&RefreshKey>,
+        budget: &mut ReadBudget,
+    ) -> Result<
+        (
+            PackedCatalogResponse,
+            broca_catalog::runtime::AuthMethodContextLimits,
+            usize,
+        ),
+        ReadError,
+    > {
+        let mut tokens = BTreeSet::new();
+        let mut assembled: Option<PackedCatalogResponse> = None;
+        let mut page_count = 0;
+        let response = loop {
+            let reply = self
+                .call_page(
+                    handle,
+                    &mut budget.transport_retried,
+                    &arguments,
+                    &mut budget.pages_left,
+                    budget.deadline,
+                )
+                .await?;
+            let left = budget.bytes_left;
+            let over_limit = reply.len() > left;
+            // Charged before it is decoded, so a refresh that ends meanwhile is known to have
+            // read something.
+            budget.bytes_left = left.saturating_sub(reply.len());
+            let list = assembled.take();
+            let key = key.cloned();
+            let taken = self
+                .on_list_thread(JobKind::Projection, move || {
+                    take_page(list, &reply, over_limit, key.as_ref())
+                })
+                .await
+                .map_err(decoding_stopped)?;
+            if matches!(
+                taken,
+                Err(ReadError::Failed(
+                    PollError::Refused { code: Some(_), .. } | PollError::Withdrawn
+                ))
+            ) {
+                // A refusal is not a page, and it ends the refresh.
+                budget.bytes_left = left;
+            }
+            let (list, next_page_token) = taken?;
+            assembled = Some(list);
+            page_count += 1;
+            let Some(token) = next_page_token else {
+                break assembled.expect("first page was assembled");
+            };
+            if !tokens.insert(token.clone()) {
+                return Err(
+                    PollError::Protocol("catalog.get repeated next_page_token".into()).into(),
+                );
+            }
+            arguments["page_token"] = token.into();
+        };
+        let overlays = match self
+            .read_chatgpt_context_limits(handle, &response, key, budget.deadline)
+            .await
+        {
+            Ok(updates) => {
+                self.chatgpt_plane_failed.store(false, Ordering::Relaxed);
+                updates
+            }
+            Err(
+                error @ (ReadError::Changed(_)
+                | ReadError::Failed(PollError::Withdrawn | PollError::TimedOut)),
+            ) => {
+                return Err(error);
+            }
+            Err(ReadError::Failed(error)) => {
+                if !self.chatgpt_plane_failed.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(target: "catalog", %error, "ChatGPT catalog plane refresh failed; retaining any prior plane limits");
+                }
+                Default::default()
+            }
+        };
+        Ok((response, overlays, page_count))
     }
 
     async fn call_page(
@@ -350,9 +736,9 @@ impl CatalogPoller {
         handle: &mut PollRouteHandle,
         transport_retried: &mut bool,
         arguments: &serde_json::Value,
-        pages: &mut usize,
-        max_pages: usize,
-    ) -> Result<serde_json::Value, ReadError> {
+        pages_left: &mut usize,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, ReadError> {
         // EVICT AND RETRY ONCE, which is what every other route consumer here does.
         //
         // The tool plane and the vault client both re-open and retry on this class; this
@@ -365,23 +751,38 @@ impl CatalogPoller {
         // is a pure read, so a second attempt cannot double an effect. The only cost of a
         // needless retry is one round trip.
         let response = loop {
-            if *pages == max_pages {
+            if Instant::now() >= deadline {
+                return Err(PollError::TimedOut.into());
+            }
+            if *pages_left == 0 {
                 return Err(PollError::Refused {
                     code: None,
                     reason: "catalog.get page limit exceeded".into(),
                 }
                 .into());
             }
-            *pages += 1;
-            match self
+            *pages_left -= 1;
+            let reply = match self
                 .route
                 .call(handle, FUSIFORM_CATALOG_TOOL, arguments)
                 .await
             {
+                // A reply that isn't JSON says the route is broken, like a lost connection.
+                Ok(body) if body.len() <= SMALL_REPLY_BYTES => check_json(body),
+                Ok(body) => self
+                    .on_list_thread(JobKind::Projection, move || check_json(body))
+                    .await
+                    .map_err(decoding_stopped)?,
+                Err(error) => Err(error),
+            };
+            match reply {
                 Ok(response) => break response,
                 Err(error) => {
                     if let ConnError::Rejected(message) = &error {
                         *self.handle.lock().unwrap() = Some(handle.clone());
+                        if message.code() == CODE_CATALOG_WITHDRAWN {
+                            return Err(PollError::Withdrawn.into());
+                        }
                         // Keep restarting reads on legacy text-only stale-snapshot refusals.
                         let (code, reason) = message.split_once(" — ").unwrap_or(("", message));
                         if code == "catalog_changed" {
@@ -398,6 +799,9 @@ impl CatalogPoller {
                         return Err(conn_error(error).into());
                     }
                     *transport_retried = true;
+                    if Instant::now() >= deadline {
+                        return Err(PollError::TimedOut.into());
+                    }
                     // A FRESH route, not the evicted one. Re-calling on the same handle
                     // would retry the exact condition that just failed.
                     *handle = match self.route.open(FUSIFORM_MODULE_ID, &self.identity).await {
@@ -417,6 +821,37 @@ impl CatalogPoller {
     }
 }
 
+/// Gives back the memory of the list a refresh read, whether it was installed, refused or ran out
+/// of time. `bytes_left` is what the refresh started with; one that read no page has nothing to
+/// give.
+async fn give_back_read(budget: &ReadBudget, bytes_left: usize) {
+    if budget.bytes_left < bytes_left {
+        crate::memory_relief::give_back_freed().await;
+    }
+}
+
+async fn within_refresh<T>(
+    deadline: Instant,
+    work: impl Future<Output = Result<T, PollError>>,
+) -> Result<T, PollError> {
+    if Instant::now() >= deadline {
+        return Err(PollError::TimedOut);
+    }
+    let result = timeout_at(deadline, work).await;
+    // A withdrawal stays the answer even if saving it used up the time.
+    if Instant::now() >= deadline && !matches!(result, Ok(Err(PollError::Withdrawn))) {
+        return Err(PollError::TimedOut);
+    }
+    result.map_err(|_| PollError::TimedOut)?
+}
+
+fn no_current_trust() -> PollError {
+    PollError::Refused {
+        code: None,
+        reason: "no current trust result for catalog refresh".into(),
+    }
+}
+
 /// Which poll failures the LOOP counts toward the refusal streak.
 ///
 /// `cache.refresh` counts its own refusals, so a `Cache` error is already on the books
@@ -432,8 +867,10 @@ fn counts_at_the_loop(error: &PollError) -> bool {
         PollError::Transport(_)
         | PollError::RouteProtocol(_)
         | PollError::Protocol(_)
+        | PollError::TimedOut
+        | PollError::Withdrawn
         | PollError::Refused { .. } => true,
-        PollError::Cache(_) => false,
+        PollError::Cache(_) | PollError::WaitTimedOut => false,
     }
 }
 
@@ -487,7 +924,7 @@ pub fn spawn_catalog_poll(poller: Arc<CatalogPoller>) -> tokio::task::JoinHandle
         let mut consecutive_failures: u32 = 0;
         let mut settled_at = None;
         loop {
-            match poller.poll().await {
+            match poller.poll_background().await {
                 Ok(()) => {
                     consecutive_failures = 0;
                     if warmup_until.is_some() && settled_at.is_none() {
@@ -520,10 +957,10 @@ pub fn spawn_catalog_poll(poller: Arc<CatalogPoller>) -> tokio::task::JoinHandle
                     }
                     tracing::warn!(
                         target: "catalog",
-                        "fusiform catalog refresh failed; retaining last-known-good memory, \
-                         retrying in {}s: {error}",
-                        next_poll_delay(consecutive_failures, false).as_secs()
-                    );
+                        retry_in_s = next_poll_delay(consecutive_failures, false).as_secs(),
+                        error = %error,
+                        "fusiform catalog refresh failed; retaining last-known-good memory and retrying",
+                    )
                 }
             }
             let settling = settled_at.is_some_and(|at| tokio::time::Instant::now() < at);
@@ -558,8 +995,59 @@ impl From<PollError> for ReadError {
     }
 }
 
+/// Adds one reply to the `list` read so far, or starts the list with it, and returns the list
+/// with the next page's token. `over_limit` says that the reply went past the byte limit, which
+/// refuses it unless it reports a withdrawal.
+fn take_page(
+    list: Option<PackedCatalogResponse>,
+    reply: &[u8],
+    over_limit: bool,
+    key: Option<&RefreshKey>,
+) -> Result<(PackedCatalogResponse, Option<String>), ReadError> {
+    let page = read_reply(reply, |body| body.into_page());
+    if over_limit && !matches!(page, Err(ReadError::Failed(PollError::Withdrawn))) {
+        return Err(PollError::Refused {
+            code: None,
+            reason: "catalog.get byte limit exceeded".into(),
+        }
+        .into());
+    }
+    let page = page?;
+    if key.is_some_and(|key| !key.matches(page.catalog.trust_id.as_deref())) {
+        return Err(ReadError::Changed(
+            "catalog.get page trust id does not match the refresh key".into(),
+        ));
+    }
+    let Some(mut list) = list else {
+        validate_qualifications(&page.catalog)?;
+        return Ok((page.catalog, page.next_page_token));
+    };
+    if page.catalog.trust_id != list.trust_id {
+        return Err(ReadError::Changed(
+            "catalog.get trust id changed between pages".into(),
+        ));
+    }
+    if page.catalog.catalog_version != list.catalog_version
+        || page.catalog.resolved_at_ms != list.resolved_at_ms
+    {
+        return Err(ReadError::Changed(
+            "catalog.get version or resolved instant changed between pages".into(),
+        ));
+    }
+    merge_page(&mut list, page.catalog)?;
+    Ok((list, page.next_page_token))
+}
+
+/// Returns a reply that is JSON at all, without building anything from it.
+fn check_json(reply: Vec<u8>) -> Result<Vec<u8>, ConnError> {
+    match serde_json::from_slice::<&RawValue>(&reply) {
+        Ok(_) => Ok(reply),
+        Err(error) => Err(ConnError::Protocol(format!("decode tool result: {error}"))),
+    }
+}
+
 struct CatalogPage {
-    catalog: FusiformCatalogResponse,
+    catalog: PackedCatalogResponse,
     plane: serde_json::Value,
     next_page_token: Option<String>,
 }
@@ -573,62 +1061,113 @@ pub(crate) fn unwrap_tool_response(
     if value.get("content").is_none() {
         return Ok((value, false));
     }
-    let result: ToolResult = serde_json::from_value(value)
+    let (text, is_error) = tool_text(serde_json::from_value(value), tool)?;
+    let body = serde_json::from_str(&text)
+        .map_err(|error| PollError::Protocol(format!("decode {tool} text: {error}")))?;
+    Ok((body, is_error))
+}
+
+fn tool_text(
+    envelope: serde_json::Result<ToolResult>,
+    tool: &str,
+) -> Result<(String, bool), PollError> {
+    let result = envelope
         .map_err(|error| PollError::Protocol(format!("decode tool result envelope: {error}")))?;
     let text = result
         .content
-        .iter()
+        .into_iter()
         .find(|content| content.kind == "text")
-        .map(|content| content.text.as_str())
+        .map(|content| content.text)
         .ok_or_else(|| PollError::Protocol(format!("{tool} returned no text content")))?;
-    let body = serde_json::from_str(text)
-        .map_err(|error| PollError::Protocol(format!("decode {tool} text: {error}")))?;
-    Ok((body, result.is_error))
+    Ok((text, result.is_error))
 }
 
-fn decode_tool_response(value: serde_json::Value) -> Result<CatalogPage, ReadError> {
-    let (mut value, is_error) = unwrap_tool_response(value, FUSIFORM_CATALOG_TOOL)?;
-    if let Some(code) = value.get("code").and_then(|code| code.as_str()) {
-        let message = value
-            .get("message")
-            .and_then(|message| message.as_str())
-            .unwrap_or("");
-        // Only the dedicated code identifies a stale pinned snapshot. Message text is diagnostic.
-        if code == "catalog_changed" {
-            return Err(ReadError::Changed(message.into()));
-        }
-        return Err(PollError::Refused {
-            code: Some(code.into()),
-            reason: format!("catalog.get {code}: {message}"),
-        }
-        .into());
+/// The members of a `catalog.get` reply, each still as text. A parsed page would be a tree several
+/// times its size beside the rows read so far, so only one row is parsed at a time.
+struct ReplyBody<'a> {
+    members: BTreeMap<String, &'a RawValue>,
+    is_error: bool,
+}
+
+/// Opens a reply, routed in a tool-result envelope or direct, for `read`.
+fn read_reply<T>(
+    reply: &[u8],
+    read: impl FnOnce(ReplyBody<'_>) -> Result<T, ReadError>,
+) -> Result<T, ReadError> {
+    let members: BTreeMap<String, &RawValue> =
+        serde_json::from_slice(reply).map_err(undecodable)?;
+    if !members.contains_key("content") {
+        return read(ReplyBody {
+            members,
+            is_error: false,
+        });
     }
-    if is_error {
-        return Err(PollError::Protocol("catalog.get returned an application error".into()).into());
-    }
-    let next_page_token = match value.get("next_page_token") {
-        None => None,
-        Some(serde_json::Value::String(token)) => Some(token.clone()),
-        Some(_) => {
-            return Err(
-                PollError::Protocol("catalog.get next_page_token is not a string".into()).into(),
-            )
-        }
-    };
-    let plane = value
-        .as_object_mut()
-        .and_then(|object| object.remove("plane"))
-        .unwrap_or_default();
-    let catalog = serde_json::from_value(value)
-        .map_err(|error| PollError::Protocol(format!("decode catalog.get response: {error}")))?;
-    Ok(CatalogPage {
-        catalog,
-        plane,
-        next_page_token,
+    let (text, is_error) = tool_text(serde_json::from_slice(reply), FUSIFORM_CATALOG_TOOL)?;
+    serde_json::from_str::<&RawValue>(&text).map_err(|error| {
+        PollError::Protocol(format!("decode {FUSIFORM_CATALOG_TOOL} text: {error}"))
+    })?;
+    read(ReplyBody {
+        members: serde_json::from_str(&text).map_err(undecodable)?,
+        is_error,
     })
 }
 
-fn validate_qualifications(catalog: &FusiformCatalogResponse) -> Result<(), PollError> {
+fn undecodable(error: serde_json::Error) -> PollError {
+    PollError::Protocol(format!("decode catalog.get response: {error}"))
+}
+
+impl ReplyBody<'_> {
+    /// A member that is a string.
+    fn string(&self, name: &str) -> Option<String> {
+        serde_json::from_str(self.members.get(name)?.get()).ok()
+    }
+
+    /// The refusal this reply states, or the page it holds.
+    fn into_page(mut self) -> Result<CatalogPage, ReadError> {
+        if let Some(code) = self.string("code") {
+            let message = self.string("message").unwrap_or_default();
+            // Only the dedicated code identifies a stale pinned snapshot. Message text is
+            // diagnostic.
+            if code == "catalog_changed" {
+                return Err(ReadError::Changed(message));
+            }
+            if code == CODE_CATALOG_WITHDRAWN {
+                return Err(PollError::Withdrawn.into());
+            }
+            return Err(PollError::Refused {
+                reason: format!("catalog.get {code}: {message}"),
+                code: Some(code),
+            }
+            .into());
+        }
+        if self.is_error {
+            return Err(
+                PollError::Protocol("catalog.get returned an application error".into()).into(),
+            );
+        }
+        let next_page_token = match self.members.remove("next_page_token") {
+            None => None,
+            Some(token) => Some(serde_json::from_str(token.get()).map_err(|_| {
+                PollError::Protocol("catalog.get next_page_token is not a string".into())
+            })?),
+        };
+        let plane = self
+            .members
+            .remove("plane")
+            .map(|plane| serde_json::from_str(plane.get()))
+            .transpose()
+            .map_err(undecodable)?
+            .unwrap_or_default();
+        let members = MapDeserializer::new(self.members.into_iter());
+        Ok(CatalogPage {
+            catalog: PackedCatalogResponse::deserialize(members).map_err(undecodable)?,
+            plane,
+            next_page_token,
+        })
+    }
+}
+
+fn validate_qualifications(catalog: &PackedCatalogResponse) -> Result<(), PollError> {
     for (name, rows) in [
         ("withheld", &catalog.withheld),
         ("uncertain", &catalog.uncertain),
@@ -646,8 +1185,8 @@ fn validate_qualifications(catalog: &FusiformCatalogResponse) -> Result<(), Poll
 }
 
 fn merge_page(
-    assembled: &mut FusiformCatalogResponse,
-    page: FusiformCatalogResponse,
+    assembled: &mut PackedCatalogResponse,
+    page: PackedCatalogResponse,
 ) -> Result<(), PollError> {
     if assembled.source != page.source {
         return Err(PollError::Protocol(
@@ -667,6 +1206,10 @@ fn merge_page(
     validate_qualifications(assembled)
 }
 
+fn decoding_stopped(error: tokio::task::JoinError) -> PollError {
+    PollError::Protocol(format!("catalog.get decoding stopped: {error}"))
+}
+
 fn conn_error(error: ConnError) -> PollError {
     // Distinguish a malformed route reply from startup unreachability without changing the
     // transport diagnostic code or message.
@@ -679,13 +1222,46 @@ fn conn_error(error: ConnError) -> PollError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use broca_catalog::{catalog, CatalogSource};
-    use std::collections::{BTreeMap, VecDeque};
+    use broca_catalog::{catalog, CatalogSource, FusiformCatalogResponse};
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Instant;
     use subc_protocol::session::HealthStatus;
 
     include!("catalog_refresh_chatgpt_tests.rs");
+    include!("catalog_refresh_pass_tests.rs");
+
+    mod abandoned;
+    mod memory;
+
+    impl CatalogPoller {
+        fn with_route(
+            route: Arc<dyn CatalogRoute>,
+            identity: BindIdentity,
+            cache: Arc<CatalogCache>,
+        ) -> Arc<Self> {
+            Arc::new(Self::from_route(route, identity, cache, None))
+        }
+
+        async fn read_catalog(
+            &self,
+            pages_left: usize,
+            bytes_left: usize,
+        ) -> Result<(PackedCatalogResponse, usize), PollError> {
+            let pass = self
+                .read_passes(
+                    None,
+                    &mut ReadBudget {
+                        deadline: Instant::now() + REQUESTED_REFRESH_BUDGET,
+                        passes_left: MAX_CATALOG_PASSES,
+                        pages_left,
+                        bytes_left,
+                        transport_retried: false,
+                    },
+                )
+                .await?;
+            Ok((pass.response, pass.page_count))
+        }
+    }
 
     #[derive(Default)]
     struct FakeRoute {
@@ -694,6 +1270,12 @@ mod tests {
         last_arguments: Mutex<Option<serde_json::Value>>,
         arguments: Mutex<Vec<serde_json::Value>>,
         responses: Mutex<VecDeque<Result<serde_json::Value, ConnError>>>,
+        next_call_gate: Mutex<Option<Arc<CallGate>>>,
+    }
+
+    struct CallGate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
     }
 
     impl CatalogRoute for FakeRoute {
@@ -713,20 +1295,26 @@ mod tests {
             _route: &'a PollRouteHandle,
             _name: &'a str,
             arguments: &'a serde_json::Value,
-        ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, ConnError>> + Send + 'a>>
-        {
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ConnError>> + Send + 'a>> {
             Box::pin(async move {
                 *self.last_arguments.lock().unwrap() = Some(arguments.clone());
                 self.arguments.lock().unwrap().push(arguments.clone());
+                let gate = self.next_call_gate.lock().unwrap().take();
+                let held_reply = gate
+                    .as_ref()
+                    .map(|_| self.responses.lock().unwrap().pop_front());
+                if let Some(gate) = gate {
+                    gate.entered.notify_one();
+                    gate.release.acquire().await.unwrap().forget();
+                }
                 let delay = *self.delay.lock().unwrap();
                 if let Some(delay) = delay {
                     tokio::time::sleep(delay).await;
                 }
-                self.responses
-                    .lock()
-                    .unwrap()
-                    .pop_front()
+                held_reply
+                    .unwrap_or_else(|| self.responses.lock().unwrap().pop_front())
                     .unwrap_or_else(|| Err(ConnError::Transport("fusiform unreachable".into())))
+                    .map(|reply| serde_json::to_vec(&reply).unwrap())
             })
         }
     }
@@ -862,11 +1450,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_unreachable_fusiform_at_boot_is_polled_again_promptly() {
         let route = Arc::new(FakeRoute::default());
-        let poller = Arc::new(CatalogPoller::with_route(
-            route.clone(),
-            identity(),
-            Arc::new(CatalogCache::empty()),
-        ));
+        let poller =
+            CatalogPoller::with_route(route.clone(), identity(), Arc::new(CatalogCache::empty()));
         let task = spawn_catalog_poll(poller);
         tokio::time::sleep(Duration::from_secs(60)).await;
         task.abort();
@@ -890,11 +1475,7 @@ mod tests {
         route: Arc<FakeRoute>,
         cache: &Arc<CatalogCache>,
     ) -> tokio::task::JoinHandle<()> {
-        spawn_catalog_poll(Arc::new(CatalogPoller::with_route(
-            route,
-            identity(),
-            cache.clone(),
-        )))
+        spawn_catalog_poll(CatalogPoller::with_route(route, identity(), cache.clone()))
     }
 
     fn startup_health(cache: &CatalogCache) -> (HealthStatus, Option<String>) {
@@ -1079,12 +1660,14 @@ mod tests {
         })
     }
 
-    async fn capture_catalog_info<F: std::future::Future>(future: F) -> (F::Output, Vec<String>) {
+    async fn capture_catalog_info<F: std::future::Future>(
+        future: F,
+    ) -> (F::Output, Vec<std::collections::BTreeMap<String, String>>) {
         let (output, events) = broca_test_support::capture_logs(future).await;
         let logs = events
             .into_iter()
             .filter(|event| event.target == "catalog" && event.level == tracing::Level::INFO)
-            .map(|event| event.message().to_owned())
+            .map(|event| event.fields)
             .collect();
         (output, logs)
     }
@@ -1126,21 +1709,19 @@ mod tests {
         let sink = reported.clone();
         let poller = overrides.report_unserved(
             &cache,
-            CatalogPoller::with_route(route, identity(), cache.clone()),
-            move |notice| sink.lock().unwrap().push(notice),
+            CatalogPoller::from_route(route, identity(), cache.clone(), None),
+            move |notice| sink.lock().unwrap().push(notice.to_owned()),
         );
         assert!(
             reported.lock().unwrap().is_empty(),
             "no notice before a catalog loads: {:?}",
             reported.lock().unwrap()
         );
+        let poller = Arc::new(poller);
         poller.poll().await.unwrap();
         assert!(cache.snapshot().unwrap().contains_provider("openai"));
         poller.poll().await.unwrap();
-        assert_eq!(
-            *reported.lock().unwrap(),
-            vec!["provider base_url override for 'not-served' is unused: the loaded catalog does not serve this provider; new runs use the override once a catalog refresh serves it".to_owned()]
-        );
+        assert_eq!(*reported.lock().unwrap(), vec!["not-served".to_owned()]);
     }
 
     #[tokio::test]
@@ -1162,17 +1743,15 @@ mod tests {
         poll_result.unwrap();
         assert_eq!(logs.len(), 1, "one success record per refresh: {logs:?}");
         let success = &logs[0];
-        assert!(success.contains("pages=2"), "{success}");
-        assert!(success.contains("catalog_version=7"), "{success}");
-        assert!(success.contains("resolved_at_ms=10"), "{success}");
-        assert!(success.contains("models=3"), "{success}");
-        let elapsed_ms = success
-            .split_once("elapsed_ms=")
-            .expect("success record includes elapsed time")
-            .1
+        assert_eq!(success["message"], "fusiform catalog refresh succeeded");
+        assert_eq!(success["pages"], "2");
+        assert_eq!(success["catalog_version"], "7");
+        assert_eq!(success["resolved_at_ms"], "10");
+        assert_eq!(success["models"], "3");
+        let elapsed_ms = success["elapsed_ms"]
             .parse::<u64>()
             .expect("elapsed time is an integer number of milliseconds");
-        assert!(elapsed_ms < 10_000, "unexpected poll duration: {success}");
+        assert!(elapsed_ms < 10_000, "unexpected poll duration: {success:?}");
 
         let unpaged_path = dir.join("unpaged.json");
         let unpaged = Arc::new(CatalogCache::open(&unpaged_path));
@@ -1471,10 +2050,14 @@ mod tests {
         ]);
         let cache = Arc::new(CatalogCache::open(dir.join("lkg.json")).with_feature_floor(&floor));
         let poller = CatalogPoller::with_route(route.clone(), identity(), cache.clone());
-        // The scripted replies are ready at once, so the first poll of this future reaches the
-        // install before the second future runs.
+        // After the second reply only the install is left. It has the worker to itself until the
+        // lock is released, or this future could not go on.
         let (polled, ()) = tokio::join!(poller.poll(), async {
-            assert_eq!(route.arguments.lock().unwrap().len(), 2);
+            broca_test_support::wait_until("both replies", || {
+                let calls = route.arguments.lock().unwrap().len();
+                std::future::ready((calls == 2).then_some(()).ok_or(format!("{calls} calls")))
+            })
+            .await;
             assert!(cache.snapshot().is_err(), "the install is still waiting");
             // The holder is gone if it already gave up; its own result reports that.
             let _ = progress.send(());
@@ -1587,7 +2170,7 @@ mod tests {
         last["catalog_version"] = serde_json::json!(8);
         last["resolved_at_ms"] = serde_json::json!(11);
         let route = scripted_route(
-            (0..=MAX_CATALOG_RESTARTS)
+            (0..MAX_CATALOG_PASSES)
                 .flat_map(|_| [Ok(first.clone()), Ok(last.clone())])
                 .collect(),
         );
@@ -1610,7 +2193,7 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), before);
         assert_eq!(
             route.arguments.lock().unwrap().len(),
-            2 * (MAX_CATALOG_RESTARTS + 1)
+            2 * MAX_CATALOG_PASSES
         );
     }
 
@@ -1804,11 +2387,7 @@ mod tests {
                 .unwrap()
                 .push_back(Err(ConnError::Transport("stale subc route handle".into())));
         }
-        let poller = Arc::new(CatalogPoller::with_route(
-            route.clone(),
-            identity(),
-            cache.clone(),
-        ));
+        let poller = CatalogPoller::with_route(route.clone(), identity(), cache.clone());
         assert_eq!(cache.consecutive_refusals().0, 0);
 
         let error = poller.poll().await.expect_err("both attempts fail");
@@ -1921,7 +2500,7 @@ mod tests {
             .install_for_test(response(1), CatalogSource::Fusiform)
             .unwrap();
         broca_catalog::install_global_catalog_cache(cache.clone());
-        let poller = Arc::new(CatalogPoller::with_route(route.clone(), identity(), cache));
+        let poller = CatalogPoller::with_route(route.clone(), identity(), cache);
         let slow_poll = tokio::spawn({
             let poller = poller.clone();
             async move { poller.poll().await }

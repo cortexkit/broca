@@ -3746,6 +3746,52 @@ fn a_trust_id_is_not_saved_when_the_feature_floor_cannot_be_raised() {
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// A reply the caller withdraws at either step replaces nothing. Withdrawn before any disk work,
+/// it does not even raise the floor, which would rule out older builds for a list never saved.
+#[test]
+fn a_reply_its_caller_withdraws_leaves_the_saved_and_installed_catalog() {
+    let path = temp_lkg("withdrawn-reply");
+    let folder = path.parent().unwrap();
+    let cache = open_with_floor(&path);
+    cache.refresh(response(100)).unwrap();
+    let saved = fs::read(&path).unwrap();
+    for refused in [InstallStep::Start, InstallStep::Replace] {
+        let mut reply = response(200);
+        reply.trust_id = Some(TRUST_ID.into());
+        let mut staged = false;
+        let result = cache.refresh_polled(reply, BTreeMap::new(), 1, Instant::now(), |step| {
+            staged = fs::read_dir(folder)
+                .unwrap()
+                .any(|entry| entry.unwrap().path().extension() == Some("tmp".as_ref()));
+            step != refused
+        });
+        assert!(
+            matches!(result, Err(CatalogRefreshError::Discarded)),
+            "{result:?}"
+        );
+        assert_eq!(
+            staged,
+            refused == InstallStep::Replace,
+            "the last question comes after the new copy is written"
+        );
+        assert_eq!(floor_beside(&path).exists(), staged);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        assert_eq!(cache.snapshot().unwrap().resolved_at_ms(), 100);
+        assert!(fs::read_dir(folder)
+            .unwrap()
+            .all(|entry| entry.unwrap().path().extension() != Some("tmp".as_ref())));
+        assert_eq!(cache.total_refusals(), 0);
+    }
+    let unsaved = CatalogCache::empty();
+    let result =
+        unsaved.refresh_polled(response(100), BTreeMap::new(), 1, Instant::now(), |step| {
+            step == InstallStep::Start
+        });
+    assert!(matches!(result, Err(CatalogRefreshError::Discarded)));
+    assert!(unsaved.snapshot().is_err());
+    let _ = fs::remove_dir_all(folder);
+}
+
 const SONNET: &str = "anthropic/claude-sonnet-4-5";
 
 /// A served list with a named row, a second usable row and a ChatGPT overlay, all of which a
@@ -3768,7 +3814,7 @@ fn install_list_to_replace(path: &Path, trust_id: Option<&str>) -> CatalogCache 
         )]),
     )]);
     cache
-        .refresh_polled(list, overlay, 1, Instant::now())
+        .refresh_polled(list, overlay, 1, Instant::now(), |_| true)
         .unwrap();
     cache
 }
@@ -3847,7 +3893,7 @@ fn another_trust_id_replaces_the_whole_list_at_an_equal_or_lower_version() {
             list.catalog_version = version;
             list.models.remove("anthropic/claude-retired");
             cache
-                .refresh_polled(list.clone(), BTreeMap::new(), 1, Instant::now())
+                .refresh_polled(list.clone(), BTreeMap::new(), 1, Instant::now(), |_| true)
                 .unwrap();
 
             for snapshot in [

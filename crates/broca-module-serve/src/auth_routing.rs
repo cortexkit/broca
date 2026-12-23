@@ -255,9 +255,9 @@ impl MethodConfig {
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
         if path.exists() {
             tracing::warn!(
-                "auth-methods.json is no longer read and can be deleted: {}",
-                path.display()
-            );
+                path = %path.display(),
+                "auth-methods.json is no longer read and can be deleted",
+            )
         }
         Ok(Self::empty())
     }

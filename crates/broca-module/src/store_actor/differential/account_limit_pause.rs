@@ -11,6 +11,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const RESET: u64 = 61_000;
 
+/// The module that owns the comparisons' chats, as its route would attest it.
+fn owner() -> broca_protocol::BindPrincipal {
+    broca_protocol::BindPrincipal::Reserved {
+        module_id: "prefrontal-core".into(),
+    }
+}
+
+mod harness_freeze;
+
 #[tokio::test]
 async fn run_awaits_account_pause_keeps_the_future_floor_on_all_surfaces() {
     for store in [true] {
@@ -445,6 +454,7 @@ impl Side {
         order: Option<broca_protocol::DeliveryOrder>,
     ) -> SendOutcome {
         let mut request = request(text);
+        request.principal = Some(owner());
         request.tools = None;
         request.policy_allowed.clear();
         request.on_restart = Some(broca_protocol::request::OnRestart::Resume);

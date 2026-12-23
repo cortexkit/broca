@@ -483,49 +483,33 @@ fn insert_segment(
         CollisionKind::Identical => {}
         CollisionKind::SchemaEvolution => tracing::info!(
             target: "store",
-            "immutable usage fact {} predates a field the current segment adds; \
-             keeping shipped fact (expected after any additive segment change)",
-            segment.fact_id
+            fact_id = %segment.fact_id,
+            "immutable usage fact predates a field the current segment adds; keeping shipped fact (expected after any additive segment change)",
         ),
         CollisionKind::EquivalentBytes => tracing::info!(
             target: "store",
-            "immutable usage fact {} re-derives to the same data in different bytes; \
-             keeping shipped fact (a serialization change, not a schema change)",
-            segment.fact_id
+            fact_id = %segment.fact_id,
+            "immutable usage fact re-derives to the same data in different bytes; keeping shipped fact (a serialization change, not a schema change)",
         ),
         CollisionKind::ChargeBasisRetired { retired, added } => tracing::info!(
             target: "store",
-            "immutable usage fact {} re-derives without the retired charge-basis field(s) {}{}; \
-             keeping shipped fact (expected: new facts no longer record a charge basis)",
-            segment.fact_id,
-            retired.join(", "),
-            if added.is_empty() {
-                String::new()
-            } else {
-                format!(" and with added field(s) {}", added.join(", "))
-            }
+            fact_id = %segment.fact_id,
+            retired_fields = %retired.join(", "),
+            added_fields = (!added.is_empty()).then(|| added.join(", ")),
+            "immutable usage fact re-derives without the retired charge-basis field(s); keeping shipped fact (expected: new facts no longer record a charge basis)",
         ),
         CollisionKind::DerivationVersionChange { stamps, added } => tracing::info!(
             target: "store",
-            "immutable usage fact {} re-derives with moved derivation stamp(s) {}{}; \
-             keeping shipped fact (expected after the shipped value for those moved)",
-            segment.fact_id,
-            stamps.join(", "),
-            if added.is_empty() {
-                String::new()
-            } else {
-                format!(" and added field(s) {}", added.join(", "))
-            }
+            fact_id = %segment.fact_id,
+            moved_stamps = %stamps.join(", "),
+            added_fields = (!added.is_empty()).then(|| added.join(", ")),
+            "immutable usage fact re-derives with moved derivation stamp(s); keeping shipped fact (expected after the shipped value for those moved)",
         ),
         CollisionKind::ValueDisagreement { fields } => tracing::warn!(
             target: "store",
-            "HARD WARNING: immutable usage fact {} disagrees on {}; keeping \
-             shipped fact. Same identity and a different answer means a derivation \
-             moved under a fact that cannot -- this is NOT the expected \
-             added-field case. EVERY differing key is listed, so a derivation stamp \
-             appearing beside a real field is incidental rather than the whole story",
-            segment.fact_id,
-            fields.join(", ")
+            fact_id = %segment.fact_id,
+            differing_fields = %fields.join(", "),
+            "HARD WARNING: immutable usage fact disagrees on fields; keeping shipped fact. Same identity and a different answer means a derivation moved under a fact that cannot -- this is NOT the expected added-field case. EVERY differing key is listed, so a derivation stamp appearing beside a real field is incidental rather than the whole story",
         ),
     }
     Ok(())
@@ -566,46 +550,33 @@ fn insert_attempt(
         CollisionKind::Identical => {}
         CollisionKind::SchemaEvolution => tracing::info!(
             target: "store",
-            "immutable attempt fact {} predates a field the current fact adds; keeping shipped \
-             fact (expected after any additive attempt-fact change)",
-            fact.fact_id
+            fact_id = %fact.fact_id,
+            "immutable attempt fact predates a field the current fact adds; keeping shipped fact (expected after any additive attempt-fact change)",
         ),
         CollisionKind::EquivalentBytes => tracing::info!(
             target: "store",
-            "immutable attempt fact {} re-derives to the same data in different bytes; keeping \
-             shipped fact (a serialization change, not a schema change)",
-            fact.fact_id
+            fact_id = %fact.fact_id,
+            "immutable attempt fact re-derives to the same data in different bytes; keeping shipped fact (a serialization change, not a schema change)",
         ),
         CollisionKind::ChargeBasisRetired { retired, added } => tracing::info!(
             target: "store",
-            "immutable attempt fact {} re-derives without the retired charge-basis field(s) \
-             {}{}; keeping shipped fact (expected: new facts no longer record a charge basis)",
-            fact.fact_id,
-            retired.join(", "),
-            if added.is_empty() {
-                String::new()
-            } else {
-                format!(" and with added field(s) {}", added.join(", "))
-            }
+            fact_id = %fact.fact_id,
+            retired_fields = %retired.join(", "),
+            added_fields = (!added.is_empty()).then(|| added.join(", ")),
+            "immutable attempt fact re-derives without the retired charge-basis field(s); keeping shipped fact (expected: new facts no longer record a charge basis)",
         ),
         CollisionKind::DerivationVersionChange { stamps, added } => tracing::info!(
             target: "store",
-            "immutable attempt fact {} re-derives with moved derivation stamp(s) {}{}; keeping \
-             shipped fact (expected after the shipped value for those moved)",
-            fact.fact_id,
-            stamps.join(", "),
-            if added.is_empty() {
-                String::new()
-            } else {
-                format!(" and added field(s) {}", added.join(", "))
-            }
+            fact_id = %fact.fact_id,
+            moved_stamps = %stamps.join(", "),
+            added_fields = (!added.is_empty()).then(|| added.join(", ")),
+            "immutable attempt fact re-derives with moved derivation stamp(s); keeping shipped fact (expected after the shipped value for those moved)",
         ),
         CollisionKind::ValueDisagreement { fields } => tracing::warn!(
             target: "store",
-            "immutable attempt fact {} disagrees on {}; keeping shipped fact. Same identity and \
-             a different answer means a derivation moved under a fact that cannot",
-            fact.fact_id,
-            fields.join(", ")
+            fact_id = %fact.fact_id,
+            differing_fields = %fields.join(", "),
+            "immutable attempt fact disagrees on fields; keeping shipped fact. Same identity and a different answer means a derivation moved under a fact that cannot",
         ),
     }
     Ok(collision)

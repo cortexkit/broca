@@ -131,6 +131,15 @@ impl broca_core::provider::Provider for Probe {
 struct Loops {
     store: crate::store_actor::tests::LoopExecutor,
     sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    gate: Option<WarmGate>,
+}
+
+/// Notified when a warm is sent, and when its answer may come.
+type WarmGate = Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
+
+tokio::task_local! {
+    /// Holds the warms of the modules opened in this task.
+    static WARM_GATE: WarmGate;
 }
 
 #[async_trait]
@@ -167,6 +176,10 @@ impl RunExecutor for Loops {
             ),
             sent: Arc::clone(&self.sent),
         };
+        if let Some(gate) = &self.gate {
+            gate.0.notify_one();
+            gate.1.notified().await;
+        }
         crate::executor::send_warm(&probe, job.base).await
     }
 }
@@ -255,6 +268,7 @@ pub(super) async fn registry_at_with(
     let executor: Arc<dyn RunExecutor> = Arc::new(Loops {
         store: store_loop,
         sent: Arc::clone(sent),
+        gate: WARM_GATE.try_with(Arc::clone).ok(),
     });
     let runtime = crate::store_open::StoreRuntime::open(
         dir,
@@ -297,6 +311,7 @@ async fn side(
         sent,
     };
     let mut first = request("hello");
+    first.principal = Some(owner());
     first.model = broca_protocol::ModelHandle::new("anthropic", "claude-opus-4-8");
     let outcome = side
         .registry
@@ -383,6 +398,15 @@ async fn reboot_an_automatic_head(sent_at_ms: u64) -> Reboot {
 
 /// As [`reboot_an_automatic_head`], for a session of class `class`.
 async fn reboot_an_automatic_session(sent_at_ms: u64, class: Option<&str>) -> Reboot {
+    reboot_with(sent_at_ms, class, None).await
+}
+
+/// As [`reboot_an_automatic_session`], with `last` written after the module stopped.
+async fn reboot_with(
+    sent_at_ms: u64,
+    class: Option<&str>,
+    last: Option<broca_session_store::record::Record>,
+) -> Reboot {
     let dir = scratch();
     let config = warmable();
     let sent = Arc::default();
@@ -432,6 +456,20 @@ async fn reboot_an_automatic_session(sent_at_ms: u64, class: Option<&str>) -> Re
     let reboot = registry_at(&dir, true, Some(&config), Vec::new(), &sent, Cipher::None).await;
     assert!(reboot.slot_state(&key).is_none());
     assert!(!reboot.handle().has_idle_warm(&key));
+    if let Some(last) = last {
+        let runtime = reboot.store_runtime().unwrap();
+        let class = runtime.class_of(&key).unwrap().unwrap();
+        let mut session = broca_session_store::session::Session::load(
+            runtime.backend(class),
+            broca_session_store::backend::SessionAddr(broca_core::session_addr(&key)),
+            &crate::store_open::triple(&key),
+            runtime.deployment(),
+        )
+        .await
+        .unwrap();
+        session.append(&[last], true).await.unwrap();
+        session.close().await.unwrap();
+    }
     let sweep = reboot.recover_store_crash_orphans().await.unwrap();
     assert!(sweep.failed.is_empty(), "{sweep:?}");
     let warm = reboot.handle().has_idle_warm(&key);
@@ -507,6 +545,64 @@ async fn startup_leaves_closed_an_automatic_head_whose_cache_expired() {
     );
     assert!(!reboot.warm);
     assert!(!reboot.opened);
+}
+
+/// A head frozen for a move to another harness is warmed no more, though its cache is still live.
+#[tokio::test]
+async fn harness_freeze_sweep_arms_no_warm_for_an_automatic_head() {
+    let frozen = broca_session_store::record::HarnessFrozen {
+        move_id: "move-one".into(),
+        request_key: "freeze-one".into(),
+    };
+    let frozen = broca_session_store::record::Record::HarnessFrozen(frozen);
+    let reboot = reboot_with(crate::actor::epoch_ms(), Some("head"), Some(frozen)).await;
+    assert!(reboot.sweep.failed.is_empty(), "{:?}", reboot.sweep);
+    assert_eq!(reboot.sweep.warm_armed, 0, "{:?}", reboot.sweep);
+    assert!(!reboot.warm);
+    assert_eq!(reboot.actor_due_ms, None, "its own actor arms none either");
+}
+
+/// The module that owns the comparisons' chats, as its route would attest it.
+fn owner() -> broca_protocol::BindPrincipal {
+    broca_protocol::BindPrincipal::Reserved {
+        module_id: "prefrontal-core".into(),
+    }
+}
+
+/// A warm that is being sent when the freeze comes still writes its record, so the chat isn't idle
+/// before that.
+#[tokio::test]
+async fn harness_freeze_waits_for_a_warm_that_is_being_sent() {
+    use crate::harness_move::{MoveAnswer, MoveCaller, MoveRequest};
+    let gate = WarmGate::default();
+    let config = warmable();
+    let step = attempted_step("a1", "hi", crate::actor::epoch_ms() - 60_000);
+    let opened = side(true, true, Some(&config), vec![step], Cipher::None);
+    let side = WARM_GATE.scope(Arc::clone(&gate), Box::pin(opened)).await;
+    let freeze = || async {
+        let caller = MoveCaller {
+            principal: Some(owner()),
+            scope: broca_protocol::SendScope::Unstamped,
+        };
+        let request =
+            cortexkit_role_llm_runner::sealed::FreezeRequest::new("move-one", "freeze-one");
+        let request = MoveRequest::Freeze(request);
+        let answer = side.registry.route_harness_move(&side.key, caller, request);
+        match answer.await.unwrap() {
+            MoveAnswer::Freeze(answer) => answer,
+            MoveAnswer::Aborted => panic!("a freeze is answered as one"),
+        }
+    };
+    let during = async {
+        gate.0.notified().await;
+        let answer = freeze().await;
+        gate.1.notify_one();
+        answer
+    };
+    let (warmed, answer) = tokio::join!(side.warm(None), during);
+    assert!(matches!(warmed, WarmOutcome::Warmed(_)), "{warmed:?}");
+    assert!(!answer.idle && answer.queued == 0 && answer.paused.is_none());
+    assert!(freeze().await.idle);
 }
 
 /// The refusals decided before anything is sent answer alike: a warm naming a lineage, a module

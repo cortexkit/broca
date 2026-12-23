@@ -24,10 +24,12 @@ use broca_session_store::session::COMPACTION_PAGE_ENTRIES_IN_MEMORY;
 use crate::run::{Admission, LoopError, Seams};
 use crate::writer::Writer;
 
+mod between_runs;
 pub(crate) mod media;
 mod notes;
 pub(crate) mod prompt;
 mod window;
+pub use between_runs::{apply_between_runs, cut_waits, seal_between_runs, NO_STEP};
 pub use window::{WeakWindow, WindowTranscript};
 
 #[cfg(test)]
@@ -514,7 +516,7 @@ pub async fn transcript<W: Writer>(writer: &W, ctx: &Ctx) -> Result<Transcript, 
         })
         .map_err(LoopError::Parts)?;
     let window_start = conversation.window_start();
-    if window_start <= 1 {
+    if window_start <= conversation.first_ordinal() {
         ctx.window
             .set_sealed(None, Vec::new(), Vec::new(), Vec::new());
     } else {
@@ -761,6 +763,24 @@ pub async fn seal_at_cut<W: Writer, P, T>(
     first_kept_ordinal: u64,
     after_input: bool,
 ) -> Result<(), LoopError> {
+    seal_before(
+        writer,
+        ctx,
+        first_kept_ordinal,
+        after_input,
+        (seams.now_ms)(),
+    )
+    .await
+}
+
+/// The body of [`seal_at_cut`], for a caller with no run going.
+async fn seal_before<W: Writer>(
+    writer: &mut W,
+    ctx: &Ctx,
+    first_kept_ordinal: u64,
+    after_input: bool,
+    now_ms: u64,
+) -> Result<(), LoopError> {
     if writer.operations().view_applied.is_none() {
         return Err(LoopError::Parts(
             "a cut was marked with no view applied".into(),
@@ -788,7 +808,7 @@ pub async fn seal_at_cut<W: Writer, P, T>(
                 records: &carry,
                 window_repetition,
             },
-            (seams.now_ms)(),
+            now_ms,
         )
         .await?;
     Ok(())

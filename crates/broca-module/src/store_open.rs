@@ -52,6 +52,8 @@ mod expiry;
 mod parked_status;
 pub use crate::closed_view_load::view as load_stored_view;
 mod held_calls;
+pub(crate) mod left;
+pub use left::{MoveAccess, NotCarried, PartsNamed, PART_STORE};
 mod plan_reads;
 pub(crate) use expiry::ExpiryRead;
 
@@ -128,7 +130,12 @@ pub struct StoreRuntime {
     held_calls: held_calls::KeptHeldCalls,
     parked_pages: crate::store_read::parked_page::ParkedPages,
     parked_status: parked_status::ParkedStatus,
+    /// Where chats' earlier parts are, and those that are open.
+    pub(crate) chat_parts: crate::chat_parts::ChatParts,
     startup_shapes: recovery::StartupShapes,
+    /// Held shared while a session that names other sessions' parts comes into being, and alone
+    /// while such a part is deleted (see [`StoreRuntime::name_parts`]).
+    part_names: tokio::sync::RwLock<()>,
     pub(crate) restart_shapes: Arc<crate::store_actor::restart_shapes::RestartShapes>,
     /// Where each session's run events go once their records are durable; none in tests and
     /// while run events are off.
@@ -157,6 +164,10 @@ pub struct StoreRuntime {
     pub(crate) object_reads: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     held_reopen_projection: Option<(Arc<tokio::sync::Notify>, PathBuf)>,
+    /// Where the chats of the sessions this runtime creates begin. No operation creates a
+    /// session that begins after message 1.
+    #[cfg(test)]
+    chat_start: crate::chat_start::Start,
     #[cfg(test)]
     summary_build_gate: Option<Arc<tokio::sync::Notify>>,
 }
@@ -393,7 +404,9 @@ impl StoreRuntime {
             held_calls: Default::default(),
             parked_pages: Default::default(),
             parked_status: Default::default(),
+            chat_parts: Default::default(),
             startup_shapes: Default::default(),
+            part_names: Default::default(),
             restart_shapes: Arc::new(crate::store_actor::restart_shapes::RestartShapes::new(
                 state_root,
             )),
@@ -413,6 +426,8 @@ impl StoreRuntime {
             object_reads: Arc::default(),
             #[cfg(test)]
             held_reopen_projection: None,
+            #[cfg(test)]
+            chat_start: crate::chat_start::current(),
             #[cfg(test)]
             summary_build_gate: None,
         })
@@ -583,6 +598,12 @@ impl StoreRuntime {
         self
     }
 
+    /// Reads chats' earlier parts from `folders`, beside the store's own.
+    pub fn with_part_folders(mut self, folders: Vec<crate::chat_parts::PartFolder>) -> Self {
+        self.chat_parts.folders = folders;
+        self
+    }
+
     /// Sessions opened from now on hand their run events to `sink`.
     pub fn with_run_events(mut self, sink: Arc<dyn crate::store_run_events::RunEventSink>) -> Self {
         self.run_events = Some(sink);
@@ -606,6 +627,24 @@ impl StoreRuntime {
     }
 
     pub fn check_move(&self, key: &BindIdentity, write: bool) -> Result<(), OpenError> {
+        self.check_move_for(
+            key,
+            if write {
+                MoveAccess::Write
+            } else {
+                MoveAccess::Read
+            },
+        )
+    }
+
+    /// Refuses the session `key` when it was left, is moving or has moved away, as far as
+    /// `access` is affected by that. A session that was left refuses first: nothing lifts that,
+    /// while the freeze it still carries would answer that it moves.
+    pub fn check_move_for(&self, key: &BindIdentity, access: MoveAccess) -> Result<(), OpenError> {
+        if access != MoveAccess::Fate {
+            self.refuse_left(&SessionAddr(broca_core::session_addr(key)))?;
+        }
+        let write = access == MoveAccess::Write;
         let reference = broca_wire::agent_data::session_ref(
             &key.harness,
             &key.project_root.to_string_lossy(),
@@ -895,6 +934,10 @@ impl StoreRuntime {
         }
         let class = self.class_of(key).ok()??;
         let addr = SessionAddr(broca_core::session_addr(key));
+        // Left to the full read, which refuses it.
+        if self.keeps_off(&addr) {
+            return None;
+        }
         let position = Session::stored_position(&self.backend(class), &addr, self.deployment())
             .await
             .ok()??;
@@ -1089,6 +1132,9 @@ impl StoreRuntime {
     > {
         use crate::store_reads::media_timing::Phase;
         use crate::store_reads::StoreReadRequest;
+        if !request.answers_when_left() {
+            self.refuse_left(&SessionAddr(broca_core::session_addr(key)))?;
+        }
         let head = matches!(&request, StoreReadRequest::Head);
         let status_poll = matches!(
             &request,
@@ -1687,7 +1733,36 @@ impl StoreRuntime {
                 self.executor.compaction_plane(),
             ),
             class: Some(class),
+            store: Some(self),
         }
+    }
+
+    /// Creates the session a first send opens, whose served history starts at `history_version`.
+    async fn create_session(
+        &self,
+        backend: LocalBackend,
+        addr: SessionAddr,
+        triple: SessionTriple,
+        history_version: u64,
+    ) -> Result<Session<LocalBackend>, SessionError> {
+        #[cfg(test)]
+        if self.chat_start.first != 1 {
+            let crate::chat_start::Start { first, tag_before } = self.chat_start;
+            let deployment = self.deployment();
+            return Box::pin(Session::create_at_ordinal(
+                backend, addr, triple, deployment, false, first, tag_before,
+            ))
+            .await;
+        }
+        Session::create_with_history_version(
+            backend,
+            addr,
+            triple,
+            self.deployment(),
+            false,
+            history_version,
+        )
+        .await
     }
 
     /// Opens the session `key` as the actor for registry slot `gen`: creating it in the root of
@@ -1748,15 +1823,7 @@ impl StoreRuntime {
                 .map(broca_session_store::expired::Marker::next_history_version)
                 .max()
                 .unwrap_or(0);
-            Session::create_with_history_version(
-                backend,
-                addr,
-                triple,
-                self.deployment(),
-                false,
-                history_version,
-            )
-            .await
+            Box::pin(self.create_session(backend, addr, triple, history_version)).await
         } else {
             let load_addr = addr.clone();
             crate::closed_view_load::writer_load(&load_addr.0, Box::pin(async {
@@ -1944,6 +2011,8 @@ pub struct StoreRuntimeSetup {
     pub run_events: Option<Arc<dyn crate::store_run_events::RunEventSink>>,
     /// Where send state notices go (see [`StoreRuntime::with_send_states`]).
     pub send_states: Option<Arc<dyn crate::store_send_states::SendStateSink>>,
+    /// Where other modules keep parts of chats (see [`StoreRuntime::with_part_folders`]).
+    pub part_folders: Vec<crate::chat_parts::PartFolder>,
 }
 
 impl StoreRuntimeSetup {
@@ -1980,6 +2049,7 @@ impl StoreRuntimeSetup {
     fn configured(&self, runtime: StoreRuntime) -> StoreRuntime {
         let mut runtime = runtime
             .with_import_roots(self.import_roots.clone())
+            .with_part_folders(self.part_folders.clone())
             .with_omp_agent_folders(self.omp_agent_folders.clone());
         if let Some(billing) = &self.billing {
             runtime = runtime.with_billing(billing.clone());

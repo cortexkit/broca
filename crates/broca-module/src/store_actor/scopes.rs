@@ -19,23 +19,50 @@ use broca_session_store::backend::SessionBackend;
 use super::StoreActor;
 use crate::actor::{CancelOutcome, ScopeFreezeBusyReason, SendOutcome};
 
-/// The refusal of an agent-run send that declares tools, or `None` for any other send. `tools`
-/// says whether the send names tools of its own, `planned_tools` whether its plan gives the run
-/// any. Only a route stamped with a `run_id` is checked here; a flow route's tools are left to
-/// the rest of admission.
-pub(super) fn agent_run_tools(
-    scope: &SendScope,
-    tools: bool,
+/// A route stamped with a run ID is model-only. Flow routes meet their tool checks separately.
+pub(super) fn check_agent_run_tools(
+    request: &SubmissionRequest,
     planned_tools: bool,
-) -> Option<SendOutcome> {
-    if !matches!(scope, SendScope::Stamped(bind) if bind.scope.run_id.is_some()) {
-        return None;
+) -> Result<(), SendOutcome> {
+    if matches!(&request.scope, SendScope::Stamped(bind) if bind.scope.run_id.is_some()) {
+        let tools = request
+            .tools
+            .as_ref()
+            .is_some_and(|tools| !tools.is_empty());
+        if let Some(field) = broca_core::scope_admission::model_only_scope_tool_field(
+            &request.scope,
+            tools,
+            planned_tools,
+        ) {
+            return Err(SendOutcome::Error(format!(
+                "agent-run sends cannot carry {field}"
+            )));
+        }
     }
-    broca_core::scope_admission::model_only_scope_tool_field(scope, tools, planned_tools)
-        .map(|field| SendOutcome::Error(format!("agent-run sends cannot carry {field}")))
+    Ok(())
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    /// Validate the presented authority without trying to schedule a scope adoption or reopen.
+    pub(super) async fn authorize_send_scope(
+        &self,
+        request: &SubmissionRequest,
+        planned_tools: bool,
+    ) -> Result<(broca_core::SessionOwnershipV1, broca_core::ScopeDecision), SendOutcome> {
+        check_agent_run_tools(request, planned_tools)?;
+        let mut ownership = self.ownership().map_err(SendOutcome::Transient)?;
+        if request.scope != SendScope::Internal {
+            ownership.reservation = self
+                .scope_reservation()
+                .await
+                .map_err(SendOutcome::Transient)?;
+        }
+        let decision =
+            broca_core::decide_scope(&ownership, request.principal.as_ref(), &request.scope)
+                .map_err(SendOutcome::ScopeRefused)?;
+        Ok((ownership, decision))
+    }
+
     /// Why a send that reopens the session's scope at a later epoch can't be admitted now, or
     /// `None` when neither an unfinished run nor another queued send would hold it up. Only
     /// the reopening send's run start can record the new epoch:

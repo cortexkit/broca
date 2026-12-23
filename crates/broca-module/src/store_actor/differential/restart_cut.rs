@@ -837,6 +837,7 @@ async fn a_cut_step_does_not_count_against_the_step_limit() {
 }
 
 mod cut_attempt;
+mod harness_freeze;
 mod independent;
 mod samples;
 mod tool_batches;

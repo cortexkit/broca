@@ -200,4 +200,8 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use decision::TrustDecision;
+#[cfg(test)]
+pub(crate) use decision::{CatalogData, DataUse};
 pub use reader::CatalogTrustReader;
+pub(crate) use reader::TrustCheck;

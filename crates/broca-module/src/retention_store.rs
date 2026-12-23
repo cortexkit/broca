@@ -23,6 +23,7 @@ use std::sync::Mutex;
 use broca_protocol::BindIdentity;
 use broca_records::session_storage::StorageClass;
 use broca_session_store::backend::{HeadStamp, LocalBackend, SessionAddr};
+use broca_session_store::fold::operations::Operations;
 use broca_session_store::head::{self, SessionTriple};
 use broca_session_store::keys::Cipher;
 use broca_session_store::record::Record;
@@ -38,6 +39,8 @@ pub(crate) mod counters;
 mod held;
 #[path = "retention_store_deadlines.rs"]
 mod kept;
+#[path = "retention_store_left.rs"]
+mod left;
 #[path = "retention_store_marks.rs"]
 pub(crate) mod marks;
 
@@ -167,12 +170,16 @@ pub(crate) fn policy_event(record: &Record) -> Option<PolicyEvent> {
 /// When the session whose records are `records`, folded into `operations`, is due for deletion.
 /// A session whose starter (the first send carrying one) froze a storage policy is kept by that policy (llm-runner
 /// `session_retention`, [`super::policy::deadline`]); any other by its older `retention`
-/// seconds ([`store_policy`]). A release ends either sooner. `None` when nothing makes it due.
+/// seconds ([`store_policy`]). A release ends either sooner. `None` when nothing makes it due
+/// or a harness move is holding the session.
 /// A frozen policy that no longer decodes is refused: nothing a reader can't decide is deleted.
 pub(crate) fn session_deadline(
     records: &[(u64, Record)],
-    operations: &broca_session_store::fold::operations::Operations,
+    operations: &Operations,
 ) -> Result<Option<u64>, String> {
+    if harness_freeze_blocks_deletion(operations).is_some() {
+        return Ok(None);
+    }
     let legacy = || store_policy(records).and_then(|(_, _, deadline)| deadline);
     if operations.retention_policy.is_none() && operations.released_at_ms.is_none() {
         return Ok(legacy());
@@ -184,11 +191,7 @@ pub(crate) fn session_deadline(
         .map(cortexkit_role_llm_runner::session_retention::RetentionPolicy::from_value)
         .transpose()
         .map_err(|field| format!("the session's frozen retention policy is damaged at {field}"))?;
-    let busy = operations
-        .run
-        .as_ref()
-        .is_some_and(|run| run.finished.is_none())
-        || !operations.queue.is_empty();
+    let busy = has_work(operations);
     let activity = records
         .iter()
         .filter_map(|(_, record)| record.activity_ms())
@@ -213,6 +216,13 @@ pub(crate) enum OperatorDeletion {
     Busy(&'static str),
     /// An actor has the session open, holding its lease, or a move is finishing it.
     Held,
+}
+
+/// Whether the session reads as never there once it is deleted: its starter sent a retention
+/// policy, or released it. The runner contract's per-session retention promises the starter that
+/// its data is gone.
+fn policy_deleted(operations: &Operations) -> bool {
+    operations.retention_policy.is_some() || operations.released_at_ms.is_some()
 }
 
 fn described(error: impl std::fmt::Debug) -> String {
@@ -361,6 +371,7 @@ impl RetentionService {
                     "a deletion a crash cut short is left to finish on the next pass");
             }
         }
+        self.finish_left_deletions(runtime);
         self.expire_each(runtime, &root, sessions, now_ms, startup)
             .await
     }
@@ -415,7 +426,18 @@ impl RetentionService {
     ) -> Vec<BindIdentity> {
         use std::sync::atomic::Ordering;
         let mut deleted = Vec::new();
+        // Listed once, so that the many sessions without a mark cost nothing. When the marks
+        // can't be listed, each session is asked for its own.
+        let left: Option<HashSet<String>> =
+            broca_records::move_fence::left::left_addresses(runtime.state_root())
+                .ok()
+                .map(|marked| marked.into_iter().collect());
         for (class, addr) in sessions {
+            // A session that was left has no deadline, whatever its policy says: its messages
+            // are a part of a chat that goes on elsewhere.
+            if left.as_ref().is_none_or(|left| left.contains(&addr.0)) && runtime.keeps_off(&addr) {
+                continue;
+            }
             let mut memory =
                 startup.then(|| crate::startup_memory::Pass::FullRetention.session(&addr.0));
             // A backend of its own for each session: a backend keeps every log it opens open
@@ -659,6 +681,7 @@ impl RetentionService {
         )
         .await
         {
+            Ok(view) if harness_freeze_blocks_deletion(&view.operations).is_some() => None,
             Ok(view) => match view.records_from(0).await {
                 Ok(records) => session_deadline(&records, &view.operations)?,
                 Err(SessionError::Moved) => return Ok(None),
@@ -832,7 +855,7 @@ impl RetentionService {
         // take the source a move still exports, or the moved head that refuses it here. Without
         // that head a later send could start the session again on this computer while it runs
         // on the other.
-        if residence_blocks_deletion(runtime, key)?.is_some() {
+        if machine_residence_blocks_deletion(runtime, key)?.is_some() {
             return Ok(false);
         }
         // Under the lease no writer moves the head, so the session read here is the one deleted:
@@ -860,6 +883,9 @@ impl RetentionService {
             ))
             .await
             .map_err(described)?;
+        if harness_freeze_blocks_deletion(&view.operations).is_some() {
+            return Ok(false);
+        }
         let records = view
             .records_from(0)
             .await
@@ -888,6 +914,7 @@ impl RetentionService {
             &records,
             position.version,
             deadline,
+            policy_deleted(&view.operations),
         )
         .await?;
         tracing::info!(target: "retention", session = %addr.0, expired_at_ms = deadline,
@@ -919,12 +946,19 @@ impl RetentionService {
         else {
             return Ok(OperatorDeletion::Absent);
         };
-        if let Some(why) = residence_blocks_deletion(runtime, key)? {
+        if let Some(why) = machine_residence_blocks_deletion(runtime, key)? {
             return Ok(OperatorDeletion::Busy(why));
         }
         let slot = closed_view_load::acquire(&addr.0, "retention.operator_delete").await;
         let Ok(lease) = self.lease(key) else {
-            return Ok(OperatorDeletion::Held);
+            // A read can distinguish a durable freeze from a writer holding the lease. It
+            // cannot authorize deletion: a held lease always keeps the session.
+            drop(slot);
+            return Ok(match runtime.current_view(key).await {
+                Ok(Some(view)) => harness_freeze_blocks_deletion(&view.operations)
+                    .map_or(OperatorDeletion::Held, OperatorDeletion::Busy),
+                _ => OperatorDeletion::Held,
+            });
         };
         let deleting = Deleting::start(&self.store.deleting, key);
         let backend = LocalBackend::for_state_root(class.store_root(state_root), state_root);
@@ -947,6 +981,9 @@ impl RetentionService {
             .await
             .map_err(described)?;
         let operations = &view.operations;
+        if let Some(why) = harness_freeze_blocks_deletion(operations) {
+            return Ok(OperatorDeletion::Busy(why));
+        }
         if let Some(run) = operations.run.as_ref().filter(|run| run.finished.is_none()) {
             let deletable = paused_run
                 && run
@@ -974,6 +1011,7 @@ impl RetentionService {
             &records,
             position.version,
             now_ms,
+            policy_deleted(&view.operations),
         )
         .await?;
         // The session left no work, but the set of sessions to recover at startup may still name
@@ -988,7 +1026,8 @@ impl RetentionService {
 
     /// Deletes the session `key` at `addr` in the root of `class`, read as `view` and `records`
     /// at head version `version`, under its lease: the expiry marker dated `deleted_at_ms`, then
-    /// any artifacts left by a move, then the session, then what the module caches of it.
+    /// any artifacts left by a move, then the session, then what the module caches of it. With
+    /// `policy_deleted` the session reads as never there afterwards, not as expired.
     #[allow(clippy::too_many_arguments)]
     async fn remove_read_session(
         &self,
@@ -1002,6 +1041,7 @@ impl RetentionService {
         records: &[(u64, Record)],
         version: broca_session_store::backend::Version,
         deleted_at_ms: u64,
+        policy_deleted: bool,
     ) -> Result<(), String> {
         let state_root = runtime.state_root();
         let deployment = runtime.deployment();
@@ -1029,11 +1069,6 @@ impl RetentionService {
             .filter_map(|notice| notice.seq?.checked_add(1))
             .max()
             .unwrap_or(1);
-        // A session whose starter sent a retention policy, or released it, reads as never
-        // there once deleted, not as expired: the runner contract's per-session retention
-        // promises the starter that its data is gone.
-        let policy_deleted =
-            view.operations.retention_policy.is_some() || view.operations.released_at_ms.is_some();
         broca_session_store::expired::write(
             &StorageClass::Ephemeral.store_root(state_root),
             addr,
@@ -1123,11 +1158,32 @@ struct StoredNotice {
 #[path = "retention_store_tests.rs"]
 mod tests;
 
-/// Why the session `key` may not be deleted because of where it lives: it is frozen for a move
-/// (a move between requests holds no lease, so the lease alone doesn't stop a deletion), or it
-/// has moved to another computer and only its moved head is left here, refusing it so it can't
-/// start again on both computers. `None` when it lives here.
-fn residence_blocks_deletion(
+/// Why a session frozen for a move to another harness is kept. Its owner releases it once the chat
+/// goes on elsewhere as a copy. From then on it goes as any other released session does, though its
+/// freeze was never lifted.
+pub(crate) fn harness_freeze_blocks_deletion(operations: &Operations) -> Option<&'static str> {
+    (operations.harness_freeze.is_some() && operations.released_at_ms.is_none())
+        .then_some("the session is frozen for a harness move")
+}
+
+/// Whether the session still has something to do, which keeps it from coming due. A frozen
+/// session starts no run by itself, so a queued send that waits for one will wait forever there,
+/// and holds nothing.
+pub(crate) fn has_work(operations: &Operations) -> bool {
+    let frozen = operations.harness_freeze.is_some();
+    operations
+        .run
+        .as_ref()
+        .is_some_and(|run| run.finished.is_none())
+        || operations
+            .queue
+            .iter()
+            .any(|pending| !frozen || crate::store_open::left::starts_a_run(pending))
+}
+
+/// Checks the machine-move fence before loading the view. A retained moved head refuses new
+/// sessions at the same address, so the old session cannot run on both computers.
+fn machine_residence_blocks_deletion(
     runtime: &StoreRuntime,
     key: &BindIdentity,
 ) -> Result<Option<&'static str>, String> {
@@ -1140,6 +1196,9 @@ fn residence_blocks_deletion(
             crate::registry::OpenError::SessionMoved { .. }
             | crate::registry::OpenError::SessionArchived { .. },
         ) => Ok(Some("the session moved to another computer")),
+        Err(crate::registry::OpenError::SessionLeft) => Ok(Some(
+            "the session's chat went on in another session, which may still need its messages",
+        )),
         Err(error) => Err(format!("{error:?}")),
     }
 }

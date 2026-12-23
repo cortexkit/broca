@@ -182,6 +182,11 @@ Programs and flows call the model tools (`llm_classify`, `llm_extract` and
 `role.describe` declares the three as `tool-catalog-tools/v1`, `tool-catalog-tools-omit/v1`
 and `tool-catalog-direct/v1`.
 
+The answer's `capability_guides` holds a guide for each listed tool: what its arguments mean, one
+whole example, and how to read the result. The texts are in
+`crates/broca-module-serve/src/llm_tools/guides/`, and tests check their examples against the
+contract's types.
+
 ## `extractor/v1`
 
 Open a broca management route with `role_versions: {"extractor":"v1"}` and a

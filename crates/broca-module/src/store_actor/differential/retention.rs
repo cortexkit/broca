@@ -1040,3 +1040,49 @@ cipher_tests!(
     stored_ledger_tags_set_the_next_number,
     an_active_run_outlives_the_retention_deadline_alike,
 );
+
+/// A closed chat frozen for a move to another harness stays readable past its deadline, and the
+/// sweep keeps it. After the thaw the deadline counts again.
+#[tokio::test]
+async fn harness_freeze_keeps_a_closed_retained_session_past_its_deadline() {
+    use broca_session_store::backend::{LocalBackend, SessionAddr};
+    use broca_session_store::record::{HarnessFrozen, HarnessThawed, Record};
+    let new = retained(Cipher::None, Duration::from_millis(1), None).await;
+    let (registry, key) = (&new.module.registry, &new.module.key);
+    let append = |record: Record| async {
+        let class = new.runtime.class_of(key).unwrap().unwrap();
+        let mut session = Session::load(
+            LocalBackend::for_state_root(class.store_root(&new.module.dir), &new.module.dir),
+            SessionAddr(broca_core::session_addr(key)),
+            &crate::store_open::triple(key),
+            new.runtime.deployment(),
+        )
+        .await
+        .unwrap();
+        session.append(&[record], true).await.unwrap();
+        session.close().await.unwrap();
+    };
+    new.send("r1", Some(SECONDS)).await.unwrap();
+    new.module.closed().await;
+    append(Record::HarnessFrozen(HarnessFrozen {
+        move_id: "move-one".into(),
+        request_key: "freeze-one".into(),
+    }))
+    .await;
+    let deadline = NOW + SECONDS * 1000;
+    new.advance(deadline);
+    registry.check_expired(key, Some("r1")).await.unwrap();
+    let request = SessionReadRequest::new(key.clone(), None, None);
+    registry.read(request).await.unwrap();
+    new.module.closed().await;
+    assert_eq!(registry.sweep_once(deadline).await.unwrap(), 0);
+    assert!(new.runtime.holds(key).unwrap());
+
+    append(Record::HarnessThawed(HarnessThawed {
+        move_id: "move-one".into(),
+        request_key: "abort-one".into(),
+    }))
+    .await;
+    new.expired_read(deadline).await;
+    new.stop().await;
+}

@@ -1,6 +1,7 @@
 //! Retention timers are independent of the idle-close timer and of attached subscribers.
 
 use super::*;
+use crate::retention::store::{harness_freeze_blocks_deletion, has_work};
 
 /// When the session comes due for deletion, as the actor last decided it. The older retention
 /// seconds are folded from the session's records one record at a time: each decision reads only
@@ -23,10 +24,10 @@ impl Timer {
         clock: Option<&broca_core::clock::Clock>,
     ) -> Option<u64> {
         let clock = clock?;
-        if active {
+        let operations = &session.operations;
+        if active || harness_freeze_blocks_deletion(operations).is_some() {
             return None;
         }
-        let operations = &session.operations;
         // A session whose first policy-carrying send froze a policy, or whose owner released
         // it, is decided from its folded state (`operations`) alone: reading every record on
         // each write would cost a long session its log's length on every append.
@@ -41,11 +42,7 @@ impl Timer {
                 ),
                 None => None,
             };
-            let busy = operations
-                .run
-                .as_ref()
-                .is_some_and(|run| run.finished.is_none())
-                || !operations.queue.is_empty();
+            let busy = has_work(operations);
             // A starter's policy replaces the older retention seconds; a release ends either.
             let legacy = match starter {
                 Some(_) => None,
@@ -138,6 +135,9 @@ impl Timer {
     /// seconds not read since the last write, or a frozen policy that no longer decodes.
     pub(super) fn known<B: SessionBackend>(&self, session: &Session<B>) -> Option<Option<u64>> {
         let operations = &session.operations;
+        if harness_freeze_blocks_deletion(operations).is_some() {
+            return Some(None);
+        }
         let legacy = || {
             let first = operations.owner.first_start.as_ref()?;
             if first.retention_secs.is_none() {
@@ -159,11 +159,7 @@ impl Timer {
             Some(_) => None,
             None => legacy()?,
         };
-        let busy = operations
-            .run
-            .as_ref()
-            .is_some_and(|run| run.finished.is_none())
-            || !operations.queue.is_empty();
+        let busy = has_work(operations);
         Some(crate::retention::policy::deadline(
             starter.as_ref(),
             operations.released_at_ms,

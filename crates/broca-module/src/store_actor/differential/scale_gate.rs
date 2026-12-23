@@ -182,7 +182,7 @@ async fn scale_gate_imported_head() {
     let view = Session::view(backend, addr, &triple, &deployment)
         .await
         .unwrap();
-    let length = crate::store_read::transcript_len(&view);
+    let length = crate::chat_border::Served::of(&view).count();
     assert!(length > keep, "{length} entries, keeping {keep}");
     let mid_at = |ordinal: u64| {
         let view = &view;

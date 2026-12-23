@@ -213,6 +213,9 @@ pub struct ActorWriter {
     attempt_requests: Option<AttemptRequests>,
     request_shapes: Option<broca_core::request_shape::RequestShapes>,
     admit_mid_run_apply: bool,
+    /// Whether the session was free of a freeze when its owner made this writer
+    /// ([`Writer::started_unfrozen`]).
+    started_unfrozen: bool,
     requests: mpsc::Sender<Request>,
     conversation: Conversation,
     operations: Operations,
@@ -299,6 +302,7 @@ impl ActorWriter {
                 attempt_requests: None,
                 request_shapes: None,
                 admit_mid_run_apply: false,
+                started_unfrozen: session.operations().harness_freeze.is_none(),
                 requests: sender,
                 conversation: session.conversation().clone(),
                 operations: session.operations().clone(),
@@ -604,6 +608,10 @@ impl Writer for ActorWriter {
 
     fn admit_mid_run_apply(&self) -> bool {
         self.admit_mid_run_apply
+    }
+
+    fn started_unfrozen(&self) -> bool {
+        self.started_unfrozen
     }
 
     async fn riding_refresh(

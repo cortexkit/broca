@@ -501,13 +501,21 @@ impl Fixture {
         result
     }
 
-    async fn tick(&mut self, now: u64) {
+    fn set_time(&self, now: u64) {
         std::fs::write(
             self.root.join("test-clock"),
             json!({"now_ms": now}).to_string(),
         )
         .unwrap();
         self.clock.refresh().unwrap();
+    }
+
+    async fn tick(&mut self, now: u64) {
+        self.set_time(now);
+        self.wake().await;
+    }
+
+    async fn wake(&mut self) {
         self.actor.wake_spend_limit().await;
         if self.actor.run.is_some() {
             self.actor.run_current_to_end().await;
@@ -515,6 +523,10 @@ impl Fixture {
     }
 
     async fn reopen(self) -> Self {
+        self.reopen_with(None).await
+    }
+
+    async fn reopen_with(self, seed: Option<Record>) -> Self {
         drop(self.actor);
         let mut session = Session::load(
             self.backend,
@@ -524,6 +536,9 @@ impl Fixture {
         )
         .await
         .unwrap();
+        if let Some(record) = seed {
+            session.append(&[record], true).await.unwrap();
+        }
         crate::store_run_events::observe(&mut session, &bind(), self.bus.clone());
         let mut actor = StoreActor::new(
             bind(),
@@ -571,6 +586,9 @@ impl Fixture {
         value
     }
 }
+
+#[path = "spend_limit_writer_tests/harness_freeze.rs"]
+mod harness_freeze;
 
 #[tokio::test]
 async fn spend_limit_writer_rechecks_on_interval_and_reset_without_changing_request_bytes() {
@@ -1035,9 +1053,9 @@ async fn paused_after(
     fixture
 }
 
-/// The stored bytes `backend` has read so far, from sealed history and the open log.
-fn stored_bytes_read(backend: &MemoryBackend) -> usize {
-    backend.object_bytes_read() + backend.log_bytes_read()
+/// The stored bytes `backend` has read so far, from sealed history and from the open log.
+fn stored_bytes_read(backend: &MemoryBackend) -> [usize; 2] {
+    [backend.object_bytes_read(), backend.log_bytes_read()]
 }
 
 /// A run can wait at a spending limit for as long as the limit's period lasts, and its actor
@@ -1079,7 +1097,8 @@ async fn spend_limit_check_of_a_waiting_run_reads_nothing_stored() {
             assert_eq!(fixture.executor.rechecks.load(Ordering::SeqCst), 1);
             let before = stored_bytes_read(fixture.backend);
             fixture.tick(START + 60_000).await;
-            let bytes = stored_bytes_read(fixture.backend) - before;
+            let after = stored_bytes_read(fixture.backend);
+            let bytes = [after[0] - before[0], after[1] - before[1]];
             read.push((lane as u8, sealed, records, bytes));
             assert_eq!(fixture.executor.rechecks.load(Ordering::SeqCst), 2);
             assert_eq!(*fixture.executor.recheck_waited.lock().unwrap(), Some(true));
@@ -1088,8 +1107,8 @@ async fn spend_limit_check_of_a_waiting_run_reads_nothing_stored() {
         }
     }
     assert!(
-        read.iter().all(|(_, _, _, bytes)| *bytes == 0),
-        "stored bytes read by one check, by (lane, sealed, records): {read:?}"
+        read.iter().all(|(_, _, _, bytes)| *bytes == [0, 0]),
+        "[sealed, log] bytes read by one check, by (lane, sealed, records): {read:?}"
     );
 }
 
@@ -1109,13 +1128,14 @@ async fn account_pauses_of_a_long_run_are_found_without_reading_the_run() {
                     _ => fixture.actor.current_sign_in().await,
                 };
                 assert!(pause.unwrap().is_some());
-                let bytes = stored_bytes_read(fixture.backend) - before;
+                let after = stored_bytes_read(fixture.backend);
+                let bytes = [after[0] - before[0], after[1] - before[1]];
                 read.push((lane as u8, sealed, records, bytes));
                 let _ = std::fs::remove_dir_all(&fixture.root);
             }
         }
     }
-    println!("stored bytes read, by (lane, sealed, records): {read:?}");
+    println!("[sealed, log] bytes read, by (lane, sealed, records): {read:?}");
     for (lane, sealed, _, bytes) in &read {
         let bound = if *lane == Lane::AccountLimit as u8 && *sealed {
             32 * 1024
@@ -1123,8 +1143,8 @@ async fn account_pauses_of_a_long_run_are_found_without_reading_the_run() {
             0
         };
         assert!(
-            *bytes <= bound,
-            "stored bytes read, by (lane, sealed, records): {read:?}"
+            bytes[0] + bytes[1] <= bound,
+            "[sealed, log] bytes read, by (lane, sealed, records): {read:?}"
         );
     }
 }

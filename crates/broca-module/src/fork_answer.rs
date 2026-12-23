@@ -87,6 +87,8 @@ pub enum ForkError {
     AccountBlocked {
         routing_code: String,
     },
+    /// The head's chat went on in another session, so nothing forks it here any more.
+    SessionLeft,
     /// A store read or write failed; retrying may succeed.
     Transient(String),
 }
@@ -106,6 +108,7 @@ impl ForkError {
             Self::Unsupported(_) => errors::FORK_UNSUPPORTED,
             Self::AccountHeld { .. } => errors::FORK_ACCOUNT_HELD,
             Self::AccountBlocked { .. } => errors::FORK_ACCOUNT_BLOCKED,
+            Self::SessionLeft => errors::SESSION_LEFT,
             Self::Transient(_) => errors::TRANSIENT,
         }
     }
@@ -124,6 +127,7 @@ impl ForkError {
             Self::BaseUnavailable(reason) | Self::Unsupported(reason) => reason.clone(),
             Self::AccountHeld { .. } => "the head's account is held; retry later".into(),
             Self::AccountBlocked { .. } => "routing refused the head's account".into(),
+            Self::SessionLeft => "this session's chat went on in another session".into(),
             Self::Transient(reason) => reason.clone(),
         }
     }
@@ -158,7 +162,7 @@ fn transient(
     message: &str,
     error: impl std::fmt::Debug,
 ) -> ForkError {
-    tracing::warn!(target: "fork", ?session, ?run_id, ?error, "{operation}");
+    tracing::warn!(target: "fork", ?session, ?run_id, ?error, operation, "fork operation failed");
     ForkError::Transient(message.into())
 }
 
@@ -482,6 +486,18 @@ impl ForkManager {
                 "This session does not support forks. Retrying won't help.".into(),
             ));
         };
+        self.runtime
+            .refuse_left(&SessionAddr(broca_core::session_addr(key)))
+            .map_err(|error| match error {
+                crate::registry::OpenError::SessionLeft => ForkError::SessionLeft,
+                error => transient(
+                    key,
+                    None,
+                    "check whether the head was left",
+                    read_failed,
+                    error,
+                ),
+            })?;
         let view = self
             .runtime
             .current_view_for(key, "fork")
@@ -794,7 +810,7 @@ impl ForkManager {
         let unbilled: Vec<(String, u64)> = fork.state.unbilled.iter().cloned().collect();
         for (ask_id, attempt) in unbilled {
             if let Err(error) = self.bill(fork, &ask_id, attempt, None).await {
-                tracing::warn!(target: "fork", fork = %fork.state.fork_id, "{error:?}");
+                tracing::warn!(target: "fork", fork = %fork.state.fork_id, ?error, "could not record a fork attempt's spend; it stays owed");
             }
         }
         let unreleased: Vec<String> = fork.state.unreleased.iter().cloned().collect();
@@ -819,7 +835,8 @@ impl ForkManager {
                 Err(error) => tracing::warn!(
                     target: "fork",
                     fork = %fork.state.fork_id,
-                    "a fork attempt's routing admission was not released: {error}"
+                    error = %error,
+                    "a fork attempt's routing admission was not released",
                 ),
             }
         }
@@ -1002,7 +1019,6 @@ impl ForkManager {
         };
         let fork_id = mint_fork_id(head, &base.run_id)?;
         let key = fork_session(head, &fork_id);
-        let addr = broca_core::session_addr(&key);
         let lease = self
             .leases
             .acquire(&broca_core::lease_key_for(&key))
@@ -1015,23 +1031,7 @@ impl ForkManager {
                     error,
                 )
             })?;
-        let session = Session::create(
-            self.runtime.class_backend(StorageClass::Ephemeral),
-            SessionAddr(addr.clone()),
-            crate::store_open::triple(&key),
-            self.runtime.deployment(),
-            false,
-        )
-        .await
-        .map_err(|error| {
-            transient(
-                &key,
-                Some(&base.run_id),
-                "create the fork's session",
-                FORK_CREATE_FAILED,
-                error,
-            )
-        })?;
+        let session = self.create_session(&read, &key, &base.run_id).await?;
         let mut prepared = record(&fork_id, ForkEvent::Prepared, self.now_ms());
         prepared.principal = Some(caller.to_owned());
         prepared.base = Some(serde_json::to_value(&base).expect("a fork's base encodes"));
@@ -1053,6 +1053,50 @@ impl ForkManager {
         drop(session);
         drop(lease);
         Ok(ForkPrepareReply::new(fork_id))
+    }
+
+    /// Creates the fork's own session `key`, which its `head`'s run `run_id` is the base of.
+    async fn create_session(
+        &self,
+        head: &Head,
+        key: &BindIdentity,
+        run_id: &str,
+    ) -> Result<Session<LocalBackend>, ForkError> {
+        let addr = SessionAddr(broca_core::session_addr(key));
+        // The fork belongs to the head's chat, so the chat's earlier parts stay for as long as
+        // the fork does.
+        let named = self
+            .runtime
+            .name_parts(head.view.earlier(), &addr)
+            .await
+            .map_err(|error| {
+                transient(
+                    key,
+                    Some(run_id),
+                    "name the parts the fork depends on",
+                    FORK_CREATE_FAILED,
+                    error,
+                )
+            })?;
+        let session = Session::create(
+            self.runtime.class_backend(StorageClass::Ephemeral),
+            addr,
+            crate::store_open::triple(key),
+            self.runtime.deployment(),
+            false,
+        )
+        .await
+        .map_err(|error| {
+            transient(
+                key,
+                Some(run_id),
+                "create the fork's session",
+                FORK_CREATE_FAILED,
+                error,
+            )
+        })?;
+        drop(named);
+        Ok(session)
     }
 
     /// Refuses `caller` as `unknown_fork` unless it prepared the fork and the head's plan still
@@ -1218,7 +1262,12 @@ impl ForkManager {
                     fact.usage = Some(usage_value(&usage));
                     fact.detail = spend_detail(&spent);
                     if let Err(error) = fork.append(vec![fact]).await {
-                        tracing::warn!(target: "fork", fork = %fork_id, "{error:?}");
+                        tracing::warn!(
+                            target: "fork",
+                            fork = %fork_id,
+                            ?error,
+                            "could not store fork usage facts; the attempt's spend stays owed"
+                        );
                     }
                 }
             })
@@ -1355,7 +1404,12 @@ impl ForkManager {
                 .bill(&mut fork, &request.ask_id, attempt, Some(seq))
                 .await
             {
-                tracing::warn!(target: "fork", fork = %fork_id, "{error:?}");
+                tracing::warn!(
+                    target: "fork",
+                    fork = %fork_id,
+                    ?error,
+                    "could not record a fork attempt's spend; it stays owed",
+                )
             }
         }
         // A caller revoked while its ask was in flight gets no answer, though it is stored.

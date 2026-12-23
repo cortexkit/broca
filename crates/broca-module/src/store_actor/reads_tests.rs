@@ -729,6 +729,7 @@ impl Module {
             entry_speaks_for: crate::store_entries::EntryAttribution::Known(false),
             // The root the actor's session is in, so a head names the policy it names.
             class: Some(broca_records::session_storage::StorageClass::Ordinary),
+            store: None,
         };
         execute(&view, &context, request).await
     }
@@ -1128,8 +1129,12 @@ async fn input_of(session: &Session<LocalBackend>, run: &str) -> u64 {
 /// and after a revert, closed and open.
 #[test]
 fn every_read_equals_a_fresh_views_at_every_step() {
-    // In a debug build on Linux these reads take a little more stack than a test thread's 2 MiB.
-    let reads = std::thread::Builder::new().stack_size(8 * 1024 * 1024);
+    // In a debug build these reads take a little more stack than a test thread's 2 MiB. The
+    // recorded values are looked up by the test's name, which is its thread's name.
+    let test = std::thread::current().name().unwrap().to_owned();
+    let reads = std::thread::Builder::new()
+        .name(test)
+        .stack_size(8 * 1024 * 1024);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1139,6 +1144,10 @@ fn every_read_equals_a_fresh_views_at_every_step() {
 }
 
 async fn compare_reads_at_every_step() {
+    crate::chat_start::at_each_start(compare_reads_at_every_step_at).await;
+}
+
+async fn compare_reads_at_every_step_at() {
     let m = module(vec![
         read_step("a1"),
         text_step("a2", "one"),
@@ -2101,7 +2110,7 @@ async fn the_served_history_version_is_the_stored_one_past_the_exposure_epoch() 
             Err(ServeError::HistoryChanged)
         ));
     }
-    let head = crate::store_entries::history_head_of(&*view, None)
+    let head = crate::store_entries::history_head_of(&*view, None, None)
         .await
         .unwrap();
     assert_eq!(head.history_version, 2);

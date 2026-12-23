@@ -17,6 +17,7 @@ that may have had a side effect.
 |---|---|
 | `broca-protocol`, `broca-wire` | Canonical types and client-facing JSON contracts. |
 | `broca-records`, `broca-session-store` | Shared record types; the session store: heads, logs, objects, and the older history kept behind a compaction view. |
+| `broca-neutral` | Turns messages of any harness into session store rows and back. |
 | `broca-session-loop` | The run loop: render, stream, dispatch tools, resume. |
 | `broca-core` | Admission, queued sends and steers, compaction, hooks, budgets, media, billing facts and leases. |
 | `broca-module` | Session actors, registry, handlers and subscribers. |

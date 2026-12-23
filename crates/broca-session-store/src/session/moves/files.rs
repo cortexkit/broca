@@ -138,7 +138,7 @@ impl Export {
         self.activate_with_features(staged, root, addr, deployment, state_root, KNOWN_FEATURES)
     }
 
-    pub(super) fn activate_with_features(
+    pub(in crate::session) fn activate_with_features(
         &self,
         staged: &Path,
         root: &Path,

@@ -185,6 +185,19 @@ impl StoreReadRequest {
         )
     }
 
+    /// Whether a session that was left still answers it: what became of a message sent to it or
+    /// of a run in it, and who may ask. Everything else is refused, the chat's messages too.
+    pub(crate) fn answers_when_left(&self) -> bool {
+        self.is_authorization()
+            || matches!(
+                self,
+                Self::SendStatus { .. }
+                    | Self::RunStatus(_)
+                    | Self::RunStatusReply(_)
+                    | Self::RunResult(_)
+            )
+    }
+
     /// Whether broca reads it for itself: it needs durable records like a caller's read, but
     /// no subscribe cursor comes with its answer, so it doesn't seed the subscriber projection.
     pub(crate) fn is_internal(&self) -> bool {
@@ -237,6 +250,8 @@ pub struct PageRequest {
     pub include_tools: bool,
     pub include_rich_ui: bool,
     pub include_reply_method: bool,
+    /// The reader knows pages of closed rows, which another module wrote (see `chat_parts`).
+    pub include_sealed: bool,
 }
 
 impl PageRequest {
@@ -251,6 +266,7 @@ impl PageRequest {
             include_tools: req.include_tools,
             include_rich_ui: req.include_rich_ui,
             include_reply_method: req.include_reply_method,
+            include_sealed: req.include_sealed,
         }
     }
 }
@@ -381,6 +397,9 @@ pub struct ReadContext<'a> {
     /// The root the session is stored in, which decides the storage policy broca assigns a
     /// session its starter sent none. `None` where the read serves no head.
     pub class: Option<broca_records::session_storage::StorageClass>,
+    /// What finds the chat's earlier parts. `None` where nothing can: the read then answers for
+    /// the session's own messages alone.
+    pub store: Option<&'a crate::store_open::StoreRuntime>,
 }
 
 impl ReadContext<'_> {
@@ -410,6 +429,7 @@ pub(crate) fn open_error(error: ServeError) -> crate::registry::OpenError {
     match error {
         ServeError::Open(reason, Some(class)) => OpenError::Classified { reason, class },
         ServeError::Open(reason, None) => OpenError::Open(reason),
+        ServeError::SessionLeft => OpenError::SessionLeft,
         other => OpenError::Open(format!("{other:?}")),
     }
 }
@@ -527,7 +547,7 @@ async fn execute_with_actor<B: SessionBackend>(
             .await
         }
         StoreReadRequest::Page(page) => StoreReadReply::Page(
-            crate::store_read::page(session, read_parts, page, ctx.stream_head).await,
+            crate::store_read::page(session, read_parts, ctx.store, page, ctx.stream_head).await,
         ),
         StoreReadRequest::Entries { from, limit } => StoreReadReply::Entries(
             crate::store_read::served_entries(session, *from, *limit)
@@ -565,6 +585,7 @@ async fn execute_with_actor<B: SessionBackend>(
         } => StoreReadReply::Compaction(
             crate::store_entries::serve_compaction_with_actor(
                 ctx.parts,
+                ctx.store,
                 Some(session),
                 key,
                 caller.as_deref(),
@@ -577,15 +598,21 @@ async fn execute_with_actor<B: SessionBackend>(
             .await,
         ),
         StoreReadRequest::HistoryHead { mid } => StoreReadReply::HistoryHead(
-            crate::store_entries::history_head_of(session, mid.as_deref()).await,
+            crate::store_entries::history_head_of(session, ctx.store, mid.as_deref()).await,
         ),
         StoreReadRequest::Media { sha256, generation } => StoreReadReply::Media(
-            stored_media(session, sha256, ctx.settled, from_store, generation).await,
+            stored_media(
+                session,
+                ctx.store,
+                sha256,
+                ctx.settled,
+                from_store,
+                generation,
+            )
+            .await,
         ),
         StoreReadRequest::TagLocation(tag) => StoreReadReply::TagLocation(
-            crate::store_output_refs::tag_location(session, ctx.parts, *tag)
-                .await
-                .map_err(output_refs_failed),
+            crate::store_output_refs::tag_location(session, ctx.parts, ctx.store, *tag).await,
         ),
         StoreReadRequest::OutputRefNamespace => StoreReadReply::OutputRefNamespace(
             session
@@ -595,14 +622,10 @@ async fn execute_with_actor<B: SessionBackend>(
                 .unwrap_or_else(|| broca_session_store::codec::hex(&session.head().incarnation.0)),
         ),
         StoreReadRequest::WritingView { ordinal } => StoreReadReply::WritingView(
-            crate::store_output_refs::writing_view(session, *ordinal)
-                .await
-                .map_err(output_refs_failed),
+            crate::store_output_refs::writing_view(session, ctx.store, *ordinal).await,
         ),
         StoreReadRequest::RunManifest(run_id) => StoreReadReply::RunManifest(
-            crate::store_output_refs::run_manifest(session, ctx.parts, &run_id.0)
-                .await
-                .map_err(output_refs_failed),
+            crate::store_output_refs::run_manifest(session, ctx.parts, ctx.store, &run_id.0).await,
         ),
         StoreReadRequest::PlanChange {
             generation,
@@ -643,8 +666,12 @@ async fn execute_with_actor<B: SessionBackend>(
 ///
 /// A scan of every record takes seconds in a long session, so what is cheap to ask goes first
 /// (see [`unscanned_medium`]). Only the scan can tell that the session names no such medium.
+///
+/// A medium the session doesn't name can be one that only an earlier part of the chat holds,
+/// which `store` finds (see `chat_parts`).
 async fn stored_media<B: SessionBackend>(
     session: &Session<B>,
+    store: Option<&crate::store_open::StoreRuntime>,
     sha256: &str,
     settled: Option<(&SettledRuns, &str)>,
     from_store: bool,
@@ -721,7 +748,7 @@ async fn stored_media<B: SessionBackend>(
                         crate::store_read::read_failed(&session.head().triple, None, error)
                     })? {
                         Some(medium) => medium,
-                        None => return Ok(None),
+                        None => return earlier_media(session, store, sha256).await,
                     }
                 }
             };
@@ -748,6 +775,26 @@ async fn stored_media<B: SessionBackend>(
     Ok(Some(StoredMedia {
         reference: medium.reference,
         bytes,
+    }))
+}
+
+/// The medium with digest `sha256` that a message of an earlier part of the chat holds.
+async fn earlier_media<B: SessionBackend>(
+    session: &Session<B>,
+    store: Option<&crate::store_open::StoreRuntime>,
+    sha256: &str,
+) -> Result<Option<StoredMedia>, ServeError> {
+    let earlier = crate::chat_parts::Earlier::of(session, store)
+        .map_err(|error| crate::store_read::read_failed(&session.head().triple, None, error))?;
+    let Some(earlier) = earlier else {
+        return Ok(None);
+    };
+    let found = crate::chat_parts::ask_parts!(earlier, rows => rows.medium(sha256).await)?;
+    Ok(found.map(|medium| StoredMedia {
+        reference: medium.reference,
+        bytes: medium
+            .bytes
+            .ok_or_else(|| "the message was stored without the attachment's bytes".into()),
     }))
 }
 
@@ -791,7 +838,7 @@ async fn medium_bytes<B: SessionBackend>(
 
 /// A read output references make of the session that failed: a backend failure and damaged
 /// facts read alike here, so no class is claimed.
-fn output_refs_failed(error: String) -> ServeError {
+pub(crate) fn output_refs_failed(error: String) -> ServeError {
     ServeError::Open(
         format!("the session's output reference facts can't be read: {error}"),
         None,

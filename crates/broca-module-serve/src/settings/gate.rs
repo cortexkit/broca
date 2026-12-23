@@ -326,8 +326,12 @@ where
                         asked = Some(rx);
                     }
                     Reply::Refused(error) => {
-                        tracing::error!(target: "config", code = %error.code, message = %error.message,
-                            "the daemon refused broca's settings declaration; broca stays unready");
+                        tracing::error!(
+                            target: "config",
+                            code = %error.code,
+                            error_message = %error.message,
+                            "the daemon refused broca's settings declaration; broca stays unready",
+                        );
                         waiting = Waiting::Failed(error.code);
                     }
                 }

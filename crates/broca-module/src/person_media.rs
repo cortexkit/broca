@@ -16,6 +16,11 @@ use broca_provider::{
 
 pub type StagedMedia = broca_protocol::request::StagedUpload;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static STAGING_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn model(request: &SubmissionRequest) -> String {
     format!(
         "{}/{}",
@@ -40,6 +45,8 @@ pub fn stage(
     if request.content.is_empty() {
         return Ok(Vec::new());
     }
+    #[cfg(test)]
+    STAGING_ATTEMPTS.with(|count| count.set(count.get() + 1));
     // A queued request already owns durable references; its upload may have expired.
     if broca_provider::person_media::references(&request.input).count() == request.content.len() {
         return Ok(Vec::new());

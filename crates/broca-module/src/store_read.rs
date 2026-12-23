@@ -24,6 +24,7 @@ use broca_session_store::fold::conversation::BlockKind;
 use broca_session_store::record::{Record, RunStart};
 use broca_session_store::session::{Session, SessionError, StoredEntry};
 
+mod earlier;
 mod model_fallback;
 pub(crate) mod parked_page;
 use parked_page::PageSource;
@@ -46,14 +47,6 @@ impl From<SessionError> for StoreReadError {
     fn from(error: SessionError) -> Self {
         StoreReadError::Session(error)
     }
-}
-
-/// How many messages reads serve of the session's transcript: the placed ones, and the
-/// assistant message whose tool calls are still running, at its reserved ordinal, but not the
-/// results of a batch that hasn't closed (see [`results_await_close`]).
-pub fn transcript_len<B: SessionBackend>(session: &Session<B>) -> u64 {
-    session.conversation.placed + u64::from(session.conversation.open_tool_turn().is_some())
-        - u64::from(results_await_close(session))
 }
 
 /// Whether the newest placed message holds the results of a tool batch that hasn't closed. The
@@ -87,7 +80,7 @@ pub fn results_await_close<B: SessionBackend>(session: &Session<B>) -> bool {
         })
 }
 
-/// Up to `limit` entries from ordinal `from` (counting from 1), as reads serve them: the
+/// Up to `limit` entries from message number `from`, as reads serve them: the
 /// results of a batch that hasn't closed held back, and the turn they answer served as still
 /// running (see [`results_await_close`]).
 pub async fn served_entries<B: SessionBackend>(
@@ -119,7 +112,7 @@ pub async fn served_compaction_entries_by_mid<B: SessionBackend>(
     session: &Session<B>,
     mids: &[String],
 ) -> Result<Vec<StoredEntry>, SessionError> {
-    let entries = session.compaction_entries_by_mid(mids).await?;
+    let entries = crate::chat_border::entries_by_id(session, mids).await?;
     Ok(held_back(session, entries))
 }
 
@@ -134,8 +127,10 @@ pub async fn served_compaction_entries_by_tag<B: SessionBackend>(
 ) -> Result<Vec<StoredEntry>, SessionError> {
     let mut ordinals = std::collections::BTreeSet::new();
     for tag in tags {
-        if let Some(entry) = session.compaction_tagged_entry(*tag).await? {
-            ordinals.insert(entry.ordinal.saturating_sub(1).max(1));
+        if let Some(entry) = crate::chat_border::entry_by_part_number(session, *tag).await? {
+            // Before the session's first message there is none: the read below then gives the first
+            // one, whose number differs, and leaves it out.
+            ordinals.insert(entry.ordinal - 1);
             ordinals.insert(entry.ordinal);
         }
     }
@@ -196,10 +191,12 @@ pub struct StorePage {
     /// The zero-based ordinals of the page's assistant messages that a served read shows cleaned
     /// (`crate::store_exposure::clean_entry`).
     pub clean_replies: std::collections::BTreeSet<u64>,
+    /// The page's messages as another module's rows are served, when they are such rows.
+    pub(crate) closed: Vec<crate::chat_parts::closed_rows::ClosedMessage>,
 }
 
-/// A `session.read` page: up to `limit` messages from `from_ordinal` (counting from 0), or the
-/// newest `limit` without one. Its dispatch facts, head cursor and lineage id are left to the
+/// A `session.read` page: up to `limit` messages from position `from_ordinal` (a message's number
+/// less one), or the newest `limit` without one. Its dispatch facts, head cursor and lineage id are left to the
 /// caller.
 pub async fn read_page<B: SessionBackend>(
     session: &Session<B>,
@@ -209,15 +206,23 @@ pub async fn read_page<B: SessionBackend>(
     read_page_with_facts(&PageSource::Folded(session), from_ordinal, limit).await
 }
 
-fn page_bounds(prompt_len: u64, from_ordinal: Option<u64>, limit: Option<u64>) -> (u64, u64) {
+/// The positions a page covers, the first and one past the last. A position is a message's number
+/// less one, in a session that continues a chat too.
+fn page_bounds(
+    served: crate::chat_border::Served,
+    from_ordinal: Option<u64>,
+    limit: Option<u64>,
+) -> (u64, u64) {
     let capped_limit = limit
         .unwrap_or(broca_core::SESSION_READ_DEFAULT_LIMIT)
         .clamp(1, broca_core::SESSION_READ_MAX_LIMIT);
     let start = match from_ordinal {
-        Some(from) => from.min(prompt_len),
-        None => prompt_len.saturating_sub(capped_limit),
+        Some(from) => from,
+        None => served.newest.saturating_sub(capped_limit),
     };
-    let end = start.saturating_add(capped_limit).min(prompt_len);
+    let from = crate::chat_border::page_start(start.saturating_add(1), served.first);
+    let start = (from - 1).min(served.newest);
+    let end = start.saturating_add(capped_limit).min(served.newest);
     (start, end)
 }
 
@@ -226,8 +231,8 @@ async fn read_page_with_facts<B: SessionBackend>(
     from_ordinal: Option<u64>,
     limit: Option<u64>,
 ) -> Result<StorePage, StoreReadError> {
-    let prompt_len = source.prompt_len();
-    let (start, end) = page_bounds(prompt_len, from_ordinal, limit);
+    let served_range = source.served();
+    let (start, end) = page_bounds(served_range, from_ordinal, limit);
     // One entry past the page, to tell whether the page's last message ends its run.
     let wanted = usize::try_from(end - start)
         .unwrap_or(usize::MAX)
@@ -246,11 +251,19 @@ async fn read_page_with_facts<B: SessionBackend>(
     let mut stamps = BTreeMap::new();
     let mut reply_methods = BTreeMap::new();
     let mut numbering = BTreeMap::new();
-    let clean_imports = source.clean_imports();
+    let clean_imports = source.cleans_imported_rows();
     let mut clean_replies = std::collections::BTreeSet::new();
     for (index, entry) in entries.iter().enumerate() {
         let next = entries.get(index + 1).or(after.as_ref());
-        messages.push(page_message(entry, next, latest)?);
+        let next_run = match next {
+            Some(next) => next
+                .state
+                .facts
+                .as_ref()
+                .and_then(|facts| facts.run_id.as_deref()),
+            None => source.next_run(),
+        };
+        messages.push(page_message(entry, next_run, latest)?);
         turns.push(crate::store_calls::TurnOf::of(entry));
         let mut served = display_facts(entry).served();
         served.notices.extend(
@@ -329,13 +342,19 @@ async fn read_page_with_facts<B: SessionBackend>(
                 .unwrap_or_default(),
         );
     }
-    let next_from_ordinal = (end < prompt_len).then_some(end);
+    let next_from_ordinal = (end < source.chat_newest()).then_some(end);
+    let closed = match source {
+        PageSource::Part { rows, .. } if rows.closed => {
+            crate::chat_parts::closed_rows::read(rows, &entries).await?
+        }
+        _ => Vec::new(),
+    };
     let page = SessionReadPage {
         messages,
         next_from_ordinal,
         head: None,
         lineage_state: source.lineage(),
-        prompt_len,
+        prompt_len: served_range.count(),
     };
     Ok(StorePage {
         page,
@@ -348,6 +367,7 @@ async fn read_page_with_facts<B: SessionBackend>(
         reply_methods,
         numbering,
         clean_replies,
+        closed,
     })
 }
 
@@ -364,7 +384,7 @@ async fn imported_notices<B: SessionBackend>(
             .facts
             .as_ref()
             .is_some_and(|facts| facts.run_id.is_some())
-        || entry.ordinal <= 1
+        || entry.ordinal <= source.served().first
     {
         return Ok(Vec::new());
     }
@@ -496,6 +516,7 @@ async fn serve_view_with_head<B: SessionBackend>(
     let answer = page(
         session,
         parts,
+        None,
         &crate::store_reads::PageRequest::of(req),
         stream_head,
     )
@@ -673,13 +694,19 @@ pub(crate) async fn stream_head<B: SessionBackend>(
 /// each opt-in adds, from the page's own entry and turn facts and the session's folds. The
 /// session's actor runs this over the session it holds, so all of it reads from memory or none of
 /// it is served there. What doesn't depend on the session (media mode, the byte cap) is the
-/// caller's.
+/// caller's. A page that starts before the session's first message is one of an earlier part of
+/// its chat, which `store` finds.
 pub(crate) async fn page<B: SessionBackend>(
     session: &Session<B>,
     parts: &dyn broca_session_loop::parts::Parts,
+    store: Option<&crate::store_open::StoreRuntime>,
     request: &crate::store_reads::PageRequest,
     stream_head: Option<Option<broca_core::Cursor>>,
 ) -> Result<crate::store_reads::PageAnswer, crate::serve::ServeError> {
+    if !session.earlier().is_empty() {
+        let page = earlier::page(session, parts, store, request, stream_head);
+        return Box::pin(page).await;
+    }
     Box::pin(page_from(
         &PageSource::Folded(session),
         parts,
@@ -687,6 +714,20 @@ pub(crate) async fn page<B: SessionBackend>(
         stream_head,
     ))
     .await
+}
+
+/// Refuses a read pinned to another history version than `served`.
+fn check_history_version(
+    request: &crate::store_reads::PageRequest,
+    served: u64,
+) -> Result<(), crate::serve::ServeError> {
+    if request
+        .history_version
+        .is_some_and(|requested| requested != served)
+    {
+        return Err(crate::serve::ServeError::HistoryChanged);
+    }
+    Ok(())
 }
 
 async fn page_from<B: SessionBackend>(
@@ -713,12 +754,7 @@ async fn page_from<B: SessionBackend>(
         head.history_version,
         source.clean_imports(),
     );
-    if request
-        .history_version
-        .is_some_and(|requested| requested != served_version)
-    {
-        return Err(ServeError::HistoryChanged);
-    }
+    check_history_version(request, served_version)?;
     let from_ordinal = match &request.after_mid {
         Some(mid) => match source.find_message(mid).await.map_err(read_failed)? {
             // The 1-based ordinal of the message named, which is the 0-based start after it.
@@ -738,6 +774,7 @@ async fn page_from<B: SessionBackend>(
         reply_methods,
         numbering,
         clean_replies,
+        closed,
     } = read_page_with_facts(source, from_ordinal, request.limit)
         .await
         .map_err(refused)?;
@@ -821,6 +858,12 @@ async fn page_from<B: SessionBackend>(
     crate::store_calls::attribute_tool_calls(source, &mut response, &turns)
         .await
         .map_err(read_failed)?;
+    if let PageSource::Part { rows, .. } = source {
+        if rows.closed {
+            crate::chat_parts::closed_rows::serve(rows, &mut response, closed, request)
+                .map_err(read_failed)?;
+        }
+    }
     Ok(crate::store_reads::PageAnswer {
         response,
         from_ordinal,
@@ -1110,11 +1153,11 @@ fn latest_tools_from(
     }))
 }
 
-/// One page message from its entry. `next` is the entry after it, if any; `latest` is the
-/// session's latest run.
+/// One page message from its entry. `next_run` is the run that placed the entry after it, if one
+/// did; `latest` is the session's latest run.
 fn page_message(
     entry: &StoredEntry,
-    next: Option<&StoredEntry>,
+    next_run: Option<&str>,
     latest: Option<(&str, bool)>,
 ) -> Result<SessionReadMessage, StoreReadError> {
     let facts = entry.state.facts.as_ref().ok_or(StoreReadError::NoFacts {
@@ -1132,7 +1175,6 @@ fn page_message(
     );
     let delivery = delivery(facts)?;
     let run = facts.run_id.as_deref().map(|run_id| {
-        let next_run = next.and_then(|next| next.state.facts.as_ref()?.run_id.as_deref());
         // A run's messages are contiguous, so its last one is the one the next message doesn't
         // share. It is final once the run has ended: every run before the latest one has, since
         // a run starts only after the one before it ends.
@@ -1173,7 +1215,7 @@ fn delivery(
         })?;
     Ok(Some(broca_protocol::tags::DeliveryAttribution {
         mode,
-        tool_call_id: facts.delivery_tool_call_id.clone(),
+        tool_call_id: facts.delivery_tool_call_id.as_deref().map(str::to_owned),
     }))
 }
 
@@ -1276,7 +1318,7 @@ fn lineage_state<B: SessionBackend>(session: &Session<B>) -> SessionReadLineageS
             .and_then(|error| serde_json::from_value(error).ok())
     };
     // A resumed run goes on before its next step clears the pause.
-    let paused = run.paused.filter(|_| !session.operations.run_going);
+    let paused = run.paused.filter(|_| !session.operations.run_goes_on());
     match (run.finished, paused) {
         (Some(reason), _) => SessionReadLineageState {
             last_run_id,

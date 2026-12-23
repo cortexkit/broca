@@ -594,7 +594,7 @@ mod tests {
         };
         let deployment = DeploymentKey::new(1, &[5; 32]);
         let mut writer =
-            Session::create(&backend, addr.clone(), triple.clone(), &deployment, false)
+            crate::chat_start::create(&backend, addr.clone(), triple.clone(), &deployment, false)
                 .await
                 .unwrap();
         assert!(writer.next_seq() > 0);

@@ -9,7 +9,7 @@ pub(super) const RATE_ROLES: [&str; 4] = [
 
 pub(super) type ModeCosts = BTreeMap<String, ModeCost>;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct ModeCost {
     input: f64,
     output: f64,

@@ -47,6 +47,8 @@ const SYSTEM_ONE_RELEASE_WAIT: Duration = Duration::from_secs(5);
 const LEASE_SWEEP_DELAY: Duration = Duration::from_secs(300);
 
 fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    // Before any thread starts and any large buffer is freed. See the function for why.
+    broca_memory_relief::map_large_buffers();
     // Doctor owns stdout and must run before TLS, diagnostics, launch handoff, argument parsing,
     // logging, settings or any store can initialize. In particular, a discovery check cannot take
     // the state-root lock or create a log segment merely by inspecting a stopped installation.
@@ -200,7 +202,11 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // back to the environment copy: that would hide the broken handoff, and in a process that
     // inherited the variable from a module it would let that process act as broca.
     if let Err(error) = &launch_nonce {
-        tracing::error!(target: "lifecycle", "refusing to start: launch nonce: {error}");
+        tracing::error!(
+            target: "lifecycle",
+            error = %error,
+            "refusing to start: launch nonce unavailable",
+        );
         return Err(ServeIoError(format!("launch nonce: {error}")).into());
     }
     // A channel the daemon handed over that can't be used stops the start, as a broken nonce
@@ -208,7 +214,11 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let registration_channel = match registration_channel {
         Ok(channel) => channel,
         Err(error) => {
-            tracing::error!(target: "lifecycle", "refusing to start: {error}");
+            tracing::error!(
+                target: "lifecycle",
+                error = %error,
+                "refusing to start",
+            );
             return Err(ServeIoError(error).into());
         }
     };
@@ -366,7 +376,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         Err(error) => {
             tracing::warn!(
                 target: "scope",
-                "server.describe failed, reading scopes/v1 from HELLO_ACK instead: {error}"
+                error = %error,
+                "server.describe failed, reading scopes/v1 from HELLO_ACK instead",
             );
             None
         }
@@ -392,8 +403,9 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         tracing::error!(
             target: "engram",
             path = %state_root.join("engram-catalog.json").display(),
-            "could not publish the backup catalog; continuing to serve: {error}"
-        );
+            error = %error,
+            "could not publish the backup catalog; continuing to serve",
+        )
     }
     let lease_store = Arc::new(broca_core::session_leases(&state_root));
     // The session classes whose new sessions start in the backed-up root.
@@ -453,8 +465,15 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     if let Some(error) = catalog_cache.lkg_load_error() {
         tracing::warn!(
             target: "catalog",
-            "catalog LKG could not be loaded; admission will refuse until a poll succeeds: {error}"
-        );
+            error = %error,
+            "catalog LKG could not be loaded; admission will refuse until a poll succeeds",
+        )
+    }
+    if catalog_cache.snapshot().is_ok() || catalog_cache.lkg_load_error().is_some() {
+        // Reading the saved copy freed several times what its index holds. The first run of the
+        // relief hook, below, gives those pages back. A start without a copy leaves that turn to
+        // the first poll.
+        broca_memory_relief::note_freed();
     }
     broca_catalog::install_global_catalog_cache(Arc::clone(&catalog_cache));
     let catalog_conn = Arc::new(
@@ -473,8 +492,13 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // a last-known-good copy is loaded, otherwise after the first successful refresh.
     let catalog_poller = provider_overrides.report_unserved(
         &catalog_cache,
-        CatalogPoller::new(catalog_conn, catalog_identity, Arc::clone(&catalog_cache)),
-        |notice| tracing::warn!(target: "catalog", "{notice}"),
+        CatalogPoller::new(
+            catalog_conn,
+            catalog_identity,
+            Arc::clone(&catalog_cache),
+            Some(catalog_trust.clone()),
+        ),
+        broca_module_serve::provider_overrides::warn_unserved_provider_override,
     );
     let _catalog_poll = spawn_catalog_poll(Arc::new(catalog_poller));
     startup.finished("catalog_snapshot_and_consumer");
@@ -631,8 +655,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
                 if !warned {
                     tracing::warn!(
                         target: "credentials",
-                        "credentials module '{readiness_module}' is not catalog-live; \
-                         serving with degraded health until it registers"
+                        module = %readiness_module,
+                        "credentials module is not catalog-live; serving with degraded health until it registers",
                     );
                     warned = true;
                 }
@@ -726,10 +750,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         // this line plus the durable resolved_credential_id on every export fact answers it.
         tracing::info!(
             target: "credentials",
-            "auth source = vault (every credential is read by grant as {}; credentials resolved from listed rows)",
-            client
-                .scoped_principal()
-                .unwrap_or_else(|| "nobody (no supervised consumer identity)".to_string())
+            principal = %client.scoped_principal().unwrap_or_else(|| "nobody (no supervised consumer identity)".to_string()),
+            "auth source = vault (every credential is read by grant; credentials resolved from listed rows)",
         );
         broca_module_serve::account_routing::publish_unmapped(listing_cache.unmapped());
         executor_impl = executor_impl.with_vault(executor::VaultAuth {
@@ -792,13 +814,15 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             }),
         run_events: Some(store_run_events.clone()),
         send_states: Some(store_run_events.clone()),
+        part_folders: broca_module_serve::part_folders::part_folders(),
     };
     if let Err(error) = store_slot.open_without_key(&store_setup).await {
         // Plain sessions stay unserved until the key loads, which opens the runtime again.
         tracing::warn!(
             target: "session_storage",
-            "the new storage could not be opened without its deployment key: {error}"
-        );
+            error = %error,
+            "the new storage could not be opened without its deployment key",
+        )
     }
     startup.finished("open_session_store_without_key");
     let store_move_leases: Arc<dyn broca_core::LeaseStore> = lease_store.clone();
@@ -1159,23 +1183,19 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         })
     };
     // Return freed heap pages to the system after a peak. The hook wakes once per
-    // `MIN_INTERVAL` and does nothing unless a run finished or a session closed since its
-    // last release, so an idle daemon pays one timer wake a minute.
+    // `MIN_INTERVAL` and does nothing unless a run finished, a session closed or the model list
+    // was read since the last release, so an idle daemon pays one timer wake a minute.
     let _memory_relief = {
         let stopping = registry.stopping_signal();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(broca_memory_relief::MIN_INTERVAL);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
+                broca_module_serve::memory_relief::release_if_due().await;
+                // Counted from the end of this release. On a fixed schedule the next one could
+                // come a moment before the interval has passed and wait a whole further one.
                 tokio::select! {
                     biased;
                     _ = stopping.cancelled() => return,
-                    _ = tick.tick() => {}
-                }
-                let released =
-                    tokio::task::spawn_blocking(broca_memory_relief::release_if_due).await;
-                if let Ok(Some(released)) = released {
-                    tracing::info!(target: "lifecycle", "returned freed heap pages: {released:?}");
+                    _ = tokio::time::sleep(broca_memory_relief::MIN_INTERVAL) => {}
                 }
             }
         })
@@ -1210,10 +1230,16 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
                     kept = swept.kept, removed = swept.removed, skipped = swept.skipped,
                     "removed the lease files of sessions that are gone"),
                 Ok(Ok(None)) => {}
-                Ok(Err(error)) => tracing::warn!(target: "lifecycle",
-                    "the lease file sweep stopped and runs again at the next start: {error}"),
-                Err(error) => tracing::warn!(target: "lifecycle",
-                    "the lease file sweep ended without an answer: {error}"),
+                Ok(Err(error)) => tracing::warn!(
+                    target: "lifecycle",
+                    error = %error,
+                    "the lease file sweep stopped and runs again at the next start",
+                ),
+                Err(error) => tracing::warn!(
+                    target: "lifecycle",
+                    error = %error,
+                    "the lease file sweep ended without an answer",
+                ),
             }
         })
     };
@@ -1264,20 +1290,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             //
             // The ambiguity ran in the reassuring direction, which is why it had to go: a
             // decorative handler and a working one were indistinguishable from outside forever.
-            if sealed {
-                tracing::warn!(
-                    target: "lifecycle",
-                    "shutdown seal complete; {} session(s) were in flight; {}",
-                    in_flight_at_signal,
-                    report
-                );
-            } else {
-                tracing::warn!(
-                    target: "lifecycle",
-                    "shutdown incomplete; unsealed WALs require replay; {}",
-                    report
-                );
-            }
+            log_signal_shutdown(sealed, in_flight_at_signal, &report);
             // Stop the sweep supervisor so it cannot start another deletion. Interrupted
             // blocking deletions are recoverable from their durable tombstones on next boot;
             // joining this supervisor is not a blocking-pool drain.
@@ -1295,9 +1308,9 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         // arm above instead. Both call the same stop_and_seal, so which arm fires changes only the
         // log line. Errors seal too: transport death leaves runs executing just as GOODBYE does.
         result = &mut serving => {
-            // WHY serve returned goes on both lines, appended after the fixed prefix that
-            // placement greps match: `goodbye` is a planned stop the daemon announced on channel
-            // 0, `eof` and `reset` are the connection ending without one, `error` is a fault.
+            // WHY serve returned is a `cause` field on both records, beside the fixed
+            // sentences operators match on: `goodbye` is a planned stop the daemon announced
+            // on channel 0, `eof` and `reset` are the connection ending without one, `error` is a fault.
             let cause = ServeEnd::cause_of(&result);
             let in_flight_at_goodbye = registry.slot_counts().runs_in_flight;
             // Wait for final actor log syncs and lease release before dropping the runtime.
@@ -1307,7 +1320,6 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             if let Some(sweep) = retention_sweep {
                 let _ = sweep.await;
             }
-            if sealed {
                 // STAYS AT WARN, and it looks exactly like the boot statements demoted to info
                 // in this same commit: true on every clean shutdown, naming no fault. The
                 // difference is that ITS ABSENCE IS A FINDING. subc greps this line at every
@@ -1316,21 +1328,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
                 // At info, an operator filtering to `warn` sees silence, and silence would then
                 // mean either "no seal" or "you filtered it" -- exactly the ambiguity this line
                 // exists to remove. Do not demote it while that grep is part of the placement.
-                tracing::warn!(
-                    target: "lifecycle",
-                    "shutdown seal complete on serve return (cause: {}); {} session(s) were in flight; {}",
-                    cause,
-                    in_flight_at_goodbye,
-                    report
-                );
-            } else {
-                tracing::warn!(
-                    target: "lifecycle",
-                    "shutdown incomplete on serve return (cause: {}); unsealed WALs require replay; {}",
-                    cause,
-                    report
-                );
-            }
+            log_serve_return_shutdown(sealed, cause, in_flight_at_goodbye, &report);
             let end = result?;
             // A registration channel can't be dialled again, so a broca that loses it must be
             // started anew, and the daemon's supervisor treats a clean exit it didn't ask for as a
@@ -1455,6 +1453,51 @@ mod retention_sweep_tests {
     }
 }
 
+fn log_signal_shutdown(
+    sealed: bool,
+    runs_in_flight: usize,
+    report: &broca_module::registry::ShutdownReport,
+) {
+    if sealed {
+        tracing::warn!(
+            target: "lifecycle",
+            runs_in_flight,
+            report = %report,
+            "shutdown seal complete"
+        );
+    } else {
+        tracing::warn!(
+            target: "lifecycle",
+            report = %report,
+            "shutdown incomplete; unsealed WALs require replay"
+        );
+    }
+}
+
+fn log_serve_return_shutdown(
+    sealed: bool,
+    cause: &'static str,
+    runs_in_flight: usize,
+    report: &broca_module::registry::ShutdownReport,
+) {
+    if sealed {
+        tracing::warn!(
+            target: "lifecycle",
+            cause,
+            runs_in_flight,
+            report = %report,
+            "shutdown seal complete on serve return"
+        );
+    } else {
+        tracing::warn!(
+            target: "lifecycle",
+            cause,
+            report = %report,
+            "shutdown incomplete on serve return; unsealed WALs require replay"
+        );
+    }
+}
+
 /// ONE BROCA PER STATE ROOT, decided before anything touches the root: the settings gate's copy
 /// of the old settings file, the state-format decision, the stall log, store opens and every
 /// boot recovery step (fence-index rebuild, cut reconcile, crash-orphan seal, System One release)
@@ -1467,7 +1510,12 @@ fn lock_state_root(state_root: &std::path::Path) -> Result<(), ServeIoError> {
             Ok(())
         }
         Err(error) => {
-            tracing::error!(target: "lifecycle", root = %state_root.display(), "{error}");
+            tracing::error!(
+                target: "lifecycle",
+                root = %state_root.display(),
+                error = %error,
+                "could not lock state root",
+            );
             Err(ServeIoError(error.to_string()))
         }
     }
@@ -1519,7 +1567,11 @@ fn move_settings_file(old: Option<&std::path::Path>) -> Result<std::path::PathBu
         },
     };
     for note in &notes {
-        tracing::warn!(target: "config", "broca.jsonc rewritten: {note}");
+        tracing::warn!(
+            target: "config",
+            note = %note,
+            "broca.jsonc rewritten",
+        )
     }
     if let Some(saved) = saved {
         tracing::warn!(target: "config", saved = %saved.display(), "broca.jsonc's previous bytes are saved");

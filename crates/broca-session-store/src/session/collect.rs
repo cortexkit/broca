@@ -2,8 +2,9 @@
 //! ([`GRACE_MS`]).
 //!
 //! A committed change records in the head what it stopped naming (`head::PendingDeletion`): the
-//! log it replaced, the directory pages it rewrote, and the lists of index pages and segments
-//! it retired. Nothing the head names is ever among them. They're deleted only once they have
+//! log it replaced, the directory pages it rewrote, the lists of index pages and segments it
+//! retired, and in an archive the id maps that a later import replaced. Nothing the head names is
+//! ever among them. They're deleted only once they have
 //! gone unnamed for the grace period, so until then a reader that loaded an older head can finish,
 //! and a backup's walk that began before the change still finds every file of the head version it
 //! may restore (see `restore`).
