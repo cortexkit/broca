@@ -32,7 +32,8 @@ pub mod catalog_refresh;
     dead_code,
     reason = "the serving process opens the trust reader before it uses decisions for admission"
 )]
-mod catalog_trust;
+#[doc(hidden)]
+pub mod catalog_trust;
 #[doc(hidden)]
 pub use catalog_trust::CatalogTrustReader;
 #[cfg(test)]

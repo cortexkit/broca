@@ -1,0 +1,102 @@
+use super::*;
+
+use fusiform_protocol::{CatalogTrustFormat, CatalogTrustState};
+
+const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn record(state: CatalogTrustState, id: &str, since_ms: i64) -> CatalogTrust {
+    CatalogTrust {
+        format: CatalogTrustFormat::V1,
+        state,
+        id: id.into(),
+        since_ms,
+        key_list_seq: 0,
+        reason: String::new(),
+    }
+}
+
+fn trust(name: &str, record: CatalogTrust) -> TestTrust {
+    let root = broca_test_support::scratch_root().join(name);
+    broca_owner_only::create_dir(&root).unwrap();
+    TestTrust::open(&root, record)
+}
+
+/// The code and cause of the refusal, or `None` for a yes.
+async fn asked(trust: &TestTrust, list: Option<&str>) -> Option<(String, Option<String>)> {
+    let check = trust.reader.request_check(FrozenListId::known(list));
+    let error = check.check().await.err()?;
+    assert_eq!(error.class, ErrorClass::Transient);
+    assert_eq!((error.retry_after_secs, error.resets_at_ms), (None, None));
+    if error.cause.is_some() {
+        assert!(!error.message.contains("withdrawn"), "{}", error.message);
+    }
+    Some((error.provider_code.unwrap(), error.cause))
+}
+
+fn blocked(cause: Option<&str>) -> Option<(String, Option<String>)> {
+    Some(("catalog_withdrawn".into(), cause.map(str::to_owned)))
+}
+
+#[tokio::test]
+async fn a_request_is_judged_by_the_list_its_run_froze() {
+    let trust = trust("request-check", record(CatalogTrustState::Verified, A, 0));
+    assert_eq!(asked(&trust, Some(A)).await, None);
+    assert_eq!(asked(&trust, None).await, None);
+    let replaced = blocked(Some("model_list_replaced"));
+    assert_eq!(asked(&trust, Some(B)).await, replaced);
+
+    trust.answer(Some(record(CatalogTrustState::Verified, B, 5)));
+    assert_eq!(asked(&trust, Some(A)).await, None, "still permitted");
+    trust.expire_permission();
+    assert_eq!(asked(&trust, Some(A)).await, replaced);
+    assert_eq!(asked(&trust, None).await, replaced);
+    assert_eq!(asked(&trust, Some(B)).await, None);
+
+    trust.answer(Some(record(CatalogTrustState::FirstReleasePending, B, 6)));
+    trust.expire_permission();
+    assert_eq!(asked(&trust, Some(B)).await, replaced);
+    assert_eq!(asked(&trust, None).await, Some(("transient".into(), None)));
+
+    trust.answer_legacy();
+    trust.expire_permission();
+    assert_eq!(asked(&trust, Some(B)).await, replaced);
+    assert_eq!(asked(&trust, None).await, None);
+
+    trust.answer(None);
+    trust.expire_permission();
+    let unreadable = blocked(Some("trust_record_unreadable"));
+    assert_eq!(asked(&trust, Some(B)).await, unreadable);
+    assert_eq!(asked(&trust, None).await, unreadable);
+
+    trust.answer(Some(record(CatalogTrustState::Withdrawn, B, 7)));
+    trust.expire_permission();
+    assert_eq!(asked(&trust, Some(B)).await, blocked(None));
+    assert_eq!(asked(&trust, None).await, blocked(None));
+}
+
+/// Catalog refusing a page as withdrawn ends a permission that had not expired yet.
+#[tokio::test]
+async fn a_newer_withdrawal_ends_a_permission_at_once() {
+    let trust = trust(
+        "request-overtaken",
+        record(CatalogTrustState::Verified, A, 0),
+    );
+    assert_eq!(asked(&trust, Some(A)).await, None);
+    trust.reader.note_withdrawal();
+    assert_eq!(asked(&trust, Some(A)).await, blocked(None));
+}
+
+#[tokio::test]
+async fn a_request_before_the_settings_are_frozen_is_refused() {
+    let trust = trust(
+        "request-unfrozen",
+        record(CatalogTrustState::Verified, A, 0),
+    );
+    let list = FrozenListId::default();
+    let check = trust.reader.request_check(list.clone());
+    let error = check.check().await.unwrap_err();
+    assert_eq!(error.cause.as_deref(), Some("trust_record_unreadable"));
+    list.fill(Some(A));
+    check.check().await.unwrap();
+}

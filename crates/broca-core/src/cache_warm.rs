@@ -280,7 +280,8 @@ pub enum WarmFailure {
         frozen: Option<String>,
         served: Option<String>,
     },
-    /// The warm was sent and the provider refused it.
+    /// The provider refused the warm, or it couldn't be sent: the connection, its attempt
+    /// reservation or the caller's check before the send failed.
     Provider(Box<ProviderError>),
 }
 

@@ -122,6 +122,8 @@ mod account_identity;
 mod attempt_observation;
 #[path = "transport_websocket.rs"]
 mod responses_websocket;
+mod send_check;
+mod uncompressed_resend;
 use account_identity::{
     account_changed_error, changed_vault_account, refreshed_account_changed_error,
 };
@@ -217,14 +219,16 @@ mod request_gzip_tests;
 /// client that decodes also adds an `accept-encoding` header to every request it sends.
 /// Anthropic's first-party API gets Claude Code's `accept-encoding` and a client that decodes
 /// what comes back; every other host gets a client without decoding, so its requests go out
-/// exactly as they did before decoding existed. Journaled model requests use separate pools
-/// that never retry, so those pools never send a request a second time on their own. No pool
-/// follows a redirect (see `provider_client_builder`).
+/// exactly as they did before decoding existed. Journaled model requests use pools of their own.
+/// No pool sends a request a second time on its own or follows a redirect (see
+/// `provider_client_builder`).
 #[derive(Clone, Debug)]
 pub struct ProviderHttpClient {
     // A run-local clone also sends prompt-cache warm requests reconstructed from a saved
     // render config; those requests do not pass through the ordinary attempt loop.
     warm_quota_observer: Option<Arc<dyn crate::quota::QuotaObserver>>,
+    /// Set on a run-local clone; see `with_send_check`.
+    send_check: send_check::SendCheck,
     /// Every host except `api.anthropic.com`. No response decoding and no `accept-encoding`.
     identity: reqwest::Client,
     /// `api.anthropic.com` only. Decodes gzip, deflate, brotli and zstd responses as they stream.
@@ -277,6 +281,7 @@ impl ProviderHttpClient {
         Self {
             identity: build_http_pool(builder(), false),
             warm_quota_observer: None,
+            send_check: Default::default(),
             decoding: build_http_pool(builder(), true),
             journaled: Arc::new(JournaledHttpClients {
                 clients: OnceLock::new(),
@@ -305,19 +310,12 @@ impl ProviderHttpClient {
         if !journaled {
             return self.for_host(anthropic_api_host);
         }
-        // Sends without an attempt journal never initialize the no-retry pools, even when using
-        // the HTTP/1.1 fallback client after a transient transport failure. Every pool already refuses
-        // redirects (see `provider_client_builder`).
+        // Sends without an attempt journal never initialize these pools, even when using the
+        // HTTP/1.1 fallback client after a transient transport failure.
         let (identity, decoding) = self.journaled.clients.get_or_init(|| {
             (
-                build_http_pool(
-                    (self.journaled.builder)().retry(reqwest::retry::never()),
-                    false,
-                ),
-                build_http_pool(
-                    (self.journaled.builder)().retry(reqwest::retry::never()),
-                    true,
-                ),
+                build_http_pool((self.journaled.builder)(), false),
+                build_http_pool((self.journaled.builder)(), true),
             )
         });
         if anthropic_api_host {
@@ -327,9 +325,11 @@ impl ProviderHttpClient {
         }
     }
 
-    /// The one-attempt HTTP/1.1 pool-escape client, with this client's request-gzip policy.
+    /// The one-attempt HTTP/1.1 pool-escape client, with this client's request-gzip policy and
+    /// send check.
     fn http1_escape(&self) -> Self {
-        let escaped = Self::build(|| provider_client_builder().http1_only(), self.request_gzip);
+        let mut escaped = Self::build(|| provider_client_builder().http1_only(), self.request_gzip);
+        escaped.send_check = self.send_check.clone();
         escaped.with_test_hooks_from(self)
     }
 
@@ -376,6 +376,7 @@ impl From<reqwest::Client> for ProviderHttpClient {
         Self {
             identity: client.clone(),
             warm_quota_observer: None,
+            send_check: Default::default(),
             decoding: client,
             journaled: Arc::new(JournaledHttpClients {
                 clients: OnceLock::new(),
@@ -596,6 +597,8 @@ struct AttemptTrace {
     model_request_may_be_written: bool,
     /// The caller's check held this attempt back, so it was never sent and isn't recorded.
     withheld: bool,
+    /// The compressed send the provider refused, when only its uncompressed resend was withheld.
+    refused_send: Option<Box<AttemptTrace>>,
     defer_failure_warning: bool,
     chunk_warning: Option<ChunkWarning>,
     served_account_ref: Option<String>,
@@ -793,20 +796,22 @@ pub fn build_provider_http_client() -> ProviderHttpClient {
 }
 
 /// The provider client for bounded operator probes. Redirects and automatic HTTP retries
-/// would spend uncounted requests, so each explicit send must be a single attempt.
+/// would spend uncounted requests, so each explicit send must be a single attempt, which every
+/// provider client's connection settings guarantee.
 pub fn build_single_attempt_http_client() -> ProviderHttpClient {
-    ProviderHttpClient::build(
-        || provider_client_builder().retry(reqwest::retry::never()),
-        request_gzip::RequestGzipPolicy::from_env(),
-    )
+    build_provider_http_client()
 }
 
 /// The connection settings both of a provider client's reqwest clients share.
 ///
 /// No provider connection follows a redirect: reqwest removes `Authorization` and cookies
 /// on a host change, but a header such as `x-api-key` could reach an unapproved host.
+///
+/// Reqwest's own retries are off too: a request is checked and recorded once, right before it
+/// is handed to the client, and a retry inside the client would be neither.
 fn provider_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        .retry(reqwest::retry::never())
         .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
 }
@@ -1714,16 +1719,17 @@ async fn send_warm_legacy(
     let exchange = async {
         let mut gzip = encode_request_gzip(client, anthropic_api_host, &identity).await;
         let (sent_at_ms, status, header_map, body) = loop {
-            let sent_at_ms = now_millis();
             #[cfg(feature = "test-harness")]
             if let Some(body) = &client.warm_reply {
                 break (
-                    sent_at_ms,
+                    now_millis(),
                     reqwest::StatusCode::OK,
                     reqwest::header::HeaderMap::new(),
                     body.to_vec(),
                 );
             }
+            client.ask_warm_check().await?;
+            let sent_at_ms = now_millis();
             let response = attempt_request_builder(
                 client,
                 &request.url,
@@ -1873,6 +1879,7 @@ async fn send_warm_journaled(
         let (sent_at_ms, status, header_map, body) = loop {
             send_index += 1;
             envelope = AttemptEnvelope::default();
+            client.ask_warm_check().await?;
             if let Some(hook) = &hook {
                 id = Some(
                     tokio::time::timeout(
@@ -1907,6 +1914,12 @@ async fn send_warm_journaled(
                     .map_err(|error| broca_core::WarmFailure::Provider(Box::new(error)))?,
                 );
             }
+            // Should the check say no, or the warm end while it is asked, the reservation is
+            // closed as never sent. Nothing may be awaited between a yes and the send below.
+            envelope.sent = AttemptSent::No;
+            envelope.outcome = Outcome::Cancelled;
+            client.ask_warm_check().await?;
+            envelope.outcome = Outcome::default();
             let sent_at_ms = now_millis();
             envelope.sent_at_ms = Some(sent_at_ms);
             envelope.sent = AttemptSent::Yes;
@@ -2034,10 +2047,10 @@ async fn send_warm_journaled(
     let result = match tokio::time::timeout(WARM_TIMEOUT, exchange).await {
         Ok(result) => result,
         Err(_) => {
-            envelope.outcome = if envelope.http_status.is_some() {
-                Outcome::IdleTimeout
-            } else {
-                Outcome::HeaderTimeout
+            envelope.outcome = match (envelope.sent, envelope.http_status) {
+                (AttemptSent::No, _) => Outcome::Cancelled,
+                (_, Some(_)) => Outcome::IdleTimeout,
+                (_, None) => Outcome::HeaderTimeout,
             };
             Err(failed("warm timed out waiting for its answer".into()))
         }
@@ -3025,9 +3038,17 @@ where
         };
         let stop = match stop {
             AttemptStop::Ended(result) if trace.withheld => {
-                step_seal.end_attempt();
-                let failure = result.expect_err("a withheld attempt fails");
-                return Err((failure.error, attempt_index.saturating_sub(1) as u32));
+                let error = result.expect_err("a withheld attempt fails").error;
+                return Err(trace
+                    .end_withheld(
+                        error,
+                        &request,
+                        request_digest,
+                        attempt_index,
+                        &step_seal,
+                        tx,
+                    )
+                    .await);
             }
             stop => stop,
         };
@@ -3767,6 +3788,7 @@ async fn drive_http_attempt(
     let unsent_trace = gzip.is_some().then(|| trace.clone());
     let limits = (header_timeout, normalizer.content_deadline());
     trace.ask_before_attempt(request).await?;
+    trace.ask_send_check(client).await?;
     let (mut resp, mut deadlines) =
         send_attempt(client, request, anthropic_api_host, gzip, limits, trace).await?;
     // A 400 from Anthropic to a compressed request has its body read to tell a JSON parse
@@ -3794,51 +3816,16 @@ async fn drive_http_attempt(
             // still counts toward the step's waiting allowance like any attempt time. A
             // network error on the compressed send never gets here: it fails the attempt.
             client.request_gzip.latch(status, rejection);
+            trace.note_response(&resp);
             drop(resp);
             drop(deadlines);
-            content_gaps::log_sse_attempt(trace, true);
-            if trace.attempt_hook.is_some() {
-                trace.http_status = Some(status);
-                let digest = RequestDigest::of(&request.body);
-                trace.cache_evidence = trace
-                    .cache_work
-                    .finish(
-                        request,
-                        &digest.sha256,
-                        trace.sent_at_ms,
-                        trace.served_account_ref.clone(),
-                    )
-                    .await;
-                trace
-                    .settle_send(
-                        &digest,
-                        AttemptOutcome::HttpError,
-                        Some(BillingAttemptOutcome::CompressionRefused),
-                    )
-                    .await
-                    .map_err(|error| {
-                        AttemptFailure::transport_without_reissue(
-                            error,
-                            AttemptOutcome::ProviderError,
-                        )
-                    })?;
-            }
-            *trace = unsent_trace;
-            trace.model_request_may_be_written = true; // The rejected gzip send already reached the provider.
-            trace.cache_work.prepare(request);
-            trace.send_index = 2;
             (resp, deadlines) =
-                send_attempt(client, request, anthropic_api_host, None, limits, trace).await?;
+                uncompressed_resend::send(client, request, limits, trace, unsent_trace).await?;
         }
     }
 
     let status = resp.status();
-    trace.http_status = Some(status.as_u16());
-    trace.account_observation.ratelimit_headers = ratelimit_unified_headers(resp.headers());
-    trace.content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+    trace.note_response(&resp);
     if !status.is_success() {
         let code = status.as_u16();
         let retry_after_secs = if codex_retry::applies(request.family) {
@@ -4003,6 +3990,9 @@ async fn send_attempt(
     });
     if trace.attempt_hook.is_some() {
         trace.reserve_send(request, body.len(), compressed).await?;
+        // The reservation can outlast what the first check allowed. Nothing may be awaited
+        // between this check and handing the request to the client below.
+        trace.ask_send_check(client).await?;
     }
     // A deterministic connect refusal still reserves an attempt, but never stamps a send.
     #[cfg(test)]

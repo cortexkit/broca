@@ -10,7 +10,7 @@ use broca_module::LineageRegistry;
 use fusiform_protocol::{CatalogTrustState, CatalogUse};
 use tokio::sync::watch;
 
-const SAVE_BUDGET: Duration = Duration::from_secs(3);
+pub(super) const SAVE_BUDGET: Duration = Duration::from_secs(3);
 
 #[async_trait::async_trait]
 trait Observe: Send + Sync {
@@ -24,10 +24,10 @@ impl Observe for CatalogTrustSource {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 struct TestSource<F>(F);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 #[async_trait::async_trait]
 impl<F: Fn() -> TrustObservation + Send + Sync> Observe for TestSource<F> {
     async fn observe(&self, _: Instant) -> TrustObservation {
@@ -231,13 +231,23 @@ impl CatalogTrustReader {
         state_root: &Path,
         observe: impl Fn() -> TrustObservation + Send + Sync + 'static,
     ) -> Arc<Self> {
+        Self::with_test_clock(state_root, Instant::now, observe)
+    }
+
+    /// [`Self::with_test_source`], reading the time from `now`.
+    #[cfg(any(test, feature = "test-clock"))]
+    pub(super) fn with_test_clock(
+        state_root: &Path,
+        now: impl Fn() -> Instant + Send + Sync + 'static,
+        observe: impl Fn() -> TrustObservation + Send + Sync + 'static,
+    ) -> Arc<Self> {
         let disk = DiskStore::new(state_root.to_owned());
-        Self::already_marked(disk, Instant::now, TestSource(observe))
+        Self::already_marked(disk, now, TestSource(observe))
     }
 
     /// A reader whose process-open marker is on disk before it starts, for tests that are not
     /// about writing the marker.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-clock"))]
     fn already_marked(
         disk: DiskStore,
         now: impl Fn() -> Instant + Send + Sync + 'static,
@@ -437,10 +447,18 @@ impl CatalogTrustReader {
     /// Share a source read, then wait for a withdrawal or its replacement to become durable.
     /// Timing out can refuse but can never confer a permission from an expired observation.
     pub(crate) async fn check(self: &Arc<Self>) -> TrustCheck {
+        self.check_by(self.now() + SAVE_BUDGET).await
+    }
+
+    pub(super) fn now(&self) -> Instant {
+        (self.now)()
+    }
+
+    /// [`Self::check`], waiting no longer than `deadline`.
+    pub(super) async fn check_by(self: &Arc<Self>, deadline: Instant) -> TrustCheck {
         let mut changes = self.changed.subscribe();
         let mut saves = self.writer.completions();
-        let started_at = (self.now)();
-        let deadline = started_at + SAVE_BUDGET;
+        let started_at = self.now();
         // No observation has generation 0, so this result never counts as current.
         let refused = TrustCheck {
             decision: TrustDecision::Unreadable,

@@ -11,6 +11,9 @@ use broca_session_store::record::{Record, RunStart};
 use broca_session_store::session::Session;
 use serde_json::json;
 
+#[cfg(feature = "test-clock")]
+mod requests;
+
 const A: &str = "b5c5d3e41310b47d2bf2e7e3663c8c4f";
 const B: &str = "c6d6e4f52421c58e3c03f8f4774d9d50";
 const V16: &str = broca_records::floor::CATALOG_TRUST_FEATURE;
@@ -90,9 +93,16 @@ struct Rig {
 
 impl Rig {
     async fn start(label: &str) -> Self {
+        Self::start_with(label, resume_http_fixture().await, |executor| executor).await
+    }
+
+    async fn start_with(
+        label: &str,
+        server: ResumeHttpFixture,
+        configure: impl FnOnce(LiveLoopExecutor) -> LiveLoopExecutor,
+    ) -> Self {
         let root = fresh_vault_root(label);
         let vault = CapturingVaultDaemon::start(&root).await;
-        let server = resume_http_fixture().await;
         let routing = Arc::new(RefreshingRouting::default());
         let executor = executor_with_vault_addressing(
             &root,
@@ -112,7 +122,7 @@ impl Rig {
             vault,
             server,
             routing,
-            executor: Arc::new(executor),
+            executor: Arc::new(configure(executor)),
             parts: SharedParts::new(Box::new(MemoryParts::default())),
         }
     }

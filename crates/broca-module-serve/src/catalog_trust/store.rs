@@ -147,7 +147,7 @@ impl DiskStore {
 
     /// Save `value` before any reader uses this root, so that a test starts with its state on
     /// disk without passing through the store's test hooks.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-clock"))]
     pub fn save_before_start(&self, value: SavedTrust) {
         let save = Save { revision: 0, value };
         let disk = Self::new(self.root.clone());
