@@ -510,6 +510,38 @@ mod namespace_barriers {
         assert!(calls.contains(&heads) && calls.contains(&root), "{calls:?}");
     }
 
+    /// A name counts as durable only once every sync it needs has succeeded: after a failed one the
+    /// next writer syncs again, though the folder is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_whose_sync_failed_is_synced_by_the_next_writer() {
+        use super::super::folders;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = root();
+        let shared = root.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let allow = |mode| {
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // Names can be made in it, but it can't be opened to be synced.
+        allow(0o300);
+        let as_administrator = std::fs::File::open(&shared).is_ok();
+        let chat = shared.join("chat");
+        let failed = folders::create_durably(&root, &[&chat]);
+        allow(0o700);
+        assert!(chat.is_dir());
+        let calls = synced_directories(&root, || {
+            folders::create_durably(&root, &[&chat]).unwrap();
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+        // An administrator may open it all the same, so there the sync doesn't fail.
+        if !as_administrator {
+            assert!(failed.is_err());
+            assert!(calls.contains(&shared), "{calls:?}");
+        }
+    }
+
     #[test]
     fn a_deleted_subtree_does_not_keep_its_directory_barriers() {
         use crate::codec::Id128;
