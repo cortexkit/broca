@@ -466,7 +466,7 @@ impl CatalogPoller {
             if ask.blocking_send((step, answer)).is_err() {
                 return false;
             }
-            let Ok(check) = answered.blocking_recv() else {
+            let Some(check) = wait_for_answer(&ask, answered) else {
                 return false;
             };
             // The answer may have expired or been overtaken on its way to this thread. Then ask
@@ -815,6 +815,22 @@ impl CatalogPoller {
         *self.handle.lock().unwrap() = Some(handle.clone());
         Ok(response)
     }
+}
+
+/// Block this thread until the refresh answers the question it was asked over `ask`. `None` means
+/// that the refresh has given up and nothing may be installed.
+///
+/// Waiting for the answer alone can block forever. A question that is being sent while the refresh
+/// drops its receiver can stay in the channel, and the unsent answer with it. The channel lives as
+/// long as `ask`, which the waiting thread itself holds. So this also watches for the closed channel.
+fn wait_for_answer<Q, A>(ask: &mpsc::Sender<Q>, answered: oneshot::Receiver<A>) -> Option<A> {
+    futures::executor::block_on(async {
+        tokio::select! {
+            biased;
+            answer = answered => answer.ok(),
+            () = ask.closed() => None,
+        }
+    })
 }
 
 async fn within_refresh<T>(

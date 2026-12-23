@@ -1159,6 +1159,24 @@ async fn a_pass_that_outwaits_its_trust_result_is_checked_again_and_installs() {
     }
 }
 
+/// A question that the refresh never took out of the channel keeps its answer unsent. The answer's
+/// sender, which this test keeps, stands for that question.
+#[test]
+fn an_install_stops_waiting_when_its_question_was_lost() {
+    let (ask, asked) = mpsc::channel::<()>(1);
+    let (unsent, answered) = oneshot::channel::<()>();
+    let (done, waited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(wait_for_answer(&ask, answered)));
+    drop(asked);
+    assert_eq!(waited.recv_timeout(EVENT_HANG_GUARD), Ok(None));
+    drop(unsent);
+
+    let (ask, _asked) = mpsc::channel::<()>(1);
+    let (answer, answered) = oneshot::channel();
+    answer.send(7).unwrap();
+    assert_eq!(wait_for_answer(&ask, answered), Some(7));
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_install_that_outlives_its_refresh_writes_nothing() {
     for at_writer_lock in [true, false] {
