@@ -3675,6 +3675,24 @@ fn a_saved_copy_loads_with_and_without_a_trust_id() {
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// A refresh never installs a list with withheld or uncertain facts, so a start must not serve one
+/// from the disk either.
+#[test]
+fn a_saved_copy_with_withheld_or_uncertain_facts_is_not_served() {
+    let path = temp_lkg("saved-qualified");
+    CatalogCache::open(&path).refresh(response(100)).unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for member in ["withheld", "uncertain"] {
+        let mut qualified = saved.clone();
+        qualified[member] = serde_json::json!([{"fact": "limit.context"}]);
+        fs::write(&path, qualified.to_string()).unwrap();
+        let cache = CatalogCache::open(&path);
+        assert!(cache.lkg_load_error().is_some(), "{member}");
+        assert!(cache.snapshot().is_err(), "{member}");
+    }
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
 const OTHER_TRUST_ID: &str = "0123456789abcdef0123456789abcdef";
 
 fn floor_beside(path: &Path) -> PathBuf {
