@@ -311,17 +311,16 @@ mod tests {
             "nats: User Authentication Expired".into(),
         ));
         let failed = Event::ClientError(ClientError::Other(ConnectErrorKind::Io.to_string()));
-        let logged = || {
+        let logged = || -> Vec<Level> {
             let mut captured = capture.0.lock().unwrap();
             let levels = captured.drain(..).map(|(level, _)| level);
             levels.filter(|level| *level != Level::DEBUG).collect()
         };
-        let none: Vec<Level> = Vec::new();
 
         observe(NatsConnectionEvent::Event(&ended));
         observe(NatsConnectionEvent::Event(&Event::Disconnected));
         observe(NatsConnectionEvent::Event(&Event::Connected));
-        assert_eq!(logged(), none);
+        assert!(logged().is_empty());
 
         observe(NatsConnectionEvent::Event(&ended));
         observe(NatsConnectionEvent::Event(&Event::Disconnected));
