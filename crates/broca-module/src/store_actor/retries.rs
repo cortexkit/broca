@@ -193,6 +193,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some(send_id) = key.send_id() else {
             return Err(SendOutcome::Error("the send has no run identity".into()));
         };
+        #[cfg(test)]
+        super::harness_freeze::SEND_ID_LOOKUPS.with(|count| count.set(count.get() + 1));
         send_phase!(
             phases,
             SenderLookup,
@@ -216,6 +218,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     ) -> Result<RunId, String> {
         match (sender, key.send_id()) {
             (Some(sender @ broca_protocol::BindPrincipal::Reserved { .. }), Some(send_id)) => {
+                #[cfg(test)]
+                super::harness_freeze::SEND_ID_LOOKUPS.with(|count| count.set(count.get() + 1));
                 crate::store_status::sender_send_run_id(
                     &self.session,
                     &self.parts,

@@ -204,6 +204,13 @@ impl<B: SessionBackend> Session<B> {
             .await
     }
 
+    /// Fence the first saved held result before it can reach the ledger.
+    #[doc(hidden)]
+    pub async fn require_saved_held_result(&mut self) -> Result<(), SessionError> {
+        self.require_record_feature(broca_records::floor::HARNESS_FREEZE_FEATURE)
+            .await
+    }
+
     pub(super) async fn require_record_feature(
         &mut self,
         required: &str,

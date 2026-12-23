@@ -15,6 +15,7 @@ cipher_tests!(
     a_call_is_filed_once_whatever_its_seal_went_through,
     a_key_on_two_calls_is_never_answered_with_one_of_them,
     calls_settled_on_their_own_message_are_a_border,
+    results_whose_call_an_earlier_part_holds_are_a_border,
     a_call_lookup_costs_the_same_at_any_length,
 );
 
@@ -316,6 +317,29 @@ fn calls_settled_on_their_own_message_are_a_border(cipher: Cipher) {
             session.sealed_part().await.unwrap_err(),
             NoPartRef::CallsUnanswered { ordinal: FIRST }
         ));
+    });
+}
+
+/// The session's first message can be results. The message that made the calls is then before the
+/// session's first, so the search for it ends there and finds no call left open.
+fn results_whose_call_an_earlier_part_holds_are_a_border(cipher: Cipher) {
+    let backend = MemoryBackend::default();
+    block_on(async {
+        let mut session = archive(&backend, cipher).await;
+        for ordinal in [FIRST, FIRST + 1] {
+            let message = Message::new(Role::Tool, vec![result("before", "late", None)]);
+            let records = [
+                input("import", Placement::Imported, message),
+                facts(ordinal, source_id(ordinal), TAG_BEFORE, false),
+            ];
+            append_unchecked(&mut session, &records).await;
+        }
+        seal_unchecked(&mut session).await;
+        let part = session.sealed_part().await.unwrap().unwrap();
+        assert_eq!((part.first, part.through.ordinal), (FIRST, FIRST + 1));
+        let opened = open(&backend, cipher, &part).await.unwrap();
+        let entries = opened.entries(0, PageDirection::Forward, ALL).await;
+        assert_eq!(entries.unwrap().len(), 2);
     });
 }
 

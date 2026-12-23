@@ -48,14 +48,6 @@ impl From<SessionError> for StoreReadError {
     }
 }
 
-/// How many messages reads serve of the session's transcript: the placed ones, and the
-/// assistant message whose tool calls are still running, at its reserved ordinal, but not the
-/// results of a batch that hasn't closed (see [`results_await_close`]).
-pub fn transcript_len<B: SessionBackend>(session: &Session<B>) -> u64 {
-    session.conversation.placed + u64::from(session.conversation.open_tool_turn().is_some())
-        - u64::from(results_await_close(session))
-}
-
 /// Whether the newest placed message holds the results of a tool batch that hasn't closed. The
 /// session places a turn's results once every call has one, but its batch closes after: as it
 /// closes, a delivered note may still join the last result, and the note's facts land with it.
@@ -87,7 +79,7 @@ pub fn results_await_close<B: SessionBackend>(session: &Session<B>) -> bool {
         })
 }
 
-/// Up to `limit` entries from ordinal `from` (counting from 1), as reads serve them: the
+/// Up to `limit` entries from message number `from`, as reads serve them: the
 /// results of a batch that hasn't closed held back, and the turn they answer served as still
 /// running (see [`results_await_close`]).
 pub async fn served_entries<B: SessionBackend>(
@@ -119,7 +111,7 @@ pub async fn served_compaction_entries_by_mid<B: SessionBackend>(
     session: &Session<B>,
     mids: &[String],
 ) -> Result<Vec<StoredEntry>, SessionError> {
-    let entries = session.compaction_entries_by_mid(mids).await?;
+    let entries = crate::chat_border::entries_by_id(session, mids).await?;
     Ok(held_back(session, entries))
 }
 
@@ -134,8 +126,10 @@ pub async fn served_compaction_entries_by_tag<B: SessionBackend>(
 ) -> Result<Vec<StoredEntry>, SessionError> {
     let mut ordinals = std::collections::BTreeSet::new();
     for tag in tags {
-        if let Some(entry) = session.compaction_tagged_entry(*tag).await? {
-            ordinals.insert(entry.ordinal.saturating_sub(1).max(1));
+        if let Some(entry) = crate::chat_border::entry_by_part_number(session, *tag).await? {
+            // Before the session's first message there is none: the read below then gives the first
+            // one, whose number differs, and leaves it out.
+            ordinals.insert(entry.ordinal - 1);
             ordinals.insert(entry.ordinal);
         }
     }
@@ -198,8 +192,8 @@ pub struct StorePage {
     pub clean_replies: std::collections::BTreeSet<u64>,
 }
 
-/// A `session.read` page: up to `limit` messages from `from_ordinal` (counting from 0), or the
-/// newest `limit` without one. Its dispatch facts, head cursor and lineage id are left to the
+/// A `session.read` page: up to `limit` messages from position `from_ordinal` (a message's number
+/// less one), or the newest `limit` without one. Its dispatch facts, head cursor and lineage id are left to the
 /// caller.
 pub async fn read_page<B: SessionBackend>(
     session: &Session<B>,
@@ -209,15 +203,23 @@ pub async fn read_page<B: SessionBackend>(
     read_page_with_facts(&PageSource::Folded(session), from_ordinal, limit).await
 }
 
-fn page_bounds(prompt_len: u64, from_ordinal: Option<u64>, limit: Option<u64>) -> (u64, u64) {
+/// The positions a page covers, the first and one past the last. A position is a message's number
+/// less one, in a session that continues a chat too.
+fn page_bounds(
+    served: crate::chat_border::Served,
+    from_ordinal: Option<u64>,
+    limit: Option<u64>,
+) -> (u64, u64) {
     let capped_limit = limit
         .unwrap_or(broca_core::SESSION_READ_DEFAULT_LIMIT)
         .clamp(1, broca_core::SESSION_READ_MAX_LIMIT);
     let start = match from_ordinal {
-        Some(from) => from.min(prompt_len),
-        None => prompt_len.saturating_sub(capped_limit),
+        Some(from) => from,
+        None => served.newest.saturating_sub(capped_limit),
     };
-    let end = start.saturating_add(capped_limit).min(prompt_len);
+    let from = crate::chat_border::page_start(start.saturating_add(1), served.first);
+    let start = (from - 1).min(served.newest);
+    let end = start.saturating_add(capped_limit).min(served.newest);
     (start, end)
 }
 
@@ -226,8 +228,8 @@ async fn read_page_with_facts<B: SessionBackend>(
     from_ordinal: Option<u64>,
     limit: Option<u64>,
 ) -> Result<StorePage, StoreReadError> {
-    let prompt_len = source.prompt_len();
-    let (start, end) = page_bounds(prompt_len, from_ordinal, limit);
+    let served_range = source.served();
+    let (start, end) = page_bounds(served_range, from_ordinal, limit);
     // One entry past the page, to tell whether the page's last message ends its run.
     let wanted = usize::try_from(end - start)
         .unwrap_or(usize::MAX)
@@ -329,13 +331,13 @@ async fn read_page_with_facts<B: SessionBackend>(
                 .unwrap_or_default(),
         );
     }
-    let next_from_ordinal = (end < prompt_len).then_some(end);
+    let next_from_ordinal = (end < served_range.newest).then_some(end);
     let page = SessionReadPage {
         messages,
         next_from_ordinal,
         head: None,
         lineage_state: source.lineage(),
-        prompt_len,
+        prompt_len: served_range.count(),
     };
     Ok(StorePage {
         page,
@@ -364,7 +366,7 @@ async fn imported_notices<B: SessionBackend>(
             .facts
             .as_ref()
             .is_some_and(|facts| facts.run_id.is_some())
-        || entry.ordinal <= 1
+        || entry.ordinal <= source.served().first
     {
         return Ok(Vec::new());
     }
@@ -1276,7 +1278,7 @@ fn lineage_state<B: SessionBackend>(session: &Session<B>) -> SessionReadLineageS
             .and_then(|error| serde_json::from_value(error).ok())
     };
     // A resumed run goes on before its next step clears the pause.
-    let paused = run.paused.filter(|_| !session.operations.run_going);
+    let paused = run.paused.filter(|_| !session.operations.run_goes_on());
     match (run.finished, paused) {
         (Some(reason), _) => SessionReadLineageState {
             last_run_id,

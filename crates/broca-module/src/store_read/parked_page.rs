@@ -47,7 +47,7 @@ pub(crate) struct PageContext {
     /// ended without starting, which has no messages of its own.
     latest: Option<(String, bool)>,
     has_reply_fallbacks: bool,
-    prompt_len: u64,
+    served: crate::chat_border::Served,
     window: u64,
     cursor: Cursor,
     rules: SealedConversation,
@@ -83,7 +83,7 @@ impl ParkedPages {
     ) {
         let window = session.conversation.window_start();
         let Some(cursor) = cursor else { return };
-        if window <= 1
+        if window <= session.first_ordinal()
             || !session.operations.queue.is_empty()
             || crate::store_actor::recovery_changes_reads(&session.operations)
         {
@@ -96,7 +96,7 @@ impl ParkedPages {
             clean_imports: crate::store_exposure::clean_imports(&session.operations),
             latest: run.map(|run| (run.run_id.clone(), run.finished.is_some())),
             has_reply_fallbacks: session.has_reply_model_fallbacks(),
-            prompt_len: transcript_len(session),
+            served: crate::chat_border::Served::of(session),
             window,
             cursor,
             rules: session.sealed_conversation(),
@@ -312,10 +312,10 @@ impl<'a, B: SessionBackend> PageSource<'a, B> {
         }
     }
 
-    pub(super) fn prompt_len(&self) -> u64 {
+    pub(super) fn served(&self) -> crate::chat_border::Served {
         match self {
-            Self::Folded(session) => transcript_len(session),
-            Self::Sealed { facts, .. } => facts.prompt_len,
+            Self::Folded(session) => crate::chat_border::Served::of(session),
+            Self::Sealed { facts, .. } => facts.served,
         }
     }
 
@@ -338,7 +338,7 @@ impl<'a, B: SessionBackend> PageSource<'a, B> {
 
     pub(super) async fn find_message(&self, mid: &str) -> Result<Option<u64>, SessionError> {
         match self {
-            Self::Folded(session) => session.find_message(mid).await,
+            Self::Folded(session) => crate::chat_border::message_by_id(session, mid).await,
             Self::Sealed { ledger, facts, .. } => {
                 ledger
                     .sealed_message_ordinal(facts.rules, facts.window, mid)
@@ -355,7 +355,7 @@ impl<'a, B: SessionBackend> PageSource<'a, B> {
         match self {
             Self::Folded(session) => super::served_entries(session, from, limit).await,
             Self::Sealed { facts, .. } => {
-                let remaining = facts.prompt_len.saturating_sub(from.saturating_sub(1));
+                let remaining = (facts.served.newest + 1).saturating_sub(from);
                 let limit = (limit as u64).min(remaining) as usize;
                 if limit == 0 {
                     return Ok(Vec::new());

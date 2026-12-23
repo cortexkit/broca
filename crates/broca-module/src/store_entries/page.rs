@@ -18,9 +18,9 @@ pub(super) async fn after<B: SessionBackend>(
     let _timing = broca_session_store::metrics::Phase::EntriesPage
         .start()
         .with_session(|| Some(session.address().0.clone()));
-    let len = transcript_len(session);
+    let served = Served::of(session);
     let total = (limit.is_some() || !has_byte_cap).then(|| count_with_lookahead(limit));
-    let mut from = after_ordinal.unwrap_or(0).saturating_add(1);
+    let mut from = page_start(after_ordinal.unwrap_or(0).saturating_add(1), served.first);
     let mut entries = Vec::new();
     loop {
         let count = session
@@ -32,8 +32,10 @@ pub(super) async fn after<B: SessionBackend>(
         let stored = broca_session_loop::entries::join_split_turns(session, stored)
             .await
             .map_err(|error| format!("{error:?}"))?;
-        let exhausted =
-            stored.len() < count || stored.last().is_some_and(|last| last.ordinal >= len);
+        let exhausted = stored.len() < count
+            || stored
+                .last()
+                .is_some_and(|last| last.ordinal >= served.newest);
         for entry in &stored {
             entries.push(project(entry)?);
         }
@@ -52,7 +54,7 @@ pub(super) async fn after<B: SessionBackend>(
             }
         };
         if let Some(mut page) = finished {
-            page.head = entries_head(session, len, entries.last()).await?;
+            page.head = entries_head(session, served, entries.last()).await?;
             return Ok(page);
         }
         from = entries.last().expect("a full batch has entries").ordinal + 1;

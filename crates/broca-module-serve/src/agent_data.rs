@@ -779,6 +779,9 @@ impl MoveDriver for Driver {
                     return json!({"state":"idle"});
                 }
                 if let Some(reason) = &observation.busy_reason {
+                    if reason == broca_module::move_files::store::HARNESS_FREEZE_BUSY {
+                        return json!({"state":"busy","reason_code":reason,"reason":"session is frozen for a harness move"});
+                    }
                     if reason == contract::busy::reason_codes::RUN_ACTIVE {
                         if let Some(run_id) = &observation.busy_run_id {
                             return json!({"state":"busy","reason_code":reason,"reason":format!("session has pending {reason}"),"detail":{"run_id":run_id}});

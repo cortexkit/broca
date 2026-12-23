@@ -643,6 +643,9 @@ async fn execute_with_actor<B: SessionBackend>(
 ///
 /// A scan of every record takes seconds in a long session, so what is cheap to ask goes first
 /// (see [`unscanned_medium`]). Only the scan can tell that the session names no such medium.
+///
+/// `None` also for a picture that only a message before the session's first one names, which an
+/// earlier part of the chat holds (see `chat_border`).
 async fn stored_media<B: SessionBackend>(
     session: &Session<B>,
     sha256: &str,

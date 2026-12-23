@@ -118,11 +118,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .retention_clock
             .as_ref()
             .map_or_else(|| (self.now_ms)(), |clock| clock.now_ms());
-        let ordinal = crate::store_read::transcript_len(&self.session);
         let receipt = Box::new(SessionAdopted {
             send_id: request.send_id,
             plan_identity: identity,
-            last_ordinal: (ordinal != 0).then_some(ordinal),
+            last_ordinal: crate::chat_border::Served::of(&self.session).last_ordinal(),
             opening,
             retention_policy: policy,
             at_ms: Some(at_ms),

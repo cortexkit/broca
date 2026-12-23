@@ -91,7 +91,9 @@ impl SealedState {
             return Ok(None);
         };
         let key = place.key.frame_key();
-        let overlay = read_overlay(place.backend, place.addr, &key, &enrolled.overlay).await?;
+        let first = self.session.messages_before + 1;
+        let overlay =
+            read_overlay(place.backend, place.addr, &key, &enrolled.overlay, first).await?;
         covers(&overlay, enrolled)?;
         Ok(Some(overlay))
     }
@@ -210,7 +212,9 @@ async fn waits_for_results<B: SessionBackend>(
             Some(entry) => entry.clone(),
             None => {
                 let (read, _) = range.scan(ordinal, 1, memo).await?;
-                read.into_iter().next().ok_or_else(|| lost(ordinal))?
+                read.into_iter()
+                    .find(|entry| entry.ordinal == ordinal)
+                    .ok_or_else(|| lost(ordinal))?
             }
         };
     }

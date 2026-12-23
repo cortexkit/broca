@@ -17,14 +17,20 @@ use broca_protocol::caller::{PauseReason, RunFinishReason};
 use broca_protocol::content::FinishReason;
 use broca_protocol::ids::ToolCallId;
 use broca_protocol::usage::Usage;
+use std::sync::Arc;
 
 use crate::fold::Bound;
 use crate::record::{
-    BudgetFiring, CallOutcome, CancelPoint, OutcomeDisplayFact, Record, Stream, ToolOutcome,
+    BudgetFiring, CallOutcome, CancelPoint, HarnessHeldResult, OutcomeDisplayFact, Record, Stream,
+    ToolOutcome,
 };
 use broca_protocol::session_change::{
     model_key, Applying, Pending as PendingTransition, ToolRemoval, Transitions,
 };
+
+mod harness_freeze;
+mod held_result;
+pub use harness_freeze::HarnessFreeze;
 
 /// Why the ledger can't be folded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +49,18 @@ pub enum FoldError {
     Enrollment(&'static str),
     /// An adoption's opening facts contradict the ledger.
     SessionOpening(&'static str),
+    /// A freeze was recorded while a freeze was already active.
+    HarnessAlreadyFrozen,
+    /// A thaw was recorded with no active freeze.
+    HarnessNotFrozen,
+    /// A thaw named a different move from the active freeze.
+    HarnessThawMoveMismatch,
+    /// A thaw used the same request key as the active freeze.
+    HarnessThawReusedFreezeKey,
+    /// An in-memory record did not carry bounded move keys.
+    InvalidHarnessMove(crate::codec::DecodeError),
+    /// A saved late result could not be attached to its held call or kept until its terminal.
+    HarnessHeldResult(&'static str),
 }
 
 /// The ledger events that change a run's state but aren't folded yet.
@@ -91,6 +109,8 @@ crate::message! {
         /// Whether this copy owns an outcome without a display fact. Absent while the
         /// scheduler's terminal marker alone identifies the copy that received the answer.
         14 opt legacy_answered: bool,
+        /// One saved late result, shared with the ledger record until the call's terminal.
+        15 opt [must] saved_held_result: Arc<HarnessHeldResult>,
     }
 }
 
@@ -233,6 +253,12 @@ impl OpenBatch {
     /// The provider's held reply for the planned call at `position`, if a provider holds it.
     pub fn held_reply(&self, position: usize) -> Option<&crate::record::ToolHeld> {
         self.calls[position].held_reply.as_ref()
+    }
+
+    /// The late result saved for the planned call at `position`, if any. This is not a terminal:
+    /// the call remains held, even after thaw, until its ordinary outcome is recorded.
+    pub fn saved_held_result(&self, position: usize) -> Option<&HarnessHeldResult> {
+        self.calls[position].saved_held_result.as_deref()
     }
 
     /// The state of the planned call `id`, if the batch plans it.
@@ -613,11 +639,12 @@ state! {
             reset: "run_start or refresh_applied",
             bound: Bound::PerRun("tools removed by plan applies"),
         },
-    } => validate_run_removals
+    } => validate_run
 }
 
-fn validate_run_removals(run: &Run) -> Result<(), crate::codec::DecodeError> {
-    crate::record::validate_removals(&run.removals, "Run.removals")
+fn validate_run(run: &Run) -> Result<(), crate::codec::DecodeError> {
+    crate::record::validate_removals(&run.removals, "Run.removals")?;
+    run.validate_saved_held_results()
 }
 
 crate::message! {
@@ -1196,6 +1223,12 @@ state! {
         37 opt pub undelivered: Box<Undelivered> => {
             owner: "queue",
             reset: "run_start or run_end",
+            bound: Bound::Declared,
+        },
+        /// The active source freeze. Ignoring it would let a reader admit input or resume a pause.
+        38 opt pub [must] harness_freeze: HarnessFreeze => {
+            owner: "harness move",
+            reset: "harness_thawed",
             bound: Bound::Declared,
         },
         /// In a session created at a chosen message number, and only there: whether it ever
@@ -2370,6 +2403,9 @@ impl Operations {
             Record::Retraction(retraction) if retraction.ended.is_some() => {
                 self.undelivered = Undelivered::of(retraction).map(Box::new);
             }
+            Record::HarnessFrozen(frozen) => return self.fold_harness_frozen(frozen),
+            Record::HarnessThawed(thawed) => return self.fold_harness_thawed(thawed),
+            Record::HarnessHeldResult(saved) => return self.fold_harness_held_result(saved),
             // Admission writes at most one of each; were a second written, the first stands, as
             // it was the one in force when the second was.
             Record::Retention(fact) => match fact.event {
@@ -2440,6 +2476,7 @@ impl Operations {
             }
             _ => {}
         }
+        self.check_saved_result_transition(record)?;
         self.apply_sends(record);
         self.apply_title(record);
         self.apply_billing(record);
@@ -2687,6 +2724,7 @@ impl Operations {
                             outcome_call_key: None,
                             schema_pin: None,
                             legacy_answered: None,
+                            saved_held_result: None,
                         })
                         .collect(),
                 });
@@ -2701,6 +2739,11 @@ impl Operations {
                         .filter(|c| c.id == intent.tool_call_id)
                         .enumerate()
                     {
+                        if call.saved_held_result.is_some() {
+                            return Err(FoldError::HarnessHeldResult(
+                                "the saved call was dispatched again",
+                            ));
+                        }
                         call.intent = true;
                         call.key = intent.call_key.clone();
                         if copy == 0 && same_batch {
@@ -2719,6 +2762,15 @@ impl Operations {
             Record::ToolHeld(held) => {
                 if let Some(batch) = run.open_batch.as_mut() {
                     for call in batch.calls.iter_mut().filter(|c| c.id == held.tool_call_id) {
+                        if call
+                            .saved_held_result
+                            .as_ref()
+                            .is_some_and(|saved| !held_result::matches_hold(held, saved))
+                        {
+                            return Err(FoldError::HarnessHeldResult(
+                                "the saved call's held identity changed",
+                            ));
+                        }
                         call.held = Some(held.sequential);
                         call.held_reply = Some(held.clone());
                         if call.routed {
@@ -2731,7 +2783,11 @@ impl Operations {
                 if let Some(batch) = run.open_batch.as_mut() {
                     batch.record_display_outcome(run.run_id == outcome.run_id, outcome);
                     if let Some(call) = batch.first_open(&outcome.tool_call_id) {
+                        if let Some(saved) = &call.saved_held_result {
+                            held_result::check_terminal(saved, outcome)?;
+                        }
                         call.terminal = Some(outcome.outcome);
+                        call.saved_held_result = None;
                         // A call answered without a dispatch intent has its key on its outcome.
                         if call.key.is_none() {
                             call.key.clone_from(&outcome.call_key);

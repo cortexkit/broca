@@ -1125,8 +1125,27 @@ async fn input_of(session: &Session<LocalBackend>, run: &str) -> u64 {
 /// a step that called a tool, once the run ended with the actor still open, and once closed. Then
 /// after a seal at a compaction cut, with an actor open over the sealed history and closed again,
 /// and after a revert, closed and open.
-#[tokio::test]
-async fn every_read_equals_a_fresh_views_at_every_step() {
+#[test]
+fn every_read_equals_a_fresh_views_at_every_step() {
+    // In a debug build these reads take a little more stack than a test thread's 2 MiB. The
+    // recorded values are looked up by the test's name, which is its thread's name.
+    let test = std::thread::current().name().unwrap().to_owned();
+    let reads = std::thread::Builder::new()
+        .name(test)
+        .stack_size(8 * 1024 * 1024);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ran = reads.spawn(move || runtime.block_on(compare_reads_at_every_step()));
+    ran.unwrap().join().unwrap();
+}
+
+async fn compare_reads_at_every_step() {
+    crate::chat_start::at_each_start(compare_reads_at_every_step_at).await;
+}
+
+async fn compare_reads_at_every_step_at() {
     let m = module(vec![
         read_step("a1"),
         text_step("a2", "one"),

@@ -13,7 +13,10 @@ fn facts(selection: Option<PlanModel>, run_model: Option<HeadModel>) -> HeadFact
             error: None,
             usage: None,
         },
-        prompt_len: 0,
+        served: crate::chat_border::Served {
+            first: 1,
+            newest: 0,
+        },
         model_cut: None,
         interrupt_reason: None,
         selection,

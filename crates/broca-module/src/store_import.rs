@@ -802,6 +802,10 @@ pub struct SeedFacts<'a> {
     /// first record takes, which name a message the import makes itself.
     pub prefix: &'a str,
     pub first_seq: u64,
+    /// The number the import's first message takes, and the highest part number before it: 1 and
+    /// 0 unless the session continues a chat (`Session::first_ordinal`, `Session::tag_before`).
+    pub first_ordinal: u64,
+    pub tag_before: u64,
 }
 
 /// An offline projection of the move list. Store-minted ids are explicitly unminted strings;
@@ -849,6 +853,8 @@ pub fn offline_moves(
             now_ms: 0,
             prefix: "gfeed",
             first_seq: 0,
+            first_ordinal: 1,
+            tag_before: 0,
         },
     )
     .map_err(|refusal| OfflineRefusal {
@@ -906,15 +912,17 @@ pub(crate) fn newest_of_entry(
 /// Projects an offline seed with the same conversation fold and stored-entry projector the
 /// store uses. An added newest's provisional store id/digest never escape the offline wrapper.
 pub(crate) fn newest_of_records(records: &[Record]) -> Result<ImportNewest, ImportRefusal> {
-    newest_of_seed(&fold_seed(records, true)?)
+    newest_of_seed(&fold_seed(records, true, 1)?)
 }
 
 fn fold_seed(
     records: &[Record],
     appends_in_conversation: bool,
+    first_ordinal: u64,
 ) -> Result<broca_session_store::fold::conversation::Conversation, ImportRefusal> {
-    let mut conversation =
-        broca_session_store::fold::conversation::Conversation::new(appends_in_conversation);
+    use broca_session_store::fold::conversation::{Conversation, SessionFacts};
+    let session = SessionFacts::from_message(first_ordinal);
+    let mut conversation = Conversation::starting(appends_in_conversation, session);
     // Only transcript records change messages. Run starts/ends belong to the session's
     // operational state and cannot be applied to Conversation.
     for record in records
@@ -993,7 +1001,7 @@ pub(crate) fn seed_with_source_map(
             format!("source message id {mid} has the form of an id broca mints"),
         ));
     }
-    let floor = at.params.tag_floor.unwrap_or(0);
+    let floor = at.params.tag_floor.unwrap_or(0).max(at.tag_before);
     if floor > MAX_PART_NUMBER {
         return Err(ImportRefusal::new(
             "import_tag_floor_refused",
@@ -1019,7 +1027,7 @@ pub(crate) fn seed_with_source_map(
     // The messages broca makes itself, by index, with the id each is stored under.
     let mut added: Vec<(usize, String)> = Vec::new();
     for (index, message) in history.messages.iter().enumerate() {
-        let ordinal = index as u64 + 1;
+        let ordinal = at.first_ordinal + index as u64;
         let notice = notice_of(message, owner.as_deref());
         records.push(Record::Input(Input {
             run_id: run_id.clone(),
@@ -1189,6 +1197,7 @@ pub(crate) fn seed_with_source_map(
             &history,
             added,
             shape_of(at.params.source.harness) == MoveListShape::Plugin,
+            at.first_ordinal,
         ),
         imported_messages: history.messages.len() as u64,
         dropped_system_messages: history.dropped_system_messages as u64,
@@ -1210,6 +1219,7 @@ fn moves_with_added(
     history: &HeadHistory,
     added: Vec<(usize, String)>,
     plugin: bool,
+    first_ordinal: u64,
 ) -> Vec<ImportedMove> {
     // Each added message's owner: the index of the nearest earlier message a source row names.
     let mut after: std::collections::BTreeMap<Option<usize>, Vec<(usize, String)>> =
@@ -1222,7 +1232,7 @@ fn moves_with_added(
     }
     let row = |(index, mid): (usize, String)| ImportedMove {
         mid,
-        ordinal: Some(index as u64 + 1),
+        ordinal: Some(first_ordinal + index as u64),
         finished_summary: plugin.then_some(false),
     };
     let mut moves: Vec<ImportedMove> = after
@@ -1234,7 +1244,7 @@ fn moves_with_added(
     for source in &history.rows {
         moves.push(ImportedMove {
             mid: source.mid.clone(),
-            ordinal: source.message.map(|index| index as u64 + 1),
+            ordinal: source.message.map(|index| first_ordinal + index as u64),
             finished_summary: plugin.then_some(source.finished_summary),
         });
         if let Some(owned) = source.message.and_then(|index| after.remove(&Some(index))) {

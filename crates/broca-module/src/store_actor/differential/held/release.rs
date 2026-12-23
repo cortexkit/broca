@@ -5,7 +5,7 @@ use broca_core::tool_plane::{HeldRelease, HeldReleaseDelivery, SteerYield};
 use broca_protocol::{BindPrincipal, Delivery, DeliveryOrder, SubmissionRequest};
 use broca_records::record::{FetchOutcome, FrozenProviderDeclarations, ProviderFetch};
 
-fn person(text: &str) -> SubmissionRequest {
+pub(super) fn person(text: &str) -> SubmissionRequest {
     let mut request = request(text);
     request.tools = None;
     request.policy_allowed = Default::default();
@@ -15,7 +15,7 @@ fn person(text: &str) -> SubmissionRequest {
     request
 }
 
-fn plan() -> SendPlan {
+pub(super) fn plan() -> SendPlan {
     plan_with_yield(true)
 }
 
@@ -55,7 +55,7 @@ fn plan_with_yield(yieldable: bool) -> SendPlan {
     }
 }
 
-async fn send(
+pub(super) async fn send(
     side: &Side,
     id: &str,
     request: SubmissionRequest,
@@ -597,7 +597,7 @@ async fn ordered_steer_into_a_held_run_checks_media_on_the_frozen_model() {
 }
 
 /// A step that calls `read` twice, as `c1` and `c2`.
-fn two_reads(id: &str) -> Vec<broca_protocol::NormalizedEvent> {
+pub(super) fn two_reads(id: &str) -> Vec<broca_protocol::NormalizedEvent> {
     let mut step = super::super::super::tests::read_step(id);
     if let broca_protocol::NormalizedEvent::Control(
         broca_protocol::ProviderControl::AssistantMessage { message },
@@ -627,7 +627,7 @@ impl HeldReleaseTransport for Asked {
     }
 }
 
-fn held_key(side: &Side, id: &str) -> String {
+pub(super) fn held_key(side: &Side, id: &str) -> String {
     let held = side.executor.tools.3.lock().unwrap();
     held.iter()
         .find(|(call, _)| call.0 == id)
@@ -766,4 +766,40 @@ async fn shutdown_abandons_a_release_still_waiting_to_be_sent() {
         })
         .await;
     assert_eq!(open, Some(false), "the release was abandoned, not sent");
+}
+
+/// A person's message that waits behind a held call has the provider asked to hand the call back
+/// when the chat opens. A frozen chat doesn't ask, because nothing could go on with the answer.
+#[tokio::test]
+async fn harness_freeze_asks_for_no_held_call_until_the_thaw() {
+    use super::harness_freeze::{freeze, seed, thaw};
+    let initial = held().await;
+    let answer = send(&initial, "steer", person("before the freeze"), None, false).await;
+    assert!(matches!(answer, SendOutcome::Active { .. }), "{answer:?}");
+    let frozen = initial.restarted().await;
+    seed(&frozen, &[freeze()]).await;
+    let thawed = frozen.restarted().await;
+    seed(&thawed, &[thaw()]).await;
+    for (side, asks) in [(&frozen, false), (&thawed, true)] {
+        let (asked, mut seen) = mpsc::unbounded_channel();
+        side.executor.slots.with_releases(HeldReleases::new(
+            "broca".into(),
+            Arc::new(Asked(asked)),
+            |_| {},
+        ));
+        side.registry.actor_for(&side.key).await.unwrap();
+        side.idle().await;
+        if asks {
+            let key = broca_test_support::wait_for("the thawed hold asked", seen.recv(), || {
+                "the waiting message asked for nothing after the thaw".into()
+            })
+            .await;
+            assert_eq!(key, Some(held_key(side, "c1")));
+        } else {
+            // A request goes out on a task of its own, which gets its turn here.
+            side.idle().await;
+            assert!(seen.try_recv().is_err(), "a frozen chat asked its provider");
+        }
+        assert!(side.registry.stop_and_seal().await);
+    }
 }

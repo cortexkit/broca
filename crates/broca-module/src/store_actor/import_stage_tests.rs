@@ -385,6 +385,8 @@ async fn a_staged_import_reads_as_the_same_import_written_in_one_batch() {
                     now_ms: 9_000,
                     prefix: &prefix,
                     first_seq: session.next_seq(),
+                    first_ordinal: 1,
+                    tag_before: 0,
                 },
             )
             .unwrap();

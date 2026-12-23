@@ -678,6 +678,23 @@ impl<B: SessionBackend> StoredLedger<B> {
         self.place().head.start
     }
 
+    /// The number of the pinned session's first message, as [`Session::first_ordinal`] gives it.
+    pub fn first_ordinal(&self) -> u64 {
+        self.place().head.first_ordinal()
+    }
+
+    /// The highest part number before the pinned session's first message, as
+    /// [`Session::tag_before`] gives it.
+    pub fn tag_before(&self) -> u64 {
+        self.place().head.tag_before()
+    }
+
+    /// The parts holding the chat's messages before the pinned session's first, as
+    /// [`Session::earlier`] gives them.
+    pub fn earlier(&self) -> &[crate::head::EarlierPart] {
+        self.place().head.earlier()
+    }
+
     /// Only a committed local position can reuse the closing actor's page facts.
     pub fn local_head(&self) -> Option<&crate::head::Head> {
         let head = self.place().head;
@@ -728,10 +745,11 @@ impl<B: SessionBackend> StoredLedger<B> {
         } else {
             None
         };
-        let first = self.place().head.first_ordinal();
-        let Some(ordinal) = ordinal.filter(|ordinal| (first..window).contains(ordinal)) else {
+        let Some(ordinal) = ordinal.filter(|ordinal| *ordinal < window) else {
             return Ok(None);
         };
+        // Asked for a message before the session's first, the scan gives the first one, whose
+        // number then differs.
         let (entries, _) = range.scan(ordinal, 1, &mut PageMemo::default()).await?;
         let matches = entries.first().is_some_and(|entry| {
             entry.ordinal == ordinal

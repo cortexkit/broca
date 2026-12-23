@@ -131,3 +131,33 @@ fn raw_ordinal_episodes_keep_their_places() {
     let view = view(&opts, [(1, Note::Text("note"))]).expect("the anchor is held");
     assert!(Arc::ptr_eq(&view.render_episodes, &opts.render_episodes));
 }
+
+/// A session can continue a chat that began before its first message. A run's place then counts
+/// the chat's messages, and a note inserted before it still moves it by one.
+#[test]
+fn a_later_runs_place_moves_with_an_earlier_note_wherever_the_chat_begins() {
+    let places = |before: u64| {
+        let mut opts = two_runs();
+        opts.prompt.remove(0);
+        for message in &mut opts.prompt {
+            message.ordinal = message.ordinal.map(|at| at + before);
+        }
+        let mut history = opts.render_episodes.as_ref().clone();
+        for episode in &mut history.episodes {
+            episode.prompt_start += before as usize;
+            episode.first_user = episode.first_user.map(|at| at + before as usize);
+        }
+        opts.render_episodes = Arc::new(history);
+        let view = view(&opts, [(before + 1, Note::LegacyText("note"))]).expect("held");
+        view.render_episodes
+            .episodes
+            .iter()
+            .map(|episode| (episode.prompt_start, episode.first_user))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(places(0), vec![(0, Some(0)), (3, Some(3))]);
+    assert_eq!(
+        places(1_400),
+        vec![(1_400, Some(1_400)), (1_403, Some(1_403))]
+    );
+}

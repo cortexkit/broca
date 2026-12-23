@@ -369,10 +369,10 @@ impl State {
                 .unwrap_or(0);
             let next = boundary.entries.get(position + 1);
             let first_kept_mid = next.map_or(boundary.next_mid, |entry| entry.mid.as_str());
-            let first_kept_ordinal = next.map_or(
-                boundary.entries.last().map_or(1, |entry| entry.ordinal + 1),
-                |entry| entry.ordinal,
-            );
+            // A cut through the newest entry keeps from the message after it.
+            let first_kept_ordinal = next.map_or(boundary.entries[position].ordinal + 1, |entry| {
+                entry.ordinal
+            });
             journal
                 .marker(view, first_kept_mid, first_kept_ordinal, checkpoint)
                 .await?;

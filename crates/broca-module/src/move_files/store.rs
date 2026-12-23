@@ -559,6 +559,17 @@ impl FileCutArtifacts {
     }
 }
 
+/// A harness move uses the existing moving reason without naming a machine cut.
+pub const HARNESS_FREEZE_BUSY: &str = "moving";
+
+pub fn harness_freeze_refusal(reference: &str) -> ErrorBody {
+    let message = "source is frozen for a harness move";
+    busy(
+        vec![busy_ref(reference, HARNESS_FREEZE_BUSY, message)],
+        message,
+    )
+}
+
 /// Why the session cannot move. Expired ordered sends do not hold a move: they travel in the
 /// log and the next queue drain ends them without delivering them. Nor does the stored result of
 /// a handed-back call that only waits for the session's next run: it changes nothing until then,

@@ -18,6 +18,12 @@ static ALLOCATOR: broca_test_support::alloc::CountingAlloc =
 pub mod actor;
 pub mod adopt;
 pub mod cache;
+pub mod chat_border;
+/// The run loop's tests and this crate's lay their chats at a later first message alike.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../broca-session-loop/tests/differential/chat_start.rs"]
+mod chat_start;
 pub mod claude_code_identity;
 mod closed_view_load;
 pub mod diagnostics;

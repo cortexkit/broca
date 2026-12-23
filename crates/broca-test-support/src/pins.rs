@@ -21,6 +21,11 @@ struct Pinned {
     file: PathBuf,
     expected: Option<Vec<(String, String)>>,
     seen: Vec<(String, String)>,
+    /// Set while the test repeats checks it already made (see [`repeat_from`]): the entry its
+    /// next value is held against.
+    repeating: Option<usize>,
+    /// Each checked value in full, to show where a repeated one differs.
+    full: Vec<String>,
 }
 
 fn tests() -> &'static Mutex<HashMap<String, Pinned>> {
@@ -118,10 +123,37 @@ pub fn expect(crate_dir: &str, label: &str, value: &dyn Debug) {
             file,
             expected,
             seen: Vec::new(),
+            repeating: None,
+            full: Vec::new(),
         }
     });
+    if let Some(position) = &mut pinned.repeating {
+        let Some((want_label, want)) = pinned.seen.get(*position) else {
+            panic!(
+                "pins: the test repeats {} checks, and makes another ({label})",
+                pinned.seen.len()
+            );
+        };
+        if &observed != want {
+            let before = &pinned.full[*position];
+            let (line, (was, now)) = before
+                .lines()
+                .chain(std::iter::repeat(""))
+                .zip(full.lines().chain(["(the end)"]))
+                .enumerate()
+                .find(|(_, (was, now))| was != now)
+                .expect("values of different forms differ in a line");
+            panic!(
+                "pins: {label} differs from entry {position}, which the test repeats \
+                 ({want_label}), at line {line}\n  before: {was}\n  seen:   {now}"
+            );
+        }
+        *position += 1;
+        return;
+    }
     let position = pinned.seen.len();
     pinned.seen.push((label.to_owned(), observed.clone()));
+    pinned.full.push(full.clone());
     match &pinned.expected {
         Some(expected) => {
             let Some((want_label, want)) = expected.get(position) else {
@@ -150,6 +182,37 @@ pub fn expect(crate_dir: &str, label: &str, value: &dyn Debug) {
             }
             std::fs::write(&pinned.file, render(&pinned.seen)).unwrap();
         }
+    }
+}
+
+/// How many values this test has checked so far, for [`repeat_from`].
+pub fn checked() -> usize {
+    let tests = tests().lock().unwrap_or_else(|poison| poison.into_inner());
+    tests
+        .get(&test_name())
+        .map_or(0, |pinned| pinned.seen.len())
+}
+
+/// Holds the test's next values against the ones it checked from `position` ([`checked`]) on,
+/// until [`repeated`], and adds none to its file: for a test that does the same thing again in
+/// another setting that must not change what it sees.
+pub fn repeat_from(position: usize) {
+    let mut tests = tests().lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(pinned) = tests.get_mut(&test_name()) {
+        pinned.repeating = Some(position);
+    }
+}
+
+/// Ends [`repeat_from`], and fails when fewer values came than are repeated.
+pub fn repeated() {
+    let mut tests = tests().lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(pinned) = tests.get_mut(&test_name()) {
+        let position = pinned.repeating.take();
+        assert_eq!(
+            position,
+            Some(pinned.seen.len()),
+            "pins: the test repeated fewer checks than it made before"
+        );
     }
 }
 

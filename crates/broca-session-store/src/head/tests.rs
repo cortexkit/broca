@@ -56,6 +56,7 @@ fn head(deployment: &DeploymentKey, cipher: Cipher) -> (Head, DataKey) {
         appends_in_conversation: None,
         cipher: field,
         start: None,
+        earlier: None,
     };
     (head, key)
 }

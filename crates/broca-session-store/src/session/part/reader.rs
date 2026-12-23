@@ -73,7 +73,7 @@ impl Pinned {
             Residence::Creating(_) | Residence::Recovering(_) => return Err(PartError::Io),
             Residence::Moved(_) | Residence::Archived(_) => return Err(PartError::Missing),
         }
-        let tag_before = head.start.map_or(0, |start| start.tag_before);
+        let tag_before = head.tag_before();
         if names::identity(&head.triple) != names.identity
             || names::incarnation(&head.incarnation) != names.incarnation
             || (part.first, part.tag_before) != (head.first_ordinal(), tag_before)

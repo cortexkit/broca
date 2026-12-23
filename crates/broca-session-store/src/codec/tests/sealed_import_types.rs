@@ -102,6 +102,7 @@ fn legacy_head() -> Head {
         appends_in_conversation: Some(false),
         cipher: Some(Cipher::None),
         start: None,
+        earlier: None,
     }
 }
 

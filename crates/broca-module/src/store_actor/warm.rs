@@ -2,10 +2,10 @@
 //! shaped to generate nothing, keeping the provider's cached prefix alive.
 //!
 //! Every refusal is decided from what the actor holds before anything is sent, in this order: a
-//! lineage named, a running or paused run, no model step yet, an exhausted account, a cache the
-//! session's frozen config can't warm, and a cache whose estimated lifetime is spent. The
-//! cache's clock is the session's own: the operations fold's last request that reached the
-//! cache (`last_cache_send`), a warm included.
+//! session frozen for a harness move, a lineage named, a running or paused run, no model step
+//! yet, an exhausted account, a cache the session's frozen config can't warm, and a cache whose
+//! estimated lifetime is spent. The cache's clock is the session's own: the operations fold's
+//! last request that reached the cache (`last_cache_send`), a warm included.
 //!
 //! The request warmed is the latest run's most recent real request, rebuilt from the session's
 //! records (`recorded_warm::recorded_request`) with the digest its attempt recorded: its prefix
@@ -74,6 +74,12 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
                 let _ = reply.send(WarmOutcome::Error(reason));
                 return;
             }
+        } else if self.harness_frozen() {
+            // A warm costs money and writes into the ledger, and both are over for a frozen chat.
+            let _ = reply.send(WarmOutcome::Error(
+                "session_moving: the session is frozen for a harness move".into(),
+            ));
+            return;
         }
         let prepared = match self.prepare_warm(lineage_id, idle_auto).await {
             Ok(prepared) => prepared,

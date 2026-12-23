@@ -283,7 +283,8 @@ impl StoreRuntime {
 
     /// The deadline of the session `key`, kept in the ephemeral root and read as `view`, by the
     /// rule retention's pass deletes it by (`retention::store::session_deadline`): a storage
-    /// policy its starter froze, else its older retention seconds, ended sooner by a release.
+    /// policy its starter froze, else its older retention seconds, ended sooner by a release. That
+    /// rule gives a session frozen for a move to another harness no deadline.
     /// The session's records are read only when `retention` doesn't already know its deadline at
     /// the view's position; what they give is kept there, so each operation on a closed session
     /// doesn't read its whole history again.

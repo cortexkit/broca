@@ -111,18 +111,24 @@ pub(super) async fn noted_session(more: Vec<Vec<NormalizedEvent>>) -> Side {
 }
 
 /// One page of the session's tag map, as the registry serves `session.tag_map`.
-async fn map_page(side: &Side, after_ordinal: Option<u64>, limit: Option<u64>) -> TagMapResponse {
-    crate::serve::ServeHandler::tag_map(
+pub(super) async fn map_page(
+    side: &Side,
+    after_ordinal: Option<u64>,
+    limit: Option<u64>,
+) -> TagMapResponse {
+    let page = crate::serve::ServeHandler::tag_map(
         &side.registry,
         &side.key,
         &TagMapParams {
-            after_ordinal,
+            after_ordinal: after_ordinal.map(chat_start::asked_ordinal),
             limit,
         },
     )
     .await
     .expect("the tag map is served")
-    .expect("the session is kept in the new storage")
+    .expect("the session is kept in the new storage");
+    let page = chat_start::value(serde_json::to_value(page).unwrap());
+    serde_json::from_value(page).unwrap()
 }
 
 /// Every page of the session's tag map, `limit` messages a page: whether it numbers, and the
@@ -203,7 +209,7 @@ pub(super) fn shown_numbers(prompt: &Value) -> BTreeSet<u64> {
 
 /// The request the provider was sent at index `call`, as JSON.
 pub(super) fn prompt_at(side: &Side, call: usize) -> Value {
-    serde_json::to_value(&side.provider.calls()[call].prompt).unwrap()
+    serde_json::to_value(&side.sent()[call].prompt).unwrap()
 }
 
 /// Sends `text` as a later run of the session's plan and waits for it to complete. The index of
@@ -245,6 +251,13 @@ fn assert_unique(rows: &[TagMapRow]) {
 /// and a message's parts are never split across pages.
 #[tokio::test]
 async fn the_map_names_the_numbers_session_entries_serves_and_the_next_request_shows() {
+    chat_start::at_each_start(|| {
+        Box::pin(the_map_names_the_numbers_session_entries_serves_and_the_next_request_shows_at())
+    })
+    .await;
+}
+
+async fn the_map_names_the_numbers_session_entries_serves_and_the_next_request_shows_at() {
     let side = noted_session(vec![text_step("a4", "Noted.")]).await;
     let rows = map_rows(&side).await;
     assert_eq!(triples(&rows), entry_numbers(&side).await);
@@ -311,9 +324,13 @@ pub(super) async fn closed(side: &Side) {
 
 /// The session's writer, loaded as no actor holds it.
 pub(super) async fn writer(side: &Side) -> Session<LocalBackend> {
+    let addr = broca_core::session_addr(&side.key);
+    // An imported session is kept in another folder than one a send created.
+    let class = broca_records::session_storage::session_storage_class(&side.dir, &addr);
+    let class = class.unwrap().expect("the session is stored");
     Session::load(
-        LocalBackend::for_state_root(side.dir.join(broca_records::SESSION_STORAGE_DIR), &side.dir),
-        SessionAddr(broca_core::session_addr(&side.key)),
+        LocalBackend::for_state_root(class.store_root(&side.dir), &side.dir),
+        SessionAddr(addr),
         &SessionTriple {
             project_root: side.key.project_root.display().to_string(),
             harness: side.key.harness.clone(),
@@ -390,39 +407,15 @@ pub(super) async fn seal_before_second_run(side: &Side) -> u64 {
         "the messages before the cut are sealed"
     );
     session.close().await.unwrap();
-    kept
+    chat_start::ordinal(kept)
 }
 
-/// A compaction cut seals the messages before it: the map still names their numbers, and the
-/// request after the cut shows the map's numbers from the cut on. A revert then drops the
-/// newest run: its numbers leave the map, and no later message takes any of them.
-#[tokio::test]
-async fn numbers_before_a_cut_stay_and_a_revert_frees_none_for_reuse() {
-    let side = noted_session(vec![text_step("a4", "Third."), text_step("a5", "Fourth.")]).await;
-    let before = map_rows(&side).await;
-    let kept = seal_before_second_run(&side).await;
-    assert_eq!(map_rows(&side).await, before, "sealed numbers stay");
-    assert_eq!(triples(&before), entry_numbers(&side).await);
-
-    let call = later_run(&side, "r3", "third").await;
-    let after_cut = map_rows(&side).await;
-    assert_eq!(triples(&after_cut), entry_numbers(&side).await);
-    assert_eq!(
-        after_cut[..before.len()],
-        before[..],
-        "earlier numbers stay"
-    );
-    assert_unique(&after_cut);
-    let reply = after_cut.iter().map(|row| row.ordinal).max().unwrap();
-    assert_eq!(
-        shown_numbers(&prompt_at(&side, call)),
-        tags_in(&after_cut, kept..reply),
-        "the request after the cut shows the map's numbers from the cut on"
-    );
-
-    // A revert to r3's input: r9 takes its place, left unfinished as a crash leaves a run.
-    closed(&side).await;
-    let mut session = writer(&side).await;
+/// Reverts to the input of run r3, whose text is `third`: r9 takes its place, left unfinished as
+/// a crash leaves a run. The number of the message reverted to, and the highest part number
+/// before the resent input.
+pub(super) async fn revert_third_run(side: &Side) -> (u64, u64) {
+    closed(side).await;
+    let mut session = writer(side).await;
     let (target_ordinal, target, _) = entry_of(&session, "third").await;
     let high =
         broca_session_loop::entries::lifetime_tag_high(&session.conversation, &session.operations)
@@ -474,6 +467,44 @@ async fn numbers_before_a_cut_stay_and_a_revert_frees_none_for_reuse() {
         .await
         .unwrap();
     session.close().await.unwrap();
+    (chat_start::ordinal(target_ordinal), chat_start::tag(high))
+}
+
+/// A compaction cut seals the messages before it: the map still names their numbers, and the
+/// request after the cut shows the map's numbers from the cut on. A revert then drops the
+/// newest run: its numbers leave the map, and no later message takes any of them.
+#[tokio::test]
+async fn numbers_before_a_cut_stay_and_a_revert_frees_none_for_reuse() {
+    chat_start::at_each_start(|| {
+        Box::pin(numbers_before_a_cut_stay_and_a_revert_frees_none_for_reuse_at())
+    })
+    .await;
+}
+
+async fn numbers_before_a_cut_stay_and_a_revert_frees_none_for_reuse_at() {
+    let side = noted_session(vec![text_step("a4", "Third."), text_step("a5", "Fourth.")]).await;
+    let before = map_rows(&side).await;
+    let kept = seal_before_second_run(&side).await;
+    assert_eq!(map_rows(&side).await, before, "sealed numbers stay");
+    assert_eq!(triples(&before), entry_numbers(&side).await);
+
+    let call = later_run(&side, "r3", "third").await;
+    let after_cut = map_rows(&side).await;
+    assert_eq!(triples(&after_cut), entry_numbers(&side).await);
+    assert_eq!(
+        after_cut[..before.len()],
+        before[..],
+        "earlier numbers stay"
+    );
+    assert_unique(&after_cut);
+    let reply = after_cut.iter().map(|row| row.ordinal).max().unwrap();
+    assert_eq!(
+        shown_numbers(&prompt_at(&side, call)),
+        tags_in(&after_cut, kept..reply),
+        "the request after the cut shows the map's numbers from the cut on"
+    );
+
+    let (target_ordinal, high) = revert_third_run(&side).await;
     let reverted = tags_in(&after_cut, target_ordinal..u64::MAX);
     let after_revert = map_rows(&side).await;
     assert_eq!(triples(&after_revert), entry_numbers(&side).await);
@@ -505,6 +536,10 @@ async fn numbers_before_a_cut_stay_and_a_revert_frees_none_for_reuse() {
 /// number nothing, with no rows.
 #[tokio::test]
 async fn a_session_that_numbers_nothing_says_so() {
+    chat_start::at_each_start(a_session_that_numbers_nothing_says_so_at).await;
+}
+
+async fn a_session_that_numbers_nothing_says_so_at() {
     let side = side(vec![text_step("a1", "hello")], false, false).await;
     let unwritten = map_page(&side, None, None).await;
     assert_eq!(unwritten, TagMapResponse::unnumbered());
