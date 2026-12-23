@@ -7,6 +7,7 @@ pub mod complete;
 mod complete_consent_tests;
 pub mod consent;
 pub(crate) mod extract;
+mod guides;
 pub mod held;
 mod held_images;
 #[cfg(test)]

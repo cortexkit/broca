@@ -750,6 +750,10 @@ impl LlmTools {
         let omitted = narrow(&request.params, &mut tools)?;
         let mut answer =
             json!({"generation":generation,"tools":tools,"capabilities":{"late_results":true}});
+        let guides = super::guides::of(&answer["tools"]);
+        if !guides.is_empty() {
+            answer["capability_guides"] = json!(guides);
+        }
         if let Some(composition) = request.composition {
             answer["composition_digest"] = json!(hash(
                 &serde_json::to_value(composition).expect("composition encodes")
