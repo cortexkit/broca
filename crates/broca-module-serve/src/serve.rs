@@ -365,6 +365,10 @@ pub fn process_launch_id() -> &'static str {
 
 /// Refuse an execute-class op whose bound project root no longer exists.
 ///
+/// A session stays filed under the folder it was created in, on every computer it moves to. So the
+/// folder its scope works in now, `stamped`, is as good as that one: after a move, the first is a
+/// path of the other computer.
+///
 /// Directory-keyed sessions retain the legacy admission guard for `session.send` and
 /// `session.import`: both create durable state under a folder-derived identity. The fixed
 /// unscoped namespace is not a folder and is exempt from the directory check.
@@ -384,21 +388,27 @@ pub fn process_launch_id() -> &'static str {
 /// The reported code deliberately matches the one the daemon uses when it refuses a bind for
 /// the same reason, so a caller that already handles it sees no change when the refusal moves
 /// from bind time to op time.
-async fn execute_class_root_refusal(session: &BrocaBindIdentity) -> Option<String> {
+async fn execute_class_root_refusal(
+    session: &BrocaBindIdentity,
+    stamped: Option<&crate::scope_workdir::StampedProject>,
+) -> Option<String> {
     // The unscoped namespace is a storage key, not a directory, so this guard does not apply.
     if session.project_root.as_os_str()
         == std::ffi::OsStr::new(broca_protocol::session::UNSCOPED_SESSION_ROOT)
     {
         return None;
     }
+    let current = stamped.and_then(|stamped| stamped.workdir.as_ref());
     // `tokio::fs` runs the stat on the blocking pool: a slow or network filesystem must not
     // stall the runtime worker that also carries other sessions' frames and streams.
-    if tokio::fs::metadata(&session.project_root).await.is_ok() {
-        return None;
+    for folder in current.into_iter().chain([&session.project_root]) {
+        if tokio::fs::metadata(folder).await.is_ok() {
+            return None;
+        }
     }
     Some(format!(
         "project root does not exist: {}",
-        session.project_root.display()
+        current.unwrap_or(&session.project_root).display()
     ))
 }
 

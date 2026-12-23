@@ -1850,6 +1850,9 @@ directory revives the session; nothing about it was destroyed.
 The exact `broca-unscoped-v1` storage namespace is exempt: it is never a filesystem
 directory, even if a directory with that name exists in the process's working directory.
 Legacy directory-root sessions retain the guard.
+A scoped session is also accepted when the folder its scope names (`workdir`) exists: a session
+keeps its `project_root` when it moves to another computer, where that path means nothing. The
+refusal then names `workdir`.
 
 **This is deliberate.** Writes create durable state under a key derived from the bind
 triple, and appending new state beneath a root that is gone (or running tools there) is

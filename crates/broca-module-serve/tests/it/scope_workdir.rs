@@ -351,6 +351,19 @@ async fn existing_sessions_keep_their_key_and_new_scoped_sessions_use_workdir() 
             .await;
         }
     }
+
+    // A session that came from another computer keeps that computer's path as its key.
+    let theirs = BindIdentity::new(
+        "/home/another-user/app",
+        rig.session.harness.clone(),
+        "from-another-computer",
+    );
+    rig.store
+        .record_session(&broca_core::session_addr(&theirs), &theirs)
+        .unwrap();
+    bind_stamped(&mut rig, 14, "from-another-computer", &elsewhere).await;
+    let run = send_and_settle(&mut rig, 14, "first-here").await;
+    assert_keyed_by_bind(&rig, &theirs, &[run], Some(&elsewhere)).await;
     rig.finish().await;
 }
 

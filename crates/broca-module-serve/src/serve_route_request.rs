@@ -583,7 +583,9 @@ where
             } else {
                 inherit_frozen
             };
-            if let Some(detail) = execute_class_root_refusal(session).await {
+            if let Some(detail) =
+                execute_class_root_refusal(session, bind.stamped_project.as_ref()).await
+            {
                 return send_error(
                     writer,
                     ver,
@@ -1223,7 +1225,9 @@ where
                     .await;
                 }
             };
-            if let Some(detail) = execute_class_root_refusal(session).await {
+            if let Some(detail) =
+                execute_class_root_refusal(session, bind.stamped_project.as_ref()).await
+            {
                 log_refused_import(
                     OP_IMPORT,
                     session,
