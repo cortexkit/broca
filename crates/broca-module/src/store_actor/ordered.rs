@@ -535,6 +535,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } else {
             crate::store_entries::all_entries(&self.session).await?
         };
+        let entries = crate::chat_border::with_border(&self.session, entries);
         let floor = broca_session_loop::run::signed_floor(
             &self.session,
             &self.parts,

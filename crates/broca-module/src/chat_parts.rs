@@ -28,8 +28,11 @@ use broca_records::session_storage::StorageClass;
 use broca_session_store::backend::{LocalBackend, SessionBackend};
 use broca_session_store::head::EarlierPart;
 use broca_session_store::session::{PartError, SealedPart, Session, SessionError};
+use cortexkit_role_llm_runner::errors::SealedHistoryRefusal;
 use cortexkit_role_llm_runner::sealed::SealedThrough;
 
+use crate::chat_border::{message_before, EarlierMessages};
+use crate::registry::RegistryHandle;
 use crate::serve::ServeError;
 use crate::store_open::StoreRuntime;
 
@@ -251,4 +254,32 @@ pub(crate) async fn message_by_id(
 ) -> Result<Option<u64>, ServeError> {
     let found = ask_parts!(earlier, rows => rows.by_mid(mid).await)?;
     Ok(found.map(|entry| entry.ordinal))
+}
+
+/// Finds older messages for the actors of a registry's sessions, in the parts its store runtime
+/// reads. It holds the registry's handle, as each of those actors does, and not the runtime.
+pub(crate) struct ActorsParts(pub(crate) RegistryHandle);
+
+#[async_trait::async_trait]
+impl EarlierMessages for ActorsParts {
+    async fn message_by_id(
+        &self,
+        parts: &[EarlierPart],
+        mid: &str,
+    ) -> Result<Option<u64>, SealedHistoryRefusal> {
+        let Some(store) = self.0.store_runtime() else {
+            return message_before(None, parts, mid).await;
+        };
+        let store = store.as_ref();
+        match message_by_id(Earlier { store, parts }, mid).await {
+            Ok(found) => Ok(found),
+            Err(ServeError::SealedPartUnreadable { through, reason }) => Err(
+                SealedHistoryRefusal::sealed_part_unreadable(&through, reason.reason()),
+            ),
+            Err(error) => {
+                tracing::warn!(?error, "looking for a message in a chat's earlier parts");
+                message_before(None, parts, mid).await
+            }
+        }
+    }
 }

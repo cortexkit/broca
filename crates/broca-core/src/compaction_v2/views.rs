@@ -2,7 +2,7 @@
 
 use cortexkit_compaction_view::{render, rules::Floor};
 use cortexkit_role_compaction::{
-    read::{Cursor, Detail, Entry, Head, ReadPage, ReadRequest, Select},
+    read::{Cursor, Detail, Entry, Head, ReadPage, ReadRequest, Role, Select},
     rules::ProviderRules,
     view::{EditOp, View, ViewRefusal},
 };
@@ -48,12 +48,33 @@ pub fn check(
     check_boundary(entries, next, provider_rules, floor, plan_version)
 }
 
-/// The entry a moved-in session's move cut through: the one its compaction provider's first view
-/// of the moved head cuts through, by the id the provider names it with and its ordinal.
+/// The entry no view of a moved-in session may cut before, by the id the provider names it with
+/// and its ordinal: the one its compaction provider's first view of the moved head cuts through,
+/// or, on a session that continues a chat whose older messages stayed in other stores, the last of
+/// those messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MovedThrough {
     pub mid: String,
     pub ordinal: u64,
+    /// The highest part number up to and including the entry, when it is such an older message.
+    /// `None` when the session holds the entry itself.
+    pub tag_checkpoint: Option<u64>,
+}
+
+impl MovedThrough {
+    /// What stands in front of the session's own entries for an entry that another store holds, so
+    /// that a view can cut through it. It has no parts, so rendering leaves it out under every
+    /// view, and under none. `None` when the session holds the entry itself.
+    pub fn stand_in(&self) -> Option<Entry> {
+        self.tag_checkpoint?;
+        Some(Entry::new(
+            self.ordinal,
+            &self.mid,
+            Role::System,
+            0,
+            Vec::new(),
+        ))
+    }
 }
 
 /// The entry `view`'s cut goes through, if it has a cut.
@@ -66,10 +87,11 @@ pub fn cut_through(view: &View) -> Option<&str> {
 
 /// On a moved-in session, every view must cut through the entry the move cut through, or a later
 /// one (the compaction contract's MV7): the parts before it were numbered under the source host's
-/// rules, so no view may show them. A view with no cut, or cutting through an earlier entry,
-/// refuses `cut_before_move`. `through_ordinal` is the ordinal of the entry the cut goes through,
-/// which the history before the window holds too (the move's cut sealed it); `None` when the
-/// session holds no such entry, which the view's own check refuses by name.
+/// rules, or aren't in this session at all, so no view may show them. A view with no cut, or
+/// cutting through an earlier entry, refuses `cut_before_move`. `through_ordinal` is the ordinal
+/// of the entry the cut goes through, which the history before the window holds too (the move's
+/// cut sealed it); `None` when the session holds no such entry, which the view's own check refuses
+/// by name.
 pub fn check_moved(
     view: &View,
     moved: Option<&MovedThrough>,

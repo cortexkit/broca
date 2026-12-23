@@ -367,6 +367,7 @@ fn compaction_v2_a_moved_session_refuses_views_cutting_before_the_move() {
     let moved = views::MovedThrough {
         mid: "m-moved".into(),
         ordinal: 4,
+        tag_checkpoint: None,
     };
     let cut = |through: &str| {
         View::seal(

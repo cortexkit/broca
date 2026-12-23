@@ -25,6 +25,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .await));
             return;
         }
+        if let Request::InEarlierPart { mid, reply } = request {
+            self.answer_in_earlier_part(&mid, reply);
+            return;
+        }
         // A seal's own deletions come due a grace period after it, but earlier ones may be due.
         let seals = matches!(request, Request::Seal { .. });
         let active = self
