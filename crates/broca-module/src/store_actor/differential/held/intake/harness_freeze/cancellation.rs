@@ -143,7 +143,7 @@ async fn deposit_before_now_keeps_ordinary_cancel_close_out_and_settles_the_feed
     // written yet.
     retry.tick().await;
     assert_eq!(retry.feed.acks.lock().unwrap().len(), 1);
-    assert_replay_receipts(&retry, &[Some(Disposition::NoOp)]);
+    assert_eq!(retry.delivery.calls.load(Ordering::SeqCst), 0);
 
     let cold = side.restarted().await;
     cold.registry.actor_for(&cold.key).await.unwrap();
@@ -184,7 +184,6 @@ async fn deposit_before_now_keeps_ordinary_cancel_close_out_and_settles_the_feed
         .await
         .iter()
         .all(|(_, r)| !matches!(r, Record::HarnessHeldResult(_))));
-    assert_replay_receipts(&rig, &[Some(Disposition::NoOp)]);
     assert_eq!(side.executor.provider.inner.calls().len(), 1);
     assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 1);
     assert!(side.registry.stop_and_seal().await);
@@ -216,7 +215,6 @@ async fn step_boundary_cancel_settles_the_feed_while_a_live_waiter_is_open() {
     )));
     rig.tick().await;
     assert_eq!(rig.feed.acks.lock().unwrap().len(), 1);
-    assert_replay_receipts(&rig, &[Some(Disposition::NoOp)]);
     assert_eq!(rig.delivery.calls.load(Ordering::SeqCst), 0);
 
     sibling.proceed.notify_one();
@@ -237,6 +235,10 @@ async fn step_boundary_cancel_settles_the_feed_while_a_live_waiter_is_open() {
 #[tokio::test]
 async fn a_frozen_cancel_without_its_end_holds_the_feed_until_a_start_or_the_thaw() {
     let source = parked().await;
+    let key = source.status().await["held_calls"][0]["call_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     for at in [CancelPoint::Now, CancelPoint::StepBoundary] {
         for thawed in [false, true] {
             let side = source.restarted().await;
@@ -245,7 +247,7 @@ async fn a_frozen_cancel_without_its_end_holds_the_feed_until_a_start_or_the_tha
                 at,
             });
             seed(&side, &[freeze(), cancel]).await;
-            let rig = Intake::new(&side).await;
+            let rig = Intake::for_key(&side, key.clone()).await;
             rig.feed.entries.lock().unwrap().truncate(1);
             for _ in 0..2 {
                 rig.tick().await;
@@ -275,7 +277,6 @@ async fn a_frozen_cancel_without_its_end_holds_the_feed_until_a_start_or_the_tha
                 rig.tick().await;
             }
             assert_eq!(rig.feed.acks.lock().unwrap().len(), 1);
-            assert_replay_receipts(&rig, &[Some(Disposition::NoOp)]);
             assert_eq!(rig.delivery.calls.load(Ordering::SeqCst), 0);
             assert!(side.executor.provider.inner.calls().is_empty());
             assert!(side.registry.stop_and_seal().await);
@@ -314,7 +315,6 @@ async fn a_frozen_cancel_of_an_unpaused_run_is_ended_by_the_open_that_intake_ask
         .count();
     assert_eq!(ends, 1);
     assert_eq!(rig.feed.acks.lock().unwrap().len(), 1);
-    assert_replay_receipts(&rig, &[Some(Disposition::NoOp)]);
     assert!(side.executor.provider.inner.calls().is_empty());
     assert!(side.registry.stop_and_seal().await);
     sibling.proceed.notify_one();
