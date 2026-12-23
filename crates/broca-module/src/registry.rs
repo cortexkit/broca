@@ -476,6 +476,7 @@ mod harness_move;
 mod idle_warm;
 pub mod leaving;
 pub(crate) mod media_head;
+mod moving_in;
 mod parked;
 mod run_event_fetch;
 pub mod store_move;
@@ -1371,6 +1372,7 @@ impl LineageRegistry {
                 retention: std::sync::OnceLock::new(),
                 late_results: std::sync::OnceLock::new(),
                 forks: std::sync::OnceLock::new(),
+                package_sources: moving_in::Sources::default(),
                 owners: Mutex::new(HashMap::new()),
                 restore_fences: Default::default(),
                 store_restorer: std::sync::OnceLock::new(),
@@ -2286,7 +2288,7 @@ impl LineageRegistry {
     ) -> Result<crate::store_import::StoreOutcome, OpenError> {
         use crate::actor::LineageCmd;
         use crate::store_import::{StoreCommand, StoreOutcome};
-        let creates = matches!(command, StoreCommand::Import(_));
+        let creates = matches!(command, StoreCommand::Import(_) | StoreCommand::MoveIn(_));
         // An import that asks for retention creates its session in the ephemeral store, as a
         // send that does.
         let retention = match &command {
@@ -3785,6 +3787,8 @@ struct Inner {
         std::sync::OnceLock<std::sync::Weak<crate::late_results_puller::LateResultsIntake>>,
     /// Serves the fork operations of the heads kept in the session store, made on the first one.
     forks: std::sync::OnceLock<Arc<crate::fork_answer::ForkManager>>,
+    /// Where the packages of chats that move here are read.
+    package_sources: moving_in::Sources,
     /// Who owns each session whose ownership was read lately, for the reader census, which
     /// must not read storage itself. Bounded: emptied when it reaches [`OWNERS_CACHED`].
     owners: Mutex<HashMap<LineageKey, OwnerFacts>>,

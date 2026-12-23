@@ -5,11 +5,22 @@ fn part() -> Value {
     json!({"store": "broca", "locator": "p1.a.b", "incarnation": "c"})
 }
 
+fn import() -> Value {
+    json!({
+        "package": {
+            "runner_module": "example-runner", "package_id": "p-1", "bytes": 3, "sha256": "d"
+        },
+        "move_id": "m", "to": "broca", "model": {"provider": "example", "model": "m-1"},
+        "request_key": "k"
+    })
+}
+
 /// The operations aren't released yet, so they are answered as any unknown method is.
 #[test]
 fn the_operations_are_unknown_until_they_are_served() {
     const { assert!(!SERVED) }
     for (method, params) in [
+        (ops::HARNESS_MOVE_IMPORT, import()),
         (
             ops::SEALED_HISTORY_LEAVE,
             json!({"move_id": "m", "request_key": "k"}),
@@ -80,7 +91,17 @@ fn requests_decode_strictly_and_a_refusal_names_the_member() {
         panic!("a freeze decodes as one")
     };
     assert_eq!(serde_json::to_value(request).unwrap(), freeze);
+    let Operation::Import(request) = decode(ops::HARNESS_MOVE_IMPORT, &import(), true)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("another operation");
+    };
+    assert_eq!(serde_json::to_value(&request).unwrap(), import());
+    let mut later = import();
+    later["package"]["later"] = json!(1);
     for (method, params, field) in [
+        (ops::HARNESS_MOVE_IMPORT, later, "later"),
         (
             ops::HARNESS_MOVE_FREEZE,
             json!({"move_id": "m", "request_key": "k", "later": 1}),

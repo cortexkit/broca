@@ -16,7 +16,7 @@ use super::*;
 use crate::serve::ServeError;
 
 /// The session as stored, read through the module's store wherever it keeps it.
-async fn stored(
+pub(super) async fn stored(
     side: &Side,
 ) -> Arc<crate::store_read::StoredView<broca_session_store::backend::LocalBackend>> {
     let store = side
@@ -68,7 +68,7 @@ async fn read_as(
     serve_tag_read(side, &TagReadRequest::new(tag, call_key), principal, scope).await
 }
 
-async fn serve_tag_read(
+pub(super) async fn serve_tag_read(
     side: &Side,
     request: &TagReadRequest,
     principal: &broca_protocol::BindPrincipal,
@@ -482,23 +482,71 @@ pub(super) fn mover() -> (broca_protocol::BindPrincipal, broca_protocol::Session
     (owner, scope)
 }
 
-/// Thalamus's published OpenCode 2 export, its side file, and the part number its import starts
-/// above.
-fn published_export() -> (Value, Option<Vec<u8>>, u64) {
-    let folder = super::head_import_input().join("opencode2");
-    let read = |name: &str| std::fs::read(folder.join(name)).unwrap();
-    let reply: Value = serde_json::from_slice(&read("reply.json")).unwrap();
-    (
-        serde_json::from_slice(&read("export.json")).unwrap(),
-        Some(read("export.sends.json")),
-        reply["tag_floor"].as_u64().unwrap(),
-    )
+/// A chat of another harness as a file, and what its import needs beside it.
+pub(super) struct Exported {
+    harness: broca_wire::head_import::ImportHarness,
+    session: String,
+    export: Vec<u8>,
+    /// The files beside the export, by the ending that replaces its own.
+    beside: Vec<(&'static str, Vec<u8>)>,
+    /// The highest part number that the chat gave before.
+    floor: u64,
 }
 
-/// An OpenCode 2 export of questions and answers. A session whose chat begins above message 1
-/// takes it from an import. It doesn't take [`published_export`], where a message holds its own
-/// tool results: their row would need an id that broca mints.
-pub(super) fn plain_export() -> (Value, Option<Vec<u8>>, u64) {
+/// Thalamus's published export in `folder` of the fixtures.
+fn published(folder: &std::path::Path) -> Exported {
+    use broca_wire::head_import::ImportHarness;
+    let read = |name: &str| std::fs::read(folder.join(name)).ok();
+    let (harness, export) = match read("export.json") {
+        Some(export) => (ImportHarness::OpenCode2, export),
+        None => (ImportHarness::Pi, read("export.jsonl").unwrap()),
+    };
+    // An OpenCode export is one value, a Pi export a line for each entry after the session's own.
+    let first = serde_json::Deserializer::from_slice(&export)
+        .into_iter::<Value>()
+        .next();
+    let first = first.unwrap().unwrap();
+    let session = first["info"]["id"].as_str().or(first["id"].as_str());
+    let reply = read("reply.json");
+    let reply: Option<Value> = reply.map(|reply| serde_json::from_slice(&reply).unwrap());
+    let beside = ["sends.json", "calls.json"];
+    Exported {
+        harness,
+        session: session.unwrap().to_owned(),
+        beside: beside
+            .into_iter()
+            .filter_map(|ending| Some((ending, read(&format!("export.{ending}"))?)))
+            .collect(),
+        export,
+        // The exports of calls come without a reply. Without a floor the numbers that a test asks
+        // for would be ones that a run gave after a cut, which count from the cut in a chat that
+        // begins at message 1, and from the chat's highest number in any other.
+        floor: reply.map_or(40, |reply| reply["tag_floor"].as_u64().unwrap()),
+    }
+}
+
+/// Thalamus's published OpenCode 2 export, its side file, and the part number its import starts
+/// above.
+fn published_export() -> Exported {
+    published(&super::head_import_input().join("opencode2"))
+}
+
+/// Every export that Thalamus published, by the name of its folder.
+pub(super) fn published_exports() -> Vec<(String, Exported)> {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../ck-session-import/tests/fixtures");
+    let mut exports = Vec::new();
+    for kind in ["thalamus-export-v1", "thalamus-export-calls-v1"] {
+        for harness in ["opencode2", "pi"] {
+            let folder = fixtures.join(kind).join(harness);
+            exports.push((format!("{kind}/{harness}"), published(&folder)));
+        }
+    }
+    exports
+}
+
+/// An OpenCode 2 export of questions and answers.
+pub(super) fn plain_export() -> Exported {
     let said = |at: u64| {
         let (id, times) = (format!("msg_{at}"), json!({"created": 1_000 * at}));
         if at % 2 == 1 {
@@ -509,32 +557,43 @@ pub(super) fn plain_export() -> (Value, Option<Vec<u8>>, u64) {
     };
     let messages: Vec<Value> = (1..=6).map(said).collect();
     let export = json!({"info": {"id": "ses_plain"}, "messages": messages});
-    (export, None, 40)
+    Exported {
+        harness: broca_wire::head_import::ImportHarness::OpenCode2,
+        session: "ses_plain".into(),
+        export: serde_json::to_vec(&export).unwrap(),
+        beside: Vec::new(),
+        floor: 40,
+    }
 }
 
-/// An empty session, and the command that imports `export` into it, with its side file and the
-/// part number it starts above, which can be given again. The session's runs answer with `steps`.
+/// An empty session, and the command that imports `export` into it, with the files beside
+/// it and the part number it starts above, which can be given again. The session's runs answer with `steps`.
 pub(super) async fn session_to_import(
     steps: Vec<Vec<NormalizedEvent>>,
-    (export, sends, floor): (Value, Option<Vec<u8>>, u64),
+    exported: Exported,
 ) -> (Side, impl Fn() -> crate::store_import::StoreCommand) {
-    use broca_wire::head_import::{FileImportParams, ImportHarness, ImportOrigin, ImportSource};
+    use broca_wire::head_import::{FileImportParams, ImportOrigin, ImportSource};
     use sha2::Digest as _;
-    let session_id = export["info"]["id"].as_str().unwrap().to_owned();
-    let export = serde_json::to_vec(&export).unwrap();
+    let Exported {
+        harness,
+        session: session_id,
+        export,
+        beside,
+        floor,
+    } = exported;
     let side = side(steps, false, true).await;
     let source = side.dir.join("import-source");
     std::fs::create_dir_all(&source).unwrap();
     let path = source.join("head.json");
     std::fs::write(&path, &export).unwrap();
-    if let Some(sends) = sends {
-        std::fs::write(source.join("head.sends.json"), sends).unwrap();
+    for (ending, bytes) in beside {
+        std::fs::write(source.join(format!("head.{ending}")), bytes).unwrap();
     }
     let (principal, scope) = mover();
     let params = FileImportParams {
         import_id: "imp-1".into(),
         source: ImportSource {
-            harness: ImportHarness::OpenCode2,
+            harness,
             path: path.display().to_string(),
             session: session_id.clone(),
             sha256: format!("{:x}", sha2::Sha256::digest(&export)),
@@ -598,7 +657,7 @@ pub(super) async fn movers_run(
 /// A session that imported `export`, then ran one turn on the
 /// compaction contract, rendering part numbers, whose model called a tool. The number of
 /// messages the import placed.
-async fn imported_session(export: (Value, Option<Vec<u8>>, u64)) -> (Side, u64) {
+async fn imported_session(export: Exported) -> (Side, u64) {
     let steps = vec![tool_step("b1"), text_step("b2", "Read it.")];
     let (side, import) = session_to_import(steps, export).await;
     match side
@@ -635,7 +694,7 @@ async fn a_number_on_an_imported_message_is_unknown_tag() {
         .await;
 }
 
-async fn a_number_on_an_imported_message_is_unknown_tag_in(export: (Value, Option<Vec<u8>>, u64)) {
+async fn a_number_on_an_imported_message_is_unknown_tag_in(export: Exported) {
     let (side, placed) = imported_session(export).await;
     let (key, shown) = the_call(&side).await;
     let rows = map_rows(&side).await;

@@ -15,14 +15,14 @@ use sha2::{Digest as _, Sha256};
 
 const READER: &str = "other-runner";
 
-fn picture() -> Vec<u8> {
+pub(super) fn picture() -> Vec<u8> {
     let mut bytes = b"%PDF-1.7\n".to_vec();
     bytes.extend((0..5_000u32).flat_map(u32::to_le_bytes));
     bytes
 }
 
 /// A session like [`seed_chat`]'s, whose fourth message shows [`picture`].
-async fn seed(rig: &Rig, key: &BindIdentity) -> PartRef {
+pub(super) async fn seed(rig: &Rig, key: &BindIdentity) -> PartRef {
     let backend = LocalBackend::for_state_root(CLASS.store_root(&rig.root), &rig.root);
     let mut session = Session::create(&backend, addr(key), triple(key), &deployment(), false)
         .await
@@ -109,7 +109,7 @@ impl Rig {
     ) -> Result<Page, PackageError> {
         let scope = SendScope::Internal;
         self.registry
-            .package_page_for(Some(principal), &scope, package_id, offset, limit)
+            .package_page(Some(principal), &scope, package_id, offset, limit)
             .await
     }
 
@@ -248,7 +248,7 @@ async fn a_file_is_served_by_pages_and_only_if_the_package_names_it() {
             let package_id = &answer.package_id;
             async move {
                 registry
-                    .media_page_for(
+                    .media_page(
                         Some(&module(READER)),
                         &SendScope::Internal,
                         package_id,
@@ -295,7 +295,10 @@ async fn files_are_read_one_at_a_time_and_packages_made_one_at_a_time() {
         panic!("{entries:?}");
     };
     let packages = Arc::clone(rig.registry.packages());
-    let medium = rig.registry.media_page(&key, id, &file.media_ref, 0, 3);
+    let (reader, scope) = (module(READER), SendScope::Internal);
+    let medium = rig
+        .registry
+        .media_page(Some(&reader), &scope, id, &file.media_ref, 0, 3);
     let mut medium = std::pin::pin!(medium);
     let moment = Duration::from_millis(200);
     let reading = packages.reading.lock().await;
@@ -359,11 +362,6 @@ async fn pages_write_nothing_and_a_package_is_made_once_for_all_of_them() {
         refused.unwrap_err().detail(),
         Some(json!({"field": "offset"}))
     );
-    // This module itself reads the pages of a session it knows, without a route.
-    let page = restarted
-        .registry
-        .package_page(&key, &answer.package_id, 0, 5);
-    assert_eq!(page.await.unwrap().bytes, b"{\"for");
 }
 
 /// Whoever isn't the package's reader or the session's owner learns nothing of either.
@@ -393,11 +391,9 @@ async fn only_the_owner_exports_and_only_the_reader_and_the_owner_read() {
     let scope = SendScope::Internal;
     for stranger in strangers.iter().map(Option::as_ref) {
         let registry = &rig.registry;
-        let page = registry.package_page_for(stranger, &scope, id, 0, 1).await;
+        let page = registry.package_page(stranger, &scope, id, 0, 1).await;
         assert_eq!(page, Err(PackageError::NotPermitted), "{stranger:?}");
-        let page = registry
-            .media_page_for(stranger, &scope, id, "x", 0, 1)
-            .await;
+        let page = registry.media_page(stranger, &scope, id, "x", 0, 1).await;
         assert_eq!(page, Err(PackageError::NotPermitted), "{stranger:?}");
         let release = registry.release_package(stranger, &scope, id).await;
         assert_eq!(release, Err(PackageError::NotPermitted), "{stranger:?}");

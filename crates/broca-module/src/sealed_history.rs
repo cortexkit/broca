@@ -1,15 +1,16 @@
-//! The wire forms of the operations that move a chat to another harness while its closed messages
+//! The wire forms of the operations that move a chat between harnesses while its closed messages
 //! stay where they are: freezing its session, lifting the freeze, handing over the messages in
-//! use, leaving the session for good and releasing a part.
+//! use, taking the chat in elsewhere, leaving the session for good and releasing a part.
 
 use broca_protocol::{BindPrincipal, SendScope};
 use cortexkit_role_llm_runner::ops;
 use cortexkit_role_llm_runner::sealed::{
-    FreezeRequest, LeaveAnswer, LeaveRequest, ReleasePartAnswer, ReleasePartRequest,
+    FreezeRequest, ImportRequest, LeaveAnswer, LeaveRequest, ReleasePartAnswer, ReleasePartRequest,
 };
 use serde_json::Value;
 
 use crate::harness_move::{AbortRequest, MoveAnswer, MoveCaller, MoveRequest};
+use crate::move_in::Project;
 use crate::registry::leaving::SealedHistoryError;
 use crate::registry::{LineageKey, LineageRegistry};
 
@@ -25,6 +26,7 @@ pub const SERVED: bool = false;
 pub enum Operation {
     Freeze(FreezeRequest),
     Abort(AbortRequest),
+    Import(Box<ImportRequest>),
     Leave(LeaveRequest),
     ReleasePart(ReleasePartRequest),
     Package(package::Operation),
@@ -54,6 +56,9 @@ pub fn decode(
     match method {
         ops::HARNESS_MOVE_FREEZE => Some(strict(params).map(Operation::Freeze)),
         ops::HARNESS_MOVE_ABORT => Some(strict(params).map(Operation::Abort)),
+        ops::HARNESS_MOVE_IMPORT => {
+            Some(strict(params).map(|request| Operation::Import(Box::new(request))))
+        }
         ops::SEALED_HISTORY_LEAVE => Some(strict(params).map(Operation::Leave)),
         ops::SEALED_HISTORY_RELEASE_PART => Some(strict(params).map(Operation::ReleasePart)),
         _ => Some(package::decode(method, params)?.map(Operation::Package)),
@@ -67,13 +72,14 @@ fn strict<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, SealedHis
     })
 }
 
-/// Runs `operation` for the caller of a route bound to `session`. A part's release names its
-/// own session, so there the route only says who asks.
+/// Runs `operation` for the caller of a route bound to `session`, which is in `project`. A part's
+/// release names its own session, so there the route only says who asks.
 pub async fn run(
     registry: &LineageRegistry,
     session: &LineageKey,
     principal: Option<&BindPrincipal>,
     scope: &SendScope,
+    project: Option<Project>,
     operation: Operation,
 ) -> Result<Value, SealedHistoryError> {
     let harness_move = |request| async {
@@ -90,6 +96,10 @@ pub async fn run(
     let answer = match operation {
         Operation::Freeze(request) => harness_move(MoveRequest::Freeze(request)).await?,
         Operation::Abort(request) => harness_move(MoveRequest::Abort(request)).await?,
+        Operation::Import(request) => {
+            let taken = registry.move_in(session, principal, scope, project, *request);
+            serde_json::to_value(taken.await?)
+        }
         Operation::Leave(request) => {
             registry
                 .leave_session(session, principal, scope, &request)

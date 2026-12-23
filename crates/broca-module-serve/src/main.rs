@@ -1094,6 +1094,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         stop: bus_stop,
     }
     .spawn();
+    // The packages of chats that come here from other runners.
+    registry.read_packages_through(Arc::new(broca_module_serve::package_routes::PackageRoutes(
+        plan_conn.clone(),
+    )));
     // Fetch-plan admission uses a consumer connection of its own, keeping its short-lived fetch
     // routes apart from the long-lived routes the model's tool calls are dispatched on.
     registry.set_plan_admitter(Arc::new(

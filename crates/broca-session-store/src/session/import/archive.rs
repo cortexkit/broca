@@ -13,13 +13,28 @@
 //!
 //! A session from the other constructors isn't checked here: what it accepted before archives
 //! existed, it still accepts.
+//!
+//! A chat that moves here and goes on is imported by the same rules into a session that isn't an
+//! archive, though it starts and is numbered like one ([`Kind::GoesOn`]). It takes three things
+//! that would be damage in a sealed part:
+//!
+//! - A text that went out with a tool result, as the record that puts it into the next request.
+//!   No model is sent a sealed message, so there the text stands only in the facts for readers.
+//! - Ids of the form this store mints. The messages keep the ids they had, and a chat that ran
+//!   here before got them from another session. Its rows are found through the id map, which
+//!   such a session asks about these ids too. A row the import adds may also have the id this
+//!   session mints for it.
+//! - No row at all, when every message of the chat is sealed.
 
 use std::collections::HashMap;
 
 use broca_protocol::caller::RunFinishReason;
+use broca_protocol::content::{ContentBlock, Message};
+use broca_protocol::ids::ToolCallId;
 use broca_protocol::json::Json;
 use broca_protocol::tags::compaction::numbered_parts;
 
+use super::super::read::minted_seq;
 use super::calls::{CallCheck, ImportedRow};
 use super::is_broca_id_form;
 use super::numbers::{part_numbers, HighMarks, NumberedRow};
@@ -29,23 +44,40 @@ use crate::record::{
     EntryFacts, ImportedId, ImportedIdMap, ImportedIds, Input, Placement, Record, Stream, TurnFacts,
 };
 
+/// What an import is written into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::session) enum Kind {
+    /// A sealed part of a chat, which nothing but further imports is ever added to.
+    Archive,
+    /// The session in which the chat goes on.
+    GoesOn,
+}
+
 /// A whole imported group: a seeded run's start naming the import's id map, its rows with their
 /// facts, and the run's completed end.
 #[derive(Debug)]
 pub(in crate::session) struct Group<'a> {
     pub(in crate::session) run_id: &'a str,
     pub(in crate::session) ids: &'a ImportedIds,
-    /// The ordinal and id of each row; never empty.
-    rows: Vec<(u64, &'a str)>,
+    /// The rows. Only a session that goes on takes a group without any.
+    rows: Vec<GroupRow<'a>>,
     /// For each row with display facts, the position of its entry facts among the records, and
     /// the value to store in them.
     pub(in crate::session) displays: Vec<(usize, Json)>,
 }
 
+#[derive(Debug)]
+struct GroupRow<'a> {
+    ordinal: u64,
+    mid: &'a str,
+    /// The seq of the row's entry facts, which an id minted here names.
+    facts_seq: u64,
+}
+
 impl Group<'_> {
-    /// The ordinal of the group's last row.
-    pub(in crate::session) fn last(&self) -> u64 {
-        self.rows.last().expect("a group holds a row").0
+    /// The ordinal of the group's last row, or `None` when it placed none.
+    pub(in crate::session) fn last(&self) -> Option<u64> {
+        self.rows.last().map(|row| row.ordinal)
     }
 }
 
@@ -53,6 +85,7 @@ impl Group<'_> {
 /// after `placed` and the part numbers after `marks`, and checks each group. Between groups only
 /// ledger records may come. An error says what is wrong.
 pub(in crate::session) fn groups<'a>(
+    kind: Kind,
     placed: u64,
     marks: HighMarks,
     records: impl Iterator<Item = (u64, &'a Record)>,
@@ -96,7 +129,7 @@ pub(in crate::session) fn groups<'a>(
                     return Err(format!("run end {seq} didn't complete its import"));
                 }
                 let group = open.take().expect("matched above");
-                groups.push(group.close(seq, &mut marks)?);
+                groups.push(group.close(kind, seq, &mut marks)?);
             }
             (Record::Input(input), Some(group)) => {
                 if input.placement != Placement::Imported || input.run_id != group.group.run_id {
@@ -119,7 +152,7 @@ pub(in crate::session) fn groups<'a>(
             }
             (Record::EntryFacts(facts), Some(group)) => {
                 let row = group.row_of(facts.ordinal)?;
-                if row.facts.replace((position, facts)).is_some() {
+                if row.facts.replace((position, seq, facts)).is_some() {
                     return Err(format!("message {} has its facts twice", facts.ordinal));
                 }
             }
@@ -127,6 +160,17 @@ pub(in crate::session) fn groups<'a>(
                 let row = group.row_of(turn.ordinal)?;
                 if row.turn.replace(turn).is_some() {
                     return Err(format!("message {} has its turn facts twice", turn.ordinal));
+                }
+            }
+            (Record::ResultAppend(append), Some(group)) if kind == Kind::GoesOn => {
+                let row = group
+                    .row
+                    .as_ref()
+                    .filter(|_| append.run_id == group.group.run_id);
+                if !row.is_some_and(|row| holds_result(&row.input.message, &append.tool_call_id)) {
+                    return Err(format!(
+                        "the text at {seq} doesn't follow the row with its call's result"
+                    ));
                 }
             }
             // Work a run does never comes without a run start, so what is left between groups
@@ -161,8 +205,8 @@ struct OpenGroup<'a> {
 struct Row<'a> {
     ordinal: u64,
     input: &'a Input,
-    /// With their position among the records.
-    facts: Option<(usize, &'a EntryFacts)>,
+    /// With their position among the records, and their seq.
+    facts: Option<(usize, u64, &'a EntryFacts)>,
     turn: Option<&'a TurnFacts>,
 }
 
@@ -180,7 +224,7 @@ impl<'a> OpenGroup<'a> {
         let Some(row) = self.row.take() else {
             return Ok(());
         };
-        let Some((position, facts)) = row.facts else {
+        let Some((position, facts_seq, facts)) = row.facts else {
             return Err(format!("message {} has no entry facts", row.ordinal));
         };
         self.calls
@@ -204,45 +248,69 @@ impl<'a> OpenGroup<'a> {
         let numbers = part_numbers(facts);
         let numbered = NumberedRow::new(facts, &numbers, || numbered_parts(&row.input.message));
         marks.place(&numbered).map_err(|error| error.to_string())?;
-        self.group.rows.push((row.ordinal, &facts.mid));
+        self.group.rows.push(GroupRow {
+            ordinal: row.ordinal,
+            mid: &facts.mid,
+            facts_seq,
+        });
         Ok(())
     }
 
     /// Ends the group at the run end at `seq`.
-    fn close(mut self, seq: u64, marks: &mut HighMarks) -> Result<Group<'a>, String> {
+    fn close(mut self, kind: Kind, seq: u64, marks: &mut HighMarks) -> Result<Group<'a>, String> {
         self.close_row(marks)?;
         self.calls.finish().map_err(|error| error.to_string())?;
-        if self.group.rows.is_empty() {
+        if self.group.rows.is_empty() && kind == Kind::Archive {
             return Err(format!("the group ending at {seq} placed nothing"));
         }
         Ok(self.group)
     }
 }
 
+fn holds_result(message: &Message, call: &ToolCallId) -> bool {
+    message.content.iter().any(
+        |block| matches!(block, ContentBlock::ToolResult(result) if result.tool_call_id == *call),
+    )
+}
+
 /// Checks the id map `ids` that came with `group`, in a session starting at `first_ordinal`
-/// whose map before it was `previous`.
+/// whose map before it was `previous`. `minting` is what the ids start with that a session which
+/// goes on mints now (`Session::message_id_prefix`), and `None` for an archive.
 pub(in crate::session) fn check_ids(
     first_ordinal: u64,
     previous: Option<&ImportedIdMap>,
     group: &Group<'_>,
     ids: &[ImportedId],
+    minting: Option<&str>,
 ) -> Result<(), String> {
-    // Lookups resolve an id of a reserved form by the position or seq it names, never through
-    // the map.
     let named = ids.iter().map(|id| id.mid.as_str());
-    if let Some(mid) = named
-        .chain(group.rows.iter().map(|(_, mid)| *mid))
-        .find(|mid| is_broca_id_form(mid))
-    {
-        return Err(format!("the id {mid} has a form reserved for native ids"));
+    match minting {
+        // Lookups in an archive resolve an id of a reserved form by the position or seq it names,
+        // never through the map.
+        None => {
+            if let Some(mid) = named
+                .chain(group.rows.iter().map(|row| row.mid))
+                .find(|mid| is_broca_id_form(mid))
+            {
+                return Err(format!("the id {mid} has a form reserved for native ids"));
+            }
+        }
+        // A message this session writes later could get the same one.
+        Some(prefix) => {
+            let mut named = named;
+            if let Some(mid) = named.find(|mid| is_minted_with(mid, prefix)) {
+                return Err(format!("the id {mid} is one this session mints itself"));
+            }
+        }
     }
 
+    let through = group.last().unwrap_or(first_ordinal - 1);
     let mut map = HashMap::with_capacity(ids.len());
     for ImportedId { mid, ordinal } in ids {
         if map.insert(mid.as_str(), *ordinal).is_some() {
             return Err(format!("the id map names {mid} twice"));
         }
-        if !(first_ordinal..=group.last()).contains(ordinal) {
+        if !(first_ordinal..=through).contains(ordinal) {
             return Err(format!(
                 "the id map gives {mid} message {ordinal}, which no row holds"
             ));
@@ -250,7 +318,7 @@ pub(in crate::session) fn check_ids(
     }
     // After a cut (see `Session::cut_import`) the map before it still names the messages dropped.
     // This group takes their numbers, so it may give their ids to other messages, or to none.
-    let first = group.rows.first().expect("a group holds a row").0;
+    let first = group.rows.first().map_or(first_ordinal, |row| row.ordinal);
     let kept = previous.iter().flat_map(|map| &map.ids);
     for earlier in kept.filter(|earlier| earlier.ordinal < first) {
         match map.get(earlier.mid.as_str()) {
@@ -264,12 +332,21 @@ pub(in crate::session) fn check_ids(
             None => return Err(format!("the id map drops {}", earlier.mid)),
         }
     }
-    for (ordinal, mid) in &group.rows {
-        if map.get(mid) != Some(ordinal) {
+    for row in &group.rows {
+        let own = minting.is_some_and(|prefix| {
+            is_minted_with(row.mid, prefix) && minted_seq(row.mid) == Some(row.facts_seq)
+        });
+        if !own && map.get(row.mid) != Some(&row.ordinal) {
             return Err(format!(
-                "the id map doesn't give {mid} its message {ordinal}"
+                "the id map doesn't give {} its message {}",
+                row.mid, row.ordinal
             ));
         }
     }
     Ok(())
+}
+
+fn is_minted_with(mid: &str, prefix: &str) -> bool {
+    mid.strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('.'))
 }

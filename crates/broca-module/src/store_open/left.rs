@@ -150,8 +150,8 @@ impl StoreRuntime {
         &self,
         parts: &[broca_session_store::head::EarlierPart],
         naming: &SessionAddr,
-    ) -> Result<PartsNamed<'_>, String> {
-        let guard = self.part_names.read().await;
+    ) -> Result<PartsNamed, String> {
+        let guard = Arc::clone(&self.part_names).read_owned().await;
         self.name_all(parts, naming)?;
         Ok(PartsNamed { _names: guard })
     }
@@ -261,8 +261,10 @@ impl StoreRuntime {
     }
 
     /// Whether a session names the part in the session at `part`. Names of sessions that are
-    /// gone are removed on the way. A session whose head can't be read still names the part, and
-    /// while the names aren't complete any part may be named.
+    /// gone are removed on the way, and so are those of sessions that never came to need the
+    /// part: a move that names it first and then fails leaves its session empty. A session whose
+    /// head can't be read still names the part, and while the names aren't complete any part may
+    /// be named.
     ///
     /// The caller holds [`Self::part_names_exclusively`], so that no session begins to name the
     /// part after this looked.
@@ -272,15 +274,19 @@ impl StoreRuntime {
         };
         let mut named = false;
         for name in names {
-            let mut gone = true;
-            for class in StorageClass::ALL {
-                gone &= matches!(
-                    self.backend(class)
-                        .read_stored_head(&SessionAddr(name.clone())),
-                    Ok(None)
-                );
-            }
-            if gone {
+            let needs = |stored: Result<Option<(Vec<u8>, _)>, _>| match stored {
+                Ok(None) => false,
+                Ok(Some((stored, _))) => {
+                    broca_session_store::head::open(&stored, self.deployment())
+                        .map_or(true, |(head, _)| lists(&head, part))
+                }
+                Err(_) => true,
+            };
+            let naming = SessionAddr(name.clone());
+            let needed = StorageClass::ALL
+                .into_iter()
+                .any(|class| needs(self.backend(class).read_stored_head(&naming)));
+            if !needed {
                 part_names::remove(&self.state_root, &part.0, &name)?;
             } else {
                 named = true;
@@ -335,9 +341,23 @@ impl StoreRuntime {
     }
 }
 
+/// Whether `head` lists the part in this store's session at `part`. A reference that can't be read
+/// may name any.
+fn lists(head: &broca_session_store::head::Head, part: &SessionAddr) -> bool {
+    let mut earlier = head.earlier().iter();
+    earlier.any(|earlier| {
+        earlier.store == PART_STORE
+            && broca_session_store::session::PartSession::of(
+                &earlier.part.locator,
+                &earlier.part.incarnation,
+            )
+            .map_or(true, |named| named.addr() == part)
+    })
+}
+
 /// Parts that a session about to be created names, kept until this is dropped
 /// ([`StoreRuntime::name_parts`]).
 #[must_use = "the names protect the parts only once the naming session exists"]
-pub struct PartsNamed<'a> {
-    _names: tokio::sync::RwLockReadGuard<'a, ()>,
+pub struct PartsNamed {
+    _names: tokio::sync::OwnedRwLockReadGuard<()>,
 }

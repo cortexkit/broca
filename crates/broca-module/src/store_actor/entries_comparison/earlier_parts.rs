@@ -11,6 +11,7 @@ use crate::serve::{ServeError, ServeHandler, SessionReadRequest};
 
 mod chat;
 mod cuts;
+mod moved_in;
 mod named;
 mod opened;
 mod recorded;

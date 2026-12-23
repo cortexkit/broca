@@ -4638,6 +4638,13 @@ impl RunExecutor for LiveLoopExecutor {
         self.resolve_move_setup(request).await
     }
 
+    async fn signature_form(
+        &self,
+        model: &broca_protocol::request::ModelHandle,
+    ) -> Result<Option<broca_module::move_in::SignatureForm>, String> {
+        self.resolve_signature_form(model)
+    }
+
     async fn check_creating_plan_selection(
         &self,
         plan: &serde_json::Value,

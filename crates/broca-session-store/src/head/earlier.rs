@@ -37,6 +37,22 @@ pub struct SessionBeginning {
     pub earlier: Vec<EarlierPart>,
 }
 
+impl SessionBeginning {
+    /// Why no session can begin here, by the rules its head is held to when it is written and read.
+    pub fn check(&self) -> Result<(), DecodeError> {
+        self.start.check()?;
+        if self.earlier.is_empty() {
+            return Ok(());
+        }
+        let parts = EarlierParts {
+            parts: self.earlier.clone(),
+        };
+        parts
+            .check(&self.start)
+            .map_err(|refused| DecodeError::new("Head", DecodeErrorKind::BadValue(refused)))
+    }
+}
+
 /// The longest texts a part may be named with. The library's own are far shorter; these are the
 /// limits the runners agreed on for passing a reference along.
 const MAX_LOCATOR: usize = 1_024;

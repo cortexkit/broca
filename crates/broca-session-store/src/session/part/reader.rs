@@ -350,9 +350,16 @@ impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
         &self,
         mid: &str,
     ) -> Result<Option<StoredEntry>, SessionError> {
-        // Where the id says its message is, as `Session::find_message` reads it.
-        let candidate = if !is_broca_id_form(mid) {
+        // Where the import's map or the id itself says its message is, as `Session::find_message`
+        // reads it.
+        let form = is_broca_id_form(mid);
+        let imported = if !form || self.place.head.takes_imported_displays() {
             self.imported_ordinal(mid).await?
+        } else {
+            None
+        };
+        let candidate = if imported.is_some() || !form {
+            imported
         } else if let Some(seq) = minted_seq(mid) {
             let mut lookup = FactsLookup::with_pages(self.take_pages());
             let ordinal = self.range().facts_ordinal(seq, mid, &mut lookup).await?;

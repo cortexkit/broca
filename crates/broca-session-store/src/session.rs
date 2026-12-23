@@ -346,6 +346,7 @@ pub fn apply(
             if matches!(record, Record::RunEnd(_)) {
                 drop_finished_repetition(conversation, operations);
             }
+            crate::placement::raise_tag_high(conversation, operations, record);
             Ok(())
         }
     }
@@ -468,6 +469,9 @@ pub struct Session<B: SessionBackend> {
     imported: import::IdMapCache,
     /// The import an archive session prepared last (see `import`).
     checked_import: Option<import::Checked>,
+    /// Whether this is the staged replacement of a session in which a chat goes on, whose import
+    /// is held to other rules than a sealed part's (see `import::archive`).
+    goes_on: bool,
     /// The enrollment's decisions, once read or written (see `enrollment`).
     enrollment: enrollment::OverlayCache,
     /// What the session keeps of its sealed history while it's open (see `entry_by_mid` and
@@ -798,6 +802,7 @@ impl<B: SessionBackend> Session<B> {
             window: OpenLogIndex::from_checkpoint(None, next_seq),
             imported: Default::default(),
             checked_import: None,
+            goes_on: false,
             enrollment: Default::default(),
             sealed_entries: Default::default(),
             observer: None,
@@ -1047,6 +1052,7 @@ impl<B: SessionBackend> Session<B> {
             window,
             imported: Default::default(),
             checked_import: None,
+            goes_on: false,
             enrollment: Default::default(),
             sealed_entries: Default::default(),
             observer: None,
@@ -1728,7 +1734,7 @@ pub use tail::{LedgerTail, ProjectedLedger, ReplayedLedger, StoredLedger};
 mod part;
 pub use part::{
     CallLookup, NoPartRef, NumberedBlock, PageDirection, PartError, PartMedia, PartRef,
-    PartSession, PartThrough, SealedPart,
+    PartSession, PartThrough, SealedPart, SentMessage,
 };
 mod cold;
 pub use cold::Cold;

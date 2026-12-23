@@ -134,7 +134,7 @@ pub struct StoreRuntime {
     startup_shapes: recovery::StartupShapes,
     /// Held shared while a session that names other sessions' parts comes into being, and alone
     /// while such a part is deleted (see [`StoreRuntime::name_parts`]).
-    part_names: tokio::sync::RwLock<()>,
+    part_names: Arc<tokio::sync::RwLock<()>>,
     pub(crate) restart_shapes: Arc<crate::store_actor::restart_shapes::RestartShapes>,
     /// Where each session's run events go once their records are durable; none in tests and
     /// while run events are off.

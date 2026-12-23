@@ -114,7 +114,7 @@ async fn export(module: &Module, answer: FreezeAnswer, view: Option<&View>) {
     let registry = &module.registry;
     let exported = registry.export_session(&module.key, Some(&owner), &scope, &request);
     let exported = exported.await.unwrap();
-    let page = registry.package_page(&module.key, &exported.package_id, 0, 1 << 20);
+    let page = registry.package_page(Some(&owner), &scope, &exported.package_id, 0, 1 << 20);
     let page = page.await.unwrap();
     assert_eq!(page.next_offset, None);
     let (header, entries) = crate::move_package::tests::decoded(&page.bytes);

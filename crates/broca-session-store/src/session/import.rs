@@ -222,6 +222,76 @@ impl<B: SessionBackend> Session<B> {
         receipt: &ImportReceipt,
         move_list: Option<&[u8]>,
     ) -> Result<PreparedImport, SessionError> {
+        self.prepare(records, media, ids, Some((receipt, move_list)))
+            .await
+    }
+
+    /// [`Session::prepare_import`] for an import whose receipt says how the appended messages are
+    /// served, and so can only be made from them: [`Session::store_import_receipt`] stores it
+    /// once they are appended. The session names a receipt from its first batch on, so until then
+    /// it is damaged for every reader. Only a replacement in staging may be in that state.
+    pub async fn prepare_import_without_receipt(
+        &mut self,
+        records: &[Record],
+        media: Vec<NewInputMedia>,
+        ids: Vec<(String, u64)>,
+    ) -> Result<PreparedImport, SessionError> {
+        self.prepare(records, media, ids, None).await
+    }
+
+    /// Stores, synced, the receipt of the import whose records were appended last, and the sealed
+    /// move list it describes.
+    pub async fn store_import_receipt(
+        &self,
+        receipt: &ImportReceipt,
+        move_list: Option<&[u8]>,
+    ) -> Result<(), SessionError> {
+        if self.poisoned {
+            return Err(SessionError::Poisoned);
+        }
+        let Some(pointer) = self.operations.imported_ids.clone() else {
+            return Err(refused("no import was appended"));
+        };
+        if self.import_unfinished() {
+            return Err(refused("its import isn't finished"));
+        }
+        self.put_receipt(&pointer, receipt, move_list).await?;
+        self.backend
+            .sync_objects(&self.addr, &self.log, self.version)
+            .await?;
+        Ok(())
+    }
+
+    async fn put_receipt(
+        &self,
+        pointer: &ImportedIds,
+        receipt: &ImportReceipt,
+        move_list: Option<&[u8]>,
+    ) -> Result<(), SessionError> {
+        if !move_list_matches(receipt, move_list) {
+            return Err(SessionError::Fold(
+                "the sealed move list does not match the import receipt".into(),
+            ));
+        }
+        for (index, chunk) in move_list
+            .unwrap_or_default()
+            .chunks(MOVE_LIST_CHUNK_BYTES)
+            .enumerate()
+        {
+            self.put_import_object(&move_list_name(pointer, index as u64), chunk)
+                .await?;
+        }
+        self.put_import_object(&self.receipt_name(pointer), &receipt.encode())
+            .await
+    }
+
+    async fn prepare(
+        &mut self,
+        records: &[Record],
+        media: Vec<NewInputMedia>,
+        ids: Vec<(String, u64)>,
+        receipt: Option<(&ImportReceipt, Option<&[u8]>)>,
+    ) -> Result<PreparedImport, SessionError> {
         if self.poisoned {
             return Err(SessionError::Poisoned);
         }
@@ -251,7 +321,7 @@ impl<B: SessionBackend> Session<B> {
             }
             super::media::check_input_media(&records, &media)?;
             self.check_media_brought(&records, &media)?;
-            if !move_list_matches(receipt, move_list) {
+            if receipt.is_some_and(|(receipt, list)| !move_list_matches(receipt, list)) {
                 return Err(refused("the sealed move list doesn't match its receipt"));
             }
             // This import's id map takes the name an import prepared before it and not appended
@@ -286,25 +356,11 @@ impl<B: SessionBackend> Session<B> {
             return Err(SessionError::Fold("an imported message id repeats".into()));
         }
         let map = ImportedIdMap { ids };
-        if !move_list_matches(receipt, move_list) {
-            return Err(SessionError::Fold(
-                "the sealed move list does not match the import receipt".into(),
-            ));
+        if let Some((receipt, move_list)) = receipt {
+            self.put_receipt(&pointer, receipt, move_list).await?;
         }
-        for (index, chunk) in move_list
-            .unwrap_or_default()
-            .chunks(MOVE_LIST_CHUNK_BYTES)
-            .enumerate()
-        {
-            self.put_import_object(&move_list_name(&pointer, index as u64), chunk)
-                .await?;
-        }
-        for (name, body) in [
-            (self.id_map_name(&pointer), map.encode()),
-            (self.receipt_name(&pointer), receipt.encode()),
-        ] {
-            self.put_import_object(&name, &body).await?;
-        }
+        self.put_import_object(&self.id_map_name(&pointer), &map.encode())
+            .await?;
         start.imported_ids = Some(pointer);
         self.backend
             .sync_objects(&self.addr, &self.log, self.version)
@@ -348,13 +404,26 @@ impl<B: SessionBackend> Session<B> {
         let previous = self.imported_map().await?;
         let marks = self.placed_high_marks()?;
         let numbered = (self.next_seq()..).zip(records);
+        let kind = if self.goes_on {
+            archive::Kind::GoesOn
+        } else {
+            archive::Kind::Archive
+        };
         let mut groups =
-            archive::groups(self.conversation.placed, marks, numbered).map_err(refused)?;
+            archive::groups(kind, self.conversation.placed, marks, numbered).map_err(refused)?;
         let ([group], Some(Record::RunEnd(_))) = (groups.as_mut_slice(), records.last()) else {
             return Err(refused("it isn't one imported group"));
         };
         let first_ordinal = self.head.first_ordinal();
-        archive::check_ids(first_ordinal, previous.as_deref(), group, ids).map_err(refused)?;
+        let minting = self.goes_on.then(|| self.message_id_prefix());
+        archive::check_ids(
+            first_ordinal,
+            previous.as_deref(),
+            group,
+            ids,
+            minting.as_deref(),
+        )
+        .map_err(refused)?;
         Ok(std::mem::take(&mut group.displays))
     }
 
@@ -400,7 +469,8 @@ impl<B: SessionBackend> Session<B> {
     ) -> Result<(String, u64), SessionError> {
         let numbered = records.iter().map(|(seq, record)| (*seq, record));
         let marks = super::read::kept_marks(before)?;
-        let groups = archive::groups(before.placed, marks, numbered).map_err(&refused)?;
+        let groups = archive::groups(archive::Kind::Archive, before.placed, marks, numbered)
+            .map_err(&refused)?;
         let Some(last) = groups.last() else {
             return Err(refused("the open log holds no imported group".into()));
         };
@@ -411,11 +481,14 @@ impl<B: SessionBackend> Session<B> {
         for group in &groups {
             let map = self.read_id_map(group.ids).await?;
             let first_ordinal = self.head.first_ordinal();
-            archive::check_ids(first_ordinal, previous.as_ref(), group, &map.ids)
+            archive::check_ids(first_ordinal, previous.as_ref(), group, &map.ids, None)
                 .map_err(&refused)?;
             previous = Some(map);
         }
-        Ok((last.run_id.to_owned(), last.last()))
+        let through = last
+            .last()
+            .expect("an archive takes no group without a row");
+        Ok((last.run_id.to_owned(), through))
     }
 
     /// Whether the session holds the start of an import but not its end. In an archive nothing
@@ -595,7 +668,12 @@ impl<B: SessionBackend> Session<B> {
             start,
             earlier,
         };
-        Session::create_from_head(staging, self.addr.clone(), replacement, &self.key, log).await
+        let mut staged =
+            Session::create_from_head(staging, self.addr.clone(), replacement, &self.key, log)
+                .await?;
+        // Its chat goes on here. An archive is written where it stays, never as a replacement.
+        staged.goes_on = true;
+        Ok(staged)
     }
 
     /// Takes `reloaded`, this session loaded again after its head moved to a history written

@@ -126,6 +126,15 @@ pub trait RunExecutor: Send + Sync + 'static {
         Err("this runner can't resolve compaction Setup for a harness move".into())
     }
 
+    /// How a request for `model` sends its provider's signatures back, or `None` when none can
+    /// be. An error says that this runner has no such model.
+    async fn signature_form(
+        &self,
+        _model: &broca_protocol::ModelHandle,
+    ) -> Result<Option<broca_neutral::SignatureForm>, String> {
+        Ok(None)
+    }
+
     /// Validate the abstract level before a send can enter the durable queue.
     fn check_service_tier(
         &self,
