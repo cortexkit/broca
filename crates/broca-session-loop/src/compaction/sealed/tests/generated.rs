@@ -75,7 +75,7 @@ fn ride(run: &str, call: &str) -> Record {
     })
 }
 
-fn plan_note(generation: u64, anchor: u64) -> Record {
+pub(super) fn plan_note(generation: u64, anchor: u64) -> Record {
     Record::PlanNotes(PlanNotes {
         generation,
         anchor,

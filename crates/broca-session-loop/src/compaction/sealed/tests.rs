@@ -31,6 +31,8 @@ use crate::parts::MemoryParts;
 use crate::recorded_request::Through;
 use crate::run::{waiting_cut::NEVER_SEALS, Seams};
 
+mod edges;
+mod fallback;
 mod families;
 mod generated;
 mod restarts;
@@ -381,7 +383,10 @@ impl Chat {
 
     fn provider(&self, steps: &[Step]) -> StubProvider {
         let config = crate::repetition::provider_config(&self.config).into_owned();
-        StubProvider::new(steps.iter().map(Step::events).collect()).with_render_config(config)
+        let frozen: FrozenRenderConfig = serde_json::from_value(config.clone()).unwrap();
+        StubProvider::new(steps.iter().map(Step::events).collect())
+            .with_render_config(config)
+            .with_prefix_bound_reasoning(frozen.family_id.thinking_is_prefix_bound())
     }
 
     /// Continues the chat's unfinished run, the model answering `steps`.
@@ -390,9 +395,10 @@ impl Chat {
         let tools = StubToolPlane::new().with_canned_text("read", "fn main() {}");
         let now = || 1_000;
         let seams = seams(&provider, &tools, &self.plane, &self.views, &now);
-        crate::run::resume(&mut self.session, &self.parts, &seams)
-            .await
-            .unwrap();
+        NEVER_SEALS.with(|never| never.set(!self.seals));
+        let ran = crate::run::resume(&mut self.session, &self.parts, &seams).await;
+        NEVER_SEALS.with(|never| never.set(false));
+        ran.unwrap();
         drop(seams);
         provider.calls()
     }

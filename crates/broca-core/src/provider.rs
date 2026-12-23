@@ -817,6 +817,7 @@ pub struct StubProvider {
     route: Arc<Mutex<crate::refusal_fallback::StepRoute>>,
     routes: Arc<Mutex<Vec<crate::refusal_fallback::StepRoute>>>,
     render_config: Option<serde_json::Value>,
+    prefix_bound_reasoning: bool,
 }
 
 impl StubProvider {
@@ -824,6 +825,13 @@ impl StubProvider {
     /// frozen with it can be resumed on this provider.
     pub fn with_render_config(mut self, config: serde_json::Value) -> Self {
         self.render_config = Some(config);
+        self
+    }
+
+    /// Act as a provider whose reasoning is bound to what precedes it, when `bound`
+    /// ([`Provider::reasoning_is_prefix_bound`]).
+    pub fn with_prefix_bound_reasoning(mut self, bound: bool) -> Self {
+        self.prefix_bound_reasoning = bound;
         self
     }
 
@@ -851,6 +859,7 @@ impl StubProvider {
             route: Arc::new(Mutex::new(crate::refusal_fallback::StepRoute::Source)),
             routes: Arc::new(Mutex::new(Vec::new())),
             render_config: None,
+            prefix_bound_reasoning: false,
         }
     }
 }
@@ -861,6 +870,10 @@ impl Provider for StubProvider {
         self.render_config
             .clone()
             .unwrap_or_else(|| serde_json::json!({ "render_config": "stateless" }))
+    }
+
+    fn reasoning_is_prefix_bound(&self) -> bool {
+        self.prefix_bound_reasoning
     }
 
     fn refusal_fallback_model(&self) -> Option<broca_protocol::request::ModelHandle> {

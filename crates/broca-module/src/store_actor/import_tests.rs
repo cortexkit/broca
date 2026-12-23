@@ -1368,7 +1368,9 @@ impl Writer for Unsealed<'_> {
         through: u64,
     ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
         cut_back::READ.with_borrow_mut(|read| read.push((from, through)));
-        Writer::entries_between(&*self.0, from, through).await
+        let mut read = Writer::entries_between(&*self.0, from, through).await?;
+        read.retain(|entry| cut_back::LOST.get() != Some(entry.ordinal));
+        Ok(read)
     }
 
     async fn moved_through(

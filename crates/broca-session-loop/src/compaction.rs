@@ -1507,8 +1507,9 @@ async fn applied_view(ctx: &Ctx) -> Option<Arc<cortexkit_role_compaction::view::
     state.applied_received().map(ReceivedView::shared_view)
 }
 
-/// Logs, once, that the view a step applied in place of `previous` sends messages again that
-/// `previous` cut. `entries` are the transcript the view was applied over.
+/// Logs that the view a step applied in place of `previous` sends messages again that `previous`
+/// cut. A step that applied no new view brings nothing back, so each view is logged once.
+/// `entries` are the transcript the view was applied over.
 async fn log_brought_back(
     bind: &BindIdentity,
     ctx: &Ctx,
@@ -1519,9 +1520,6 @@ async fn log_brought_back(
     let Some(applied) = applied_view(ctx).await else {
         return;
     };
-    if previous.is_some_and(|previous| previous.version == applied.version) {
-        return;
-    }
     let messages = sealed::brought_back(previous, &applied, entries, first_ordinal);
     if messages > 0 {
         tracing::info!(

@@ -2,7 +2,7 @@
 //! start above message 1, what it costs over thousands of messages, and what the actor derives
 //! from the view between runs.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use broca_session_store::record::{PlanNote, PlanNoteKind, PlanNotes};
 
@@ -11,6 +11,8 @@ use super::*;
 thread_local! {
     /// The stretches of messages asked of the sessions this thread's tests read as [`Unsealed`].
     pub(super) static READ: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    /// A message those sessions leave out of the stretches they read, as if it were gone.
+    pub(super) static LOST: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 fn cut(version: u64, through: Option<&str>) -> View {
@@ -291,6 +293,73 @@ async fn a_cut_that_goes_back_over_5_000_messages_reads_them_once_in_batches() {
     eprint!("{report}");
 }
 
+/// The messages whose part numbers a send can name, by ordinal, after checking that each is
+/// served as every other read of the chat serves it.
+pub(super) async fn numbered(actor: &StoreActor<&'static MemoryBackend>) -> Vec<u64> {
+    let state = actor.view_state().await.unwrap();
+    let shown = actor.window_and_shown(&state).await.unwrap();
+    let mut every = crate::store_entries::all_entries(&actor.session)
+        .await
+        .unwrap();
+    every.retain(|entry| shown.iter().any(|shown| shown.ordinal == entry.ordinal));
+    assert_eq!(shown, every);
+    shown.iter().map(|entry| entry.ordinal).collect()
+}
+
+/// A message missing from what sealed history gives fails the step's read, wherever in the
+/// stretch it is, instead of leaving a request without it.
+#[tokio::test]
+async fn a_message_missing_from_sealed_history_fails_the_read() {
+    let (backend, _, _) = sealed_chat(40, 1).await;
+    let mut session = load(backend).await.unwrap();
+    let whole = Unsealed(&mut session);
+    let read = || async {
+        let compaction = Arc::new(broca_core::compaction_v2::session::Session::default());
+        let back = cut(3, Some("msg_a1"));
+        let mut state = compaction.state.lock().await;
+        state.restore_accepted(back).unwrap();
+        drop(state);
+        let ctx = broca_session_loop::compaction::Ctx {
+            session: compaction,
+            provider: "compactor".into(),
+            preset: "head".into(),
+            earlier: None,
+            window: Default::default(),
+        };
+        let read = broca_session_loop::compaction::transcript(&whole, &ctx).await;
+        read.map(|transcript| transcript.sealed.messages().len())
+    };
+    assert_eq!(read().await.unwrap(), 41, "messages 2 to 42");
+    for lost in [3, 20, 42] {
+        LOST.set(Some(lost));
+        let refused = format!("{:?}", read().await.unwrap_err());
+        LOST.set(None);
+        assert!(
+            refused.contains("sealed history no longer holds messages 3 to 42"),
+            "{lost}: {refused}"
+        );
+    }
+}
+
+/// A note about a plan change that stands after message `anchor`.
+pub(super) fn noted(anchor: u64) -> Vec<PlanNotes> {
+    vec![PlanNotes {
+        generation: 1,
+        anchor,
+        notes: vec![PlanNote {
+            kind: PlanNoteKind::System,
+            text: "The instructions changed.".into(),
+            form: "system_message".into(),
+            tool: None,
+            tool_dispatch: None,
+        }],
+        refused_tools: Vec::new(),
+        model_key: "stub:m1".into(),
+        blocks: None,
+        moved_tools: Vec::new(),
+    }]
+}
+
 /// A plan-change note in a message that a cut sealed is shown again by a view that goes back over
 /// it, so the next run doesn't state the change a second time.
 #[tokio::test]
@@ -302,29 +371,14 @@ async fn a_plan_note_a_view_brings_back_counts_as_shown() {
     compactor.answer_next_ride(cut(1, Some("msg_a3")));
     run_once(&mut session, &mut parts, &compactor, ("r2", "m2"), "Two.").await;
     assert_eq!(session.conversation.window_start(), 7);
-    let noted = |anchor| {
-        vec![PlanNotes {
-            generation: 1,
-            anchor,
-            notes: vec![PlanNote {
-                kind: PlanNoteKind::System,
-                text: "The instructions changed.".into(),
-                form: "system_message".into(),
-                tool: None,
-                tool_dispatch: None,
-            }],
-            refused_tools: Vec::new(),
-            model_key: "stub:m1".into(),
-            blocks: None,
-            moved_tools: Vec::new(),
-        }]
-    };
     let mut session = Some(session);
-    for (version, through, first) in [
-        (1, Some("msg_a3"), 7),
-        (2, Some("msg_a2"), 5),
-        (3, None, 1),
-        (4, Some("msg_a4"), 7),
+    // View 1 stays applied and names message 6, and each view the message it cuts through. The
+    // messages after the cut are read besides.
+    for (version, through, first, named) in [
+        (1, Some("msg_a3"), 7, 6),
+        (2, Some("msg_a2"), 5, 4),
+        (3, None, 1, 1),
+        (4, Some("msg_a4"), 7, 6),
     ] {
         let mut open = session.take().unwrap();
         if version > 1 {
@@ -343,6 +397,7 @@ async fn a_plan_note_a_view_brings_back_counts_as_shown() {
             first,
             "{version}"
         );
+        assert_eq!(numbered(&actor).await, (named..=12).collect::<Vec<_>>());
         assert_eq!(
             actor.first_sent(&noted(8)).await.unwrap(),
             7,
@@ -384,11 +439,91 @@ async fn a_long_sealed_read_is_served_beside_the_actor() {
     assert!(actor.read_beside(2, long, reply).await.is_none());
     let read = answer.await.unwrap().unwrap();
     assert_eq!(read.len() as u64, long - 1);
-    let shown = |entries: &[broca_session_store::session::StoredEntry]| -> Vec<_> {
-        entries
-            .iter()
-            .map(|entry| (entry.ordinal, entry.message.clone(), entry.state.clone()))
-            .collect()
+    assert_eq!(read, expected);
+}
+
+/// A chat that enrolled in the compaction contract serves the messages from before as its
+/// enrollment decided: here the first one hidden, and all of them numbered again. A stretch read
+/// beside the actor is served so too.
+#[tokio::test]
+async fn a_long_sealed_read_beside_the_actor_is_served_as_enrolled() {
+    use broca_protocol::content::{Message, Role};
+    use broca_session_store::record::{
+        CompactionEnrolled, EnrolledEntries, EnrolledEntry, EntryFacts,
     };
-    assert_eq!(shown(&read), shown(&expected));
+    use broca_session_store::session::{Carry, SEALED_ENTRIES_IN_MEMORY};
+
+    let long = SEALED_ENTRIES_IN_MEMORY as u64 + 8;
+    let backend: &'static MemoryBackend = Box::leak(Box::default());
+    // The records of an imported question, as a pattern for the chat's own.
+    let one = imported_session(Box::leak(Box::default()), exchanges_of(1, 1), None).await;
+    let (mut start, mut input, mut facts) = (None, None, None);
+    for (_, record) in one.records_from(1).await.unwrap() {
+        match record {
+            Record::RunStart(row) => start = Some(row),
+            Record::Input(row) => input = Some(row),
+            Record::EntryFacts(row) if facts.is_none() => facts = Some(EntryFacts::clone(&row)),
+            _ => {}
+        }
+    }
+    let (mut start, input, facts) = (start.unwrap(), input.unwrap(), facts.unwrap());
+    start.seeded = None;
+    let mut session = create(backend).await.unwrap();
+    let place = |ordinal: u64| {
+        let mut input = input.clone();
+        let role = if ordinal == 1 {
+            Role::System
+        } else {
+            Role::User
+        };
+        let text = format!("Message {ordinal}.").into();
+        input.message = Arc::new(Message::new(role, vec![ContentBlock::Text { text }]));
+        let facts = EntryFacts {
+            ordinal,
+            mid: format!("m{}", ordinal - 1),
+            tag_base: 0,
+            ..facts.clone()
+        };
+        [Record::Input(input), Record::EntryFacts(Arc::new(facts))]
+    };
+    for ordinal in 1..=long {
+        session.append(&place(ordinal), true).await.unwrap();
+    }
+    let decided = |ordinal| EnrolledEntry {
+        ordinal,
+        tag_base: 100 + ordinal,
+        written_at_ms: 100,
+        suppressed: ordinal == 1,
+        notice: None,
+    };
+    let entries = EnrolledEntries {
+        entries: (1..=long).map(decided).collect(),
+    };
+    let overlay = session.put_enrollment(&entries).await.unwrap();
+    let enrolled = Record::CompactionEnrolled(CompactionEnrolled {
+        through_ordinal: long,
+        tag_floor: 100,
+        tag_high: 100 + long,
+        overlay,
+    });
+    let [asked, asked_facts] = place(long + 1);
+    let run = [Record::RunStart(start), asked, asked_facts, enrolled];
+    session.append(&run, true).await.unwrap();
+    session
+        .seal_at_entry(long + 1, &Carry::default(), 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = Writer::entries_between(&session, 1, long).await.unwrap();
+    assert!(expected[0].message.content.is_empty(), "it is hidden");
+    let actor = StoreActor::new(
+        bind(),
+        session,
+        Arc::new(executor(Vec::new(), None)),
+        Box::new(MemoryParts::default()),
+    )
+    .with_readers(Arc::new(move || backend));
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    assert!(actor.read_beside(1, long, reply).await.is_none());
+    assert_eq!(answer.await.unwrap().unwrap(), expected);
 }
