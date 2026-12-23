@@ -37,6 +37,7 @@ fn message(sample: &Value) -> NeutralMessage {
             })
             .collect(),
         results_inline: sample["results_inline"].as_bool().unwrap(),
+        result_forms: Vec::new(),
         media: list("media")
             .iter()
             .map(|medium| Medium {

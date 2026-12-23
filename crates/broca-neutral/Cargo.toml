@@ -24,4 +24,5 @@ sha2.workspace = true
 thiserror = "2"
 
 [dev-dependencies]
+cortexkit-role-llm-runner = { workspace = true, features = ["test-vectors"] }
 futures = { workspace = true, features = ["executor"] }

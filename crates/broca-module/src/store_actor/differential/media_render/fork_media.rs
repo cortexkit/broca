@@ -98,7 +98,18 @@ async fn check_fork_base(tool_image: bool) {
     let fork = prepare(&head)
         .await
         .unwrap_or_else(|error| panic!("{}: {}", error.code(), error.message()));
+    let fork_id = fork.fork_id.clone();
     ask(&head, fork).await;
+    // The fork's own messages are a question and an answer. Those before them stay the head's.
+    let fork = crate::fork_answer::fork_session(&head.side.key, &fork_id);
+    for key in [&head.side.key, &fork] {
+        let messages = super::super::exported(&head.side.registry, key).await;
+        println!(
+            "{} holds {:?}",
+            key.session,
+            messages.map(|messages| messages.len())
+        );
+    }
     let sent = fork_sent.lock().unwrap();
     assert_eq!(
         sent[0],

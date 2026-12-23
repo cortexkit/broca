@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use super::marks::Marks;
 use super::{Row, RowMedium};
 use crate::normalize::unsupported;
-use crate::{signatures, ConvertError, Medium};
+use crate::{signatures, ConvertError, Medium, NeutralMessage, ResultItem};
 
 pub(super) fn encode_part(
     ordinal: u64,
@@ -100,11 +100,14 @@ pub(super) fn encode_result(
     ordinal: u64,
     part: &Part,
     tool: &ToolPart,
-    media: &[Medium],
+    caller: &NeutralMessage,
     block: usize,
     marks: &mut Marks,
 ) -> Result<(ToolResult, Vec<RowMedium>), ConvertError> {
     let refuse = |why: &str| unsupported(ordinal, why);
+    let mut forms = caller.result_forms.iter();
+    let form = forms.find(|form| form.part == part.id);
+    let order = form.map_or(&[][..], |form| &form.order);
     if tool.approval().is_some() {
         return Err(refuse("a person's approval of a call has no stored form"));
     }
@@ -123,22 +126,35 @@ pub(super) fn encode_result(
         OutputFormat::Json => true,
         _ => return Err(refuse("unknown tool result format")),
     };
-    let json_value = (is_json && !is_error && tool.attachments().is_empty())
+    let has_parts = !order.is_empty() || !tool.attachments().is_empty();
+    let json_value = (is_json && !is_error && !has_parts)
         .then(|| canonical_json(text))
         .flatten();
     if is_json && json_value.is_none() {
         marks.set_tool(block, "output_format", json!("json"));
     }
     let mut attachments = Vec::new();
-    let output = if !tool.attachments().is_empty() {
+    let output = if has_parts {
         if tool.status == ToolStatus::Denied {
             return Err(refuse("a denied result with files has no stored form"));
         }
         let mut parts = Vec::new();
-        if !text.is_empty() {
+        let mut attached = tool.attachments().iter();
+        let mut texts = order.iter();
+        if order.is_empty() && !text.is_empty() {
             parts.push(ToolOutputPart::Text { text: text.into() });
         }
-        for attachment in tool.attachments() {
+        loop {
+            // Normalizing has checked that the order names every file, in the attachments' order.
+            if let Some(ResultItem::Text(text)) = texts.next() {
+                parts.push(ToolOutputPart::Text {
+                    text: text.as_str().into(),
+                });
+                continue;
+            }
+            let Some(attachment) = attached.next() else {
+                break;
+            };
             let AttachmentItem::File(file) = &attachment.item else {
                 return Err(refuse("tool result attachment is not a file"));
             };
@@ -147,7 +163,7 @@ pub(super) fn encode_result(
                 &part.id,
                 Some(&attachment.id),
                 file,
-                media,
+                &caller.media,
                 block,
                 Some(parts.len()),
             )?;
@@ -171,7 +187,7 @@ pub(super) fn encode_result(
             tool_call_id: ToolCallId(tool.call_id.clone()),
             output,
             is_error,
-            cut: None,
+            cut: form.and_then(|form| form.cut),
             provider_error_code: None,
         },
         attachments,
