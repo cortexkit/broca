@@ -19,9 +19,12 @@ use cortexkit_role_compaction::read::{entry_digest, Entry, Role};
 use serde_json::{Map, Value};
 
 use crate::normalize::unsupported;
+use crate::result_form::result_form;
 use crate::signatures::{of_block, seal_block, seal_of};
-use crate::{ConvertError, MediumBytes, NeutralMessage, PartSignature, ResultPlace, Signatures};
-pub use facts::is_minted;
+use crate::{
+    ConvertError, MediumBytes, NeutralMessage, PartSignature, ResultForm, ResultPlace, Signatures,
+};
+pub use facts::{add_imported_facts, is_minted};
 use marks::Marks;
 
 /// One stored row: a message with the records beside it.
@@ -66,7 +69,8 @@ pub struct RowMedium {
 }
 
 impl Row {
-    fn closed(&self) -> ClosedRow<'_> {
+    /// The row without the bytes of its files.
+    pub fn closed(&self) -> ClosedRow<'_> {
         ClosedRow {
             message: &self.message,
             facts: &self.facts,
@@ -120,13 +124,17 @@ impl Row {
 /// Encode a page of normalized messages, one row for each, and check that it reads back as it
 /// was. It must end on a whole tool turn. Keeping just that page lets the caller verify it before
 /// any write and still stream a long import in bounded batches.
+///
+/// With `goes_on`, a model is still sent the messages. Its requests move a stored system message to
+/// their top or leave it out, unless its row says that it belongs to its place in the chat.
 pub(crate) fn encode_page(
     messages: &[NeutralMessage],
     signatures: &Signatures,
+    goes_on: bool,
 ) -> Result<Vec<Row>, ConvertError> {
     let mut answers = Answers::of(messages)?;
     let rows = (0..messages.len())
-        .map(|at| encode_row(messages, at, &mut answers, signatures))
+        .map(|at| encode_row(messages, at, &mut answers, signatures, goes_on))
         .collect::<Result<Vec<_>, _>>()?;
     if let Some((ordinal, _)) = answers.left.iter().min() {
         return Err(unsupported(*ordinal, "a result names no call in this page"));
@@ -177,6 +185,7 @@ fn encode_row<'a>(
     at: usize,
     answers: &mut Answers<'a>,
     signatures: &Signatures,
+    goes_on: bool,
 ) -> Result<Row, ConvertError> {
     let source = &messages[at];
     let ordinal = source.entry.ordinal;
@@ -210,7 +219,7 @@ fn encode_row<'a>(
                 .remove(&(place.call, place.call_id.as_str()))
                 .ok_or_else(|| refuse("result names no earlier call in this page"))?;
             let (result, attachments) =
-                content::encode_result(ordinal, part, tool, &caller.media, at, &mut marks)?;
+                content::encode_result(ordinal, part, tool, caller, at, &mut marks)?;
             blocks.push(ContentBlock::ToolResult(result));
             media.extend(attachments);
             continue;
@@ -253,7 +262,7 @@ fn encode_row<'a>(
             (true, true, false) => {
                 let at = blocks.len();
                 let (result, attachments) =
-                    content::encode_result(ordinal, part, tool, &source.media, at, &mut marks)?;
+                    content::encode_result(ordinal, part, tool, source, at, &mut marks)?;
                 blocks.push(ContentBlock::ToolResult(result));
                 media.extend(attachments);
             }
@@ -271,6 +280,7 @@ fn encode_row<'a>(
         }
     }
     let mut message = Message::new(role, blocks);
+    message.turn_system = goes_on && role == StoredRole::System;
     // A request sends a signature back only if the message names the model that made it.
     message.origin = source.signatures.first().map(|signed| {
         let made_by = &signed.signature;
@@ -302,6 +312,7 @@ pub(crate) fn decode_page(rows: &[Row]) -> Result<Vec<NeutralMessage>, ConvertEr
             facts: read.message.facts,
             results: read.results,
             results_inline: read.results_inline,
+            result_forms: read.result_forms,
             media: media.collect::<Result<_, _>>()?,
             signatures: read.signatures,
             listed: read.message.listed,
@@ -325,6 +336,7 @@ struct Decoded {
     message: ClosedMessage,
     results: Vec<ResultPlace>,
     results_inline: bool,
+    result_forms: Vec<ResultForm>,
     signatures: Vec<PartSignature>,
     /// The files of the message's parts and of its calls' results.
     files: Vec<content::NamedFile>,
@@ -345,6 +357,7 @@ fn decode_row(rows: &[ClosedRow<'_>], at: usize) -> Result<Decoded, ConvertError
     let mut files = Vec::new();
     let mut places = Vec::new();
     let mut signed = Vec::new();
+    let mut result_forms = Vec::new();
     let mut results_inline = false;
     let mut blocks = row.message.content.iter().enumerate().peekable();
     while let Some((index, block)) = blocks.next() {
@@ -381,6 +394,7 @@ fn decode_row(rows: &[ClosedRow<'_>], at: usize) -> Result<Decoded, ConvertError
                     )?;
                     tool = answered.with_delivered(facts::delivered(&row, index, &answer));
                     files.extend(attachments);
+                    result_forms.extend(result_form(&id, answer.result));
                 }
                 PartBody::Tool(tool)
             }
@@ -441,6 +455,7 @@ fn decode_row(rows: &[ClosedRow<'_>], at: usize) -> Result<Decoded, ConvertError
         },
         results: places,
         results_inline,
+        result_forms,
         signatures: signed,
         files,
     })
@@ -573,6 +588,8 @@ fn difference(source: &NeutralMessage, read: &NeutralMessage) -> String {
         )
     } else if source.media != read.media {
         "media bytes or their part and attachment references change when read back".into()
+    } else if source.result_forms != read.result_forms {
+        "a result's cut or the order of its texts and files changes when read back".into()
     } else if source.signatures != read.signatures {
         "provider signatures change when read back".into()
     } else {

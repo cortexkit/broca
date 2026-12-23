@@ -30,6 +30,7 @@ async fn import(store: &Side) -> Source {
 }
 
 async fn assert_display(store: &Side, expected: &[&str]) -> u64 {
+    super::super::differential::exported(&store.registry, &store.key).await;
     let read = store
         .registry
         .read(SessionReadRequest::new(store.key.clone(), Some(2), Some(1)))

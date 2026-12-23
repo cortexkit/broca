@@ -39,6 +39,7 @@ fn try_page(
             id: &mut |row, mid| format!("results-{row}-{mid}"),
         },
         signatures,
+        unstored: Unstored::Refuse,
     };
     convert(messages, options)
 }
@@ -298,9 +299,16 @@ fn openrouter_details_come_back_as_they_were_written() {
     assert_eq!(read["reasoning"], "look \"up\"");
     assert_eq!(read["reasoning_details"][0]["type"], "reasoning.text");
     assert_eq!(back(&kept), [("0".to_owned(), details.to_owned())]);
-    reply.signatures = vec![signed("0", "model", "[]")];
-    let dropped = page(vec![reply], keep(SignatureForm::OpenRouter));
-    assert_eq!(stored(&dropped.rows[0]), Vec::<String>::new());
+    // Reading back takes the array out of its envelope, so spaces around it would be lost.
+    for unusable in [
+        "[]".to_owned(),
+        format!(" {details}"),
+        format!("{details}\n"),
+    ] {
+        reply.signatures = vec![signed("0", "model", &unusable)];
+        let dropped = page(vec![reply.clone()], keep(SignatureForm::OpenRouter));
+        assert_eq!(stored(&dropped.rows[0]), Vec::<String>::new());
+    }
 }
 
 #[test]

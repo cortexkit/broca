@@ -5,7 +5,7 @@ use cortexkit_role_compaction::read::{Entry, HostFrame, HostPart};
 use serde_json::{json, Map, Value};
 
 use super::{unsupported, Ids};
-use crate::{ConvertError, NeutralMessage};
+use crate::{ConvertError, NeutralMessage, Unstored};
 
 type Facts = Map<String, Value>;
 
@@ -20,7 +20,11 @@ const READ_BY_COMPACTION: [&str; 5] = [
     "continued_after_restart",
 ];
 
-pub(super) fn normalize(message: &mut NeutralMessage, ids: &Ids) -> Result<(), ConvertError> {
+pub(super) fn normalize(
+    message: &mut NeutralMessage,
+    ids: &Ids,
+    unstored: Unstored,
+) -> Result<(), ConvertError> {
     let ordinal = message.entry.ordinal;
     if !message.listed {
         if !message.facts.is_empty() {
@@ -34,7 +38,7 @@ pub(super) fn normalize(message: &mut NeutralMessage, ids: &Ids) -> Result<(), C
     part_orders(ordinal, facts, ids)?;
     host_frames(ordinal, facts, ids)?;
     notices(ordinal, facts, ids)?;
-    tools(ordinal, facts, &entry.parts)
+    tools(ordinal, facts, &entry.parts, unstored)
 }
 
 /// One time for the entry and the read facts: the harness's own.
@@ -91,14 +95,32 @@ pub(crate) fn host_parts(ordinal: u64, facts: &Facts) -> Result<Vec<HostPart>, C
         .collect()
 }
 
-/// The marks that a display row puts on the host's words before and after a person's. They follow
-/// from the frames.
-pub(crate) fn edges_of_frames(frames: &Value) -> Vec<Value> {
+/// The marks of a message with frames: those of its parts, and those that a display row puts on the
+/// host's words before and after a person's, which follow from the frames. In the parts' order.
+pub(crate) fn with_edges(frames: &Value, marks: Vec<Value>) -> Vec<Value> {
+    let mut all = edges_of_frames(frames);
+    all.extend(marks);
+    let position = |mark: &Value| {
+        let part = mark["part"].as_str()?.split('#').next()?;
+        part.parse::<u64>().ok()
+    };
+    all.sort_by_key(position);
+    all
+}
+
+/// Whether a mark is about the host's words around a person's, not about a part.
+pub(crate) fn is_edge(mark: &Value) -> bool {
+    let part = mark.get("part").and_then(Value::as_str);
+    part.is_some_and(|part| part.contains("#host_frame:"))
+}
+
+fn edges_of_frames(frames: &Value) -> Vec<Value> {
     let frames = frames.as_array().into_iter().flatten();
     frames
         .flat_map(|frame| {
+            let part = named(frame).unwrap_or_default();
             ["head", "tail"].map(|edge| {
-                let part = format!("{}#host_frame:{edge}", frame["part"]);
+                let part = format!("{part}#host_frame:{edge}");
                 json!({"part": part, "host_code": frame["code"]})
             })
         })
@@ -179,31 +201,41 @@ fn host_frames(ordinal: u64, facts: &mut Facts, ids: &Ids) -> Result<(), Convert
         }
     }
     let marks = facts.remove("host_parts");
+    let has_marks = marks.is_some();
+    let mut marks = match marks {
+        None => Vec::new(),
+        Some(Value::Array(marks)) => marks,
+        Some(_) => return Err(unsupported(ordinal, "host_parts is not an array")),
+    };
+    let mut edges = marks.clone();
+    if facts.contains_key("host_frames") {
+        edges.retain(is_edge);
+        marks.retain(|mark| !is_edge(mark));
+    }
+    for mark in &mut marks {
+        let part = mark.get("part").and_then(Value::as_str);
+        let part = part.ok_or_else(|| unsupported(ordinal, "invalid host_parts fact"))?;
+        let new = ids.get(ordinal, part)?;
+        mark["part"] = json!(new);
+    }
     if let Some(frames) = facts.get_mut("host_frames") {
-        let edges = edges_of_frames(frames);
+        let has_edges = edges.is_empty() || edges == edges_of_frames(frames);
         for frame in frames.as_array_mut().into_iter().flatten() {
-            let part = frame.get("part").and_then(Value::as_u64);
+            let part = named(frame);
             let part = part.ok_or_else(|| unsupported(ordinal, "invalid host_frames fact"))?;
-            let new = ids.get(ordinal, &part.to_string())?;
+            let new = ids.get(ordinal, &part)?;
             frame["part"] = json!(new.parse::<u64>().expect("a new id is a position"));
         }
-        let has_edges = marks.is_none_or(|marks| marks == Value::Array(edges));
         if !has_edges {
             return Err(unsupported(
                 ordinal,
-                "host_parts hold more than the edges of the host's frames",
+                "host_parts name other edges than those of the host's frames",
             ));
         }
-        let edges = edges_of_frames(frames);
-        facts.insert("host_parts".into(), Value::Array(edges));
-    } else if let Some(mut marks) = marks {
-        for mark in marks.as_array_mut().into_iter().flatten() {
-            let part = mark.get("part").and_then(Value::as_str);
-            let part = part.ok_or_else(|| unsupported(ordinal, "invalid host_parts fact"))?;
-            let new = ids.get(ordinal, part)?;
-            mark["part"] = json!(new);
-        }
-        facts.insert("host_parts".into(), marks);
+        marks = with_edges(frames, marks);
+    }
+    if has_marks || !marks.is_empty() {
+        facts.insert("host_parts".into(), Value::Array(marks));
     }
     Ok(())
 }
@@ -215,6 +247,14 @@ fn notices(ordinal: u64, facts: &mut Facts, ids: &Ids) -> Result<(), ConvertErro
         return Ok(());
     };
     for notice in notices {
+        if let Some(Value::String(part)) = notice.get("part") {
+            // The name of a call means its result, wherever that stands.
+            let call = ids.get(ordinal, part)?;
+            let call = call.parse::<usize>().expect("a new id is a position");
+            let inline = ids.inline_results.contains(&(call + 1));
+            notice["part"] = json!(call + usize::from(inline));
+            continue;
+        }
         let part = notice.get("part").and_then(Value::as_u64);
         let part = part.ok_or_else(|| unsupported(ordinal, "a notice names no part"))?;
         let block = part as usize;
@@ -234,9 +274,40 @@ fn notices(ordinal: u64, facts: &mut Facts, ids: &Ids) -> Result<(), ConvertErro
     Ok(())
 }
 
+/// The id of the part that an item names, by a string or a number.
+fn named(item: &Value) -> Option<String> {
+    match item.get("part")? {
+        Value::String(id) => Some(id.clone()),
+        Value::Number(number) => Some(number.as_u64()?.to_string()),
+        _ => None,
+    }
+}
+
+/// A runner counts blocks to name the part of a summary, and so does the row.
+pub(super) fn name_summaries(message: &mut NeutralMessage, ids: &Ids) -> Result<(), ConvertError> {
+    let ordinal = message.entry.ordinal;
+    let summaries = message.facts.get_mut("reasoning_summaries");
+    for summary in summaries
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(Value::String(part)) = summary.get("part") {
+            let new = ids.get(ordinal, part)?;
+            summary["part"] = json!(new.parse::<u64>().expect("a new id is a position"));
+        }
+    }
+    Ok(())
+}
+
 /// One item for each call in both lists, in the calls' order. A call that the harness recorded
 /// nothing about has an item with its ids only, which says what a missing item says.
-fn tools(ordinal: u64, facts: &mut Facts, parts: &[Part]) -> Result<(), ConvertError> {
+fn tools(
+    ordinal: u64,
+    facts: &mut Facts,
+    parts: &[Part],
+    unstored: Unstored,
+) -> Result<(), ConvertError> {
     let tools: Vec<_> = parts
         .iter()
         .filter_map(|part| match &part.body {
@@ -261,7 +332,7 @@ fn tools(ordinal: u64, facts: &mut Facts, parts: &[Part]) -> Result<(), ConvertE
                 _ => {}
             }
         }
-        derived(ordinal, time, tool)?;
+        derived(ordinal, time, tool, unstored)?;
     }
     if !times.is_empty() {
         facts.insert("tool_times".into(), json!(times));
@@ -304,9 +375,18 @@ fn in_call_order(
     }
 }
 
-/// Members of a `tool_times` item that say what the call's part says. No harness runner serves them
-/// today. They are compared and then taken off, so that a copy with them equals one without.
-fn derived(ordinal: u64, time: &mut Facts, tool: &ToolPart) -> Result<(), ConvertError> {
+/// Members of a `tool_times` item that say what the call's part says. They are compared and then
+/// taken off, so that a copy with them equals one without.
+///
+/// No harness runner serves them today, so a sealed file refuses a difference. Model Runner's say
+/// more than its part: that an error came from a cancel, and the size of a result with its files
+/// counted. A chat that moves keeps those, unless the outcome says the opposite of the part.
+fn derived(
+    ordinal: u64,
+    time: &mut Facts,
+    tool: &ToolPart,
+    unstored: Unstored,
+) -> Result<(), ConvertError> {
     let bytes = tool.output.as_ref().map(|output| json!(output.len()));
     let outcome = match (time.get("unanswered"), &tool.status) {
         (Some(word), _) => Some(word.clone()),
@@ -322,7 +402,21 @@ fn derived(ordinal: u64, time: &mut Facts, tool: &ToolPart) -> Result<(), Conver
         ("outcome", outcome),
         ("provider_executed", by_provider),
     ] {
-        if time.remove(name).is_some_and(|had| Some(had) != expected) {
+        let Some(had) = time.remove(name) else {
+            continue;
+        };
+        if Some(&had) == expected.as_ref() {
+            continue;
+        }
+        let succeeded = tool.status == ToolStatus::Completed;
+        let says_more = match name {
+            "outcome" => had.is_string() && (had == "ok") == succeeded,
+            "output_bytes" => had.is_u64(),
+            _ => false,
+        };
+        if says_more && unstored == Unstored::LeaveOut {
+            time.insert(name.into(), had);
+        } else {
             return Err(unsupported(
                 ordinal,
                 format!("tool_times.{name} contradicts the call's part"),

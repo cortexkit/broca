@@ -1,6 +1,6 @@
 //! A page of messages into rows and back, with the numbers they get.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use broca_protocol::content::Role as StoredRole;
 use broca_protocol::tags::compaction::{numbered_parts_of, NumberingKind};
@@ -9,11 +9,12 @@ use cortexkit_role_compaction::read::{entry_digest, Entry, Role};
 use serde_json::Value;
 
 use crate::conversion::{decode_page, encode_page, same, Row};
+use crate::leave_out::{leave_out, pair_notices, tells_of, KnownCalls};
 use crate::normalize::unsupported;
 use crate::own_row::{
     distinct_calls, join_carried, join_own, name_call, split_carried, split_own, Layout,
 };
-use crate::{normalize, ConvertError, NeutralMessage, Signatures};
+use crate::{normalize, ConvertError, LeftOut, NeutralMessage, Signatures};
 
 /// Where results stand.
 pub enum Results<'a> {
@@ -40,6 +41,18 @@ pub enum Results<'a> {
     },
 }
 
+/// What becomes of a part that no row can hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Unstored {
+    /// Its message is refused, for a store that promises every message in full.
+    #[default]
+    Refuse,
+    /// The part, or what of it has no place, is left out and named in [`Converted::left_out`]. No
+    /// model would be sent it. A page that contradicts itself is refused all the same: a result
+    /// without its call, or a file without bytes.
+    LeaveOut,
+}
+
 /// How [`convert`] writes a page.
 pub struct Options<'a> {
     /// The number of the first row. Rows are numbered without gaps from there.
@@ -49,6 +62,7 @@ pub struct Options<'a> {
     pub tag_before: u64,
     pub results: Results<'a>,
     pub signatures: Signatures,
+    pub unstored: Unstored,
 }
 
 /// A converted page.
@@ -59,6 +73,8 @@ pub struct Converted {
     /// The texts that were delivered with a result, in the order of the calls. The rows keep them
     /// as notices for readers only. A session that goes on has to record them for the model too.
     pub rides: Vec<Ride>,
+    /// What the rows don't have, in order. Always empty with [`Unstored::Refuse`].
+    pub left_out: Vec<LeftOut>,
     /// The highest `§N§` number given up to and including the last row: the next page's
     /// [`Options::tag_before`].
     pub tag_through: u64,
@@ -101,7 +117,8 @@ pub struct MessagePlace {
 pub struct PartPlace {
     /// The part's id at the source.
     pub part: String,
-    pub block: BlockPlace,
+    /// `None` for a part that was left out.
+    pub block: Option<BlockPlace>,
     /// The result of a call, whichever message had it.
     pub result: Option<BlockPlace>,
     /// The part's `§N§` number.
@@ -151,15 +168,20 @@ pub struct Ride {
     pub index: usize,
     /// The text as the source gave it, with its sender, template, send id and forms.
     pub sent: Delivered,
-    /// What the stored notice says about it: the call's key, the send and how it went out.
-    pub notice: Value,
+    /// What the stored notice says about it: the call's key, the send and how it went out. `None`
+    /// when the source had no notice of it.
+    pub notice: Option<Value>,
 }
 
 /// A normalized message and what it became.
 struct Source {
     message: NeutralMessage,
-    /// The ids its parts had.
+    /// The ids its parts had, the left-out ones included.
     parts: Vec<String>,
+    /// For each part of `message`, its position in `parts`.
+    kept: Vec<usize>,
+    /// Where the results it carries stood, as [`crate::ResultPlace::index`] gave it.
+    results: Vec<usize>,
     /// The texts that its calls' results carried, by the calls' positions among the parts.
     rides: Vec<(usize, Delivered)>,
     /// The positions of its rows in the page.
@@ -182,7 +204,7 @@ struct Placed {
 /// whose result it carries. The rows are read back before they are answered, so a message that
 /// they don't hold in full is refused.
 pub fn convert(
-    messages: Vec<NeutralMessage>,
+    mut messages: Vec<NeutralMessage>,
     options: Options<'_>,
 ) -> Result<Converted, ConvertError> {
     let Options {
@@ -190,17 +212,35 @@ pub fn convert(
         tag_before,
         mut results,
         signatures,
+        unstored,
     } = options;
+    let goes_on = matches!(results, Results::OwnRow { .. });
+    let mut left_out = Vec::new();
     let mut sources = Vec::with_capacity(messages.len());
     let mut last = 0;
-    for message in messages {
+    let mut calls = KnownCalls::default();
+    let given: Vec<_> = messages.iter().map(rides_of).collect();
+    if unstored == Unstored::LeaveOut {
+        pair_notices(&mut messages, &mut left_out);
+    }
+    for (mut message, rides) in messages.into_iter().zip(given) {
         if message.entry.ordinal <= last {
             let ordinal = message.entry.ordinal;
             return Err(unsupported(ordinal, "the messages are not in order"));
         }
         last = message.entry.ordinal;
-        sources.push(Source::of(message, &signatures)?);
+        if unstored == Unstored::LeaveOut {
+            calls.meet(&mut message, &mut left_out);
+        }
+        sources.push(Source::of(
+            message,
+            rides,
+            &signatures,
+            unstored,
+            &mut left_out,
+        )?);
     }
+    left_out.sort_by_key(|left| left.source);
 
     let mut placed = Placed::default();
     placed.place(&mut sources, first, &mut results)?;
@@ -215,7 +255,7 @@ pub fn convert(
     };
     let mut placed = placed.messages;
     let tag_through = number(&mut placed, tag_before).map_err(at_source)?;
-    let rows = encode_page(&placed, &signatures).map_err(at_source)?;
+    let rows = encode_page(&placed, &signatures, goes_on).map_err(at_source)?;
     let places = Places::of(&sources, &placed);
     // The rows hold what they were made from. Now check that this leads back to the source.
     for (source, read) in sources.iter().zip(restore_source(&rows, &places)?) {
@@ -225,6 +265,7 @@ pub fn convert(
         rides: rides(&sources, &placed, &places),
         rows,
         places,
+        left_out,
         tag_through,
     })
 }
@@ -269,8 +310,7 @@ pub fn restore_source(rows: &[Row], places: &Places) -> Result<Vec<NeutralMessag
                 if place.results.is_empty() {
                     join_own(&mut message, results)?;
                 } else {
-                    let at = place.results.iter().map(|result| result.index);
-                    join_carried(&mut message, results, &at.collect::<Vec<_>>())?;
+                    join_carried(&mut message, results, &place.kept_results())?;
                 }
                 message
             }
@@ -280,6 +320,11 @@ pub fn restore_source(rows: &[Row], places: &Places) -> Result<Vec<NeutralMessag
         for result in &mut message.results {
             let call = numbers.get(&result.call);
             result.call = *call.ok_or_else(|| refuse("a result names a call of another page"))?;
+            let mut new_ids = places.new_call_ids.iter();
+            let new = new_ids.find(|new| new.source == result.call && new.new == result.call_id);
+            if let Some(new) = new {
+                result.call_id.clone_from(&new.old);
+            }
         }
         message.tag_base = place.tag_base;
         if place.tag_base.is_none() {
@@ -290,7 +335,8 @@ pub fn restore_source(rows: &[Row], places: &Places) -> Result<Vec<NeutralMessag
         }
         let new_ids = places.new_call_ids.iter();
         for new in new_ids.filter(|new| new.source == place.source) {
-            let at = place.parts.iter().position(|part| part.part == new.part);
+            let mut parts = place.parts.iter().filter(|part| part.block.is_some());
+            let at = parts.position(|part| part.part == new.part);
             let at = at.filter(|at| *at < message.entry.parts.len());
             let at = at.ok_or_else(|| refuse("a changed call id names no part"))?;
             name_call(&mut message, at, &new.old);
@@ -300,21 +346,52 @@ pub fn restore_source(rows: &[Row], places: &Places) -> Result<Vec<NeutralMessag
     Ok(messages)
 }
 
-impl Source {
-    fn of(message: NeutralMessage, signatures: &Signatures) -> Result<Self, ConvertError> {
-        let parts = &message.entry.parts;
-        let ids = parts.iter().map(|part| part.id.clone()).collect();
-        let rides = parts.iter().enumerate().flat_map(|(at, part)| {
-            let sent = match &part.body {
-                PartBody::Tool(tool) => tool.delivered().unwrap_or_default(),
-                _ => &[],
-            };
-            sent.iter().map(move |sent| (at, sent.clone()))
+impl MessagePlace {
+    /// Where the results it carries stood among its results and the parts that were kept.
+    fn kept_results(&self) -> Vec<usize> {
+        let mut parts = self.parts.iter();
+        let (mut next, mut kept) = (0, 0);
+        let results = self.results.iter().map(|result| {
+            let before = parts.by_ref().take(result.index - next);
+            kept += before.filter(|part| part.block.is_some()).count();
+            next = result.index + 1;
+            kept += 1;
+            kept - 1
         });
+        results.collect()
+    }
+}
+
+impl Source {
+    fn of(
+        message: NeutralMessage,
+        mut rides: Vec<(usize, Delivered)>,
+        signatures: &Signatures,
+        unstored: Unstored,
+        left_out: &mut Vec<LeftOut>,
+    ) -> Result<Self, ConvertError> {
+        let parts = &message.entry.parts;
+        let ids: Vec<_> = parts.iter().map(|part| part.id.clone()).collect();
+        let results = message.results.iter().map(|place| place.index).collect();
+        let mut kept = (0..ids.len()).collect();
+        let message = match unstored {
+            Unstored::Refuse => normalize(message, signatures)?,
+            Unstored::LeaveOut => {
+                let (message, remaining) = leave_out(message, signatures, left_out)?;
+                kept = remaining;
+                message
+            }
+        };
+        // No call is ever left out.
+        for (part, _) in &mut rides {
+            *part = kept.partition_point(|at| at < part);
+        }
         Ok(Self {
             parts: ids,
-            rides: rides.collect(),
-            message: normalize(message, signatures)?,
+            kept,
+            results,
+            rides,
+            message,
             row: None,
             added: None,
             listed_with: 0,
@@ -360,6 +437,9 @@ impl Placed {
         results: &mut Results<'_>,
     ) -> Result<(), ConvertError> {
         let mut calls = CallIds::of(sources);
+        // The new ids of answered calls whose results stand in later messages, by the message
+        // that makes them and their old id.
+        let mut renamed = HashMap::<(u64, String), VecDeque<String>>::new();
         // The row of each message, for the results that name it.
         let mut numbers = HashMap::new();
         let mut mids: HashSet<String> = HashSet::new();
@@ -404,9 +484,28 @@ impl Placed {
                         Err(unsupported(number, "the id of its results' row is taken"))
                     }
                 };
+                for place in source.message.results.iter().zip(&mut message.results) {
+                    let (given, place) = place;
+                    let ids = renamed.get_mut(&(given.call, given.call_id.clone()));
+                    if let Some(id) = ids.and_then(VecDeque::pop_front) {
+                        place.call_id = id;
+                    }
+                }
                 if message.results.is_empty() {
-                    if !calls.answered_later.contains(&number) {
-                        source.renamed = distinct_calls(&mut message, &mut calls.taken);
+                    source.renamed = distinct_calls(&mut message, &mut calls.taken);
+                    if calls.answered_later.contains(&number) {
+                        let old = source.message.entry.parts.iter();
+                        for (old, new) in old.zip(&message.entry.parts) {
+                            let (PartBody::Tool(old), PartBody::Tool(new)) = (&old.body, &new.body)
+                            else {
+                                continue;
+                            };
+                            let is_new = |(_, id, _): &(_, String, _)| *id == old.call_id;
+                            if new.output.is_some() && source.renamed.iter().any(is_new) {
+                                let ids = renamed.entry((number, old.call_id.clone()));
+                                ids.or_default().push_back(new.call_id.clone());
+                            }
+                        }
                     }
                     let row = self.next(first, number)?;
                     numbers.insert(number, row);
@@ -557,15 +656,15 @@ impl Places {
         let number = |row: usize| placed[row].entry.ordinal;
         let place = |source: &Source| {
             let row = source.row.map(|row| &placed[row]);
-            let parts = row.map_or_else(Vec::new, |message| parts_of(source, message, &later));
+            let parts = parts_of(source, row, &later);
             let holds = source.added.filter(|_| !source.message.results.is_empty());
             let holds = holds.or(source.row).map(|row| &placed[row]);
             let results = holds.into_iter().flat_map(|message| {
                 let stored = message.results.iter();
                 stored
-                    .zip(&source.message.results)
+                    .zip(&source.results)
                     .map(|(stored, given)| CarriedPlace {
-                        index: given.index,
+                        index: *given,
                         block: BlockPlace {
                             row: message.entry.ordinal,
                             block: stored.index,
@@ -586,7 +685,7 @@ impl Places {
         let new_call_ids = sources.iter().flat_map(|source| {
             source.renamed.iter().map(|(at, old, new)| NewCallId {
                 source: source.number(),
-                part: source.parts[*at].clone(),
+                part: source.parts[source.kept[*at]].clone(),
                 old: old.clone(),
                 new: new.clone(),
             })
@@ -598,24 +697,35 @@ impl Places {
     }
 }
 
-/// Where the parts of `source` went, whose row is `message`. `later` has the results in other
+/// Where the parts of `source` went, whose row is `message` if it has one. `later` has the results in other
 /// rows, by their calls.
 fn parts_of(
     source: &Source,
-    message: &NeutralMessage,
+    message: Option<&NeutralMessage>,
     later: &HashMap<(u64, &str), BlockPlace>,
 ) -> Vec<PartPlace> {
+    let left_out = source.parts.iter().map(|id| PartPlace {
+        part: id.clone(),
+        block: None,
+        result: None,
+        tag: None,
+        signed: false,
+    });
+    let mut places: Vec<_> = left_out.collect();
+    let Some(message) = message else {
+        return places;
+    };
     let row = message.entry.ordinal;
     let inline = message.results_inline;
     let layout = inline.then(|| Layout::of(&message.entry.parts));
-    let parts = message.entry.parts.iter().zip(&source.parts).enumerate();
-    parts
-        .map(|(at, (part, id))| PartPlace {
-            part: id.clone(),
-            block: BlockPlace {
+    for (at, part) in message.entry.parts.iter().enumerate() {
+        let place = &mut places[source.kept[at]];
+        *place = PartPlace {
+            part: std::mem::take(&mut place.part),
+            block: Some(BlockPlace {
                 row,
                 block: part.id.parse().expect("a new id is a position"),
-            },
+            }),
             result: match (&layout, &part.body) {
                 (Some(layout), _) => layout.results[at].map(|block| BlockPlace { row, block }),
                 (None, PartBody::Tool(tool)) => later.get(&(row, tool.call_id.as_str())).copied(),
@@ -623,44 +733,60 @@ fn parts_of(
             },
             tag: part.tag,
             signed: message.signatures.iter().any(|s| s.part == part.id),
-        })
-        .collect()
+        };
+    }
+    places
+}
+
+/// The texts that went out with the results of the message's calls, by the calls' positions among
+/// its parts.
+fn rides_of(message: &NeutralMessage) -> Vec<(usize, Delivered)> {
+    let parts = message.entry.parts.iter().enumerate();
+    let rides = parts.flat_map(|(at, part)| {
+        let sent = match &part.body {
+            PartBody::Tool(tool) => tool.delivered().unwrap_or_default(),
+            _ => &[],
+        };
+        sent.iter().map(move |sent| (at, sent.clone()))
+    });
+    rides.collect()
 }
 
 fn rides(sources: &[Source], placed: &[NeutralMessage], places: &Places) -> Vec<Ride> {
     let mut rides = Vec::new();
+    let mut told = HashSet::new();
     let first = placed.first().map_or(0, |message| message.entry.ordinal);
     for (source, place) in sources.iter().zip(&places.messages) {
         let mut before = (usize::MAX, 0);
         for (at, sent) in &source.rides {
             let index = if before.0 == *at { before.1 + 1 } else { 0 };
             before = (*at, index);
-            let part = &place.parts[*at];
-            // Reading back has compared the texts of every result with its notices.
-            let Some(result) = part.result else {
+            let part = &place.parts[source.kept[*at]];
+            let (Some(block), Some(result)) = (part.block, part.result) else {
                 continue;
             };
             let holds = &placed[(result.row - first) as usize];
             let notices = holds.facts.get("notices").and_then(Value::as_array);
-            let mut notices = notices.into_iter().flatten().filter(|notice| {
-                notice.get("part").and_then(Value::as_u64) == Some(result.block as u64)
+            let mut notices = notices.into_iter().flatten().enumerate();
+            let notice = notices.find(|(nth, notice)| {
+                let part = notice.get("part").and_then(Value::as_u64);
+                part == Some(result.block as u64)
+                    && tells_of(notice, sent)
+                    && told.insert((result.row, *nth))
             });
-            let Some(notice) = notices.nth(index) else {
-                continue;
-            };
-            let calls = &placed[(part.block.row - first) as usize].entry.parts[*at];
+            let calls = &placed[(block.row - first) as usize].entry.parts[*at];
             let PartBody::Tool(tool) = &calls.body else {
                 continue;
             };
             rides.push(Ride {
                 source: place.source,
                 part: part.part.clone(),
-                call: part.block,
+                call: block,
                 call_id: tool.call_id.clone(),
                 result,
                 index,
                 sent: sent.clone(),
-                notice: notice.clone(),
+                notice: notice.map(|(_, notice)| notice.clone()),
             });
         }
     }

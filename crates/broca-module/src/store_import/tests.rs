@@ -1085,6 +1085,7 @@ async fn told<B: broca_session_store::backend::SessionBackend>(
     let key = broca_protocol::BindIdentity::new("/synthetic", "broca", "imported");
     let mut request = crate::serve::SessionReadRequest::new(key, Some(1), None);
     request.include_display_facts = true;
+    crate::store_export::tests::check(session, parts).await;
     let page = crate::store_read::serve_view(session, parts, &request)
         .await
         .unwrap();

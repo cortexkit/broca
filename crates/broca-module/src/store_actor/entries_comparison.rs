@@ -573,6 +573,7 @@ fn mid_at(reply: &Value, ordinal: u64) -> String {
 /// the refusals of a position the session doesn't hold.
 async fn compare_history(store: &Side, label: &str) {
     assert!(store.holds(), "{label}: the storage");
+    super::differential::exported(&store.registry, &store.key).await;
     for request in [
         json!({}),
         json!({"limit": 1}),
