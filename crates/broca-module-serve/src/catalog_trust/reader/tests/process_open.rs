@@ -303,18 +303,42 @@ async fn a_clean_shutdown_clears_the_marker_while_an_abandoned_file_call_is_stuc
     }
 }
 
+/// Whether a shutdown has already handed over a cleared marker. The file alone cannot show that
+/// it came too early, because the write that clears the marker may still be running.
+fn asked_to_clear(reader: &CatalogTrustReader) -> bool {
+    reader
+        .writer
+        .requested()
+        .is_some_and(|save| !save.process_open)
+}
+
+async fn no_write_running(reader: &CatalogTrustReader) {
+    let mut running = reader.writer.running();
+    wait_for(
+        "trust writes to end",
+        running.wait_for(|running| *running == 0),
+        String::new,
+    )
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
-async fn the_marker_outlasts_running_reads() {
-    let disk_root = root("trust-stop-waits-for-reads");
+async fn the_marker_outlasts_a_running_trust_read() {
+    let disk_root = root("trust-stop-waits-for-read");
     let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let r = starting(DiskStore::new(disk_root.clone()), &Clock::new(), {
+    // The read must end within a second of its start by this clock. Starting ahead of real time
+    // keeps a busy computer from using that second up.
+    let clock = Clock::new();
+    clock.advance(EVENT_HANG_GUARD.as_millis() as u64);
+    let r = starting(DiskStore::new(disk_root.clone()), &clock, {
         let (entered, release) = (entered.clone(), release.clone());
         move |_| {
             let (entered, release) = (entered.clone(), release.clone());
             async move {
                 entered.notify_one();
                 release.notified().await;
-                TrustObservation::Legacy
+                TrustObservation::Record(record(CatalogTrustState::Withdrawn, ID_A))
             }
         }
     });
@@ -323,27 +347,90 @@ async fn the_marker_outlasts_running_reads() {
         async move { r.check().await.decision }
     });
     wait_for("the trust read to start", entered.notified(), String::new).await;
-    let mut catalog_read = Box::pin(r.while_open(std::future::pending::<()>()));
-    assert!(poll!(catalog_read.as_mut()).is_pending());
+    saved(&r).await;
+    no_write_running(&r).await;
 
     let mut closing = Box::pin(r.close());
     assert!(poll!(closing.as_mut()).is_pending());
+    assert!(!asked_to_clear(&r), "the trust read is still running");
     assert_eq!(check.await.unwrap(), TrustDecision::Unreadable);
-    release.notify_one();
-    wait_until("the trust read to end", || {
-        ready(match r.state.lock().unwrap().flight {
-            None => Ok(()),
-            Some(_) => Err("still running".to_owned()),
-        })
-    })
-    .await;
-    assert!(poll!(closing.as_mut()).is_pending());
-    assert!(on_disk(&disk_root).process_open);
 
-    assert_eq!(catalog_read.await, None);
+    release.notify_one();
+    assert!(closing.await);
+    let saved = on_disk(&disk_root);
+    assert!(saved.remembered_withdrawal && !saved.process_open);
+}
+
+#[tokio::test]
+async fn the_marker_outlasts_work_that_may_learn_of_a_withdrawal() {
+    let disk_root = root("trust-stop-waits-for-work");
+    let r = starting(DiskStore::new(disk_root.clone()), &Clock::new(), |_| {
+        ready(TrustObservation::Legacy)
+    });
+    saved(&r).await;
+    no_write_running(&r).await;
+    let mut work = Box::pin(r.while_open(std::future::pending::<()>()));
+    assert!(poll!(work.as_mut()).is_pending());
+
+    let mut closing = Box::pin(r.close());
+    assert!(poll!(closing.as_mut()).is_pending());
+    assert!(!asked_to_clear(&r), "the work has not ended");
+
+    assert_eq!(work.await, None);
     assert!(closing.await);
     assert!(!on_disk(&disk_root).process_open);
     assert_eq!(r.while_open(ready(())).await, None);
+}
+
+/// Between two attempts to save a withdrawal no write is running, so only the unsaved state
+/// itself holds the marker. The failure comes after the file is in place: clearing the marker
+/// then would show in the file although the withdrawal was never durable.
+#[tokio::test]
+async fn the_marker_outlasts_an_unsaved_withdrawal_between_two_attempts() {
+    let disk_root = root("trust-stop-waits-for-retry");
+    let mut disk = DiskStore::new(disk_root.clone());
+    let fail = Arc::new(AtomicBool::new(true));
+    let failed = Arc::new(AtomicUsize::new(0));
+    disk.before_dir_sync = Box::new({
+        let (fail, failed) = (fail.clone(), failed.clone());
+        move |save| {
+            if save.remembered_withdrawal && fail.load(Ordering::Relaxed) {
+                failed.fetch_add(1, Ordering::Relaxed);
+                return Err(io::Error::other("injected withdrawal sync failure"));
+            }
+            Ok(())
+        }
+    });
+    let r = starting(disk, &Clock::new(), |_| ready(TrustObservation::Legacy));
+    r.note_withdrawal();
+    at_least(&failed, 1).await;
+    no_write_running(&r).await;
+
+    let mut closing = Box::pin(r.close());
+    assert!(poll!(closing.as_mut()).is_pending());
+    assert!(!asked_to_clear(&r), "the withdrawal is not durable");
+
+    fail.store(false, Ordering::Relaxed);
+    assert!(closing.await);
+    let saved = on_disk(&disk_root);
+    assert!(saved.remembered_withdrawal && !saved.process_open);
+}
+
+#[tokio::test]
+async fn a_result_taken_before_the_shutdown_is_not_current_once_it_has_begun() {
+    let disk_root = root("trust-stop-ends-permission");
+    let r = starting(DiskStore::new(disk_root), &Clock::new(), |_| {
+        ready(TrustObservation::Legacy)
+    });
+    let permitted = r.check().await;
+    assert_eq!(permitted.decision, TrustDecision::Legacy);
+    assert!(r.is_current(&permitted));
+
+    let mut closing = Box::pin(r.close());
+    assert!(poll!(closing.as_mut()).is_pending());
+    assert!(!r.is_current(&permitted));
+    assert!(closing.await);
+    assert!(!r.is_current(&permitted));
 }
 
 #[tokio::test]
@@ -371,9 +458,12 @@ async fn the_marker_outlasts_unsaved_and_overtaken_writes() {
     let mut closing = Box::pin(r.close());
     assert!(poll!(closing.as_mut()).is_pending());
     assert!(!held_on_disk(&disk_root));
+    assert!(!asked_to_clear(&r));
     release_refusal.send(()).unwrap();
     saved(&r).await;
+    // Everything observed is durable now. The older write of the pending record still runs.
     assert!(poll!(closing.as_mut()).is_pending());
+    assert!(!asked_to_clear(&r), "an overtaken write is still running");
     let saved = on_disk(&disk_root);
     assert!(saved.remembered_withdrawal && saved.process_open);
 

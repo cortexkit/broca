@@ -195,6 +195,12 @@ impl StoreWriter {
     pub fn running(&self) -> watch::Receiver<usize> {
         self.running.clone()
     }
+
+    /// The newest state handed over to be written, whether or not a write of it has begun.
+    #[cfg(test)]
+    pub fn requested(&self) -> Option<SavedTrust> {
+        self.saves.borrow().as_ref().map(|save| save.value.clone())
+    }
 }
 
 impl Drop for StoreWriter {

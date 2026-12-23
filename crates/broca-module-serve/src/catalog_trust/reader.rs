@@ -153,9 +153,10 @@ impl State {
                 next.remembered_withdrawal = true;
                 self.clear_withdrawal_after = None;
             }
-            TrustObservation::Legacy
-                if !withdrawal_held && !next.verification_required && !next.ever_observed =>
-            {
+            // Saving a confirmation is harmless even while verification is required. Only a
+            // verified record ends that requirement, and it sets `ever_observed`, after which no
+            // saved confirmation permits offline use.
+            TrustObservation::Legacy if !withdrawal_held && !next.ever_observed => {
                 if !next.legacy_confirmed {
                     self.confirm_after = ticket.generation;
                     next.legacy_confirmed = true;
@@ -201,6 +202,8 @@ impl State {
     }
 }
 
+/// Whether `record` makes the saved list current. `permits` answers that only for a verified
+/// record, so a caller need not check the state as well.
 fn permits_saved_list(record: &CatalogTrust, saved_list: Option<&SavedListId>) -> bool {
     saved_list
         .and_then(|id| id())
@@ -327,8 +330,7 @@ impl CatalogTrustReader {
             let permitted = state.recent.as_ref().is_some_and(|(ticket, observation)| {
                 now < ticket.started_at + CHECK_WINDOW
                     && matches!(observation, TrustObservation::Record(record)
-                        if record.state == CatalogTrustState::Verified
-                            && permits_saved_list(record, self.saved_list()))
+                        if permits_saved_list(record, self.saved_list()))
             });
             if permitted {
                 let mut next = state.saved.clone();
