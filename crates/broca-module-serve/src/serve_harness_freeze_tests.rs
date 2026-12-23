@@ -69,12 +69,9 @@ async fn closed_chat_refuses_a_send() {
     })
     .await
     .unwrap();
+    let leases = Arc::new(broca_core::FileLeaseStore::new(root.join("leases")));
     let registry = Arc::new(LineageRegistry::new(Arc::new(
-        broca_module::DefaultOpener::new(
-            Arc::new(broca_core::FileLeaseStore::new(root.join("leases"))),
-            executor,
-            slot,
-        ),
+        broca_module::DefaultOpener::new(leases.clone(), executor, slot.clone()),
     )));
     let (mut daemon, mut written, serve) = bound_frame_loop(registry.clone(), "frozen").await;
     write_frame(&mut daemon, &Frame::build(FrameType::Request, control_flags(), 7, 1, 3,
@@ -99,6 +96,97 @@ async fn closed_chat_refuses_a_send() {
         .await
         .unwrap()
         .is_some());
+
+    // Once the session is left, the same send is refused for good, and so is a read of its
+    // messages. What became of a run is still answered.
+    let (stored, _) =
+        LocalBackend::new(broca_records::session_storage::StorageClass::Ordinary.store_root(&root))
+            .read_stored_head(&SessionAddr(broca_core::session_addr(&key)))
+            .unwrap()
+            .unwrap();
+    let incarnation = broca_session_store::head::stored_incarnation(&stored).unwrap();
+    broca_records::move_fence::left::write_left(
+        &root,
+        &broca_core::session_addr(&key),
+        &broca_records::move_fence::left::Left::new(
+            broca_records::move_fence::left::LeftSession {
+                project_root: key.project_root.display().to_string(),
+                harness: key.harness.clone(),
+                session: key.session.clone(),
+            },
+            "do-not-disclose",
+            "leave-one",
+            1,
+            broca_session_store::codec::hex(&incarnation.0),
+            true,
+        ),
+    )
+    .unwrap();
+    for (corr, method, params, code) in [
+        (
+            4,
+            OP_SEND,
+            json!({"prompt":"blocked", "send_id":"send-two", "model":{"provider":"stub", "model":"model"}}),
+            "session_left",
+        ),
+        (5, OP_READ, json!({}), "session_left"),
+        (
+            6,
+            OP_RUN_RESULT,
+            json!({"run_id": "no-such-run"}),
+            "unknown_run",
+        ),
+        // Not released yet, so answered as any method this build doesn't know.
+        (
+            7,
+            cortexkit_role_llm_runner::ops::SEALED_HISTORY_LEAVE,
+            json!({"move_id":"m", "request_key":"k"}),
+            "unknown_method",
+        ),
+        (
+            8,
+            cortexkit_role_llm_runner::ops::SEALED_HISTORY_RELEASE_PART,
+            json!({}),
+            "unknown_method",
+        ),
+    ] {
+        write_frame(
+            &mut daemon,
+            &Frame::build(
+                FrameType::Request,
+                control_flags(),
+                7,
+                1,
+                corr,
+                serde_json::to_vec(&RouteRequest {
+                    method: method.into(),
+                    params,
+                })
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let reply = next_written(&mut written).await;
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(
+            (reply.header.ty, reply.header.corr),
+            (FrameType::Error, corr),
+            "{method}: {body}"
+        );
+        assert_eq!(body["code"], code, "{method}: {body}");
+        assert!(!body.to_string().contains("do-not-disclose"), "{body}");
+    }
+    assert_eq!(refused_send_class(&ServeError::SessionLeft), "permanent");
+    // Its bytes belong to a chat that goes on elsewhere, so an operator's restore keeps off them.
+    let restore = crate::store_restore::StoreRestore::new((*registry).clone(), &root, slot, leases);
+    let report = broca_module::registry::store_restore::StoreRestorer::restore_from_backup(
+        &restore, &key, false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report["sessions"][0]["outcome"], "refused", "{report}");
     serve.abort();
     let _ = serve.await;
     assert!(registry.stop_and_seal().await);

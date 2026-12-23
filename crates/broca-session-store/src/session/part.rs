@@ -44,6 +44,7 @@ mod reader;
 use backend::ReadOnly;
 use last::{LastMessage, SealedState};
 use names::Names;
+pub use names::PartSession;
 use reader::{Attempt, CallMap, Pinned};
 
 crate::message! {

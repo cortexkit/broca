@@ -58,6 +58,10 @@ pub async fn rebuild_store_from_sessions_with_progress(
             if broca_core::session_addr(&bind) != address.0 {
                 return Err("session head identity differs from its address".into());
             }
+            // Nothing is delivered into a session that was left, so no call of it waits.
+            if runtime.keeps_off(address) {
+                return Ok(());
+            }
             let view = runtime
                 .current_view_for(&bind, "late_results")
                 .await

@@ -9,6 +9,8 @@ use broca_session_store::{
 
 #[path = "store_moves/harness_freeze.rs"]
 mod harness_freeze;
+#[path = "store_moves/sealed_history.rs"]
+mod sealed_history;
 
 /// A rig whose new storage opens without its deployment key, as broca's does at boot before the
 /// vault answers, and the slot and setup that load the key later. With `open_late`, the storage

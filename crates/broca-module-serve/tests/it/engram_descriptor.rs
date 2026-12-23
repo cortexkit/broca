@@ -55,6 +55,9 @@ fn the_tracked_descriptor_declares_brocas_entries_with_their_classes() {
         ("broca/session-store", "excluded", "filetree"),
         ("broca/session-store-ephemeral", "excluded", "filetree"),
         ("broca/session-store-moves", "device-local", "filetree"),
+        // Which sessions need another session's messages: written again from the sessions' heads
+        // when the folder is missing at start.
+        ("broca/part-names", "rebuild", "filetree"),
         ("broca/media-uploads", "excluded", "filetree"),
         ("broca/leases", "device-local", "filetree"),
         ("broca/request-dumps", "device-local", "filetree"),
@@ -90,6 +93,7 @@ fn the_tracked_descriptor_declares_brocas_entries_with_their_classes() {
         ("broca/session-store", "session-store"),
         ("broca/session-store-ephemeral", "session-store-ephemeral"),
         ("broca/session-store-moves", "session-store-moves"),
+        ("broca/part-names", "part-names"),
         ("broca/media-uploads", "media-uploads"),
     ] {
         let entry = entries.iter().find(|e| e["entry_id"] == id).unwrap();

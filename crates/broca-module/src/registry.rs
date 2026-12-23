@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use broca_protocol::{BindIdentity, BindPrincipal, RunId};
+use broca_session_store::backend::SessionAddr;
 use tokio::sync::{broadcast, mpsc, watch};
 
 fn spawn_blocking<F, T>(kind: JobKind, work: F) -> tokio::task::JoinHandle<T>
@@ -98,6 +99,8 @@ pub enum OpenError {
     SessionArchived {
         archive: String,
     },
+    /// The session's chat runs in another session now, for good.
+    SessionLeft,
     Expired {
         expired_at_ms: u64,
     },
@@ -142,6 +145,7 @@ impl std::fmt::Display for OpenError {
             }
             Self::SessionMoved { holder: None } => f.write_str("session_moved"),
             Self::SessionArchived { archive } => write!(f, "This Fonso is archived in {archive}."),
+            Self::SessionLeft => f.write_str("this session's chat went on in another session"),
             OpenError::Expired { expired_at_ms } => write!(f, "lineage expired at {expired_at_ms}"),
             OpenError::RetentionInvalid(_) => write!(f, "invalid retention"),
             OpenError::SessionClassInvalid(message) => f.write_str(message),
@@ -378,6 +382,14 @@ pub trait LineageOpener: Send + Sync {
             None => Ok(()),
         }
     }
+    /// [`check_move`](Self::check_move) for a request that only asks what became of a message
+    /// or a run, which a session that was left still answers.
+    fn check_move_for_fate(&self, key: &LineageKey) -> Result<(), OpenError> {
+        match self.store_holding(key)? {
+            Some(store) => store.check_move_for(key, crate::store_open::MoveAccess::Fate),
+            None => Ok(()),
+        }
+    }
     /// Whether the session store keeps `key`. A head that can't be checked is an error, never
     /// `false`.
     fn serves_from_store(&self, key: &LineageKey) -> Result<bool, OpenError> {
@@ -460,6 +472,7 @@ pub trait SessionInventoryReadiness: Send + Sync {
 
 mod adopt;
 mod idle_warm;
+pub mod leaving;
 pub(crate) mod media_head;
 mod parked;
 mod run_event_fetch;
@@ -573,6 +586,10 @@ pub enum CutLockMode {
     /// lease to the guard; the guard commits its slot closed when released. Other actors
     /// pause as for `Inspect`; a busy actor refuses without changing its writer.
     Mutate,
+    /// The session's chat goes on in another session (`LineageRegistry::leave_session`). As
+    /// [`CutLockMode::Mutate`], but a queued send that only waits for a run to ride on doesn't
+    /// make the actor busy: it is never going to be delivered here.
+    Leave,
     /// A restore from backup replaces the session (`fence_for_restore`): any idle actor closes,
     /// tearing down its subscribers and joining its writer, and hands its session lease to the
     /// guard, whether its writer or the actor itself held it. A busy actor refuses without
@@ -1254,6 +1271,17 @@ impl LineageRegistry {
         Ok(guard)
     }
     pub fn check_move(&self, key: &LineageKey, write: bool) -> Result<(), OpenError> {
+        self.refuse_restoring(key)?;
+        self.inner.opener.check_move(key, write)
+    }
+
+    /// [`Self::check_move`] for a request that a session that was left still answers.
+    pub(crate) fn check_move_for_fate(&self, key: &LineageKey) -> Result<(), OpenError> {
+        self.refuse_restoring(key)?;
+        self.inner.opener.check_move_for_fate(key)
+    }
+
+    fn refuse_restoring(&self, key: &LineageKey) -> Result<(), OpenError> {
         // A restore holding a session the store doesn't serve yet refuses it until the restore
         // publishes it; the store answers for every session it serves. Both are known in
         // memory, so this check reads nothing.
@@ -1262,7 +1290,7 @@ impl LineageRegistry {
                 return Err(refusal);
             }
         }
-        self.inner.opener.check_move(key, write)
+        Ok(())
     }
 
     pub fn compaction_supported(&self) -> bool {
@@ -1479,6 +1507,15 @@ impl LineageRegistry {
             }
         })?;
         if let Some(store) = store {
+            let addr = SessionAddr(broca_core::session_addr(key));
+            store.refuse_left(&addr).map_err(|error| match error {
+                OpenError::SessionLeft => Refusal::new(
+                    cortexkit_role_llm_runner::errors::SESSION_LEFT,
+                    error.to_string(),
+                    None,
+                ),
+                error => internal(error.to_string()),
+            })?;
             if method == "session.apply_view" {
                 return crate::store_entries::apply_view(self, &store, key, caller, params).await;
             }
@@ -1610,7 +1647,8 @@ impl LineageRegistry {
             Err(
                 OpenError::SessionMoving { .. }
                 | OpenError::SessionMoved { .. }
-                | OpenError::SessionArchived { .. },
+                | OpenError::SessionArchived { .. }
+                | OpenError::SessionLeft,
             )
             | Ok(()) => Ok(()),
             Err(error) => Err(error.into()),
@@ -1662,7 +1700,8 @@ impl LineageRegistry {
             Err(
                 OpenError::SessionMoving { .. }
                 | OpenError::SessionMoved { .. }
-                | OpenError::SessionArchived { .. },
+                | OpenError::SessionArchived { .. }
+                | OpenError::SessionLeft,
             )
             | Ok(()) => {}
             Err(error) => return Err(error),
@@ -2632,6 +2671,12 @@ impl LineageRegistry {
     ) -> Result<crate::actor::ReleaseOutcome, OpenError> {
         use crate::actor::{LineageCmd, ReleaseOutcome};
         use cortexkit_role_llm_runner::session_retention::ReleaseState;
+        if let Some(outcome) = self
+            .release_left(key, principal.as_ref(), scope, expect.as_ref())
+            .await?
+        {
+            return Ok(outcome);
+        }
         loop {
             // actor_for checks move fences before trying to open the session.
             let handle = match self.actor_for(key).await {
@@ -3183,9 +3228,17 @@ impl LineageRegistry {
     ) -> (usize, Vec<(LineageKey, OpenError)>) {
         use futures::stream::{self, StreamExt};
         let mut seen = HashSet::new();
+        let runtime = self.store_runtime();
         let sessions: Vec<LineageKey> = sessions
             .into_iter()
             .filter(|session| seen.insert(session.clone()))
+            // Nothing is owed to or by a session that was left.
+            .filter(|session| {
+                !runtime.as_ref().is_some_and(|runtime| {
+                    let addr = SessionAddr(broca_core::session_addr(session));
+                    matches!(runtime.left_mark(&addr), Ok(Some(_)))
+                })
+            })
             .collect();
         let outcomes: Vec<(LineageKey, Result<(), OpenError>)> = stream::iter(sessions)
             .map(|session| async move {
@@ -3609,7 +3662,8 @@ impl LineageRegistry {
             Err(
                 OpenError::SessionMoving { .. }
                 | OpenError::SessionMoved { .. }
-                | OpenError::SessionArchived { .. },
+                | OpenError::SessionArchived { .. }
+                | OpenError::SessionLeft,
             ) => Ok(()),
             result => result,
         }

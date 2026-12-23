@@ -523,14 +523,18 @@ impl LateResultsIntake {
                     .filter(|row| &row.call.bind == bind)
                     .map(|row| row.call.call_key.clone())
                     .collect();
+                let addr =
+                    broca_session_store::backend::SessionAddr(broca_core::session_addr(bind));
+                let left = matches!(runtime.left_mark(&addr), Ok(Some(_)));
                 match StoredLineage::read(&runtime, registry.as_deref(), bind, keys.clone()).await {
-                    // The records of a session that left stay here and still read as before, so
+                    Some(stored) if left => Source::Left(stored, SESSION_LEFT),
+                    // The records of a session that moved away stay here and still read as before, so
                     // ask for its residence, but only when one of its calls keeps a feed running.
                     Some(stored)
                         if keys.iter().any(|key| stored.needs_intake(key))
                             && runtime.has_left(bind) =>
                     {
-                        Source::Left(stored)
+                        Source::Left(stored, SESSION_MOVED)
                     }
                     Some(stored) => Source::Stored(stored),
                     // A session with a registered call ran, so a store that holds no head for
@@ -781,7 +785,7 @@ impl LateResultsIntake {
             }
             holds |= match &view.source {
                 Source::Stored(stored) => stored.needs_intake(&row.call.call_key),
-                Source::Left(_) | Source::Gone => false,
+                Source::Left(..) | Source::Gone => false,
                 // Until the store answers, a registration may still hide a hold.
                 Source::Unknown => true,
             };
@@ -1080,14 +1084,14 @@ impl LateResultsIntake {
             Source::Stored(stored) => stored.classify(module, entry, row),
             // Nothing can be written into it here any more, and waiting would keep every later
             // result of this provider unacknowledged behind this one.
-            Source::Left(_) => {
+            Source::Left(_, reason) => {
                 tracing::info!(
                     target: "late_results",
                     module,
                     call_key = entry.call_key,
                     event_id = entry.event_id,
                     session_address = broca_core::session_addr(&row.call.bind),
-                    "late-results entry settled without delivery: session_moved"
+                    "late-results entry settled without delivery: {reason}"
                 );
                 Classified::NoOp
             }
@@ -1131,7 +1135,7 @@ impl LateResultsIntake {
                 .get(&row.call.bind)
                 .and_then(|view| match &view.source {
                     Source::Stored(stored) => Some(stored),
-                    Source::Left(_) | Source::Gone | Source::Unknown => None,
+                    Source::Left(..) | Source::Gone | Source::Unknown => None,
                 });
             if stored.is_some_and(|stored| stored.confirms_saved_event(module, entry)) {
                 self.store
@@ -1312,12 +1316,17 @@ pub(crate) struct LineageView {
     delivered: HashMap<String, Option<String>>,
 }
 
+/// The session moved to another computer or into an archive.
+const SESSION_MOVED: &str = "session_moved";
+/// The chat went on in another session of this computer.
+const SESSION_LEFT: &str = "session_left";
+
 /// Where a registered session's facts come from.
 enum Source {
     Stored(StoredLineage),
-    /// The session moved to another computer or into an archive: its records are still here, but
-    /// nothing may be written into it.
-    Left(StoredLineage),
+    /// The chat doesn't run in this session any more, for the reason named: its records are still
+    /// here, but nothing may be written into it.
+    Left(StoredLineage, &'static str),
     /// The store holds no session at this address any more.
     Gone,
     /// The store isn't installed yet.
@@ -1332,7 +1341,7 @@ impl Source {
             Source::Stored(stored) => stored
                 .retirement_reason(key)
                 .map(|reason| (reason, stored.withdrawal_never_owed(key))),
-            Source::Left(stored) => Some(("session_moved", stored.withdrawal_never_owed(key))),
+            Source::Left(stored, reason) => Some((reason, stored.withdrawal_never_owed(key))),
             Source::Gone => Some(("session_deleted", true)),
             Source::Unknown => None,
         }

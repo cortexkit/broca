@@ -185,6 +185,19 @@ impl StoreReadRequest {
         )
     }
 
+    /// Whether a session that was left still answers it: what became of a message sent to it or
+    /// of a run in it, and who may ask. Everything else is refused, the chat's messages too.
+    pub(crate) fn answers_when_left(&self) -> bool {
+        self.is_authorization()
+            || matches!(
+                self,
+                Self::SendStatus { .. }
+                    | Self::RunStatus(_)
+                    | Self::RunStatusReply(_)
+                    | Self::RunResult(_)
+            )
+    }
+
     /// Whether broca reads it for itself: it needs durable records like a caller's read, but
     /// no subscribe cursor comes with its answer, so it doesn't seed the subscriber projection.
     pub(crate) fn is_internal(&self) -> bool {
@@ -410,6 +423,7 @@ pub(crate) fn open_error(error: ServeError) -> crate::registry::OpenError {
     match error {
         ServeError::Open(reason, Some(class)) => OpenError::Classified { reason, class },
         ServeError::Open(reason, None) => OpenError::Open(reason),
+        ServeError::SessionLeft => OpenError::SessionLeft,
         other => OpenError::Open(format!("{other:?}")),
     }
 }

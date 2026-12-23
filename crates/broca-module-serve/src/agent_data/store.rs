@@ -1,8 +1,9 @@
 use super::*;
 use broca_module::move_files::{
     store::{
-        failure, failure_with_format, harness_freeze_refusal, import_receipt_invalid,
+        failure, failure_with_format, harness_freeze_refusal, import_receipt_invalid, not_carried,
         reader_too_old, staging_mismatch, store_busy, store_busy_run_id, HARNESS_FREEZE_BUSY,
+        NOT_CARRIED,
     },
     LocalDivergence,
 };
@@ -348,6 +349,19 @@ impl Driver {
         }
         let backend = LocalBackend::for_state_root(class.store_root(&self.root), &self.root);
         let addr = SessionAddr(addr);
+        // Before every other reason not to move it, and before anything is written: a session
+        // that is only a part of its chat stays so, so waiting changes nothing.
+        if op == Op::Prepare {
+            let (stored, _) = backend
+                .read_stored_head(&addr)
+                .map_err(|e| unavailable(format!("{e:?}")))?
+                .ok_or_else(|| unavailable("store head missing"))?;
+            let (head, _) = broca_session_store::head::open(&stored, runtime.deployment())
+                .map_err(|e| unavailable(format!("{e:?}")))?;
+            runtime
+                .check_carried(session, &head)
+                .map_err(|why| not_carried(reference, why))?;
+        }
         // A session kept with retention lives in the ephemeral class and is deleted when its
         // deadline passes; a move would keep a copy of it beyond that on another computer.
         if op == Op::Prepare && class == broca_records::session_storage::StorageClass::Ephemeral {
@@ -578,14 +592,21 @@ impl Driver {
         }))
     }
 
-    /// Why the session can't move now: a freeze for a harness move, the work its own state shows,
-    /// or a call that runs on at its provider and whose result only this computer can write into
-    /// the session.
+    /// Why the session can't move now: it is only a part of its chat, a freeze for a harness move,
+    /// the work its own state shows, or a call that runs on at its provider and whose result only
+    /// this computer can write into the session.
     async fn busy_reason<B: broca_session_store::backend::SessionBackend>(
         &self,
         session: &BindIdentity,
         view: &Session<B>,
     ) -> Result<Option<&'static str>, ErrorBody> {
+        if let Some(runtime) = self.store() {
+            match runtime.check_carried(session, view.head()) {
+                Ok(()) => {}
+                Err(broca_module::store_open::NotCarried::Parts) => return Ok(Some(NOT_CARRIED)),
+                Err(why) => return Err(not_carried("the session", why)),
+            }
+        }
         if view.operations.harness_freeze.is_some() {
             return Ok(Some(HARNESS_FREEZE_BUSY));
         }

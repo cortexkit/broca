@@ -344,8 +344,9 @@ pub fn stored_triple(bytes: &[u8]) -> Result<SessionTriple, HeadError> {
     Ok(Head::decode(body).map_err(HeadError::Decode)?.triple)
 }
 
-/// The incarnation a stored head names, read without checking the head. Only for refusing it.
-pub(crate) fn stored_incarnation(bytes: &[u8]) -> Result<Id128, HeadError> {
+/// The incarnation a stored head names, read without checking the head. Only for refusing
+/// it, or for telling it from another session's.
+pub fn stored_incarnation(bytes: &[u8]) -> Result<Id128, HeadError> {
     let body = bytes.get(TAG_LEN..).ok_or(HeadError::Malformed)?;
     Ok(Head::decode(body).map_err(HeadError::Decode)?.incarnation)
 }

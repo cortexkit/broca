@@ -510,9 +510,11 @@ mod block_order;
 mod dispatch_lane;
 #[path = "serve_hello.rs"]
 mod hello;
+mod request_access;
 mod request_terminal;
 #[path = "serve_run_ids.rs"]
 mod run_ids;
+use request_access::{check_access, is_session_read};
 mod send_plan;
 use run_ids::{mint_run_id, run_id_for_import};
 use send_plan::{admit_send_plan, approve_scope_error, worker_scope_error};
@@ -2668,30 +2670,6 @@ fn is_fork_operation(method: &str) -> bool {
     )
 }
 
-/// The operations that only read a session: their migration check is a read check, and a
-/// CANCEL may stop them at any point.
-fn is_session_read(method: &str) -> bool {
-    matches!(
-        method,
-        OP_READ
-            | OP_HEAD
-            | OP_RUN_RESULT
-            | OP_RUN_TOOL_CALLS
-            | OP_RUN_EVENT_GET
-            | OP_STATUS
-            | OP_RUN_ADMISSION
-            | OP_SUBSCRIBE
-            | OP_BASELINE
-            | OP_TAG_MAP
-            | OP_REQUEST_DUMP
-            | broca_wire::plan_view::OP_SESSION_PLAN_VIEW
-            | "session.upload_status"
-            | cortexkit_role_llm_runner::ops::SESSION_HISTORY
-            | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REFS
-            | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REF_READ
-    ) || method == cortexkit_role_llm_runner::ops::SESSION_MEDIA_READ
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn spawn_route_request<H>(
     prepared: PreparedRouteRequest,
@@ -2809,7 +2787,7 @@ where
                 if method == OP_RELEASE {
                     handler.check_release_migration(&session).await
                 } else {
-                    handler.check_migration(&session, write).await
+                    check_access(handler.as_ref(), &session, method, write).await
                 }
             };
             if let Err(error) = migration {
@@ -3664,6 +3642,7 @@ fn refused_send_code(error: &ServeError) -> String {
         ServeError::SessionMoved { .. } | ServeError::SessionArchived { .. } => {
             cortexkit_role_llm_runner::errors::SESSION_HELD_ELSEWHERE.into()
         }
+        ServeError::SessionLeft => cortexkit_role_llm_runner::errors::SESSION_LEFT.into(),
         ServeError::Expired { .. } => broca_module::retention::EXPIRED.into(),
         ServeError::RetentionInvalid(_) | ServeError::InvalidParams { .. } => {
             broca_wire::INVALID_PARAMS.into()
@@ -3972,6 +3951,7 @@ async fn send_serve_error(
         | ServeError::AccountSelectionRefused(_)
         | ServeError::RoutingUnavailable(_) => unreachable!("admission refusal returned above"),
         ServeError::ReplyTooLarge(_) => unreachable!("reply_too_large returned above"),
+        ServeError::SessionLeft => cortexkit_role_llm_runner::errors::SESSION_LEFT,
         ServeError::SessionMoving { cut_id } => {
             let body = ErrorBody::new("session_moving", err.to_string())
                 .with_detail(serde_json::json!({"cutId":cut_id}));
@@ -4260,6 +4240,13 @@ async fn send_session_change_error(
         SessionChangeError::OwnerMismatch(mismatch) => {
             let serve = ServeError::ScopeRefused(broca_core::ScopeRefusal::OwnerMismatch(mismatch));
             send_serve_error(writer, ver, channel, epoch, corr, &serve).await
+        }
+        SessionChangeError::SealedPartInUse => {
+            let body = ErrorBody::new(
+                cortexkit_role_llm_runner::errors::SEALED_PART_IN_USE,
+                "a chat may still need this session's messages",
+            );
+            send_error_body(writer, ver, channel, epoch, corr, body).await
         }
         SessionChangeError::RevisionChanged(head) => {
             let body = ErrorBody::new(

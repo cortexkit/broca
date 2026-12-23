@@ -3140,6 +3140,14 @@ impl Reader<'_> {
             .await
             .map_err(refused)?
             .ok_or(ServeError::UnknownSend)?;
+        // A chat moved as a whole copy ends the old session by releasing it while it is frozen.
+        // Nothing thaws it then, so what still waits in it is never delivered.
+        let operations = source.operations();
+        if let crate::actor::SendOutcome::Pending { submission_id, .. } = &outcome {
+            if operations.harness_freeze.is_some() && operations.released_at_ms.is_some() {
+                return Err(ServeError::send_moved(submission_id.0.clone()));
+            }
+        }
         let baseline = match first_start.filter(|start| start.run_id == own_run.0) {
             Some(start) => {
                 let admission = admission(start)?;
