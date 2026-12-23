@@ -324,9 +324,13 @@ pub(super) async fn closed(side: &Side) {
 
 /// The session's writer, loaded as no actor holds it.
 pub(super) async fn writer(side: &Side) -> Session<LocalBackend> {
+    let addr = broca_core::session_addr(&side.key);
+    // An imported session is kept in another folder than one a send created.
+    let class = broca_records::session_storage::session_storage_class(&side.dir, &addr);
+    let class = class.unwrap().expect("the session is stored");
     Session::load(
-        LocalBackend::for_state_root(side.dir.join(broca_records::SESSION_STORAGE_DIR), &side.dir),
-        SessionAddr(broca_core::session_addr(&side.key)),
+        LocalBackend::for_state_root(class.store_root(&side.dir), &side.dir),
+        SessionAddr(addr),
         &SessionTriple {
             project_root: side.key.project_root.display().to_string(),
             harness: side.key.harness.clone(),

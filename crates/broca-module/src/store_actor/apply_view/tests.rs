@@ -626,3 +626,38 @@ async fn cut_summary_rebuilds_after_revert_and_does_not_reuse_an_old_id_at() {
     let (_, answer) = compare(&mut actor, &repl, None, &view, None).await;
     assert_eq!(refusal_code(&answer).unwrap().0, "unknown_message");
 }
+
+/// The check of a cut costs a short chat the same wherever it begins. With nothing sealed it reads
+/// the entries whole, once. With little sealed the actor reads the sealed ones itself. Only when
+/// they are many does it have a background task read them, so that it can answer meanwhile.
+#[tokio::test]
+async fn a_short_chat_costs_a_check_the_same_wherever_it_begins() {
+    crate::chat_start::at_each_start(a_short_chat_costs_a_check_the_same_wherever_it_begins_at)
+        .await;
+}
+
+async fn a_short_chat_costs_a_check_the_same_wherever_it_begins_at() {
+    for (window_start, whole_reads) in [(1, 1), (30, 0)] {
+        let backend: &'static MemoryBackend = Box::leak(Box::default());
+        let messages = vec![text(Role::User, "visible"); 40];
+        let mut actor = fixture_on(backend, messages, window_start, None)
+            .await
+            .with_readers(Arc::new(move || backend));
+        let full = crate::store_entries::all_entries(&actor.session)
+            .await
+            .unwrap();
+        let view = ProviderView::seal(1, vec![cut(1, &full[5])]);
+        let command = ApplyViewCommand {
+            view: serde_json::value::to_raw_value(&view).unwrap(),
+            caller: None,
+        };
+        assert!(!actor.starts_summary_build(&command).await);
+        crate::store_entries::WHOLE_READS.with(|count| count.set(0));
+        actor.entries_to_check(&view).await.unwrap();
+        assert_eq!(
+            crate::store_entries::WHOLE_READS.with(|count| count.get()),
+            whole_reads,
+            "the window starts at the chat's message {window_start}"
+        );
+    }
+}
