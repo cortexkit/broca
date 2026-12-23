@@ -109,6 +109,9 @@ impl Message {
     /// one. People still read it, but a model must not get it as plain text, which is how
     /// DeepSeek and Kimi get the reasoning of a session's own replies.
     ///
+    /// The mark also keeps such a reply apart from those of the session's own model, whose name it
+    /// can have. So a reply without reasoning gets it too when its model is known.
+    ///
     /// `made_by` is the model that wrote the reply, when that is known.
     pub fn show_reasoning_only(&mut self, made_by: Option<crate::request::ModelHandle>) {
         let (provider, model) = made_by

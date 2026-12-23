@@ -1243,6 +1243,10 @@ pub struct SessionReadMessage {
     pub reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_fallback: Option<cortexkit_role_llm_runner::display::ModelFallback>,
+    /// The model that wrote an assistant message, as recorded with it. Absent when unknown.
+    /// Served only with `include_display_facts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_model: Option<cortexkit_role_llm_runner::read::ReplyModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written_at: Option<u64>,
     pub ordinal: u64,
@@ -1366,6 +1370,8 @@ impl Serialize for SessionReadMessage {
             #[serde(skip_serializing_if = "Option::is_none")]
             model_fallback: &'a Option<cortexkit_role_llm_runner::display::ModelFallback>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            reply_model: &'a Option<cortexkit_role_llm_runner::read::ReplyModel>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             client_message_id: &'a Option<String>,
             #[serde(skip_serializing_if = "<[_]>::is_empty")]
             tool_times: &'a [cortexkit_role_llm_runner::read::ToolTime],
@@ -1402,6 +1408,7 @@ impl Serialize for SessionReadMessage {
             part_digests: &self.part_digests,
             rich_ui: &self.rich_ui,
             model_fallback: &self.model_fallback,
+            reply_model: &self.reply_model,
             client_message_id: &self.client_message_id,
             tool_times: &self.tool_times,
             completed_at: self.completed_at,

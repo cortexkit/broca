@@ -20,6 +20,7 @@ fn message(ordinal: u64, len: usize) -> SessionReadMessage {
         rich_ui: None,
         reply_method: None,
         model_fallback: None,
+        reply_model: None,
         written_at: None,
         delivered_as: None,
         part_keys: None,

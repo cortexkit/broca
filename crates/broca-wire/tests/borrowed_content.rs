@@ -64,6 +64,7 @@ fn stateful_caller_message_serializer_uses_borrowed_content() {
         rich_ui: None,
         reply_method: None,
         model_fallback: None,
+        reply_model: None,
         written_at: None,
         ordinal: 0,
         mid: "m0".into(),

@@ -2250,6 +2250,8 @@ the pin encodes the tool name, schema digest and semantics version frozen at dis
 Both read envelopes and display rows
 use the same stored strings, not a current tool catalog. A prepared call declined before
 dispatch keeps its key but has no dispatch schema pin.
+`reply_model: {provider, model}` on an assistant entry names the model that wrote it, as recorded
+with it; `REPLY_MODEL_SERVED` keeps it off until every reader of a move package knows it.
 
 For sessions held by `broca-session-store`, an assistant reply routed to the refusal fallback
 carries `model_fallback: {requested, answered, by, cause, category?}` on a `session.read` entry

@@ -24,7 +24,7 @@ use crate::signatures::{of_block, seal_block, seal_of};
 use crate::{
     ConvertError, MediumBytes, NeutralMessage, PartSignature, ResultForm, ResultPlace, Signatures,
 };
-pub use facts::{add_imported_facts, is_minted};
+pub use facts::{add_imported_facts, is_minted, reply_model};
 use marks::Marks;
 
 /// One stored row: a message with the records beside it.
@@ -281,11 +281,16 @@ fn encode_row<'a>(
     }
     let mut message = Message::new(role, blocks);
     message.turn_system = goes_on && role == StoredRole::System;
-    // A request sends a signature back only if the message names the model that made it.
-    message.origin = source.signatures.first().map(|signed| {
-        let made_by = &signed.signature;
-        ModelHandle::new(made_by.provider.as_str(), made_by.model.as_str())
-    });
+    // A request sends a signature back only if the message names the model that made it. Without
+    // one, the origin only says which model wrote the reply.
+    message.origin = match source.signatures.first() {
+        Some(signed) => {
+            let made_by = &signed.signature;
+            Some(ModelHandle::new(&made_by.provider, &made_by.model))
+        }
+        None if role == StoredRole::Assistant => facts::written_by(source)?,
+        None => None,
+    };
     let turn = facts::encode_calls(source, &mut marks)?;
     let facts = facts::encode(messages, at, &message, turn.as_ref(), marks)?;
     Ok(Row {

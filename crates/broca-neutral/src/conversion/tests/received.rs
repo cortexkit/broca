@@ -86,6 +86,13 @@ fn moved(
             entry["at_ms"] = at;
         }
     }
+    // The one model that a row names for a reply is that of its signature.
+    let maker = parts.iter().find(|part| signed(&part["id"]));
+    if let (Some(maker), true) = (maker, entry["facts"].is_object()) {
+        let name = |member: &str| maker["signature"][member].clone();
+        entry["facts"]["reply_model"] =
+            json!({"provider": name("provider"), "model": name("model")});
+    }
     let tool_facts = ["tool_calls", "tool_times"].map(|name| entry["facts"][name].clone());
     let tool_facts = tool_facts.iter().filter_map(Value::as_array).flatten();
     let tool_facts: Vec<_> = tool_facts.cloned().collect();

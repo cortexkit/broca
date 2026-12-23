@@ -48,7 +48,7 @@ async fn moved(side: &mut Side, run: &str, text: &str) -> (BindIdentity, u64) {
 }
 
 /// Takes `packed` into a new session, which `side` names afterwards.
-async fn take(side: &mut Side, packed: Packed) {
+pub(super) async fn take(side: &mut Side, packed: Packed) {
     let key = BindIdentity::new(&side.key.project_root, &side.key.harness, "goes-on");
     let mut request = packed.request();
     request.session_name = Some(key.session.clone());

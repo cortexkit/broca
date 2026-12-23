@@ -684,6 +684,7 @@ pub fn session_read_response(
                 rich_ui: None,
                 reply_method: None,
                 model_fallback: None,
+                reply_model: None,
                 written_at: message.written_at,
                 delivered_as: message
                     .run
