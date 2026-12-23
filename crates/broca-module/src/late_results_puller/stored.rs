@@ -319,6 +319,8 @@ struct Call<'a> {
     intent: &'a ToolIntent,
     held: Option<&'a ToolHeld>,
     saved_event: Option<(&'a str, bool)>,
+    /// In a frozen chat: whether the call's end can be read but isn't known to be synced, as
+    /// after a failed write. The session's writer then has to confirm it.
     unconfirmed_close: bool,
     terminal: bool,
     batch_committed: bool,
@@ -653,7 +655,7 @@ impl StoredLineage {
         let Self::Readable(held) = self else {
             return None;
         };
-        let records = &held.records;
+        let (records, frozen) = (&held.records, held.frozen);
         let confirmed_through = &held.confirmed_through;
         let intent = records.iter().find_map(|(_, record)| match record {
             Record::ToolIntent(intent) if intent.call_key.as_deref() == Some(key) => Some(intent),
@@ -742,6 +744,8 @@ impl StoredLineage {
                 _ => {}
             }
         }
+        // Without a freeze an end that can be read counts, as it does for every other reader.
+        call.unconfirmed_close &= frozen;
         Some(call)
     }
 
