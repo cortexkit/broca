@@ -177,6 +177,7 @@ async fn a_restored_chat_keeps_the_messages_it_needs_in_another_session() {
         billing: None,
         run_events: None,
         send_states: None,
+        part_folders: Vec::new(),
     })
     .await
     .unwrap();
