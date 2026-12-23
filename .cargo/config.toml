@@ -1,0 +1,5 @@
+# Test threads get the stack that ck-broca gives its own threads (`run_runtime` in
+# crates/broca-module-serve/src/main.rs). Rust's default of 2 MiB is less than a debug build of a
+# model step needs on Windows.
+[env]
+RUST_MIN_STACK = "8388608"

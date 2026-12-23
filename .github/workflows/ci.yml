@@ -40,6 +40,8 @@ env:
   # fraction of its size. Full debuginfo filled a GitHub-hosted Linux runner's disk and the
   # linker died mid-build.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # As in .cargo/config.toml, which a job that runs prebuilt test programs may not read.
+  RUST_MIN_STACK: "8388608"
 
 jobs:
   fixtures:

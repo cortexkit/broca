@@ -991,6 +991,7 @@ async fn a_pass_is_discarded_when_trust_is_pending_unreadable_or_no_longer_serve
         (TrustObservation::Legacy, 3),
     ] {
         let case = format!("{newer:?}");
+        let unanswered = newer == TrustObservation::NoAnswer;
         let old = OldCopy::install();
         let a = verified(5);
         let route = scripted_route(vec![
@@ -1010,8 +1011,13 @@ async fn a_pass_is_discarded_when_trust_is_pending_unreadable_or_no_longer_serve
         tokio::time::advance(Duration::from_secs(1)).await;
         replace.release.add_permits(1);
         let result = poll.await.unwrap();
+        // Nothing refused the pass when nobody answered.
         assert!(
-            matches!(result, Err(PollError::Refused { .. })),
+            match &result {
+                Err(PollError::Transport(_)) => unanswered,
+                Err(PollError::Refused { .. }) => !unanswered,
+                _ => false,
+            },
             "{case}: {result:?}"
         );
         assert_eq!(route.arguments.lock().unwrap().len(), calls, "{case}");
