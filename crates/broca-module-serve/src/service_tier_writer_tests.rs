@@ -306,9 +306,17 @@ impl TierServeRig {
     }
 }
 
+/// Keep something this build wrote as a sample for the modules that read it.
 fn tier_sample(name: &str, bytes: &[u8]) {
+    tier_sample_in("writer", name, bytes);
+}
+
+/// `kind` is `writer` for what this build writes, and `reader` for what it only has to read, such
+/// as records of an older or a later build. The two are never mixed: a reader is checked against
+/// both before any writer ships.
+fn tier_sample_in(kind: &str, name: &str, bytes: &[u8]) {
     if let Some(dir) = std::env::var_os("BROCA_SERVICE_TIER_SAMPLES_DIR") {
-        let dir = std::path::PathBuf::from(dir);
+        let dir = std::path::PathBuf::from(dir).join(kind);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(name), bytes).unwrap();
     }

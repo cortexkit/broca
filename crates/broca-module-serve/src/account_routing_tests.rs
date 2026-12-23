@@ -394,6 +394,26 @@ async fn an_answered_service_tier_is_accepted_only_where_the_request_allows_it()
     }
 }
 
+/// The shared sample's fallback table decides every answer to a request no decision fixed.
+#[test]
+fn the_shared_fallback_table_decides_every_answer() {
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../broca-wire/tests/fixtures/service-levels/provider-levels.json"
+    ))
+    .unwrap();
+    let table = sample["fallback"].as_object().unwrap();
+    assert_eq!(table.len(), 6);
+    for (asked, accepted) in table {
+        for answer in table.keys() {
+            assert_eq!(
+                tier::check_answer(&json!({"service_tier":asked}), Some(answer)).is_ok(),
+                accepted.as_array().unwrap().contains(&json!(answer)),
+                "asked {asked}, answered {answer}"
+            );
+        }
+    }
+}
+
 /// A listed credential with the metadata the vault sends: the provider it serves and how it
 /// authenticates. The id is an opaque record name; nothing reads it for either.
 fn row(id: &str, account_id: Option<&str>, provider: &str, method: &str) -> ScopedCredential {
