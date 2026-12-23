@@ -610,6 +610,10 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.inner.admit_mid_run_apply()
     }
 
+    fn started_unfrozen(&self) -> bool {
+        self.inner.started_unfrozen()
+    }
+
     fn set_step_plan_display(&mut self, plan: Option<&broca_records::record::PlanManifest>) {
         self.rich_ui = plan
             .and_then(|plan| plan.rich_ui.as_ref())

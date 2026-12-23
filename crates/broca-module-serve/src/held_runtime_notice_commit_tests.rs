@@ -315,7 +315,10 @@ async fn late_notice_with_failed_commit(frozen: bool) {
         session: bind.session.clone(),
     };
     let deployment = DeploymentKey::new(1, &[7; 32]).creating(Cipher::None);
-    let (backend, address) = (LocalBackend::new(&store_root), addr.clone());
+    let (backend, address) = (
+        LocalBackend::for_state_root(&store_root, &root),
+        addr.clone(),
+    );
     let mut session = Session::create(backend, address, triple.clone(), &deployment, false)
         .await
         .unwrap();
@@ -428,9 +431,14 @@ async fn late_notice_with_failed_commit(frozen: bool) {
     assert!(reopened.stop_and_seal().await);
     drop(reopened);
     if frozen {
-        let mut session = Session::load(LocalBackend::new(&store_root), addr, &triple, &deployment)
-            .await
-            .unwrap();
+        let mut session = Session::load(
+            LocalBackend::for_state_root(&store_root, &root),
+            addr,
+            &triple,
+            &deployment,
+        )
+        .await
+        .unwrap();
         session
             .append(
                 &[Record::HarnessThawed(HarnessThawed {
@@ -444,7 +452,8 @@ async fn late_notice_with_failed_commit(frozen: bool) {
         session.close().await.unwrap();
     }
     take_notice_on_next_turn(&root, &bind, &submission_id).await;
-    std::fs::remove_dir_all(&root).unwrap();
+    // Windows keeps the folder while a puller of this process still has its database open.
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 async fn take_notice_on_next_turn(root: &std::path::Path, bind: &BindIdentity, submission: &str) {
@@ -703,6 +712,37 @@ mod saved_result {
                 },
                 bind,
                 deployment: DeploymentKey::new(1, &[7; 32]).creating(CIPHER),
+            }
+        }
+
+        /// The chat as a later process finds it without the late-results database: a copy of its
+        /// folder. A puller of the earlier boot still has the file open, and Windows deletes no
+        /// open file.
+        fn after_losing_its_database(&self) -> Self {
+            fn copy(from: &Path, to: &Path) {
+                std::fs::create_dir_all(to).unwrap();
+                for entry in std::fs::read_dir(from).unwrap() {
+                    let entry = entry.unwrap();
+                    let name = entry.file_name();
+                    let name = name.to_str().unwrap();
+                    if name.starts_with(LATE_RESULTS_DB) || name == "leases" {
+                        continue;
+                    }
+                    if entry.file_type().unwrap().is_dir() {
+                        copy(&entry.path(), &to.join(name));
+                    } else {
+                        std::fs::copy(entry.path(), to.join(name)).unwrap();
+                    }
+                }
+            }
+            let root = self.root.with_extension("lost");
+            copy(&self.root, &root);
+            Self {
+                root,
+                bind: self.bind.clone(),
+                addr: self.addr.clone(),
+                triple: self.triple.clone(),
+                deployment: self.deployment.duplicate_for_worker(),
             }
         }
 
@@ -1110,7 +1150,7 @@ mod saved_result {
         session.close().await.unwrap();
         assert_not_plaintext(&frozen.root);
 
-        std::fs::remove_file(frozen.root.join(LATE_RESULTS_DB)).unwrap();
+        let frozen = frozen.after_losing_its_database();
         let empty = Arc::new(MappedFeed::default());
         let rebuilt = Boot::start(&frozen, empty.clone(), true).await;
         broca_test_support::wait_for(
@@ -1168,9 +1208,10 @@ mod saved_result {
         assert_eq!(empty.acks.load(Ordering::SeqCst), 0);
         assert_not_plaintext(&frozen.root);
         let events = logs.events();
-        assert!(events
-            .iter()
-            .any(|event| event.message().contains("another_event_was_saved")));
+        assert!(events.iter().any(|event| event
+            .fields
+            .values()
+            .any(|value| value.contains("another_event_was_saved"))));
         assert!(events
             .iter()
             .all(|event| event.fields.values().all(|value| !value.contains(SENTINEL))));

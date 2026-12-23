@@ -174,6 +174,14 @@ pub trait Writer {
         false
     }
 
+    /// Whether the session's owner started this run while the session wasn't frozen for a move
+    /// to another harness. Such a run is a running turn: a freeze that lands before its first
+    /// record does lets it finish, saved late results included. A writer whose owner decided
+    /// nothing of the kind says no, and a frozen session's saved results then stay where they are.
+    fn started_unfrozen(&self) -> bool {
+        false
+    }
+
     fn set_step_plan_display(&mut self, _plan: Option<&broca_records::record::PlanManifest>) {}
 
     async fn riding_refresh(

@@ -1,12 +1,15 @@
-//! The wire forms of the operations that leave a session and release a part.
+//! The wire forms of the operations that move a chat to another harness while its closed messages
+//! stay where they are: freezing its session, lifting the freeze, leaving the session for good and
+//! releasing a part.
 
 use broca_protocol::{BindPrincipal, SendScope};
 use cortexkit_role_llm_runner::ops;
 use cortexkit_role_llm_runner::sealed::{
-    LeaveAnswer, LeaveRequest, ReleasePartAnswer, ReleasePartRequest,
+    FreezeRequest, LeaveAnswer, LeaveRequest, ReleasePartAnswer, ReleasePartRequest,
 };
 use serde_json::Value;
 
+use crate::harness_move::{AbortRequest, MoveAnswer, MoveCaller, MoveRequest};
 use crate::registry::leaving::SealedHistoryError;
 use crate::registry::{LineageKey, LineageRegistry};
 
@@ -16,8 +19,10 @@ use crate::registry::{LineageKey, LineageRegistry};
 pub const SERVED: bool = false;
 
 /// An operation and its decoded request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Operation {
+    Freeze(FreezeRequest),
+    Abort(AbortRequest),
     Leave(LeaveRequest),
     ReleasePart(ReleasePartRequest),
 }
@@ -33,6 +38,8 @@ pub fn decode(
         return None;
     }
     match method {
+        ops::HARNESS_MOVE_FREEZE => Some(strict(params).map(Operation::Freeze)),
+        ops::HARNESS_MOVE_ABORT => Some(strict(params).map(Operation::Abort)),
         ops::SEALED_HISTORY_LEAVE => Some(strict(params).map(Operation::Leave)),
         ops::SEALED_HISTORY_RELEASE_PART => Some(strict(params).map(Operation::ReleasePart)),
         _ => None,
@@ -55,7 +62,20 @@ pub async fn run(
     scope: &SendScope,
     operation: Operation,
 ) -> Result<Value, SealedHistoryError> {
+    let harness_move = |request| async {
+        let caller = MoveCaller {
+            principal: principal.cloned(),
+            scope: scope.clone(),
+        };
+        let answer = registry.route_harness_move(session, caller, request);
+        match answer.await.map_err(SealedHistoryError::Move)? {
+            MoveAnswer::Freeze(answer) => Ok(serde_json::to_value(answer)),
+            MoveAnswer::Aborted => Ok::<_, SealedHistoryError>(Ok(serde_json::json!({}))),
+        }
+    };
     let answer = match operation {
+        Operation::Freeze(request) => harness_move(MoveRequest::Freeze(request)).await?,
+        Operation::Abort(request) => harness_move(MoveRequest::Abort(request)).await?,
         Operation::Leave(request) => {
             registry
                 .leave_session(session, principal, scope, &request)
@@ -63,7 +83,7 @@ pub async fn run(
             serde_json::to_value(LeaveAnswer::default())
         }
         Operation::ReleasePart(request) => serde_json::to_value(ReleasePartAnswer::new(
-            registry.release_part(principal, &request).await?,
+            registry.release_part(principal, scope, &request).await?,
         )),
     };
     answer.map_err(|error| SealedHistoryError::Transient(error.to_string()))

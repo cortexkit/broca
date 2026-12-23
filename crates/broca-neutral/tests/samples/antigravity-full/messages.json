@@ -380,8 +380,11 @@
   {
     "cuts": {},
     "entry": {
-      "digest": "bc27f230e3c952417d6dd7aa6369d2d43deaeeea33bf36bfb6f8f800f26a82c3",
+      "digest": "352d2990a5c41c16e2ea7d997a32750d991a2abc1366d40ca0b6dfeddc7a4ba1",
       "mid": "step-8",
+      "notice": {
+        "sender": "fixture-module"
+      },
       "ordinal": 9,
       "parts": [
         {

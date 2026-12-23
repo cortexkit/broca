@@ -22,31 +22,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.session.operations().harness_freeze.is_some()
     }
 
-    #[cfg(test)]
-    pub(super) async fn harness_transition_for_test(
-        &mut self,
-        record: broca_session_store::record::Record,
-    ) -> Result<(), String> {
-        use broca_session_store::record::Record;
-        match record {
-            Record::HarnessFrozen(_)
-                if self
-                    .paused()
-                    .is_some_and(|(_, reason)| reason == broca_protocol::PauseReason::ToolHeld)
-                    && !self.harness_frozen() =>
-            {
-                self.append_own(record).await
-            }
-            Record::HarnessThawed(_) if self.run.is_none() && self.harness_frozen() => {
-                self.append_own(record).await
-            }
-            _ => Err(
-                "the test transition requires a held pause to freeze or a parked actor to thaw"
-                    .into(),
-            ),
-        }
-    }
-
     /// On a frozen session, check the send's authority, but not its receipt or the timing of
     /// any scope change. Use the incoming scope: a plan grant does not make a caller's send a
     /// Broca-generated late result.

@@ -1721,6 +1721,7 @@ mod compaction_setup;
 mod preview;
 mod run_facts;
 use compaction_setup::{compaction_ctx, compaction_unavailable};
+pub(crate) use preview::latest_settings;
 pub use preview::{
     next_history_request, next_note_anchors, next_note_anchors_for, offline_media_request,
     offline_next_media_request, offline_request, HistoryRequestConfig,

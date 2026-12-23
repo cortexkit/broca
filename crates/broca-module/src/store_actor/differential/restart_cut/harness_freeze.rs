@@ -7,7 +7,7 @@ async fn seed(rig: &Rig, records: &[Record]) {
     let runtime = rig.registry.store_runtime().unwrap();
     let class = runtime.class_of(&rig.key).unwrap().unwrap();
     let mut writer = Session::load(
-        LocalBackend::new(class.store_root(&rig.dir)),
+        LocalBackend::for_state_root(class.store_root(&rig.dir), &rig.dir),
         SessionAddr(broca_core::session_addr(&rig.key)),
         &crate::store_open::triple(&rig.key),
         runtime.deployment(),

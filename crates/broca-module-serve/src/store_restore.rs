@@ -122,12 +122,22 @@ impl StoreRestore {
         if broca_core::session_addr(&bind) != addr.0 {
             return report.refused("its head names another session than its address");
         }
+        let Some(runtime) = self.slot.runtime() else {
+            return report.failed("the new storage isn't open".into());
+        };
+        // The backup brought the session's files back, but not the record that it needs other
+        // sessions' messages. That comes first, before anything can refuse or fail: whatever
+        // becomes of the repair, the files are here. No such message is deleted until this ends.
+        let earlier = match broca_session_store::head::stored_earlier(&head.0) {
+            Ok(earlier) => earlier,
+            Err(error) => return report.refused(format!("its head doesn't decode: {error:?}")),
+        };
+        let _named = match runtime.name_parts(&earlier, addr).await {
+            Ok(named) => named,
+            Err(error) => return report.failed(error),
+        };
         // Its bytes are a part of a chat that goes on elsewhere, so nothing repairs them here.
-        let left = self
-            .slot
-            .runtime()
-            .map_or(Ok(()), |runtime| runtime.refuse_left(addr));
-        match left {
+        match runtime.refuse_left(addr) {
             Ok(()) => {}
             Err(OpenError::SessionLeft) => {
                 return report.refused("its chat went on in another session")

@@ -32,6 +32,7 @@ pub mod fanout;
 pub mod fork_answer;
 pub mod fork_spend;
 pub mod fork_state;
+pub mod harness_move;
 pub mod head_time;
 pub mod held_slots;
 pub mod held_withdrawals;

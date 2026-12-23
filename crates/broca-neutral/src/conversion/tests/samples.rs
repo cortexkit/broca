@@ -6,7 +6,8 @@
 //! `messages.json` is an array of messages in order, each an object with the fields of
 //! `NeutralMessage`: `entry` as `session.entries` serves it in full, `tag_base` (null without
 //! numbers), `facts`, `results` as `[{call, call_id, index}]`, `results_inline`, `media` as
-//! `[{part, attachment, mime, bytes}]` with the bytes in standard base64, and `listed`.
+//! `[{part, attachment, mime, bytes}]` with the bytes in standard base64, and `listed`. `cuts`
+//! says by a call's part how much of its result was cut; here that is a member of `result_forms`.
 //!
 //! `rows.json` is an array with one object for each row: `records` has its records in the order
 //! in which they are written, each as `{name, body}`, where `body` is the stored form in standard
@@ -37,7 +38,16 @@ fn message(sample: &Value) -> NeutralMessage {
             })
             .collect(),
         results_inline: sample["results_inline"].as_bool().unwrap(),
-        result_forms: Vec::new(),
+        result_forms: sample["cuts"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(part, cut)| ResultForm {
+                part: part.clone(),
+                cut: Some(serde_json::from_value(cut.clone()).unwrap()),
+                order: Vec::new(),
+            })
+            .collect(),
         media: list("media")
             .iter()
             .map(|medium| Medium {
@@ -95,7 +105,7 @@ fn check(name: &str, messages: Vec<NeutralMessage>, rows: &[Value]) {
 fn recorded_samples_give_the_rows_that_were_recorded_with_them() {
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/samples");
     let samples: Vec<_> = std::fs::read_dir(&folder).unwrap().collect();
-    assert_eq!(samples.len(), 5, "every recorded sample is there");
+    assert_eq!(samples.len(), 6, "every recorded sample is there");
     for sample in samples.into_iter().map(|sample| sample.unwrap().path()) {
         let read = |file: &str| -> Vec<Value> {
             let text = std::fs::read(sample.join(file)).unwrap();

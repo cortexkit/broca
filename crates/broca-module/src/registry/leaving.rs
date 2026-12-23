@@ -18,6 +18,7 @@ use cortexkit_role_llm_runner::session_retention::{ReleaseExpect, ReleaseState};
 
 use super::{CutLockMode, LineageKey, LineageRegistry, OpenError};
 use crate::actor::ReleaseOutcome;
+use crate::harness_move::MoveRefusal;
 use crate::serve::ServeError;
 use crate::store_open::StoreRuntime;
 
@@ -28,7 +29,7 @@ const MAX_REQUEST_KEY: usize = 256;
 /// How often a leave starts again after opening the session to settle what it still owed.
 const LEAVE_TRIES: usize = 3;
 
-/// Why a leave or the release of a part was refused. Nothing was written for it.
+/// Why an operation that moves a chat's session away or ends it was refused. Nothing was written for it.
 #[derive(Debug, Clone)]
 pub enum SealedHistoryError {
     InvalidParams {
@@ -44,6 +45,8 @@ pub enum SealedHistoryError {
     PartInUse,
     /// Something is in the way that passes; the same request may succeed later.
     Transient(String),
+    /// A freeze or an abort was refused.
+    Move(MoveRefusal),
 }
 
 impl SealedHistoryError {
@@ -54,6 +57,7 @@ impl SealedHistoryError {
             Self::NotPermitted => errors::HARNESS_MOVE_NOT_PERMITTED,
             Self::PartInUse => errors::SEALED_PART_IN_USE,
             Self::Transient(_) => errors::TRANSIENT,
+            Self::Move(refusal) => refusal.code(),
         }
     }
 
@@ -63,6 +67,7 @@ impl SealedHistoryError {
             Self::NotFrozen => "the session isn't frozen by this move".into(),
             Self::NotPermitted => "only the session's owner may do this".into(),
             Self::PartInUse => "a session still needs the messages of this part".into(),
+            Self::Move(refusal) => refusal.message(),
         }
     }
 
@@ -72,6 +77,7 @@ impl SealedHistoryError {
             Self::InvalidParams {
                 field: Some(field), ..
             } => Some(serde_json::json!({ "field": field })),
+            Self::Move(refusal) => refusal.detail(),
             _ => None,
         }
     }
@@ -100,21 +106,26 @@ fn check_text(field: &str, text: &str, max: usize) -> Result<(), SealedHistoryEr
     Ok(())
 }
 
-/// Whether `principal` is the module that made the session's first send, or the owner of the
-/// scope it runs under. A session without a recorded owner belongs only to a caller without a
-/// name: what is asked for here can't be undone, so nobody else gets the benefit of the doubt.
+/// Whether a caller on a route with `scope` may stop the session, move it away or end it: it is
+/// the module that made the session's first send, or the owner of the scope it runs under, and
+/// not a sender in the session. A session without a recorded owner belongs only to a caller
+/// without a name: ending a session can't be undone, so nobody else gets the benefit of the doubt.
+pub(crate) fn may_move(
+    ownership: &SessionOwnershipV1,
+    principal: Option<&BindPrincipal>,
+    scope: &SendScope,
+) -> bool {
+    let sender_route = matches!(scope, SendScope::Stamped(bind)
+        if bind.scope.flow_id.is_some() || bind.scope.run_id.is_some());
+    owns(ownership, principal) && !sender_route
+}
+
 fn owns(ownership: &SessionOwnershipV1, principal: Option<&BindPrincipal>) -> bool {
     principal == ownership.first_principal.as_ref()
         || ownership
             .scope
             .as_ref()
             .is_some_and(|scope| principal == Some(&scope.owner))
-}
-
-/// Whether a route with `scope` belongs to a sender in the session rather than to its owner.
-fn is_sender_route(scope: &SendScope) -> bool {
-    matches!(scope, SendScope::Stamped(bind)
-        if bind.scope.flow_id.is_some() || bind.scope.run_id.is_some())
 }
 
 impl LineageRegistry {
@@ -149,7 +160,7 @@ impl LineageRegistry {
             return Err(SealedHistoryError::NotFrozen);
         };
         let ownership = self.owner_ownership(key).await?;
-        if !owns(&ownership, principal) || is_sender_route(scope) {
+        if !may_move(&ownership, principal, scope) {
             return Err(SealedHistoryError::NotPermitted);
         }
         for _ in 0..LEAVE_TRIES {
@@ -249,7 +260,6 @@ impl LineageRegistry {
             .map_err(|error| not_written(&addr, &error))?;
         self.end_parked_subscribers(key);
         self.handle().stop_idle_warm(key, "left");
-        self.inner.cache.remove(key);
         self.inner.opener.retire_session_transport(key);
         tracing::info!(target: "lifecycle", session = %addr.0, own_part,
             "the session was left: its chat goes on in another session");
@@ -395,11 +405,13 @@ impl LineageRegistry {
     /// `false`, so repeating the request is safe. A repeat also finishes a deletion that ended
     /// between the two.
     ///
-    /// Refused unless `principal` owns the session, the session was left, and no session here
-    /// names the part. Chats of other runners aren't checked here: the caller knows whether one names it.
+    /// Refused unless `principal` owns the session and asks on a route of its own, not on one of
+    /// a flow or a run, the session was left, and no session here names the part. Chats of other
+    /// runners aren't checked here: the caller knows whether one names it.
     pub async fn release_part(
         &self,
         principal: Option<&BindPrincipal>,
+        scope: &SendScope,
         request: &ReleasePartRequest,
     ) -> Result<bool, SealedHistoryError> {
         check_text("request_key", &request.request_key, MAX_REQUEST_KEY)?;
@@ -441,7 +453,7 @@ impl LineageRegistry {
             head.triple.session.clone(),
         );
         let ownership = self.owner_ownership(&key).await?;
-        if !owns(&ownership, principal) {
+        if !may_move(&ownership, principal, scope) {
             return Err(SealedHistoryError::NotPermitted);
         }
         if runtime.left_mark(addr)?.is_none() {
