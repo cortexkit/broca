@@ -2907,6 +2907,14 @@ impl Writer for Recording<'_, '_> {
         Writer::entry_at(&*self.session, ordinal).await
     }
 
+    async fn entries_between(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
+        Writer::entries_between(&*self.session, from, through).await
+    }
+
     async fn moved_through(
         &self,
     ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError> {

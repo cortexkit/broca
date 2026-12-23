@@ -16,7 +16,6 @@ use broca_core::compaction_v2::{
     state::{Journal, State},
 };
 use broca_protocol::BindIdentity;
-use broca_session_store::fold::conversation::Delivered;
 use broca_session_store::fold::operations::{Estimate, Operations};
 use broca_session_store::record::{Marker, Record, View, ViewApplied};
 use broca_session_store::session::COMPACTION_PAGE_ENTRIES_IN_MEMORY;
@@ -28,8 +27,10 @@ mod between_runs;
 pub(crate) mod media;
 mod notes;
 pub(crate) mod prompt;
+pub(crate) mod sealed;
 mod window;
 pub use between_runs::{apply_between_runs, cut_waits, seal_between_runs, NO_STEP};
+pub use sealed::SealedMessages;
 pub use window::{WeakWindow, WindowTranscript};
 
 #[cfg(test)]
@@ -241,6 +242,8 @@ pub struct StoreJournal<'w, W> {
     writer: tokio::sync::Mutex<&'w mut W>,
     bind: &'w BindIdentity,
     note_route: Option<(&'w Admission, Option<u64>)>,
+    /// The sealed messages in front of the entries the step's views are checked over.
+    front: std::sync::Mutex<SealedMessages>,
 }
 
 impl<'w, W: Writer> StoreJournal<'w, W> {
@@ -249,11 +252,18 @@ impl<'w, W: Writer> StoreJournal<'w, W> {
             writer: tokio::sync::Mutex::new(writer),
             bind,
             note_route: None,
+            front: std::sync::Mutex::default(),
         }
     }
 
-    fn with_note_route(mut self, admission: &'w Admission, floor: Option<u64>) -> Self {
+    fn with_note_route(
+        mut self,
+        admission: &'w Admission,
+        floor: Option<u64>,
+        front: &SealedMessages,
+    ) -> Self {
         self.note_route = Some((admission, floor));
+        self.front = std::sync::Mutex::new(Arc::clone(front));
         self
     }
 
@@ -268,14 +278,98 @@ impl<'w, W: Writer> StoreJournal<'w, W> {
     }
 }
 
-/// Reads a stored prompt message's released blocks back from its window message, through the
-/// step's journal, which holds the writer while the request is prepared. The stored prompt has
-/// `front` sealed messages in front of the window's, whose first message has ordinal
-/// `window_start`.
+/// Reads what preparing a request needs besides its stored prompt, through the step's journal,
+/// which holds the writer while the request is prepared: a stored message's released blocks, from
+/// its window message, and the sealed messages a ride's view brings back.
 struct StoredReadBack<'j, 'w, W> {
     journal: &'j StoreJournal<'w, W>,
-    front: usize,
     window_start: u64,
+    ctx: &'j Ctx,
+    admission: &'j Admission,
+    parts: &'j dyn crate::parts::Parts,
+    /// The step's conditions and signed cutoff, before a view brings anything back.
+    conditions: &'j cortexkit_role_compaction::notice::Conditions,
+    floor: Option<u64>,
+    /// The window's messages of the stored prompt.
+    window: &'j [broca_protocol::Message],
+    /// The sealed messages each view that needed more of them brought, and as the stored prompt
+    /// holds them, by the view's version.
+    #[allow(clippy::type_complexity)]
+    brought: std::sync::Mutex<Vec<(u64, SealedMessages, Vec<broca_protocol::Message>)>>,
+}
+
+impl<W: Writer> StoredReadBack<'_, '_, W> {
+    /// The ordinal `view` starts sending messages at, when that is a sealed one. `None` also for
+    /// a view cutting through a message the session doesn't hold, which its check refuses.
+    async fn sealed_start(
+        &self,
+        writer: &W,
+        view: &cortexkit_role_compaction::view::View,
+    ) -> Result<Option<u64>, LoopError> {
+        let start = match v2::views::cut_through(view) {
+            None => writer.conversation().first_ordinal(),
+            Some(through) => {
+                let entries = self.ctx.window.transcript().entries;
+                let known = entries.iter().find(|entry| entry.mid == through);
+                let ordinal = match known {
+                    Some(entry) => Some(entry.ordinal),
+                    None => writer
+                        .entry_by_mid(through)
+                        .await?
+                        .map(|entry| entry.ordinal),
+                };
+                match ordinal {
+                    Some(ordinal) => ordinal + 1,
+                    None => return Ok(None),
+                }
+            }
+        };
+        Ok((start < self.window_start).then_some(start))
+    }
+
+    async fn reach_for(
+        &self,
+        view: &cortexkit_role_compaction::view::View,
+    ) -> Result<Option<v2::request::Reached>, LoopError> {
+        let mut views = views_in_force(&*self.ctx.session.state.lock().await);
+        let writer = self.journal.writer.lock().await;
+        let writer: &W = &writer;
+        if self.sealed_start(writer, view).await?.is_none() {
+            return Ok(None);
+        }
+        views.push(Arc::new(view.clone()));
+        reach_back(writer, self.ctx, &views).await?;
+        let transcript = self.ctx.window.transcript();
+        let front = sealed::stored_messages(
+            writer,
+            self.parts,
+            &transcript.sealed,
+            crate::repetition::after_input(&self.admission.render_config),
+        )
+        .await?;
+        let mut applied = self.conditions.clone();
+        if let Some(boundary) =
+            cutoff_under(writer, self.admission, &transcript, Some(view), self.floor)
+        {
+            applied.signed_floor =
+                v2::host::signed_floor(Some(&boundary.mid), &self.conditions.rules);
+        }
+        let mut stored = front.clone();
+        stored.extend_from_slice(self.window);
+        *self.journal.front.lock().expect("the step's front") = Arc::clone(&transcript.sealed);
+        self.brought.lock().expect("the views' messages").push((
+            view.version,
+            Arc::clone(&transcript.sealed),
+            front,
+        ));
+        Ok(Some(v2::request::Reached {
+            view: view.version,
+            entries: transcript.entries,
+            rides: placed_rides(&transcript.rides, self.admission),
+            stored,
+            applied,
+        }))
+    }
 }
 
 impl<W: Writer> v2::request::ReadBack for StoredReadBack<'_, '_, W> {
@@ -286,10 +380,11 @@ impl<W: Writer> v2::request::ReadBack for StoredReadBack<'_, '_, W> {
     ) -> Result<Vec<broca_protocol::Message>, String> {
         let mut out = Vec::with_capacity(positions.len());
         for &position in positions {
-            let at = position
-                .checked_sub(self.front)
+            let ordinal = stored[position]
+                .ordinal
+                .map(|position| position + 1)
+                .filter(|ordinal| *ordinal >= self.window_start)
                 .ok_or("a sealed message in front of the window holds released content")?;
-            let ordinal = self.window_start + at as u64;
             let whole = self
                 .journal
                 .writer
@@ -310,6 +405,15 @@ impl<W: Writer> v2::request::ReadBack for StoredReadBack<'_, '_, W> {
         }
         Ok(out)
     }
+
+    async fn reach(
+        &self,
+        view: &cortexkit_role_compaction::view::View,
+    ) -> Result<Option<v2::request::Reached>, String> {
+        self.reach_for(view)
+            .await
+            .map_err(|error| format!("reading what a compaction view brings back: {error:?}"))
+    }
 }
 
 impl<W: Writer> Journal for StoreJournal<'_, W> {
@@ -326,7 +430,8 @@ impl<W: Writer> Journal for StoreJournal<'_, W> {
         if !notes::has_marked_notes(writer.operations()) {
             return Ok(());
         }
-        let opts = notes::restore_options(&**writer, admission, floor).await;
+        let front = Arc::clone(&self.front.lock().expect("the step's front"));
+        let opts = notes::restore_options(&**writer, admission, floor, &front).await;
         notes::check_restore(
             writer.operations(),
             boundary,
@@ -376,6 +481,19 @@ impl<W: Writer> Journal for StoreJournal<'_, W> {
                     .into(),
             );
         }
+        // A new run numbers its parts after the highest number the marker names, which stands for
+        // every sealed message (see `run::shown_tags`). A cut earlier than the window's start
+        // leaves the messages after it sealed, so the number it names never goes down.
+        let checkpoint = {
+            let writer = self.writer.lock().await;
+            let conversation = writer.conversation();
+            match &conversation.marker {
+                Some(marker) if first_kept_ordinal < conversation.window_start() => {
+                    checkpoint.max(marker.checkpoint)
+                }
+                _ => checkpoint,
+            }
+        };
         self.commit(Record::Marker(Marker {
             view_version: view.version,
             first_kept_mid: first_kept_mid.into(),
@@ -455,7 +573,11 @@ pub fn unavailable_error(message: &str) -> broca_protocol::ProviderError {
 /// before, which a provider may carry into every later view. Each new view is checked against
 /// the entries and rejected if it names a message the transcript does not hold. So each sealed
 /// entry named by the applied or accepted view is read back and put in front, with its message.
-/// Rendering changes nothing: each of these entries is before the cut, which leaves it out.
+/// Rendering changes nothing for one before the view's cut, which leaves it out.
+///
+/// A view may also cut earlier than the window starts, or not at all, when the view before it
+/// cut later. Every message after its cut is part of the request, so the sealed ones between the
+/// cut and the window stand in front too (see [`sealed`]).
 ///
 /// A session that continues a chat doesn't hold the messages before its first one, but a view may
 /// cut through the last of them. So an entry with no parts stands in for that one, in front of
@@ -463,66 +585,47 @@ pub fn unavailable_error(message: &str) -> broca_protocol::ProviderError {
 /// against the transcript read before it ([`v2::views::MovedThrough::stand_in`]).
 pub struct Transcript {
     pub entries: Arc<Vec<cortexkit_role_compaction::read::Entry>>,
-    /// The sealed messages put in front of the window's, for the stored prompt, with ordinals.
+    /// The sealed messages put in front of the window's, for the stored prompt.
     pub sealed: SealedMessages,
     /// The ride envelopes of the entries' delivered texts, for rendering each ride.
     pub rides: Arc<v2::entries::RideEnvelopes>,
 }
 
-/// Sealed messages a transcript puts in front of the window's, each with its ordinal, shared by
-/// every holder of the transcript.
-pub type SealedMessages = Arc<Vec<(u64, Arc<broca_protocol::Message>)>>;
-
-/// What the transcript keeps, for the open session, of the sealed entries its views name: the
-/// session holds it while it's open and drops it when its history version moves (see
-/// `Session::keep_sealed_derived`). Sealed history never changes otherwise, so each named entry
-/// is read and projected once, by the first run that needs it.
-#[derive(Default)]
-struct SealedTranscript(std::sync::Mutex<SealedParts>);
-
-#[derive(Default)]
-struct SealedParts {
-    /// Each sealed entry the views last asked for name, by message id.
-    by_mid: std::collections::HashMap<String, SealedEntry>,
-}
-
-/// One sealed entry as read: its projection, its ordinal and message, and the texts delivered
-/// with its calls, which give their rides' envelopes.
-struct SealedEntry {
-    entry: cortexkit_role_compaction::read::Entry,
-    message: (u64, Arc<broca_protocol::Message>),
-    delivered: Vec<Delivered>,
-}
-
-/// What decides which sealed entries a transcript holds: where the window starts, and the
-/// applied and accepted views, each by version and checksum.
+/// What decides which sealed entries a transcript holds: where the window starts, and the views
+/// in force, each by version and checksum: the applied and accepted ones, and while a ride's
+/// answer is checked, the view it brought.
 #[derive(Clone, PartialEq)]
 struct BuiltFor {
     window_start: u64,
-    views: [Option<(u64, String)>; 2],
+    views: Vec<(u64, String)>,
 }
 
-/// The session's [`SealedTranscript`], kept by the writer's session; a new one when it keeps
-/// none, or keeps nothing at all.
-async fn sealed_transcript<W: Writer>(writer: &W) -> Result<Arc<SealedTranscript>, LoopError> {
-    if let Some(kept) = writer.sealed_derived().await? {
-        if let Ok(kept) = kept.downcast::<SealedTranscript>() {
-            return Ok(kept);
+impl BuiltFor {
+    fn of(window_start: u64, views: &[Arc<cortexkit_role_compaction::view::View>]) -> Self {
+        Self {
+            window_start,
+            views: views
+                .iter()
+                .map(|view| (view.version, view.checksum.to_string()))
+                .collect(),
         }
     }
-    let fresh = Arc::new(SealedTranscript::default());
-    writer.keep_sealed_derived(fresh.clone()).await?;
-    Ok(fresh)
+}
+
+/// The applied view and the accepted one, which waits for its step boundary.
+fn views_in_force(state: &State) -> Vec<Arc<cortexkit_role_compaction::view::View>> {
+    [state.applied_received(), state.latest_received()]
+        .into_iter()
+        .flatten()
+        .map(ReceivedView::shared_view)
+        .collect()
 }
 
 /// The transcript a step's compaction reads (see [`Transcript`]). The window's entries are kept
 /// by the run (see [`window`]), so each read projects only the messages placed since the last
-/// one. A sealed entry is read back through the session's id lookup, which finds broca's own ids
-/// and an import's source ids alike, named entries close together in one read. What it reads is
-/// kept for the open session (see [`SealedTranscript`]), so a view naming hundreds of sealed
-/// messages reads and projects them once, not at every step. A view's cut target the session
-/// doesn't hold fails the step; any other named message it doesn't hold is left out, and the
-/// check refuses a view naming it, by that id.
+/// one. What it reads of sealed history is kept for the open session (see [`sealed`]), so a view
+/// that needs hundreds of sealed messages reads and projects them once, not at every step. A
+/// sealed message the views need and the session can't read fails the step.
 pub async fn transcript<W: Writer>(writer: &W, ctx: &Ctx) -> Result<Transcript, LoopError> {
     let conversation = writer.conversation();
     // A session that enrolled serves its earlier messages as its enrollment decided, the global
@@ -544,182 +647,43 @@ pub async fn transcript<W: Writer>(writer: &W, ctx: &Ctx) -> Result<Transcript, 
     let window_start = conversation.window_start();
     let first = conversation.first_ordinal();
     if window_start <= first && first == 1 {
-        ctx.window
-            .set_sealed(None, Vec::new(), Vec::new(), Vec::new());
+        ctx.window.set_sealed(None, sealed::Front::default());
     } else {
-        let key = {
-            let state = ctx.session.state.lock().await;
-            BuiltFor {
-                window_start,
-                views: [state.applied(), state.latest()]
-                    .map(|view| view.map(|view| (view.version, view.checksum.to_string()))),
-            }
-        };
-        if ctx.window.sealed_for().as_ref() != Some(&key) {
-            let (entries, messages, delivered) = on_heap(|| front_entries(writer, ctx)).await?;
-            ctx.window
-                .set_sealed(Some(key), entries, messages, delivered);
-        }
+        let views = views_in_force(&*ctx.session.state.lock().await);
+        on_heap(|| reach_back(writer, ctx, &views)).await?;
     }
     let transcript = ctx.window.transcript();
     #[cfg(debug_assertions)]
-    matches_full_projection(&transcript, ctx, conversation, enrollment.as_ref());
+    matches_full_projection(&transcript, conversation, enrollment.as_ref());
     Ok(transcript)
 }
 
-/// What a transcript puts in front of the window's entries: the entries, their messages with
-/// ordinals, and the texts delivered with their calls.
-type Front = (
-    Vec<cortexkit_role_compaction::read::Entry>,
-    Vec<(u64, Arc<broca_protocol::Message>)>,
-    Vec<(String, Vec<Delivered>)>,
-);
-
-/// The entry that stands in for the last message before the session's first one, when an earlier
-/// part of the chat holds it, then the sealed entries the applied and accepted views name, in
-/// ordinal order.
-async fn front_entries<W: Writer>(writer: &W, ctx: &Ctx) -> Result<Front, LoopError> {
-    let conversation = writer.conversation();
-    let border = if conversation.first_ordinal() == 1 {
-        None
-    } else {
-        let moved = writer.moved_through().await?;
-        moved.and_then(|moved| moved_in_view(moved).stand_in())
-    };
-    let (mut entries, mut messages, delivered) =
-        if conversation.window_start() <= conversation.first_ordinal() {
-            Front::default()
-        } else {
-            let border = border.as_ref().map(|border| border.mid.as_str());
-            sealed_entries(writer, ctx, border).await?
-        };
-    if let Some(border) = border {
-        // Rendering lines messages up with entries by position, so the entry has one too.
-        let empty = broca_protocol::Message::new(broca_protocol::content::Role::System, Vec::new());
-        messages.insert(0, (border.ordinal, Arc::new(empty)));
-        entries.insert(0, border);
-    }
-    Ok((entries, messages, delivered))
-}
-
-/// The sealed entries the applied and accepted views name, in ordinal order, with their messages
-/// and delivered texts. `border` is the message before the session's first one, which it doesn't
-/// hold.
-async fn sealed_entries<W: Writer>(
+/// Puts the sealed messages `views` need in front of the kept transcript's window entries, unless
+/// they are the ones already there.
+async fn reach_back<W: Writer>(
     writer: &W,
     ctx: &Ctx,
-    border: Option<&str>,
-) -> Result<Front, LoopError> {
-    use cortexkit_role_compaction::view::{EditOp, InsertAt};
-    let conversation = writer.conversation();
-    let window_start = conversation.window_start();
-    // Every message the views name, each once: the cut targets, and the rest.
-    let (cuts, named) = {
-        let state = ctx.session.state.lock().await;
-        let mut cuts = std::collections::BTreeSet::new();
-        let mut named = std::collections::BTreeSet::new();
-        for edit in [state.applied(), state.latest()]
-            .into_iter()
-            .flatten()
-            .flat_map(|view| &view.edits)
-        {
-            match &edit.op {
-                EditOp::Cut { through } => {
-                    cuts.insert(through.clone());
-                }
-                EditOp::Drop { mid, .. }
-                | EditOp::Replace { mid, .. }
-                | EditOp::Insert {
-                    at: InsertAt::Before(mid),
-                    ..
-                } => {
-                    named.insert(mid.clone());
-                }
-                _ => {}
-            }
-        }
-        (cuts, named)
-    };
-    // The ids of the window's entries, the held assistant message's included.
-    let in_window: std::collections::HashSet<&str> = conversation
-        .entries
-        .iter()
-        .chain(conversation.open_entry().map(|(_, _, state)| state))
-        .filter_map(|state| state.facts.as_ref())
-        .map(|facts| facts.mid.as_str())
-        .collect();
-    let wanted: Vec<&String> = cuts
-        .union(&named)
-        .filter(|mid| !in_window.contains(mid.as_str()) && border != Some(mid.as_str()))
-        .collect();
-    let kept = sealed_transcript(writer).await?;
-    let missing: Vec<String> = {
-        let parts = kept.0.lock().expect("sealed transcript");
-        wanted
-            .iter()
-            .filter(|mid| !parts.by_mid.contains_key(mid.as_str()))
-            .map(|mid| (*mid).clone())
-            .collect()
-    };
-    let mut read = Vec::new();
-    // An imported tool turn's results can span several rows; the projection reads all of them.
-    let named = crate::entries::join_read_turns(
-        conversation.placed,
-        writer.entries_by_mid(&missing).await?,
-        move |ordinal| async move {
-            Ok(writer.entry_at(ordinal).await?.map(|entry| entry.message))
-        },
-    )
-    .await?;
-    for stored in named {
-        if stored.ordinal >= window_start {
-            continue;
-        }
-        let Some(mid) = stored.state.facts.as_ref().map(|facts| facts.mid.clone()) else {
-            continue;
-        };
-        let entry = crate::entries::project(&stored).map_err(LoopError::Parts)?;
-        read.push((
-            mid,
-            SealedEntry {
-                entry,
-                message: (stored.ordinal, stored.message),
-                delivered: stored.state.delivered,
-            },
-        ));
+    views: &[Arc<cortexkit_role_compaction::view::View>],
+) -> Result<(), LoopError> {
+    let key = BuiltFor::of(writer.conversation().window_start(), views);
+    if ctx.window.sealed_for().as_ref() != Some(&key) {
+        let front = sealed::front(writer, views).await?;
+        ctx.window.set_sealed(Some(key), front);
     }
-    let mut parts = kept.0.lock().expect("sealed transcript");
-    parts.by_mid.extend(read);
-    // Only what the current views name is kept: an entry an earlier view named and these don't
-    // would otherwise stay held for as long as the session is open.
-    let named_now: std::collections::HashSet<&str> =
-        wanted.iter().map(|mid| mid.as_str()).collect();
-    parts
-        .by_mid
-        .retain(|mid, _| named_now.contains(mid.as_str()));
-    if let Some(mid) = cuts.iter().find(|mid| {
-        !in_window.contains(mid.as_str())
-            && !parts.by_mid.contains_key(*mid)
-            && border != Some(mid.as_str())
-    }) {
-        return Err(LoopError::Parts(format!(
-            "a compaction view cuts through {mid}, which the session doesn't hold"
-        )));
+    Ok(())
+}
+
+/// The entries of the sealed messages that the applied and accepted views of `state` bring back
+/// into `writer`'s requests, in order (see [`sealed`]); none while cuts only go forward.
+pub async fn entries_brought_back<W: Writer>(
+    writer: &W,
+    state: &State,
+) -> Result<Vec<cortexkit_role_compaction::read::Entry>, LoopError> {
+    let views = views_in_force(state);
+    if !sealed::reaches_back(writer, &views).await? {
+        return Ok(Vec::new());
     }
-    let mut sealed: Vec<_> = wanted
-        .iter()
-        .filter_map(|mid| parts.by_mid.get(mid.as_str()))
-        .collect();
-    sealed.sort_by_key(|named| named.message.0);
-    sealed.dedup_by_key(|named| named.message.0);
-    Ok((
-        sealed.iter().map(|named| named.entry.clone()).collect(),
-        sealed.iter().map(|named| named.message.clone()).collect(),
-        sealed
-            .iter()
-            .map(|named| (named.entry.mid.clone(), named.delivered.clone()))
-            .collect(),
-    ))
+    Ok(sealed::front(writer, &views).await?.entries_sent())
 }
 
 /// Debug builds check the kept transcript against the window projected whole, as every read
@@ -728,7 +692,6 @@ async fn sealed_entries<W: Writer>(
 #[cfg(debug_assertions)]
 fn matches_full_projection(
     transcript: &Transcript,
-    ctx: &Ctx,
     conversation: &broca_session_store::fold::conversation::Conversation,
     enrollment: Option<&broca_session_store::session::EnrollmentOverlay>,
 ) {
@@ -745,14 +708,14 @@ fn matches_full_projection(
         .iter()
         .map(|stored| crate::entries::project(stored).expect("the kept entries projected"))
         .collect();
-    let (sealed, sealed_delivered) = ctx.window.sealed_front();
+    let sealed = &transcript.sealed.messages;
     assert!(
-        transcript.entries[sealed..] == full[..],
+        transcript.entries[sealed.len()..] == full[..],
         "the kept transcript's window entries differ from the window projected whole"
     );
     let mut rides = v2::entries::RideEnvelopes::default();
-    for (mid, delivered) in sealed_delivered.iter() {
-        crate::entries::push_rides(&mut rides, mid, delivered);
+    for sealed in sealed {
+        crate::entries::push_rides(&mut rides, &sealed.entry.mid, &sealed.state.delivered);
     }
     for entry in &window {
         if let Some(facts) = &entry.state.facts {
@@ -765,24 +728,17 @@ fn matches_full_projection(
     );
 }
 
-/// `opts` with the sealed messages a [`Transcript`] put in front of the window's prepended to its
-/// prompt, each stamped with its own position, so the stored prompt matches the entries.
-fn with_sealed(
+/// `opts` with `front`, the messages a [`Transcript`] put in front of the window's (see
+/// [`sealed::stored_messages`]), prepended to its prompt, so the stored prompt matches the
+/// entries.
+fn with_front(
     mut opts: broca_protocol::request::CallOptions,
-    transcript: &Transcript,
+    front: Vec<broca_protocol::Message>,
 ) -> broca_protocol::request::CallOptions {
-    if transcript.sealed.is_empty() {
+    if front.is_empty() {
         return opts;
     }
-    let mut prompt: Vec<_> = transcript
-        .sealed
-        .iter()
-        .map(|(ordinal, message)| {
-            let mut message = broca_protocol::Message::clone(message);
-            message.ordinal = Some(ordinal - 1);
-            message
-        })
-        .collect();
+    let mut prompt = front;
     prompt.extend(opts.prompt.iter().cloned());
     opts.prompt = prompt;
     opts
@@ -909,16 +865,18 @@ pub async fn seal_installed_cut<W: Writer>(
 /// rebuilt from stored sessions against the bytes that were sent.
 pub async fn offline_prompt<W: Writer>(
     writer: &W,
+    parts: &dyn crate::parts::Parts,
     admission: &Admission,
     bind: &BindIdentity,
     step: u64,
     opts: broca_protocol::request::CallOptions,
 ) -> Result<broca_protocol::request::CallOptions, LoopError> {
-    offline_prompt_with_view(writer, admission, bind, step, opts, false).await
+    offline_prompt_with_view(writer, parts, admission, bind, step, opts, false).await
 }
 
 pub(crate) async fn offline_prompt_with_view<W: Writer>(
     writer: &W,
+    parts: &dyn crate::parts::Parts,
     admission: &Admission,
     bind: &BindIdentity,
     step: u64,
@@ -938,6 +896,15 @@ pub(crate) async fn offline_prompt_with_view<W: Writer>(
         window: WindowTranscript::default(),
     };
     let transcript = transcript(writer, &ctx).await?;
+    let front = sealed::stored_messages(
+        writer,
+        parts,
+        &transcript.sealed,
+        crate::repetition::after_input(&admission.render_config),
+    )
+    .await?;
+    let window = opts.clone();
+    let mut opts = with_front(opts, front);
     if prospective {
         let floor = floor_through(
             writer,
@@ -976,7 +943,14 @@ pub(crate) async fn offline_prompt_with_view<W: Writer>(
                         &boundary,
                         state.applied(),
                         next,
-                        Some((admission, &opts)),
+                        Some((
+                            admission,
+                            if transcript.sealed.from.is_some() {
+                                &opts
+                            } else {
+                                &window
+                            },
+                        )),
                     )
                     .is_ok()
                 })
@@ -985,7 +959,12 @@ pub(crate) async fn offline_prompt_with_view<W: Writer>(
                 .map(Arc::new);
         }
     }
-    let opts = with_sealed(opts, &transcript);
+    // The step that applies a view bringing back messages that lost signed reasoning moves the
+    // cutoff, and records it with its first attempt; until then it is worked out here.
+    let floor = opts.render_episodes.signed_floor;
+    if let Some(boundary) = cutoff_under(writer, admission, &transcript, view.as_deref(), floor) {
+        Arc::make_mut(&mut opts.render_episodes).signed_floor = Some(boundary.ordinal);
+    }
     let rides = placed_rides(&transcript.rides, admission);
     let prompt = v2::render::prompt_with_rides(
         &opts.prompt,
@@ -1001,7 +980,8 @@ pub(crate) async fn offline_prompt_with_view<W: Writer>(
         .as_deref()
         .map(v2::host::inserted_media)
         .unwrap_or_default();
-    let mut request = finish(&opts, prompt, media, admission).map_err(LoopError::Parts)?;
+    let mut request =
+        finish(&opts, prompt, media, admission, &transcript.sealed).map_err(LoopError::Parts)?;
     request.applied_view_version = view.as_ref().map_or(0, |view| view.version);
     Ok(request)
 }
@@ -1145,6 +1125,25 @@ pub fn view_record(
         new_signed: sealed.new_signed.clone(),
         applied_by: applied_by.map(str::to_owned),
     }))
+}
+
+/// The ordinal of the first message the applied view sends: the window's first, or an earlier one
+/// when the view cuts before the window's start or not at all. Every view with a cut leaves a
+/// marker as it is applied, so an applied view the marker doesn't name has no cut.
+pub(crate) fn first_sent_ordinal(
+    conversation: &broca_session_store::fold::conversation::Conversation,
+    operations: &Operations,
+) -> u64 {
+    let window_start = conversation.window_start();
+    let Some(applied) = &operations.view_applied else {
+        return window_start;
+    };
+    match &conversation.marker {
+        Some(marker) if marker.view_version == applied.view.version => {
+            marker.first_kept_ordinal.min(window_start)
+        }
+        _ => conversation.first_ordinal(),
+    }
 }
 
 /// The ordinal a seal at `ordinal` keeps from. A log starts at an input or an assistant message,
@@ -1422,13 +1421,16 @@ fn prompt_view(
 }
 
 /// Completes a compacted prompt from `prompt`, using the run's settings, the rendering inputs and
-/// the system text above it. `media` holds the bytes of the images the applied view inserted.
+/// the system text above it. `media` holds the bytes of the images the applied view inserted, and
+/// `front` the sealed messages the prompt can hold, which may have lost parts in a seal.
 fn finish(
     boundary: &broca_protocol::request::CallOptions,
-    prompt: Vec<broca_protocol::Message>,
+    mut prompt: Vec<broca_protocol::Message>,
     media: broca_protocol::request::ViewMedia,
     admission: &Admission,
+    front: &sealed::Front,
 ) -> Result<broca_protocol::request::CallOptions, String> {
+    sealed::without_pruned(&mut prompt, front, &admission.render_config);
     let opts = v2::render::options(boundary, prompt);
     let mut opts = v2::systems::view(opts, &admission.global_system)?;
     opts.view_media = std::sync::Arc::new(media);
@@ -1458,22 +1460,29 @@ pub async fn apply_boundary<W: Writer, P, T>(
     step: u64,
     signed_floor: Option<u64>,
 ) -> Result<Result<(), String>, LoopError> {
-    let entries = transcript(writer, ctx).await?.entries;
-    let floor = floor_through(writer, &entries, signed_floor).await?;
+    let transcript = transcript(writer, ctx).await?;
+    let entries = &transcript.entries;
+    let floor = floor_through(writer, entries, signed_floor).await?;
     // The last serving model's fill isn't measured on this storage yet, so the newest entry's
     // own reported prompt stands for the session's fill.
-    let conditions = match conditions_for(writer, admission, &entries, false, floor.as_deref()) {
+    let conditions = match conditions_for(writer, admission, entries, false, floor.as_deref()) {
         Ok(conditions) => conditions,
         Err(message) => return Ok(Err(message)),
     };
-    let journal = StoreJournal::new(writer, &seams.bind).with_note_route(admission, signed_floor);
+    let previous = applied_view(ctx).await;
+    let first_ordinal = writer.conversation().first_ordinal();
+    let journal = StoreJournal::new(writer, &seams.bind).with_note_route(
+        admission,
+        signed_floor,
+        &transcript.sealed,
+    );
     v2::request::apply_boundary(
         &ctx.session.state,
         &ctx.session.runtime,
         &journal,
         v2::state::Boundary {
             step,
-            entries: &entries,
+            entries,
             rules: &conditions.rules,
             floor: v2::host::view_floor(&conditions),
             plan_version: view_plan_version(admission),
@@ -1482,7 +1491,91 @@ pub async fn apply_boundary<W: Writer, P, T>(
     )
     .await
     .map_err(LoopError::Parts)?;
+    log_brought_back(
+        &seams.bind,
+        ctx,
+        previous.as_deref(),
+        entries,
+        first_ordinal,
+    )
+    .await;
     Ok(Ok(()))
+}
+
+async fn applied_view(ctx: &Ctx) -> Option<Arc<cortexkit_role_compaction::view::View>> {
+    let state = ctx.session.state.lock().await;
+    state.applied_received().map(ReceivedView::shared_view)
+}
+
+/// Logs, once, that the view a step applied in place of `previous` sends messages again that
+/// `previous` cut. `entries` are the transcript the view was applied over.
+async fn log_brought_back(
+    bind: &BindIdentity,
+    ctx: &Ctx,
+    previous: Option<&cortexkit_role_compaction::view::View>,
+    entries: &[cortexkit_role_compaction::read::Entry],
+    first_ordinal: u64,
+) {
+    let Some(applied) = applied_view(ctx).await else {
+        return;
+    };
+    if previous.is_some_and(|previous| previous.version == applied.version) {
+        return;
+    }
+    let messages = sealed::brought_back(previous, &applied, entries, first_ordinal);
+    if messages > 0 {
+        tracing::info!(
+            target: "compaction",
+            session = %bind.session,
+            view_version = applied.version,
+            messages,
+            "a compaction view brings back messages the view before it had cut",
+        );
+    }
+}
+
+/// Where the requests of `admission`'s run stop sending signed reasoning once `view` renders, when
+/// that is later than `floor` (see [`sealed::cutoff`]). Only a run that cuts reasoning made before
+/// a change of its history has such a cutoff.
+fn cutoff_under<W: Writer>(
+    writer: &W,
+    admission: &Admission,
+    transcript: &Transcript,
+    view: Option<&cortexkit_role_compaction::view::View>,
+    floor: Option<u64>,
+) -> Option<crate::writer::StepBoundary> {
+    if transcript.sealed.from.is_none()
+        || !broca_core::signed_floor::drops_reasoning_before_change(&admission.render_config)
+    {
+        return None;
+    }
+    sealed::cutoff(
+        &transcript.sealed,
+        writer.conversation(),
+        &transcript.entries,
+        view?,
+        floor,
+    )
+}
+
+/// The later cutoff of signed reasoning the applied view asks for, `floor` being the one in force:
+/// the run loop moves its own there, so the step's request, its attempts' records and the calls to
+/// the compaction provider all state it.
+pub(crate) async fn moved_cutoff<W: Writer>(
+    writer: &W,
+    admission: &Admission,
+    ctx: &Ctx,
+    floor: Option<u64>,
+) -> Result<Option<crate::writer::StepBoundary>, LoopError> {
+    let transcript = transcript(writer, ctx).await?;
+    let view = applied_view(ctx).await;
+    Ok(cutoff_under(
+        writer,
+        admission,
+        &transcript,
+        view.as_deref(),
+        floor,
+    ))
 }
 
 /// Prepares step `step`'s request: Setup when the provider needs it, a ride when something
@@ -1499,6 +1592,7 @@ pub async fn apply_boundary<W: Writer, P, T>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
     writer: &mut W,
+    parts: &dyn crate::parts::Parts,
     admission: &Admission,
     seams: &Seams<'_, P, T>,
     ctx: &Ctx,
@@ -1536,8 +1630,17 @@ pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
     }
     let transcript = transcript(writer, ctx).await?;
     // The stored prompt puts the sealed messages the transcript names in front of the window's.
-    let front = transcript.sealed.len();
-    let stored = kept.stored(&transcript.sealed);
+    if !kept.follows(&transcript.sealed) {
+        let front = sealed::stored_messages(
+            writer,
+            parts,
+            &transcript.sealed,
+            crate::repetition::after_input(&admission.render_config),
+        )
+        .await?;
+        kept.put_front(&transcript.sealed, front);
+    }
+    let stored = kept.stored();
     let entries = Arc::clone(&transcript.entries);
     let now = (seams.now_ms)();
     let last_cache = writer.operations().last_cache_send.clone();
@@ -1587,12 +1690,23 @@ pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
         notes::Next::Step(step, &opts, stored),
     )
     .await;
-    let journal = StoreJournal::new(writer, &seams.bind)
-        .with_note_route(admission, opts.render_episodes.signed_floor);
+    let applied_before = applied_view(ctx).await;
+    let signed_floor = opts.render_episodes.signed_floor;
+    let journal = StoreJournal::new(writer, &seams.bind).with_note_route(
+        admission,
+        signed_floor,
+        &transcript.sealed,
+    );
     let read_back = StoredReadBack {
         journal: &journal,
-        front,
         window_start,
+        ctx,
+        admission,
+        parts,
+        conditions: &conditions,
+        floor: signed_floor,
+        window: kept.window(),
+        brought: std::sync::Mutex::default(),
     };
     let serving = media::serving_config(&admission.render_config, media_step.fallback);
     let shape = |prompt: &[broca_protocol::Message]| {
@@ -1665,11 +1779,36 @@ pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
             media_managed,
             media_frozen,
             media_ride,
+            reached,
             ..
         } => {
             media_step.prepared(media_frozen, media_ride);
-            let mut request =
-                Box::new(finish(&opts, prompt, media, admission).map_err(LoopError::Parts)?);
+            let brought = read_back
+                .brought
+                .into_inner()
+                .expect("the views' messages")
+                .into_iter()
+                .rfind(|(version, _, _)| Some(*version) == reached);
+            // What the request read back and may release is named by its place in the prompt it
+            // rendered from, which has the messages a ride's view brought in front.
+            if let Some((_, sealed, front)) = brought {
+                kept.put_front(&sealed, front);
+            }
+            if applied_view(ctx).await.map(|view| view.version)
+                != applied_before.as_ref().map(|view| view.version)
+            {
+                let entries = self::transcript(writer, ctx).await?.entries;
+                let first_ordinal = writer.conversation().first_ordinal();
+                let previous = applied_before.as_deref();
+                log_brought_back(&seams.bind, ctx, previous, &entries, first_ordinal).await;
+                if let Some(boundary) = moved_cutoff(writer, admission, ctx, signed_floor).await? {
+                    Arc::make_mut(&mut opts.render_episodes).signed_floor = Some(boundary.ordinal);
+                }
+            }
+            let mut request = Box::new(
+                finish(&opts, prompt, media, admission, &ctx.window.sealed())
+                    .map_err(LoopError::Parts)?,
+            );
             request.applied_view_version = applied.as_ref().map_or(0, |view| view.version);
             request.media_fit = media_step.fit(media_managed);
             release_unread(writer, kept, &restored, &releasable, window_start).await?;

@@ -542,6 +542,35 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .transpose()
     }
 
+    /// The first message the session's next request can send, for a caller that asks which of
+    /// `notes` it still shows: the window's first, unless the newest view cuts earlier or not at
+    /// all. The views are looked at only when a note was placed before the window.
+    pub(super) async fn first_sent(
+        &self,
+        notes: &[broca_session_store::record::PlanNotes],
+    ) -> Result<u64, String> {
+        let window_start = self.session.conversation.window_start();
+        if !notes
+            .iter()
+            .any(|delivery| delivery.anchor < window_start && !delivery.notes.is_empty())
+            || self.session.operations.view_accepted.is_none()
+        {
+            return Ok(window_start);
+        }
+        let state = self.view_state().await?;
+        let after_cut = match state.latest().map(v2::views::cut_through) {
+            None => window_start,
+            Some(None) => self.session.first_ordinal(),
+            Some(Some(through)) => self
+                .session
+                .find_message(through)
+                .await
+                .map_err(|error| format!("{error:?}"))?
+                .map_or(window_start, |ordinal| ordinal + 1),
+        };
+        Ok(after_cut.min(window_start))
+    }
+
     async fn include_floor(
         &self,
         entries: &mut Vec<v2::protocol::read::Entry>,
@@ -557,14 +586,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Ok(())
     }
 
-    /// The window's entries, after the earlier entries among `named`, in ordinal order: a
-    /// session sealed behind a cut keeps only these in the transcript its next step reads
-    /// (`broca_session_loop::compaction::transcript`), when `named` are the messages its views
-    /// name. Nearby named entries share sealed reads without decoding the whole history.
-    pub(super) async fn window_and_named(
+    /// The window's entries, after the sealed ones the applied and accepted views of `state`
+    /// name or bring back, in ordinal order: a session sealed behind a cut keeps only these in
+    /// the transcript its next step reads (`broca_session_loop::compaction::transcript`). Nearby
+    /// named entries share sealed reads without decoding the whole history, and what a run of
+    /// this session read of the messages brought back is used again.
+    pub(super) async fn window_and_shown(
         &self,
-        named: Vec<String>,
+        state: &State,
     ) -> Result<Vec<v2::protocol::read::Entry>, String> {
+        let named = named_mids(state.latest().into_iter().chain(state.applied()));
         let window_start = self.session.conversation.window_start();
         let read_error = |error| format!("{error:?}");
         let sealed = crate::store_read::served_compaction_entries_by_mid(&self.session, &named)
@@ -578,6 +609,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .filter(|entry| entry.ordinal < window_start)
             .map(broca_session_loop::entries::project)
             .collect::<Result<Vec<_>, _>>()?;
+        entries.extend(
+            broca_session_loop::compaction::entries_brought_back(&self.session, state)
+                .await
+                .map_err(|error| format!("{error:?}"))?,
+        );
         let window =
             crate::store_read::served_compaction_entries(&self.session, window_start, usize::MAX)
                 .await

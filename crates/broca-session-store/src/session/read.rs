@@ -52,6 +52,10 @@ pub struct StoredEntry {
     pub state: EntryState,
     /// An assistant message still waiting for its tool results, at its reserved ordinal.
     pub open: bool,
+    /// A seal removed opaque parts of this message, such as its signed reasoning (see
+    /// `crate::prune`). Only a read of sealed history by ordinal or message id sets it: the
+    /// window's messages are whole.
+    pub pruned: bool,
 }
 
 /// How far the part numbers have come by the end of `conversation`, an archive's.
@@ -101,6 +105,7 @@ pub fn served_window(conversation: &Conversation) -> Result<Vec<StoredEntry>, No
             next: None,
             state: state.clone(),
             open: true,
+            pruned: false,
         });
     }
     Ok(entries)
@@ -167,6 +172,7 @@ pub fn window_entries_with(
             next,
             state: state.clone(),
             open: false,
+            pruned: false,
         });
     }
     Ok(entries)
@@ -219,7 +225,7 @@ const SEALED_LOOKUP_IN_MEMORY: usize = 32;
 /// How many sealed messages a read may take from sealed segments while reads come from memory
 /// only (see `Session::unjoined_entries`): a few blocks of sealed objects that never change. A
 /// longer page refuses there, and is read from storage by the session's reader.
-const SEALED_ENTRIES_IN_MEMORY: usize = 32;
+pub const SEALED_ENTRIES_IN_MEMORY: usize = 32;
 
 /// Four of the store's 32-entry reads, including look-ahead. This caps work on the actor,
 /// not the wire page: the caller redoes the read from storage if it needs more entries.
@@ -617,6 +623,7 @@ impl<B: SessionBackend> Session<B> {
                         next: None,
                         state: state.clone(),
                         open: true,
+                        pruned: false,
                     });
                 }
             }
@@ -714,6 +721,7 @@ impl<B: SessionBackend> Session<B> {
                 next: None,
                 state: state.clone(),
                 open: true,
+                pruned: false,
             };
             if below(&held) {
                 return Ok(Some(held));
@@ -1539,6 +1547,7 @@ impl crate::held::HeldBytes for StoredEntry {
             next,
             state,
             open: _,
+            pruned: _,
         } = self;
         message.heap_bytes() + next.heap_bytes() + state.heap_bytes()
     }

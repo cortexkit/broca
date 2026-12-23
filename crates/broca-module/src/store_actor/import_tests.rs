@@ -32,6 +32,7 @@ mod border;
 #[path = "import_inline_tests.rs"]
 mod inline;
 
+mod cut_back;
 // Imports staged and published on the session store's class roots.
 #[path = "import_move_edits_tests.rs"]
 mod move_edits;
@@ -1361,6 +1362,15 @@ impl Writer for Unsealed<'_> {
         Writer::entry_at(&*self.0, ordinal).await
     }
 
+    async fn entries_between(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
+        cut_back::READ.with_borrow_mut(|read| read.push((from, through)));
+        Writer::entries_between(&*self.0, from, through).await
+    }
+
     async fn moved_through(
         &self,
     ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError> {
@@ -2629,7 +2639,7 @@ async fn a_view_naming_800_sealed_messages_reads_them_once() {
         .unwrap();
     let cold = started.elapsed();
     assert_eq!(
-        first.sealed.len() as u64,
+        first.sealed.messages().len() as u64,
         NAMED,
         "every named sealed message"
     );
@@ -2708,14 +2718,14 @@ async fn sealed_messages_a_view_stops_naming_are_let_go() {
         .await
         .unwrap();
     assert_eq!(
-        first.sealed.len() as u64,
+        first.sealed.messages().len() as u64,
         NAMED,
         "every named sealed message"
     );
     let read: Vec<(u64, std::sync::Weak<broca_protocol::Message>)> = first
         .sealed
-        .iter()
-        .map(|(ordinal, message)| (*ordinal, Arc::downgrade(message)))
+        .messages()
+        .map(|(ordinal, message)| (ordinal, Arc::downgrade(message)))
         .collect();
     drop(first);
 
@@ -2729,8 +2739,12 @@ async fn sealed_messages_a_view_stops_naming_are_let_go() {
     let later = broca_session_loop::compaction::transcript(&session, &ctx)
         .await
         .unwrap();
-    assert_eq!(later.sealed.len(), 1, "only the cut target is named");
-    let cut_ordinal = later.sealed[0].0;
+    assert_eq!(
+        later.sealed.messages().len(),
+        1,
+        "only the cut target is named"
+    );
+    let cut_ordinal = later.sealed.messages().next().unwrap().0;
     let still_held: Vec<u64> = read
         .iter()
         .filter(|(ordinal, message)| *ordinal != cut_ordinal && message.upgrade().is_some())

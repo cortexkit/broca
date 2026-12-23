@@ -267,6 +267,7 @@ fn sealed_entries_read_by_id_hold_no_more_than_their_cap() {
                 next: entry.next.as_ref().map(own),
                 state,
                 open: entry.open,
+                pruned: entry.pruned,
             };
             (mid, copy)
         })

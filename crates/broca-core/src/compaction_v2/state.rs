@@ -79,7 +79,7 @@ impl State {
     /// journal, since the history the move's cut sealed holds the entries the check is about.
     /// It runs before the view's own checks, so a cut into that history is refused as cutting
     /// before the move rather than as naming a message outside the window.
-    async fn check_moved(
+    pub(super) async fn check_moved(
         &self,
         journal: &impl Journal,
         entries: &[Entry],

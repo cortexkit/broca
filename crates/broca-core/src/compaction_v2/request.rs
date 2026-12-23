@@ -29,6 +29,7 @@ pub enum AfterApply {
     OverLimit,
 }
 
+#[derive(Clone, Copy)]
 pub struct At<'a> {
     pub after_apply: AfterApply,
     pub step: u64,
@@ -68,6 +69,30 @@ pub struct At<'a> {
     pub media_replay: bool,
 }
 
+impl<'a> At<'a> {
+    /// This step with the longer transcript of `reached` in place of its own. The conditions stay
+    /// the step's: those of `reached` hold only once the view it was read for is applied.
+    fn over(&self, reached: &'a Reached) -> Self {
+        Self {
+            entries: &reached.entries,
+            rides: &reached.rides,
+            stored: &reached.stored,
+            ..*self
+        }
+    }
+}
+
+/// The step's transcript read again for a view a ride answered with (see [`ReadBack::reach`]).
+pub struct Reached {
+    /// The version of the view it was read for.
+    pub view: u64,
+    pub entries: std::sync::Arc<Vec<Entry>>,
+    pub rides: std::sync::Arc<super::entries::RideEnvelopes>,
+    pub stored: Vec<Message>,
+    /// The step's conditions once the view is applied.
+    pub applied: Conditions,
+}
+
 pub type MediaShape<'a> = dyn Fn(&[Message]) -> Vec<MediaOver> + Sync + 'a;
 
 /// A model provider's refusal of a step's request as too long.
@@ -95,6 +120,9 @@ pub enum Prepared {
         media_managed: bool,
         media_frozen: bool,
         media_ride: Option<MediaRide>,
+        /// The version of the view whose [`Reached`] transcript the positions above count in;
+        /// `None` when they count in the stored prompt the step was given.
+        reached: Option<u64>,
     },
     CompactionUnavailable,
     OverflowRideUnanswered,
@@ -141,6 +169,13 @@ pub trait ReadBack {
         stored: &[Message],
         positions: &[usize],
     ) -> Result<Vec<Message>, String>;
+
+    /// The transcript to check and render `view` over, when the one the step was given doesn't
+    /// hold every message after `view`'s cut: a provider may answer a ride with a view that cuts
+    /// earlier than the view before it, or not at all. `None` when it holds them.
+    async fn reach(&self, _view: &View) -> Result<Option<Reached>, String> {
+        Ok(None)
+    }
 }
 
 /// Renders `at.stored` under `view`, first reading back through `read_back` any stored message
@@ -286,10 +321,14 @@ pub async fn prepare_reading_back(
         causes.push(RideCause::MediaOverLimit);
     }
     let mut media_ride = None;
+    // The transcript a ride's view brought, once it applied. Every later part of the step reads
+    // that one, and what was read back so far names positions in the one before it.
+    let (mut first, mut second) = (None, None);
+    let mut at = at;
     let usable = conditions::usable_window(at.conditions);
     let mut rode_over_limit = causes.contains(&RideCause::OverLimit);
     if !causes.is_empty() {
-        let outcome = ride(
+        let (outcome, reached) = ride(
             state,
             runtime,
             journal,
@@ -297,8 +336,15 @@ pub async fn prepare_reading_back(
             &mut setup,
             &at,
             (causes, ride_tokens, media_over.as_deref()),
+            read_back,
         )
         .await?;
+        first = reached;
+        if let Some(reached) = &first {
+            at = at.over(reached);
+            at.conditions = &reached.applied;
+            restored.clear();
+        }
         // A request already refused for length must not be sent again on silence.
         if at.overflow.is_some() && outcome == RideOutcome::Unanswered {
             return Ok(Prepared::OverflowRideUnanswered);
@@ -313,7 +359,7 @@ pub async fn prepare_reading_back(
     // A cache-rewrite ride can return a larger view. It still owes an over-limit
     // opportunity before refusal, just as a request initially over the limit does.
     if over_limit_ride_needed(tokens, usable, rode_over_limit, frozen, at.after_apply) {
-        ride(
+        let (_, reached) = ride(
             state,
             runtime,
             journal,
@@ -321,8 +367,15 @@ pub async fn prepare_reading_back(
             &mut setup,
             &at,
             (vec![RideCause::OverLimit], Some(tokens), None),
+            read_back,
         )
         .await?;
+        second = reached;
+        if let Some(reached) = &second {
+            at = at.over(reached);
+            at.conditions = &reached.applied;
+            restored.clear();
+        }
         rode_over_limit = true;
         view = state.lock().await.shared_view_for_step(at.step);
         (prompt, releasable) =
@@ -357,6 +410,10 @@ pub async fn prepare_reading_back(
         media_managed: runtime.provides_media_limits().await,
         media_frozen,
         media_ride,
+        reached: second
+            .as_ref()
+            .or(first.as_ref())
+            .map(|reached| reached.view),
     })
 }
 
@@ -379,6 +436,9 @@ enum RideOutcome {
     Unanswered,
 }
 
+/// The ride's outcome, with the transcript its view brought when it applied one that needs more
+/// messages than the step's own transcript holds.
+#[allow(clippy::too_many_arguments)]
 async fn ride(
     state: &tokio::sync::Mutex<State>,
     runtime: &Runtime,
@@ -387,7 +447,8 @@ async fn ride(
     setup: &mut cortexkit_role_compaction::setup::SetupRequest,
     at: &At<'_>,
     opportunity: (Vec<RideCause>, Option<u64>, Option<&[MediaOver]>),
-) -> Result<RideOutcome, String> {
+    read_back: &impl ReadBack,
+) -> Result<(RideOutcome, Option<Reached>), String> {
     let (causes, tokens, media_over) = opportunity;
     let deadline = if causes.contains(&RideCause::CacheExpired) {
         COLD_RIDE_DEADLINE
@@ -404,9 +465,21 @@ async fn ride(
         .map(<[MediaOver]>::to_vec);
     let received = match runtime.ride(plane, setup, &request).await {
         RideReply::View(received) => received,
-        RideReply::NoView => return Ok(RideOutcome::NoView),
-        RideReply::Unanswered => return Ok(RideOutcome::Unanswered),
+        RideReply::NoView => return Ok((RideOutcome::NoView, None)),
+        RideReply::Unanswered => return Ok((RideOutcome::Unanswered, None)),
     };
+    // A view a moved-in session refuses for cutting before its move reads nothing first.
+    let moved = state
+        .lock()
+        .await
+        .check_moved(journal, at.entries, received.view())
+        .await?;
+    let reached = match moved {
+        Ok(()) => read_back.reach(received.view()).await?,
+        Err(_) => None,
+    };
+    let over = reached.as_ref().map_or(*at, |reached| at.over(reached));
+    let at = &over;
     let version = received.view().version;
     let identity = received.view().applied();
     let publication = super::diagnostics::Publication::from_view(received.view());
@@ -435,10 +508,10 @@ async fn ride(
         Err(refusal) => {
             journal.view_refused(&publication, &super::diagnostics::refusal_code(&refusal));
             runtime.event(Event::ViewRefused { version, refusal });
-            return Ok(RideOutcome::NoView);
+            return Ok((RideOutcome::NoView, None));
         }
     }
-    Ok(RideOutcome::Applied)
+    Ok((RideOutcome::Applied, reached))
 }
 
 /// Apply the view a ride answered with at this step's boundary.

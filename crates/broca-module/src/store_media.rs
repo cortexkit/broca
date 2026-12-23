@@ -1227,6 +1227,14 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         broca_session_loop::Writer::entries_by_mid(&*self.session, mids).await
     }
 
+    async fn entries_between(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
+        broca_session_loop::Writer::entries_between(&*self.session, from, through).await
+    }
+
     async fn sealed_derived(
         &self,
     ) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>, SessionError> {

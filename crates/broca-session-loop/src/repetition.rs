@@ -56,7 +56,7 @@ pub(crate) fn warning_rules(episode: &EpisodeRenderInput) -> WarningRules {
     warning_rules_of(&episode.frozen_config)
 }
 
-fn warning_rules_of(config: &Value) -> WarningRules {
+pub(crate) fn warning_rules_of(config: &Value) -> WarningRules {
     match config.get(WARNING_RULES).and_then(Value::as_u64) {
         Some(CYCLE_RULES) => WarningRules::Cycles,
         Some(CONSECUTIVE_RULES) => WarningRules::Consecutive,

@@ -112,7 +112,7 @@ mod resolved;
 use resolved::{resolve, Resolved};
 mod stopped_usage;
 mod stops;
-mod waiting_cut;
+pub(crate) mod waiting_cut;
 use stops::{
     append_end, closing_places, finish, finish_idle, hard_stop, name_resumed_from,
     pause_before_batch, stop_before_batch, stopped_batch, stopped_batch_in,
@@ -2211,6 +2211,10 @@ where
                 return compaction_unavailable(writer, seams, admission, &message).await;
             }
         }
+        if !ending {
+            signed_floor::follow_view(writer, admission, compaction, tool_sets, &mut episodes)
+                .await?;
+        }
         // Queued sends with a delivery order are read before the batch is built, since their
         // records may be sealed. One queued after this read waits for the next boundary.
         client_fallback::start_clock(&mut step_clock, seams, admission, entering.is_none());
@@ -2472,6 +2476,7 @@ where
             let after_apply = mid_run::recovery_ride(writer, admission, cut).await?;
             let prepared = crate::compaction::prepare(
                 writer,
+                parts,
                 admission,
                 seams,
                 ctx,
@@ -2500,6 +2505,9 @@ where
                 std::ops::ControlFlow::Continue(ready) => opts = *ready,
                 std::ops::ControlFlow::Break(closed) => return Ok(closed),
             }
+            // A ride can bring a view of its own.
+            signed_floor::follow_view(writer, admission, compaction, tool_sets, &mut episodes)
+                .await?;
             if let Some(removals) = &mut responses_removals {
                 removals
                     .cover(writer, &admission.run_id, &mut opts, step_id)
@@ -2555,7 +2563,7 @@ where
             step_id,
             opts,
             &mut fallback_opts,
-            (&mut media_step, compaction.is_some()),
+            (&mut media_step, compaction),
         );
         if test_mid_run && call_ready {
             if let Some(next) = Box::pin(mid_run::apply(
@@ -2576,6 +2584,7 @@ where
                 );
                 let rebuilt = Box::pin(mid_run::rebuild_after_apply(
                     writer,
+                    parts,
                     &next,
                     live_before_apply.expect("a step testing a refresh keeps its live input"),
                     &episodes,
@@ -2591,6 +2600,8 @@ where
                     std::ops::ControlFlow::Continue(ready) => *ready,
                     std::ops::ControlFlow::Break(closed) => return Ok(closed),
                 };
+                signed_floor::follow_view(writer, &next, compaction, tool_sets, &mut episodes)
+                    .await?;
                 if let Some(removals) = &mut responses_removals {
                     removals
                         .cover(writer, &admission.run_id, &mut rebuilt, step_id)
@@ -2612,7 +2623,7 @@ where
                         shown_tags: &mut shown_tags,
                         rendered: &rendered,
                         media: &mut media_step,
-                        compacted: compaction.is_some(),
+                        compaction,
                     },
                 )?;
                 changed_admission = Some(next);

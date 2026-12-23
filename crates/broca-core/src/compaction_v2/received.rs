@@ -73,7 +73,7 @@ impl ReceivedView {
         &self.view
     }
 
-    pub(super) fn shared_view(&self) -> Arc<View> {
+    pub fn shared_view(&self) -> Arc<View> {
         Arc::clone(&self.view)
     }
 

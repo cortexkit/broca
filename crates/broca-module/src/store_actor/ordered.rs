@@ -474,8 +474,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// `session.apply_view` reads it; the entries are the session's own. A session with no
     /// compaction provider has no views, and its next request shows every part's number.
     ///
-    /// A session sealed behind a cut shows only its window and the earlier messages its views
-    /// name, so only those are read: the sealed history can hold hundreds of thousands of
+    /// A session sealed behind a cut shows only its window, the earlier messages its views name
+    /// and those a view that cuts earlier than the window's start brings back, so only those are
+    /// read: the sealed history can hold hundreds of thousands of
     /// entries, and this runs on the actor, which serves nothing else meanwhile.
     ///
     /// Only a session on the current compaction contract numbers its parts: off it, its
@@ -503,35 +504,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         {
             v2::state::State::default()
         } else {
-            // Restored as a run would, since a state installed here is the one the session's
-            // later views are accepted and applied against.
-            let restored = || async {
-                broca_session_loop::compaction::restore_live(&self.session, &self.key)
-                    .await
-                    .map_err(|error| format!("{error:?}"))
-            };
-            let compaction = std::sync::Arc::clone(&self.compaction_session);
-            if !compaction.is_initialized() {
-                compaction.restore(restored().await?).await;
-            }
-            let held = compaction
-                .state
-                .try_lock()
-                .ok()
-                .map(|state| v2::state::State::clone(&state));
-            match held {
-                Some(state) => state,
-                // A run holds the state while it writes a view of its own through this actor,
-                // and the run waits for this actor to serve that write: until it does, the
-                // session's records hold the same views as the state.
-                None => restored().await?,
-            }
+            self.view_state().await?
         };
         let entries = if self.session.conversation.window_start() > self.session.first_ordinal() {
-            self.window_and_named(super::apply_view::named_mids(
-                state.latest().into_iter().chain(state.applied()),
-            ))
-            .await?
+            self.window_and_shown(&state).await?
         } else {
             crate::store_entries::all_entries(&self.session).await?
         };
@@ -553,6 +529,35 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             &conditions,
             v2::conditions::ViewPlanVersion::of_run(start.compaction_plan_version),
         )
+    }
+
+    /// The session's compaction views as they stand.
+    pub(super) async fn view_state(
+        &self,
+    ) -> Result<broca_core::compaction_v2::state::State, String> {
+        // Restored as a run would, since a state installed here is the one the session's later
+        // views are accepted and applied against.
+        let restored = || async {
+            broca_session_loop::compaction::restore_live(&self.session, &self.key)
+                .await
+                .map_err(|error| format!("{error:?}"))
+        };
+        let compaction = std::sync::Arc::clone(&self.compaction_session);
+        if !compaction.is_initialized() {
+            compaction.restore(restored().await?).await;
+        }
+        let held = compaction
+            .state
+            .try_lock()
+            .ok()
+            .map(|state| broca_core::compaction_v2::state::State::clone(&state));
+        match held {
+            Some(state) => Ok(state),
+            // A run holds the state while it writes a view of its own through this actor, and
+            // the run waits for this actor to serve that write: until it does, the session's
+            // records hold the same views as the state.
+            None => restored().await,
+        }
     }
 
     /// The ordered send `submission_id` while it waits in the queue, read from its records.
