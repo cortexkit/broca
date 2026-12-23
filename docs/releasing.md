@@ -120,7 +120,8 @@ glibc 2.28, the CortexKit core minimum. Before packaging, the workflow uses
 `build-binaries.sh` renames the build machine's folders in the source file names that compilers
 write into the programs, such as `/home/runner/.cargo` to `/cargo`. Before the upload, every
 platform's finished ZIPs are refused if a program still names the checkout, Cargo's home or the
-user's home folder, and the message says which program, which name and how often.
+user's home folder, and the message says which program, which name and how often. The same step refuses a
+program that holds test-only code, by the markers in `scripts/nonshipping-markers.sh`.
 
 The workflow first verifies the commit, tag, manifest and module page. The `draft` job
 then runs `github-assets.sh check` to check the manifest, earlier GitHub releases and

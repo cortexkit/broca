@@ -179,23 +179,37 @@ def folder_names():
     return list(dict.fromkeys([str(Path.cwd()), cargo_home, str(home), "RUNNER~1", "CARGO~1"]))
 
 
+def test_only_markers():
+    """The texts that only a program with test-only code contains, from the list staging uses."""
+    script = Path(__file__).resolve().parents[1] / "nonshipping-markers.sh"
+    table = script.read_text(encoding="utf-8").split("<<'MARKERS'\n")[1].split("\nMARKERS")[0]
+    return [line.split()[1] for line in table.splitlines()]
+
+
 def check_paths(archives):
-    """Refuse a program that names a folder of this machine, which must be the one that built it."""
+    """Refuse a program that names a folder of this machine, which must be the one that built it,
+    or that holds test-only code."""
 
     def flat(text):
         # Windows ignores case and its compilers write either separator.
         return text.lower().replace(b"\\", b"/")
 
-    found = []
+    found, test_code = [], []
     for archive in map(Path, archives):
         if archive.name not in ARCHIVES:
             raise ValueError(f"not a release archive: {archive.name}")
         program = ARCHIVES[archive.name]
         with zipfile.ZipFile(archive) as bundle:
-            contents = flat(bundle.read(program))
+            raw = bundle.read(program)
+        contents = flat(raw)
+        for marker in test_only_markers():
+            if marker.encode() in raw:
+                test_code.append(f"{program} in {archive.name} contains {marker}")
         for name in folder_names():
             if count := contents.count(flat(name.encode())):
                 found.append(f"{program} in {archive.name} contains {name} {count} times")
+    if test_code:
+        raise ValueError("a program holds test-only code:\n  " + "\n  ".join(test_code))
     if found:
         raise ValueError("a program names folders of the build machine:\n  " + "\n  ".join(found))
 
