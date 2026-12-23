@@ -1707,7 +1707,7 @@ pub use tail::{LedgerTail, ProjectedLedger, ReplayedLedger, StoredLedger};
 mod part;
 pub use part::{
     CallLookup, NoPartRef, NumberedBlock, PageDirection, PartError, PartMedia, PartRef,
-    PartThrough, SealedPart,
+    PartSession, PartThrough, SealedPart,
 };
 mod cold;
 pub use cold::Cold;

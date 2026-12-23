@@ -224,6 +224,14 @@ impl FileCutArtifacts {
             .map(|(bytes, _)| broca_session_store::head::open(bytes, runtime.deployment()))
             .transpose()
             .map_err(|e| unavailable(format!("{e:?}")))?;
+        // A copy that is only a part of its chat neither leaves nor arrives, and one held here
+        // is not replaced.
+        let (exported, _) = export.head(&addr, runtime.deployment()).map_err(failure)?;
+        for head in std::iter::once(&exported).chain(live.as_ref().map(|(head, _)| head)) {
+            runtime
+                .check_carried(&plan.session, head)
+                .map_err(|why| not_carried(&plan.reference, why))?;
+        }
         if matches!(op, Op::Prepare | Op::Export | Op::Release) {
             let target = match request {
                 Request::Release(release) => Some(&release.target),
@@ -559,6 +567,22 @@ impl FileCutArtifacts {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// The code, and the `busy` reason, of a session that is only a part of its chat.
+pub const NOT_CARRIED: &str = cortexkit_role_llm_runner::errors::SEALED_HISTORY_NOT_CARRIED;
+
+/// The refusal of a cut, archive or restore of such a session: the copy would lose the messages
+/// that are in the chat's other parts.
+pub fn not_carried(reference: &str, why: crate::store_open::NotCarried) -> ErrorBody {
+    match why {
+        crate::store_open::NotCarried::Parts => refusal(
+            NOT_CARRIED,
+            format!("the older messages of {reference} are in other sessions, which a copy doesn't carry yet"),
+            Value::Null,
+        ),
+        crate::store_open::NotCarried::Unknown(error) => unavailable(error),
     }
 }
 

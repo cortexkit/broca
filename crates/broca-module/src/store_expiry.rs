@@ -294,7 +294,9 @@ impl StoreRuntime {
         retention: Option<&crate::retention::RetentionService>,
     ) -> Result<Option<u64>, OpenError> {
         let operations = &view.operations;
-        if operations.harness_freeze.is_some() {
+        if operations.harness_freeze.is_some()
+            || self.keeps_off(&SessionAddr(broca_core::session_addr(key)))
+        {
             return Ok(None);
         }
         // A session whose first run set no retention seconds, with no storage policy and no

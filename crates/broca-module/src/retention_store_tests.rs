@@ -27,6 +27,8 @@ use crate::LineageRegistry;
 mod closed_view_slots;
 #[path = "retention_store_tests/harness_freeze.rs"]
 mod harness_freeze;
+#[path = "retention_store_tests/leaving.rs"]
+mod leaving;
 
 /// An executor for sessions whose tests run nothing.
 struct NoRuns;
@@ -64,6 +66,8 @@ struct Rig {
     service: Arc<RetentionService>,
     runtime: Arc<StoreRuntime>,
     registry: LineageRegistry,
+    /// Whether another rig, which this one was started over, removes the state root.
+    borrowed_root: bool,
 }
 
 impl Rig {
@@ -77,6 +81,11 @@ impl Rig {
             .join(format!("retention-store-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        Self::at(root, idle_ttl, executor).await
+    }
+
+    /// The module started over the state root `root` as it is.
+    async fn at(root: PathBuf, idle_ttl: Duration, executor: Arc<dyn RunExecutor>) -> Self {
         let leases = Arc::new(FileLeaseStore::new(root.join("leases")));
         let service = Arc::new(RetentionService::new(&root, leases.clone()).unwrap());
         // The runtime exports spend, as broca's does: only then does owed spend hold a session.
@@ -96,11 +105,13 @@ impl Rig {
         ));
         let registry = LineageRegistry::new(opener);
         registry.set_retention_service(service.clone());
+        registry.complete_part_names().await;
         Self {
             root,
             service,
             runtime,
             registry,
+            borrowed_root: false,
         }
     }
 
@@ -165,6 +176,9 @@ impl Rig {
 
 impl Drop for Rig {
     fn drop(&mut self) {
+        if self.borrowed_root {
+            return;
+        }
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }

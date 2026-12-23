@@ -782,6 +782,9 @@ impl MoveDriver for Driver {
                     if reason == broca_module::move_files::store::HARNESS_FREEZE_BUSY {
                         return json!({"state":"busy","reason_code":reason,"reason":"session is frozen for a harness move"});
                     }
+                    if reason == broca_module::move_files::store::NOT_CARRIED {
+                        return json!({"state":"busy","reason_code":reason,"reason":"the chat's older messages are in other sessions, which a copy doesn't carry yet"});
+                    }
                     if reason == contract::busy::reason_codes::RUN_ACTIVE {
                         if let Some(run_id) = &observation.busy_run_id {
                             return json!({"state":"busy","reason_code":reason,"reason":format!("session has pending {reason}"),"detail":{"run_id":run_id}});

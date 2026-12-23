@@ -5,10 +5,12 @@
 //! well. Unfinished release or activate operations recorded in a cut's JSON under
 //! `agent-data/cuts/` also freeze writes, including to a session with no fence file yet. Older
 //! builds that only enforce these protections inspect the files without completing or undoing
-//! the move, so downgrading cannot resume a partly installed session.
+//! the move, so downgrading cannot resume a partly installed session. `.left` says that a session's
+//! chat runs in another session on this computer for good (see [`left`]).
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 mod fence_index;
+pub mod left;
 use crate::fs_ops as fs;
 pub use fence_index::{
     rebuild as rebuild_fence_index, rebuild_for_boot as rebuild_fence_index_for_boot,
@@ -314,7 +316,7 @@ fn freeze_temp(path: &Path) -> io::Result<(fs::File, FreezeTemp)> {
 }
 
 fn publication_ready(_destination: &Path) -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-io-trace"))]
     io_trace::observe(io_trace::Event::BeforePublish(_destination.to_owned()))?;
     Ok(())
 }

@@ -104,7 +104,7 @@ fn is_store_name(name: &str) -> bool {
 
 impl Head {
     /// The chat's parts before the session's first message, oldest first.
-    pub(crate) fn earlier(&self) -> &[EarlierPart] {
+    pub fn earlier(&self) -> &[EarlierPart] {
         self.earlier
             .as_ref()
             .map_or(&[], |earlier| earlier.parts.as_slice())

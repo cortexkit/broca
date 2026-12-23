@@ -57,6 +57,7 @@ pub mod registry;
 pub mod retention;
 mod run_admission;
 pub mod run_outcomes;
+pub mod sealed_history;
 mod send_fate;
 mod sender_admission;
 pub mod serve;

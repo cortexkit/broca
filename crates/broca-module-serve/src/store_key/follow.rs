@@ -93,7 +93,13 @@ impl KeyLoader {
         // preceding pass to finish so no two passes recover the same session at once.
         let mut first = Some(tokio::spawn({
             let registry = registry.clone();
-            async move { recover_sessions(&registry, None).await }
+            async move {
+                let left = recover_sessions(&registry, None).await;
+                // After recovery, so that it delays no session: only the release of an old
+                // chat's messages waits for it.
+                registry.complete_part_names().await;
+                left
+            }
         }));
         let mut left = Left::Everything;
         let mut changed = listing.watch();
@@ -195,6 +201,7 @@ impl KeyLoader {
                     break;
                 }
                 self.reopen_refused(&registry).await;
+                registry.complete_part_names().await;
                 on_keys_loaded().await;
             }
             if listing_changed {

@@ -187,6 +187,7 @@ impl KeyLoader {
         }
         warn_no_key(KeyUnavailable::NoVault);
         recover_sessions(registry, None).await;
+        registry.complete_part_names().await;
     }
 }
 

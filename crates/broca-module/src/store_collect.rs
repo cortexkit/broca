@@ -23,7 +23,7 @@ use broca_protocol::BindIdentity;
 use broca_records::session_storage::StorageClass;
 use broca_session_store::backend::{LocalBackend, SessionAddr};
 use broca_session_store::head::{self, HeadError};
-use broca_session_store::keys::{Cipher, DeploymentKey};
+use broca_session_store::keys::Cipher;
 use broca_session_store::session::{self, SessionError};
 use tokio_util::sync::CancellationToken;
 
@@ -184,7 +184,6 @@ impl StoreCollectSweep {
         let Some(runtime) = self.slot.runtime() else {
             return pass;
         };
-        let deployment = runtime.deployment();
         let now_ms = (self.now_ms)();
         let sessions = self.sessions(&mut pass);
         let mut cursor = self.cursor.lock().unwrap();
@@ -204,7 +203,7 @@ impl StoreCollectSweep {
             }
             last = Some(index);
             pass.read += 1;
-            match self.collect_one(*class, addr, deployment, now_ms) {
+            match self.collect_one(*class, addr, &runtime, now_ms) {
                 Outcome::NothingDue => {}
                 Outcome::Collected(changes) => {
                     pass.collected += 1;
@@ -264,9 +263,10 @@ impl StoreCollectSweep {
         &self,
         class: StorageClass,
         addr: &SessionAddr,
-        deployment: &DeploymentKey,
+        runtime: &crate::store_open::StoreRuntime,
         now_ms: u64,
     ) -> Outcome {
+        let deployment = runtime.deployment();
         let _timing = broca_session_store::metrics::Phase::Collection
             .start()
             .with_session(|| Some(addr.0.clone()));
@@ -313,6 +313,11 @@ impl StoreCollectSweep {
         // actor collects it itself.
         if (self.served)(&bind) {
             drop(lease);
+            return Outcome::Skipped;
+        }
+        // The files of a session that was left stay as they are: another runner may be reading
+        // them. Asked under the lease, which a leave takes too.
+        if runtime.keeps_off(addr) {
             return Outcome::Skipped;
         }
         let collected =
