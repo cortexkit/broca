@@ -707,6 +707,37 @@ mod saved_result {
             }
         }
 
+        /// The chat as a later process finds it without the late-results database: a copy of its
+        /// folder. A puller of the earlier boot still has the file open, and Windows deletes no
+        /// open file.
+        fn after_losing_its_database(&self) -> Self {
+            fn copy(from: &Path, to: &Path) {
+                std::fs::create_dir_all(to).unwrap();
+                for entry in std::fs::read_dir(from).unwrap() {
+                    let entry = entry.unwrap();
+                    let name = entry.file_name();
+                    let name = name.to_str().unwrap();
+                    if name.starts_with(LATE_RESULTS_DB) || name == "leases" {
+                        continue;
+                    }
+                    if entry.file_type().unwrap().is_dir() {
+                        copy(&entry.path(), &to.join(name));
+                    } else {
+                        std::fs::copy(entry.path(), to.join(name)).unwrap();
+                    }
+                }
+            }
+            let root = self.root.with_extension("lost");
+            copy(&self.root, &root);
+            Self {
+                root,
+                bind: self.bind.clone(),
+                addr: self.addr.clone(),
+                triple: self.triple.clone(),
+                deployment: self.deployment.duplicate_for_worker(),
+            }
+        }
+
         async fn open(
             &self,
             slots: Arc<HeldSlots>,
@@ -900,19 +931,9 @@ mod saved_result {
 
     impl Boot {
         async fn start(chat: &Chat, feed: Arc<MappedFeed>, expect_rebuild: bool) -> Self {
-            Self::start_in(chat, &chat.root, feed, expect_rebuild).await
-        }
-
-        /// Starts with the late-results database in `held_root` instead of the chat's folder.
-        async fn start_in(
-            chat: &Chat,
-            held_root: &Path,
-            feed: Arc<MappedFeed>,
-            expect_rebuild: bool,
-        ) -> Self {
             let resumer = Arc::new(LateBoundResumer::default());
             let held = HeldRuntime::build(
-                held_root,
+                &chat.root,
                 "broca",
                 feed,
                 Arc::new(NoWithdraw),
@@ -1121,12 +1142,9 @@ mod saved_result {
         session.close().await.unwrap();
         assert_not_plaintext(&frozen.root);
 
-        // The database is lost. A puller of the first boot still has the old file open, and
-        // Windows deletes no open file, so the next boots look in an empty folder instead.
-        let lost = frozen.root.join("lost-database");
-        std::fs::create_dir(&lost).unwrap();
+        let frozen = frozen.after_losing_its_database();
         let empty = Arc::new(MappedFeed::default());
-        let rebuilt = Boot::start_in(&frozen, &lost, empty.clone(), true).await;
+        let rebuilt = Boot::start(&frozen, empty.clone(), true).await;
         broca_test_support::wait_for(
             "rebuilt intake polls the empty provider feed",
             empty.pulled.notified(),
@@ -1145,7 +1163,8 @@ mod saved_result {
             [row.call_key.as_str()]
         );
         assert_eq!(rebuilt.held.progress.lock().unwrap().registered, 1);
-        assert!(!lost
+        assert!(!frozen
+            .root
             .join(broca_module::late_results_store::REBUILD_REQUIRED_MARKER)
             .exists());
         rebuilt.stop(0).await;
@@ -1176,14 +1195,15 @@ mod saved_result {
             .await
             .unwrap();
         session.close().await.unwrap();
-        let thawed = Boot::start_in(&frozen, &lost, empty.clone(), false).await;
+        let thawed = Boot::start(&frozen, empty.clone(), false).await;
         assert_eq!(terminal_result(&frozen, thawed).await, ordinary_terminal);
         assert_eq!(empty.acks.load(Ordering::SeqCst), 0);
         assert_not_plaintext(&frozen.root);
         let events = logs.events();
-        assert!(events
-            .iter()
-            .any(|event| event.message().contains("another_event_was_saved")));
+        assert!(events.iter().any(|event| event
+            .fields
+            .values()
+            .any(|value| value.contains("another_event_was_saved"))));
         assert!(events
             .iter()
             .all(|event| event.fields.values().all(|value| !value.contains(SENTINEL))));
