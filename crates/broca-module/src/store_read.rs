@@ -27,6 +27,7 @@ use broca_session_store::session::{Session, SessionError, StoredEntry};
 mod earlier;
 mod model_fallback;
 pub(crate) mod parked_page;
+pub(crate) mod reply_model;
 use parked_page::PageSource;
 
 /// Why a store read refused.
@@ -184,6 +185,8 @@ pub struct StorePage {
     /// The Rich UI stamp each assistant message's entry facts recorded, by one-based ordinal.
     pub stamps: BTreeMap<u64, broca_protocol::RichUiStamp>,
     pub reply_methods: BTreeMap<u64, broca_protocol::reply_method::ReplyMethod>,
+    /// The model that wrote each assistant message, where it is known, by one-based ordinal.
+    pub reply_models: BTreeMap<u64, cortexkit_role_llm_runner::read::ReplyModel>,
     /// For each message a run numbered under its computed part-number rules, by zero-based
     /// ordinal: that run's id and the number before the message's first part
     /// (`EntryFacts::runner_tag_base`).
@@ -250,6 +253,7 @@ async fn read_page_with_facts<B: SessionBackend>(
     let mut summaries = crate::serve::RecordedSummaries::new();
     let mut stamps = BTreeMap::new();
     let mut reply_methods = BTreeMap::new();
+    let mut reply_models = BTreeMap::new();
     let mut numbering = BTreeMap::new();
     let clean_imports = source.cleans_imported_rows();
     let mut clean_replies = std::collections::BTreeSet::new();
@@ -318,6 +322,9 @@ async fn read_page_with_facts<B: SessionBackend>(
             {
                 reply_methods.insert(entry.ordinal, method);
             }
+            if let Some(model) = broca_neutral::reply_model(&entry.message, facts) {
+                reply_models.insert(entry.ordinal, model);
+            }
             summaries.insert(
                 entry.ordinal - 1,
                 facts
@@ -365,6 +372,7 @@ async fn read_page_with_facts<B: SessionBackend>(
         summaries,
         stamps,
         reply_methods,
+        reply_models,
         numbering,
         clean_replies,
         closed,
@@ -772,6 +780,7 @@ async fn page_from<B: SessionBackend>(
         summaries,
         stamps,
         reply_methods,
+        reply_models,
         numbering,
         clean_replies,
         closed,
@@ -843,6 +852,7 @@ async fn page_from<B: SessionBackend>(
         }
     }
     if request.include_display_facts {
+        reply_model::attach(&mut response, reply_models, &withheld);
         if let Some(session) = source.folded() {
             model_fallback::attach(session, &mut response, &withheld);
         }

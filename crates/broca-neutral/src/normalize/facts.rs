@@ -1,11 +1,12 @@
 //! The facts that `session.read` serves beside a message, in the form in which they are stored.
 
 use cortexkit_role_compaction::part::{Part, PartBody, ToolPart, ToolStatus};
-use cortexkit_role_compaction::read::{Entry, HostFrame, HostPart};
+use cortexkit_role_compaction::read::{Entry, HostFrame, HostPart, Role};
+use cortexkit_role_llm_runner::read::ReplyModel;
 use serde_json::{json, Map, Value};
 
 use super::{unsupported, Ids};
-use crate::{ConvertError, NeutralMessage, Unstored};
+use crate::{ConvertError, NeutralMessage, PartSignature, Unstored};
 
 type Facts = Map<String, Value>;
 
@@ -34,6 +35,9 @@ pub(super) fn normalize(
     }
     let (entry, facts) = (&mut message.entry, &mut message.facts);
     written_at(ordinal, entry, facts)?;
+    if entry.role == Role::Assistant {
+        reply_model(facts, &message.signatures);
+    }
     part_keys(ordinal, facts, ids)?;
     part_orders(ordinal, facts, ids)?;
     host_frames(ordinal, facts, ids)?;
@@ -61,6 +65,21 @@ fn written_at(ordinal: u64, entry: &mut Entry, facts: &mut Facts) -> Result<(), 
     }
     facts.insert("written_at".into(), json!(entry.written_at));
     Ok(())
+}
+
+/// A row names one model for a reply. Beside a signature that is kept it has to be the one that made
+/// the signature, or the provider refuses the next request. What a runner wrote itself is no
+/// model's, whatever is said beside it.
+fn reply_model(facts: &mut Facts, signatures: &[PartSignature]) {
+    let made_by = match signatures.first() {
+        _ if facts.contains_key("runner_entry") => None,
+        Some(signed) => ReplyModel::new(&signed.signature.provider, &signed.signature.model).ok(),
+        None => return,
+    };
+    facts.remove("reply_model");
+    if let Some(made_by) = made_by {
+        facts.insert("reply_model".into(), json!(made_by));
+    }
 }
 
 /// The host's frames around a person's words, as the compaction provider reads them.

@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
-use broca_protocol::content::{ContentBlock, Message};
+use broca_protocol::content::{ContentBlock, Message, Role as StoredRole};
 use broca_protocol::ids::ToolCallId;
 use broca_protocol::json::Json;
+use broca_protocol::request::ModelHandle;
 use broca_session_store::imported_display::Member;
 use broca_session_store::record::{
     CallDisplayFact, CallFacts, EntryFacts, Notice, ReasoningSummary, RichUi, RideNotice,
@@ -13,6 +14,7 @@ use broca_session_store::record::{
 use cortexkit_role_compaction::part::{Delivered, PartBody};
 use cortexkit_role_compaction::read::{Entry, NoticeOrigin};
 use cortexkit_role_compaction::view::AppliedView;
+use cortexkit_role_llm_runner::read::ReplyModel;
 use serde_json::{json, Map, Value};
 
 use super::marks::Marks;
@@ -49,6 +51,10 @@ pub(super) fn encode(
     // The entry and `TurnFacts` have these.
     for name in ["written_at", "tool_calls", "tool_times"] {
         display.remove(name);
+    }
+    if message.role == StoredRole::Assistant {
+        // The message's origin says it.
+        display.remove("reply_model");
     }
     let sender = take::<String>(&mut display, ordinal, "sender")?.map(Into::into);
     let client_message_id = take(&mut display, ordinal, "client_message_id")?;
@@ -222,6 +228,31 @@ pub(super) fn encode(
     })
 }
 
+/// The model that wrote the reply `source`, as the fact beside it says.
+pub(super) fn written_by(source: &NeutralMessage) -> Result<Option<ModelHandle>, ConvertError> {
+    let Some(fact) = source.facts.get("reply_model") else {
+        return Ok(None);
+    };
+    let fact: ReplyModel = serde_json::from_value(fact.clone())
+        .map_err(|_| unsupported(source.entry.ordinal, "invalid reply_model fact"))?;
+    Ok(Some(ModelHandle::new(fact.provider, fact.model)))
+}
+
+/// The model that wrote a stored reply, as readers are told it: this module's own replies, moved
+/// ones and closed rows alike. `None` when nobody recorded it, for an entry that a runner wrote
+/// itself, and for an id that the contract doesn't allow.
+pub fn reply_model(message: &Message, facts: &EntryFacts) -> Option<ReplyModel> {
+    if message.role != StoredRole::Assistant {
+        return None;
+    }
+    let made_by = message.made_by()?;
+    let marks = facts.imported_display.as_deref().map(Json::parse);
+    if marks.is_some_and(|marks| marks.get(Member::RunnerEntry.as_str()).is_some()) {
+        return None;
+    }
+    ReplyModel::new(&made_by.provider_module_id, &made_by.model_id).ok()
+}
+
 /// The number before the message. The page's messages are numbered before they become rows.
 fn tag_base(source: &NeutralMessage) -> Result<u64, ConvertError> {
     let refuse = || {
@@ -374,6 +405,7 @@ pub(super) fn decode(
     );
     add(served, "created_at", stored.created_at_ms);
     add(served, "reply_method", stored.reply_method.as_deref());
+    add(served, "reply_model", reply_model(rows[at].message, stored));
     add(
         served,
         "rich_ui",

@@ -8,7 +8,7 @@ use broca_neutral::{
     convert, package::from_package, ConvertError, Converted, LeftOutKind, Options, Results, Ride,
     SignatureForm, Signatures, Unstored,
 };
-use broca_protocol::content::ContentBlock;
+use broca_protocol::content::{ContentBlock, Role};
 use broca_protocol::{BindPrincipal, ModelHandle, SessionScope, ToolCallId};
 use broca_session_store::head::SessionStart;
 use broca_session_store::record::{
@@ -79,28 +79,31 @@ pub(crate) fn rows(
     Ok(converted)
 }
 
-/// Marks each reply that keeps reasoning only for people to read. Its signature is another
-/// model's, or it never had one. A reply of which a signature was kept has the origin that its
-/// requests need, and the provider's own requests leave out what isn't signed there.
+/// Marks each reply of which no signature was kept, if it has reasoning or its model is known. No
+/// request may send its reasoning, or take it for a reply of the session's own model, and people
+/// still see who wrote it. A reply of which a signature was kept has the origin that its requests
+/// need, and the provider's own requests leave out what isn't signed there.
 fn show_reasoning_only(package: &Package, converted: &mut Converted) {
-    let made_by: HashMap<_, _> = package
-        .entries
-        .iter()
-        .zip(&converted.places.messages)
-        .filter_map(|(decoded, place)| {
+    let Converted { rows, places, .. } = converted;
+    let first = rows.first().map_or(0, |row| row.facts.ordinal);
+    for (decoded, place) in package.entries.iter().zip(&places.messages) {
+        let Some(row) = place.row.map(|row| &mut rows[(row - first) as usize]) else {
+            continue;
+        };
+        let kept = place.parts.iter().any(|part| part.signed);
+        if kept || row.message.role != Role::Assistant {
+            continue;
+        }
+        // The converter put the recorded model there. What signed a part is the second best word.
+        let made_by = row.message.origin.clone().or_else(|| {
             let signature = decoded.entry.parts.iter().find_map(|part| match part {
                 Part::Text(part) => part.signature.as_ref(),
                 Part::Reasoning(part) => part.signature.as_ref(),
                 Part::Tool(part) => part.signature.as_ref(),
                 _ => None,
             })?;
-            Some((
-                place.row?,
-                ModelHandle::new(&signature.provider, &signature.model),
-            ))
-        })
-        .collect();
-    for row in &mut converted.rows {
+            Some(ModelHandle::new(&signature.provider, &signature.model))
+        });
         let unsigned = |block: &ContentBlock| {
             matches!(
                 block,
@@ -110,8 +113,7 @@ fn show_reasoning_only(package: &Package, converted: &mut Converted) {
                 }
             )
         };
-        if row.message.origin.is_none() && row.message.content.iter().any(unsigned) {
-            let made_by = made_by.get(&row.facts.ordinal).cloned();
+        if made_by.is_some() || row.message.content.iter().any(unsigned) {
             Arc::make_mut(&mut row.message).show_reasoning_only(made_by);
         }
     }
