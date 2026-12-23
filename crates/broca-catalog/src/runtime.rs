@@ -3064,7 +3064,7 @@ mod windows_acl_tests {
     fn windows_catalog_refuses_an_lkg_with_broad_permissions() {
         let fixture = BroadParent::new("catalog-read");
         let path = fixture.path.join("catalog/lkg.json");
-        let response = FusiformCatalogResponse {
+        let response: FusiformCatalogResponse = FusiformCatalogResponse {
             trust_id: None,
             source: "fixture".into(),
             resolved_at_ms: 1,
@@ -3093,7 +3093,7 @@ mod windows_acl_tests {
     fn windows_catalog_temporary_and_replacement_are_private() {
         let fixture = BroadParent::new("catalog");
         let path = fixture.path.join("catalog/lkg.json");
-        let response = FusiformCatalogResponse {
+        let response: FusiformCatalogResponse = FusiformCatalogResponse {
             trust_id: None,
             source: "fixture".into(),
             resolved_at_ms: 1,

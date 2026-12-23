@@ -2426,9 +2426,13 @@ impl RetryClock {
         #[cfg(test)]
         attempt_test_hooks::record(attempt_test_hooks::Event::Wait(delay));
         // Keep the marker on the retry path even when no virtual waits were configured:
-        // release admission must reject any linked test-harness transport.
+        // release admission must reject any linked test-harness transport. It's a field, because
+        // every program carries the list of the log sentences.
         #[cfg(feature = "test-harness")]
-        tracing::info!("BROCA_TEST_HARNESS_VIRTUAL_RETRY_WAITS_V1");
+        tracing::info!(
+            marker = "BROCA_TEST_HARNESS_VIRTUAL_RETRY_WAITS_V1",
+            "a retry waits under the test harness"
+        );
         #[cfg(any(test, feature = "test-harness"))]
         if let Some(waits) = &self.virtual_waits {
             waits.lock().unwrap().push(delay);

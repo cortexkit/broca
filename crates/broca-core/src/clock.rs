@@ -5,7 +5,8 @@ compile_error!(
     "test-clock cannot be enabled in a release build; it can move retention deletion deadlines"
 );
 
-/// Release staging refuses this literal whenever the filesystem-controlled clock is linked.
+/// Release staging refuses this literal whenever the filesystem-controlled clock is linked. It
+/// must never be part of a log sentence: every program carries the list of those.
 #[cfg(feature = "test-clock")]
 pub const TEST_CLOCK_BINARY_MARKER: &str = "BROCA_TEST_CLOCK_RETENTION_CLOCK_OVERRIDE_V1";
 
@@ -58,8 +59,9 @@ impl Clock {
             };
             clock.refresh()?;
             tracing::info!(
+                marker = TEST_CLOCK_BINARY_MARKER,
                 offset_ms = *clock.inner.changes.borrow(),
-                "BROCA_TEST_CLOCK_RETENTION_CLOCK_OVERRIDE_V1: test clock offset at boot",
+                "test clock offset at boot",
             );
             Ok(clock)
         }
