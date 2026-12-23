@@ -40,6 +40,7 @@ mod last;
 mod names;
 mod numbers;
 mod reader;
+mod sends;
 
 use backend::ReadOnly;
 use last::{LastMessage, SealedState};
@@ -187,6 +188,14 @@ pub struct PartMedia {
     pub bytes: Option<Vec<u8>>,
 }
 
+/// The message that a send placed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SentMessage {
+    pub entry: StoredEntry,
+    /// How the run it is in ended. `None` when no sealed record says so.
+    pub ended: Option<broca_protocol::caller::RunFinishReason>,
+}
+
 /// A sealed part, open for reading (see the module docs).
 pub struct SealedPart<B> {
     backend: B,
@@ -297,6 +306,18 @@ impl<B: SessionBackend> SealedPart<B> {
     /// in the import's map of ids: one object holding every imported id, read once.
     pub async fn entry_by_mid(&self, mid: &str) -> Result<Option<StoredEntry>, PartError> {
         read!(self, reader => reader.entry_by_mid(mid))
+    }
+
+    /// The message that the send `send_id` placed, if it came with the app's id
+    /// `client_message_id`. Reads the index of send ids and a few blocks. `None` for a send this
+    /// session never recorded, one whose message isn't in the part, and one that came in with an
+    /// import: only what the session was sent itself is in that index.
+    pub async fn sent_message(
+        &self,
+        send_id: &str,
+        client_message_id: &str,
+    ) -> Result<Option<SentMessage>, PartError> {
+        read!(self, reader => reader.sent_message(send_id, client_message_id))
     }
 
     /// The block with part number `number`, in the numbering `session.entries` serves, or `None`
