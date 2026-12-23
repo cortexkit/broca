@@ -142,21 +142,9 @@ async fn a_history_cut_resumes_the_same_post_tool_request_bytes() {
 /// not matter that the step's own view cut the history.
 #[tokio::test]
 async fn a_view_accepted_during_a_step_waits_for_the_next_one_after_a_restart() {
-    use broca_core::compaction_v2::protocol::{
-        read::Role as ViewRole,
-        view::{InsertAt, InsertedMessage},
-    };
     for cuts in [false, true] {
         let (module, session, view) = seed_with_view(cuts).await;
-        let mut edits = view.edits.clone();
-        edits.push(Edit::new(
-            2,
-            EditOp::Insert {
-                at: InsertAt::Start,
-                message: InsertedMessage::new("summary", ViewRole::User, vec!["Summary.".into()]),
-            },
-        ));
-        let later = View::seal(2, edits);
+        let later = newer(&view);
         let (calls, session) =
             send_with_live_view(&module, session, view, AfterSend::Restart(Some(later))).await;
         let sent = calls.last().unwrap();
@@ -196,6 +184,23 @@ async fn a_crash_in_a_step_that_cut_the_history_records_what_its_call_cost() {
     }
 }
 
+/// `view` with a summary in front of what it keeps, as the next version of it.
+fn newer(view: &View) -> View {
+    use broca_core::compaction_v2::protocol::{
+        read::Role as ViewRole,
+        view::{InsertAt, InsertedMessage},
+    };
+    let mut edits = view.edits.clone();
+    edits.push(Edit::new(
+        2,
+        EditOp::Insert {
+            at: InsertAt::Start,
+            message: InsertedMessage::new("summary", ViewRole::User, vec!["Summary.".into()]),
+        },
+    ));
+    View::seal(2, edits)
+}
+
 fn body(config: &FrozenRenderConfig, opts: &broca_protocol::CallOptions) -> Vec<u8> {
     broca_provider::families::AnthropicMessages.render(&config.for_step(opts), opts)
 }
@@ -224,6 +229,13 @@ async fn seed_with_view(cuts: bool) -> (Module, LocalSession, View) {
 }
 
 async fn seed_for_cut() -> (Module, LocalSession, u64, View) {
+    seed_for_cut_on(in_place::compacted("before", &["read"], "plan-1")).await
+}
+
+/// [`seed_for_cut`], on a session created with the plan `first_plan`.
+async fn seed_for_cut_on(
+    first_plan: broca_records::record::PlanManifest,
+) -> (Module, LocalSession, u64, View) {
     let mut first = text_step("a1", "first reply");
     let NormalizedEvent::Control(ProviderControl::AssistantMessage { message }) = &mut first[0]
     else {
@@ -233,7 +245,7 @@ async fn seed_for_cut() -> (Module, LocalSession, u64, View) {
     message.content.push(broca_protocol::ContentBlock::Text {
         text: "another block in the first reply".into(),
     });
-    let (module, _) = seed_with_first_reply(first).await;
+    let (module, _) = seed_with_plan(first, first_plan).await;
     let session = module.load().await;
     assert_eq!(
         session.head().cipher(),
@@ -269,6 +281,273 @@ async fn every_unit_of_a_step_that_cut_the_history_resumes() {
         crate::store_actor::subscribe_tests::every_unit_resumes(&commands).await;
         drop(commands);
         guarded(serving).await.unwrap();
+    }
+}
+
+/// A step's view leaves out the chat's older messages. Broca then crashes during the step's call,
+/// and again during the call the next process sends for the same step. The older history stays
+/// unsealed until the step has ended: a seal before the step is sent again would move its first
+/// try out of the open log, and the second crash would give its call the number of the first.
+#[tokio::test]
+async fn a_step_cut_by_two_crashes_ends_before_its_history_cut_is_sealed() {
+    let (module, session, through, view) = seed_for_cut().await;
+    let (_, session) = send_with_live_view(&module, session, view, AfterSend::Crash).await;
+    drop(session);
+    module.registry.enable_restart_resumes();
+    crash_while_resent(&module).await;
+    let (_, _, session) = resume_to_end(&module).await;
+    assert_eq!(session.conversation.window_start(), through + 1);
+    let records = all_records(&module).await;
+    let mut lost_calls = attempts(&records, 2);
+    lost_calls.retain(|attempt| attempt.stopped_usage.is_some());
+    assert_eq!(
+        lost_calls
+            .iter()
+            .map(|call| call.attempt)
+            .collect::<Vec<_>>(),
+        [0, 1],
+        "each lost call has its own number"
+    );
+    assert_eq!(stopped_costs(&lost_calls).len(), 2, "each has its cost");
+    let [sealed] = seals(&records)[..] else {
+        panic!("the cut is sealed once")
+    };
+    assert!(
+        step_end(&records, "run", 2) < sealed,
+        "the history was sealed inside the step that is sent again"
+    );
+}
+
+/// Opens the stored session as a new process does, and lets that process die while the call its
+/// recovery sent again is in flight.
+async fn crash_while_resent(module: &Module) {
+    let hold = Arc::new(crate::store_actor::tests::Hold::default());
+    let mut executor = claude(vec![confirmed(text_step("a5", "never read"))]);
+    executor.planes.compaction = Some(Arc::new(in_place::Compactor));
+    executor.provider.gate = Some(Arc::new(Notify::new()));
+    executor.provider.hold = Some(Arc::clone(&hold));
+    let actor = with_executor(module, module.load().await, Arc::new(executor));
+    let (_commands, receiver) = mpsc::channel(1);
+    let serving = tokio::spawn(actor.serve_with_idle(receiver, None));
+    guarded(hold.reached.notified()).await;
+    serving.abort();
+    assert!(serving.await.is_err(), "the actor is gone");
+}
+
+/// The provider asks for a new sign-in during the step that applied a cut, so the run pauses
+/// inside that step. The cut stays unsealed until the step has ended: the step keeps the view it
+/// was first sent with only while its start is in the open log, and a newer view the session
+/// accepted during the pause would otherwise change the bytes sent again.
+#[tokio::test]
+async fn a_step_paused_for_sign_in_keeps_its_history_cut_unsealed_and_its_view() {
+    let (module, session, through, view) = seed_for_cut().await;
+    let later = newer(&view);
+    let (calls, session) =
+        send_with_live_view(&module, session, view, AfterSend::SignInNeeded).await;
+    let sent = calls.last().unwrap();
+    assert_eq!(sent.applied_view_version, 1);
+    assert_eq!(
+        session.operations.run.as_ref().unwrap().paused,
+        Some(broca_protocol::PauseReason::AuthRequired)
+    );
+    let sealed_in_pause = seals(&all_records(&module).await);
+    drop(session);
+
+    let mut executor = claude(vec![confirmed(text_step("a5", "done"))]);
+    let config = serde_json::from_value(executor.provider.render_config.clone().unwrap()).unwrap();
+    executor.planes.compaction = Some(Arc::new(in_place::Compactor));
+    let executor = Arc::new(executor);
+    let actor = with_executor(&module, module.load().await, executor.clone());
+    let (commands, receiver) = mpsc::channel(1);
+    let serving = tokio::spawn(actor.serve_with_idle(receiver, None));
+    accept_view(&commands, &later).await;
+    // The person signed in, and their send is retried.
+    mid_run_preview::start_run_keyed(&commands, Some(200_000), 3, sign_in_key()).await;
+    until_idle(&commands).await;
+    drop(commands);
+    let session = guarded(serving).await.unwrap();
+    let resumed = executor.provider.inner.calls();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].applied_view_version, 1);
+    assert!(
+        body(&config, &resumed[0]) == body(&config, sent),
+        "the resent request's bytes differ"
+    );
+    assert!(
+        sealed_in_pause.is_empty(),
+        "the history was sealed inside the paused step"
+    );
+    assert_eq!(session.conversation.window_start(), through + 1);
+}
+
+/// A process told to finish its work and leave has its runs wait for the next one between two
+/// steps. It leaves a waiting cut alone, and the next process seals it before its first step.
+#[tokio::test]
+async fn a_draining_process_leaves_a_history_cut_to_the_next_one() {
+    leaves_the_cut_to_the_next_process(Leaving::Draining).await;
+}
+
+/// As for a draining process, for one told to stop.
+#[tokio::test]
+async fn a_stopping_process_leaves_a_history_cut_to_the_next_one() {
+    leaves_the_cut_to_the_next_process(Leaving::Stopping).await;
+}
+
+async fn leaves_the_cut_to_the_next_process(leaving: Leaving) {
+    let (mut module, session, through, view) = seed_for_cut().await;
+    let (_, session) = send_with_live_view(&module, session, view, AfterSend::Leave(leaving)).await;
+    let run = session.operations.run.as_ref().unwrap();
+    assert_eq!(run.paused, Some(broca_protocol::PauseReason::Restart));
+    assert_eq!(run.completed_steps, 2);
+    assert!(
+        run.open_batch.is_none() && session.conversation.open_tool_turn().is_none(),
+        "the run waits between two steps"
+    );
+    assert!(session.conversation.marker.is_some(), "a cut is waiting");
+    assert!(
+        seals(&all_records(&module).await).is_empty(),
+        "the leaving process sealed the history"
+    );
+    drop(session);
+
+    next_process(&mut module, claude(Vec::new())).await;
+    let (resumed, _, session) = resume_to_end(&module).await;
+    assert_cut_prompt(&resumed);
+    assert_eq!(session.conversation.window_start(), through + 1);
+    let records = all_records(&module).await;
+    let [sealed] = seals(&records)[..] else {
+        panic!("the cut is sealed once")
+    };
+    assert!(step_end(&records, "run", 2) < sealed);
+    assert!(sealed < step_start(&records, "run", 3));
+}
+
+/// Replaces the module's registry with one a new process opens on the same folder, whose runtime
+/// answers fork questions with `executor`.
+async fn next_process(module: &mut Module, executor: LoopExecutor) -> Arc<LoopExecutor> {
+    let executor = Arc::new(executor);
+    let form = Arc::new(super::super::Form(true, true.into()));
+    module.registry =
+        super::super::open_registry(&module.dir, executor.clone(), form, "leases-next").await;
+    executor
+}
+
+/// A fork's questions are asked on the request of the step it was prepared at. Its run went on to
+/// a later step in a later log, so the open log holds the later step's request and not the fork's.
+#[tokio::test]
+async fn a_fork_asks_on_its_own_step_after_its_run_went_on_in_a_new_log() {
+    let forked = Forked::new().await;
+    assert_eq!(forked.open_steps().await, [3]);
+    forked.asks_on_its_own_step("one").await;
+}
+
+/// As when only the fork's step is sealed, once a later run's cut sealed the later step too, in a
+/// log after the fork's.
+#[tokio::test]
+async fn a_fork_asks_on_its_own_step_when_a_later_step_is_sealed_after_it() {
+    let forked = Forked::new().await;
+    let session = forked.module.load().await;
+    let last = session.conversation.placed;
+    let tail = session.entries(last, 1).await.unwrap().pop().unwrap();
+    drop(session);
+    // A view keeps the last turn, so the cut after the forked run needs a run behind it.
+    in_place::send_limited(&forked.module, "r3", None).await;
+    let session = forked.module.load().await;
+    let mut accepting = claude(Vec::new());
+    accepting.planes.compaction = Some(Arc::new(in_place::Compactor));
+    let actor = with_executor(&forked.module, session, Arc::new(accepting));
+    let (commands, receiver) = mpsc::channel(1);
+    let serving = tokio::spawn(actor.serve_with_idle(receiver, None));
+    let through = tail.state.facts.unwrap().mid.clone();
+    let cut = Edit::new(2, EditOp::Cut { through });
+    accept_view(&commands, &View::seal(2, vec![cut])).await;
+    drop(commands);
+    drop(guarded(serving).await.unwrap());
+    in_place::send_limited(&forked.module, "r4", None).await;
+    assert!(forked.open_steps().await.is_empty());
+    forked.asks_on_its_own_step("one").await;
+}
+
+/// A head forked at its run's second step, which cut the history. The run then went on to a third.
+struct Forked {
+    module: Module,
+    fork_id: String,
+    /// Answers the fork's questions.
+    executor: Arc<LoopExecutor>,
+    /// The request the forked step sent.
+    sent: broca_protocol::CallOptions,
+}
+
+impl Forked {
+    async fn new() -> Self {
+        let mut plan = in_place::compacted("before", &["read"], "plan-1");
+        let mut value: serde_json::Value = serde_json::from_str(plan.plan.as_json_text()).unwrap();
+        value["fork_callers"] = serde_json::json!(["prefrontal-core"]);
+        plan.plan = broca_records::record::OpaqueJson::from_json_text(value.to_string()).unwrap();
+        let (mut module, session, _, view) = seed_for_cut_on(plan).await;
+        let (mut calls, session) =
+            send_with_live_view(&module, session, view, AfterSend::Leave(Leaving::Draining)).await;
+        drop(session);
+        let mut executor = claude(vec![
+            confirmed(text_step("a6", "done")),
+            confirmed(text_step("a7", "done")),
+        ]);
+        executor.planes.compaction = Some(Arc::new(in_place::Compactor));
+        let executor = next_process(&mut module, executor).await;
+        let prepared = module
+            .registry
+            .fork_manager()
+            .unwrap()
+            .prepare(&module.key, Some(&core()))
+            .await
+            .unwrap();
+        resume_to_end(&module).await;
+        Self {
+            module,
+            fork_id: prepared.fork_id,
+            executor,
+            sent: calls.pop().unwrap(),
+        }
+    }
+
+    /// The steps of the run whose requests the open log holds.
+    async fn open_steps(&self) -> Vec<u64> {
+        let session = self.module.load().await;
+        let records = session.open_log_records().await.unwrap();
+        records
+            .iter()
+            .filter_map(|(_, record)| match record {
+                Record::Attempt(attempt) if attempt.run_id == "run" => Some(attempt.step_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn asks_on_its_own_step(&self, ask_id: &str) {
+        let ask = serde_json::json!({
+            "fork_id": self.fork_id, "ask_id": ask_id, "question": "What did you read?",
+        });
+        self.module
+            .registry
+            .fork_manager()
+            .unwrap()
+            .ask(
+                &self.module.key,
+                Some(&core()),
+                serde_json::from_value(ask).unwrap(),
+            )
+            .await
+            .unwrap();
+        let bases = self.executor.planes.fork_bases.lock().unwrap();
+        let [base] = &bases[..] else {
+            panic!("the question was asked once")
+        };
+        let config = claude(Vec::new()).provider.render_config.unwrap();
+        let config = serde_json::from_value(config).unwrap();
+        assert!(
+            body(&config, base) == body(&config, &self.sent),
+            "the fork's base is another step's request"
+        );
     }
 }
 
@@ -534,6 +813,24 @@ enum AfterSend {
     Restart(Option<View>),
     /// The process dies with the call in flight, writing nothing more.
     Crash,
+    /// The provider answers that the person must sign in again, which pauses the run.
+    SignInNeeded,
+    /// It is answered with a tool call, and the process is told to leave while the tool runs. The
+    /// run takes the tool's result and waits for the next process before its third step.
+    Leave(Leaving),
+}
+
+/// How a process is told to leave.
+#[derive(Clone, Copy)]
+enum Leaving {
+    /// It finishes what it dispatched and starts no more.
+    Draining,
+    Stopping,
+}
+
+/// The key of the send whose run pauses for sign-in, so that its retry resumes the run.
+fn sign_in_key() -> crate::actor::SendKey {
+    crate::actor::SendKey::SendId("signed-out".into())
 }
 
 /// Hands the session `view` as its compaction provider does (`session.apply_view`).
@@ -571,6 +868,10 @@ async fn send_with_live_view(
             steps.push(confirmed(read_step("a4")));
             steps.push(confirmed(text_step("a5", "done")));
         }
+        AfterSend::Leave(_) => steps.push(confirmed(read_step("a4"))),
+        AfterSend::SignInNeeded => {
+            steps.push(crate::store_actor::tests::auth_failure());
+        }
         AfterSend::Fail => steps.push(vec![NormalizedEvent::Control(ProviderControl::Error {
             error: serde_json::from_value(serde_json::json!({
                 "class": "permanent", "message": "the request is refused", "status": 400,
@@ -582,9 +883,20 @@ async fn send_with_live_view(
     }
     let completes = !matches!(
         after_send,
-        AfterSend::Stop | AfterSend::Fail | AfterSend::Restart(_) | AfterSend::Crash
+        AfterSend::Stop
+            | AfterSend::Fail
+            | AfterSend::Restart(_)
+            | AfterSend::Crash
+            | AfterSend::SignInNeeded
+            | AfterSend::Leave(_)
     );
     let mut exec = claude(steps);
+    // Each attempt records the digest of the request it sent, which a fork checks its base by.
+    let config: FrozenRenderConfig =
+        serde_json::from_value(exec.provider.render_config.clone().unwrap()).unwrap();
+    exec.provider.attempt_digest = Some(Arc::new(move |opts| {
+        broca_core::render::request_digest_hex(&body(&config, opts))
+    }));
     exec.planes.compaction = Some(Arc::new(in_place::Compactor));
     let (calls, session) = send_live(module, session, exec, Some(&view), after_send).await;
     let run = session.operations.run.as_ref().unwrap();
@@ -615,18 +927,31 @@ async fn send_live(
 
     let gate = Arc::new(Notify::new());
     let hold = Arc::new(Hold::default());
+    // Notified when a tool call is sent, and when it may answer.
+    let tool = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    if matches!(after_send, AfterSend::Leave(_)) {
+        exec.planes.tool_gate = Some(tool.clone());
+    }
     exec.provider.gate = Some(Arc::clone(&gate));
     exec.provider.hold = Some(Arc::clone(&hold));
     let executor = Arc::new(exec);
     let actor = with_executor(module, session, executor.clone());
     let (commands, receiver) = mpsc::channel(1);
     let serving = tokio::spawn(actor.serve_with_idle(receiver, None));
-    mid_run_preview::start_run(&commands, Some(200_000)).await;
+    let key = match after_send {
+        AfterSend::SignInNeeded => sign_in_key(),
+        _ => crate::actor::SendKey::Minted,
+    };
+    mid_run_preview::start_run_keyed(&commands, Some(200_000), 3, key).await;
     guarded(hold.reached.notified()).await;
     if let Some(view) = pushed {
         accept_view(&commands, view).await;
     }
     gate.notify_one();
+    if matches!(after_send, AfterSend::Leave(_)) {
+        guarded(tool.0.notified()).await;
+        tool.1.notify_one();
+    }
     guarded(hold.reached.notified()).await;
     // A copy of what the provider got: the call's own is freed with the call.
     let sent = {
@@ -664,9 +989,20 @@ async fn send_live(
                 AfterSend::FinishWithDiskFull | AfterSend::AnotherStepWithDiskFull => {
                     broca_session_store::backend::fill_disk_for_next_object_for_test();
                 }
+                AfterSend::Leave(leaving) => {
+                    gate.notify_one();
+                    guarded(tool.0.notified()).await;
+                    match leaving {
+                        Leaving::Draining => module.registry.begin_accepting_drain(u64::MAX),
+                        Leaving::Stopping => module.registry.begin_stop(),
+                    }
+                    tool.1.notify_one();
+                }
                 _ => {}
             }
-            gate.notify_one();
+            if !matches!(after_send, AfterSend::Leave(_)) {
+                gate.notify_one();
+            }
             let idle = until_idle(&commands);
             tokio::pin!(idle);
             loop {
@@ -1115,7 +1451,13 @@ async fn seeded_session() -> (Module, Arc<LoopExecutor>) {
 }
 
 async fn seed_with_first_reply(reply: Vec<NormalizedEvent>) -> (Module, Arc<LoopExecutor>) {
-    let first = in_place::compacted("before", &["read"], "plan-1");
+    seed_with_plan(reply, in_place::compacted("before", &["read"], "plan-1")).await
+}
+
+async fn seed_with_plan(
+    reply: Vec<NormalizedEvent>,
+    first: broca_records::record::PlanManifest,
+) -> (Module, Arc<LoopExecutor>) {
     let mut exec = claude(vec![
         confirmed(reply),
         confirmed(text_step("a2", "second reply")),

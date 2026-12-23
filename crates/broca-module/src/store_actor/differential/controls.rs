@@ -450,6 +450,7 @@ fn noting(noter: &Arc<Noter>) -> Planes {
         compaction: None,
         tool_gate: None,
         major_changed: None,
+        fork_bases: Default::default(),
     }
 }
 
@@ -917,6 +918,7 @@ fn compacting(compactor: &Arc<Compactor>) -> Planes {
         compaction: Some(Arc::clone(compactor) as Arc<dyn broca_core::CompactionPlane>),
         tool_gate: None,
         major_changed: None,
+        fork_bases: Default::default(),
     }
 }
 

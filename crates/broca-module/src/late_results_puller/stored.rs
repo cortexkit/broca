@@ -356,6 +356,16 @@ pub struct HeldCallRecords {
 }
 
 impl HeldCallRecords {
+    /// Records that hold nothing but `foreign`, for tests of what keeps them.
+    #[cfg(test)]
+    pub(crate) fn of_foreign(foreign: Vec<String>) -> Self {
+        Self {
+            records: Vec::new(),
+            run: None,
+            foreign,
+        }
+    }
+
     /// What the records hold, estimated by walking them (see `broca_session_store::held`).
     pub(crate) fn held_bytes(&self) -> usize {
         use broca_session_store::held::HeldBytes;
