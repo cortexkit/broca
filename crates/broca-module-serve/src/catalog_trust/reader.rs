@@ -213,6 +213,9 @@ fn permits_saved_list(record: &CatalogTrust, saved_list: Option<&SavedListId>) -
         .is_some_and(|id| record.permits(id.as_deref()) == CatalogUse::Current)
 }
 
+#[cfg(any(test, feature = "test-clock"))]
+type OnAnswer = dyn FnMut(&CatalogTrustReader) + Send;
+
 /// Shared by the serving process, independently of the model catalog copy and refresher.
 pub struct CatalogTrustReader {
     state: Mutex<State>,
@@ -221,6 +224,10 @@ pub struct CatalogTrustReader {
     now: Box<dyn Fn() -> Instant + Send + Sync>,
     changed: watch::Sender<()>,
     writer: StoreWriter,
+    /// Runs when a request's check has an answer that it hasn't used yet, so that a test can
+    /// make the answer out of date at that moment.
+    #[cfg(any(test, feature = "test-clock"))]
+    pub(super) on_answer: Mutex<Option<Box<OnAnswer>>>,
 }
 
 impl CatalogTrustReader {
@@ -299,6 +306,8 @@ impl CatalogTrustReader {
             now: Box::new(now),
             changed: watch::channel(()).0,
             writer: StoreWriter::start(disk),
+            #[cfg(any(test, feature = "test-clock"))]
+            on_answer: Mutex::new(None),
         })
     }
 

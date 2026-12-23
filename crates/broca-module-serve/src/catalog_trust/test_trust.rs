@@ -3,7 +3,7 @@
 
 use super::*;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub struct TestTrust {
     pub reader: Arc<CatalogTrustReader>,
@@ -46,5 +46,36 @@ impl TestTrust {
     pub fn expire_permission(&self) {
         let window = CHECK_WINDOW.as_millis() as u64;
         self.ahead_ms.fetch_add(window, Ordering::SeqCst);
+    }
+
+    /// Model Catalog refuses its list as withdrawn once the next request's check has its answer,
+    /// before the check can use it.
+    pub fn withdraw_at_next_answer(&self) {
+        self.at_next_answers(1, CatalogTrustReader::note_withdrawal);
+    }
+
+    /// Each of the next `times` answers expires before the check that asked can use it. Returns
+    /// the count of all answers given from now on.
+    #[cfg(test)]
+    pub(super) fn expire_next_answers(&self, times: usize) -> Arc<AtomicUsize> {
+        let ahead = self.ahead_ms.clone();
+        self.at_next_answers(times, move |_| {
+            ahead.fetch_add(CHECK_WINDOW.as_millis() as u64, Ordering::SeqCst);
+        })
+    }
+
+    fn at_next_answers(
+        &self,
+        times: usize,
+        change: impl Fn(&CatalogTrustReader) + Send + 'static,
+    ) -> Arc<AtomicUsize> {
+        let answers = Arc::new(AtomicUsize::new(0));
+        let counted = answers.clone();
+        *self.reader.on_answer.lock().unwrap() = Some(Box::new(move |reader| {
+            if counted.fetch_add(1, Ordering::SeqCst) < times {
+                change(reader);
+            }
+        }));
+        answers
     }
 }

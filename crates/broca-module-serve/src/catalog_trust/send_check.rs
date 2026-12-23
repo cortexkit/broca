@@ -44,6 +44,10 @@ impl CatalogTrustReader {
         let deadline = self.now() + SAVE_BUDGET;
         loop {
             let check = self.check_by(deadline).await;
+            #[cfg(any(test, feature = "test-clock"))]
+            if let Some(on_answer) = self.on_answer.lock().unwrap().as_mut() {
+                on_answer(self);
+            }
             let data_use = check.decision.data_use(data);
             if data_use != DataUse::Current || self.is_current(&check) {
                 return data_use;

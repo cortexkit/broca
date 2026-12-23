@@ -6,7 +6,7 @@ use crate::families::anthropic_frozen_config;
 use broca_core::{
     provider::{BeforeAttempt, StepRuntime},
     run::{AttemptHook, PhysicalSend},
-    Provider, WarmFailure, WarmSent,
+    Provider, ShutdownSeal, WarmFailure, WarmSent,
 };
 use broca_records::record::AttemptSent;
 
@@ -174,12 +174,23 @@ async fn step<F: WireFamily + 'static>(
     journal: Option<Arc<Journal>>,
     cancel: CancellationToken,
 ) -> Vec<NormalizedEvent> {
+    sealed_step(provider, opts, journal, cancel, None).await
+}
+
+async fn sealed_step<F: WireFamily + 'static>(
+    provider: &LiveProvider<F>,
+    opts: CallOptions,
+    journal: Option<Arc<Journal>>,
+    cancel: CancellationToken,
+    seal: Option<ShutdownSeal>,
+) -> Vec<NormalizedEvent> {
     let mut stream = provider
         .step_with_runtime(
             StepId(1),
             Arc::new(opts),
             StepRuntime {
                 cancel,
+                seal,
                 attempt_hook: journal.map(|journal| journal as Arc<dyn AttemptHook>),
                 ..before_attempt_tests::runtime(None)
             },
@@ -498,6 +509,37 @@ async fn a_held_back_uncompressed_resend_keeps_the_refused_steps_record() {
     }
 }
 
+/// The module stops right after a request was held back: before its attempt, after its
+/// reservation, or as an uncompressed resend. The stop finds nothing in flight. Were the attempt
+/// still open, the stop would wait its full time for a record that nobody hands over.
+#[tokio::test]
+async fn a_stop_after_a_held_back_attempt_has_nothing_to_wait_for() {
+    for (journaled, yes, sent) in [(false, 0, 0), (true, 1, 0), (false, 1, 1), (true, 3, 1)] {
+        let server = ScriptedServer::start(vec![NOT_ACCEPTED]).await;
+        let provider = compressing_provider(&server, YesFor::new(yes, &server.order));
+        let journal = Journal::new(&server.order);
+        let seal = ShutdownSeal::default();
+        let events = sealed_step(
+            &provider,
+            long_prompt(),
+            journaled.then(|| journal.clone()),
+            CancellationToken::new(),
+            Some(seal.clone()),
+        )
+        .await;
+        assert_blocked(&events, 0);
+        assert_eq!(server.request_bodies().len(), sent);
+        let stop = seal.seal_and_wait(Duration::from_secs(10));
+        assert_eq!(
+            futures::poll!(Box::pin(stop)),
+            std::task::Poll::Ready(false),
+            "journaled {journaled}, held back at check {}",
+            yes + 1
+        );
+        assert_eq!(seal.take_handed_over(), None);
+    }
+}
+
 async fn warm(
     provider: &LiveProvider<AnthropicMessages>,
     journal: Option<Arc<Journal>>,
@@ -564,6 +606,37 @@ async fn a_held_back_uncompressed_warm_keeps_the_refused_warms_record_and_usage(
             assert_eq!(closes[0].usage.unwrap().input_tokens, Some(7));
             closes[1..].iter().for_each(assert_never_sent);
         }
+    }
+}
+
+/// The warm's own time runs out while the check after a reservation is still being asked, for the
+/// first send and for the uncompressed resend. That reservation is closed as never sent, not as
+/// a request whose response never came.
+#[tokio::test]
+async fn a_warm_that_times_out_during_the_last_check_is_closed_as_never_sent() {
+    for (yes, sent) in [(1, 0), (3, 1)] {
+        let server = ScriptedServer::start(vec![NOT_ACCEPTED]).await;
+        let stuck = Arc::new(tokio::sync::Notify::new());
+        let check = StuckAfter(YesFor::new(yes, &server.order), stuck.clone());
+        let provider = compressing_provider(&server, Arc::new(check));
+        let journal = Journal::new(&server.order);
+        let (result, ()) = tokio::join!(warm(&provider, Some(journal.clone())), async {
+            stuck.notified().await;
+            tokio::time::pause();
+            tokio::time::advance(super::super::WARM_TIMEOUT).await;
+            tokio::time::resume();
+        });
+        let Err(WarmFailure::Provider(error)) = result else {
+            panic!("the warm timed out: {result:?}");
+        };
+        assert_eq!(error.message, "warm timed out waiting for its answer");
+        assert_eq!(server.request_bodies().len(), sent);
+        let closes = journal.closes();
+        assert_eq!(closes.len(), sent + 1);
+        if sent == 1 {
+            assert_eq!(closes[0].outcome, BillingAttemptOutcome::CompressionRefused);
+        }
+        assert_never_sent(closes.last().unwrap());
     }
 }
 

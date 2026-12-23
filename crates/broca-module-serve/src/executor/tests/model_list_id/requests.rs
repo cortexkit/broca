@@ -275,10 +275,11 @@ fn frozen_job(root: &std::path::Path, url: &str) -> ForkCallJob {
 }
 
 /// The durable reservation of a step takes longer than a permission lasts, and the list is
-/// withdrawn meanwhile. Without the withdrawal the same step is sent.
+/// withdrawn meanwhile, or later: when the check after the reservation has its answer but hasn't
+/// used it yet. Without the withdrawal the same step is sent.
 #[tokio::test]
 async fn a_step_reserved_before_a_withdrawal_is_closed_as_never_sent() {
-    for withdraw in [false, true] {
+    for withdraw in ["never", "reserving", "checking"] {
         let router = fork_routing(fork_chosen("head-account", "apikey:anthropic", None));
         let name = format!("trust-step-{withdraw}");
         let (root, _vault, executor, server) = fork_fixture(&name, router).await;
@@ -302,10 +303,13 @@ async fn a_step_reserved_before_a_withdrawal_is_closed_as_never_sent() {
         .unwrap();
         let changed = trust.clone();
         let journal = FileJournal::new(&root, "steps", move || {
-            if withdraw {
+            if withdraw == "reserving" {
                 turn(&changed, Some(withdrawn()));
             } else {
                 changed.expire_permission();
+            }
+            if withdraw == "checking" {
+                changed.withdraw_at_next_answer();
             }
         });
         let mut stream = provider
@@ -336,8 +340,8 @@ async fn a_step_reserved_before_a_withdrawal_is_closed_as_never_sent() {
             }
         }
         let sent = server.requests.lock().unwrap().len();
-        if withdraw {
-            assert_eq!(sent, 0);
+        if withdraw != "never" {
+            assert_eq!(sent, 0, "{withdraw}");
             assert_eq!(attempts, 0, "a request that was never sent is no attempt");
             assert_eq!(errors, [("catalog_withdrawn".into(), None, 0)]);
             assert_closed_as_never_sent(&journal.reopen());

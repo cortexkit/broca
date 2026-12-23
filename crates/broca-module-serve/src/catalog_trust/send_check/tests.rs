@@ -87,6 +87,36 @@ async fn a_newer_withdrawal_ends_a_permission_at_once() {
     assert_eq!(asked(&trust, Some(A)).await, blocked(None));
 }
 
+/// The list is withdrawn while a request is being checked: after the check has a yes for it and
+/// before the request can use that yes.
+#[tokio::test]
+async fn a_permission_that_ends_before_it_is_used_is_asked_for_again() {
+    let verified = record(CatalogTrustState::Verified, A, 0);
+    let overtaken = trust("request-overtaken-unused", verified.clone());
+    overtaken.withdraw_at_next_answer();
+    assert_eq!(asked(&overtaken, Some(A)).await, blocked(None));
+
+    let expired = trust("request-expired-unused", verified);
+    assert_eq!(asked(&expired, Some(A)).await, None);
+    expired.answer(Some(record(CatalogTrustState::Withdrawn, A, 1)));
+    expired.expire_next_answers(1);
+    assert_eq!(asked(&expired, Some(A)).await, blocked(None));
+}
+
+/// Every answer is a yes that expires unused, one second after it was asked for. The third one
+/// uses up the three seconds that all repetitions share.
+#[tokio::test(start_paused = true)]
+async fn permissions_that_keep_ending_unused_are_refused_after_three_seconds() {
+    let trust = trust(
+        "request-never-used",
+        record(CatalogTrustState::Verified, A, 0),
+    );
+    let answers = trust.expire_next_answers(10);
+    let unreadable = blocked(Some("trust_record_unreadable"));
+    assert_eq!(asked(&trust, Some(A)).await, unreadable);
+    assert_eq!(answers.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
 #[tokio::test]
 async fn a_request_before_the_settings_are_frozen_is_refused() {
     let trust = trust(
