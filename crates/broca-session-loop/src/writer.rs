@@ -404,9 +404,17 @@ pub trait Writer {
             .and_then(|entry| entry.state.facts.as_ref().map(|facts| facts.mid.clone())))
     }
 
-    /// For a session moved in by an import, the id and ordinal of the entry the move's first view
-    /// cuts through (`Session::moved_through`); `None` for any other session.
-    async fn moved_through(&self) -> Result<Option<(String, u64)>, SessionError>;
+    /// For a session moved in by an import, the entry no view may cut before
+    /// (`Session::moved_through`); `None` for any other session.
+    async fn moved_through(
+        &self,
+    ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError>;
+
+    /// Whether message `mid`, which the session doesn't hold, is one of the chat's messages before
+    /// the session's first. Those are in the chat's earlier parts (`Session::earlier`), which only
+    /// the session's owner can open. Also true when a part that may hold it can't be read now, so
+    /// that a message is never called unknown because of that.
+    async fn in_earlier_part(&self, mid: &str) -> Result<bool, SessionError>;
 
     /// The entries whose message ids `mids` lists, in ordinal order, each once; an id no entry
     /// has is left out. A session reads named entries close to each other in one pass.
@@ -880,8 +888,16 @@ impl<B: SessionBackend> Writer for Session<B> {
         Session::entry_by_mid(self, mid).await
     }
 
-    async fn moved_through(&self) -> Result<Option<(String, u64)>, SessionError> {
+    async fn moved_through(
+        &self,
+    ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError> {
         Session::moved_through(self).await
+    }
+
+    /// The store alone opens no other store's parts, so with any it answers that they may hold
+    /// the message.
+    async fn in_earlier_part(&self, _: &str) -> Result<bool, SessionError> {
+        Ok(!self.earlier().is_empty())
     }
 
     async fn entry_at(

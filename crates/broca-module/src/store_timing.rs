@@ -190,6 +190,7 @@ pub(crate) fn run_request_kind(request: &broca_session_loop::shared::Request) ->
         EntryByMid { .. } => "RunRequest::EntryByMid",
         EntryAt { .. } => "RunRequest::EntryAt",
         MovedThrough { .. } => "RunRequest::MovedThrough",
+        InEarlierPart { .. } => "RunRequest::InEarlierPart",
         EntriesByMid { .. } => "RunRequest::EntriesByMid",
         SealedDerived { .. } => "RunRequest::SealedDerived",
         KeepSealedDerived { .. } => "RunRequest::KeepSealedDerived",

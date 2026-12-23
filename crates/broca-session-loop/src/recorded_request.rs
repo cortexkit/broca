@@ -567,8 +567,14 @@ impl<W: Writer> Writer for Before<'_, W> {
         self.writer.entry_at(ordinal).await
     }
 
-    async fn moved_through(&self) -> Result<Option<(String, u64)>, SessionError> {
+    async fn moved_through(
+        &self,
+    ) -> Result<Option<broca_session_store::session::MovedThrough>, SessionError> {
         self.writer.moved_through().await
+    }
+
+    async fn in_earlier_part(&self, mid: &str) -> Result<bool, SessionError> {
+        self.writer.in_earlier_part(mid).await
     }
     async fn entries_by_mid(&self, mids: &[String]) -> Result<Vec<StoredEntry>, SessionError> {
         self.writer.entries_by_mid(mids).await

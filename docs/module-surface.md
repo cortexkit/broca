@@ -3130,6 +3130,16 @@ with the same view and checkpoint answers the same way as the original install. 
 first `session.send` must use the sealed provider, model, optional variant and compaction preset;
 otherwise `move_model_mismatch` reports `detail: {sealed, sent}` and writes no send.
 
+A session can continue a chat whose older messages stayed in sealed parts elsewhere. The last of
+those messages is the border. There the checkpoint counts the whole chat, and a view has to cut at
+the border or after it: one that cuts earlier, or not at all, is refused `cut_before_move` with
+`detail: {moved_through}`, the border's message id. A cut at the border keeps every message of the
+session. `session.apply_view` and a view answered to a running step refuse the same with their own
+`cut_before_move`. An id that neither the session nor its head knows is looked up in the earlier
+parts. If one of them can't be read, `session.install_view` and `session.apply_view` refuse
+`sealed_part_unreadable` with `detail: {through, reason}`, and a running step's view is refused
+`cut_before_move`, because a step never waits for an earlier part.
+
 OpenCode 1 source rows cover every session message, ordered by `time_created`, then id, even
 when a row projects nothing and has `entry: null`. The extract preserves both ordering columns.
 `finished_summary` is true when summary is true/numeric 1 and finish is `stop`, regardless of

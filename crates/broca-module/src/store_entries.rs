@@ -485,7 +485,7 @@ pub async fn apply_view(
             RawValue::from_string(answer).map_err(|error| internal(error.to_string()))
         }
         Ok(StoreOutcome::Refused(refusal)) => {
-            Err(Refusal::new(refusal.code, refusal.message, None))
+            Err(Refusal::new(refusal.code, refusal.message, refusal.detail))
         }
         Ok(other) => Err(internal(format!(
             "session.apply_view was answered {other:?}"

@@ -20,6 +20,8 @@ cipher_tests!(
     entries_by_mid_reads_named_entries_in_order,
     a_revert_in_the_open_log_keeps_the_messages_before_it,
     a_revert_into_sealed_history_cuts_the_directory_and_leaves_no_window,
+    a_revert_keeps_the_facts_of_messages_placed_together_with_the_target,
+    a_revert_names_only_the_views_it_carries,
     a_revert_refuses_open_work_and_wrong_targets,
     a_revert_that_fails_before_its_commit_undoes_itself,
     a_crash_at_any_point_of_a_revert_loads_to_before_or_after_it,
@@ -626,4 +628,144 @@ fn a_crash_at_any_point_of_a_revert_loads_to_before_or_after_it(cipher: Cipher) 
         });
     }
     assert!((1..20).contains(&committed), "{committed}");
+}
+
+/// A run whose three messages are placed together, all their facts after the last one. An undo at
+/// the second or third keeps the ones before it with their ids, in the open log and in sealed
+/// history, wherever their run stands in it.
+fn a_revert_keeps_the_facts_of_messages_placed_together_with_the_target(cipher: Cipher) {
+    block_on(async {
+        for (sealed, before, target) in [
+            (false, 0, 1),
+            (false, 1, 2),
+            (true, 0, 1),
+            (true, 1, 1),
+            (true, 1, 2),
+        ] {
+            let case = format!("sealed: {sealed}, after {before} runs, message {target}");
+            let backend = MemoryBackend::default();
+            let key = deployment(cipher);
+            let session = Session::create(&backend, addr(), triple(), &key, false);
+            let mut session = session.await.unwrap();
+            let (mut mids, _) = runs(&mut session, 0, before).await;
+            let first = 2 * before as u64 + 1;
+            let mut records = vec![start("many", "many")];
+            records.extend(["one", "two", "three"].map(|text| input("many", text)));
+            for at in 0..3 {
+                let mid = session.message_id(4 + at);
+                records.push(facts(first + at, mid.clone()));
+                mids.push(mid);
+            }
+            session.append(&records, true).await.unwrap();
+            let mid = session.message_id(1);
+            let said = [answer("many", "said"), facts(first + 3, mid), end("many")];
+            session.append(&said, true).await.unwrap();
+            let asked = [start("last", "last"), input("last", "last")];
+            let next = session.append(&asked, true).await.unwrap() + 1;
+            let mid = session.message_id(0);
+            session
+                .append(&[facts(first + 4, mid), end("last")], true)
+                .await
+                .unwrap();
+            if sealed {
+                session.seal(Some(next), 1_000).await.unwrap();
+            }
+
+            let kept = 2 * before + target;
+            let undone = mids[kept].clone();
+            let resent = resend("again", "again", "edited");
+            let reverted = session.revert(&undone, resent, None, 2_000).await;
+            let Ok(Reverted::Applied { ordinal, mid, .. }) = reverted else {
+                panic!("{case}: {reverted:?}");
+            };
+            assert_eq!(ordinal, kept as u64 + 1, "{case}");
+            mids.truncate(kept);
+            mids.push(mid);
+            let check = |entries: Vec<crate::session::StoredEntry>| {
+                let held = entries.iter().map(|entry| {
+                    let facts = entry.state.facts.as_ref();
+                    (entry.ordinal, facts.map(|facts| facts.mid.clone()))
+                });
+                let expected = (1..).zip(mids.iter().cloned().map(Some));
+                assert!(held.eq(expected), "{case}: {entries:?}");
+            };
+            check(session.entries(1, usize::MAX).await.unwrap());
+            for (at, mid) in mids.iter().enumerate() {
+                let found = session.find_message(mid).await.unwrap();
+                assert_eq!(found, Some(at as u64 + 1), "{case}: {mid}");
+            }
+            assert_eq!(session.find_message(&undone).await.unwrap(), None);
+            session.append(&[end("again")], true).await.unwrap();
+            assert!(session.collect(2_000 + GRACE_MS).await.unwrap() > 0);
+            session.close().await.unwrap();
+            let mut loaded = Session::load(&backend, addr(), &triple(), &key)
+                .await
+                .unwrap();
+            check(loaded.entries(1, usize::MAX).await.unwrap());
+            loaded.seal(None, 9_000).await.unwrap();
+            check(loaded.entries(1, usize::MAX).await.unwrap());
+        }
+    });
+}
+
+/// After an undo the session names exactly the views the caller carried, also once it is loaded
+/// again, and an undo carries nothing else.
+fn a_revert_names_only_the_views_it_carries(cipher: Cipher) {
+    use crate::record::{View, ViewApplied};
+    let view = |version: u64| {
+        Record::View(View {
+            version,
+            checksum: format!("sum-{version}"),
+            edits: serde_json::json!([]).into(),
+            built_through: None,
+            new_signed: None,
+            applied_by: None,
+        })
+    };
+    let applied = Record::ViewApplied(ViewApplied {
+        step_id: 1,
+        version: 1,
+        checksum: "sum-1".into(),
+        head_kept: None,
+    });
+    block_on(async {
+        for (views, accepted, is_applied) in [
+            (vec![view(1), applied.clone(), view(2)], Some(2), true),
+            (vec![view(1), applied.clone()], Some(1), true),
+            (vec![view(2)], Some(2), false),
+            (Vec::new(), None, false),
+        ] {
+            let backend = MemoryBackend::default();
+            let key = deployment(cipher);
+            let session = Session::create(&backend, addr(), triple(), &key, false);
+            let mut session = session.await.unwrap();
+            let (mids, _) = runs(&mut session, 0, 2).await;
+            let named = [view(1), applied.clone(), view(2)];
+            session.append(&named, true).await.unwrap();
+            let wrong = session
+                .revert_carrying(&mids[2], resend("r9", "s9", "x"), &[end("r1")], None, 1)
+                .await;
+            assert!(matches!(wrong, Err(SessionError::Fold(_))), "{wrong:?}");
+            let done = session
+                .revert_carrying(&mids[2], resend("r9", "s9", "x"), &views, None, 1)
+                .await;
+            assert!(matches!(done, Ok(Reverted::Applied { .. })), "{done:?}");
+            for loaded in [false, true] {
+                if loaded {
+                    session.close().await.unwrap();
+                    let again = Session::load(&backend, addr(), &triple(), &key).await;
+                    session = again.unwrap();
+                }
+                let operations = &session.operations;
+                let version = operations.view_accepted.as_ref().map(|view| view.version);
+                assert_eq!(version, accepted);
+                assert_eq!(operations.view_applied.is_some(), is_applied);
+                let log = session.open_log_records().await.unwrap();
+                let held = log.into_iter().map(|(_, record)| record);
+                let held = held
+                    .filter(|record| matches!(record, Record::View(_) | Record::ViewApplied(_)));
+                assert_eq!(held.collect::<Vec<_>>(), views);
+            }
+        }
+    });
 }

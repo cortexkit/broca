@@ -270,6 +270,8 @@ pub struct StoreActor<B: SessionBackend> {
     /// applied to it before the write is answered, and each run renders its media from it (see
     /// `store_media`).
     media: crate::store_media::SessionIndex,
+    /// Finds messages of the chat in the parts before this session (see `border`).
+    earlier_messages: Option<Arc<dyn crate::chat_border::EarlierMessages>>,
     /// Handles on the session's storage that only read, which a run reads its media objects
     /// through while the actor writes. Without them a run that renders media refuses.
     readers: Option<Arc<dyn Fn() -> B + Send + Sync>>,
@@ -650,6 +652,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             uploads: None,
             held: broca_session_loop::HeldInputMedia::default(),
             media,
+            earlier_messages: None,
             readers: None,
             media_build: None,
             media_waiting: None,
@@ -4827,6 +4830,7 @@ mod admission;
 mod apply_view;
 pub(crate) use apply_view::SealedSummaryCache;
 mod adopt;
+mod border;
 mod builders;
 mod cache_policy;
 mod collect;

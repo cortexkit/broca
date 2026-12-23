@@ -1874,6 +1874,7 @@ impl StoreRuntime {
         .with_class_placement(class, registry.backup_classes())
         .with_settled(Arc::clone(&self.settled))
         .with_sealed_view_summaries(Arc::clone(&self.sealed_view_summaries))
+        .with_earlier_messages(Arc::new(crate::chat_parts::ActorsParts(registry.clone())))
         // A send's attachments are uploaded beside the session, under the state root, whichever
         // storage keeps it.
         .with_uploads(broca_core::media_uploads::Uploads::at(&self.state_root));
