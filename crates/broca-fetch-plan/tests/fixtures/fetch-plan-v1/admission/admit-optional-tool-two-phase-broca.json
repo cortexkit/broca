@@ -14,7 +14,21 @@
       "provider": "aft",
       "phase": "text",
       "request": {
-        "params": {},
+        "params": {
+          "behavior": "autonomous",
+          "scope": "readwrite",
+          "tool_descs": "concise",
+          "host": "broca",
+          "remote_exec": {
+            "enabled": true,
+            "default_demand": "linux"
+          },
+          "siblings": [
+            "/Users/worker/projects/commons",
+            "/Users/worker/projects/claustrum"
+          ]
+        },
+        "preset": "worker",
         "system_text": {
           "preset": "worker",
           "params": {}
@@ -88,7 +102,11 @@
       "request_file": "catalog-requests/optional-tool-two-phase-broca-text.json",
       "answer": {
         "composition_digest": "ae5f5d0a9238f443ea4676e31000c9233381a4c07ee962bd941c3d51fe933fb4",
-        "tool_names": [],
+        "tool_names": [
+          "bash",
+          "edit",
+          "read"
+        ],
         "system_text": {
           "composition_digest": "ae5f5d0a9238f443ea4676e31000c9233381a4c07ee962bd941c3d51fe933fb4"
         }

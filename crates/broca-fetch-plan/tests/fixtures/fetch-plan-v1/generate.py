@@ -832,7 +832,8 @@ for case, name, admitted_name in [
                      "composition_digest": sha256_hex(jcs(admitted))}},
     }
 
-phase_two_request = {"params": {}, "system_text": {"preset": "worker", "params": {}},
+phase_two_request = {"params": AFT_WORKER_PARAMS, "preset": "worker",
+                     "system_text": {"preset": "worker", "params": {}},
                      "composition": admitted_compositions["optional-tool-two-phase"]}
 write_triple("catalog-requests", "optional-tool-two-phase-text", phase_two_request)
 outcomes["admit-optional-tool-two-phase"]["runner_declaration"] = {"hooks": True, "compaction": True}
@@ -840,13 +841,14 @@ outcomes["admit-optional-tool-two-phase"]["fetches"].append({
     "provider": "aft", "phase": "text", "request": phase_two_request,
     "request_file": "catalog-requests/optional-tool-two-phase-text.json",
     "answer": {"composition_digest": sha256_hex(jcs(phase_two_request["composition"])),
-               "tool_names": [], "system_text": {
+               "tool_names": ["bash", "edit", "read"], "system_text": {
                    "composition_digest": sha256_hex(jcs(phase_two_request["composition"])),
                 }},
 })
 
 phase_two_broca_request = {
-    "params": {},
+    "params": AFT_WORKER_PARAMS,
+    "preset": "worker",
     "system_text": {"preset": "worker", "params": {}},
     "composition": admitted_compositions["broca-worker-optional-tool-two-phase"],
 }
@@ -860,7 +862,7 @@ outcomes["admit-optional-tool-two-phase-broca"]["fetches"].append({
     "request_file": "catalog-requests/optional-tool-two-phase-broca-text.json",
     "answer": {
         "composition_digest": sha256_hex(jcs(phase_two_broca_request["composition"])),
-        "tool_names": [],
+        "tool_names": ["bash", "edit", "read"],
         "system_text": {
             "composition_digest": sha256_hex(jcs(phase_two_broca_request["composition"])),
         },

@@ -38,7 +38,7 @@ const PINNED_IDENTITIES: &[(&str, &str)] = &[
     ),
     (
         "catalog-requests/optional-tool-two-phase-broca-text",
-        "b8a86db83398bcd744fa3b96bc3cc33e210bbc6ccdc92d73c6ac52addca2c795",
+        "46aa883ce5a941f65d7af0c1c5e43f25d0954a15228c4814da0ab43a12db3af2",
     ),
     (
         "plans/broca-worker-optional-tool",
@@ -58,7 +58,7 @@ const PINNED_IDENTITIES: &[(&str, &str)] = &[
     ),
     (
         "catalog-requests/optional-tool-two-phase-text",
-        "2d56610d57bed3401dc053dfab6a3ee71d541b83b3c54a5efc4fa4ae3112930d",
+        "9360d00372aa253161b2b352a12dd1ea10ac120f017f0ee47407184ed75b3f8c",
     ),
     (
         "plans/broca-head",
@@ -553,14 +553,10 @@ impl Fetcher for Simulated {
         let Some(fetch) = self.fetches.get(provider) else {
             return Ok(self.answer(provider, request, &json!({})));
         };
-        if fetch["phase"] == "tools" && request.preset.is_none() {
-            return Ok(self.answer(provider, request, &json!({})));
-        }
-        if fetch["phase"] == "text" && request.preset.is_some() {
-            return Ok(self.answer(provider, request, &json!({})));
-        }
-        if fetch["phase"] == "planned" && json!(request.composition) != json!(self.plan.composition)
-        {
+        // A request for the text alone carries the composition left over without the absent
+        // provider.
+        let planned = json!(request.composition) == json!(self.plan.composition);
+        if (fetch["phase"] == "text") == planned {
             return Ok(self.answer(provider, request, &json!({})));
         }
         if let Some(file) = fetch["request_file"].as_str() {
@@ -927,7 +923,9 @@ async fn optional_tool_text_is_recomposed() {
             .filter(|(p, _)| p == &item.provider)
             .collect();
         assert_eq!(sent.len(), 2, "{}", item.provider);
-        let expected = json!({"params":{}, "system_text":{"preset":item.preset,"params":item.params},"composition":composition});
+        let tools = plan.tool_items.iter().find(|t| t.provider == item.provider);
+        let tools = tools.unwrap();
+        let expected = json!({"params":tools.params, "preset":tools.preset, "system_text":{"preset":item.preset,"params":item.params},"composition":composition});
         assert_eq!(sent[1].1, expected);
         assert_eq!(
             serde_jcs::to_vec(&sent[1].1["composition"]).unwrap(),

@@ -156,10 +156,10 @@ mod tests {
             {
                 return Ok(self.0.clone());
             }
-            Ok(
-                json!({"generation":"1","catalog_digest":"catalog","composition_digest":digest,"tools":[],
-                "system_text":{"text":"recomposed","item_digest":cortexkit_role_tool_provider::catalog::system_text_digest("recomposed"),"preflight_digest":"preflight","composition_digest":digest,"tool_names":[]}}),
-            )
+            let mut answer = self.0.clone();
+            answer["composition_digest"] = json!(digest);
+            answer["system_text"] = json!({"text":"recomposed","item_digest":cortexkit_role_tool_provider::catalog::system_text_digest("recomposed"),"preflight_digest":"preflight","composition_digest":digest});
+            Ok(answer)
         }
         async fn declare(&self, _: &str, _: &DeclareRequest) -> Result<Value, FetchError> {
             unreachable!()

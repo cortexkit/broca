@@ -1,5 +1,19 @@
 {
-  "params": {},
+  "params": {
+    "behavior": "autonomous",
+    "scope": "readwrite",
+    "tool_descs": "concise",
+    "host": "broca",
+    "remote_exec": {
+      "enabled": true,
+      "default_demand": "linux"
+    },
+    "siblings": [
+      "/Users/worker/projects/commons",
+      "/Users/worker/projects/claustrum"
+    ]
+  },
+  "preset": "worker",
   "system_text": {
     "preset": "worker",
     "params": {}
