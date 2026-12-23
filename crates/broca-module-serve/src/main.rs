@@ -68,11 +68,11 @@ fn run_runtime<F: std::future::Future>(work: F) -> std::io::Result<F::Output> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder
         .on_thread_start(broca_owner_only::thread::protect_current_thread_or_exit)
+        // A model step is one deep chain of futures, and an overflow ends the whole process. Tokio's
+        // default is 2 MiB. Only the pages a thread touches take memory. Tests get the same size
+        // from `.cargo/config.toml`.
+        .thread_stack_size(8 * 1024 * 1024)
         .enable_all();
-    // The heap profiler walks the stack inside the allocator, on top of whatever a worker was
-    // doing, and a debug build's workers overflowed their 2 MiB under it; give them room.
-    #[cfg(feature = "heap-profile")]
-    builder.thread_stack_size(8 * 1024 * 1024);
     let runtime = builder.build()?;
     let result = runtime.block_on(work);
     // The main future explicitly joins durability work before returning. Startup export
