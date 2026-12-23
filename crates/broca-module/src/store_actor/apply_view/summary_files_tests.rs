@@ -24,7 +24,7 @@ fn overlay(through: u64) -> EnrollmentOverlay {
             notice: None,
         })
         .collect();
-    EnrollmentOverlay::new(Arc::new(EnrolledEntries { entries })).unwrap()
+    EnrollmentOverlay::new(Arc::new(EnrolledEntries { entries }), 1).unwrap()
 }
 
 /// The history of a session that enrolled.
