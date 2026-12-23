@@ -2,7 +2,7 @@
 //! losing a grant asks again, while losing a held request would lose the caller's work.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
 
@@ -107,6 +107,9 @@ pub struct HoldRequest {
     pub request: String,
     pub args_digest: String,
     pub frozen_row: String,
+    /// The trust id of the catalog `frozen_row` was taken from, or `None` when that catalog has
+    /// none or its id is not known. A replayed call keeps the id it was first held with.
+    pub trust_id: Option<String>,
     pub dedup_key: String,
     pub admitted_at_ms: i64,
 }
@@ -195,6 +198,8 @@ pub struct LateDelivery {
 
 pub struct GrantsStore {
     conn: Mutex<Connection>,
+    /// The state root's feature floor, raised before a trust id is first stored.
+    feature_floor: Option<PathBuf>,
     terminal_listeners: Mutex<Vec<Weak<HeldCallTerminal>>>,
 }
 
@@ -234,8 +239,16 @@ impl GrantsStore {
         Self::initialize_schema(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            feature_floor: None,
             terminal_listeners: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Name the feature floor of the state root that holds this store. Without one, holding a
+    /// call that carries a trust id is refused.
+    pub fn with_feature_floor(mut self, path: impl Into<PathBuf>) -> Self {
+        self.feature_floor = Some(path.into());
+        self
     }
 
     fn initialize_schema(conn: &mut Connection) -> Result<()> {
@@ -371,6 +384,10 @@ impl GrantsStore {
                     },
                 );
             }
+            if request.trust_id.is_some() {
+                crate::trust_floor::raise_for_trust_id(self.feature_floor.as_deref())
+                    .map_err(GrantsError)?;
+            }
             if let Some(card) = card {
                 tx.execute(
                     "INSERT INTO cards VALUES (?1,?2) ON CONFLICT(dedup_key) DO NOTHING",
@@ -408,7 +425,7 @@ impl GrantsStore {
                 request: Some(request.request),
                 args_digest: request.args_digest,
                 frozen_row: request.frozen_row,
-                trust_id: None,
+                trust_id: request.trust_id,
                 dedup_key: request.dedup_key,
                 state: HeldState::Filing,
                 admitted_at_ms: request.admitted_at_ms,
@@ -1223,40 +1240,93 @@ mod bootstrap_tests {
 mod trust_id_tests {
     use super::*;
 
-    /// The id a later broca writes beside a held call's prices is read, and survives every
-    /// rewrite of the row until the call settles. A row without one keeps its bytes.
-    #[test]
-    fn a_held_call_reads_with_and_without_a_trust_id() {
-        const TRUST_ID: &str = "b5c5d3e41310b47d2bf2e7e3663c8c4f";
-        let store = GrantsStore::open_in_memory().unwrap();
-        let scope = ScopeIdentity {
+    const TRUST_ID: &str = "b5c5d3e41310b47d2bf2e7e3663c8c4f";
+
+    fn scope() -> ScopeIdentity {
+        ScopeIdentity {
             owner: "direct".into(),
             scope_ref: "run".into(),
             scope_epoch: 1,
-        };
-        for batch_id in ["old", "marked"] {
-            store
-                .hold(HoldRequest {
-                    batch_id: batch_id.into(),
-                    project_id: None,
-                    scope: scope.clone(),
-                    batch_scope: crate::system_one::BatchScope::Flow {
-                        flow_id: "flow".into(),
-                    },
-                    principal: "reserved:caller".into(),
-                    call_key: batch_id.into(),
-                    agent_id: "agent".into(),
-                    provider: "provider".into(),
-                    model: "provider/model".into(),
-                    request: "{}".into(),
-                    args_digest: "digest".into(),
-                    frozen_row: "42".into(),
-                    dedup_key: "card".into(),
-                    admitted_at_ms: 1000,
-                })
-                .unwrap();
         }
-        let body = |batch_id: &str| -> serde_json::Value {
+    }
+
+    fn request(batch_id: &str, trust_id: Option<&str>) -> HoldRequest {
+        HoldRequest {
+            batch_id: batch_id.into(),
+            project_id: None,
+            scope: scope(),
+            batch_scope: crate::system_one::BatchScope::Flow {
+                flow_id: "flow".into(),
+            },
+            principal: "reserved:caller".into(),
+            call_key: batch_id.into(),
+            agent_id: "agent".into(),
+            provider: "provider".into(),
+            model: "provider/model".into(),
+            request: "{}".into(),
+            args_digest: "digest".into(),
+            frozen_row: "42".into(),
+            trust_id: trust_id.map(str::to_owned),
+            dedup_key: "card".into(),
+            admitted_at_ms: 1000,
+        }
+    }
+
+    fn folder(name: &str) -> std::path::PathBuf {
+        let folder =
+            broca_test_support::scratch_root().join(format!("{name}-{}", std::process::id()));
+        broca_owner_only::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    /// The id a call is held with stays beside its prices through every rewrite of the row and a
+    /// repeat of the call under another id. A row without one keeps its bytes.
+    #[test]
+    fn a_held_call_keeps_the_trust_id_of_its_first_admission() {
+        let folder = folder("grants-trust-id");
+        let floor = folder.join(broca_records::FEATURE_FLOOR_FILENAME);
+        let open = || {
+            GrantsStore::open(folder.join("grants.db"))
+                .unwrap()
+                .with_feature_floor(&floor)
+        };
+        let store = open();
+        for (batch_id, trust_id) in [("old", None), ("marked", Some(TRUST_ID))] {
+            let HoldAdmission::Inserted(call) = store.hold(request(batch_id, trust_id)).unwrap()
+            else {
+                panic!("the call was held before");
+            };
+            assert_eq!(call.trust_id.as_deref(), trust_id);
+            let floor = broca_records::read_floor(&floor).unwrap();
+            assert_eq!(floor.contains("record-fields/v16"), trust_id.is_some());
+        }
+
+        // Filing the consent card rewrites both rows.
+        store
+            .put_card(&Card {
+                project_id: None,
+                dedup_key: "card".into(),
+                scope: scope(),
+                agent_id: "agent".into(),
+                provider: "provider".into(),
+                content: "{}".into(),
+                card_id: Some("filed".into()),
+                state: CardState::Pending,
+            })
+            .unwrap();
+        drop(store);
+        let store = open();
+        for (batch_id, trust_id) in [("old", None), ("marked", Some(TRUST_ID))] {
+            let HoldAdmission::Replay(replayed) =
+                store.hold(request(batch_id, Some("another-list"))).unwrap()
+            else {
+                panic!("the repeat was not a replay");
+            };
+            assert_eq!(replayed.trust_id.as_deref(), trust_id);
+            let call = store.lookup(batch_id, 1001).unwrap().unwrap();
+            assert_eq!(call.state, HeldState::Held);
+            assert_eq!(call.frozen_row, "42");
+            assert_eq!(call.trust_id.as_deref(), trust_id);
             let body: String = store
                 .conn
                 .lock()
@@ -1267,41 +1337,26 @@ mod trust_id_tests {
                     |row| row.get(0),
                 )
                 .unwrap();
-            serde_json::from_str(&body).unwrap()
-        };
-        let mut marked = body("marked");
-        assert!(marked.get("trust_id").is_none());
-        marked["trust_id"] = TRUST_ID.into();
-        store
-            .conn
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE held_calls SET body=?1 WHERE batch_id='marked'",
-                [marked.to_string()],
-            )
-            .unwrap();
-
-        // Filing the consent card rewrites both rows.
-        store
-            .put_card(&Card {
-                project_id: None,
-                dedup_key: "card".into(),
-                scope,
-                agent_id: "agent".into(),
-                provider: "provider".into(),
-                content: "{}".into(),
-                card_id: Some("filed".into()),
-                state: CardState::Pending,
-            })
-            .unwrap();
-        for (batch_id, trust_id) in [("old", None), ("marked", Some(TRUST_ID))] {
-            let call = store.lookup(batch_id, 1001).unwrap().unwrap();
-            assert_eq!(call.state, HeldState::Held);
-            assert_eq!(call.frozen_row, "42");
-            assert_eq!(call.trust_id.as_deref(), trust_id);
+            assert_eq!(body.contains("trust_id"), trust_id.is_some());
         }
-        assert!(body("old").get("trust_id").is_none());
+    }
+
+    #[test]
+    fn a_call_with_a_trust_id_is_not_held_when_the_feature_floor_cannot_be_raised() {
+        let folder = folder("grants-trust-id-floor");
+        let floor = folder.join(broca_records::FEATURE_FLOOR_FILENAME);
+        // A directory where the floor file belongs can't be read or replaced as a floor.
+        std::fs::create_dir(&floor).unwrap();
+        let open = || GrantsStore::open(folder.join("grants.db")).unwrap();
+        for store in [open().with_feature_floor(&floor), open()] {
+            let error = store.hold(request("marked", Some(TRUST_ID))).unwrap_err();
+            assert!(error.0.contains("feature floor"), "{error}");
+            assert_eq!(store.lookup("marked", 1000).unwrap(), None);
+        }
+        assert!(matches!(
+            open().hold(request("old", None)).unwrap(),
+            HoldAdmission::Inserted(_)
+        ));
     }
 }
 

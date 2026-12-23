@@ -20,6 +20,7 @@ fn extractor_and_classifier_batches_with_one_id_are_isolated_through_retention()
                 identity: role,
                 body_digest: role,
                 frozen_row: "null",
+                trust_id: None,
                 scope: &scope,
                 ceiling_nanos: None,
                 owner,

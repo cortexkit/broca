@@ -11,6 +11,15 @@ pub struct RoutingRecord {
     pub pending: bool,
 }
 
+/// What a routed batch freezes with its choice: the model, its prices, and the trust id of the
+/// catalog the prices were taken from (`None` when that catalog has none or its id is not known).
+#[derive(Clone, Copy, Debug)]
+pub struct FrozenChoice<'a> {
+    pub model: &'a str,
+    pub frozen_row: &'a str,
+    pub trust_id: Option<&'a str>,
+}
+
 impl SystemOneStore {
     /// The idle batches of `role` whose routing outcome is still owed. Read by the classifier's
     /// recovery tests; recovery itself must claim each batch before changing its outbox.
@@ -57,24 +66,26 @@ impl SystemOneStore {
 
     /// Freeze a choice before dispatch. Replacing it is legal only while no item has been
     /// answered; progress on the same choice does not change the model or frozen prices.
-    /// The new prices carry no trust id: the id of the prices they replace is not theirs.
+    /// The new prices replace the stored trust id with their own, or with none.
     pub fn freeze_routing(
         &self,
         role: &str,
         batch_id: &str,
         owner: &str,
-        model: &str,
-        frozen_row: &str,
+        frozen: FrozenChoice<'_>,
         routing: &RoutingRecord,
     ) -> Result<bool> {
+        if frozen.trust_id.is_some() {
+            self.raise_trust_id_floor()?;
+        }
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "UPDATE batch SET model=?4, frozen_row=?5, trust_id=NULL, routing_choice=?6,
+            "UPDATE batch SET model=?4, frozen_row=?5, trust_id=?9, routing_choice=?6,
                               routing_runs=?7, routing_pending=?8
              WHERE role=?1 AND batch_id=?2 AND owner=?3 AND state='running'
                AND NOT EXISTS (SELECT 1 FROM item_outcome WHERE role=?1 AND batch_id=?2 AND kind='answered')",
-            rusqlite::params![role, batch_id, owner, model, frozen_row, routing.choice, routing.runs, routing.pending],
+            rusqlite::params![role, batch_id, owner, frozen.model, frozen.frozen_row, routing.choice, routing.runs, routing.pending, frozen.trust_id],
         )?;
         if changed != 0 {
             // A pre-answer reselection restarts the whole batch, including transient errors.
@@ -171,6 +182,7 @@ mod tests {
             identity: "private input",
             body_digest: "digest",
             frozen_row: "{}",
+            trust_id: None,
             scope: &scope,
             ceiling_nanos: None,
             owner: "same-process",
@@ -224,6 +236,7 @@ mod tests {
             identity: "private input",
             body_digest: "digest",
             frozen_row: "{}",
+            trust_id: None,
             scope: &scope,
             ceiling_nanos: None,
             owner: "same-process",
@@ -261,6 +274,7 @@ mod tests {
             identity: "input",
             body_digest: "digest",
             frozen_row: "{}",
+            trust_id: None,
             scope: &scope,
             ceiling_nanos: None,
             owner: "same-process",
@@ -312,6 +326,7 @@ mod tests {
             identity: "private input",
             body_digest: "digest",
             frozen_row: "{}",
+            trust_id: None,
             scope: &scope,
             ceiling_nanos: None,
             owner: "owner",
@@ -430,6 +445,7 @@ mod tests {
             identity: "identity",
             body_digest: "digest",
             frozen_row: "{}",
+            trust_id: None,
             scope: &scope,
             ceiling_nanos: None,
             owner: "owner",
@@ -459,8 +475,11 @@ mod tests {
                 claim.role,
                 claim.batch_id,
                 claim.owner,
-                "typesafe/jev-1.13.0",
-                "{}",
+                FrozenChoice {
+                    model: "typesafe/jev-1.13.0",
+                    frozen_row: "{}",
+                    trust_id: None,
+                },
                 &choice
             )
             .unwrap());
@@ -501,8 +520,11 @@ mod tests {
                 claim.role,
                 claim.batch_id,
                 claim.owner,
-                "another/model",
-                "{}",
+                FrozenChoice {
+                    model: "another/model",
+                    frozen_row: "{}",
+                    trust_id: None,
+                },
                 &choice
             )
             .unwrap());

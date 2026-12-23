@@ -562,6 +562,9 @@ impl Complete {
             identity: &call.identity,
             body_digest: &call.digest,
             frozen_row: &frozen_row,
+            // The model and its prices come from routing's answer, which names no model list, so
+            // any id here would be a guess. The call's run stores the id of its own settings.
+            trust_id: None,
             scope: &call.scope,
             ceiling_nanos: Some(call.ceiling_nanos),
             owner: &self.owner,

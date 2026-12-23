@@ -66,6 +66,7 @@ fn hold(key: &str, dedup: &str, model: &str, at: i64) -> HoldRequest {
         request: args(model).to_string(),
         args_digest: "digest".into(),
         frozen_row: "{}".into(),
+        trust_id: None,
         dedup_key: dedup.into(),
         admitted_at_ms: at,
     }

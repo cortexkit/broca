@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use broca_store::system_one::{
-    BatchClaim, BatchScope, Claimed, Outcome, RoutingRecord, StoredBatch, StoredOutcome,
+    BatchClaim, BatchScope, Claimed, FrozenChoice, Outcome, RoutingRecord, StoredBatch,
+    StoredOutcome,
 };
 use cortexkit_model_batch::{
     estimate::{cost_nanos, nanos_to_usd, usd_to_nanos, Estimate, Rounding},
@@ -189,6 +190,10 @@ pub(crate) struct Choice {
     select: SelectAnswer,
     pub(crate) model: String,
     frozen: FrozenRow,
+    /// The trust id of the model list `frozen` was taken from. `None` when that list has none, or
+    /// when the stored choice names none, so it is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trust_id: Option<String>,
     pub(super) entry: Option<cortexkit_role_classifier::describe::ModelEntry>,
     describe: RoleDescribe,
     account: Option<AccountForAnswer>,
@@ -318,6 +323,20 @@ impl Journal {
             || pending_reselection(self)
             || self.runs.iter().any(|run| !run.finished)
             || self.outbox.iter().any(|rpc| !rpc.closed)
+    }
+
+    /// Whether any choice kept in the journal names the trust id of its model list.
+    fn names_trust_id(&self) -> bool {
+        self.selected
+            .iter()
+            .chain(self.pending_admission.iter().map(|pending| &pending.choice))
+            .chain(
+                self.reselection
+                    .iter()
+                    .filter_map(|selection| selection.choice.as_ref()),
+            )
+            .chain(self.runs.iter().map(|run| &run.choice))
+            .any(|choice| choice.trust_id.is_some())
     }
 
     fn observe(&mut self, mut params: Value) {
@@ -549,7 +568,10 @@ async fn select(
     } else {
         None
     };
-    let row = service.catalog.row(&model);
+    let (row, trust_id) = service
+        .catalog
+        .listed(&model)
+        .map_or((None, None), |listed| (Some(listed.row), listed.trust_id));
     if refusal.is_none() {
         if let Err(error) = cortexkit_role_classifier::request::check_catalog_row(
             &model,
@@ -574,6 +596,7 @@ async fn select(
         select: answer,
         model,
         frozen,
+        trust_id,
         entry,
         describe,
         account: None,
@@ -828,7 +851,11 @@ async fn save(service: &Arc<SystemOne>, batch_id: &str, journal: &Journal) -> Re
         serde_json::to_string(journal).expect("journal encodes"),
         journal.pending(),
     );
+    let names_trust_id = journal.names_trust_id();
     if !classify::blocking(move || {
+        if names_trust_id {
+            store.raise_trust_id_floor()?;
+        }
         store.save_routing_runs(&role, &batch_id, &owner, &json, pending)
     })
     .await?
@@ -848,12 +875,13 @@ async fn freeze(
     choice: &Choice,
     journal: &Journal,
 ) -> Result<(), Error> {
-    let (store, role, owner, batch_id, model) = (
+    let (store, role, owner, batch_id, model, trust_id) = (
         service.store.clone(),
         service.role.clone(),
         service.owner.clone(),
         batch_id.to_owned(),
         choice.model.clone(),
+        choice.trust_id.clone(),
     );
     let frozen = serde_json::to_string(&choice.frozen).expect("price encodes");
     let record = RoutingRecord {
@@ -861,8 +889,19 @@ async fn freeze(
         runs: serde_json::to_string(journal).expect("journal encodes"),
         pending: journal.pending(),
     };
+    // The journal can name an id the choice doesn't: that of a replacement selected under a newer
+    // list than the choice this row keeps.
+    let names_trust_id = journal.names_trust_id();
     if !classify::blocking(move || {
-        store.freeze_routing(&role, &batch_id, &owner, &model, &frozen, &record)
+        if names_trust_id {
+            store.raise_trust_id_floor()?;
+        }
+        let frozen = FrozenChoice {
+            model: &model,
+            frozen_row: &frozen,
+            trust_id: trust_id.as_deref(),
+        };
+        store.freeze_routing(&role, &batch_id, &owner, frozen, &record)
     })
     .await?
     {
@@ -1668,7 +1707,9 @@ async fn run_on(
                     model: &model,
                     identity: &stored_identity,
                     body_digest: &stored_digest,
+                    // No model is chosen yet; the choice brings its prices and their id.
                     frozen_row: "{}",
+                    trust_id: None,
                     scope: &scope,
                     ceiling_nanos: ceiling,
                     owner: &owner,

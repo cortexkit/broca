@@ -128,11 +128,30 @@ impl Default for Config {
     }
 }
 
+/// A catalog row, with the trust id of the model list it was read from.
+#[derive(Clone, Debug)]
+pub struct ListedRow {
+    pub row: ModelBatchRow,
+    /// `None` when that list has no id, or it is not known.
+    pub trust_id: Option<String>,
+}
+
 /// What the module reads from its catalog. The live implementation is
 /// [`LiveCatalog`]; tests supply rows directly.
 pub trait BatchCatalog: Send + Sync {
     /// The row for a catalog id, `None` when the catalog lists none.
     fn row(&self, catalog_id: &str) -> Option<ModelBatchRow>;
+
+    /// [`Self::row`] with its list's trust id, for a call that stores the row's prices. A catalog
+    /// whose list can be replaced must read both from one copy of the list: a row stored with
+    /// another list's id would pass as current after its own list was replaced. This default is
+    /// for a catalog that has no id.
+    fn listed(&self, catalog_id: &str) -> Option<ListedRow> {
+        Some(ListedRow {
+            row: self.row(catalog_id)?,
+            trust_id: None,
+        })
+    }
 }
 
 /// broca's live catalog: the process-global snapshot, read without IO.
@@ -140,7 +159,15 @@ pub struct LiveCatalog;
 
 impl BatchCatalog for LiveCatalog {
     fn row(&self, catalog_id: &str) -> Option<ModelBatchRow> {
-        broca_catalog::catalog().ok()?.model_batch_row(catalog_id)
+        self.listed(catalog_id).map(|listed| listed.row)
+    }
+
+    fn listed(&self, catalog_id: &str) -> Option<ListedRow> {
+        let list = broca_catalog::catalog().ok()?;
+        Some(ListedRow {
+            row: list.model_batch_row(catalog_id)?,
+            trust_id: list.trust_id().map(str::to_owned),
+        })
     }
 }
 
@@ -403,9 +430,12 @@ pub struct SystemOne {
 
 /// Pricing accepted before private-content admission. Keeping this snapshot with a delayed
 /// call prevents a catalog refresh from changing what was already admitted.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone)]
 pub(crate) struct ToolAdmission {
     pub(crate) frozen_row: String,
+    /// The trust id of the model list `frozen_row` was taken from, when it is known. It stays
+    /// with the prices: a stored or held row passes on its own id, never the current list's.
+    pub(crate) trust_id: Option<String>,
 }
 
 /// Process-lifetime observations only. No batch ids, questions, states or answers enter health.

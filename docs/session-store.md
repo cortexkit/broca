@@ -91,8 +91,10 @@ render config) and a `Retraction` whose `ended` says why and when its send ended
 longer trusted, and one that skipped `ended` would report the send as retracted. Before publishing
 either, the store raises the name in the state root and the authenticated session head. New runs
 freeze the id of the list their settings were read from; a run whose list has none raises nothing.
-This build does not write `ended`. It also saves the trust id with the model catalog
-(`catalog/fusiform-lkg.json`), and raises the name in the state root before the first such copy.
+This build does not write `ended`. It also keeps the trust id with the model catalog
+(`catalog/fusiform-lkg.json`), with the prices of a System One batch (`system-one.db`) and with a
+call held for consent (`grants.db`), and raises the name in the state root before the first such
+write. If it can't raise the name, that write is refused.
 `record-fields/v15` is reserved. The operational fold keeps the run of the latest undelivered send
 in the ordinary optional field `undelivered`, so `session.head` and `session.read` still name that
 run after a seal.

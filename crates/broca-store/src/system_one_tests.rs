@@ -94,6 +94,7 @@ fn claim<'a>(
         identity: digest,
         body_digest: digest,
         frozen_row: "{}",
+        trust_id: None,
         scope: test_scope(),
         ceiling_nanos: ceiling,
         owner,
@@ -137,80 +138,137 @@ fn a_resend_serves_the_stored_outcomes_byte_for_byte() {
 
 const TRUST_ID: &str = "b5c5d3e41310b47d2bf2e7e3663c8c4f";
 
-/// Stores the trust id a later broca writes with the frozen row.
-fn set_trust_id(store: &SystemOneStore, batch_id: &str) {
-    let changed = store
-        .lock()
-        .execute(
-            "UPDATE batch SET trust_id=?1 WHERE batch_id=?2",
-            [TRUST_ID, batch_id],
-        )
-        .unwrap();
-    assert_eq!(changed, 1);
+const OTHER_TRUST_ID: &str = "0123456789abcdef0123456789abcdef";
+
+fn floor_beside(path: &Path) -> PathBuf {
+    path.with_file_name(broca_records::FEATURE_FLOOR_FILENAME)
 }
 
+fn open_with_floor(path: &Path) -> SystemOneStore {
+    SystemOneStore::open(path)
+        .unwrap()
+        .with_feature_floor(floor_beside(path))
+}
+
+fn stored_id(store: &SystemOneStore, batch_id: &str) -> Option<String> {
+    store.lookup(ROLE, batch_id).unwrap().unwrap().trust_id
+}
+
+/// A row keeps the id its prices were read under, or none, whatever id a later call sends.
 #[test]
-fn a_stored_row_reads_with_and_without_a_trust_id() {
-    let path = scratch("trust-id");
-    let store = SystemOneStore::open(&path).unwrap();
-    for batch_id in ["old", "marked"] {
-        store.claim(&claim(batch_id, "d1", None, "p1", 1)).unwrap();
-        store.release(ROLE, batch_id, "p1").unwrap();
-    }
-    set_trust_id(&store, "marked");
-    drop(store);
-    let store = SystemOneStore::open(&path).unwrap();
-    for (batch_id, trust_id) in [("old", None), ("marked", Some(TRUST_ID))] {
-        let stored = store.lookup(ROLE, batch_id).unwrap().unwrap();
-        assert_eq!(stored.trust_id.as_deref(), trust_id);
-        assert_eq!(stored.frozen_row, "{}");
-        // Resuming keeps the recorded prices, so it keeps their id too.
-        let record = resumed(store.claim(&claim(batch_id, "d1", None, "p2", 2)).unwrap());
-        assert_eq!(record.trust_id.as_deref(), trust_id);
-        assert_eq!(record.frozen_row, "{}");
-        let stored = store.lookup(ROLE, batch_id).unwrap().unwrap();
-        assert_eq!(stored.trust_id.as_deref(), trust_id);
+fn a_stored_row_keeps_the_trust_id_of_its_first_admission() {
+    for (routed, recorded) in [
+        (false, None),
+        (false, Some(TRUST_ID)),
+        (true, None),
+        (true, Some(TRUST_ID)),
+    ] {
+        let path = scratch("trust-id");
+        let send = |store: &SystemOneStore, trust_id, frozen_row, owner, now| {
+            let claim = BatchClaim {
+                trust_id,
+                frozen_row,
+                ..claim("b", "d1", None, owner, now)
+            };
+            if routed {
+                store.claim_routed(&claim, now).unwrap()
+            } else {
+                store.claim(&claim).unwrap()
+            }
+        };
+        let store = open_with_floor(&path);
+        assert_eq!(send(&store, recorded, "{}", "p1", 1), Claimed::Fresh);
+        assert_eq!(stored_id(&store, "b").as_deref(), recorded);
+        let floor = broca_records::read_floor(&floor_beside(&path)).unwrap();
+        assert_eq!(floor.contains("record-fields/v16"), recorded.is_some());
+        store.release(ROLE, "b", "p1").unwrap();
+        drop(store);
+
+        let store = open_with_floor(&path);
+        assert_eq!(stored_id(&store, "b").as_deref(), recorded);
+        for (sent, owner) in [(Some(OTHER_TRUST_ID), "p2"), (None, "p3")] {
+            let record = resumed(send(&store, sent, r#"{"input_rate_nanos":42}"#, owner, 2));
+            assert_eq!(record.trust_id.as_deref(), recorded);
+            assert_eq!(record.frozen_row, "{}");
+            store.release(ROLE, "b", owner).unwrap();
+            assert_eq!(stored_id(&store, "b").as_deref(), recorded);
+        }
     }
 }
 
-/// A later broca can leave a routed batch with an id. This one replaces the prices without
-/// knowing the new ones' id.
-#[test]
-fn replaced_prices_never_keep_the_old_trust_id() {
-    let path = scratch("trust-id-replaced");
-    let store = SystemOneStore::open(&path).unwrap();
-    store
-        .claim_routed(&claim("b", "d1", None, "p1", 1), 1)
-        .unwrap();
-    set_trust_id(&store, "b");
-    store.release(ROLE, "b", "p1").unwrap();
-    drop(store);
-
-    let store = SystemOneStore::open(&path).unwrap();
-    let record = resumed(
-        store
-            .claim_routed(&claim("b", "d1", None, "p2", 2), 2)
-            .unwrap(),
-    );
-    assert_eq!(record.trust_id.as_deref(), Some(TRUST_ID));
+fn freeze(
+    store: &SystemOneStore,
+    owner: &str,
+    frozen_row: &str,
+    trust_id: Option<&str>,
+) -> Result<bool> {
     let routing = RoutingRecord {
         choice: "{}".into(),
         runs: "{}".into(),
         pending: false,
     };
-    let prices = r#"{"input_rate_nanos":42}"#;
-    assert!(store
-        .freeze_routing(ROLE, "b", "p2", "typesafe/jev-1.13.0", prices, &routing)
-        .unwrap());
-    let stored = store.lookup(ROLE, "b").unwrap().unwrap();
-    assert_eq!(stored.frozen_row, prices);
-    assert_eq!(stored.trust_id, None);
+    let frozen = FrozenChoice {
+        model: "typesafe/jev-1.13.0",
+        frozen_row,
+        trust_id,
+    };
+    store.freeze_routing(ROLE, "b", owner, frozen, &routing)
+}
 
-    set_trust_id(&store, "b");
-    store.expire_routed(ROLE, "b", "p2", None).unwrap();
+#[test]
+fn replaced_prices_never_keep_the_old_trust_id() {
+    let path = scratch("trust-id-replaced");
+    let store = open_with_floor(&path);
+    store
+        .claim_routed(&claim("b", "d1", None, "p1", 1), 1)
+        .unwrap();
+    for (frozen_row, trust_id) in [
+        (r#"{"input_rate_nanos":1}"#, Some(TRUST_ID)),
+        (r#"{"input_rate_nanos":2}"#, Some(OTHER_TRUST_ID)),
+        (r#"{"input_rate_nanos":3}"#, None),
+        (r#"{"input_rate_nanos":4}"#, Some(TRUST_ID)),
+    ] {
+        assert!(freeze(&store, "p1", frozen_row, trust_id).unwrap());
+        let stored = store.lookup(ROLE, "b").unwrap().unwrap();
+        assert_eq!(stored.frozen_row, frozen_row);
+        assert_eq!(stored.trust_id.as_deref(), trust_id);
+    }
+    store.expire_routed(ROLE, "b", "p1", None).unwrap();
     let stored = store.lookup(ROLE, "b").unwrap().unwrap();
     assert_eq!(stored.frozen_row, "{}");
     assert_eq!(stored.trust_id, None);
+}
+
+/// A row may hold an id only once the state root's floor names the format, so a floor that can't
+/// be raised, or that nobody configured, leaves the store as it was.
+#[test]
+fn a_trust_id_is_not_stored_when_the_feature_floor_cannot_be_raised() {
+    let path = scratch("trust-id-floor");
+    // A directory where the floor file belongs can't be read or replaced as a floor.
+    std::fs::create_dir(floor_beside(&path)).unwrap();
+    for store in [open_with_floor(&path), SystemOneStore::open(&path).unwrap()] {
+        let marked = BatchClaim {
+            trust_id: Some(TRUST_ID),
+            ..claim("b", "d1", None, "p1", 1)
+        };
+        for refused in [store.claim(&marked), store.claim_routed(&marked, 1)] {
+            let error = refused.unwrap_err();
+            assert!(error.0.contains("feature floor"), "{error}");
+            assert_eq!(store.lookup(ROLE, "b").unwrap(), None);
+        }
+
+        let unmarked = claim("b", "d1", None, "p1", 1);
+        assert_eq!(
+            store.claim_routed(&unmarked, 1).unwrap(),
+            Claimed::Fresh,
+            "a row without an id needs no floor"
+        );
+        let before = store.lookup(ROLE, "b").unwrap();
+        let error = freeze(&store, "p1", r#"{"input_rate_nanos":1}"#, Some(TRUST_ID)).unwrap_err();
+        assert!(error.0.contains("feature floor"), "{error}");
+        assert_eq!(store.lookup(ROLE, "b").unwrap(), before);
+        store.discard_fresh(ROLE, "b", "p1").unwrap();
+    }
 }
 
 #[test]

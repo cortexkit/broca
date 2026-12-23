@@ -872,7 +872,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let system_one = {
         let store = Arc::new(
             broca_store::SystemOneStore::open(state_root.join("system-one.db"))
-                .map_err(|e| ServeIoError(format!("open System One batch store: {e}")))?,
+                .map_err(|e| ServeIoError(format!("open System One batch store: {e}")))?
+                .with_feature_floor(state_root.join(broca_records::FEATURE_FLOOR_FILENAME)),
         );
         startup.finished("classifier_store_open");
         let config = broca_module_serve::system_one::Config::default();
@@ -983,7 +984,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     ));
     let grants_store = Arc::new(
         broca_store::grants::GrantsStore::open(state_root.join("grants.db"))
-            .map_err(|error| ServeIoError(format!("open grants store: {error}")))?,
+            .map_err(|error| ServeIoError(format!("open grants store: {error}")))?
+            .with_feature_floor(state_root.join(broca_records::FEATURE_FLOOR_FILENAME)),
     );
     startup.finished("llm_tools_store_open");
     let revoke_drain = Arc::new(broca_module_serve::grant_revokes::InitialDrain::default());

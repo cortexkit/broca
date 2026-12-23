@@ -50,6 +50,15 @@ together before any observation is flushed; routing delivery failure cannot lose
 an already-recorded answer. The immutable spend/export fact format does not
 acquire a decision id.
 
+The nullable `trust_id` column holds the trust id of the model list the batch's prices were read
+from. The routing journal keeps the same id with each choice, and a call held for consent keeps it
+with its prices in `grants.db`. A re-sent, resumed or approved batch keeps the recorded prices and
+their id, even after the list was replaced; only a choice that brings new prices changes the id.
+Null means that no id is known, never that the prices are trusted: the list had none, the row is
+older than the column, or the row belongs to `llm_complete`, whose prices come from routing's
+answer, which names no list. Before the first id is stored, broca adds `record-fields/v16` to the
+state root's `feature-floor`; if it can't, the call is refused and no id is stored.
+
 A paid item's System One fact names the caller from the daemon scope stored at batch admission.
 An agent-run scope writes optional `agent_id` beside `run_id`; a flow scope writes `flow_id` and
 omits both `agent_id` and `run_id`, so a flow's spend never inherits its owner agent. The optional

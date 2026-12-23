@@ -1008,13 +1008,10 @@ impl LlmTools {
         let pricing = if let Some(route) = routed {
             Pricing::Routed(route)
         } else if let Some(row) = &held {
-            Pricing::Pinned(
-                serde_json::from_value(json!({"frozen_row":row.frozen_row})).map_err(|_| {
-                    unspent(crate::system_one::internal_refusal(
-                        "held pricing snapshot is unreadable",
-                    ))
-                })?,
-            )
+            Pricing::Pinned(ToolAdmission {
+                frozen_row: row.frozen_row.clone(),
+                trust_id: row.trust_id.clone(),
+            })
         } else if let Some(extractor) = extractor {
             Pricing::Pinned(
                 extractor
@@ -1048,11 +1045,14 @@ impl LlmTools {
                 }
             };
             if let Err(refusal) = self.private_content.admit(scope, provider).await {
-                let frozen_row = match &pricing {
-                    Pricing::Pinned(pricing) => pricing.frozen_row.clone(),
-                    Pricing::Routed(ToolRoute::Chosen(choice)) => {
-                        serde_json::to_string(choice).expect("a frozen classifier route encodes")
+                let (frozen_row, trust_id) = match &pricing {
+                    Pricing::Pinned(pricing) => {
+                        (pricing.frozen_row.clone(), pricing.trust_id.clone())
                     }
+                    Pricing::Routed(ToolRoute::Chosen(choice)) => (
+                        serde_json::to_string(choice).expect("a frozen classifier route encodes"),
+                        choice.trust_id.clone(),
+                    ),
                     Pricing::Routed(ToolRoute::Refused(_)) => {
                         unreachable!("a routing refusal already answered")
                     }
@@ -1066,6 +1066,7 @@ impl LlmTools {
                     request: admission.params.clone(),
                     args_digest: admission.args_digest.clone(),
                     frozen_row,
+                    trust_id,
                 };
                 let retain = |row: &HeldCall, bind: &BindScope| {
                     self.held.images.retain(
@@ -1321,6 +1322,8 @@ impl super::complete::Consent for CompletionConsent<'_> {
             request: call.request.to_owned(),
             args_digest: call.args_digest.to_owned(),
             frozen_row: call.frozen_row,
+            // Routing priced the completion and names no model list (see `Complete::run_on`).
+            trust_id: None,
         };
         let retain = |row: &HeldCall, bind: &BindScope| {
             self.tools
@@ -1405,6 +1408,8 @@ struct HoldCall<'a> {
     args_digest: String,
     /// What the call froze at admission (route and prices), kept for its approved run.
     frozen_row: String,
+    /// The trust id of the model list `frozen_row` was taken from, when it is known.
+    trust_id: Option<String>,
 }
 
 /// What became of a call the private-content gate refused.
@@ -1539,6 +1544,7 @@ impl LlmTools {
                     request: call.request,
                     args_digest: call.args_digest,
                     frozen_row: call.frozen_row,
+                    trust_id: call.trust_id,
                     dedup_key: dedup_key.clone(),
                     admitted_at_ms: now,
                 },

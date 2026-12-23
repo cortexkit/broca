@@ -816,6 +816,7 @@ async fn another_process_claim_returns_transient_without_writes() {
                 identity: &recorded.identity,
                 body_digest: &recorded.args_digest,
                 frozen_row: &recorded.frozen_row,
+                trust_id: recorded.trust_id.as_deref(),
                 scope: recorded
                     .scope
                     .as_ref()
