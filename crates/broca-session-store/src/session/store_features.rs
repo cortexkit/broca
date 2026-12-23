@@ -2,10 +2,8 @@
 
 use super::*;
 use broca_records::floor::{
-    CATALOG_TRUST_FEATURE, CHAT_ARRIVAL_ORDER_FEATURE, HARNESS_EXPORT_FEATURE,
-    LOGICAL_SERVICE_TIER_FEATURE, PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V5,
-    RECORD_FIELDS_FEATURE_V6, RECORD_FIELDS_FEATURE_V7, ROUTED_CONTEXT_WINDOW_FEATURE,
-    ROUTING_ADMISSION_FEATURE, SEALED_IMPORT_FEATURE, STOPPED_STEP_USAGE_FEATURE,
+    CATALOG_TRUST_FEATURE, CHAT_ARRIVAL_ORDER_FEATURE, LOGICAL_SERVICE_TIER_FEATURE,
+    PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V7, ROUTING_ADMISSION_FEATURE,
     TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
 };
 
@@ -281,52 +279,23 @@ impl<B: SessionBackend> Session<B> {
                 removals_required |= !delivery.moved_tools.is_empty();
             }
         }
-        if removals_required
-            || self
-                .head
-                .features
-                .iter()
-                .any(|feature| feature == TOOL_REMOVALS_FEATURE)
-        {
-            self.backend.require_features(&[TOOL_REMOVALS_FEATURE])?;
-            mark_required(&mut self.head, TOOL_REMOVALS_FEATURE);
+        let mut needed = Vec::new();
+        if removals_required {
+            needed.push(TOOL_REMOVALS_FEATURE);
         }
-        if state_has_routes(state)
-            || self
-                .head
-                .features
-                .iter()
-                .any(|feature| feature == TOOL_ROUTES_FEATURE)
-        {
-            self.backend.require_features(&[TOOL_ROUTES_FEATURE])?;
-            mark_required(&mut self.head, TOOL_ROUTES_FEATURE);
+        if state_has_routes(state) {
+            needed.push(TOOL_ROUTES_FEATURE);
         }
-        if state_has_catalog_trust(state)
-            || self
-                .head
-                .features
-                .iter()
-                .any(|feature| feature == CATALOG_TRUST_FEATURE)
-        {
-            self.backend.require_features(&[CATALOG_TRUST_FEATURE])?;
-            mark_required(&mut self.head, CATALOG_TRUST_FEATURE);
+        if state_has_catalog_trust(state) {
+            needed.push(CATALOG_TRUST_FEATURE);
         }
-        for required in [
-            RECORD_FIELDS_FEATURE_V5,
-            RECORD_FIELDS_FEATURE_V6,
-            RECORD_FIELDS_FEATURE_V7,
-            PERSISTENT_REASONING_FEATURE,
-            STOPPED_STEP_USAGE_FEATURE,
-            ROUTED_CONTEXT_WINDOW_FEATURE,
-            CHAT_ARRIVAL_ORDER_FEATURE,
-            ROUTING_ADMISSION_FEATURE,
-            LOGICAL_SERVICE_TIER_FEATURE,
-            SEALED_IMPORT_FEATURE,
-            HARNESS_EXPORT_FEATURE,
-        ] {
-            if self.head.features.iter().any(|feature| feature == required) {
-                self.backend.require_features(&[required])?;
-            }
+        // The state root names every format that the head does. It usually has them all already,
+        // but the session can stand in another root than the one its records were written in.
+        let named = self.head.features.iter().map(String::as_str);
+        let all: Vec<&str> = named.chain(needed.iter().copied()).collect();
+        self.backend.require_features(&all)?;
+        for name in needed {
+            mark_required(&mut self.head, name);
         }
         Ok(())
     }
@@ -339,7 +308,7 @@ mod tests {
     use crate::codec::hex;
     use crate::head::SessionTriple;
     use crate::keys::{Cipher, DeploymentKey};
-    use broca_records::floor::{read_floor, FEATURE_FLOOR_FILENAME};
+    use broca_records::floor::{read_floor, FEATURE_FLOOR_FILENAME, KNOWN_FEATURES};
 
     /// A session's files can stand in another state root than the one that named its formats, as
     /// after a restore by hand. The root names each of them again before the session is written
@@ -351,20 +320,8 @@ mod tests {
     #[test]
     fn a_seal_names_every_format_of_the_session_in_its_state_root_again() {
         futures::executor::block_on(async {
-            for name in [
-                RECORD_FIELDS_FEATURE_V5,
-                RECORD_FIELDS_FEATURE_V6,
-                RECORD_FIELDS_FEATURE_V7,
-                PERSISTENT_REASONING_FEATURE,
-                STOPPED_STEP_USAGE_FEATURE,
-                ROUTED_CONTEXT_WINDOW_FEATURE,
-                CHAT_ARRIVAL_ORDER_FEATURE,
-                TOOL_REMOVALS_FEATURE,
-                TOOL_ROUTES_FEATURE,
-                ROUTING_ADMISSION_FEATURE,
-                LOGICAL_SERVICE_TIER_FEATURE,
-                HARNESS_EXPORT_FEATURE,
-            ] {
+            let names = KNOWN_FEATURES.iter().copied();
+            for name in names.filter(|name| *name != SEALED_IMPORT_FEATURE) {
                 let folder = format!("formats-{}", hex(&crate::keys::random_id().0));
                 let folder = broca_test_support::scratch_root().join(folder);
                 let (first, second) = (folder.join("first"), folder.join("second"));
