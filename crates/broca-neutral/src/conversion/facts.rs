@@ -331,6 +331,11 @@ fn encode_marks(
     if !omitted.is_empty() {
         marks.set(Member::Omitted, Value::Array(omitted));
     }
+    let mut left_out: Vec<_> = source.left_out.iter().map(|id| position(id)).collect();
+    if !left_out.is_empty() {
+        left_out.sort_unstable();
+        marks.set(Member::LeftOut, json!(left_out));
+    }
     let tag_base = tag_base(source)?;
     let mut numbers = vec![None; message.content.len()];
     for part in &entry.parts {

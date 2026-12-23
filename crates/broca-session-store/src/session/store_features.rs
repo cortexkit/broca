@@ -4,7 +4,7 @@ use super::*;
 use broca_records::floor::{
     CATALOG_TRUST_FEATURE, CHAT_ARRIVAL_ORDER_FEATURE, LOGICAL_SERVICE_TIER_FEATURE,
     PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V7, ROUTING_ADMISSION_FEATURE,
-    TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
+    SEALED_IMPORT_FEATURE_V2, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
 };
 
 pub(super) fn reject_imported_displays<'a>(
@@ -240,6 +240,23 @@ impl<B: SessionBackend> Session<B> {
             .await
     }
 
+    /// Fences an import into a session that starts after another one's messages. With `left_out`,
+    /// a row of it names blocks that never belonged to its message.
+    ///
+    /// The head needs the names since its first such import, but a store copied to another state
+    /// root can lack them there, so each import names them in the root again.
+    pub(super) async fn require_import_features(
+        &mut self,
+        left_out: bool,
+    ) -> Result<(), SessionError> {
+        self.require_record_feature(SEALED_IMPORT_FEATURE).await?;
+        if left_out || self.head.names(SEALED_IMPORT_FEATURE_V2) {
+            self.require_record_feature(SEALED_IMPORT_FEATURE_V2)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn require_record_feature(
         &mut self,
         required: &str,
@@ -314,14 +331,15 @@ mod tests {
     /// after a restore by hand. The root names each of them again before the session is written
     /// anew there: without that, an older build could be started over the root.
     ///
-    /// `sealed-import/v1` is missing here because a head may name it only when the session begins
-    /// after another one's messages. `the_feature_is_on_the_state_root_and_raised_again_by_a_seal`
-    /// checks it with such a session.
+    /// Both versions of `sealed-import` are missing here because a head may name them only when the
+    /// session begins after another one's messages. The tests of archives check them with such a
+    /// session.
     #[test]
     fn a_seal_names_every_format_of_the_session_in_its_state_root_again() {
         futures::executor::block_on(async {
             let names = KNOWN_FEATURES.iter().copied();
-            for name in names.filter(|name| *name != SEALED_IMPORT_FEATURE) {
+            let of_archives = [SEALED_IMPORT_FEATURE, SEALED_IMPORT_FEATURE_V2];
+            for name in names.filter(|name| !of_archives.contains(name)) {
                 let folder = format!("formats-{}", hex(&crate::keys::random_id().0));
                 let folder = broca_test_support::scratch_root().join(folder);
                 let (first, second) = (folder.join("first"), folder.join("second"));

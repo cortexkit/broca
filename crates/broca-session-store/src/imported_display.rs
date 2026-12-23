@@ -72,6 +72,9 @@ members! {
     Listed => "listed",
     /// The blocks the source's host left out of its model requests.
     Omitted => "omitted",
+    /// The blocks that never belonged to the message: thinking that its runner only showed beside
+    /// the reply. An omitted block, in contrast, does belong to it.
+    LeftOut => "left_out",
     /// Each block's part number, or null for a block without one.
     PartNumbers => "part_numbers",
     /// `true`: the message's part numbers can't be established.
@@ -230,6 +233,13 @@ fn whole(problem: Problem) -> ImportedDisplayError {
     }
 }
 
+/// Whether `display`, a checked value, names blocks that never belonged to its message.
+pub(crate) fn has_left_out(display: &Json) -> bool {
+    let name = Member::LeftOut.as_str();
+    // Most rows don't have the word anywhere, and then the value needn't be parsed.
+    display.text().contains(name) && display.parse().get(name).is_some()
+}
+
 /// The place in the value that is being checked.
 #[derive(Clone, Copy)]
 struct At {
@@ -375,6 +385,7 @@ impl Row<'_> {
                 }
                 Ok(())
             }
+            Member::LeftOut => self.left_out(at, value),
             Member::PartNumbers => self.part_numbers(at, value),
             Member::HostParts => self.host_parts(at, value),
             Member::HostFrames => self.host_frames(at, value),
@@ -458,20 +469,45 @@ impl Row<'_> {
         Ok(())
     }
 
+    /// The blocks that `omitted` names.
+    fn omitted(&self) -> HashSet<u64> {
+        let omitted = self.members.get(Member::Omitted.as_str());
+        let blocks = omitted.and_then(Value::as_array).into_iter().flatten();
+        blocks.filter_map(Value::as_u64).collect()
+    }
+
+    /// Such a block is only words to show: a signature, a part number or the mark of an omitted
+    /// block would say that it is a part of the message all the same.
+    fn left_out(&self, at: At, value: &Value) -> Checked {
+        self.only_roles(at, &[Role::Assistant])?;
+        let omitted = self.omitted();
+        let numbers = self.members.get(Member::PartNumbers.as_str());
+        let mut last = None;
+        for item in at.list(value)? {
+            let block = self.block(at, position(item).ok_or(at.error(Problem::BadValue))?)?;
+            let at = at.block(block);
+            ascending(at, &mut last, block)?;
+            let ContentBlock::Reasoning {
+                signature: None, ..
+            } = &self.blocks[block]
+            else {
+                return at.refuse(Problem::WrongBlock);
+            };
+            let number = numbers.and_then(|numbers| numbers.get(block));
+            if number.is_some_and(|number| !number.is_null()) || omitted.contains(&(block as u64)) {
+                return at.refuse(Problem::Contradiction);
+            }
+        }
+        Ok(())
+    }
+
     fn part_numbers(&self, at: At, value: &Value) -> Checked {
         let numbers = at.array(value)?;
         if numbers.len() != self.blocks.len() {
             return at.refuse(Problem::WrongLength);
         }
         let unknown = self.members.contains_key(Member::NumbersUnknown.as_str());
-        let omitted: HashSet<u64> = self
-            .members
-            .get(Member::Omitted.as_str())
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_u64)
-            .collect();
+        let omitted = self.omitted();
         let mut last = 0;
         for (block, number) in numbers.iter().enumerate() {
             let at = at.block(block);

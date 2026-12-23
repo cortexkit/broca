@@ -1,4 +1,4 @@
-//! Writing a sample: two archives and the manifest beside them.
+//! Writing a sample: its archives and the manifest beside them.
 
 use std::path::Path;
 
@@ -10,15 +10,17 @@ use serde_json::{json, Value};
 use super::manifest::{self, Outcome};
 use super::source::{self, Archive};
 
-/// Writes the sample into `folder`, which is made if it isn't there and must hold no sample yet.
-pub fn write(folder: &Path) -> Outcome<String> {
+/// Writes the sample, or only its archive `only`, into `folder`, which is made if it isn't there and
+/// must hold no sample yet.
+pub fn write(folder: &Path, only: Option<&str>) -> Outcome<String> {
     let manifest = folder.join(manifest::FILE);
     if manifest.exists() {
         return Err(format!("{} exists already", manifest.display()));
     }
     std::fs::create_dir_all(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
     let mut archives = Vec::new();
-    for archive in source::archives()? {
+    let asked = |archive: &Archive| only.is_none_or(|only| only == archive.store);
+    for archive in source::archives()?.into_iter().filter(asked) {
         archives.push(block_on(write_archive(folder, &archive))?);
     }
     let count = archives.len();

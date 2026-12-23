@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use broca_core::compaction_v2::protocol::part::PartBody;
 use broca_core::compaction_v2::protocol::read::Entry;
-use broca_neutral::{carries_results, ClosedRow};
+use broca_neutral::{carries_results, served_entry, ClosedRow};
 use broca_protocol::tags::PartTags;
 use broca_protocol::{ContentBlock, Message};
 use broca_session_store::session::{PageDirection, PartError, SessionError, StoredEntry};
@@ -27,7 +27,8 @@ mod tests;
 
 /// A closed row as reads serve it.
 pub(crate) struct ClosedMessage {
-    /// What `session.entries` serves, in full.
+    /// What `session.entries` serves, in full. Thinking that was only shown beside the message isn't
+    /// in it, though the row and `session.read` have it.
     pub(crate) entry: Entry,
     /// What `session.read` serves beside the message, with every display fact.
     facts: Map<String, Value>,
@@ -102,7 +103,7 @@ pub(crate) async fn read(
     Ok(read
         .zip(shown)
         .map(|(message, shown)| ClosedMessage {
-            entry: message.entry,
+            entry: served_entry(message.entry, &message.left_out),
             facts: message.facts,
             listed: message.listed,
             shown,

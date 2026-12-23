@@ -388,6 +388,7 @@ pub async fn moved_rows_of(side: &Side, first: u64, count: usize) -> Import {
             results,
             results_inline: false,
             result_forms: Vec::new(),
+            left_out: Default::default(),
             media: Vec::new(),
             signatures: Vec::new(),
             listed: true,

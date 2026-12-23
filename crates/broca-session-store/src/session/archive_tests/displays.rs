@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use broca_protocol::content::{Message, Role};
+use broca_protocol::content::{ContentBlock, Message, Role};
 use broca_protocol::ids::ToolCallId;
 use broca_protocol::json::Json;
 use futures::executor::block_on;
@@ -67,7 +67,8 @@ fn notice() -> RideNotice {
 }
 
 /// Four rows whose display facts use every member between them: a person's row with a picture,
-/// a reply with a call answered on the row and one cut off, the runner's own row, and a row
+/// a reply with a call answered on the row and one cut off, with thinking that was only shown beside
+/// it, the runner's own row, and a row
 /// whose numbers are unknown. Returns the import and each row's display facts, as written.
 fn displayed(label: &str, first: u64) -> (Import, Vec<Value>) {
     let mut import = import(label, first);
@@ -81,6 +82,10 @@ fn displayed(label: &str, first: u64) -> (Import, Vec<Value>) {
                 call("answered"),
                 result("answered", "7"),
                 call("lost"),
+                ContentBlock::Reasoning {
+                    text: "Where is it?".into(),
+                    signature: None,
+                },
             ],
         ),
         Message::new(Role::User, vec![text("stopped"), text("by the runner")]),
@@ -99,9 +104,10 @@ fn displayed(label: &str, first: u64) -> (Import, Vec<Value>) {
             "model_fallback": {"requested": "acme/one", "answered": "acme/two",
                 "by": "provider", "cause": "round", "category": "busy"},
             "part_orders": [{"part": "0", "order": 0}, {"part": "1", "order": 4},
-                {"part": "3", "order": 9}],
+                {"part": "3", "order": 9}, {"part": "4", "order": 10}],
             "host_parts": [{"part": "0", "host_code": "server_fallback"}],
             "omitted": [3, 0],
+            "left_out": [4],
             "notice_modes": [null, "turn_system"],
             "tools": [
                 {"part": 1, "name": "lookup", "provider_executed": true},

@@ -5,7 +5,7 @@
 //! Taking the results out moves the positions of what stands after them, so everything that names
 //! a part by its position is renamed with it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use broca_protocol::tool_turn::repeated_call_id;
 use cortexkit_role_compaction::part::{body_digest, Part, PartBody};
@@ -207,6 +207,7 @@ fn take_results(
     let written_at = message.entry.written_at;
     Ok(NeutralMessage {
         entry: Entry::new(0, id, Role::User, written_at, Vec::new()),
+        left_out: BTreeSet::new(),
         tag_base: None,
         facts,
         results: places,
@@ -285,6 +286,9 @@ pub(crate) fn rename_parts(
     for form in &mut message.result_forms {
         rename(&mut form.part)?;
     }
+    let left_out = std::mem::take(&mut message.left_out).into_iter();
+    let left_out = left_out.map(|mut id| rename(&mut id).map(|()| id));
+    message.left_out = left_out.collect::<Result<_, _>>()?;
     for name in ["notices", "host_frames", "reasoning_summaries"] {
         let items = message.facts.get_mut(name).and_then(Value::as_array_mut);
         for item in items.into_iter().flatten() {

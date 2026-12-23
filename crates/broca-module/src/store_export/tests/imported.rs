@@ -34,6 +34,7 @@ fn message(ordinal: u64, role: NeutralRole, parts: Vec<Part>, facts: Value) -> N
         results: Vec::new(),
         results_inline: true,
         result_forms: Vec::new(),
+        left_out: Default::default(),
         media: Vec::new(),
         signatures: Vec::new(),
         listed: true,

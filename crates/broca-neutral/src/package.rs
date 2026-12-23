@@ -27,10 +27,12 @@
 //!   follow from the frames, which travel.
 //! - The keys of a message's parts. They follow from the parts.
 //! - That a runner called an output JSON which isn't.
+//! - Which parts were never in the message ([`NeutralMessage::left_out`]). They travel as reasoning
+//!   with only words, and the other runner decides whether its own messages have a place for that.
 //! - The harness's own word for why a call ended without a result (`reason` in `tool_times`), which
 //!   the contract's read reply has no member for. The reason that both know, `unanswered`, travels.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use cortexkit_role_compaction::part::{
     Approval, Attachment, AttachmentItem, Delivered, FileMedia, Opaque, OutputFormat, Part,
@@ -153,6 +155,7 @@ pub fn from_package(
         let at = entry.at_ms.and_then(|at| u64::try_from(at).ok());
         let mut message = NeutralMessage {
             entry: Entry::new(ordinal, entry.source_mid, role, at.unwrap_or(0), Vec::new()),
+            left_out: BTreeSet::new(),
             tag_base: None,
             listed: !facts.is_empty(),
             facts,

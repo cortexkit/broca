@@ -149,6 +149,8 @@ fn each_member_is_accepted_and_comes_back_as_written() {
         json!({"runner_entry": {"code": "host_stored_no_reply"}}),
         json!({"listed": false}),
         json!({"omitted": [4, 0, 3]}),
+        json!({"left_out": [0]}),
+        json!({"left_out": [0], "omitted": [4], "part_numbers": [null, 8, 9, null, null, 10, 11]}),
         json!({"part_numbers": [null, 8, 11, null, null, 12, u64::MAX]}),
         json!({"part_numbers": [null, 8, null, null, null, null, 9], "omitted": [2]}),
         json!({"numbers_unknown": true}),
@@ -305,6 +307,7 @@ fn each_member_refuses_what_it_does_not_take() {
             None,
             BadValue,
         ),
+        (json!({"left_out": [1]}), LeftOut, None, Some(1), WrongBlock),
         (
             json!({"part_numbers": [null, 1]}),
             PartNumbers,
@@ -693,6 +696,73 @@ fn each_member_refuses_what_it_does_not_take() {
     }
     for member in Member::ALL {
         assert!(refused.contains(member), "{member:?} has no case");
+    }
+}
+
+/// Each rule about blocks that never belonged to their message refuses a value that breaks only that
+/// rule. The first value breaks none.
+#[test]
+fn a_left_out_block_is_unsigned_reasoning_that_nothing_else_names() {
+    use Problem::*;
+    let reasoning = |signature: Option<&str>| ContentBlock::Reasoning {
+        text: "look it up".into(),
+        signature: signature.map(Into::into),
+    };
+    let withheld = |provider_format| ContentBlock::RedactedReasoning {
+        data: String::new().into(),
+        provider_format,
+    };
+    let blocks = vec![
+        reasoning(None),
+        text("One moment."),
+        reasoning(None),
+        reasoning(Some("signed")),
+        withheld(None),
+        withheld(Some(
+            broca_protocol::content::EncryptedReasoningFormat::OpenAiResponses,
+        )),
+        call("a"),
+        result("a"),
+        file("image/svg+xml"),
+    ];
+    let checked = |role, value: &Value| {
+        let message = Message::new(role, blocks.clone());
+        check(&value.to_string(), &message, None, &[]).map(drop)
+    };
+    let of = |block, problem| Err(refusal(Member::LeftOut, None, block, problem));
+    for (value, expected) in [
+        (
+            json!({"left_out": [0, 2], "omitted": [3], "host_parts": [{"part": "2"}]}),
+            Ok(()),
+        ),
+        (json!({"left_out": []}), of(None, Empty)),
+        (json!({"left_out": 0}), of(None, BadValue)),
+        (json!({"left_out": ["0"]}), of(None, BadValue)),
+        (json!({"left_out": [2, 0]}), of(Some(0), NotAscending)),
+        (json!({"left_out": [0, 0]}), of(Some(0), Repeated)),
+        (json!({"left_out": [9]}), of(Some(9), NoSuchBlock)),
+        (json!({"left_out": [1]}), of(Some(1), WrongBlock)),
+        (json!({"left_out": [3]}), of(Some(3), WrongBlock)),
+        (json!({"left_out": [4]}), of(Some(4), WrongBlock)),
+        (json!({"left_out": [5]}), of(Some(5), WrongBlock)),
+        (json!({"left_out": [6]}), of(Some(6), WrongBlock)),
+        (json!({"left_out": [7]}), of(Some(7), WrongBlock)),
+        (json!({"left_out": [8]}), of(Some(8), WrongBlock)),
+        (
+            json!({"left_out": [0, 2], "omitted": [3, 2]}),
+            of(Some(2), Contradiction),
+        ),
+        (
+            json!({"left_out": [0, 2],
+                "part_numbers": [null, 1, 2, null, null, null, 3, null, null]}),
+            of(Some(2), Contradiction),
+        ),
+    ] {
+        assert_eq!(checked(Role::Assistant, &value), expected, "{value}");
+    }
+    let only = json!({"left_out": [0]});
+    for role in [Role::User, Role::System, Role::Tool] {
+        assert_eq!(checked(role, &only), of(None, WrongRole), "{role:?}");
     }
 }
 

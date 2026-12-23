@@ -314,7 +314,9 @@ impl<B: SessionBackend> Session<B> {
             if !self.head.takes_imported_displays() {
                 super::store_features::reject_imported_displays(&records)?;
             }
+            let mut left_out = false;
             for (at, display) in self.check_archive_import(&records, &ids).await? {
+                left_out |= crate::imported_display::has_left_out(&display);
                 if let Record::EntryFacts(facts) = &mut records[at] {
                     Arc::make_mut(facts).imported_display = Some(Box::new(display));
                 }
@@ -327,6 +329,10 @@ impl<B: SessionBackend> Session<B> {
             // This import's id map takes the name an import prepared before it and not appended
             // gave its own, so that one can't be appended any more, even if storing this fails.
             self.checked_import = None;
+            // Before the first byte of the import, its media included.
+            if left_out {
+                self.require_import_features(true).await?;
+            }
         }
         // An import's media are its messages' only; the objects are synced with the id map's
         // and receipt's below.

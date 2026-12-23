@@ -137,6 +137,13 @@ pub const HARNESS_EXPORT_FEATURE: &str = "record-fields/v18";
 /// archive's first byte.
 pub const SEALED_IMPORT_FEATURE: &str = "sealed-import/v1";
 
+/// State roots that may hold an archive with a message that shows more than was ever part of it:
+/// thinking that its runner only showed beside the reply. The row names those blocks, and a reader
+/// that doesn't know the mark would take them for the message's own. The store adds this name,
+/// always together with [`SEALED_IMPORT_FEATURE`], before the first byte of an import with such a
+/// message, so an archive without one stays readable for older builds.
+pub const SEALED_IMPORT_FEATURE_V2: &str = "sealed-import/v2";
+
 /// Feature names this build accepts from session logs, store cuts and session moves. A name
 /// added here also goes to the end of [`FORMAT_FEATURES`].
 pub const KNOWN_FEATURES: &[&str] = &[
@@ -159,6 +166,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     HARNESS_FREEZE_FEATURE,
     HARNESS_EXPORT_FEATURE,
     SEALED_IMPORT_FEATURE,
+    SEALED_IMPORT_FEATURE_V2,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];
@@ -210,6 +218,7 @@ pub const FORMAT_FEATURES: &[&str] = &[
     SEALED_IMPORT_FEATURE,
     HARNESS_FREEZE_FEATURE,
     HARNESS_EXPORT_FEATURE,
+    SEALED_IMPORT_FEATURE_V2,
 ];
 
 /// The `sessions` format number this build reads, which `release-manifest.json` declares.
