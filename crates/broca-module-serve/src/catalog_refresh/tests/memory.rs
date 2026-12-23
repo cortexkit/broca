@@ -153,7 +153,8 @@ fn reading_the_list_never_holds_it_as_a_tree() {
     let (index, first) = stage(&mut || runtime.block_on(poller.poll_background()).unwrap());
     let (_, changed) = stage(&mut || runtime.block_on(poller.poll_background()).unwrap());
     drop((poller, cache, runtime));
-    let left = all.read().held as u64;
+    // Below zero when more was freed that was made before the count began than is still held.
+    let left = all.read().held;
     let mut reopened = None;
     let (_, start) = stage(&mut || reopened = Some(CatalogCache::open(&saved)));
     assert!(reopened.unwrap().snapshot().is_ok());
@@ -161,7 +162,11 @@ fn reading_the_list_never_holds_it_as_a_tree() {
     broca_test_support::alloc::Budget::new("reading the model list", "index", index as usize)
         .holder("first poll", first, 3 * index)
         .holder("poll of a changed list", changed, 4 * index)
-        .holder("start from the saved copy", start - left, 3 * index)
+        .holder(
+            "start from the saved copy",
+            (start as i64 - left as i64) as u64,
+            3 * index,
+        )
         .check();
 }
 
