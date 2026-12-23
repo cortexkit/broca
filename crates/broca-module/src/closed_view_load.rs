@@ -8,6 +8,7 @@ use broca_session_store::{
     backend::{SessionAddr, SessionBackend},
     head::SessionTriple,
     keys::DeploymentKey,
+    metrics,
     session::{Session, SessionError, SessionView},
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -74,6 +75,7 @@ impl Drop for Wait<'_> {
         let elapsed = self.started.elapsed();
         LONGEST_WAIT_MS.fetch_max(elapsed.as_millis() as u64, Relaxed);
         WAITING.fetch_sub(1, Relaxed);
+        metrics::waited(metrics::Step::ReadSlot, elapsed);
         if elapsed > LOG_WAIT {
             tracing::info!(session = %self.address, reason = self.reason,
                 "stored session view load waited over one second for a slot");

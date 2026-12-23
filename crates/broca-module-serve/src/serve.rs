@@ -2140,7 +2140,7 @@ where
             result = task => result,
         }
     });
-    match catch_panic(task).await {
+    match catch_panic(broca_session_store::metrics::accounted(task)).await {
         Ok(result) => result,
         // A request answers once. Once its terminal has been claimed (written, answered by a
         // CANCEL, or delegated to a stream's forward task), a second answer could become an

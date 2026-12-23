@@ -33,6 +33,7 @@ use broca_session_loop::parts::{
 use broca_session_store::backend::{LocalBackend, SessionAddr};
 use broca_session_store::head::SessionTriple;
 use broca_session_store::keys::{Cipher, DeploymentKey};
+use broca_session_store::metrics::{accounted, step, Step};
 use broca_session_store::record::{PartKind, PartRef};
 use broca_session_store::session::{Position, Session, SessionError};
 use tokio::sync::mpsc;
@@ -1791,19 +1792,22 @@ impl StoreRuntime {
         let triple = triple(key);
         let class = match create {
             Some(class) => class,
-            None => self
-                .class_of(key)?
+            None => step(Step::Lookup, || self.class_of(key))?
                 .ok_or_else(|| open_error(key, SessionError::Missing, false))?,
         };
         let backend = self.backend(class);
-        let floors = probe.time("expiry_markers", || self.expiry_markers(key))?;
+        let floors = probe.time("expiry_markers", || {
+            step(Step::ExpiryMarkers, || self.expiry_markers(key))
+        })?;
         let mut session = if create.is_some() {
             // Before the head exists, fence rollback to builds that cannot read the store
             // format or its must-understand records.
             let mut features = vec![SESSION_STORAGE_FEATURE];
             features.extend_from_slice(WRITTEN_RECORD_FIELDS_FEATURES);
             probe.time("feature_floor", || {
-                floor::raise_floor(&self.state_root.join(FEATURE_FLOOR_FILENAME), &features)
+                step(Step::FeatureFloor, || {
+                    floor::raise_floor(&self.state_root.join(FEATURE_FLOOR_FILENAME), &features)
+                })
             })
             .map_err(|error| {
                 tracing::warn!(session = ?key, ?error, "raise the feature floor for new storage");
@@ -1942,7 +1946,7 @@ impl StoreRuntime {
             run_in_flight: Arc::clone(&run_in_flight),
         };
         let exit_key = key.clone();
-        let served = tokio::spawn(actor.serve_in_registry(commands, life));
+        let served = tokio::spawn(accounted(actor.serve_in_registry(commands, life)));
         tokio::spawn(async move {
             // The actor gives its slot up itself; a panic doesn't, so its slot is cleared here
             // and the session reopens.

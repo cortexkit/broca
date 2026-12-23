@@ -33,6 +33,7 @@ use crate::head::{
 use crate::idindex::{self, OpenIds};
 use crate::keys::{self, random_id, Cipher, DataKey, DeploymentKey};
 use crate::log::{ChainBase, FramePlace, LogEncoder, LogEnd, LogError, ReadLog};
+use crate::metrics::{step, Step};
 use crate::record::{ChangeAborted, Record, Stream, WriterOpened};
 
 /// The id of every session's first data key. The data key never rotates.
@@ -1007,15 +1008,17 @@ impl<B: SessionBackend> Session<B> {
         let bytes = backend.read_log(&addr, &open.change, 0..end).await?;
         let bind = log_bind(&head.session_id, &open.change);
         let frame_key = key.frame_key();
-        let (read, folds) = fold_log(
-            &head,
-            bytes,
-            &frame_key,
-            &bind,
-            open.synced_len,
-            idindex::hash_key(&key),
-            per_run,
-        )?;
+        let (read, folds) = step(Step::Decode, || {
+            fold_log(
+                &head,
+                bytes,
+                &frame_key,
+                &bind,
+                open.synced_len,
+                idindex::hash_key(&key),
+                per_run,
+            )
+        })?;
         let Folds {
             next_seq: checkpoint_next_seq,
             conversation,
