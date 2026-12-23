@@ -189,7 +189,7 @@ pub fn record_ids(record: &Record) -> Vec<(IdKind, String)> {
         // The operational fold keeps a persistent run's notes; nothing looks one up by id.
         Record::PersistentNote(_) => {}
         // The fold carries the active freeze. Neither transition is a send receipt.
-        Record::HarnessFrozen(_) | Record::HarnessThawed(_) => {}
+        Record::HarnessFrozen(_) | Record::HarnessThawed(_) | Record::HarnessExported(_) => {}
         // A saved payload belongs to its open call, not to an index keyed by provider call key.
         Record::HarnessHeldResult(_) => {}
         // A steer's send id is part of its receipt, which the queue owns.

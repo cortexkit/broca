@@ -14,10 +14,9 @@
 use broca_session_loop::{compaction, Writer as _};
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::record::{HarnessFrozen, HarnessThawed, Record};
-use broca_session_store::session::{NoPartRef, PartRef};
+use broca_session_store::session::NoPartRef;
 use cortexkit_role_llm_runner::sealed::{
-    check_parts, FreezeAnswer, FreezeRequest, FreezeSealedAnswer, FreezeThrough,
-    PartRef as PartName, SealedPart, SealedThrough,
+    check_parts, FreezeAnswer, FreezeRequest, FreezeSealedAnswer, FreezeThrough, SealedPart,
 };
 
 use super::StoreActor;
@@ -25,6 +24,7 @@ use crate::harness_move::{
     check_caller, check_names, AbortRequest, MoveAnswer, MoveCaller, MoveOutcome, MoveRefusal,
     MoveRequest,
 };
+use crate::move_package::part_ref;
 use crate::store_open::{left, PART_STORE};
 
 mod fits;
@@ -57,6 +57,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 MoveAnswer::Aborted
             }),
         };
+        if let (true, Some(registry)) = (thawed, &self.registry) {
+            // The packages made under the freeze can't be read any more.
+            registry.drop_packages(&self.key);
+        }
         let _ = reply.send(Some(answer));
         if thawed {
             self.go_on_after_thaw().await;
@@ -270,11 +274,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let earlier = self.session.earlier();
         let mut parts: Vec<SealedPart> = earlier
             .iter()
-            .map(|earlier| named(&earlier.store, &earlier.part))
+            .map(|earlier| part_ref(&earlier.store, &earlier.part))
             .collect();
         let unnamed = match self.session.sealed_part().await {
             Ok(own) => {
-                parts.extend(own.map(|own| named(PART_STORE, &own)));
+                parts.extend(own.map(|own| part_ref(PART_STORE, &own)));
                 if parts.is_empty() {
                     return Ok(None);
                 }
@@ -384,18 +388,4 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.arm_account_limit().await;
         self.arm_idle_warm().await;
     }
-}
-
-fn named(store: &str, part: &PartRef) -> SealedPart {
-    SealedPart::new(
-        PartName::new(store, part.locator.clone(), part.incarnation.clone()),
-        part.position.clone(),
-        part.first,
-        part.tag_before,
-        SealedThrough::new(
-            part.through.ordinal,
-            part.through.mid.clone(),
-            part.through.tag_checkpoint,
-        ),
-    )
 }

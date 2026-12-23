@@ -112,6 +112,11 @@ pub trait RunExecutor: Send + Sync + 'static {
         Err("this runner can't resolve a model's context limit".into())
     }
 
+    /// The module id this runner is known by to the modules it hands a chat to.
+    fn runner_module(&self) -> &str {
+        "broca"
+    }
+
     /// Resolve the model facts that compaction Setup would send for a fresh default run,
     /// without admitting one or selecting a provider account.
     async fn move_setup(

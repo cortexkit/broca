@@ -61,6 +61,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 (outcome, retire)
             }
             StoreCommand::InstallView(command) => (self.install_view(*command).await, false),
+            StoreCommand::RecordExport(command) => self.record_export(*command).await,
+            StoreCommand::ReleasePackage(package_id) => self.release_package(package_id).await,
             // Served by the command loop, which applies a view while a run runs too.
             StoreCommand::ApplyView(_) => {
                 tracing::error!(session = ?self.key, error = "session.apply_view reached the import commands", "misrouted request to apply a view");

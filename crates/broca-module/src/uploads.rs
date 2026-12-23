@@ -188,17 +188,7 @@ async fn store_media_read(
     request: &wire::MediaReadRequest,
     generation: &crate::store_status::MediaReadGeneration,
 ) -> Result<serde_json::Value, ServeError> {
-    use crate::store_reads::{StoreReadReply, StoreReadRequest};
-    let read = StoreReadRequest::Media {
-        sha256: request.sha256.clone(),
-        generation: generation.clone(),
-    };
-    let media = match store.read(registry, session, read).await? {
-        Some(StoreReadReply::Media(media)) => media?,
-        Some(_) => return Err(crate::store_reads::mismatched()),
-        // The session's creation never committed, so no record names anything.
-        None => None,
-    };
+    let media = read_medium(registry, store, session, &request.sha256, generation).await?;
     let media = media
         .ok_or_else(|| ServeError::Upload(UploadError::new("unknown_media", &request.sha256)))?;
     request
@@ -213,6 +203,39 @@ async fn store_media_read(
     })?;
     let _reply = crate::store_reads::media_timing::Phase::Reply.start();
     media_reply(request, media.reference, &bytes)
+}
+
+/// The medium with digest `sha256` that a record of the session `session` names, read whole into
+/// the memory that every read of it shares, or from there.
+pub(crate) async fn stored_medium(
+    registry: &LineageRegistry,
+    store: &crate::store_open::StoreRuntime,
+    session: &LineageKey,
+    sha256: &str,
+) -> Result<Option<crate::store_reads::StoredMedia>, ServeError> {
+    let addr = broca_core::session_addr(session);
+    let generation = store.settled_runs().media_generation(&addr);
+    read_medium(registry, store, session, sha256, &generation).await
+}
+
+async fn read_medium(
+    registry: &LineageRegistry,
+    store: &crate::store_open::StoreRuntime,
+    session: &LineageKey,
+    sha256: &str,
+    generation: &crate::store_status::MediaReadGeneration,
+) -> Result<Option<crate::store_reads::StoredMedia>, ServeError> {
+    use crate::store_reads::{StoreReadReply, StoreReadRequest};
+    let read = StoreReadRequest::Media {
+        sha256: sha256.to_owned(),
+        generation: generation.clone(),
+    };
+    match store.read(registry, session, read).await? {
+        Some(StoreReadReply::Media(media)) => media,
+        Some(_) => Err(crate::store_reads::mismatched()),
+        // The session's creation never committed, so no record names anything.
+        None => Ok(None),
+    }
 }
 
 /// The reply to `request` for the medium `reference`, whose verified bytes are `bytes`: its size

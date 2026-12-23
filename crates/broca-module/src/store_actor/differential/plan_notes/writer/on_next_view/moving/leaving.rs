@@ -1,9 +1,10 @@
-//! A chat whose freeze answers idle can be left at once, and one that isn't idle can't.
+//! A chat whose freeze answers idle can be exported and left at once, and one that isn't idle
+//! can't be left.
 
 use super::*;
 use crate::actor::SendOutcome;
 use broca_protocol::Delivery;
-use cortexkit_role_llm_runner::sealed::LeaveRequest;
+use cortexkit_role_llm_runner::sealed::{ExportRequest, LeaveRequest};
 
 /// What a chat is in when its freeze is asked for.
 #[derive(Debug, Clone, Copy)]
@@ -38,8 +39,8 @@ async fn order(commands: &Sender, sender: &str, order: serde_json::Value) {
     assert!(matches!(sent, SendOutcome::Pending { .. }), "{sent:?}");
 }
 
-/// Two finished turns, brought into `state`.
-async fn chat_in(state: State) -> Module {
+/// Two finished turns, brought into `state`, and the view that some states have.
+async fn chat_in(state: State) -> (Module, View) {
     use serde_json::json;
     let mut plan = in_place::compacted("before", &["read"], "plan-1");
     let mut value: serde_json::Value = serde_json::from_str(plan.plan.as_json_text()).unwrap();
@@ -95,7 +96,42 @@ async fn chat_in(state: State) -> Module {
         }
     }
     drop(chat.close().await);
-    module
+    (module, view)
+}
+
+/// Exports the chat that `answer` says is idle, and checks what the package says of its parts and
+/// of the compaction provider, whose view is `view` if one was applied.
+async fn export(module: &Module, answer: FreezeAnswer, view: Option<&View>) {
+    let owner = core();
+    let mut request = ExportRequest::new(
+        "move-one".into(),
+        answer.through.unwrap().mid,
+        "other-runner".into(),
+        "export-one".into(),
+    );
+    request.sealed = answer.sealed.is_some();
+    let scope = broca_protocol::SendScope::Unstamped;
+    let registry = &module.registry;
+    let exported = registry.export_session(&module.key, Some(&owner), &scope, &request);
+    let exported = exported.await.unwrap();
+    let page = registry.package_page(&module.key, &exported.package_id, 0, 1 << 20);
+    let page = page.await.unwrap();
+    assert_eq!(page.next_offset, None);
+    let (header, entries) = crate::move_package::tests::decoded(&page.bytes);
+    assert_eq!(entries.len() as u64, exported.entries);
+    let Some(sealed) = answer.sealed else {
+        assert_eq!(
+            (header.get("sealed"), header.get("compaction")),
+            (None, None)
+        );
+        return;
+    };
+    assert_eq!(header["sealed"]["parts"], serde_json::json!(sealed.parts));
+    let mut compaction = serde_json::json!({"provider": "z-compactor", "preset": "default"});
+    if let Some(view) = view {
+        compaction["view"] = serde_json::to_value(view).unwrap();
+    }
+    assert_eq!(header["compaction"], compaction);
 }
 
 async fn leave(module: &Module) -> Result<(), String> {
@@ -109,7 +145,7 @@ async fn leave(module: &Module) -> Result<(), String> {
 }
 
 #[tokio::test]
-async fn an_idle_answer_and_a_leave_agree_in_every_state() {
+async fn an_idle_answer_an_export_and_a_leave_agree_in_every_state() {
     for state in [
         State::Quiet,
         State::ViewWaiting,
@@ -121,7 +157,7 @@ async fn an_idle_answer_and_a_leave_agree_in_every_state() {
         State::QueuedWhileDraining,
         State::ProviderStartWhileDraining,
     ] {
-        let mut module = chat_in(state).await;
+        let (mut module, view) = chat_in(state).await;
         if state.becomes_idle() {
             // The next process, where a message that the last one left behind runs.
             let mut executor = claude(vec![confirmed(text_step("a4", "done"))]);
@@ -143,15 +179,18 @@ async fn an_idle_answer_and_a_leave_agree_in_every_state() {
             assert!(leave(&module).await.is_err(), "{state:?}");
             continue;
         }
-        broca_test_support::wait_until("the frozen chat is idle", || async {
+        let answer = broca_test_support::wait_until("the frozen chat is idle", || async {
             let answer = ask().await;
             if answer.idle {
-                Ok(())
+                Ok(answer)
             } else {
                 Err(format!("{state:?}: {answer:?}"))
             }
         })
         .await;
+        let applied = matches!(state, State::ViewWaiting | State::CutUnderAView);
+        assert_eq!(answer.sealed.is_some(), applied, "{state:?}");
+        export(&module, answer, applied.then_some(&view)).await;
         assert_eq!(leave(&module).await, Ok(()), "{state:?}");
         let again = MoveRequest::Freeze(sealed("one", Some(1)));
         let refused = module

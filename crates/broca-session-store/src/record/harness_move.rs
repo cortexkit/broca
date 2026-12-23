@@ -22,6 +22,51 @@ crate::message! {
 }
 
 crate::message! {
+    /// The messages a frozen session has in use were exported as a package for another runner,
+    /// or such a package was released.
+    ///
+    /// The package's bytes aren't stored. They follow from the frozen session and this receipt,
+    /// so they are made again whenever a page of them is read, and the receipt's digest tells
+    /// whether they still are the ones that were answered.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+    pub struct HarnessExported {
+        1 req package_id: String,
+        /// What was exported, or `None` when the package was released: its pages are gone for
+        /// good, although the request that made it is still answered as before.
+        2 opt [must] receipt: HarnessPackage,
+    } => validate_exported
+}
+
+crate::message! {
+    /// What an export was asked for and what it answered.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+    pub struct HarnessPackage {
+        1 req request_key: String,
+        /// The module that may read the pages beside the session's owner.
+        2 req reader: String,
+        /// The session's newest message, which the package goes through.
+        3 req through_mid: String,
+        /// The number of the last sealed message, which the package begins after, or 0 for a
+        /// package of the whole chat.
+        4 req after: u64,
+        /// The package's length and its digest in lowercase hex.
+        5 req bytes: u64,
+        6 req sha256: String,
+        /// How many messages it holds, and how many files they name with how many bytes.
+        7 req entries: u64,
+        8 req media: u64,
+        9 req media_bytes: u64,
+        10 req created_at_ms: u64,
+    }
+}
+
+/// The longest texts of a receipt, in characters. A checkpoint carries receipts, so they are
+/// bounded.
+const MAX_PACKAGE_ID: usize = 128;
+const MAX_READER: usize = 256;
+const MAX_THROUGH_MID: usize = 1_024;
+
+crate::message! {
     /// A late result saved for a frozen call, without placing a reply or settling the call.
     #[derive(Clone, PartialEq, serde::Serialize)]
     pub struct HarnessHeldResult {
@@ -68,14 +113,44 @@ fn validate_thawed(record: &HarnessThawed) -> Result<(), DecodeError> {
     validate_move_keys(&record.move_id, &record.request_key)
 }
 
+pub(crate) fn validate_exported(record: &HarnessExported) -> Result<(), DecodeError> {
+    check_length("package_id", &record.package_id, MAX_PACKAGE_ID)?;
+    let Some(receipt) = &record.receipt else {
+        return Ok(());
+    };
+    check_length("request_key", &receipt.request_key, MAX_REQUEST_KEY)?;
+    check_length("reader", &receipt.reader, MAX_READER)?;
+    check_length("through_mid", &receipt.through_mid, MAX_THROUGH_MID)?;
+    if !is_digest(&receipt.sha256) {
+        return Err(DecodeError::new(
+            "sha256",
+            DecodeErrorKind::BadValue("a package's digest isn't 64 lowercase hex digits"),
+        ));
+    }
+    Ok(())
+}
+
+fn is_digest(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub(crate) fn validate_move_keys(move_id: &str, request_key: &str) -> Result<(), DecodeError> {
-    for (field, text, max) in [("move_id", move_id, 128), ("request_key", request_key, 256)] {
-        if text.is_empty() || text.chars().nth(max).is_some() {
-            return Err(DecodeError::new(
-                field,
-                DecodeErrorKind::BadValue("harness move field length is out of bounds"),
-            ));
-        }
+    check_length("move_id", move_id, MAX_MOVE_ID)?;
+    check_length("request_key", request_key, MAX_REQUEST_KEY)
+}
+
+const MAX_MOVE_ID: usize = 128;
+const MAX_REQUEST_KEY: usize = 256;
+
+fn check_length(field: &'static str, text: &str, max: usize) -> Result<(), DecodeError> {
+    if text.is_empty() || text.chars().nth(max).is_some() {
+        return Err(DecodeError::new(
+            field,
+            DecodeErrorKind::BadValue("harness move field length is out of bounds"),
+        ));
     }
     Ok(())
 }

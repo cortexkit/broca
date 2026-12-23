@@ -1,6 +1,6 @@
 //! The wire forms of the operations that move a chat to another harness while its closed messages
-//! stay where they are: freezing its session, lifting the freeze, leaving the session for good and
-//! releasing a part.
+//! stay where they are: freezing its session, lifting the freeze, handing over the messages in
+//! use, leaving the session for good and releasing a part.
 
 use broca_protocol::{BindPrincipal, SendScope};
 use cortexkit_role_llm_runner::ops;
@@ -12,6 +12,8 @@ use serde_json::Value;
 use crate::harness_move::{AbortRequest, MoveAnswer, MoveCaller, MoveRequest};
 use crate::registry::leaving::SealedHistoryError;
 use crate::registry::{LineageKey, LineageRegistry};
+
+pub mod package;
 
 /// Whether this build answers the operations. It answers them as unknown until one is released
 /// that also declares them: a chat that was left can only be read by builds that know the mark,
@@ -25,6 +27,18 @@ pub enum Operation {
     Abort(AbortRequest),
     Leave(LeaveRequest),
     ReleasePart(ReleasePartRequest),
+    Package(package::Operation),
+}
+
+/// Whether `method` decides itself whether its caller may ask, instead of taking only callers of
+/// the session its route is bound to. The runner that reads a package has a route of its own,
+/// which isn't bound to the package's session.
+pub fn checks_its_caller(method: &str) -> bool {
+    SERVED
+        && matches!(
+            method,
+            ops::HARNESS_MOVE_PACKAGE_PAGE | ops::HARNESS_MOVE_MEDIA_PAGE
+        )
 }
 
 /// Decodes `method`'s request, or `None` for a method that isn't one of these, which every one
@@ -42,7 +56,7 @@ pub fn decode(
         ops::HARNESS_MOVE_ABORT => Some(strict(params).map(Operation::Abort)),
         ops::SEALED_HISTORY_LEAVE => Some(strict(params).map(Operation::Leave)),
         ops::SEALED_HISTORY_RELEASE_PART => Some(strict(params).map(Operation::ReleasePart)),
-        _ => None,
+        _ => Some(package::decode(method, params)?.map(Operation::Package)),
     }
 }
 
@@ -85,6 +99,9 @@ pub async fn run(
         Operation::ReleasePart(request) => serde_json::to_value(ReleasePartAnswer::new(
             registry.release_part(principal, scope, &request).await?,
         )),
+        Operation::Package(operation) => {
+            return Ok(package::run(registry, session, principal, scope, operation).await?)
+        }
     };
     answer.map_err(|error| SealedHistoryError::Transient(error.to_string()))
 }

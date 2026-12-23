@@ -471,6 +471,7 @@ pub trait SessionInventoryReadiness: Send + Sync {
 }
 
 mod adopt;
+pub mod exporting;
 mod harness_move;
 mod idle_warm;
 pub mod leaving;
@@ -1392,6 +1393,7 @@ impl LineageRegistry {
                 shutdown_report: Mutex::new(None),
                 restart_resume_generation: watch::channel(0).0,
                 cache: crate::cache::CacheTable::default(),
+                packages: Default::default(),
             }),
         }
     }
@@ -3811,6 +3813,8 @@ struct Inner {
     /// Every session's prompt-cache facts. Kept here rather than in the actor so they outlive
     /// the actor's idle close: a caller warms a session minutes after its last round.
     cache: crate::cache::CacheTable,
+    /// The packages of frozen sessions that another runner is reading.
+    packages: Arc<crate::move_package::Packages>,
 }
 
 #[cfg(test)]

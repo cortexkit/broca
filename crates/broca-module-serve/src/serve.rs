@@ -514,7 +514,7 @@ mod request_access;
 mod request_terminal;
 #[path = "serve_run_ids.rs"]
 mod run_ids;
-use request_access::{check_access, is_session_read};
+use request_access::{authorize_route_request, check_access, is_session_read};
 mod send_plan;
 use run_ids::{mint_run_id, run_id_for_import};
 use send_plan::{admit_send_plan, approve_scope_error, worker_scope_error};
@@ -2860,57 +2860,6 @@ where
     Ok(())
 }
 
-async fn authorize_route_request<H: ServeHandler>(
-    handler: &H,
-    session: &BrocaBindIdentity,
-    bind: &BindObservation,
-    method: &str,
-    params: &serde_json::Value,
-) -> Result<(), ServeError> {
-    if method == OP_SEND {
-        handler
-            .authorize_session_send(session, bind.principal.as_ref())
-            .await
-    } else if broca_module::reader_admission::governs(method) {
-        handler
-            .authorize_session_read(session, &read_access(bind, method, params))
-            .await
-    } else if method == OP_RUN_RESULT {
-        handler
-            .authorize_run_result(session, bind.principal.as_ref())
-            .await
-    } else if method == OP_ADOPT {
-        // Adoption checks both the principal and the scope, not the general session grant.
-        // Its writer repeats that check against the session it actually found.
-        Ok(())
-    } else if method == OP_RETRACT {
-        handler
-            .authorize_session_retract(
-                session,
-                bind.principal.as_ref(),
-                &bind.scope,
-                retract_submission_id(params),
-            )
-            .await
-    } else if method == OP_CANCEL {
-        let at = match params.get("at") {
-            None => Some(broca_records::record::RunCancelAt::Now),
-            Some(at) => match at.as_str() {
-                Some("now") => Some(broca_records::record::RunCancelAt::Now),
-                Some("step_boundary") => Some(broca_records::record::RunCancelAt::StepBoundary),
-                _ => None,
-            },
-        };
-        handler
-            .authorize_session_cancel(session, bind.principal.as_ref(), &bind.scope, at)
-            .await
-    } else {
-        handler
-            .authorize_session(session, bind.principal.as_ref())
-            .await
-    }
-}
-
 fn retract_submission_id(params: &serde_json::Value) -> Option<&str> {
     params
         .get("submission_id")
@@ -3831,6 +3780,11 @@ async fn send_store_outcome<H: ServeHandler + ?Sized>(
         broca_module::store_import::StoreCommand::Import(_) => OP_IMPORT,
         broca_module::store_import::StoreCommand::InstallView(_) => OP_INSTALL_VIEW,
         broca_module::store_import::StoreCommand::ApplyView(_) => "session.apply_view",
+        // The registry sends these itself, for operations with refusals of their own.
+        broca_module::store_import::StoreCommand::RecordExport(_)
+        | broca_module::store_import::StoreCommand::ReleasePackage(_) => {
+            unreachable!("a package's records aren't routed as store commands here")
+        }
     };
     let principal = match &command {
         broca_module::store_import::StoreCommand::Import(command) => {
@@ -3839,7 +3793,7 @@ async fn send_store_outcome<H: ServeHandler + ?Sized>(
         broca_module::store_import::StoreCommand::InstallView(command) => {
             Some(command.principal.clone())
         }
-        broca_module::store_import::StoreCommand::ApplyView(_) => None,
+        _ => None,
     };
     match handler.store_command(session, command).await {
         Ok(StoreOutcome::Imported(reply)) => {
@@ -3896,6 +3850,9 @@ async fn send_store_outcome<H: ServeHandler + ?Sized>(
         // route, whose answers that route sends.
         Ok(StoreOutcome::ViewApplied(_)) => {
             unreachable!("session.apply_view isn't routed as a store command here")
+        }
+        Ok(StoreOutcome::Exported(_) | StoreOutcome::NotFrozen | StoreOutcome::PackageReleased) => {
+            unreachable!("a package's records aren't routed as store commands here")
         }
         Err(error) => {
             log_refused_import_error(operation, session, principal.as_ref(), &error);
