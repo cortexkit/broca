@@ -38,6 +38,26 @@ pub(super) struct SavedTrust {
     pub legacy_confirmed: bool,
     pub ever_observed: bool,
     pub remembered_withdrawal: bool,
+    /// Set while a process that enforces trust runs, and cleared only by its clean shutdown.
+    /// A start that finds it knows that the last process may have seen a withdrawal it could
+    /// not save.
+    #[serde(default)]
+    pub process_open: bool,
+    /// Only a list that is current on a verified record may be used. A crash or an unreadable
+    /// store sets this, and it lasts until a verified record permits the saved list.
+    #[serde(default)]
+    pub verification_required: bool,
+}
+
+impl SavedTrust {
+    /// What replaces a store that could not be read: nothing is known, so nothing is permitted
+    /// without a verified record.
+    pub fn after_unreadable_store() -> Self {
+        Self {
+            verification_required: true,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -56,6 +76,9 @@ pub(super) struct DiskStore {
     wanted: AtomicU64,
     #[cfg(test)]
     pub before_publish: Box<BeforePublish>,
+    /// Runs once the new file is in place but not yet synced.
+    #[cfg(test)]
+    pub before_dir_sync: Box<BeforePublish>,
 }
 
 impl DiskStore {
@@ -66,6 +89,8 @@ impl DiskStore {
             wanted: AtomicU64::new(0),
             #[cfg(test)]
             before_publish: Box::new(|_| Ok(())),
+            #[cfg(test)]
+            before_dir_sync: Box::new(|_| Ok(())),
         }
     }
 
@@ -106,6 +131,8 @@ impl DiskStore {
                 return Ok(false);
             }
             fs_ops::rename(&temp, self.root.join(FILE))?;
+            #[cfg(test)]
+            (self.before_dir_sync)(&save.value)?;
             durable::sync_dir(&self.root)?;
             // Confirm before releasing the publication slot, so an observation after this
             // commit sees the durable revision without waiting for the retry task to run.
@@ -117,12 +144,23 @@ impl DiskStore {
         }
         result
     }
+
+    /// Save `value` before any reader uses this root, so that a test starts with its state on
+    /// disk without passing through the store's test hooks.
+    #[cfg(test)]
+    pub fn save_before_start(&self, value: SavedTrust) {
+        let save = Save { revision: 0, value };
+        let disk = Self::new(self.root.clone());
+        assert!(disk.write(&save, &watch::channel(0).0).unwrap());
+    }
 }
 
 pub(super) struct StoreWriter {
     disk: Arc<DiskStore>,
     saves: watch::Sender<Option<Save>>,
     durable: watch::Receiver<u64>,
+    /// Write attempts whose thread has not ended, including those a newer save has overtaken.
+    running: watch::Receiver<usize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -130,11 +168,13 @@ impl StoreWriter {
     pub fn start(disk: Arc<DiskStore>) -> Self {
         let (saves, requested) = watch::channel(None);
         let (complete, durable) = watch::channel(0);
-        let task = tokio::spawn(write_loop(disk.clone(), requested, complete));
+        let (count, running) = watch::channel(0);
+        let task = tokio::spawn(write_loop(disk.clone(), requested, complete, count));
         Self {
             disk,
             saves,
             durable,
+            running,
             task,
         }
     }
@@ -151,6 +191,10 @@ impl StoreWriter {
     pub fn completions(&self) -> watch::Receiver<u64> {
         self.durable.clone()
     }
+
+    pub fn running(&self) -> watch::Receiver<usize> {
+        self.running.clone()
+    }
 }
 
 impl Drop for StoreWriter {
@@ -164,6 +208,7 @@ async fn write_loop(
     disk: Arc<DiskStore>,
     mut requested: watch::Receiver<Option<Save>>,
     durable: watch::Sender<u64>,
+    running: watch::Sender<usize>,
 ) {
     let mut writes = FuturesUnordered::new();
     let mut attempted = 0;
@@ -177,6 +222,7 @@ async fn write_loop(
                 writes.push(write_once(disk.clone(), save, durable.clone()));
             }
         }
+        running.send_replace(writes.len());
         tokio::select! {
             changed = requested.changed() => {
                 if changed.is_err() { return; }

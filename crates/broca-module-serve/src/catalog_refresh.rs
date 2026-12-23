@@ -235,6 +235,13 @@ impl CatalogPoller {
         cache: Arc<CatalogCache>,
         trust: Option<Arc<CatalogTrustReader>>,
     ) -> Self {
+        if let Some(trust) = &trust {
+            let cache = cache.clone();
+            trust.follow_saved_list(move || {
+                let list = cache.snapshot().ok()?;
+                Some(list.trust_id().map(str::to_owned))
+            });
+        }
         Self {
             route,
             identity,
@@ -307,8 +314,7 @@ impl CatalogPoller {
                     let poller = Arc::clone(self);
                     // Dropping one wait must not cancel the shared catalog read.
                     tokio::spawn(async move {
-                        let done =
-                            Self::record_outcome(poller.run_poll(Some(key), budget, started).await);
+                        let done = poller.run_until_shutdown(key, budget, started).await;
                         let mut active = poller.flight.lock().unwrap();
                         if active
                             .as_ref()
@@ -339,6 +345,24 @@ impl CatalogPoller {
             .map_err(|error| PollError::Transport(format!("catalog refresh stopped: {error}")))?
             .clone();
         finished.expect("refresh published its result")
+    }
+
+    /// Run a poll whose replies are judged by trust. Such a reply can be the first to say that
+    /// the list was withdrawn, so a shutdown stops the poll before it records a clean stop.
+    async fn run_until_shutdown(
+        &self,
+        key: RefreshKey,
+        budget: ReadBudget,
+        started: Instant,
+    ) -> Result<(), PollError> {
+        let trust = self.trust.as_ref().expect("a trust key came from a check");
+        match trust
+            .while_open(self.run_poll(Some(key), budget, started))
+            .await
+        {
+            Some(result) => Self::record_outcome(result),
+            None => Err(no_current_trust()),
+        }
     }
 
     async fn refresh_key(&self) -> Result<Option<RefreshKey>, PollError> {
@@ -498,6 +522,9 @@ impl CatalogPoller {
         installed
             .map_err(|error| PollError::Cache(format!("catalog install stopped: {error}")))?
             .map_err(|error| PollError::Cache(error.to_string()))?;
+        if let Some(trust) = &self.trust {
+            trust.saved_list_replaced();
+        }
         if let Ok(catalog) = self.cache.snapshot() {
             let hook = self.first_refresh.lock().unwrap().take();
             if let Some(hook) = hook {

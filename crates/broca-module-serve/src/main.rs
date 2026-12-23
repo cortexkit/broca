@@ -1285,6 +1285,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
                     report
                 );
             }
+            catalog_trust.close_after(&registry).await;
             // Stop the sweep supervisor so it cannot start another deletion. Interrupted
             // blocking deletions are recoverable from their durable tombstones on next boot;
             // joining this supervisor is not a blocking-pool drain.
@@ -1310,6 +1311,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             // Wait for final actor log syncs and lease release before dropping the runtime.
             let sealed = registry.stop_and_seal().await;
             let report = registry.shutdown_report().expect("stop records its outcome");
+            catalog_trust.close_after(&registry).await;
             // Stop the sweep supervisor; incomplete deletions recover from durable tombstones.
             if let Some(sweep) = retention_sweep {
                 let _ = sweep.await;

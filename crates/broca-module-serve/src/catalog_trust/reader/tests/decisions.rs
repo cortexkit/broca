@@ -67,8 +67,7 @@ fn service_down() -> CatalogTrustSource {
     )
 }
 
-/// Start on the saved state, check once, let any requested write finish, then stop without
-/// writing anything at shutdown.
+/// Start on the saved state, check once, let any requested write finish, then stop cleanly.
 async fn boot(root: &Path, source: impl Observe + 'static) -> TrustDecision {
     let r = reader(DiskStore::new(root.to_owned()), &Clock::new(), source);
     let decision = r.check().await.decision;
@@ -76,6 +75,7 @@ async fn boot(root: &Path, source: impl Observe + 'static) -> TrustDecision {
     if requested != 0 {
         saved(&r).await;
     }
+    stop(r).await;
     decision
 }
 
@@ -196,7 +196,7 @@ async fn only_a_status_reply_without_trust_confirms_legacy_use() {
             &boot(&unconfirmed, from_status(body.clone())).await,
             UNREADABLE,
         );
-        assert!(!unconfirmed.join(store::FILE).exists(), "{name}");
+        assert!(!on_disk(&unconfirmed).legacy_confirmed, "{name}");
         blocks_all(&boot(&unconfirmed, service_down()).await, UNREADABLE);
 
         // A reply that is no answer falls back to the earlier confirmation. A live status
@@ -262,7 +262,7 @@ async fn only_a_saved_verified_record_ends_a_withdrawal() {
             blocks_all(&r.check().await.decision, expected);
         }
         saved(&r).await;
-        drop(r);
+        stop(r).await;
 
         let legacy = || from_status(observations::legacy_status());
         blocks_all(&boot(&disk_root, legacy()).await, WITHDRAWN);
@@ -341,12 +341,14 @@ async fn the_first_record_ends_offline_permission_before_it_is_saved() {
         *next.lock().unwrap() = TrustObservation::NoAnswer;
         clock.advance(1_000);
         blocks_all(&r.check().await.decision, UNREADABLE);
-        let on_disk = DiskStore::new(disk_root.clone()).load().unwrap();
-        assert!(on_disk.legacy_confirmed && !on_disk.ever_observed);
+        let earlier = on_disk(&disk_root);
+        assert!(earlier.legacy_confirmed && !earlier.ever_observed);
 
+        // One release for the record, and one for the write that ends the process cleanly.
+        release.send(()).unwrap();
         release.send(()).unwrap();
         saved(&r).await;
-        drop(r);
+        stop(r).await;
         blocks_all(&boot(&disk_root, service_down()).await, UNREADABLE);
     }
 }
@@ -377,13 +379,8 @@ async fn a_delayed_legacy_write_does_not_restore_offline_permission() {
     *next.lock().unwrap() = TrustObservation::NoAnswer;
     clock.advance(1_000);
     blocks_all(&r.check().await.decision, UNREADABLE);
-    drop(r);
-    assert!(
-        DiskStore::new(disk_root.clone())
-            .load()
-            .unwrap()
-            .ever_observed
-    );
+    stop(r).await;
+    assert!(on_disk(&disk_root).ever_observed);
     blocks_all(&boot(&disk_root, service_down()).await, UNREADABLE);
 }
 

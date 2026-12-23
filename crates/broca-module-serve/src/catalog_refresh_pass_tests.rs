@@ -407,6 +407,86 @@ async fn a_withdrawal_reply_is_saved_reported_to_every_caller_and_outlives_a_res
 }
 
 #[tokio::test]
+async fn after_a_crash_only_an_installed_verified_list_restores_legacy_use() {
+    let dir = test_dir();
+    let cache = test_pass_cache(&dir);
+    cache.refresh(full_response(6, 9)).unwrap();
+    let b = verified(5);
+    let start = |observation: TrustObservation, replies| {
+        let route = scripted_route(replies);
+        let cache = test_pass_cache(&dir);
+        trusted_poller(&dir, route, cache, move || observation.clone())
+    };
+    let trust = |poller: &Arc<CatalogPoller>| poller.trust.clone().unwrap();
+
+    let crashed = start(TrustObservation::Legacy, vec![]);
+    let decision = trust(&crashed).check().await.decision;
+    assert_eq!(
+        decision.data_use(CatalogData::SavedCopy(None)),
+        DataUse::Current
+    );
+    drop(crashed);
+
+    // Verified B is read, but its list can't be fetched.
+    let refused = tool_reply(json!({"code": "unavailable", "message": "no list"}), true);
+    let unfetched = start(TrustObservation::Record(b.clone()), vec![Ok(refused)]);
+    unfetched.poll().await.unwrap_err();
+    assert!(trust(&unfetched).close().await);
+
+    let blocked = start(TrustObservation::Legacy, vec![]);
+    let decision = trust(&blocked).check().await.decision;
+    let saved = blocked.cache.snapshot().unwrap();
+    assert_eq!(saved.trust_id(), None);
+    assert_eq!(
+        decision.data_use(CatalogData::SavedCopy(saved.trust_id())),
+        DataUse::Blocked(Some(
+            cortexkit_role_llm_runner::errors::causes::TRUST_RECORD_UNREADABLE
+        ))
+    );
+    assert!(trust(&blocked).close().await);
+
+    let list = serde_json::to_value(marked_response(7, 10, &b)).unwrap();
+    let fetched = start(
+        TrustObservation::Record(b.clone()),
+        vec![Ok(list), Ok(wrapped_refusal("no_coverage"))],
+    );
+    fetched.poll().await.unwrap();
+    assert_eq!(
+        fetched.cache.snapshot().unwrap().trust_id(),
+        Some(b.id.as_str())
+    );
+    assert!(trust(&fetched).close().await);
+
+    let restored = start(TrustObservation::Legacy, vec![]);
+    assert_eq!(
+        trust(&restored).check().await.decision,
+        TrustDecision::Legacy
+    );
+}
+
+#[tokio::test]
+async fn a_shutdown_stops_a_refresh_before_it_clears_the_marker() {
+    let dir = test_dir();
+    let cache = test_pass_cache(&dir);
+    let record = verified(5);
+    let list = serde_json::to_value(marked_response(7, 10, &record)).unwrap();
+    let route = scripted_route(vec![Ok(list)]);
+    let gate = hold_next_call(&route);
+    let poller = trusted_poller(&dir, route, cache.clone(), move || {
+        TrustObservation::Record(record.clone())
+    });
+    let refresh = tokio::spawn({
+        let poller = poller.clone();
+        async move { poller.poll().await }
+    });
+    wait_for("catalog page", gate.entered.notified(), String::new).await;
+    assert!(poller.trust.as_ref().unwrap().close().await);
+    // The held reply could have been a withdrawal, so nothing may still be waiting for it.
+    assert_eq!(refresh.await.unwrap(), Err(no_current_trust()));
+    assert!(cache.snapshot().is_err());
+}
+
+#[tokio::test]
 async fn overlay_no_coverage_only_clears_same_id_limits_if_the_refusal_is_bound_to_the_list() {
     let fixture = chatgpt_context_fixture();
     let a = verified(5);
@@ -714,12 +794,11 @@ async fn an_older_catalog_must_be_read_before_a_saved_copy_with_an_id_is_used() 
     let marked = serde_json::to_value(marked_response(7, 10, &record)).unwrap();
     let route = scripted_route(vec![Ok(marked), Ok(wrapped_refusal("no_coverage"))]);
     let answer = record.clone();
-    trusted_poller(&dir, route, cache.clone(), move || {
+    let newer = trusted_poller(&dir, route, cache.clone(), move || {
         TrustObservation::Record(answer.clone())
-    })
-    .poll()
-    .await
-    .unwrap();
+    });
+    newer.poll().await.unwrap();
+    assert!(newer.trust.as_ref().unwrap().close().await);
 
     let older = serde_json::to_value(full_response(6, 9)).unwrap();
     let route = scripted_route(vec![
@@ -1187,7 +1266,9 @@ async fn a_withdrawal_whose_save_uses_up_the_refresh_time_is_still_reported_as_w
         TrustObservation::Record(a.clone())
     });
     // A folder in place of the trust-state file makes every save fail.
-    std::fs::create_dir(old.dir.join("catalog-trust-state.json")).unwrap();
+    let trust_state = old.dir.join("catalog-trust-state.json");
+    std::fs::remove_file(&trust_state).unwrap();
+    std::fs::create_dir(trust_state).unwrap();
     let started = Instant::now();
 
     assert_eq!(poller.poll_background().await, Err(PollError::Withdrawn));
