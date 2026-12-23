@@ -245,7 +245,9 @@ async fn harness_freeze_refuses_a_wake_for_a_held_call() {
         let story = || async {
             let runtime = side.registry.store_runtime().unwrap();
             let view = runtime.current_view(&side.key).await.unwrap().unwrap();
-            view.records_from(0).await.unwrap().len()
+            let records = view.records_from(0).await.unwrap();
+            let kinds = records.iter().map(|(_, record)| record.kind());
+            kinds.collect::<Vec<_>>()
         };
         let before = story().await;
         let call = ToolCallId("c1".into());

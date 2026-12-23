@@ -444,7 +444,8 @@ async fn late_notice_with_failed_commit(frozen: bool) {
         session.close().await.unwrap();
     }
     take_notice_on_next_turn(&root, &bind, &submission_id).await;
-    std::fs::remove_dir_all(&root).unwrap();
+    // Windows keeps the folder while a puller of this process still has its database open.
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 async fn take_notice_on_next_turn(root: &std::path::Path, bind: &BindIdentity, submission: &str) {
@@ -899,9 +900,19 @@ mod saved_result {
 
     impl Boot {
         async fn start(chat: &Chat, feed: Arc<MappedFeed>, expect_rebuild: bool) -> Self {
+            Self::start_in(chat, &chat.root, feed, expect_rebuild).await
+        }
+
+        /// Starts with the late-results database in `held_root` instead of the chat's folder.
+        async fn start_in(
+            chat: &Chat,
+            held_root: &Path,
+            feed: Arc<MappedFeed>,
+            expect_rebuild: bool,
+        ) -> Self {
             let resumer = Arc::new(LateBoundResumer::default());
             let held = HeldRuntime::build(
-                &chat.root,
+                held_root,
                 "broca",
                 feed,
                 Arc::new(NoWithdraw),
@@ -1110,9 +1121,12 @@ mod saved_result {
         session.close().await.unwrap();
         assert_not_plaintext(&frozen.root);
 
-        std::fs::remove_file(frozen.root.join(LATE_RESULTS_DB)).unwrap();
+        // The database is lost. A puller of the first boot still has the old file open, and
+        // Windows deletes no open file, so the next boots look in an empty folder instead.
+        let lost = frozen.root.join("lost-database");
+        std::fs::create_dir(&lost).unwrap();
         let empty = Arc::new(MappedFeed::default());
-        let rebuilt = Boot::start(&frozen, empty.clone(), true).await;
+        let rebuilt = Boot::start_in(&frozen, &lost, empty.clone(), true).await;
         broca_test_support::wait_for(
             "rebuilt intake polls the empty provider feed",
             empty.pulled.notified(),
@@ -1131,8 +1145,7 @@ mod saved_result {
             [row.call_key.as_str()]
         );
         assert_eq!(rebuilt.held.progress.lock().unwrap().registered, 1);
-        assert!(!frozen
-            .root
+        assert!(!lost
             .join(broca_module::late_results_store::REBUILD_REQUIRED_MARKER)
             .exists());
         rebuilt.stop(0).await;
@@ -1163,7 +1176,7 @@ mod saved_result {
             .await
             .unwrap();
         session.close().await.unwrap();
-        let thawed = Boot::start(&frozen, empty.clone(), false).await;
+        let thawed = Boot::start_in(&frozen, &lost, empty.clone(), false).await;
         assert_eq!(terminal_result(&frozen, thawed).await, ordinary_terminal);
         assert_eq!(empty.acks.load(Ordering::SeqCst), 0);
         assert_not_plaintext(&frozen.root);

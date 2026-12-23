@@ -1095,6 +1095,16 @@ async fn spend_limit_check_of_a_waiting_run_reads_nothing_stored() {
             // The check at the open asks at once; the next is the one the minute timer makes.
             fixture.tick(START).await;
             assert_eq!(fixture.executor.rechecks.load(Ordering::SeqCst), 1);
+            // The open also builds the picture index, on a thread of its own. The chat doesn't
+            // wait for that, so what it reads isn't the check's.
+            if let Some(build) = fixture.actor.media_build.take() {
+                tokio::time::sleep(std::time::Duration::from_millis(0)).await;
+                let started = stored_bytes_read(fixture.backend);
+                let built = build.await;
+                eprintln!("PROBE build {} {sealed} {records} read {started} to {}", lane as u8, stored_bytes_read(fixture.backend));
+                fixture.actor.media_built(built).await;
+            }
+            eprintln!("PROBE before {} {sealed} {records} {}", lane as u8, stored_bytes_read(fixture.backend));
             let before = stored_bytes_read(fixture.backend);
             fixture.tick(START + 60_000).await;
             let bytes = stored_bytes_read(fixture.backend) - before;
