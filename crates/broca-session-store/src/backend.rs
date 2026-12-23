@@ -906,6 +906,9 @@ pub struct LocalBackend {
     /// Counts of whole objects read through [`SessionBackend::get_object`], for tests.
     #[cfg(feature = "fs-override")]
     object_reads: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// Counts of parts of objects read through [`SessionBackend::get_object_range`], for tests.
+    #[cfg(feature = "fs-override")]
+    range_reads: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 struct OpenLog {
@@ -952,6 +955,8 @@ impl LocalBackend {
             head_reads: None,
             #[cfg(feature = "fs-override")]
             object_reads: None,
+            #[cfg(feature = "fs-override")]
+            range_reads: None,
         }
     }
 
@@ -1000,6 +1005,17 @@ impl LocalBackend {
         reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> Self {
         self.object_reads = Some(reads);
+        self
+    }
+
+    /// Count the parts of objects read through [`SessionBackend::get_object_range`] in `reads`,
+    /// across handles belonging to one test runtime.
+    #[cfg(feature = "fs-override")]
+    pub fn with_range_reads_for_test(
+        mut self,
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.range_reads = Some(reads);
         self
     }
 
@@ -1904,6 +1920,10 @@ impl SessionBackend for LocalBackend {
         name: &str,
         range: Range<u64>,
     ) -> Result<Option<Vec<u8>>, BackendError> {
+        #[cfg(feature = "fs-override")]
+        if let Some(reads) = &self.range_reads {
+            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut file = match std::fs::File::open(self.object_path(s, name)?) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),

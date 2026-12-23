@@ -43,6 +43,8 @@ pub struct SessionReadRequest {
     pub include_rich_ui: bool,
     pub include_reply_method: bool,
     pub include_display_facts: bool,
+    /// The caller reads pages of closed rows too, which another module wrote.
+    pub include_sealed: bool,
     /// Continue after a mid only while the history snapshot is unchanged.
     pub after_mid: Option<String>,
     pub history_version: Option<u64>,
@@ -69,6 +71,7 @@ impl SessionReadRequest {
             include_rich_ui: false,
             include_reply_method: false,
             include_display_facts: false,
+            include_sealed: false,
             after_mid: None,
             history_version: None,
             lineage_id: None,
@@ -659,6 +662,7 @@ pub fn session_read_response(
         None => (None, None),
     };
     SessionReadResponse {
+        row_shape: None,
         history_version: 0,
         incarnation: "unwritten".into(),
         next_late_after: None,
@@ -692,6 +696,10 @@ pub fn session_read_response(
                 mid: format!("m{}", message.ordinal),
                 part_keys: Some(broca_wire::part_keys(message.ordinal, &message.message)),
                 part_orders: Vec::new(),
+                host_parts: Vec::new(),
+                host_frames: None,
+                runner_entry: None,
+                file_names: Vec::new(),
                 message: message.message,
                 run: message.run,
                 tool_calls: Vec::new(),
@@ -1716,6 +1724,17 @@ pub enum ServeError {
     HistoryRewriting,
     /// `after_mid` names no message of the lineage.
     UnknownMid(String),
+    /// The page asked for holds rows that another module wrote, and the request didn't say that
+    /// its reader knows them. `through` is the last of them.
+    SealedHistoryNotRequested {
+        through: cortexkit_role_llm_runner::sealed::SealedThrough,
+    },
+    /// An earlier part of the chat, which ends at `through`, can't be read. The messages after it
+    /// can.
+    SealedPartUnreadable {
+        through: cortexkit_role_llm_runner::sealed::SealedThrough,
+        reason: broca_session_store::session::PartError,
+    },
     /// `run.result` names no run of the session.
     UnknownRun(String),
     /// The session doesn't exist, and the request doesn't create it.
@@ -1883,6 +1902,16 @@ impl std::fmt::Display for ServeError {
             ServeError::HistoryChanged => f.write_str("the session's history changed; read its newest page"),
             ServeError::CursorExpired => f.write_str("the subscribe cursor is not held in this session log"),
             ServeError::UnknownMid(mid) => write!(f, "the lineage has no message '{mid}'"),
+            ServeError::SealedHistoryNotRequested { through } => write!(
+                f,
+                "the messages through {} were written by another runner; ask with include_sealed",
+                through.ordinal
+            ),
+            ServeError::SealedPartUnreadable { through, reason } => write!(
+                f,
+                "the part of the chat that ends at message {} can't be read: {reason}",
+                through.ordinal
+            ),
             ServeError::UnknownRun(run_id) => write!(f, "the session has no run '{run_id}'"),
             ServeError::UnknownSession => f.write_str("session does not exist"),
             ServeError::AccountSelectionRefused(refusal) => write!(
@@ -1897,6 +1926,34 @@ impl std::fmt::Display for ServeError {
             ),
             ServeError::WarmRefused(refusal) => f.write_str(&refusal.message),
         }
+    }
+}
+
+/// What a refusal of a read across a chat's earlier parts carries.
+pub struct SealedRefusal {
+    pub code: String,
+    pub message: String,
+    pub detail: Option<serde_json::Value>,
+}
+
+impl ServeError {
+    /// The refusal as the contract names it, when a chat's earlier parts are its subject.
+    pub fn sealed_refusal(&self) -> Option<SealedRefusal> {
+        use cortexkit_role_llm_runner::errors::SealedHistoryRefusal;
+        let refusal = match self {
+            Self::SealedHistoryNotRequested { through } => {
+                SealedHistoryRefusal::sealed_history_not_requested(through)
+            }
+            Self::SealedPartUnreadable { through, reason } => {
+                SealedHistoryRefusal::sealed_part_unreadable(through, reason.reason())
+            }
+            _ => return None,
+        };
+        Some(SealedRefusal {
+            code: refusal.code,
+            message: self.to_string(),
+            detail: refusal.detail,
+        })
     }
 }
 
@@ -3693,13 +3750,14 @@ impl ServeHandler for crate::LineageRegistry {
                 message: format!("no call has key {}", request.call_key),
             });
         };
-        let resolved = crate::store_tag_read::resolve(&view, request).await?;
+        let resolved = crate::store_tag_read::resolve(&view, Some(&store), request).await?;
         // The entry as `session.read` serves it, with display facts, as the contract asks.
         let mut read = SessionReadRequest::new(session.clone(), Some(resolved.ordinal), Some(1));
         read.include_display_facts = true;
-        let message = self
-            .read(read)
-            .await?
+        read.include_sealed = true;
+        let page = self.read(read).await?;
+        let row_shape = page.row_shape;
+        let message = page
             .messages
             .into_iter()
             .find(|message| message.ordinal == resolved.ordinal)
@@ -3717,9 +3775,20 @@ impl ServeHandler for crate::LineageRegistry {
                     Some(broca_protocol::ErrorClass::Permanent),
                 )
             })?;
-        Ok(Some(
-            cortexkit_role_llm_runner::tag_read::TagReadAnswer::new(entry, resolved.part),
-        ))
+        let mut answer =
+            cortexkit_role_llm_runner::tag_read::TagReadAnswer::new(entry, resolved.part);
+        if let Some(row_shape) = row_shape {
+            answer = answer.with_row_shape(row_shape);
+            let part =
+                crate::chat_parts::closed_rows::part_name(resolved.ordinal, resolved.part as usize);
+            if let Some(host) = message.host_parts.iter().find(|host| host.part == part) {
+                answer = match &host.host_code {
+                    Some(code) => answer.with_host_code(code.as_str()),
+                    None => answer.with_host(true),
+                };
+            }
+        }
+        Ok(Some(answer))
     }
 
     async fn request_dump(

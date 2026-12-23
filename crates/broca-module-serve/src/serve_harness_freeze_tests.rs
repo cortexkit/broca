@@ -68,6 +68,7 @@ async fn closed_chat_refuses_a_send() {
         billing: None,
         run_events: None,
         send_states: None,
+        part_folders: Vec::new(),
     })
     .await
     .unwrap();

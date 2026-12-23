@@ -106,6 +106,7 @@ impl KeyRig {
                 billing: None,
                 run_events: None,
                 send_states: None,
+                part_folders: Vec::new(),
             },
             backoff: broca_module_serve::store_key::Backoff {
                 first: Duration::from_millis(20),

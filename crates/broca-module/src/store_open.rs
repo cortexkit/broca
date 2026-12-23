@@ -129,6 +129,8 @@ pub struct StoreRuntime {
     held_calls: held_calls::KeptHeldCalls,
     parked_pages: crate::store_read::parked_page::ParkedPages,
     parked_status: parked_status::ParkedStatus,
+    /// Where chats' earlier parts are, and those that are open.
+    pub(crate) chat_parts: crate::chat_parts::ChatParts,
     startup_shapes: recovery::StartupShapes,
     /// Held shared while a session that names other sessions' parts comes into being, and alone
     /// while such a part is deleted (see [`StoreRuntime::name_parts`]).
@@ -401,6 +403,7 @@ impl StoreRuntime {
             held_calls: Default::default(),
             parked_pages: Default::default(),
             parked_status: Default::default(),
+            chat_parts: Default::default(),
             startup_shapes: Default::default(),
             part_names: Default::default(),
             restart_shapes: Arc::new(crate::store_actor::restart_shapes::RestartShapes::new(
@@ -591,6 +594,12 @@ impl StoreRuntime {
     /// usage export.
     pub fn with_billing(mut self, billing: crate::store_billing::StoreBilling) -> Self {
         self.billing = Some(billing);
+        self
+    }
+
+    /// Reads chats' earlier parts from `folders`, beside the store's own.
+    pub fn with_part_folders(mut self, folders: Vec<crate::chat_parts::PartFolder>) -> Self {
+        self.chat_parts.folders = folders;
         self
     }
 
@@ -1723,6 +1732,7 @@ impl StoreRuntime {
                 self.executor.compaction_plane(),
             ),
             class: Some(class),
+            store: Some(self),
         }
     }
 
@@ -1997,6 +2007,8 @@ pub struct StoreRuntimeSetup {
     pub run_events: Option<Arc<dyn crate::store_run_events::RunEventSink>>,
     /// Where send state notices go (see [`StoreRuntime::with_send_states`]).
     pub send_states: Option<Arc<dyn crate::store_send_states::SendStateSink>>,
+    /// Where other modules keep parts of chats (see [`StoreRuntime::with_part_folders`]).
+    pub part_folders: Vec<crate::chat_parts::PartFolder>,
 }
 
 impl StoreRuntimeSetup {
@@ -2033,6 +2045,7 @@ impl StoreRuntimeSetup {
     fn configured(&self, runtime: StoreRuntime) -> StoreRuntime {
         let mut runtime = runtime
             .with_import_roots(self.import_roots.clone())
+            .with_part_folders(self.part_folders.clone())
             .with_omp_agent_folders(self.omp_agent_folders.clone());
         if let Some(billing) = &self.billing {
             runtime = runtime.with_billing(billing.clone());

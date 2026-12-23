@@ -30,17 +30,22 @@ use broca_protocol::content::{MediaRef, ToolResult};
 use super::stored::Place;
 use super::{Session, SessionError, StoredEntry, StoredLedger};
 use crate::backend::SessionBackend;
+use crate::codec::Id128;
 use crate::directory::PageMemo;
 use crate::fold::operations::Enrollment;
 use crate::head;
-use crate::keys::DeploymentKey;
+use crate::idindex::IdKind;
+use crate::keys::{Cipher, DeploymentKey};
+use crate::record::Record;
 
 mod backend;
 mod last;
 mod names;
 mod numbers;
 mod reader;
+mod records;
 mod sends;
+mod shown;
 
 use backend::ReadOnly;
 use last::{LastMessage, SealedState};
@@ -271,7 +276,9 @@ impl<B: SessionBackend> SealedPart<B> {
     }
 
     /// Up to `limit` entries from message `from` in `direction`, oldest first either way, with
-    /// what [`Session::entries`] serves beside each. A `from` outside the part starts at the
+    /// what [`Session::entries`] serves beside each. Every read of a part gives a message with its
+    /// tags set, which say how it is shown: pass it to `broca_protocol::caller_message::served` or
+    /// `broca_protocol::tags::exposed_message` as it is. A `from` outside the part starts at the
     /// nearest message of the part that lies in `direction`, if there is one. Reads only the
     /// blocks holding those entries, and the indexes that lead to them.
     pub async fn entries(
@@ -377,6 +384,53 @@ impl<B: SessionBackend> SealedPart<B> {
         part: Option<usize>,
     ) -> Result<Option<PartMedia>, PartError> {
         read!(self, reader => reader.media(ordinal, block, part))
+    }
+
+    /// The id of the session that holds the part.
+    pub fn session_id(&self) -> Id128 {
+        Attempt::first(self).reader().session_id()
+    }
+
+    /// How the part's session is stored, which is also how its runs' setup parts are.
+    pub fn cipher(&self) -> Cipher {
+        Attempt::first(self).reader().cipher()
+    }
+
+    /// Whether an import wrote messages into the part's session.
+    pub fn imported(&self) -> bool {
+        Attempt::first(self).reader().imported()
+    }
+
+    /// The records of the part's session that `id` names, with their seqs, as
+    /// [`Session::find_id`] finds them in a session. Only sealed ones, and the messages they
+    /// belong to can lie after the part: ask for the message to tell. Reads a few index pages and
+    /// one block for each record.
+    pub async fn records_by_id(
+        &self,
+        kind: IdKind,
+        id: &str,
+    ) -> Result<Vec<(u64, Record)>, PartError> {
+        read!(self, reader => reader.records_by_id(kind, id))
+    }
+
+    /// The sealed records of the part's session from seq `first` through seq `last`, in order.
+    /// Reads only the blocks that overlap the range.
+    pub async fn records_between(
+        &self,
+        first: u64,
+        last: u64,
+    ) -> Result<Vec<(u64, Record)>, PartError> {
+        read!(self, reader => reader.records_between(first, last))
+    }
+
+    /// The message whose numbering `number` falls into, as the runs of the part's session counted
+    /// for the model: [`Session::tagged_entry`] over the part. A binary search, as
+    /// [`SealedPart::block_by_number`] is.
+    pub async fn entry_by_shown_number(
+        &self,
+        number: u64,
+    ) -> Result<Option<StoredEntry>, PartError> {
+        read!(self, reader => reader.entry_by_shown_number(number))
     }
 
     /// The stored tool result at content block `block` of message `ordinal`, or `None` when the

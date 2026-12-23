@@ -164,6 +164,7 @@ impl Rig {
                 billing: None,
                 run_events: None,
                 send_states: None,
+                part_folders: Vec::new(),
             },
             backoff: Backoff::default(),
         }

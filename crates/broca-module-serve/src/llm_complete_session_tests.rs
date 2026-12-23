@@ -323,6 +323,7 @@ impl AwaitingKey {
             billing: None,
             run_events: None,
             send_states: None,
+            part_folders: Vec::new(),
         };
         let slot = Arc::new(broca_module::store_open::StoreSlot::awaiting_key(root, 1));
         slot.open_without_key(&setup).await.unwrap();
