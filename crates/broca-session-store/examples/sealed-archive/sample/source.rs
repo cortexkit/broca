@@ -535,6 +535,7 @@ impl Import {
             imported_messages: self.rows.len() as u64,
             dropped_system_messages: 0,
             sealed_move: None,
+            move_id: None,
         }
     }
 }

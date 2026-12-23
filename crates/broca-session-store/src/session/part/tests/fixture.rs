@@ -803,6 +803,7 @@ pub(super) fn import_receipt() -> ImportReceipt {
         imported_messages: ROUND,
         dropped_system_messages: 0,
         sealed_move: None,
+        move_id: None,
     }
 }
 

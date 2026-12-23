@@ -33,7 +33,7 @@ async fn freeze_for(actor: &crate::registry::ActorHandle, name: &str) -> FreezeA
     let request = FreezeRequest::new(format!("move-{name}"), format!("freeze-{name}"));
     match move_request(actor, owner(), MoveRequest::Freeze(request)).await {
         MoveAnswer::Freeze(answer) => answer,
-        MoveAnswer::Aborted => panic!("a freeze is answered as one"),
+        _ => panic!("a freeze is answered as one"),
     }
 }
 

@@ -29,6 +29,7 @@ use crate::harness_move::{
 use crate::move_package::part_ref;
 use crate::store_open::{left, PART_STORE};
 
+mod arrived;
 mod fits;
 
 fn unavailable(what: &str, error: impl std::fmt::Debug) -> MoveRefusal {
@@ -54,10 +55,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             (Ok(()), MoveRequest::Freeze(request)) => {
                 self.freeze_for_move(request).await.map(MoveAnswer::Freeze)
             }
-            (Ok(()), MoveRequest::Abort(request)) => self.thaw(request).await.map(|lifted| {
-                thawed = lifted;
-                MoveAnswer::Aborted
-            }),
+            (Ok(()), MoveRequest::Abort(request)) => {
+                let move_id = request.move_id.clone();
+                match self.thaw(request).await {
+                    Ok(true) => {
+                        thawed = true;
+                        Ok(MoveAnswer::Aborted)
+                    }
+                    Ok(false) => self.drop_arrived(&move_id, &caller).await,
+                    Err(refusal) => Err(refusal),
+                }
+            }
         };
         if let (true, Some(registry)) = (thawed, &self.registry) {
             // The packages made under the freeze can't be read any more.

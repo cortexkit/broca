@@ -82,6 +82,7 @@ pub(super) fn receipt() -> ImportReceipt {
         imported_messages: ROWS,
         dropped_system_messages: 0,
         sealed_move: None,
+        move_id: None,
     }
 }
 
