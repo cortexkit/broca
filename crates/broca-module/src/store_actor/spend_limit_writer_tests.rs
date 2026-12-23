@@ -501,13 +501,21 @@ impl Fixture {
         result
     }
 
-    async fn tick(&mut self, now: u64) {
+    fn set_time(&self, now: u64) {
         std::fs::write(
             self.root.join("test-clock"),
             json!({"now_ms": now}).to_string(),
         )
         .unwrap();
         self.clock.refresh().unwrap();
+    }
+
+    async fn tick(&mut self, now: u64) {
+        self.set_time(now);
+        self.wake().await;
+    }
+
+    async fn wake(&mut self) {
         self.actor.wake_spend_limit().await;
         if self.actor.run.is_some() {
             self.actor.run_current_to_end().await;
@@ -515,6 +523,10 @@ impl Fixture {
     }
 
     async fn reopen(self) -> Self {
+        self.reopen_with(None).await
+    }
+
+    async fn reopen_with(self, seed: Option<Record>) -> Self {
         drop(self.actor);
         let mut session = Session::load(
             self.backend,
@@ -524,6 +536,9 @@ impl Fixture {
         )
         .await
         .unwrap();
+        if let Some(record) = seed {
+            session.append(&[record], true).await.unwrap();
+        }
         crate::store_run_events::observe(&mut session, &bind(), self.bus.clone());
         let mut actor = StoreActor::new(
             bind(),
@@ -571,6 +586,9 @@ impl Fixture {
         value
     }
 }
+
+#[path = "spend_limit_writer_tests/harness_freeze.rs"]
+mod harness_freeze;
 
 #[tokio::test]
 async fn spend_limit_writer_rechecks_on_interval_and_reset_without_changing_request_bytes() {

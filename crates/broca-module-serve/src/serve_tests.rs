@@ -3182,6 +3182,9 @@ mod media_turn {
     include!("serve_media_turn_tests.rs");
 }
 
+#[path = "serve_harness_freeze_tests.rs"]
+mod harness_freeze;
+
 struct RetractPrincipalProbe;
 
 #[async_trait::async_trait]

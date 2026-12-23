@@ -294,6 +294,9 @@ impl StoreRuntime {
         retention: Option<&crate::retention::RetentionService>,
     ) -> Result<Option<u64>, OpenError> {
         let operations = &view.operations;
+        if operations.harness_freeze.is_some() {
+            return Ok(None);
+        }
         // A session whose first run set no retention seconds, with no storage policy and no
         // release, has no deadline, which its folded state alone says.
         if operations.retention_policy.is_none()

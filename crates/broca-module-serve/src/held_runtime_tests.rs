@@ -6,6 +6,9 @@ use cortexkit_role_tool_provider::late_results::{Cursor, LateEntry};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "held_runtime_notice_commit_tests.rs"]
+mod notice_commit;
+
 /// A provider's late-results feed with one entry, which records that intake pulled it. No
 /// session store is installed, so the entry is only pulled, never delivered: what the tests
 /// using it observe is when intake starts reading the feed.

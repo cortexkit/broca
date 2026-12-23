@@ -383,6 +383,15 @@ async fn reboot_an_automatic_head(sent_at_ms: u64) -> Reboot {
 
 /// As [`reboot_an_automatic_head`], for a session of class `class`.
 async fn reboot_an_automatic_session(sent_at_ms: u64, class: Option<&str>) -> Reboot {
+    reboot_with(sent_at_ms, class, None).await
+}
+
+/// As [`reboot_an_automatic_session`], with `last` written after the module stopped.
+async fn reboot_with(
+    sent_at_ms: u64,
+    class: Option<&str>,
+    last: Option<broca_session_store::record::Record>,
+) -> Reboot {
     let dir = scratch();
     let config = warmable();
     let sent = Arc::default();
@@ -432,6 +441,20 @@ async fn reboot_an_automatic_session(sent_at_ms: u64, class: Option<&str>) -> Re
     let reboot = registry_at(&dir, true, Some(&config), Vec::new(), &sent, Cipher::None).await;
     assert!(reboot.slot_state(&key).is_none());
     assert!(!reboot.handle().has_idle_warm(&key));
+    if let Some(last) = last {
+        let runtime = reboot.store_runtime().unwrap();
+        let class = runtime.class_of(&key).unwrap().unwrap();
+        let mut session = broca_session_store::session::Session::load(
+            runtime.backend(class),
+            broca_session_store::backend::SessionAddr(broca_core::session_addr(&key)),
+            &crate::store_open::triple(&key),
+            runtime.deployment(),
+        )
+        .await
+        .unwrap();
+        session.append(&[last], true).await.unwrap();
+        session.close().await.unwrap();
+    }
     let sweep = reboot.recover_store_crash_orphans().await.unwrap();
     assert!(sweep.failed.is_empty(), "{sweep:?}");
     let warm = reboot.handle().has_idle_warm(&key);
@@ -507,6 +530,21 @@ async fn startup_leaves_closed_an_automatic_head_whose_cache_expired() {
     );
     assert!(!reboot.warm);
     assert!(!reboot.opened);
+}
+
+/// A head frozen for a move to another harness is warmed no more, though its cache is still live.
+#[tokio::test]
+async fn harness_freeze_sweep_arms_no_warm_for_an_automatic_head() {
+    let frozen = broca_session_store::record::HarnessFrozen {
+        move_id: "move-one".into(),
+        request_key: "freeze-one".into(),
+    };
+    let frozen = broca_session_store::record::Record::HarnessFrozen(frozen);
+    let reboot = reboot_with(crate::actor::epoch_ms(), Some("head"), Some(frozen)).await;
+    assert!(reboot.sweep.failed.is_empty(), "{:?}", reboot.sweep);
+    assert_eq!(reboot.sweep.warm_armed, 0, "{:?}", reboot.sweep);
+    assert!(!reboot.warm);
+    assert_eq!(reboot.actor_due_ms, None, "its own actor arms none either");
 }
 
 /// The refusals decided before anything is sent answer alike: a warm naming a lineage, a module

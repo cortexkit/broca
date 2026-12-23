@@ -1276,7 +1276,7 @@ fn lineage_state<B: SessionBackend>(session: &Session<B>) -> SessionReadLineageS
             .and_then(|error| serde_json::from_value(error).ok())
     };
     // A resumed run goes on before its next step clears the pause.
-    let paused = run.paused.filter(|_| !session.operations.run_going);
+    let paused = run.paused.filter(|_| !session.operations.run_goes_on());
     match (run.finished, paused) {
         (Some(reason), _) => SessionReadLineageState {
             last_run_id,

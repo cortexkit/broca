@@ -1523,6 +1523,27 @@ fn sync_for_session(file: &File, session: &SessionAddr, _kind: &'static str) -> 
     synced
 }
 
+#[cfg(feature = "fs-override")]
+type LogSyncCut = Box<dyn FnOnce() -> io::Result<()> + Send>;
+
+#[cfg(feature = "fs-override")]
+static LOG_SYNC_CUTS: std::sync::LazyLock<Mutex<HashMap<PathBuf, LogSyncCut>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Intercept one WAL sync, after the bytes were written but before the file barrier.
+/// Each test uses its own store directory; cuts are never installed in a shipping build.
+#[cfg(feature = "fs-override")]
+pub fn before_next_log_sync_for_test(
+    store: PathBuf,
+    cut: impl FnOnce() -> io::Result<()> + Send + 'static,
+) {
+    let replaced = LOG_SYNC_CUTS.lock().unwrap().insert(store, Box::new(cut));
+    assert!(
+        replaced.is_none(),
+        "an earlier WAL sync cut was not reached"
+    );
+}
+
 /// The head versions kept in `versions`, oldest first. A file whose name isn't a version, such as
 /// a version still being written, isn't one.
 fn kept_versions(versions: &Path) -> io::Result<Vec<Version>> {
@@ -1763,7 +1784,16 @@ impl SessionBackend for LocalBackend {
                 } else {
                     "log_append_sync"
                 };
-                probe.time(step, || sync_for_session(file, s, step))?;
+                probe.time(step, || {
+                    #[cfg(feature = "fs-override")]
+                    {
+                        let cut = LOG_SYNC_CUTS.lock().unwrap().remove(&self.root);
+                        if let Some(cut) = cut {
+                            cut()?;
+                        }
+                    }
+                    sync_for_session(file, s, step)
+                })?;
             }
             Ok(expected_end + bytes.len() as u64)
         })

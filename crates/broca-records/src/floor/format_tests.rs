@@ -28,6 +28,7 @@ fn format_numbers_never_change() {
             "usage-facts/v1",
             "record-fields/v16",
             "sealed-import/v1",
+            "record-fields/v17",
         ],
         "A name's place in FORMAT_FEATURES is its format number, and floors on people's \
          computers already hold these numbers. Never insert, move or remove a name. Add a new one \
