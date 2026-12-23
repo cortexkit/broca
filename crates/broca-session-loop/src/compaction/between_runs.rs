@@ -65,12 +65,14 @@ pub async fn apply_between_runs<W: Writer>(
         return Ok(true);
     }
     let admission = crate::run::latest_settings(writer, parts).await?;
-    let entries = transcript(writer, &ctx(session)).await?.entries;
+    let transcript = transcript(writer, &ctx(session)).await?;
+    let entries = &transcript.entries;
     let floor = crate::run::signed_floor(writer, parts, &mut Default::default()).await?;
-    let through = floor_through(writer, &entries, floor).await?;
-    let conditions = conditions_for(writer, &admission, &entries, false, through.as_deref())
+    let through = floor_through(writer, entries, floor).await?;
+    let conditions = conditions_for(writer, &admission, entries, false, through.as_deref())
         .map_err(LoopError::Parts)?;
-    let journal = StoreJournal::new(writer, bind).with_note_route(&admission, floor);
+    let journal =
+        StoreJournal::new(writer, bind).with_note_route(&admission, floor, &transcript.sealed);
     let events = session
         .state
         .lock()
@@ -79,7 +81,7 @@ pub async fn apply_between_runs<W: Writer>(
             &journal,
             v2::state::Boundary {
                 step: NO_STEP,
-                entries: &entries,
+                entries,
                 rules: &conditions.rules,
                 floor: v2::host::view_floor(&conditions),
                 plan_version: view_plan_version(&admission),
