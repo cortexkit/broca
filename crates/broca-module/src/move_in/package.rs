@@ -127,7 +127,7 @@ impl From<PageError> for MoveInError {
                 match known.into_iter().find(|known| *known == code) {
                     Some(known) => (known, message),
                     None => {
-                        tracing::warn!(target: "store_import", %code, %message,
+                        tracing::warn!(target: "store_import", %code, detail = %message,
                             "a page of a chat's package was refused");
                         return invalid_package("read_failed").into();
                     }
