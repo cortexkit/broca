@@ -2355,6 +2355,72 @@ async fn a_view_applied_after_a_seal_is_answered_as_against_every_entry_at() {
     broca_test_support::pin!("a cut into the sealed history", into_sealed);
 }
 
+/// Three views applied through `session.apply_view`, the last one's cut going back over messages
+/// the second one's cut sealed: the run after it sends what it sends in a chat where the second
+/// view never came, so nothing it takes back was sealed. The chat goes on when a later view cuts
+/// forward again.
+#[tokio::test]
+async fn a_view_whose_cut_goes_back_sends_what_a_chat_that_never_cut_further_sends() {
+    use broca_core::compaction_v2::protocol::view::{Edit, EditOp, View};
+    for back in [Some(2), None] {
+        let mut last = Vec::new();
+        for further in [true, false] {
+            let steps = (3..=6).map(|n| text_step(&format!("a{n}x"), &format!("reply {n}")));
+            let store =
+                contract_sessions_with(false, steps.collect(), Duration::from_secs(60)).await;
+            let runtime = store.registry.store_runtime().unwrap();
+            let window = || async {
+                let view = runtime.current_view(&store.key).await.unwrap().unwrap();
+                view.conversation.window_start()
+            };
+            for (run, version, cut) in [
+                ("r3", 1, Some(2)),
+                ("r4", 2, further.then_some(6)),
+                ("r5", 3, back),
+                ("r6", 4, Some(8)),
+            ] {
+                let mids = entry_mids(&store).await;
+                if version != 2 || further {
+                    let edits = cut.map(|cut| {
+                        let through = mids[&cut].clone();
+                        Edit::new(version, EditOp::Cut { through })
+                    });
+                    let view = View::seal(version, edits.into_iter().collect());
+                    let answer = store
+                        .compaction(Some("ck-mc"), "session.apply_view", json!({ "view": view }))
+                        .await;
+                    assert_eq!(answer, Ok(json!({"answer": "accepted"})), "{run}");
+                }
+                assert!(matches!(
+                    store
+                        .send_request(run, untooled("again"), Some(planned("plan-1", None)))
+                        .await,
+                    SendOutcome::Active { .. } | SendOutcome::Pending { .. }
+                ));
+                store.settled(run).await;
+                store.assert_completed(run).await;
+                let expected = match version {
+                    1 => 3,
+                    4 => 9,
+                    _ if further => 7,
+                    _ => 3,
+                };
+                assert_eq!(window().await, expected, "{run}");
+            }
+            let sent = store.sent();
+            let prompts = sent[sent.len() - 2..].iter();
+            last.push(
+                prompts
+                    .map(|sent| serde_json::to_value(&sent.prompt).unwrap())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(last[0], last[1], "back to {back:?}");
+        assert!(last[0][0].to_string().contains("It says file contents."));
+        assert_eq!(last[0][0].to_string().contains("Done."), back.is_none());
+    }
+}
+
 /// One of prefrontal's sends to a new head, as prefrontal serializes it for transport: its
 /// `session.send` params. Prefrontal's runner-head sample (`write_broca_head_first_send_sample`,
 /// written against broca's own `role.describe`) gave them, with synthetic names: the creating

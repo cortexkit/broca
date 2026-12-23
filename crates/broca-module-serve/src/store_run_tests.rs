@@ -168,6 +168,7 @@ fn request_kind(request: &broca_session_loop::shared::Request) -> &'static str {
         Request::EntryAt { .. } => "entry at",
         Request::MovedThrough { .. } => "moved through",
         Request::EntriesByMid { .. } => "entries by mid",
+        Request::EntriesBetween { .. } => "entries between",
         Request::SealedDerived { .. } => "sealed derived",
         Request::KeepSealedDerived { .. } => "keep sealed derived",
         Request::Enrollment { .. } => "enrollment",

@@ -411,7 +411,7 @@ pub enum WarningRules {
 
 /// The episode fold shared by whole-prompt restoration and streamed store reads.
 /// Only the immediately preceding assistant's calls survive a page boundary; no message rows do.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct RepetitionFold {
     observer: RepetitionObserver,
     pending_calls: Option<Vec<ToolCall>>,

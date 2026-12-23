@@ -192,6 +192,7 @@ pub(crate) fn run_request_kind(request: &broca_session_loop::shared::Request) ->
         EntryAt { .. } => "RunRequest::EntryAt",
         MovedThrough { .. } => "RunRequest::MovedThrough",
         EntriesByMid { .. } => "RunRequest::EntriesByMid",
+        EntriesBetween { .. } => "RunRequest::EntriesBetween",
         SealedDerived { .. } => "RunRequest::SealedDerived",
         KeepSealedDerived { .. } => "RunRequest::KeepSealedDerived",
         Enrollment { .. } => "RunRequest::Enrollment",

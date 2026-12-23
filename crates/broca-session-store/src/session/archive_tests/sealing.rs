@@ -84,6 +84,7 @@ fn entries(imports: &[&Import]) -> Vec<StoredEntry> {
                     next: None,
                     state: EntryState::default(),
                     open: false,
+                    pruned: false,
                 });
             }
             Record::EntryFacts(facts) => {

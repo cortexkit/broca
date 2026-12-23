@@ -2984,6 +2984,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 None
             };
             let spare = std::collections::BTreeSet::new();
+            let window_start = Box::pin(self.first_sent(&plan.notes))
+                .await
+                .map_err(SendOutcome::Transient)?;
             let at_start = crate::plan_notes::at_start(&crate::plan_notes::Facts {
                 current: current.as_deref(),
                 noted_system: noted_system.as_deref(),
@@ -2991,7 +2994,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 generation: pending.generation,
                 system_note: plan.pending_note.as_deref().or(inherited_note.as_deref()),
                 delivered: &plan.notes,
-                window_start: self.session.conversation().window_start(),
+                window_start,
                 cache_lost,
                 turn_system,
                 model_key: model_key(model),

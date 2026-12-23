@@ -151,7 +151,7 @@ fn round_after_own_thinking(marks: Vec<u32>) -> Vec<Record> {
 fn fallback_thinking_after_own_thinking_in_a_turn_is_left_out() {
     let (conversation, mut prompt) = conversation(round_after_own_thinking(vec![0]), 4);
     let before = prompt.clone();
-    let removed = strip(&conversation, &mut prompt);
+    let removed = strip(&conversation, &[], &mut prompt);
     assert_eq!(
         removed,
         [RemovedReasoning {
@@ -170,7 +170,7 @@ fn fallback_thinking_leading_its_own_turn_stays() {
     records.insert(3, user("and now?"));
     let (conversation, mut prompt) = conversation(records, 5);
     let before = prompt.clone();
-    assert!(strip(&conversation, &mut prompt).is_empty());
+    assert!(strip(&conversation, &[], &mut prompt).is_empty());
     assert_eq!(prompt, before);
 }
 
@@ -181,7 +181,7 @@ fn missing_marks_or_ids_leave_everything_in() {
     for (marks, with_facts) in [(Vec::new(), 4), (vec![0], 0)] {
         let (conversation, mut prompt) = conversation(round_after_own_thinking(marks), with_facts);
         let before = prompt.clone();
-        assert!(strip(&conversation, &mut prompt).is_empty());
+        assert!(strip(&conversation, &[], &mut prompt).is_empty());
         assert_eq!(prompt, before);
     }
 }
@@ -192,7 +192,7 @@ fn a_message_holding_only_fallback_thinking_keeps_it() {
     let mut records = round_after_own_thinking(vec![0]);
     records[3] = assistant(2, vec![thinking("fallback")], vec![0]);
     let (conversation, mut prompt) = conversation(records, 4);
-    assert!(strip(&conversation, &mut prompt).is_empty());
+    assert!(strip(&conversation, &[], &mut prompt).is_empty());
     assert_eq!(prompt[3].content, [thinking("fallback")]);
 }
 
@@ -215,7 +215,7 @@ fn a_continued_answer_loses_the_targets_thinking_after_the_own_models() {
     ];
     let (conversation, mut prompt) = conversation(records, 2);
     prompt[1].cache_prefix_blocks = Some(4);
-    let removed = strip(&conversation, &mut prompt);
+    let removed = strip(&conversation, &[], &mut prompt);
     assert_eq!(removed.len(), 1);
     assert_eq!(removed[0].part, 2);
     assert_eq!(
@@ -246,7 +246,7 @@ fn a_rewritten_message_keeps_every_block() {
     let (folded, mut prompt) = conversation(records, 2);
     prompt[1].content.remove(1);
     let before = prompt.clone();
-    assert!(strip(&folded, &mut prompt).is_empty());
+    assert!(strip(&folded, &[], &mut prompt).is_empty());
     assert_eq!(prompt, before);
     assert_eq!(prompt[1].content[2], thinking("own again"));
     // Same length but another block where the mark points: not applied either.
@@ -258,7 +258,7 @@ fn a_rewritten_message_keeps_every_block() {
         2,
     );
     prompt[1].content[1] = thinking("other");
-    assert!(strip(&folded, &mut prompt).is_empty());
+    assert!(strip(&folded, &[], &mut prompt).is_empty());
 }
 
 /// A message whose blocks no longer line up with its stored marks counts every reasoning block it
@@ -278,7 +278,7 @@ fn an_unaligned_message_counts_as_the_own_models_and_later_marked_thinking_goes(
     let (folded, mut prompt) = conversation(records, 4);
     // A rewrite leaves the first answer's marked block as other reasoning.
     prompt[1].content[0] = thinking("rewritten");
-    let removed = strip(&folded, &mut prompt);
+    let removed = strip(&folded, &[], &mut prompt);
     assert_eq!(
         removed,
         [RemovedReasoning {

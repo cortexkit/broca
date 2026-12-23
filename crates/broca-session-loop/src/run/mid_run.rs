@@ -202,6 +202,7 @@ fn recovery_ride_in(records: &[(u64, Record)], run_id: &str, step: u64) -> After
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn rebuild_after_apply<W: Writer, P: Provider, T>(
     writer: &mut W,
+    parts: &dyn Parts,
     admission: &Admission,
     mut live: CallOptions,
     episodes: &Arc<RenderHistory>,
@@ -219,6 +220,7 @@ pub(super) async fn rebuild_after_apply<W: Writer, P: Provider, T>(
     };
     let prepared = crate::compaction::prepare(
         writer,
+        parts,
         admission,
         seams,
         ctx,
@@ -261,7 +263,7 @@ pub(super) struct AppliedStepRoute<'a> {
     pub shown_tags: &'a mut Vec<broca_session_store::record::TagRange>,
     pub rendered: &'a broca_core::compaction_v2::render::RenderCache,
     pub media: &'a mut crate::compaction::media::Step,
-    pub compacted: bool,
+    pub compaction: Option<&'a crate::compaction::Ctx>,
 }
 
 pub(super) fn prepare_applied_step<W: Writer, P: Provider, T>(
@@ -297,7 +299,7 @@ pub(super) fn prepare_applied_step<W: Writer, P: Provider, T>(
         at.step,
         source,
         at.fallback,
-        (at.media, at.compacted),
+        (at.media, at.compaction),
     ))
 }
 

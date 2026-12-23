@@ -58,6 +58,10 @@ impl AttemptRequests {
     }
 }
 
+/// How many entries one [`Writer::entries_between`] call of a long read asks for. A read of this
+/// many sealed messages fetches its blocks from storage together.
+pub const SEALED_BATCH: u64 = 1024;
+
 /// Declared with native async methods, so whether a run's future is `Send` follows from the
 /// concrete writer: a run over [`crate::shared::ActorWriter`] can be spawned on a multi-threaded
 /// runtime, while a session's own backend may keep futures on one thread (WebAssembly).
@@ -417,6 +421,16 @@ pub trait Writer {
         Ok(out)
     }
 
+    /// The entries with ordinals `from` to `through`, in order, as compaction reads them (see
+    /// `Session::compaction_entries`): what a compaction view that cuts earlier than the view
+    /// before it brings back from sealed history. A caller asks for a long range a batch at a
+    /// time ([`SEALED_BATCH`]), so none is held whole while it is read.
+    async fn entries_between(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError>;
+
     /// What a reader derived from the session's sealed history and asked it to keep (see
     /// `Session::keep_sealed_derived`); `None` when nothing is kept, or the history version
     /// moved since. A writer that keeps nothing always answers `None`.
@@ -562,8 +576,10 @@ impl<B: SessionBackend> Writer for Session<B> {
             .into_iter().find(|(_, record)| matches!(record, Record::RefreshApplied(apply) if apply.generation == generation))
             .ok_or(SessionError::Missing)?;
         let prefix = self.from_log_holding(seq, seq - 1).await?;
+        let first_sent =
+            crate::compaction::first_sent_ordinal(&self.conversation, &self.operations);
         let held = |delivery: &broca_session_store::record::PlanNotes| {
-            !delivery.notes.is_empty() && delivery.anchor >= self.conversation.window_start()
+            !delivery.notes.is_empty() && delivery.anchor >= first_sent
         };
         for (seq, record) in prefix.records.iter().rev() {
             if *seq <= prefix.checkpoint.covers_through {
@@ -891,6 +907,27 @@ impl<B: SessionBackend> Writer for Session<B> {
         mids: &[String],
     ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
         Session::entries_by_mid(self, mids).await
+    }
+
+    async fn entries_between(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
+        let mut out = Vec::new();
+        let mut next = from;
+        while next <= through {
+            let limit = usize::try_from(through - next + 1)
+                .unwrap_or(usize::MAX)
+                .min(broca_session_store::session::SEALED_ENTRIES_IN_MEMORY);
+            let read = self.compaction_entries(next, limit).await?;
+            let Some(last) = read.last() else {
+                break;
+            };
+            next = last.ordinal + 1;
+            out.extend(read);
+        }
+        Ok(out)
     }
 
     async fn sealed_derived(

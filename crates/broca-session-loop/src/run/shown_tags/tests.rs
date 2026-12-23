@@ -386,7 +386,9 @@ async fn a_first_run_in_an_archive_starts_above_every_imported_number() {
                         "{case}"
                     );
                     assert_eq!(
-                        shown_high(&session, &parts, false).await.unwrap(),
+                        shown_high(&session, &parts, false, &RunFacts::default())
+                            .await
+                            .unwrap(),
                         given,
                         "{case}"
                     );
@@ -521,7 +523,9 @@ async fn a_session_with_nothing_sealed_is_read_from_its_window_alone() {
         session.append(&[marker], true).await.unwrap();
         let parts = MemoryParts::default();
         assert_eq!(
-            shown_high(&session, &parts, false).await.unwrap(),
+            shown_high(&session, &parts, false, &RunFacts::default())
+                .await
+                .unwrap(),
             tag_before + 13,
             "from {first}"
         );

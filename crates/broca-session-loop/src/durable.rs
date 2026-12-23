@@ -368,6 +368,14 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.entries_by_mid(mids).await
     }
 
+    async fn entries_between(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
+        self.writer.entries_between(from, through).await
+    }
+
     async fn sealed_derived(
         &self,
     ) -> Result<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>, SessionError> {

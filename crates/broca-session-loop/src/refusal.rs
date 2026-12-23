@@ -17,6 +17,7 @@ use crate::writer::Writer;
 
 pub(crate) mod client;
 pub(crate) mod return_path;
+pub(crate) use return_path::is_reasoning;
 
 /// When a step commits, and the cache lifetime its final request sent, when the provider knows
 /// it: a `client`-mode round's idle clock runs on that lifetime.
@@ -223,11 +224,12 @@ impl Route {
     pub fn prepare(
         &mut self,
         conversation: &broca_session_store::fold::conversation::Conversation,
+        sealed: &[std::sync::Arc<crate::compaction::sealed::SealedEntry>],
         mut opts: CallOptions,
         signed_reasoning: bool,
     ) -> CallOptions {
         if self.route == StepRoute::Source && signed_reasoning {
-            self.removed = return_path::strip(conversation, &mut opts.prompt);
+            self.removed = return_path::strip(conversation, sealed, &mut opts.prompt);
         }
         self.mark_return(opts)
     }
@@ -408,10 +410,12 @@ pub(crate) fn recorded_route(
 /// step went where its attempt recorded (`routed_model`, absent on a request to the episode's
 /// own model); any other episode's route is decided again from the session's state as of the
 /// step. A request to the episode's own model rendered for Anthropic Messages leaves out the
-/// fallback reasoning the live request left out, and a `client`-mode first request back carries
+/// fallback reasoning the live request left out, `sealed` holding the messages from before the
+/// window that it sent with reasoning, and a `client`-mode first request back carries
 /// the cache marker at the prefix its round kept, under the same checks.
 pub(crate) fn recorded_prepare(
     conversation: &broca_session_store::fold::conversation::Conversation,
+    sealed: &[std::sync::Arc<crate::compaction::sealed::SealedEntry>],
     operations: &broca_session_store::fold::operations::Operations,
     config: &serde_json::Value,
     step: u64,
@@ -446,7 +450,7 @@ pub(crate) fn recorded_prepare(
         .as_ref()
         .is_some_and(|frozen| frozen.family_id.thinking_is_prefix_bound())
     {
-        return_path::strip(conversation, &mut opts.prompt);
+        return_path::strip(conversation, sealed, &mut opts.prompt);
     }
     if client {
         // The round the step went back after is over in the state as of the step, or the live

@@ -1699,7 +1699,7 @@ pub use read::SealedConversation;
 mod tail;
 pub use read::{
     served_window, window_entries, window_entries_with, StoredEntry,
-    COMPACTION_PAGE_ENTRIES_IN_MEMORY, SEALED_ENTRIES_MAX_BYTES,
+    COMPACTION_PAGE_ENTRIES_IN_MEMORY, SEALED_ENTRIES_IN_MEMORY, SEALED_ENTRIES_MAX_BYTES,
 };
 mod stored;
 pub use stored::{replay_start, LogFrom, StoredRecords};

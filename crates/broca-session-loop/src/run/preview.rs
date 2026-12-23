@@ -387,6 +387,7 @@ async fn base_request<W: Writer>(
     }
     let mut opts = crate::compaction::offline_prompt_with_view(
         writer,
+        parts,
         &admission,
         bind,
         step_id,

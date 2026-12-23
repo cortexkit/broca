@@ -11,6 +11,13 @@
 use super::*;
 use crate::compaction::{cut_to_seal, seal_at_cut, Ctx};
 
+#[cfg(test)]
+thread_local! {
+    /// Has this thread's runs seal nothing, so a test can compare a session whose cuts were sealed
+    /// with one that kept every message in its window.
+    pub(crate) static NEVER_SEALS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Seals the history before the session's waiting cut, if there is one and no step is open.
 /// Returns whether the window moved. A seal that fails is logged and leaves the cut waiting: the
 /// run goes on with the longer log, and the next boundary tries again.
@@ -22,6 +29,10 @@ pub(super) async fn seal<W: Writer, P, T>(
 ) -> bool {
     // A process that is stopping has little time left; the next one seals before its first step.
     if seams.stop.is_cancelled() || seams.is_accepting_drain() {
+        return false;
+    }
+    #[cfg(test)]
+    if NEVER_SEALS.with(std::cell::Cell::get) {
         return false;
     }
     let Some(ordinal) = cut_to_seal(writer, ctx) else {

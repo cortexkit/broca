@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "broca-neutral"
-version = "0.4.278"
+version = "0.4.280"
 dependencies = [
  "base64",
  "broca-protocol",

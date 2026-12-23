@@ -191,11 +191,32 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
                     )
                     .await?
                 };
-                for (_, record) in records.into_iter().filter(|(seq, _)| entry.keeps(*seq)) {
-                    conversation.apply(&record).map_err(not_folded)?;
+                let mut pruned = Vec::new();
+                for (seq, record) in records.into_iter().filter(|(seq, _)| entry.keeps(*seq)) {
+                    if holds_stubs(&record) {
+                        pruned.push(seq);
+                    }
+                    conversation
+                        .apply_at(Some(seq), &record)
+                        .map_err(not_folded)?;
                 }
-                let read =
+                let mut read =
                     window_entries(&conversation, next, limit - out.len()).map_err(not_held)?;
+                // A tool turn's results come from the same records as the message that called the
+                // tools, but only that message had parts to remove.
+                if !pruned.is_empty() {
+                    for entry in &mut read {
+                        if entry.message.role == broca_protocol::content::Role::Tool {
+                            continue;
+                        }
+                        entry.pruned =
+                            conversation
+                                .window_message(entry.ordinal)
+                                .is_some_and(|message| {
+                                    message.sources().iter().any(|seq| pruned.contains(seq))
+                                });
+                    }
+                }
                 if let Some(last) = read.last() {
                     next = last.ordinal + 1;
                 }
@@ -643,6 +664,15 @@ fn not_folded(error: crate::fold::conversation::FoldError) -> SessionError {
             SessionError::UnsupportedImportedDisplay
         }
         error => SessionError::Fold(format!("conversation: {error:?}")),
+    }
+}
+
+/// Whether a seal removed opaque parts from the message of `record` (see `crate::prune`).
+fn holds_stubs(record: &Record) -> bool {
+    match record {
+        Record::Assistant(assistant) => !assistant.pruned.is_empty(),
+        Record::Input(input) => !input.pruned.is_empty(),
+        _ => false,
     }
 }
 

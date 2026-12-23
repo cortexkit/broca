@@ -32,7 +32,10 @@ pub(super) fn routed_options<W: Writer, P: Provider, T>(
     step: u64,
     source: CallOptions,
     fallback: &mut Option<CallOptions>,
-    (media, compaction): (&mut crate::compaction::media::Step, bool),
+    (media, compaction): (
+        &mut crate::compaction::media::Step,
+        Option<&crate::compaction::Ctx>,
+    ),
 ) -> Arc<CallOptions> {
     let target = route.fallback_target();
     let mut opts = target
@@ -40,9 +43,11 @@ pub(super) fn routed_options<W: Writer, P: Provider, T>(
         .and_then(|_| fallback.take())
         .unwrap_or(source);
     media.use_fallback(target.is_some());
-    opts.media_fit = media.fit(compaction && opts.media_fit.managed());
+    opts.media_fit = media.fit(compaction.is_some() && opts.media_fit.managed());
+    let front = compaction.map(|ctx| ctx.window.sealed());
     Arc::new(route.prepare(
         writer.conversation(),
+        front.as_deref().map_or(&[], |front| &front.messages),
         reserve_for(writer, step, opts, target),
         seams.provider.reasoning_is_prefix_bound(),
     ))

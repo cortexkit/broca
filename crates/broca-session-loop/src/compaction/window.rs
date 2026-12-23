@@ -23,7 +23,7 @@
 //! the records its content came from, which never change, and its entry state, whose facts name
 //! the message by an id no other message of any session has. A seal moves the window's start
 //! forward, and the entries of the messages it moved out go. A window that starts earlier
-//! replaces everything kept. The sealed entries the views name come in front of the window's,
+//! replaces everything kept. The sealed entries the views need come in front of the window's,
 //! rebuilt when the views or the window's start change.
 //!
 //! An enrollment changes how messages placed before it are served, but never under a kept
@@ -45,7 +45,8 @@ use cortexkit_role_compaction::part::{Part, PartBody};
 use cortexkit_role_compaction::read::Entry;
 
 use super::prompt::KeptPrompt;
-use super::{BuiltFor, Transcript};
+use super::sealed::Front;
+use super::{BuiltFor, SealedMessages, Transcript};
 
 /// What a run keeps of the transcript between its steps' reads. Every read the run makes shares
 /// one: cloning it shares the kept projection. A new one keeps nothing, and the first read
@@ -63,9 +64,6 @@ struct Standing {
     copied: bool,
 }
 
-/// The texts delivered with each message, by the id of the message.
-type DeliveredTexts = Vec<(String, Vec<Delivered>)>;
-
 #[derive(Default)]
 struct Kept {
     /// The ordinal the kept window starts at; `None` before the first read.
@@ -81,8 +79,7 @@ struct Kept {
     open: Option<OpenRides>,
     /// What decided which sealed entries are in front; `None` when there are none.
     sealed_for: Option<BuiltFor>,
-    sealed_messages: crate::compaction::SealedMessages,
-    sealed_delivered: Arc<DeliveredTexts>,
+    sealed_messages: SealedMessages,
     /// The ride envelopes of the sealed entries and the served window entries, rebuilt from them
     /// when `rides_stale` is set.
     rides: Arc<RideEnvelopes>,
@@ -280,8 +277,8 @@ impl Kept {
 
     fn rebuild_rides(&mut self) {
         let mut rides = RideEnvelopes::default();
-        for (mid, delivered) in self.sealed_delivered.iter() {
-            crate::entries::push_rides(&mut rides, mid, delivered);
+        for sealed in &self.sealed_messages.messages {
+            crate::entries::push_rides(&mut rides, &sealed.entry.mid, &sealed.state.delivered);
         }
         for kept in &self.states {
             if let (false, Some(facts)) = (kept.suppressed, &kept.state.facts) {
@@ -348,8 +345,9 @@ impl Kept {
             })
             .chain(
                 self.sealed_messages
+                    .messages
                     .iter()
-                    .flat_map(|(_, message)| &message.content),
+                    .flat_map(|sealed| &sealed.message.content),
             )
             .filter_map(|block| match block {
                 ContentBlock::ToolResult(result) => match &result.output {
@@ -388,8 +386,7 @@ impl Kept {
             + entries
             + states
             + open
-            + self.sealed_messages.heap_bytes()
-            + self.sealed_delivered.heap_bytes()
+            + self.sealed_messages.held_bytes()
             + self.prompt.as_ref().map_or(0, KeptPrompt::held_bytes)
             + 2 * std::mem::size_of::<usize>()
             + std::mem::size_of::<RideEnvelopes>()
@@ -551,6 +548,7 @@ impl WindowTranscript {
                     next: None,
                     state: state.clone(),
                     open: true,
+                    pruned: false,
                 },
             );
             let entry = project(&stored)?;
@@ -605,38 +603,37 @@ impl WindowTranscript {
         self.0.lock().expect("window transcript").sealed_for.clone()
     }
 
-    /// Puts `entries` in front of the window's, as the sealed entries the views under `key` name,
-    /// with their messages and delivered texts. Nothing changes when the same views are kept and
-    /// there are no sealed entries either way.
-    pub(super) fn set_sealed(
-        &self,
-        key: Option<BuiltFor>,
-        entries: Vec<Entry>,
-        messages: Vec<(u64, Arc<Message>)>,
-        delivered: DeliveredTexts,
-    ) {
+    /// Puts the entries of `front`, the sealed messages the views under `key` need, in front of
+    /// the window's. Nothing changes when the same views are kept and there are no sealed entries
+    /// either way.
+    pub(super) fn set_sealed(&self, key: Option<BuiltFor>, front: Front) {
         let mut kept = self.0.lock().expect("window transcript");
-        if kept.sealed == 0 && entries.is_empty() && kept.sealed_for == key {
+        if kept.sealed == 0 && front.messages.is_empty() && kept.sealed_for == key {
             return;
         }
         if !kept.rides_stale {
             // The rides of the sealed entries in front change with them; the window's stay.
-            let old = Arc::clone(&kept.sealed_delivered);
+            let old = Arc::clone(&kept.sealed_messages);
             let rides = Arc::make_mut(&mut kept.rides);
-            for (mid, delivered) in old.iter() {
-                crate::entries::forget_rides(rides, mid, delivered);
+            for sealed in &old.messages {
+                crate::entries::forget_rides(rides, &sealed.entry.mid, &sealed.state.delivered);
             }
-            for (mid, delivered) in &delivered {
-                crate::entries::push_rides(rides, mid, delivered);
+            for sealed in &front.messages {
+                crate::entries::push_rides(rides, &sealed.entry.mid, &sealed.state.delivered);
             }
         }
         let sealed = kept.sealed;
-        let count = entries.len();
+        let count = front.messages.len();
+        let entries = front.messages.iter().map(|sealed| sealed.entry.clone());
         Arc::make_mut(&mut kept.entries).splice(..sealed, entries);
         kept.sealed = count;
         kept.sealed_for = key;
-        kept.sealed_messages = Arc::new(messages);
-        kept.sealed_delivered = Arc::new(delivered);
+        kept.sealed_messages = Arc::new(front);
+    }
+
+    /// The sealed messages in front of the kept transcript's window.
+    pub(crate) fn sealed(&self) -> SealedMessages {
+        Arc::clone(&self.0.lock().expect("window transcript").sealed_messages)
     }
 
     /// The transcript as kept: shared, so dropping it drops a reference rather than the window.
@@ -658,14 +655,6 @@ impl WindowTranscript {
             sealed: Arc::clone(&kept.sealed_messages),
             rides,
         }
-    }
-
-    /// How many sealed entries the kept transcript puts in front of the window's, and the texts
-    /// delivered with each.
-    #[cfg(debug_assertions)]
-    pub(super) fn sealed_front(&self) -> (usize, Arc<DeliveredTexts>) {
-        let kept = self.0.lock().expect("window transcript");
-        (kept.sealed, Arc::clone(&kept.sealed_delivered))
     }
 }
 

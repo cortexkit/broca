@@ -771,6 +771,14 @@ impl Writer for Logging<'_, '_> {
         Writer::entries_by_mid(&*self.session, mids).await
     }
 
+    async fn entries_between(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
+        Writer::entries_between(&*self.session, from, through).await
+    }
+
     async fn sealed_derived(
         &self,
     ) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>, SessionError> {

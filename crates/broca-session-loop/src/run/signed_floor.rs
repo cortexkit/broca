@@ -65,6 +65,33 @@ impl ToolSetCache {
     }
 }
 
+/// Moves the run's cutoff when the compaction view its step applied brought back messages that
+/// lost signed reasoning in a seal (`compaction::moved_cutoff`), as a plan applied between two
+/// steps moves it: the step's attempts record it, and every later request and rebuild follows
+/// their record. `episodes`, the run list the run's requests share, states it from here on.
+pub(super) async fn follow_view<W: Writer>(
+    writer: &W,
+    admission: &Admission,
+    compaction: Option<&crate::compaction::Ctx>,
+    floors: &mut ToolSetCache,
+    episodes: &mut Arc<RenderHistory>,
+) -> Result<(), LoopError> {
+    let Some(ctx) = compaction else {
+        return Ok(());
+    };
+    let floor = episodes.signed_floor;
+    if let Some(boundary) = crate::compaction::moved_cutoff(writer, admission, ctx, floor).await? {
+        let mut history = RenderHistory::clone(episodes);
+        history.signed_floor = Some(boundary.ordinal);
+        *episodes = Arc::new(history);
+        floors.current = Some(Cut {
+            ordinal: Some(boundary.ordinal),
+            through: Some(boundary.mid),
+        });
+    }
+    Ok(())
+}
+
 pub(super) async fn unavailable<W: Writer, P, T>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,

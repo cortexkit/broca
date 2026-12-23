@@ -173,6 +173,11 @@ pub enum Request {
         mids: Vec<String>,
         reply: Reply<Vec<StoredEntry>>,
     },
+    EntriesBetween {
+        from: u64,
+        through: u64,
+        reply: Reply<Vec<StoredEntry>>,
+    },
     SealedDerived {
         reply: Reply<Option<Arc<dyn std::any::Any + Send + Sync>>>,
     },
@@ -787,6 +792,19 @@ impl Writer for ActorWriter {
         .await
     }
 
+    async fn entries_between(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<StoredEntry>, SessionError> {
+        self.ask(|reply| Request::EntriesBetween {
+            from,
+            through,
+            reply,
+        })
+        .await
+    }
+
     async fn sealed_derived(
         &self,
     ) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>, SessionError> {
@@ -1027,6 +1045,13 @@ impl RunLink {
             }
             Request::EntriesByMid { mids, reply } => {
                 let _ = reply.send(session.entries_by_mid(&mids).await);
+            }
+            Request::EntriesBetween {
+                from,
+                through,
+                reply,
+            } => {
+                let _ = reply.send(session.entries_between(from, through).await);
             }
             Request::SealedDerived { reply } => {
                 let _ = reply.send(session.sealed_derived().await);

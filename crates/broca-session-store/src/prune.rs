@@ -1,9 +1,11 @@
 //! Pruning opaque reasoning from records that leave the open log.
 //!
-//! Below a compaction cut nothing is rendered again, so a seal drops the opaque provider payloads
-//! of finished runs: encrypted reasoning, redacted thinking, thinking signatures, Gemini thought
-//! signatures and the provider state attached to text. These are about a quarter of all stored
-//! bytes and nothing reads them once they're below the cut.
+//! What a compaction cut hides is seldom sent to the model again, so a seal drops the opaque
+//! provider payloads of finished runs: encrypted reasoning, redacted thinking, thinking
+//! signatures, Gemini thought signatures and the provider state attached to text. These are about
+//! a quarter of all stored bytes. A later compaction view may cut earlier and bring such messages
+//! back into the request. They are then sent without their pruned parts, as messages that never
+//! had them.
 //!
 //! Each removed payload leaves a stub on its record: which content block and field held it, its
 //! size, and a keyed digest of it. So a history read can say truthfully that reasoning was there

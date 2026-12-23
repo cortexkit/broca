@@ -58,6 +58,7 @@ pub fn restore_repetition_guidance_seeded(
 /// [`restore_repetition_guidance`] one message at a time, for a caller that keeps a run's
 /// guided prompt and adds each new message as it comes: guiding a run's model-step messages
 /// one by one, in order, gives each the warnings the whole-slice fold gives it.
+#[derive(Clone)]
 pub struct RepetitionGuidance(RepetitionFold);
 
 impl RepetitionGuidance {

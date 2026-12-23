@@ -761,6 +761,14 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.inner.entries_by_mid(mids).await
     }
 
+    async fn entries_between(
+        &self,
+        from: u64,
+        through: u64,
+    ) -> Result<Vec<broca_session_store::session::StoredEntry>, SessionError> {
+        self.inner.entries_between(from, through).await
+    }
+
     async fn sealed_derived(
         &self,
     ) -> Result<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>, SessionError> {
