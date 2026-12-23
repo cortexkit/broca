@@ -63,6 +63,9 @@ struct Standing {
     copied: bool,
 }
 
+/// The texts delivered with each message, by the id of the message.
+type DeliveredTexts = Vec<(String, Vec<Delivered>)>;
+
 #[derive(Default)]
 struct Kept {
     /// The ordinal the kept window starts at; `None` before the first read.
@@ -79,7 +82,7 @@ struct Kept {
     /// What decided which sealed entries are in front; `None` when there are none.
     sealed_for: Option<BuiltFor>,
     sealed_messages: crate::compaction::SealedMessages,
-    sealed_delivered: Arc<Vec<(String, Vec<Delivered>)>>,
+    sealed_delivered: Arc<DeliveredTexts>,
     /// The ride envelopes of the sealed entries and the served window entries, rebuilt from them
     /// when `rides_stale` is set.
     rides: Arc<RideEnvelopes>,
@@ -610,7 +613,7 @@ impl WindowTranscript {
         key: Option<BuiltFor>,
         entries: Vec<Entry>,
         messages: Vec<(u64, Arc<Message>)>,
-        delivered: Vec<(String, Vec<Delivered>)>,
+        delivered: DeliveredTexts,
     ) {
         let mut kept = self.0.lock().expect("window transcript");
         if kept.sealed == 0 && entries.is_empty() && kept.sealed_for == key {
@@ -660,7 +663,7 @@ impl WindowTranscript {
     /// How many sealed entries the kept transcript puts in front of the window's, and the texts
     /// delivered with each.
     #[cfg(debug_assertions)]
-    pub(super) fn sealed_front(&self) -> (usize, Arc<Vec<(String, Vec<Delivered>)>>) {
+    pub(super) fn sealed_front(&self) -> (usize, Arc<DeliveredTexts>) {
         let kept = self.0.lock().expect("window transcript");
         (kept.sealed, Arc::clone(&kept.sealed_delivered))
     }

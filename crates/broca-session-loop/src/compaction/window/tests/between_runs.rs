@@ -381,7 +381,7 @@ async fn chat(seed: u64, hands_over: bool, happened: &mut Happened) -> (Vec<Stri
             render_config: None,
             // A chat's older runs count repeated calls from an assistant message of their input
             // on, its newer ones from the model's first answer.
-            after_input: seed % 2 == 0 && at > 5,
+            after_input: seed.is_multiple_of(2) && at > 5,
         };
         let sent = run_in(
             hands_over.then_some(&compaction),
