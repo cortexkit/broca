@@ -47,6 +47,7 @@ use broca_session_store::record::RunStart;
 use broca_session_store::session::{Session, StoredEntry};
 use serde_json::value::{to_raw_value, RawValue};
 
+use crate::chat_border::{page_start, Served};
 use crate::store_open::StoreRuntime;
 
 /// The refusal code of an operation this build doesn't serve for a session kept in the new
@@ -55,12 +56,6 @@ pub const NOT_SERVED_ON_NEW_STORAGE: &str = "not_served_on_new_storage";
 
 fn internal(message: impl Into<String>) -> Refusal {
     Refusal::new("internal_error", message, None)
-}
-
-/// How many messages the session's transcript holds as reads serve it
-/// (`store_read::transcript_len`).
-fn transcript_len<B: SessionBackend>(session: &Session<B>) -> u64 {
-    crate::store_read::transcript_len(session)
 }
 
 /// Whether the session is on the current compaction contract (`Operations::on_contract`): its
@@ -502,7 +497,7 @@ thread_local! {
 pub async fn all_entries<B: SessionBackend>(session: &Session<B>) -> Result<Vec<Entry>, String> {
     #[cfg(test)]
     WHOLE_READS.with(|reads| reads.set(reads.get() + 1));
-    entries_from(session, 1).await
+    entries_from(session, session.first_ordinal()).await
 }
 
 /// The compaction transcript from `from`, projecting the sealed part in bounded batches.
@@ -590,7 +585,7 @@ pub async fn entries_page<B: SessionBackend>(
     let _timing = broca_session_store::metrics::Phase::EntriesPage
         .start()
         .with_session(|| Some(session.address().0.clone()));
-    let len = transcript_len(session);
+    let served = Served::of(session);
     // A read by ids or by part numbers reads only the entries it names, found by their ids or by
     // a search over the numbering, never the whole transcript. A compaction provider asks for a
     // few named entries this way when a session starts with it, and on a head with hundreds of
@@ -600,7 +595,7 @@ pub async fn entries_page<B: SessionBackend>(
             after_ordinal,
             limit,
         } => {
-            let from = after_ordinal.unwrap_or(0).saturating_add(1);
+            let from = page_start(after_ordinal.unwrap_or(0).saturating_add(1), served.first);
             let count = count_with_lookahead(*limit);
             crate::store_read::served_compaction_entries(session, from, count).await
         }
@@ -618,7 +613,7 @@ pub async fn entries_page<B: SessionBackend>(
         .await
         .map_err(|error| format!("{error:?}"))?;
     let entries = stored.iter().map(project).collect::<Result<Vec<_>, _>>()?;
-    let head = entries_head(session, len, entries.last()).await?;
+    let head = entries_head(session, served, entries.last()).await?;
     Ok(broca_core::compaction_v2::views::page(
         &entries, request, head,
     ))
@@ -634,14 +629,14 @@ fn count_with_lookahead(limit: Option<u64>) -> usize {
 
 async fn entries_head<B: SessionBackend>(
     session: &Session<B>,
-    len: u64,
+    served: Served,
     last: Option<&Entry>,
 ) -> Result<Head, String> {
     let newest = match last {
-        Some(last) if last.ordinal >= len => Some(cursor(last)),
-        _ if len == 0 => None,
+        Some(last) if last.ordinal >= served.newest => Some(cursor(last)),
+        _ if served.last_ordinal().is_none() => None,
         _ => {
-            let last = crate::store_read::served_compaction_entries(session, len, 1)
+            let last = crate::store_read::served_compaction_entries(session, served.newest, 1)
                 .await
                 .map_err(|error| format!("{error:?}"))?;
             last.first().map(project).transpose()?.as_ref().map(cursor)
@@ -669,8 +664,10 @@ pub struct HistoryHead {
     /// session whose creation never committed.
     pub incarnation: String,
     pub history_version: u64,
-    /// The newest message's ordinal, counting from 1; `None` for an empty transcript.
+    /// The newest message's number in the chat; `None` for a session with no message.
     pub last_ordinal: Option<u64>,
+    /// The number the session's first message has, or takes when it is written.
+    pub first_ordinal: u64,
     /// The ordinal (from 1) of the message the read names by id, when the session holds one by
     /// that id. Only the store resolves its own ids: they aren't positions.
     pub mid_ordinal: Option<u64>,
@@ -696,6 +693,7 @@ pub async fn history_head(
             incarnation: "unwritten".into(),
             history_version: 0,
             last_ordinal: None,
+            first_ordinal: 1,
             mid_ordinal: None,
         }),
     }
@@ -706,10 +704,9 @@ pub async fn history_head_of<B: SessionBackend>(
     session: &Session<B>,
     mid: Option<&str>,
 ) -> Result<HistoryHead, crate::serve::ServeError> {
-    let len = transcript_len(session);
+    let served = Served::of(session);
     let mid_ordinal = match mid {
-        Some(mid) => session
-            .find_message(mid)
+        Some(mid) => crate::chat_border::message_by_id(session, mid)
             .await
             .map_err(|error| crate::store_read::read_failed(&session.head().triple, None, error))?,
         None => None,
@@ -721,7 +718,8 @@ pub async fn history_head_of<B: SessionBackend>(
             head.history_version,
             crate::store_exposure::clean_imports(&session.operations),
         ),
-        last_ordinal: (len > 0).then_some(len),
+        last_ordinal: served.last_ordinal(),
+        first_ordinal: served.first,
         mid_ordinal,
     })
 }

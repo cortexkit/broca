@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
+    chat_border::page_start,
     registry::LineageKey,
     serve::{ServeError, ServeHandler, SessionReadMessage, SessionReadRequest},
 };
@@ -171,12 +172,13 @@ pub async fn read<H: ServeHandler + ?Sized>(
 
     // The store's own ids aren't positions, so it resolves a named message itself.
     let store_mid = store.as_ref().map(|store| store.mid_ordinal);
+    // The number of the session's first message, not of the first one kept for the model.
+    let first_ordinal = store.as_ref().map_or(1, |store| store.first_ordinal);
     let head = match store {
         Some(store) => broca_wire::HeadResponse {
             incarnation: store.incarnation,
             history_version: store.history_version,
             last_ordinal: store.last_ordinal,
-            first_ordinal: store.last_ordinal.map(|_| 1),
             ..Default::default()
         },
         None => handler.head(session).await?,
@@ -209,7 +211,9 @@ pub async fn read<H: ServeHandler + ?Sized>(
         );
     }
     let lineage = head.incarnation.clone();
-    let end = head.last_ordinal.map_or(1, |last| last.saturating_add(1));
+    let end = head
+        .last_ordinal
+        .map_or(first_ordinal, |last| last.saturating_add(1));
     let (boundary, backward) = match mode {
         HistoryMode::Newest => (end, true),
         HistoryMode::Cursor(token) => {
@@ -241,7 +245,7 @@ pub async fn read<H: ServeHandler + ?Sized>(
             (at, matches!(mode, HistoryMode::BeforeMid(_)))
         }
         HistoryMode::FromOrdinal(at) | HistoryMode::BeforeOrdinal(at) => {
-            let at = at.max(1);
+            let at = page_start(at, first_ordinal);
             if at >= end {
                 return Err(refused(
                     "unknown_ordinal",
@@ -256,7 +260,7 @@ pub async fn read<H: ServeHandler + ?Sized>(
         .unwrap_or(100)
         .min(broca_core::SESSION_READ_MAX_LIMIT);
     let start = if backward {
-        boundary.saturating_sub(limit).max(1)
+        page_start(boundary.saturating_sub(limit), first_ordinal)
     } else {
         boundary
     };
@@ -362,7 +366,7 @@ pub async fn read<H: ServeHandler + ?Sized>(
             .and_then(|entry| entry["ordinal"].as_u64())
             .map_or(stop, |last| last + 1);
         let mut page = serde_json::json!({"messages": [], "incarnation": lineage, "history_version": head.history_version});
-        if first > 1 {
+        if first > first_ordinal {
             page["older"] = cursor(&lineage, head.history_version, first, true).into();
         }
         if after < end {

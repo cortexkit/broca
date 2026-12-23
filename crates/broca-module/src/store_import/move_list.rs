@@ -292,6 +292,7 @@ struct DestinationPart {
 
 /// Builds the request once, using the entry ids, ordinals and digest of the staged import. The
 /// stored metadata identifies the bytes without having to reconstruct them when a caller retries.
+/// `appends_in_conversation` and `first_ordinal` are the destination's, as it folds its rows.
 pub(crate) fn seal(
     destination: &BindIdentity,
     requested: &SealMoveList,
@@ -299,12 +300,12 @@ pub(crate) fn seal(
     seed: &Seed,
     now: u64,
     tag_floor: u64,
-    appends_in_conversation: bool,
+    (appends_in_conversation, first_ordinal): (bool, u64),
 ) -> Result<(SealedMove, Vec<u8>), ImportRefusal> {
     let (newest, messages) = {
         // Match the destination's fold: delivered text can be kept separately or joined into
         // the tool result, which changes the tool part's digest.
-        let conversation = super::fold_seed(&seed.records, appends_in_conversation)?;
+        let conversation = super::fold_seed(&seed.records, appends_in_conversation, first_ordinal)?;
         let newest = super::newest_of_seed(&conversation)?;
         let messages = rows(source, seed, &conversation, &newest)?;
         (newest, messages)
@@ -426,7 +427,7 @@ fn rows(
         .filter_map(|row| row.entry.map(|entry| (entry, &row.mid)));
     let mut last = None;
     for (index, (entry, mid)) in entries.enumerate() {
-        if entry != index as u64 + 1 {
+        if entry != conversation.first_ordinal() + index as u64 {
             return Err(bad_source_map(
                 "the source map does not follow the destination entries in order",
             ));
@@ -680,6 +681,8 @@ mod tests {
                 now_ms: 0,
                 prefix: "gfeed",
                 first_seq: 0,
+                first_ordinal: 1,
+                tag_before: 0,
             },
         )
         .unwrap();
@@ -692,7 +695,7 @@ mod tests {
             ],
         }))
         .unwrap();
-        let conversation = super::super::fold_seed(&seed.records, false).unwrap();
+        let conversation = super::super::fold_seed(&seed.records, false, 1).unwrap();
         let newest = super::super::newest_of_seed(&conversation).unwrap();
         let rows = rows(&source, &seed, &conversation, &newest).unwrap();
         (seed, rows)

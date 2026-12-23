@@ -1127,6 +1127,10 @@ async fn input_of(session: &Session<LocalBackend>, run: &str) -> u64 {
 /// and after a revert, closed and open.
 #[tokio::test]
 async fn every_read_equals_a_fresh_views_at_every_step() {
+    crate::chat_start::at_each_start(every_read_equals_a_fresh_views_at_every_step_at).await;
+}
+
+async fn every_read_equals_a_fresh_views_at_every_step_at() {
     let m = module(vec![
         read_step("a1"),
         text_step("a2", "one"),

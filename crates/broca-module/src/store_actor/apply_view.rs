@@ -281,7 +281,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let substep = Instant::now();
             let mut entries = self.entries_to_check(received.view()).await?;
             #[cfg(test)]
-            if crate::store_read::transcript_len(&self.session) > 300_000 {
+            if crate::chat_border::Served::of(&self.session).count() > 300_000 {
                 eprintln!(
                     "entries_to_check {:?} ({})",
                     substep.elapsed(),
@@ -298,7 +298,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .await
             .map_err(|error| format!("{error:?}"))?;
             #[cfg(test)]
-            if crate::store_read::transcript_len(&self.session) > 300_000 {
+            if crate::chat_border::Served::of(&self.session).count() > 300_000 {
                 eprintln!("signed_floor {:?} ({floor:?})", substep.elapsed());
             }
             #[cfg(test)]
@@ -311,7 +311,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     .await
                     .map_err(|error| format!("{error:?}"))?;
             #[cfg(test)]
-            if crate::store_read::transcript_len(&self.session) > 300_000 {
+            if crate::chat_border::Served::of(&self.session).count() > 300_000 {
                 eprintln!("floor_through {:?} ({floor:?})", substep.elapsed());
             }
             #[cfg(test)]
@@ -319,7 +319,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let conditions =
                 v2::host::conditions(&config, &entries, false, None, floor.as_deref())?;
             #[cfg(test)]
-            if crate::store_read::transcript_len(&self.session) > 300_000 {
+            if crate::chat_border::Served::of(&self.session).count() > 300_000 {
                 eprintln!("conditions {:?}", substep.elapsed());
             }
             #[cfg(test)]
@@ -387,7 +387,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return crate::store_entries::all_entries(&self.session).await;
         };
         let before = self.summary_before();
-        if before == 1 {
+        let first = self.session.first_ordinal();
+        if before == first {
             return crate::store_entries::all_entries(&self.session).await;
         }
         let history = History::of(&self.session);
@@ -395,7 +396,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let cached = self.sealed_view_summaries.get(address, &history, before);
         let cold = cached.is_none();
         let mut summary =
-            cached.unwrap_or_else(|| std::sync::Arc::new(SealedSummary::new(history)));
+            cached.unwrap_or_else(|| std::sync::Arc::new(SealedSummary::new(history, first)));
         // A later seal grows the immutable prefix. Catch up only its newly sealed entries.
         if summary.before < before && summary.ordinals().is_some() {
             let result = self
@@ -424,7 +425,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .conversation
             .window_start()
             .saturating_sub(1)
-            .max(1)
+            .max(self.session.first_ordinal())
     }
 
     pub(super) fn forget_stale_view_summary(&self) {
@@ -578,7 +579,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         floor: Option<&str>,
         plan_version: v2::conditions::ViewPlanVersion,
     ) -> Result<(), String> {
-        if crate::store_read::transcript_len(&self.session) > CROSS_CHECK_ENTRIES {
+        if crate::chat_border::Served::of(&self.session).count() > CROSS_CHECK_ENTRIES {
             return Ok(());
         }
         let every = crate::store_entries::all_entries(&self.session).await?;

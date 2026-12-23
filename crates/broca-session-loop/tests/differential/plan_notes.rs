@@ -574,6 +574,9 @@ pub(super) use legacy_echo::legacy_echo_blob;
 #[path = "plan_notes/legacy_operator_aliases.rs"]
 mod legacy_operator_aliases;
 
+#[path = "plan_notes/long_chat.rs"]
+mod long_chat;
+
 #[path = "plan_notes/revision14.rs"]
 pub(super) mod revision14;
 

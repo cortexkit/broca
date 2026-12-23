@@ -260,8 +260,7 @@ pub async fn tag_location<B: SessionBackend>(
         found: None,
         indexed_through: u64::MAX,
     };
-    let Some(entry) = session
-        .tagged_entry(tag)
+    let Some(entry) = crate::chat_border::entry_by_shown_number(session, tag)
         .await
         .map_err(|error| format!("finding part number {tag}: {error:?}"))?
     else {

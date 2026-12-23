@@ -1018,13 +1018,14 @@ async fn an_imported_head_is_created_in_the_durable_root_and_reopens_from_it() {
     );
     assert_eq!(reply.imported_messages, 4);
     assert_eq!(runtime.class_of(&key).unwrap(), Some(StorageClass::Durable));
-    let written = crate::store_read::transcript_len(
+    let written = crate::chat_border::Served::of(
         &runtime
             .current_view(&key)
             .await
             .unwrap()
             .expect("the imported session reads"),
-    );
+    )
+    .count();
     assert!(written > 0);
     for class in StorageClass::ALL {
         assert_eq!(
@@ -1048,7 +1049,7 @@ async fn an_imported_head_is_created_in_the_durable_root_and_reopens_from_it() {
         .await
         .unwrap()
         .expect("the imported session reads");
-    assert_eq!(crate::store_read::transcript_len(&view), written);
+    assert_eq!(crate::chat_border::Served::of(&view).count(), written);
     let retry = imported(
         registry
             .route_store_command(&key, source.import(source.params("imp-1")))

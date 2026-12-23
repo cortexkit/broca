@@ -33,7 +33,11 @@ async fn stored(
 
 /// The registry's answer to a tag read of `tag` in call `call_key`'s request, from the session's
 /// owner on an unstamped route.
-async fn tag_read(side: &Side, tag: u64, call_key: &str) -> Result<TagReadAnswer, ServeError> {
+pub(super) async fn tag_read(
+    side: &Side,
+    tag: u64,
+    call_key: &str,
+) -> Result<TagReadAnswer, ServeError> {
     tag_read_as_owner(side, TagReadRequest::new(tag, call_key)).await
 }
 
@@ -70,13 +74,24 @@ async fn serve_tag_read(
     principal: &broca_protocol::BindPrincipal,
     scope: &broca_protocol::SendScope,
 ) -> Result<TagReadAnswer, ServeError> {
-    crate::serve::ServeHandler::tag_read(&side.registry, &side.key, request, Some(principal), scope)
-        .await
-        .map(|answer| answer.expect("the session is kept in the new storage"))
+    let request = chat_start::asked(serde_json::to_value(request).unwrap());
+    let request = serde_json::from_value(request).unwrap();
+    crate::serve::ServeHandler::tag_read(
+        &side.registry,
+        &side.key,
+        &request,
+        Some(principal),
+        scope,
+    )
+    .await
+    .map(|answer| {
+        let answer = answer.expect("the session is kept in the new storage");
+        serde_json::from_value(chat_start::value(serde_json::to_value(answer).unwrap())).unwrap()
+    })
 }
 
 /// The code a refused tag read answers with.
-fn refusal_code(result: Result<TagReadAnswer, ServeError>) -> &'static str {
+pub(super) fn refusal_code(result: Result<TagReadAnswer, ServeError>) -> &'static str {
     match result {
         Err(ServeError::TagReadRefused { code, .. }) => code,
         other => panic!("expected a tag read refusal, got {other:?}"),
@@ -84,7 +99,7 @@ fn refusal_code(result: Result<TagReadAnswer, ServeError>) -> &'static str {
 }
 
 /// The key of the session's one dispatched call, and the part numbers its batch's start recorded.
-async fn the_call(side: &Side) -> (String, BTreeSet<u64>) {
+pub(super) async fn the_call(side: &Side) -> (String, BTreeSet<u64>) {
     // An import's seeded run dispatched nothing, so the first intent is the run's own call.
     let records = stored(side).await.records_from(1).await.unwrap();
     let (at, intent) = records
@@ -113,6 +128,7 @@ fn expand(ranges: &[TagRange]) -> BTreeSet<u64> {
     ranges
         .iter()
         .flat_map(|range| range.first..=range.last)
+        .map(chat_start::tag)
         .collect()
 }
 
@@ -121,6 +137,13 @@ fn expand(ranges: &[TagRange]) -> BTreeSet<u64> {
 /// the message, display facts included.
 #[tokio::test]
 async fn each_number_the_calls_request_showed_resolves_to_its_part() {
+    chat_start::at_each_start(|| {
+        Box::pin(each_number_the_calls_request_showed_resolves_to_its_part_at())
+    })
+    .await;
+}
+
+async fn each_number_the_calls_request_showed_resolves_to_its_part_at() {
     let side = noted_session(vec![text_step("a4", "Noted.")]).await;
     // r1's step is the provider's first call; r2's tool turn its second.
     let shown_in_request = shown_numbers(&prompt_at(&side, 1));
@@ -149,15 +172,18 @@ async fn each_number_the_calls_request_showed_resolves_to_its_part() {
             "number {tag}"
         );
         assert!(!answer.host, "broca writes no host parts");
-        let mut read =
-            crate::serve::SessionReadRequest::new(side.key.clone(), Some(row.ordinal), Some(1));
+        let mut read = crate::serve::SessionReadRequest::new(
+            side.key.clone(),
+            Some(chat_start::asked_ordinal(row.ordinal)),
+            Some(1),
+        );
         read.include_display_facts = true;
         let page = crate::serve::ServeHandler::read(&side.registry, read)
             .await
             .unwrap();
         assert_eq!(
             serde_json::to_value(&answer.entry).unwrap(),
-            serde_json::to_value(&page.messages[0]).unwrap(),
+            chat_start::value(serde_json::to_value(&page.messages[0]).unwrap()),
             "number {tag}'s message, as session.read serves it with display facts"
         );
     }
@@ -167,6 +193,13 @@ async fn each_number_the_calls_request_showed_resolves_to_its_part() {
 /// as it does on a `session.read` that asks for them, and one that doesn't ask is told nothing.
 #[tokio::test]
 async fn a_number_on_an_ended_call_tells_its_end_as_the_page_does() {
+    chat_start::at_each_start(|| {
+        Box::pin(a_number_on_an_ended_call_tells_its_end_as_the_page_does_at())
+    })
+    .await;
+}
+
+async fn a_number_on_an_ended_call_tells_its_end_as_the_page_does_at() {
     let side = noted_session(vec![tool_step("a4"), text_step("a5", "Same again.")]).await;
     later_run(&side, "r3", "read a again").await;
     let records = stored(&side).await.records_from(1).await.unwrap();
@@ -196,11 +229,14 @@ async fn a_number_on_an_ended_call_tells_its_end_as_the_page_does() {
     let row = map_rows(&side)
         .await
         .into_iter()
-        .find(|row| row.ordinal == opted.messages[at].ordinal)
+        .find(|row| row.ordinal == chat_start::ordinal(opted.messages[at].ordinal))
         .expect("the message has a numbered part");
     let answer = tag_read(&side, row.tag, citing).await.unwrap();
     let answered = serde_json::to_value(&answer.entry).unwrap();
-    assert_eq!(answered, serde_json::to_value(&opted.messages[at]).unwrap());
+    assert_eq!(
+        answered,
+        chat_start::value(serde_json::to_value(&opted.messages[at]).unwrap())
+    );
     assert_eq!(
         answered["tool_times"],
         json!([{
@@ -218,6 +254,13 @@ async fn a_number_on_an_ended_call_tells_its_end_as_the_page_does() {
 /// part has: a citation can only name what the model read in that request.
 #[tokio::test]
 async fn a_number_the_calls_request_did_not_show_is_unknown_tag() {
+    chat_start::at_each_start(|| {
+        Box::pin(a_number_the_calls_request_did_not_show_is_unknown_tag_at())
+    })
+    .await;
+}
+
+async fn a_number_the_calls_request_did_not_show_is_unknown_tag_at() {
     let side = noted_session(vec![text_step("a4", "Noted.")]).await;
     let (key, shown) = the_call(&side).await;
     let rows = map_rows(&side).await;
@@ -239,6 +282,10 @@ async fn a_number_the_calls_request_did_not_show_is_unknown_tag() {
 
 #[tokio::test]
 async fn history_resolves_a_tag_below_the_citing_calls_cut() {
+    chat_start::at_each_start(history_resolves_a_tag_below_the_citing_calls_cut_at).await;
+}
+
+async fn history_resolves_a_tag_below_the_citing_calls_cut_at() {
     let side = side(
         vec![
             text_step("a1", "First reply."),
@@ -293,6 +340,13 @@ async fn history_resolves_a_tag_below_the_citing_calls_cut() {
 
 #[tokio::test]
 async fn history_refuses_numbers_not_assigned_when_the_call_was_rendered() {
+    chat_start::at_each_start(|| {
+        Box::pin(history_refuses_numbers_not_assigned_when_the_call_was_rendered_at())
+    })
+    .await;
+}
+
+async fn history_refuses_numbers_not_assigned_when_the_call_was_rendered_at() {
     let side = noted_session(vec![text_step("a4", "Noted.")]).await;
     let (key, shown) = the_call(&side).await;
     let rows = map_rows(&side).await;
@@ -310,6 +364,10 @@ async fn history_refuses_numbers_not_assigned_when_the_call_was_rendered() {
 /// A key no call of the session has names no request.
 #[tokio::test]
 async fn a_key_no_call_has_is_unknown_call() {
+    chat_start::at_each_start(a_key_no_call_has_is_unknown_call_at).await;
+}
+
+async fn a_key_no_call_has_is_unknown_call_at() {
     let side = noted_session(vec![text_step("a4", "Noted.")]).await;
     let (_, shown) = the_call(&side).await;
     let tag = *shown.iter().next().unwrap();
@@ -339,6 +397,10 @@ async fn a_session_never_written_has_no_call_and_no_run() {
 /// numbers no longer resolve, though its records stay in the log.
 #[tokio::test]
 async fn a_call_a_revert_removed_is_unknown_call() {
+    chat_start::at_each_start(a_call_a_revert_removed_is_unknown_call_at).await;
+}
+
+async fn a_call_a_revert_removed_is_unknown_call_at() {
     let side = noted_session(vec![text_step("a4", "Noted.")]).await;
     let (key, shown) = the_call(&side).await;
     let tag = *shown.iter().next().unwrap();
@@ -745,6 +807,13 @@ async fn app_message_session() -> Side {
 /// reader can tell the person's own words from a message a module wrote.
 #[tokio::test]
 async fn a_number_on_an_app_message_keeps_its_app_message_id() {
+    chat_start::at_each_start(
+        || Box::pin(a_number_on_an_app_message_keeps_its_app_message_id_at()),
+    )
+    .await;
+}
+
+async fn a_number_on_an_app_message_keeps_its_app_message_id_at() {
     let side = app_message_session().await;
     let (key, shown) = the_call(&side).await;
     let rows = map_rows(&side).await;

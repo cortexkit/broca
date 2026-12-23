@@ -108,7 +108,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             // Too many running calls to list: every check reads the whole transcript.
             Some(cached) if cached.ordinals().is_none() => return false,
             Some(cached) => SealedSummary::clone(&cached),
-            None => SealedSummary::new(history),
+            None => SealedSummary::new(history, self.session.first_ordinal()),
         };
         if before - summary.before <= SUMMARIZED_INLINE {
             return false;

@@ -70,11 +70,12 @@ impl Refusal {
     }
 }
 
-/// Whether the conversation holds every message the session placed, with no cut marked and no
+/// Whether the conversation holds every message the session placed (a session that continues a
+/// chat placed none of the messages before its first), with no cut marked and no
 /// window change pending: the state an enrollment needs, since it decides about each earlier
 /// message.
 pub fn window_whole(conversation: &Conversation) -> bool {
-    conversation.window_start() == 1
+    conversation.window_start() == conversation.first_ordinal()
         && conversation.marker.is_none()
         && !conversation.window_pending
 }
@@ -166,14 +167,16 @@ pub async fn decide<W: Writer>(writer: &W, tag_floor: u64) -> Result<Decided, Lo
             "enrolling a session whose newest tool turn waits for results",
         ));
     }
-    if conversation.messages.len() as u64 != conversation.placed
+    let first = conversation.first_ordinal();
+    let placed = conversation.placed + 1 - first;
+    if conversation.messages.len() as u64 != placed
         || conversation.entries.len() != conversation.messages.len()
     {
         return Err(LoopError::Parts(format!(
             "the window holds {} messages and {} entries, but the session placed {}",
             conversation.messages.len(),
             conversation.entries.len(),
-            conversation.placed
+            placed
         )));
     }
     let starts: HashMap<u64, &str> = conversation
@@ -195,7 +198,7 @@ pub async fn decide<W: Writer>(writer: &W, tag_floor: u64) -> Result<Decided, Lo
         .zip(&conversation.entries)
         .enumerate()
     {
-        let ordinal = index as u64 + 1;
+        let ordinal = first + index as u64;
         let facts = state.facts.as_ref();
         if let Some(run) = starts.get(&ordinal) {
             input_of = Some(*run);

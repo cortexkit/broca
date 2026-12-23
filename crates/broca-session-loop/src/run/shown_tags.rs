@@ -18,7 +18,8 @@ pub(super) async fn shown_high<W: Writer>(
     let start = conversation.window_start();
     // History before the window was sealed at a compaction cut, whose marker records the highest
     // number shown through it; numbers never change at a cut.
-    let sealed_high = match (start > 1, &conversation.marker) {
+    let sealed = start > conversation.first_ordinal();
+    let sealed_high = match (sealed, &conversation.marker) {
         (false, _) => 0,
         (true, Some(marker)) => marker.checkpoint,
         (true, None) if conversation.session.archive => 0,

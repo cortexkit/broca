@@ -1724,7 +1724,7 @@ async fn final_message<B: SessionBackend>(
     // none of its own, else the transcript's start.
     let (placed, cleans_text, floor) = match unattributed.keys().next() {
         Some(&first) if placed.is_empty() => (unattributed, false, first),
-        _ => (placed, cleans_text, 1),
+        _ => (placed, cleans_text, session.first_ordinal()),
     };
     let Some((&last, _)) = placed.iter().next_back() else {
         return Err(FinalError::Damaged(

@@ -136,8 +136,8 @@ impl StoreHead {
 pub struct HeadFacts {
     /// The latest run's state, as `session.read` reports it beside a page.
     pub lineage_state: SessionReadLineageState,
-    /// How many messages the transcript holds.
-    pub prompt_len: u64,
+    /// The numbers of the messages the session holds.
+    pub served: crate::chat_border::Served,
     /// The first ordinal kept for the model and the entry just before it.
     pub model_cut: Option<(u64, HeadCut)>,
     /// For a run that ended interrupted, the reason its end recorded.
@@ -168,7 +168,7 @@ pub struct HeadFacts {
 pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
     let HeadFacts {
         lineage_state: state,
-        prompt_len,
+        served,
         model_cut,
         interrupt_reason,
         selection,
@@ -212,7 +212,10 @@ pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
     let (first_ordinal, cut) = match model_cut {
         Some((first, cut)) => (Some(first), Some(cut)),
         // A recorded session has an ordinal origin even before its first message.
-        None => ((updated_at.is_some() || prompt_len > 0).then_some(1), None),
+        None => {
+            let recorded = updated_at.is_some() || served.last_ordinal().is_some();
+            (recorded.then_some(served.first), None)
+        }
     };
     broca_wire::HeadResponse {
         mode3,
@@ -222,7 +225,7 @@ pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
         model,
         service_tier,
         usage: usage.filter(|usage| usage.consistent()),
-        last_ordinal: last_ordinal(prompt_len),
+        last_ordinal: served.last_ordinal(),
         first_ordinal,
         cut,
         last_run_state: state.last_run_id.map(|run_id| broca_wire::LastRunState {
@@ -243,10 +246,6 @@ pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
     }
 }
 
-fn last_ordinal(prompt_len: u64) -> Option<u64> {
-    (prompt_len > 0).then_some(prompt_len)
-}
-
 /// The revision of the transcript as served, not its storage generation or stored version.
 pub(crate) fn revision<B: SessionBackend>(
     session: &Session<B>,
@@ -260,7 +259,7 @@ pub(crate) fn revision<B: SessionBackend>(
         broca_session_store::codec::hex(&head.incarnation.0),
         version,
     );
-    match last_ordinal(crate::store_read::transcript_len(session)) {
+    match crate::chat_border::Served::of(session).last_ordinal() {
         Some(ordinal) => expect.with_last_ordinal(ordinal),
         None => expect,
     }
@@ -394,10 +393,11 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
                 read_render_config(run, start, parts, default_effort)?.flatten();
         }
     }
+    let served = crate::chat_border::Served::of(session);
     let mut reply = head_reply(HeadFacts {
         lineage_state: state,
-        prompt_len: page.prompt_len,
-        model_cut: Box::pin(model_cut(session, page.prompt_len, heads)).await?,
+        served,
+        model_cut: Box::pin(model_cut(session, served, heads)).await?,
         interrupt_reason,
         selection,
         run_model: latest_model,
@@ -518,9 +518,13 @@ fn last_run_reply_method(
         .and_then(|plan| plan.reply_method())
 }
 
+/// The first number kept for the model and the entry before it, when the applied view cuts the
+/// session's own messages. A cut right before the session's first message goes through one that
+/// an earlier part of the chat holds, which isn't read here, so it reads as no cut: the number
+/// kept from is the session's first either way.
 async fn model_cut<B: SessionBackend>(
     session: &Session<B>,
-    last: u64,
+    served: crate::chat_border::Served,
     heads: Option<&KeptHeads>,
 ) -> Result<Option<(u64, HeadCut)>, StoreHeadError> {
     let Some((marker, applied)) = session
@@ -534,8 +538,8 @@ async fn model_cut<B: SessionBackend>(
     // Applying a view and writing its marker are separate writes. An older marker does not
     // describe the new view, which may have no cut at all.
     let first = marker.first_kept_ordinal;
-    if marker.view_version != applied.view.version || !(2..=last.saturating_add(1)).contains(&first)
-    {
+    let after_a_message = served.first + 1..=served.newest.saturating_add(1);
+    if marker.view_version != applied.view.version || !after_a_message.contains(&first) {
         return Ok(None);
     }
     let key = CutKey {
