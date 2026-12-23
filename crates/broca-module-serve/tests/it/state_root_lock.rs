@@ -301,3 +301,35 @@ async fn a_killed_holder_frees_the_root_for_the_next_boot() {
     next.0.wait().unwrap();
     server.abort();
 }
+
+/// A new computer's state root lies in the data folder, where the logger writes before the root is
+/// locked. A umask that lets the group in, as Ubuntu's does, must not decide who can read it.
+#[cfg(unix)]
+#[test]
+fn a_new_state_root_is_the_owners_alone_whatever_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let machine = Machine::new("umask");
+    let output = broca_test_support::retry_executable_file_busy(|| {
+        std::process::Command::new("sh")
+            .args(["-c", "umask 002; exec \"$0\" \"$@\""])
+            .arg(env!("CARGO_BIN_EXE_ck-broca"))
+            .arg("--subc")
+            .arg(machine.connection_file())
+            .env("XDG_DATA_HOME", machine.0.join("data"))
+            .env("XDG_CONFIG_HOME", machine.0.join("config"))
+            .env("HOME", machine.0.join("home"))
+            // Refused right after the logger started, so the start goes no further.
+            .env("BROCA_CONFIG_PATH", machine.0.join("no-such-file"))
+            .env_remove("BROCA_STATE_ROOT")
+            .env_remove("SUBC_LAUNCH_NONCE")
+            .env_remove("SUBC_LAUNCH_NONCE_FD")
+            .env("SUBC_MODULE_ID", "broca")
+            .output()
+    })
+    .expect("run ck-broca");
+    assert!(!output.status.success(), "{output:?}");
+    let root = machine.0.join("data/cortexkit/broca");
+    assert!(root.join("logs").is_dir(), "the logger started: {output:?}");
+    let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "{mode:o}");
+}
