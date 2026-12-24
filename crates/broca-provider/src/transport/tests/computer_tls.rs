@@ -261,7 +261,9 @@ fn refused_code(error: &(dyn std::error::Error + 'static), code: &str) {
     assert_eq!(refused.provider_code.as_deref(), Some(code), "{refused:?}");
     if code == "tls_untrusted" {
         assert!(
-            refused.message.contains("an issuer that this computer doesn't trust"),
+            refused
+                .message
+                .contains("an issuer that this computer doesn't trust"),
             "{}",
             refused.message
         );
