@@ -4392,9 +4392,12 @@ async fn a_cancelled_write_that_started_finishes_and_answers_normally() {
     bind_test_route(&mut daemon, "writing").await;
     // The write's authorization holds it after it took its turn.
     test_request(&mut daemon, OP_WARM, 3).await;
-    tokio::time::timeout(Duration::from_secs(30), handler.entered.notified())
-        .await
-        .expect("the write asks for its authorization");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        handler.entered.notified(),
+    )
+    .await
+    .expect("the write asks for its authorization");
     write_frame(&mut daemon, &cancel_frame(1, 3)).await.unwrap();
     write_frame(
         &mut daemon,
