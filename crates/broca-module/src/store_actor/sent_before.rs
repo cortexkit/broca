@@ -14,6 +14,7 @@ use broca_protocol::{BindPrincipal, Delivery, RunFinishReason, RunId, Submission
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::head::EarlierPart;
 use broca_session_store::idindex::IdKind;
+use broca_session_store::imported_display::joined_sends;
 use broca_session_store::record::{EntryFacts, Record};
 use broca_session_store::session::{PartError, SealedPart, SessionError, StoredEntry};
 use cortexkit_role_llm_runner::send::{delivered_as, Delivered};
@@ -135,15 +136,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let Some((entry, after)) = entries.split_first() else {
                 continue;
             };
-            let Some(facts) = entry
-                .state
-                .facts
-                .as_ref()
-                .filter(|facts| is_from(facts, sender))
-            else {
+            let Some((facts, said)) = sent_in(entry, app_id, sender) else {
                 continue;
             };
-            let split = after.first().is_some_and(|next| continues(entry, next));
+            let split = matches!(said, Said::Message(_))
+                && after.first().is_some_and(|next| continues(entry, next));
             let run_id = self
                 .session
                 .import_receipt()
@@ -153,7 +150,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 mid: facts.mid.clone(),
                 run_id: crate::store_import::seed_run_id(&run_id.unwrap_or_default()),
                 ended: RunFinishReason::Completed,
-                same_text: split || same_text(&entry.message, request),
+                same_text: split || said.by(request),
             }));
         }
         Ok(None)
@@ -169,8 +166,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let first = self.session.first_ordinal();
         for entry in self.session.entries(first, count).await? {
             let facts = entry.state.facts.as_ref();
-            if let Some(app_id) = facts.and_then(|facts| facts.client_message_id.clone()) {
-                by_app_id.entry(app_id).or_default().push(entry.ordinal);
+            let Some(facts) = facts else {
+                continue;
+            };
+            let joined = joined_sends(facts).into_iter();
+            let joined = joined.filter_map(|send| send.client_message_id);
+            for app_id in facts.client_message_id.clone().into_iter().chain(joined) {
+                let ordinals = by_app_id.entry(app_id).or_default();
+                if ordinals.last() != Some(&entry.ordinal) {
+                    ordinals.push(entry.ordinal);
+                }
             }
         }
         Ok(by_app_id)
@@ -256,7 +261,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             mid: send.mid.clone(),
             run_id: send.run_id.clone(),
             ended: ended.unwrap_or(RunFinishReason::Completed),
-            same_text: same_text(&entry.message, request),
+            same_text: Said::Message(&entry.message).by(request),
         }))
     }
 
@@ -284,6 +289,9 @@ fn last_own(earlier: &[EarlierPart]) -> Option<&EarlierPart> {
 /// The sends whose messages `part` holds, by the app's id, newest first: of its newest
 /// [`LOOKED_AT`] messages those that weren't written before `since_ms`. A message that came into
 /// that session with an import was sent to another one, and none of its runs has it.
+///
+/// So each message here is one send, whose words are all its texts. Only an import writes a message
+/// that lists several, and the store refuses such a list on a message of a run.
 pub(super) async fn sends_in<B: SessionBackend>(
     part: &SealedPart<B>,
     since_ms: u64,
@@ -321,8 +329,30 @@ pub(super) async fn sends_in<B: SessionBackend>(
 /// The message and the one after it.
 const SPLIT_LOOKAHEAD: usize = 2;
 
-fn is_from(facts: &EntryFacts, sender: &str) -> bool {
-    facts.sender.as_deref() == Some(sender)
+/// Where a message says what a send said.
+enum Said<'a> {
+    /// In all its texts.
+    Message(&'a Message),
+    /// In a range of one of them: a host wrote several sends into the message.
+    Words(&'a str),
+}
+
+/// The send with the id `app_id` from `sender` in `entry`, with the facts of the message. A message
+/// that holds several sends lists them all, and its own ids are only those of one.
+fn sent_in<'a>(
+    entry: &'a StoredEntry,
+    app_id: &str,
+    sender: &str,
+) -> Option<(&'a EntryFacts, Said<'a>)> {
+    let facts = entry.state.facts.as_deref()?;
+    let is_it = |from: &str, id: Option<&str>| from == sender && id == Some(app_id);
+    let mut joined = joined_sends(facts).into_iter();
+    let joined = joined.find(|send| is_it(&send.sender, send.client_message_id.as_deref()));
+    if let Some(words) = joined.and_then(|send| send.words_in(&entry.message)) {
+        return Some((facts, Said::Words(words)));
+    }
+    let own = facts.sender.as_deref()?;
+    is_it(own, facts.client_message_id.as_deref()).then_some((facts, Said::Message(&entry.message)))
 }
 
 /// Whether `next` holds a further text of the message `entry`. A runner whose harness stores one
@@ -341,17 +371,41 @@ fn continues(entry: &StoredEntry, next: &StoredEntry) -> bool {
             == (&facts.sender, facts.created_at_ms, &facts.delivery_mode)
 }
 
-/// Whether the send says what the message does. Files are no part of it: each upload of the same
-/// file has another id. A send whose text is made only when it is delivered can't be compared.
-fn same_text(message: &Message, request: &SubmissionRequest) -> bool {
-    fn texts(message: &Message) -> impl Iterator<Item = &str> {
-        message.content.iter().filter_map(|block| match block {
-            ContentBlock::Text { text } | ContentBlock::TextWithState { text, .. } => Some(&**text),
-            _ => None,
-        })
+impl Said<'_> {
+    /// Whether `request` says the same. Files are no part of it: each upload of the same file has
+    /// another id. A send whose text is made only when it is delivered can't be compared.
+    fn by(&self, request: &SubmissionRequest) -> bool {
+        fn texts(message: &Message) -> impl Iterator<Item = &str> {
+            message.content.iter().filter_map(|block| match block {
+                ContentBlock::Text { text } | ContentBlock::TextWithState { text, .. } => {
+                    Some(&**text)
+                }
+                _ => None,
+            })
+        }
+        let mut sent = request.input.iter().flat_map(texts).peekable();
+        if sent.peek().is_none() {
+            return true;
+        }
+        match self {
+            Self::Message(message) => texts(message).eq(sent),
+            Self::Words(words) => holds_only(words, sent),
+        }
     }
-    let sent = || request.input.iter().flat_map(texts);
-    sent().next().is_none() || texts(message).eq(sent())
+}
+
+/// Whether `words` are `texts` in their order. Between two of them stands what the host joined them
+/// with, which is white space or nothing.
+fn holds_only<'a>(words: &str, texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut rest = Some(words);
+    for (nth, text) in texts.enumerate() {
+        rest = rest.and_then(|rest| {
+            let joined = (nth > 0).then(|| rest.trim_start());
+            let exact = rest.strip_prefix(text);
+            exact.or_else(|| joined?.strip_prefix(text))
+        });
+    }
+    rest == Some("")
 }
 
 #[cfg(test)]

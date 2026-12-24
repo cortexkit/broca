@@ -30,6 +30,7 @@ fn format_numbers_never_change() {
             "sealed-import/v1",
             "record-fields/v17",
             "record-fields/v18",
+            "sealed-import/v2",
         ],
         "A name's place in FORMAT_FEATURES is its format number, and floors on people's \
          computers already hold these numbers. Never insert, move or remove a name. Add a new one \

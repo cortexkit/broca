@@ -16,6 +16,7 @@ cipher_tests!(
     a_receipt_can_follow_the_rows,
     numbers_given_to_messages_that_are_gone_stay_taken,
     facts_are_read_back_without_the_messages,
+    a_joined_message_must_be_one_of_its_own_sends,
 );
 
 const FIRST: u64 = START.first_ordinal;
@@ -355,6 +356,27 @@ fn facts_are_read_back_without_the_messages(cipher: Cipher) {
             let read = part.facts_back(from, limit).await.unwrap();
             assert_eq!(read, all[wanted], "{from} {limit}");
         }
+    });
+}
+
+/// A message that says it is a send which its list doesn't have is refused before anything is
+/// written. The same message with a send of the list is taken.
+fn a_joined_message_must_be_one_of_its_own_sends(cipher: Cipher) {
+    use super::imports::{joined, write};
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let mut session = staged(&backend, cipher).await;
+        let mut other = joined("one", FIRST);
+        other.facts(0).client_message_id = Some("app-3".into());
+        let before = snapshot(&backend).await;
+        let refused = write(&mut session, &other, ids(&[&other])).await;
+        let refused = format!("{:?}", refused.unwrap_err());
+        assert!(refused.contains("joined_sends: contradicts"), "{refused}");
+        assert_eq!(snapshot(&backend).await, before);
+
+        let one = joined("one", FIRST);
+        write(&mut session, &one, ids(&[&one])).await.unwrap();
+        super::imports::reads(&session, cipher, &[&one]).await;
     });
 }
 

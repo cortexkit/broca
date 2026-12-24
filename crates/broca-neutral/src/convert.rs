@@ -232,13 +232,13 @@ pub fn convert(
         if unstored == Unstored::LeaveOut {
             calls.meet(&mut message, &mut left_out);
         }
-        sources.push(Source::of(
-            message,
-            rides,
-            &signatures,
-            unstored,
-            &mut left_out,
-        )?);
+        let mut source = Source::of(message, rides, &signatures, unstored, &mut left_out)?;
+        if goes_on {
+            // The row stays the same when it is closed, so there is no other form of the message
+            // that it would have to be told from.
+            source.message.left_out.clear();
+        }
+        sources.push(source);
     }
     left_out.sort_by_key(|left| left.source);
 

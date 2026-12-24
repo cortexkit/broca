@@ -398,6 +398,7 @@ pub async fn moved_rows_of(side: &Side, first: u64, count: usize) -> Import {
             results,
             results_inline: false,
             result_forms: Vec::new(),
+            left_out: Default::default(),
             media: Vec::new(),
             signatures: Vec::new(),
             listed: true,
@@ -486,7 +487,11 @@ pub fn plain(first: u64, tag_before: u64, rows: u64, size: u64) -> Vec<Import> {
 
 /// The sample's rows, numbered on after `before`.
 pub fn shifted_sample(before: &PartRef) -> Vec<Import> {
-    let sample = source::archives().unwrap().remove(0);
+    shifted(source::archives().unwrap().remove(0), before)
+}
+
+/// The rows of `sample`, numbered on after `before`.
+pub fn shifted(sample: source::Archive, before: &PartRef) -> Vec<Import> {
     let ordinals = before.through.ordinal + 1;
     let tags = before.through.tag_checkpoint;
     let tag = |number: u64| number - source::TAG_BEFORE + tags;

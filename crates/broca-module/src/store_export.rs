@@ -427,6 +427,7 @@ fn project(row: &StoredEntry, results: Option<&Message>) -> Result<NeutralMessag
         results: Vec::new(),
         results_inline: false,
         result_forms: Vec::new(),
+        left_out: Default::default(),
         media: Vec::new(),
         signatures: Vec::new(),
         listed: true,

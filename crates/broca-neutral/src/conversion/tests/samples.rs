@@ -27,6 +27,7 @@ fn message(sample: &Value) -> NeutralMessage {
     let words = |value: &Value| value.as_str().unwrap().to_owned();
     NeutralMessage {
         entry: serde_json::from_value(field("entry")).unwrap(),
+        left_out: BTreeSet::new(),
         tag_base: serde_json::from_value(field("tag_base")).unwrap(),
         facts: field("facts").as_object().unwrap().clone(),
         results: list("results")

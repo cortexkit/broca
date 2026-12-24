@@ -51,6 +51,7 @@ pub(crate) fn normalize_for(
 ) -> Result<NeutralMessage, ConvertError> {
     let ordinal = message.entry.ordinal;
     let refuse = |why: &str| unsupported(ordinal, why);
+    check_left_out(&message)?;
     let mut media = HashMap::new();
     for medium in std::mem::take(&mut message.media) {
         let key = (medium.part.clone(), medium.attachment.clone());
@@ -188,6 +189,8 @@ pub(crate) fn normalize_for(
     {
         return Err(refuse("a result does not name an earlier message"));
     }
+    let left_out = std::mem::take(&mut message.left_out);
+    message.left_out = left_out.iter().map(|id| ids.new[id].clone()).collect();
     message.entry.reasoning_tokens = None;
     completed_at(&mut message)?;
     // Says nothing about a message without an answered call.
@@ -207,6 +210,36 @@ pub(crate) fn normalize_for(
         &message.entry.parts,
     );
     Ok(message)
+}
+
+/// Check that each part that is said to be no part of the message is one that a runner can show
+/// beside a reply: plain words of its thinking. A signature is the provider's word that the model
+/// wrote the part into its reply.
+fn check_left_out(message: &NeutralMessage) -> Result<(), ConvertError> {
+    let parts = &message.entry.parts;
+    for id in &message.left_out {
+        let part = parts.iter().find(|part| part.id == *id);
+        let signed = message.signatures.iter().any(|signed| signed.part == *id);
+        let why = match part.map(|part| (&part.body, &part.seal)) {
+            None => "isn't there",
+            Some((_, seal)) if signed || *seal != Seal::None => "has a signature",
+            Some((
+                PartBody::Reasoning {
+                    text: None,
+                    text_bytes: None,
+                },
+                _,
+            )) => "is reasoning that the provider withheld",
+            Some((PartBody::Reasoning { .. }, _)) => continue,
+            Some(_) => "isn't reasoning",
+        };
+        let id: String = id.chars().take(80).collect();
+        return Err(unsupported(
+            message.entry.ordinal,
+            format!("part {id:?} is named as never part of the message, but it {why}"),
+        ));
+    }
+    Ok(())
 }
 
 /// Check that `order` has the texts and files of `tool`'s result, once each and in its order.

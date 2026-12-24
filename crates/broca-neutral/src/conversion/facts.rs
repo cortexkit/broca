@@ -6,7 +6,7 @@ use broca_protocol::content::{ContentBlock, Message, Role as StoredRole};
 use broca_protocol::ids::ToolCallId;
 use broca_protocol::json::Json;
 use broca_protocol::request::ModelHandle;
-use broca_session_store::imported_display::Member;
+use broca_session_store::imported_display::{check_own_send, Member};
 use broca_session_store::record::{
     CallDisplayFact, CallFacts, EntryFacts, Notice, ReasoningSummary, RichUi, RideNotice,
     StepUsage, TurnFacts, Unanswered, ViewRef,
@@ -27,12 +27,14 @@ use crate::{ConvertError, NeutralMessage};
 const WITH_THE_RESULT: &str = "tool_result";
 
 /// Members that keep their name and form.
-const AS_THEY_ARE: [Member; 7] = [
+const AS_THEY_ARE: [Member; 9] = [
     Member::CompletedAt,
     Member::PartKeys,
     Member::Run,
     Member::RunnerEntry,
+    Member::LiveId,
     Member::HostFrames,
+    Member::JoinedSends,
     Member::PartOrders,
     Member::ModelFallback,
 ];
@@ -194,7 +196,7 @@ pub(super) fn encode(
         .into()
     });
     let imported_display = marks.finish(ordinal, message, turn, &notices)?;
-    Ok(EntryFacts {
+    let facts = EntryFacts {
         ordinal,
         written_at_ms: Some(entry.written_at),
         tag_base: tag_base(source)?,
@@ -225,7 +227,9 @@ pub(super) fn encode(
         kept_notice,
         reply_method,
         imported_display,
-    })
+    };
+    check_own_send(&facts).map_err(|error| unsupported(ordinal, error.to_string()))?;
+    Ok(facts)
 }
 
 /// The model that wrote the reply `source`, as the fact beside it says.
@@ -331,6 +335,11 @@ fn encode_marks(
     let omitted: Vec<_> = omitted.map(|part| json!(position(&part.id))).collect();
     if !omitted.is_empty() {
         marks.set(Member::Omitted, Value::Array(omitted));
+    }
+    let mut left_out: Vec<_> = source.left_out.iter().map(|id| position(id)).collect();
+    if !left_out.is_empty() {
+        left_out.sort_unstable();
+        marks.set(Member::LeftOut, json!(left_out));
     }
     let tag_base = tag_base(source)?;
     let mut numbers = vec![None; message.content.len()];

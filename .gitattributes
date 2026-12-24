@@ -15,3 +15,5 @@ crates/broca-provider/tests/fixtures/codex_spark_toolcall_done_only.sse -text
 crates/broca-module-serve/doctor-manifest.json -text
 # Sealed WAL archive containers are binary fixtures pinned by digest.
 *.ark binary
+# A recorded store: its files are binary, and one that happens to look like text is no less so.
+crates/broca-session-store/tests/samples/** -text

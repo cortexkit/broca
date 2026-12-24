@@ -2260,6 +2260,10 @@ use the same stored strings, not a current tool catalog. A prepared call decline
 dispatch keeps its key but has no dispatch schema pin.
 `reply_model: {provider, model}` on an assistant entry names the model that wrote it, as recorded
 with it; `REPLY_MODEL_SERVED` keeps it off until every reader of a move package knows it.
+`joined_sends: [{part, start, end, sender, …}]` on a user entry says that another runner's host wrote
+several sends into this one message, and which bytes of its texts are whose words. The entry and its
+display-history row carry it, for messages that came with a chat and for closed ones. Broca never
+joins sends itself, so no other message has it, and raw history leaves it out.
 
 For sessions held by `broca-session-store`, an assistant reply routed to the refusal fallback
 carries `model_fallback: {requested, answered, by, cause, category?}` on a `session.read` entry

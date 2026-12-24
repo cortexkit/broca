@@ -5,20 +5,53 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use broca_records::floor::{read_floor, FEATURE_FLOOR_FILENAME, KNOWN_FEATURES};
+use broca_protocol::content::ContentBlock;
+use broca_protocol::json::Json;
+use broca_records::floor::{
+    read_floor, FEATURE_FLOOR_FILENAME, KNOWN_FEATURES, SEALED_IMPORT_FEATURE_V2,
+};
 use futures::executor::block_on;
 
-use super::imports::{ids, import, receipt};
-use super::{addr, deployment, load, try_create, Folder, SEALED_IMPORT_FEATURE, START};
-use crate::backend::{LocalBackend, SessionBackend};
+use super::imports::{ids, import, joined, receipt, Import};
+use super::{addr, deployment, load, snapshot, try_create, Folder, SEALED_IMPORT_FEATURE, START};
+use crate::backend::{LocalBackend, MemoryBackend, SessionBackend};
 use crate::keys::Cipher;
+use crate::record::Record;
 use crate::session::moves::{Error, Export};
 use crate::session::{PartError, SealedPart, Session, SessionError};
 
 cipher_tests!(
     an_archive_writes_nothing_until_the_state_root_names_the_feature,
     a_build_without_the_name_refuses_the_archive_and_its_state_root,
+    only_an_import_that_needs_the_second_version_names_it,
+    the_second_version_is_named_before_the_first_byte_that_needs_it,
 );
+
+const BOTH: [&str; 2] = [SEALED_IMPORT_FEATURE, SEALED_IMPORT_FEATURE_V2];
+
+/// An import whose last row begins with reasoning. With `left_out`, the row says that the block was
+/// never in the message; otherwise that the source's requests didn't have it.
+fn with_reasoning(label: &str, first: u64, left_out: bool) -> Import {
+    let mut import = import(label, first);
+    let at = import.records.len() - 3;
+    let [Record::Input(input), Record::EntryFacts(facts)] = &mut import.records[at..at + 2] else {
+        panic!("an import ends with a row and its facts");
+    };
+    let message = std::sync::Arc::make_mut(&mut input.message);
+    let block = ContentBlock::Reasoning {
+        text: "What is left_out here?".into(),
+        signature: None,
+    };
+    message.content.insert(0, block);
+    *import.messages.last_mut().unwrap() = message.clone();
+    let member = if left_out { "left_out" } else { "omitted" };
+    // The name alone, as a value of another member, isn't the mark.
+    let display = serde_json::json!({member: [0],
+        "run": {"run_id": "left_out", "episode": "1", "final": true}});
+    let facts = std::sync::Arc::make_mut(facts);
+    facts.imported_display = Some(Box::new(Json::from_value(&display)));
+    import
+}
 
 /// Every stored file under `root` with its bytes, without the root's own list of features.
 fn files(root: &Path) -> BTreeMap<String, Vec<u8>> {
@@ -65,7 +98,14 @@ async fn write<B: SessionBackend>(
     label: &str,
 ) -> Result<(), SessionError> {
     let import = import(label, START.first_ordinal);
-    let map = ids(&[&import]);
+    write_import(session, &import, ids(&[&import])).await
+}
+
+async fn write_import<B: SessionBackend>(
+    session: &mut Session<B>,
+    import: &Import,
+    map: Vec<(String, u64)>,
+) -> Result<(), SessionError> {
     session
         .append_import(&import.records, import.media.clone(), map, &receipt())
         .await
@@ -185,7 +225,7 @@ fn a_build_without_the_name_refuses_the_archive_and_its_state_root(cipher: Ciphe
         // build doesn't know refuses the part.
         let (stored, version) = received.read_head(&addr()).await.unwrap().unwrap();
         let (mut head, key) = crate::head::open(&stored, &deployment).unwrap();
-        head.features.push("sealed-import/v2".into());
+        head.features.push("sealed-import/v3".into());
         let stored = crate::head::seal(&head, &key);
         received
             .write_head(&addr(), &stored, Some(version), version + 1)
@@ -193,5 +233,123 @@ fn a_build_without_the_name_refuses_the_archive_and_its_state_root(cipher: Ciphe
             .unwrap();
         let opened = SealedPart::open(&received, &deployment, &part).await;
         assert_eq!(opened.err(), Some(PartError::Unsupported));
+    });
+}
+
+/// Which formats an archive needs is known when it is imported. So one without left-out blocks and
+/// joined sends stays readable for a build that knows only the first version. An archive that gets
+/// such a row later names the second version then, and keeps it.
+fn only_an_import_that_needs_the_second_version_names_it(cipher: Cipher) {
+    block_on(async {
+        let first = START.first_ordinal;
+        let folder = Folder::new();
+        let session = try_create(LocalBackend::new(&folder.0), cipher, START).await;
+        let mut session = session.unwrap();
+        let sends = joined("sends", first);
+        write_import(&mut session, &sends, ids(&[&sends]))
+            .await
+            .unwrap();
+        assert_eq!(folder.features(), BOTH);
+        assert_eq!(session.head().features, BOTH);
+        session.close().await.unwrap();
+
+        let folder = Folder::new();
+        let store = LocalBackend::new(&folder.0);
+        let mut session = try_create(&store, cipher, START).await.unwrap();
+        let one = with_reasoning("one", first, false);
+        write_import(&mut session, &one, ids(&[&one]))
+            .await
+            .unwrap();
+        session.seal_import_end(1).await.unwrap();
+        assert_eq!(folder.features(), [SEALED_IMPORT_FEATURE]);
+        assert_eq!(session.head().features, [SEALED_IMPORT_FEATURE]);
+
+        let two = with_reasoning("two", first + 4, true);
+        write_import(&mut session, &two, ids(&[&one, &two]))
+            .await
+            .unwrap();
+        assert_eq!(folder.features(), BOTH);
+        assert_eq!(session.head().features, BOTH);
+        session.close().await.unwrap();
+
+        // Where the files stand in another state root, a later import names both there again.
+        let moved = moved_by_hand(&folder.0, false);
+        let mut session = load(LocalBackend::new(&moved.0), cipher).await.unwrap();
+        let three = with_reasoning("three", first + 8, false);
+        let map = ids(&[&one, &two, &three]);
+        write_import(&mut session, &three, map).await.unwrap();
+        assert_eq!(moved.features(), BOTH);
+        session.seal_import_end(2).await.unwrap();
+        assert_eq!(session.head().features, BOTH);
+        let entries = session.entries(0, 100).await.unwrap();
+        let expected = [one, two, three].into_iter().flat_map(|one| one.messages);
+        let read = entries.iter().map(|entry| (*entry.message).clone());
+        assert!(read.eq(expected));
+
+        // A build that knows only the first version refuses to be placed over the root, and
+        // refuses the session by the name.
+        let deployment = deployment(cipher);
+        let version = session.head_version();
+        session.close().await.unwrap();
+        let store = LocalBackend::new(&moved.0);
+        let export = Export::pinned(&store, &addr(), version, "durable", &deployment)
+            .await
+            .unwrap();
+        let (staged, receiver) = (Folder::new(), Folder::new());
+        export.stage(&staged.0, &addr(), &deployment).await.unwrap();
+        let older: Vec<&str> = KNOWN_FEATURES
+            .iter()
+            .copied()
+            .filter(|name| *name != SEALED_IMPORT_FEATURE_V2)
+            .collect();
+        let class = receiver.0.join("session-store-durable");
+        let refused = export.activate_with_features(
+            &staged.0,
+            &class,
+            &addr(),
+            &deployment,
+            &receiver.0,
+            &older,
+        );
+        assert!(
+            matches!(&refused, Err(Error::Invalid(reason))
+                if reason.contains(SEALED_IMPORT_FEATURE_V2)),
+            "{refused:?}"
+        );
+    });
+}
+
+/// A crash or a refused write anywhere in such an import leaves nothing of it in a store that
+/// doesn't name the format.
+fn the_second_version_is_named_before_the_first_byte_that_needs_it(cipher: Cipher) {
+    block_on(async {
+        // The state root first: while it can't take the name, nothing at all is written.
+        let folder = Folder::new();
+        let session = try_create(LocalBackend::new(&folder.0), cipher, START).await;
+        session.unwrap().close().await.unwrap();
+        let blocked = moved_by_hand(&folder.0, true);
+        let mut session = load(LocalBackend::new(&blocked.0), cipher).await.unwrap();
+        let before = files(&blocked.0);
+        let one = with_reasoning("one", START.first_ordinal, true);
+        let refused = write_import(&mut session, &one, ids(&[&one])).await;
+        assert!(backend_failed(refused));
+        assert_eq!(files(&blocked.0), before);
+
+        // Then the head: it is the import's first write, before its picture and its id map.
+        let backend = MemoryBackend::default();
+        let mut session = try_create(&backend, cipher, START).await.unwrap();
+        let before = snapshot(&backend).await;
+        for writes in [0, 1] {
+            assert_eq!(snapshot(&backend).await, before);
+            backend.fail_once(writes);
+            let (media, map) = (one.media.clone(), ids(&[&one]));
+            let receipt = receipt();
+            let prepared = session.prepare_import(&one.records, media, map, &receipt, None);
+            assert!(backend_failed(prepared.await.map(drop)));
+        }
+        let (stored, _) = backend.read_head(&addr()).await.unwrap().unwrap();
+        let (head, _) = crate::head::open(&stored, &deployment(cipher)).unwrap();
+        assert_eq!(head.features, BOTH);
+        assert_eq!(session.conversation.placed, START.first_ordinal - 1);
     });
 }

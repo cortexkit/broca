@@ -1,9 +1,10 @@
 //! What a sample's archives hold, before any of it is stored. All of it is made up.
 //!
-//! Both archives start at message 901 of a longer chat, whose earlier messages took part
-//! numbers up to 40, and hold the same two imports. Only the last message differs: one archive
-//! ends with listed part numbers, the other with unknown ones, because a reference to all of an
-//! archive says up to which number it goes.
+//! Every archive starts at message 901 of a longer chat, whose earlier messages took part numbers up
+//! to 40. The first two hold the same two imports. Only the last message differs: one archive ends
+//! with listed part numbers, the other with unknown ones, because a reference to all of an archive
+//! says up to which number it goes. The other two hold what a build that knows only the first version
+//! of the format can't read, so each is an archive of its own.
 
 use std::sync::Arc;
 
@@ -77,9 +78,9 @@ pub struct Medium {
     pub bytes: Vec<u8>,
 }
 
-/// Both archives of the sample.
+/// The archives of the sample.
 pub fn archives() -> Outcome<Vec<Archive>> {
-    let archive = |store, cipher, address: &str, key_id, last| -> Outcome<Archive> {
+    let archive = |store, cipher, address: &str, key_id, imports| -> Outcome<Archive> {
         Ok(Archive {
             store,
             cipher,
@@ -91,7 +92,7 @@ pub fn archives() -> Outcome<Vec<Archive>> {
             },
             key_id,
             secret: [key_id as u8; 32],
-            imports: imports(last)?,
+            imports,
         })
     };
     Ok(vec![
@@ -100,14 +101,24 @@ pub fn archives() -> Outcome<Vec<Archive>> {
             Cipher::None,
             "0123456789abcdef",
             3,
-            json!({"part_numbers": [65, null, 70], "completed_at": WRITTEN_AT_MS + 11_500}),
+            imports(
+                json!({"part_numbers": [65, null, 70], "completed_at": WRITTEN_AT_MS + 11_500}),
+            )?,
         )?,
         archive(
             "encrypted",
             Cipher::XChaCha20Poly1305,
             "fedcba9876543210",
             4,
-            json!({"numbers_unknown": true, "completed_at": WRITTEN_AT_MS + 11_500}),
+            imports(json!({"numbers_unknown": true, "completed_at": WRITTEN_AT_MS + 11_500}))?,
+        )?,
+        archive("left-out", Cipher::None, "0f1e2d3c4b5a6978", 5, left_out()?)?,
+        archive(
+            "joined-sends",
+            Cipher::None,
+            "69788796a5b4c3d2",
+            6,
+            joined_sends()?,
         )?,
     ])
 }
@@ -311,6 +322,98 @@ fn imports(last: Value) -> Outcome<Vec<Import>> {
     ])
 }
 
+/// Replies with thinking that their runner showed beside them. The row holds it, because it has no
+/// other place for it, and says which blocks were never in the message.
+fn left_out() -> Outcome<Vec<Import>> {
+    let mut rows = Rows { ordinal: FIRST };
+    let rows = vec![
+        rows.shown(
+            TAG_BEFORE,
+            question(vec![text("Which lamp is on?")]),
+            json!({"part_keys": ["0"]}),
+        )?,
+        // Before a call, with its result, and before the rest of the reply.
+        rows.calling(
+            41,
+            answer(vec![
+                thought("I can look."),
+                text("Let me look."),
+                call("look", "look"),
+                result("look", json!({"kind": "text", "text": "the left one"})),
+                thought("So it is the left one."),
+                text("The left one."),
+            ]),
+            vec![made("look", "look/1", None)],
+            json!({"left_out": [0, 4], "part_keys": ["0", "1", "2", "3", "4", "5"]}),
+        )?,
+        // Beside thinking that is in the message, though no later request was sent it, and at the end.
+        rows.shown(
+            44,
+            answer(vec![
+                thought("This is in the message."),
+                text("Anything else?"),
+                thought("And this isn't."),
+            ]),
+            json!({"omitted": [0], "left_out": [2], "part_numbers": [null, 47, null]}),
+        )?,
+    ];
+    Ok(vec![Import {
+        name: "left-out",
+        rows,
+    }])
+}
+
+/// Messages into which a host wrote several sends that had waited: beside each other in one text, and
+/// in texts of their own, one of them framed, after the result of an earlier call. The reply between
+/// them was streamed under another id.
+fn joined_sends() -> Outcome<Vec<Import>> {
+    let mut rows = Rows { ordinal: FIRST };
+    let mut first = rows.shown(
+        TAG_BEFORE,
+        question(vec![text("Größer, bitte.\n\nAnd the lamp?\n\nIt's late.")]),
+        json!({"joined_sends": [
+            {"part": 0, "start": 0, "end": 16, "sender": "sample-sender",
+                "send_id": "send-1", "client_message_id": "client-901"},
+            {"part": 0, "start": 18, "end": 31, "sender": "sample-sender",
+                "send_id": "send-2", "client_message_id": "client-901b"},
+            {"part": 0, "start": 33, "end": 43, "sender": "another-sender", "notice": true,
+                "speaks_for": {"agent_id": "sample-agent", "name": "Clock"}},
+        ]}),
+    )?;
+    first.facts.send_id = Some("send-1".into());
+    let rows = vec![
+        first,
+        rows.calling(
+            41,
+            answer(vec![call("look", "look")]),
+            vec![made("look", "look/1", None)],
+            json!({"live_id": "live-902"}),
+        )?,
+        rows.shown(
+            42,
+            question(vec![
+                result("look", json!({"kind": "text", "text": "a lamp"})),
+                text("<w>Is it on?</w>"),
+                text("Never mind."),
+            ]),
+            json!({
+                "host_frames": [
+                    {"part": 1, "code": "mid_turn", "head_bytes": 3, "tail_bytes": 4},
+                ],
+                "joined_sends": [
+                    {"part": 1, "start": 3, "end": 12, "sender": "sample-sender",
+                        "client_message_id": "client-903"},
+                    {"part": 2, "start": 0, "end": 11, "sender": "sample-sender"},
+                ],
+            }),
+        )?,
+    ];
+    Ok(vec![Import {
+        name: "joined-sends",
+        rows,
+    }])
+}
+
 /// Not real pictures and files: only their bytes count here.
 const LAMP: &[u8] = b"sample picture of a lamp";
 const DRAWING: &[u8] = b"sample drawing of a kitchen";
@@ -401,6 +504,13 @@ impl Row {
 
 fn text(text: &str) -> ContentBlock {
     ContentBlock::Text { text: text.into() }
+}
+
+fn thought(text: &str) -> ContentBlock {
+    ContentBlock::Reasoning {
+        text: text.into(),
+        signature: None,
+    }
 }
 
 fn question(content: Vec<ContentBlock>) -> Message {

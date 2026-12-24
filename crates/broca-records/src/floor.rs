@@ -137,6 +137,19 @@ pub const HARNESS_EXPORT_FEATURE: &str = "record-fields/v18";
 /// archive's first byte.
 pub const SEALED_IMPORT_FEATURE: &str = "sealed-import/v1";
 
+/// State roots that may hold an import with one of three marks that a build which knows only the
+/// first version doesn't read:
+/// - blocks of a reply that were never part of it, but thinking that its runner showed beside it.
+///   Such a build would take them for the message's own.
+/// - the list of the sends that a host wrote into one message. Such a build would show all of them
+///   as the first sender's.
+/// - the id under which a message was streamed before its host named it. Such a build refuses a mark
+///   that it doesn't know.
+///
+/// The store adds this name, always together with [`SEALED_IMPORT_FEATURE`], before the first byte
+/// of an import with such a message, so an archive without one stays readable for older builds.
+pub const SEALED_IMPORT_FEATURE_V2: &str = "sealed-import/v2";
+
 /// Feature names this build accepts from session logs, store cuts and session moves. A name
 /// added here also goes to the end of [`FORMAT_FEATURES`].
 pub const KNOWN_FEATURES: &[&str] = &[
@@ -159,6 +172,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     HARNESS_FREEZE_FEATURE,
     HARNESS_EXPORT_FEATURE,
     SEALED_IMPORT_FEATURE,
+    SEALED_IMPORT_FEATURE_V2,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];
@@ -210,6 +224,7 @@ pub const FORMAT_FEATURES: &[&str] = &[
     SEALED_IMPORT_FEATURE,
     HARNESS_FREEZE_FEATURE,
     HARNESS_EXPORT_FEATURE,
+    SEALED_IMPORT_FEATURE_V2,
 ];
 
 /// The `sessions` format number this build reads, which `release-manifest.json` declares.
