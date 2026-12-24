@@ -223,7 +223,7 @@ impl Direct {
     /// What the open actor answers `request` from memory. Right after it opened, a task still
     /// projects its log for subscribers, and until that is done it sends a read that needs the
     /// stream's last cursor to storage.
-    async fn from_memory(&self, request: StoreReadRequest) -> StoreReadReply {
+    async fn answer_from_memory(&self, request: StoreReadRequest) -> StoreReadReply {
         broca_test_support::wait_until("the open actor answers from memory", || async {
             match self.reads(request.clone()).await {
                 StoreReadOutcome::Served(reply) => Ok(*reply),
@@ -239,7 +239,7 @@ impl Direct {
 
     /// `session.head` as the open actor serves it.
     pub(super) async fn head(&self) -> broca_wire::HeadResponse {
-        let reply = self.from_memory(StoreReadRequest::Head).await;
+        let reply = self.answer_from_memory(StoreReadRequest::Head).await;
         let StoreReadReply::Head(Ok(head)) = reply else {
             panic!("a head answers a head");
         };
@@ -249,7 +249,7 @@ impl Direct {
     /// Both reads as the open actor serves them.
     pub(super) async fn shown(&self) -> Shown {
         let page = StoreReadRequest::Page(PageRequest::of(&Self::opted()));
-        let StoreReadReply::Page(Ok(page)) = self.from_memory(page).await else {
+        let StoreReadReply::Page(Ok(page)) = self.answer_from_memory(page).await else {
             panic!("a page answers a page");
         };
         Self::both(&page.response)
