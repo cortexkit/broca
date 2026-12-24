@@ -415,19 +415,16 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
         .await)
 }
 
-/// Whether the step's earlier question, if there was one, had no estimate. In this process the
-/// budget still holds a question that paused the run; after a restart only that recorded pause
-/// tells, which a later pause for the restart itself can follow. `None` when nothing says that
-/// the step was asked about.
+/// Whether the step's question before a restart, if there was one, had no estimate. Only the
+/// recorded pause of that question tells, which a later pause for the restart itself can follow.
+/// `None` when nothing says that the step was asked about. A question that paused the run in this
+/// process never gets here: waking the run repeats it, and the step then counts as checked.
 async fn asked_before<W: Writer>(
     writer: &W,
     budget: &RunBudget,
     run_id: &str,
     step: u64,
 ) -> Option<bool> {
-    if let Some(held) = budget.held_request(step) {
-        return Some(held.unpriced);
-    }
     if budget.has_asked() {
         return None;
     }
@@ -441,7 +438,8 @@ async fn asked_before<W: Writer>(
     }
 }
 
-/// How the newest recorded pause on a question about this step asked it.
+/// How the newest recorded pause on a question about this step asked it. Storage is read only
+/// when a seal moved the run's start out of the open log.
 async fn recorded_question<W: Writer>(
     writer: &W,
     run_id: &str,
@@ -454,20 +452,14 @@ async fn recorded_question<W: Writer>(
     };
     let mut records = writer.open_run_tail(run_id, 0).await?;
     if records.is_empty() {
-        // The run's start may be behind a seal; its newest pauses are in the open log.
-        records = writer.open_log_records().await?;
+        // The pause can be behind that seal too, and the restart's own pause comes after it. But
+        // every pause on this step comes after the newest answered step.
+        records = writer.newest_answered_step().await?;
     }
-    let open = records.iter().rev().find_map(|(_, record)| match record {
+    Ok(records.iter().rev().find_map(|(_, record)| match record {
         Record::Pause(pause) => asked(pause),
         _ => None,
-    });
-    if open.is_some() {
-        return Ok(open);
-    }
-    Ok(writer
-        .newest_pause(run_id)
-        .await?
-        .and_then(|(_, pause)| asked(&pause)))
+    }))
 }
 
 pub(super) enum Wake<P> {
