@@ -1296,6 +1296,24 @@ fn a_few_images_over_the_long_edge_go_first_and_stay_the_same_ones() {
     );
 }
 
+/// The model must see a large image once. Each request chooses anew from the whole chat, so what one
+/// request left out for that doesn't bind the next.
+#[test]
+fn a_large_image_pushes_out_an_old_one_only_until_it_is_answered() {
+    let mut sides = vec![1_024; 20];
+    sides.push(4_096);
+    assert_eq!(
+        shown_after_a_long_edge_fit(&sides),
+        (1..21).collect::<Vec<_>>(),
+        "it isn't answered yet, so the oldest goes"
+    );
+    for added in 1..3 {
+        sides.push(1_024);
+        let all_but_it: Vec<usize> = (0..21 + added).filter(|at| *at != 20).collect();
+        assert_eq!(shown_after_a_long_edge_fit(&sides), all_but_it);
+    }
+}
+
 #[test]
 fn the_oldest_go_when_many_images_or_a_protected_one_are_over_the_long_edge() {
     let mut sides = vec![1_024; 22];
