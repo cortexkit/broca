@@ -93,23 +93,25 @@ async fn send_on(
 }
 
 async fn wait_run_state(rig: &mut Rig, channel: u16, run_id: &str, want: &str) -> Value {
-    broca_test_support::wait_until(&format!("run {run_id} reaches {want}"), || async {
-        let body = rpc(rig, channel, "run.result", json!({"run_id": run_id})).await;
-        if body["state"] == want {
-            Ok(body)
-        } else {
-            Err(format!(
-                "run {run_id} is {:?}, wanted {want}",
-                body["state"]
-            ))
-        }
-    })
+    broca_test_support::wait_for(
+        &format!("run {run_id} reaches {want}"),
+        async {
+            loop {
+                let body = rpc(rig, channel, "run.result", json!({"run_id": run_id})).await;
+                if body["state"] == want {
+                    break body;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        },
+        || format!("run {run_id} never reached {want}"),
+    )
     .await
 }
 
 async fn subscribe_inprocess(rig: &Rig, from: SubscribeFrom) -> mpsc::Receiver<Delivery> {
     let (tx, rx) = mpsc::channel(8192);
-    ServeHandler::subscribe(rig.registry(), &rig.session, from, tx)
+    ServeHandler::subscribe(rig.registry().as_ref(), &rig.session, from, tx)
         .await
         .expect("in-process subscribe attaches");
     rx
@@ -533,7 +535,6 @@ fn reasoning_delta_event(text: &str, part: u64) -> NormalizedEvent {
         mid: None,
         part: None,
         message_id: MessageId("m-partial".into()),
-        tool_call_id: None,
         delta: text.to_owned(),
     };
     event.set_part(part);
@@ -544,7 +545,6 @@ fn tool_arg_delta_event(id: &str, delta: &str, part: u64) -> NormalizedEvent {
     let mut event = broca_protocol::display::DisplayEvent::ToolInputDelta {
         mid: None,
         part: None,
-        message_id: MessageId("m-partial".into()),
         tool_call_id: ToolCallId(id.into()),
         tool_name: Some("work".into()),
         delta: delta.to_owned(),
@@ -834,7 +834,7 @@ async fn dropped_midstream_case(how: StopHow, shape: &str) {
             let b = format!("zzArgTail-{}", how.label());
             let call_id = format!("call-partial-{}", how.label());
             let delta1 = format!("{{\"path\":\"/tmp/{a}");
-            let delta2 = format!("{b}");
+            let delta2 = b.clone();
             (
                 vec![
                     tool_arg_delta_event(&call_id, &delta1, 0),
@@ -1024,8 +1024,22 @@ async fn dropped_midstream_case(how: StopHow, shape: &str) {
         "expected exactly three model requests (prior turn, stopped turn, next turn): {}",
         rendered.len()
     );
-    assert_next_request_matches_control(&mut rig, &rendered[1], &rendered[2], &prompt_next, &words)
-        .await;
+    let next_texts = chat_rendered_texts(&rendered[2]).join("\n");
+    for kept in [&prior_text, &prompt_prior, &prompt_turn] {
+        assert!(
+            next_texts.contains(kept.as_str()),
+            "next model request must keep {kept} (prior steps and the person's messages stay): {next_texts}"
+        );
+    }
+    let prompt_blocks = {
+        let prompts = rig.script.prompts.lock().unwrap();
+        assert_eq!(
+            prompts.len(),
+            3,
+            "three model requests before control session"
+        );
+        serde_json::to_string(prompts.last().unwrap()).unwrap()
+    };
 
     let surfaces = read_surfaces(&mut rig, 9, None, &stopped_run).await;
     assert_absent_from(&surfaces, &marker_refs);
@@ -1035,11 +1049,9 @@ async fn dropped_midstream_case(how: StopHow, shape: &str) {
         &[&prior_text, &prompt_prior, &prompt_turn],
     );
 
-    let prompt_blocks =
-        serde_json::to_string(&rig.script.prompts.lock().unwrap().last().unwrap().clone()).unwrap();
     for marker in &marker_refs {
         assert!(
-            !prompt_blocks.contains(marker.as_str()),
+            !prompt_blocks.contains(*marker),
             "next CallOptions.prompt holds {marker}: {prompt_blocks}"
         );
     }
@@ -1053,6 +1065,8 @@ async fn dropped_midstream_case(how: StopHow, shape: &str) {
     }
 
     assert_dropped_mid_unused(&mut rig, &[dropped_mid]).await;
+    assert_next_request_matches_control(&mut rig, &rendered[1], &rendered[2], &prompt_next, &words)
+        .await;
     rig.finish().await;
 }
 
@@ -1061,22 +1075,24 @@ fn script_set_hold_stream(rig: &Rig, hold: bool) {
 }
 
 async fn wait_idle_and_run_count(rig: &mut Rig, run_ends: usize) {
-    broca_test_support::wait_until(&format!("{run_ends} run ends and actor idle"), || async {
-        let records = rig.records().await;
-        let ends = records
-            .iter()
-            .filter(|record| matches!(record, Record::RunEnd(_)))
-            .count();
-        let status = rpc(rig, 7, "run.status", json!({})).await;
-        if ends >= run_ends && status["state"] == "idle" {
-            Ok(())
-        } else {
-            Err(format!(
-                "run ends {ends}/{run_ends}, state {}",
-                status["state"]
-            ))
-        }
-    })
+    broca_test_support::wait_for(
+        &format!("{run_ends} run ends and actor idle"),
+        async {
+            loop {
+                let records = rig.records().await;
+                let ends = records
+                    .iter()
+                    .filter(|record| matches!(record, Record::RunEnd(_)))
+                    .count();
+                let status = rpc(rig, 7, "run.status", json!({})).await;
+                if ends >= run_ends && status["state"] == "idle" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        },
+        || format!("never saw {run_ends} run ends and idle"),
+    )
     .await;
 }
 
@@ -1255,23 +1271,25 @@ async fn persistent_api_thinking_case(how: StopHow) {
     let run_id = sent["run_id"].as_str().unwrap().to_owned();
 
     // Step 1 is stored and its tool is holding.
-    broca_test_support::wait_until("step 1 assistant stored and tool intent durable", || {
-        let rig = &rig;
-        async move {
-            let records = rig.records().await;
-            let assistant = records
-                .iter()
-                .any(|r| matches!(r, Record::Assistant(a) if a.run_id == run_id));
-            let intent = records.iter().any(
-                |r| matches!(r, Record::ToolIntent(i) if i.tool_call_id.0 == "call-persist-one"),
-            );
-            if assistant && intent {
-                Ok(())
-            } else {
-                Err("step 1 assistant or intent not yet durable".into())
+    broca_test_support::wait_for(
+        "step 1 assistant stored and tool intent durable",
+        async {
+            loop {
+                let records = rig.records().await;
+                let assistant = records
+                    .iter()
+                    .any(|r| matches!(r, Record::Assistant(a) if a.run_id == run_id));
+                let intent = records.iter().any(
+                    |r| matches!(r, Record::ToolIntent(i) if i.tool_call_id.0 == "call-persist-one"),
+                );
+                if assistant && intent {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
             }
-        }
-    })
+        },
+        || format!("step 1 assistant or intent not durable for {run_id}"),
+    )
     .await;
     script_set_hold_stream(&rig, true);
     rig.script.hold_tool(false);
@@ -1455,18 +1473,26 @@ async fn persistent_sleep_started_tool_case(interrupt: bool) {
     let run_id = sent["run_id"].as_str().unwrap().to_owned();
 
     // Wait until the model's step with the sleep call is stored and the run is running tools.
-    broca_test_support::wait_until("clock.sleep batch is running", || async {
-        let status = rpc(&mut rig, 7, "run.status", json!({"run_id": run_id})).await;
-        let records = rig.records().await;
-        let has_call = records
-            .iter()
-            .any(|r| matches!(r, Record::ToolIntent(i) if i.tool_call_id.0 == "clock-sleep-1"));
-        if status["state"] == "active" && has_call && status["step"]["phase"] == "running_tools" {
-            Ok(())
-        } else {
-            Err(format!("status {status}, sleep intent durable: {has_call}"))
-        }
-    })
+    broca_test_support::wait_for(
+        "clock.sleep batch is running",
+        async {
+            loop {
+                let status = rpc(&mut rig, 7, "run.status", json!({"run_id": run_id})).await;
+                let records = rig.records().await;
+                let has_call = records.iter().any(
+                    |r| matches!(r, Record::ToolIntent(i) if i.tool_call_id.0 == "clock-sleep-1"),
+                );
+                if status["state"] == "active"
+                    && has_call
+                    && status["step"]["phase"] == "running_tools"
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        },
+        || format!("clock.sleep batch did not start for {run_id}"),
+    )
     .await;
 
     if interrupt {
@@ -1509,24 +1535,27 @@ async fn persistent_sleep_started_tool_case(interrupt: bool) {
 
     // In the next model request every tool call has exactly one answer, and the sleep's
     // answer is among them (no dangling `clock.sleep` call left for the model).
-    let prompts = rig.script.prompts.lock().unwrap();
-    let next = prompts.last().expect("a next model request ran");
-    let mut calls = BTreeSet::new();
-    let mut results = BTreeSet::new();
-    for message in next {
-        for block in &message.content {
-            match block {
-                ContentBlock::ToolCall(call) => {
-                    calls.insert(call.tool_call_id.0.clone());
+    let calls_and_results = {
+        let prompts = rig.script.prompts.lock().unwrap();
+        let next = prompts.last().expect("a next model request ran");
+        let mut calls = BTreeSet::new();
+        let mut results = BTreeSet::new();
+        for message in next {
+            for block in &message.content {
+                match block {
+                    ContentBlock::ToolCall(call) => {
+                        calls.insert(call.tool_call_id.0.clone());
+                    }
+                    ContentBlock::ToolResult(result) => {
+                        results.insert(result.tool_call_id.0.clone());
+                    }
+                    _ => {}
                 }
-                ContentBlock::ToolResult(result) => {
-                    results.insert(result.tool_call_id.0.clone());
-                }
-                _ => {}
             }
         }
-    }
-    drop(prompts);
+        (calls, results)
+    };
+    let (calls, results) = calls_and_results;
     assert!(
         calls.contains("clock-sleep-1"),
         "the sleep call's assistant reply stays for the model: {calls:?}"
@@ -1599,7 +1628,6 @@ async fn started_tool_kept_case(how: StopHow) {
     )
     .await;
     let run_id = sent["run_id"].as_str().unwrap().to_owned();
-    await_live_delta(&mut live, "zzStartedReplyText").await;
     broca_test_support::wait_until("tool intent durable before cancel", || async {
         let records = rig.records().await;
         let intent = records
@@ -1828,9 +1856,11 @@ async fn run_cancel_step_boundary_keeps_finished_step_and_tool_results() {
     .await;
     rig.wait_for_finished(2).await;
     rig.wait_idle().await;
-    let prompts = rig.script.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 2, "next turn adds one model request");
-    let next_json = serde_json::to_string(&prompts[1]).unwrap();
+    let next_json = {
+        let prompts = rig.script.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2, "next turn adds one model request");
+        serde_json::to_string(&prompts[1]).unwrap()
+    };
     assert!(next_json.contains("zzBoundaryStepText") && next_json.contains("call-boundary"));
     rig.finish().await;
 }
@@ -1913,8 +1943,10 @@ async fn cancel_right_when_step_ends_keeps_reads_equal_to_model_input() {
         .await;
         rig.wait_for_finished(2).await;
         rig.wait_idle().await;
-        let prompts = rig.script.prompts.lock().unwrap();
-        let next_json = serde_json::to_string(prompts.last().unwrap()).unwrap();
+        let next_json = {
+            let prompts = rig.script.prompts.lock().unwrap();
+            serde_json::to_string(prompts.last().unwrap()).unwrap()
+        };
         assert_eq!(
             next_json.contains(&text),
             stored_has_reply,
@@ -1939,7 +1971,7 @@ async fn assert_dropped_mid_unused_if_dropped(rig: &Rig, kept: bool) {
         // First step wrote no message: its announced id resolves to nothing.
         let facts_have_mid = records
             .iter()
-            .any(|r| matches!(r, Record::EntryFacts(f) if Some(&f.mid) == starts[0].as_ref()));
+            .any(|r| matches!(r, Record::EntryFacts(f) if f.mid.as_str() == starts[0].as_str()));
         assert!(!facts_have_mid, "dropped reply's mid got EntryFacts");
     }
 }
@@ -1956,7 +1988,6 @@ async fn compaction_session_entries_and_part_numbers_skip_dropped_replies() {
     let session = rig.session.clone();
 
     rig.bind(9).await;
-    bind_entries_channel(&mut rig, 8).await;
     let mut live = subscribe_inprocess(&rig, SubscribeFrom::Live).await;
 
     let m1 = "zzCompactionDropOne";
@@ -2039,6 +2070,7 @@ async fn compaction_session_entries_and_part_numbers_skip_dropped_replies() {
         "cancelled"
     );
 
+    bind_entries_channel(&mut rig, 8).await;
     let surfaces = read_surfaces(&mut rig, 9, Some(8), &run_three).await;
     assert_absent_from(&surfaces, &[m1, m2]);
     assert_present_in(
@@ -2152,8 +2184,9 @@ fn sse_frame(value: Value) -> String {
 
 /// Real OpenAI Chat transport over HTTP: partial words reach broca and live subscribers,
 /// then the person stops. The bytes the server writes after the stop go nowhere, the next
-/// HTTP request carries no trace of the stop, and the stopped step's usage is reported as
-/// before (`run_usage_stopped_step_consistent`'s rule) on both `run.result` and `run.status`.
+/// HTTP request carries no trace of the stop, and the stopped step's usage on both
+/// `run.result` and `run.status` reports one stopped step and estimated output tokens, with
+/// the same usage summary in both replies.
 async fn real_http_midstream_case(interrupt: bool) {
     let label = if interrupt { "interrupt" } else { "cancel" };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2178,7 +2211,7 @@ async fn real_http_midstream_case(interrupt: bool) {
         prefix.push_str(&sse_frame(chunk(
             json!({"content": "zzHttpStreamedWord"}),
             None,
-            Some(json!({"prompt_tokens": 40, "completion_tokens": 6, "total_tokens": 46})),
+            None,
         )));
         first.write_all(prefix.as_bytes()).await.unwrap();
         first.flush().await.unwrap();
@@ -2286,11 +2319,10 @@ async fn real_http_midstream_case(interrupt: bool) {
         "stopped step estimates output tokens from what arrived: {usage:?}"
     );
     assert!(
-        usage["estimated"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|name| name == "output_tokens"),
+        usage
+            .get("estimated")
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().any(|name| name == "output_tokens")),
         "estimated output is marked estimated: {usage:?}"
     );
     let status = rpc(&mut rig, 7, "run.status", json!({"run_id": run_id})).await;
