@@ -34,5 +34,4 @@ tokio = { workspace = true, features = ["test-util"] }
 [features]
 test-attachments = []
 test-tool-routes = []
-test-send-promote = []
 

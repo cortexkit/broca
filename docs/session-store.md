@@ -148,9 +148,8 @@ was active. A request that comes again is answered from it. Only the outcome `pr
 session: the send keeps its place in the queue and is delivered at that run's next step. If the run
 ends first, the send waits like any other and starts a turn of its own. An older build would hold
 the send back until the turn ends, and would decide a repeated request again. The store raises the
-name in the state root and the session head before the first such record. A build that only reads it
-has to be out for one release before any build writes it; until then the operation is answered
-`unsupported`.
+name in the state root and the session head before the first such record. Builds from 0.4.284 on read
+it, and builds from 0.4.285 on write it.
 
 A message that came from another runner can carry display facts that no other stored field holds
 (`EntryFacts::imported_display`). An import with such rows names `sealed-import/v1` in the state root

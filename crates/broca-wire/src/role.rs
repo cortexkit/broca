@@ -416,7 +416,7 @@ pub fn broca_role_describe_with_writers(
     hook_writer: bool,
 ) -> RoleDescribeResponse {
     use cortexkit_role_llm_runner::describe::{steer_receipt, Major};
-    let ops = [
+    let mut ops = [
         OP_ROLE_DESCRIBE,
         OP_SESSION_BASELINE,
         "session.read",
@@ -439,6 +439,7 @@ pub fn broca_role_describe_with_writers(
         cortexkit_role_llm_runner::ops::SESSION_SEND_STATUS,
         OP_SEND_STATUS,
         OP_SESSION_SEND_STATUS,
+        cortexkit_role_llm_runner::ops::SESSION_PROMOTE,
     ]
     .map(String::from)
     .to_vec();
@@ -475,6 +476,7 @@ pub fn broca_role_describe_with_writers(
         cortexkit_role_llm_runner::capabilities::BLOCK_ORDER,
         cortexkit_role_llm_runner::capabilities::CALL_OUTCOMES,
         "steer",
+        cortexkit_role_llm_runner::capabilities::SEND_PROMOTE,
         "queue",
         "interrupt",
         cortexkit_role_llm_runner::capabilities::INTERRUPT_REASON,
@@ -533,18 +535,6 @@ pub fn broca_role_describe_with_writers(
     ]
     .map(String::from)
     .to_vec();
-    let mut ops = ops;
-    if broca_protocol::send_promote_served() {
-        let at = capabilities
-            .iter()
-            .position(|name| name == cortexkit_role_llm_runner::capabilities::STEER)
-            .unwrap();
-        capabilities.insert(
-            at + 1,
-            cortexkit_role_llm_runner::capabilities::SEND_PROMOTE.into(),
-        );
-        ops.push(cortexkit_role_llm_runner::ops::SESSION_PROMOTE.into());
-    }
     if broca_protocol::REPLY_METHOD_SERVED {
         let at = capabilities
             .iter()
@@ -1772,7 +1762,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "4fecfe7a544cbe70c4b15628a236672e87eae163834c6bec1afb7f47c13113da",
+            "2e34511c4f755575587b8bd2a3dbf93d2ba0e29e61b764d9aa679743b7663a98",
         );
     }
 
@@ -1977,7 +1967,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "3a8ffba8333f2a28fc1e9d3819c884d444b39bb140693746f63c46ecbe651c6c";
+        "fb3273c4f4d0967e7676f375a07d7b96ca72afff40de932222f2a33bfd63aeea";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =
