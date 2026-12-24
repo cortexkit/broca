@@ -401,6 +401,8 @@ mod step_hooks;
 mod tool_outcomes;
 #[path = "llm_runner_conformance/tool_result_cut.rs"]
 mod tool_result_cut;
+#[path = "llm_runner_conformance/tool_results.rs"]
+mod tool_results;
 #[path = "llm_runner_conformance/turn_end_word.rs"]
 mod turn_end_word;
 #[path = "llm_runner_conformance/voice_handoff.rs"]
@@ -2193,6 +2195,8 @@ struct BrocaSubject {
     test_tool_routes: bool,
     /// The cases of a queued send moved into the running turn: see [`send_promote`].
     send_promote: bool,
+    /// Only these capabilities, for a test that runs a few of the kit's cases.
+    only: Option<&'static [Capability]>,
     reserved_reader: bool,
     quick_session_direct: bool,
     #[cfg(feature = "test-clock")]
@@ -2223,6 +2227,7 @@ impl BrocaSubject {
             process_kills_disabled: false,
             test_tool_routes: true,
             send_promote: false,
+            only: None,
             reserved_reader: false,
             quick_session_direct: false,
             #[cfg(feature = "test-clock")]
@@ -4094,6 +4099,9 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::MediaRefs,
             Capability::ToolMediaRefs,
         ]);
+        if let Some(only) = self.only {
+            return only.iter().copied().collect();
+        }
         if self.send_promote {
             // Only what these cases need, so that the suite skips the others.
             return send_promote::CAPABILITIES.iter().copied().collect();
@@ -7859,6 +7867,7 @@ mod held_call_tests {
             process_kills_disabled: true,
             test_tool_routes: false,
             send_promote: false,
+            only: None,
             reserved_reader: false,
             quick_session_direct: false,
             #[cfg(feature = "test-clock")]
