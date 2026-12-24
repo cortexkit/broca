@@ -156,7 +156,7 @@ pub fn manifest(module_id: &str) -> ModuleManifest {
 ///
 /// The operations that move a chat between harnesses are left out. A setting decides whether they
 /// are served, and the manifest goes out before the settings arrive. A caller learns of them from
-/// `role.describe`, as it does of the fork operations.
+/// `role.describe`.
 pub(crate) fn management_operations() -> Vec<ManagementOperation> {
     let mut operations = vec![
         ManagementOperation {
@@ -407,6 +407,14 @@ pub(crate) fn management_operations() -> Vec<ManagementOperation> {
             ),
         },
         ManagementOperation {
+            name: broca_wire::plan_view::OP_SESSION_PLAN_VIEW.to_string(),
+            kind: ManagementOperationKind::Query,
+            description: Some(
+                "Read the plan the session runs on and the change waiting to replace it, as the session's readers may."
+                    .to_string(),
+            ),
+        },
+        ManagementOperation {
             name: OP_ADOPT.to_string(),
             kind: ManagementOperationKind::Mutate,
             description: Some("Confirm the owner's applied plan, or open a session under its plain scope without sending a message.".into()),
@@ -450,6 +458,27 @@ pub(crate) fn management_operations() -> Vec<ManagementOperation> {
                 "Keep the provider's prompt cache warm: re-send the session's most recent request with no output, and report what it cost."
                     .to_string(),
             ),
+        },
+        ManagementOperation {
+            name: cortexkit_role_llm_runner::ops::SESSION_FORK_PREPARE.to_string(),
+            kind: ManagementOperationKind::Mutate,
+            description: Some(
+                "Open a fork of the session on its newest model request, to ask questions the session never sees; answered only to the modules its plan names."
+                    .to_string(),
+            ),
+        },
+        ManagementOperation {
+            name: cortexkit_role_llm_runner::ops::SESSION_FORK_ASK.to_string(),
+            kind: ManagementOperationKind::Mutate,
+            description: Some(
+                "Ask one question on a fork, with one model call; answered only to the module that opened it."
+                    .to_string(),
+            ),
+        },
+        ManagementOperation {
+            name: cortexkit_role_llm_runner::ops::SESSION_FORK_END.to_string(),
+            kind: ManagementOperationKind::Mutate,
+            description: Some("End a fork; answered only to the module that opened it.".to_string()),
         },
         ManagementOperation {
             name: OP_VAULT_AUDIT.to_string(),
