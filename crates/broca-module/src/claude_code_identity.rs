@@ -456,7 +456,7 @@ mod tests {
         assert_eq!(one.device_id, two.device_id);
         assert_eq!(one.session_id, two.session_id);
         assert_ne!(one.prompt_id, two.prompt_id);
-        assert_eq!(one.version, "2.1.302");
+        assert_eq!(one.version, "2.1.358");
         assert_eq!(one.prompt_ordinal, Some(1));
         assert_eq!(two.prompt_ordinal, Some(2));
         assert_eq!(one.account_uuid.as_deref(), Some(account));
@@ -604,10 +604,13 @@ mod tests {
             inherited_cc_version_suffix(Some(&recorded(current, None))),
             None
         );
-        assert_eq!(
-            inherited_cc_version_suffix(Some(&recorded("2.1.280", Some("abc")))),
-            None
-        );
+        for older in ["2.1.280", "2.1.302"] {
+            assert_eq!(
+                inherited_cc_version_suffix(Some(&recorded(older, Some("abc")))),
+                None,
+                "{older}"
+            );
+        }
         assert_eq!(
             inherited_cc_version_suffix(Some(&serde_json::json!({}))),
             None

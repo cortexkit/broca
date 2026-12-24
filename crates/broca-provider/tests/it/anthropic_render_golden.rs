@@ -522,29 +522,61 @@ mod gated {
         }
     }
 
-    /// Separate goldens preserve the 2.1.280 request fixtures: episodes admitted under that
-    /// version must still render those recorded bytes when resumed after a client upgrade.
+    /// Each persona version has goldens of its own: episodes admitted under an older version must
+    /// still render those recorded bytes when resumed after a client upgrade.
     #[test]
     fn anthropic_302_persona_and_tool_loop_match_goldens() {
-        for (opts, name, stored, pin) in [
-            (
-                fixed_request(),
-                "anthropic_302_persona_render_golden.json",
-                include_str!("../fixtures/anthropic_302_persona_render_golden.json"),
-                include_str!("../fixtures/anthropic_302_persona_render_golden.json.version"),
-            ),
-            (
-                tool_loop_request(),
-                "anthropic_302_persona_tool_loop_render_golden.json",
-                include_str!("../fixtures/anthropic_302_persona_tool_loop_render_golden.json"),
-                include_str!(
-                    "../fixtures/anthropic_302_persona_tool_loop_render_golden.json.version"
+        assert_persona_goldens(
+            "2.1.302",
+            [
+                (
+                    fixed_request(),
+                    "anthropic_302_persona_render_golden.json",
+                    include_str!("../fixtures/anthropic_302_persona_render_golden.json"),
+                    include_str!("../fixtures/anthropic_302_persona_render_golden.json.version"),
                 ),
-            ),
-        ] {
+                (
+                    tool_loop_request(),
+                    "anthropic_302_persona_tool_loop_render_golden.json",
+                    include_str!("../fixtures/anthropic_302_persona_tool_loop_render_golden.json"),
+                    include_str!(
+                        "../fixtures/anthropic_302_persona_tool_loop_render_golden.json.version"
+                    ),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn anthropic_358_persona_and_tool_loop_match_goldens() {
+        assert_persona_goldens(
+            "2.1.358",
+            [
+                (
+                    fixed_request(),
+                    "anthropic_358_persona_render_golden.json",
+                    include_str!("../fixtures/anthropic_358_persona_render_golden.json"),
+                    include_str!("../fixtures/anthropic_358_persona_render_golden.json.version"),
+                ),
+                (
+                    tool_loop_request(),
+                    "anthropic_358_persona_tool_loop_render_golden.json",
+                    include_str!("../fixtures/anthropic_358_persona_tool_loop_render_golden.json"),
+                    include_str!(
+                        "../fixtures/anthropic_358_persona_tool_loop_render_golden.json.version"
+                    ),
+                ),
+            ],
+        );
+    }
+
+    /// The persona under `version`, on a plain request and on a tool loop with cache markers, renders
+    /// the stored bytes.
+    fn assert_persona_goldens(version: &str, goldens: [(CallOptions, &str, &str, &str); 2]) {
+        for (opts, name, stored, pin) in goldens {
             let mut frozen = anthropic_frozen_config("claude-opus-4-8");
             let mut persona = golden_persona();
-            persona.version = "2.1.302".into();
+            persona.version = version.into();
             persona.prompt_ordinal = Some(2);
             frozen.claude_code_persona = Some(persona);
             if name.contains("tool_loop") {

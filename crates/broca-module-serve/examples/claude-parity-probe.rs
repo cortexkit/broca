@@ -3,8 +3,8 @@
 //!
 //! Sends one short two-step tool run on a Claude subscription credential and reports, per step,
 //! the HTTP status, Anthropic's `request-id` and the prompt-cache read and write. Step one is
-//! rendered with the recorded 2.1.280 persona; step two answers its tool call with the
-//! 2.1.302 persona. Both use the production transport (request gzip on) and share one large
+//! rendered with the recorded 2.1.302 persona; step two answers its tool call with the
+//! 2.1.358 persona. Both use the production transport (request gzip on) and share one large
 //! fixed system prefix, so step two's cache read measures the version transition.
 //!
 //! The credential is fetched from claustrum through the handle in broca's dev-tools handle file
@@ -365,12 +365,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut opts = request_options();
     let mut old_persona = persona.clone();
-    old_persona.version = "2.1.280".into();
-    old_persona.prompt_ordinal = None;
+    old_persona.version = "2.1.302".into();
     old_persona.cc_version_suffix =
         broca_provider::families::anthropic_messages::cc_version_suffix_for_transcript(
             &opts.prompt,
-            "2.1.280",
+            "2.1.302",
         );
     let old_shape = frozen(&model, Some(old_persona));
     let new_shape = frozen(&model, Some(persona));
@@ -381,7 +380,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let answer = if dry_run {
-        describe(1, "2.1.280", &first);
+        describe(1, "2.1.302", &first);
         Answer {
             content: vec![ContentBlock::ToolCall(ToolCall {
                 thought_signature: None,
@@ -395,7 +394,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cache_write: 0,
         }
     } else {
-        send(1, "2.1.280", &old_shape, &auth, &opts).await?
+        send(1, "2.1.302", &old_shape, &auth, &opts).await?
     };
     if !answer
         .content
@@ -414,9 +413,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         AnthropicMessages.render(&new_shape, &opts),
     );
     if dry_run {
-        describe(2, "2.1.302", &second);
+        describe(2, "2.1.358", &second);
     } else {
-        send(2, "2.1.302", &new_shape, &auth, &opts).await?;
+        send(2, "2.1.358", &new_shape, &auth, &opts).await?;
     }
     Ok(())
 }
