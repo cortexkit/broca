@@ -14,6 +14,13 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
+/// The longest a wait for a clock time sleeps before it reads the clock again.
+///
+/// Tokio's timers stand still while a macOS or Linux computer sleeps, but the time of day goes
+/// on: a single sleep until a time in the morning, started in the evening on a laptop that is
+/// then closed, would end as many hours too late as the laptop slept.
+const LONGEST_SLEEP: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Clones share the same offset and change notifications. Production builds always
 /// use the real clock and never read the test control file.
 #[derive(Clone, Debug)]
@@ -87,6 +94,14 @@ impl Clock {
                 u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
             });
         real.saturating_add_signed(*self.inner.changes.borrow())
+    }
+
+    /// How long a wait for `deadline_ms` may sleep before it has to read this clock again;
+    /// `None` once the time has come. A wait loops over it, so that it ends soon after the
+    /// computer wakes from a sleep that went past the deadline.
+    pub fn sleep_toward(&self, deadline_ms: u64) -> Option<std::time::Duration> {
+        let left = deadline_ms.saturating_sub(self.now_ms());
+        (left > 0).then(|| std::time::Duration::from_millis(left).min(LONGEST_SLEEP))
     }
 
     /// Timers and the sweep must recompute their deadlines when this watch changes.
