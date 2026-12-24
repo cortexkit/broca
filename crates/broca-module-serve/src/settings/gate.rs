@@ -58,6 +58,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// What a probe reads while broca waits, and why it can't start yet.
 const WAITING_FOR_SETTINGS: &str = "waiting for the daemon's settings";
 
+/// The longest sentence for a person that the daemon passes on.
+const SUMMARY_MAX_CHARS: usize = subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS;
+
 /// The daemon's answer to one of the gate's requests.
 #[derive(Debug)]
 pub enum Reply {
@@ -267,20 +270,75 @@ enum Waiting {
     Asking,
     /// The daemon has no settings broca may use yet (`config_gated`, or no view).
     NotApproved,
-    /// The view the daemon offers fails a check broca makes before building from it.
-    Refused(String),
+    /// The view the daemon offers fails a check broca makes before building from it: where, and
+    /// whether the view is the settings file as it is now, because nobody has approved settings.
+    Refused { path: String, unstamped: bool },
+    /// The daemon can't use the settings file, and nobody has approved settings it could offer
+    /// instead. `path` is the setting at fault, when the daemon names one.
+    File { path: Option<String> },
     /// The daemon refused a request for a reason other than the two above.
     Failed(String),
 }
 
 impl Waiting {
-    fn detail(&self) -> String {
+    /// Why the daemon's refusal `error` of the request for the view keeps broca waiting. For a
+    /// setting it refuses, the daemon answers `<module>: <JSON pointer>`; for a file it can't
+    /// read or parse, a sentence that names no place in it.
+    fn refused(error: ErrorBody) -> Self {
+        match error.code.as_str() {
+            subc_protocol::error_codes::CONFIG_GATED => Self::NotApproved,
+            "value_invalid" | "input_unavailable" => Self::File {
+                path: error
+                    .message
+                    .split_once(": ")
+                    .map(|(_, path)| path)
+                    .filter(|path| path.starts_with('/') && !path.contains(char::is_whitespace))
+                    .map(str::to_owned),
+            },
+            _ => Self::Failed(error.code),
+        }
+    }
+
+    /// What a person reads when the settings in their file `user_file` are what broca waits for.
+    /// The daemon shows a sentence of at most 200 characters, so a longer one loses its details.
+    fn summary(&self, user_file: &str) -> Option<String> {
+        let path = match self {
+            Self::File { path } => path.as_deref(),
+            Self::Refused {
+                path,
+                unstamped: true,
+            } => Some(path.as_str()),
+            _ => return None,
+        };
+        let setting = path.map(|path| {
+            let setting = path.trim_start_matches('/').replace('/', ".");
+            format!(" The setting at fault is {setting}.")
+        });
+        let long = format!(
+            "Model Runner can't read its settings in {user_file}. Correct the file, or open \
+             Settings in the Alfonso app.{}",
+            setting.unwrap_or_default()
+        );
+        Some(if long.chars().count() <= SUMMARY_MAX_CHARS {
+            long
+        } else {
+            "Model Runner can't read its settings file. Correct the file, or open Settings in the \
+             Alfonso app."
+                .into()
+        })
+    }
+
+    fn detail(&self, user_file: &str) -> String {
+        if let Some(summary) = self.summary(user_file) {
+            return format!("{WAITING_FOR_SETTINGS}: {summary}");
+        }
         match self {
             Self::Asking => WAITING_FOR_SETTINGS.into(),
             Self::NotApproved => format!("{WAITING_FOR_SETTINGS}: none are approved yet"),
-            Self::Refused(path) => {
+            Self::Refused { path, .. } => {
                 format!("{WAITING_FOR_SETTINGS}: the offered view is refused at {path}")
             }
+            Self::File { .. } => unreachable!("a refused file always has a summary"),
             Self::Failed(code) => format!("{WAITING_FOR_SETTINGS}: the daemon refused ({code})"),
         }
     }
@@ -381,7 +439,10 @@ where
                             let (frame, _answer) = calls.begin(&nack)?;
                             write(writer, frame).await?;
                         }
-                        waiting = Waiting::Refused(path);
+                        waiting = Waiting::Refused {
+                            path,
+                            unstamped: view.generation == 0,
+                        };
                     }
                 },
                 Err(why) => waiting = why,
@@ -433,9 +494,9 @@ where
                                 &frame,
                                 &ModuleControlResponse::HealthCheck {
                                     status: HealthStatus::Degraded,
-                                    detail: Some(waiting.detail()),
+                                    detail: Some(waiting.detail(user_file)),
                                     metrics: None,
-                                    summary: None,
+                                    summary: waiting.summary(user_file),
                                 },
                             )?
                         }
@@ -448,7 +509,10 @@ where
                 if probe
                     && declaring.is_none()
                     && asked.is_none()
-                    && matches!(waiting, Waiting::Failed(_) | Waiting::NotApproved)
+                    && matches!(
+                        waiting,
+                        Waiting::Failed(_) | Waiting::File { .. } | Waiting::NotApproved
+                    )
                 {
                     let (frame, rx) = ask_again(&calls, declared, &declare)?;
                     write(writer, frame).await?;
@@ -478,10 +542,7 @@ fn ask_again(
 fn view_from(reply: Reply) -> Result<ConfigView, Waiting> {
     let body = match reply {
         Reply::Done(body) => body,
-        Reply::Refused(error) if error.code == subc_protocol::error_codes::CONFIG_GATED => {
-            return Err(Waiting::NotApproved)
-        }
-        Reply::Refused(error) => return Err(Waiting::Failed(error.code)),
+        Reply::Refused(error) => return Err(Waiting::refused(error)),
     };
     let reply: ConfigGetReply =
         serde_json::from_slice(&body).map_err(|_| Waiting::Failed("invalid_reply".into()))?;
