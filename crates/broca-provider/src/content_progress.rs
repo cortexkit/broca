@@ -243,12 +243,7 @@ impl ContentObserver {
             tally.unknown = Some(true);
         }
         if content {
-            let now = now_ms.unwrap_or_else(|| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64
-            });
+            let now = now_ms.unwrap_or_else(crate::transport::now_millis);
             if let Some(previous) = self.progress.last_content_at_ms {
                 let gap = now.saturating_sub(previous);
                 if self.progress.max_content_gap_ms.is_none_or(|max| gap > max) {

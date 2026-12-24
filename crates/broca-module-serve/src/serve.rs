@@ -332,10 +332,7 @@ fn held_withdrawal_health_detail(withdrawals: &serde_json::Value) -> Option<Stri
 }
 
 fn now_epoch_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    broca_core::clock::epoch_millis().map_or(0, |now| now as i64)
 }
 
 /// A per-PROCESS launch nonce, computed once. Combined with a process-global counter it
@@ -349,6 +346,10 @@ fn launch_nonce() -> &'static str {
     use std::sync::OnceLock;
     static NONCE: OnceLock<String> = OnceLock::new();
     NONCE.get_or_init(|| {
+        #[cfg(feature = "test-clock")]
+        if let Some(now) = broca_records::repeatable::now_ms() {
+            return format!("repeatable-{now}");
+        }
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())

@@ -1,6 +1,7 @@
 //! The modules around the moved chat: the runner it comes from, and its compaction provider.
 
 use super::*;
+use std::collections::HashMap;
 use subc_client_rs::{BindDecision, HandlerOutcome, ModuleHandler, RequestCtx, RouteBindRequest};
 use subc_protocol::manifest::{CapabilityDeclarations, Concurrency, ModuleManifest, ProviderRole};
 
@@ -23,6 +24,23 @@ pub(super) fn document() -> Vec<u8> {
     let mut bytes = b"%PDF-1.7\n".to_vec();
     bytes.extend((0..2_000u32).flat_map(u32::to_le_bytes));
     bytes
+}
+
+/// The bytes of a package with `lines`, which the contract's own reader takes.
+fn lines<'a>(lines: impl Iterator<Item = &'a Value>) -> Vec<u8> {
+    let mut package = Vec::new();
+    for line in lines {
+        package.extend(serde_json::to_vec(line).unwrap());
+        package.push(b'\n');
+    }
+    let mut decoder = Decoder::new(&package[..]).expect("a package of the contract");
+    while decoder
+        .next_entry()
+        .expect("an entry of the contract")
+        .is_some()
+    {}
+    decoder.finish().expect("a whole package");
+    package
 }
 
 /// The digest of the picture in the chat's first message.
@@ -74,12 +92,18 @@ async fn register(
     })
 }
 
-/// Serves one package and its file on the runner's role, as a runner that exported a chat does.
+/// A package, and the files it names by their references.
+struct Package {
+    bytes: Vec<u8>,
+    files: HashMap<String, Vec<u8>>,
+}
+
+/// Serves packages and their files on the runner's role, as a runner that exported a chat does.
 pub(super) struct SourceRunner {
     recorded: Value,
     /// The key that the recorded files are locked with, as the vault keeps it.
     pub(super) key: String,
-    package: Vec<u8>,
+    packages: Mutex<HashMap<String, Package>>,
     /// Who opened a route to it, and for which roles.
     pub(super) binds: Mutex<Vec<Value>>,
 }
@@ -138,22 +162,14 @@ impl SourceRunner {
             "created_at_ms": 1, "sealed": {"parts": [part]}, "tag_floor": 40,
             "compaction": {"provider": COMPACTOR, "preset": "head"},
         });
-        let mut package = Vec::new();
-        for line in std::iter::once(&header).chain(&entries) {
-            package.extend(serde_json::to_vec(line).unwrap());
-            package.push(b'\n');
-        }
-        let mut decoder = Decoder::new(&package[..]).expect("a package of the contract");
-        while decoder
-            .next_entry()
-            .expect("an entry of the contract")
-            .is_some()
-        {}
-        decoder.finish().expect("a whole package");
+        let package = Package {
+            bytes: lines(std::iter::once(&header).chain(&entries)),
+            files: HashMap::from([(digest, file)]),
+        };
         Self {
             key: recorded["key"]["key"].as_str().unwrap().to_owned(),
             recorded,
-            package,
+            packages: Mutex::new(HashMap::from([(PACKAGE.to_owned(), package)])),
             binds: Mutex::default(),
         }
     }
@@ -183,14 +199,59 @@ impl SourceRunner {
 
     /// The request that takes the chat into `session`.
     pub(super) fn import(&self, session: &str) -> Value {
+        self.request(PACKAGE, session, json!([self.recorded["part"]]))
+    }
+
+    fn request(&self, id: &str, session: &str, parts: Value) -> Value {
+        let packages = self.packages.lock().unwrap();
+        let package = &packages[id].bytes;
         json!({
-            "package": {"runner_module": SOURCE, "package_id": PACKAGE,
-                "bytes": self.package.len(), "sha256": sha256(&self.package)},
+            "package": {"runner_module": SOURCE, "package_id": id,
+                "bytes": package.len(), "sha256": sha256(package)},
             "move_id": MOVE_IN, "to": "broca",
             "model": {"provider": "anthropic", "model": MODEL},
             "session_name": session, "request_key": "take it in",
-            "sealed": {"parts": [self.recorded["part"]]},
+            "sealed": {"parts": parts},
         })
+    }
+
+    /// Takes over the chat that `chat` hands over, a package's lines, with its `files`. It has a
+    /// turn here and is handed on. Gives the request that takes it into `session`.
+    pub(super) fn go_on_with(
+        &self,
+        mut chat: Vec<Value>,
+        files: HashMap<String, Vec<u8>>,
+        session: &str,
+    ) -> Value {
+        const BACK: &str = "package-2";
+        let newest = chat[0]["through"]["source_entry"].as_u64().unwrap();
+        for (n, role, text) in [
+            (1, "user", "a question in the other harness"),
+            (2, "assistant", "a reply in the other harness"),
+        ] {
+            chat.push(
+                json!({"source_entry": newest + n, "source_mid": format!("elsewhere-{n}"),
+                "role": role, "parts": [{"kind": "text", "id": "0", "text": text}],
+                "at_ms": 5_000 + n}),
+            );
+        }
+        let entries = chat.len() - 1;
+        let last = chat[entries].clone();
+        let header = &mut chat[0];
+        header["package_id"] = json!(BACK);
+        header["source"] = json!({"runner_module": SOURCE, "harness": "claude-code",
+            "session_ref": "the-chat-elsewhere", "session": "ses-elsewhere",
+            "model": {"provider": "anthropic", "model": MODEL}});
+        header["through"] =
+            json!({"mid": last["source_mid"], "source_entry": last["source_entry"]});
+        header["entries"] = json!(entries);
+        let parts = header["sealed"]["parts"].clone();
+        let bytes = lines(chat.iter());
+        let package = Package { bytes, files };
+        let mut packages = self.packages.lock().unwrap();
+        packages.insert(BACK.to_owned(), package);
+        drop(packages);
+        self.request(BACK, session, parts)
     }
 
     pub(super) async fn serve(
@@ -222,13 +283,14 @@ impl ModuleHandler for Served {
     async fn handle(&self, _: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         let request: Value = serde_json::from_slice(&body).unwrap();
         let params = &request["params"];
-        assert_eq!(params["package_id"], PACKAGE);
-        let mut answer = json!({"package_id": PACKAGE});
+        let packages = self.0.packages.lock().unwrap();
+        let package = &packages[params["package_id"].as_str().unwrap()];
+        let mut answer = json!({"package_id": params["package_id"]});
         let bytes = match request["method"].as_str() {
-            Some(ops::HARNESS_MOVE_PACKAGE_PAGE) => self.0.package.clone(),
+            Some(ops::HARNESS_MOVE_PACKAGE_PAGE) => &package.bytes,
             Some(ops::HARNESS_MOVE_MEDIA_PAGE) => {
                 answer["media_ref"] = params["media_ref"].clone();
-                document()
+                &package.files[params["media_ref"].as_str().unwrap()]
             }
             other => panic!("a reader asks for pages only: {other:?}"),
         };

@@ -2540,7 +2540,7 @@ impl AttemptFailure {
 pub use crate::request_dump::request_dump_filename;
 
 pub(crate) fn now_millis() -> u64 {
-    system_time_millis(SystemTime::now())
+    broca_core::clock::epoch_millis().unwrap_or(0)
 }
 
 fn system_time_millis(time: SystemTime) -> u64 {

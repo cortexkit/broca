@@ -83,6 +83,75 @@ async fn aborting_a_move_deletes_the_session_it_brought_the_chat_to() {
     assert!(!chat.named());
 }
 
+/// The answer says that the session is gone, so it doesn't come while the deletion still waits.
+#[tokio::test]
+async fn an_abort_is_answered_once_the_session_is_deleted() {
+    let chat = Move::new("abort-waits").await;
+    let (rig, second) = (&chat.rig, &chat.second);
+    let mut request = chat.request.clone();
+    request.move_id = MOVE.into();
+    chat.ask(rig, &request).await.unwrap();
+    // A deletion reads the session, and only two closed sessions are read at a time.
+    let one = crate::closed_view_load::acquire("one", "test").await;
+    let two = crate::closed_view_load::acquire("two", "test").await;
+    let mut abort = std::pin::pin!(rig.abort(second));
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut abort).await;
+    assert!(early.is_err(), "{early:?}");
+    assert!(rig.stored(second));
+    drop((one, two));
+    assert_eq!(abort.await, Ok(MoveAnswer::Dropped));
+    assert!(!rig.stored(second));
+}
+
+/// The chat is frozen for its next move, which the abort of the one before must not end.
+#[tokio::test]
+async fn a_chat_that_already_moves_on_is_not_dropped() {
+    let chat = Move::new("abort-frozen").await;
+    let mut request = chat.request.clone();
+    request.move_id = MOVE.into();
+    chat.ask(&chat.rig, &request).await.unwrap();
+    let rig = chat.restarted().await;
+    let frozen = Record::HarnessFrozen(HarnessFrozen {
+        move_id: "move-two".into(),
+        request_key: "freeze-two".into(),
+    });
+    rig.append(&chat.second, frozen).await;
+    assert_eq!(rig.abort(&chat.second).await, Err(MoveRefusal::Conflict));
+    let view = rig.runtime.current_view(&chat.second).await.unwrap();
+    assert!(view.unwrap().operations.harness_freeze.is_some());
+}
+
+/// A session with one message that a file brought, not a move.
+async fn seed_file_import(rig: &Rig, key: &BindIdentity) {
+    let backend = LocalBackend::for_state_root(CLASS.store_root(&rig.root), &rig.root);
+    let mut session = Session::create(&backend, addr(key), triple(key), &deployment(), false)
+        .await
+        .unwrap();
+    let Record::RunStart(mut start) = started("r1", None) else {
+        unreachable!("`started` builds a run's start");
+    };
+    start.seeded = Some(true);
+    let mut records = vec![Record::RunStart(start)];
+    records.extend(user_message(1, 0));
+    records.push(store_end("r1", ENDED_MS));
+    let receipt = broca_session_store::record::ImportReceipt {
+        import_id: "file".into(),
+        digest: "fixture".into(),
+        shape: "runner".into(),
+        moves: Vec::new(),
+        imported_messages: 1,
+        dropped_system_messages: 0,
+        sealed_move: None,
+        move_id: None,
+    };
+    let ids = vec![("source-message".into(), 1)];
+    session
+        .append_import(&records, Vec::new(), ids, &receipt)
+        .await
+        .unwrap();
+    session.close().await.unwrap();
+}
+
 /// Once the chat has gone on in the new session, dropping it would lose what was said there. A
 /// message that still waits counts.
 #[tokio::test]
@@ -178,6 +247,8 @@ async fn without_the_offer_only_the_ends_of_a_move_are_answered() {
     let (me, stranger) = (owner(), module("somebody-else"));
     let plain = rig.key("plain");
     seed_chat(rig, &plain, &[]).await;
+    let from_a_file = rig.key("from-a-file");
+    seed_file_import(rig, &from_a_file).await;
     let ending = json!({"move_id": MOVE, "request_key": "end"});
     let release = serde_json::to_value(release_request(&chat.part)).unwrap();
 
@@ -188,7 +259,7 @@ async fn without_the_offer_only_the_ends_of_a_move_are_answered() {
         };
         // Neither a chat that no move touched, nor a session that isn't there, nor a caller who
         // may not ask. The part's session wasn't left yet.
-        for key in [&plain, &rig.key("nowhere")] {
+        for key in [&plain, &from_a_file, &rig.key("nowhere")] {
             let answer = rig.asked(key, &me, method, params.clone()).await;
             assert_eq!(answer, None, "{method}");
         }
@@ -237,6 +308,9 @@ async fn without_the_offer_only_the_ends_of_a_move_are_answered() {
     let method = ops::SEALED_HISTORY_RELEASE_PART;
     let refused = rig.asked(&plain, &stranger, method, release.clone()).await;
     assert_eq!(refused, None);
+    let mut elsewhere = release.clone();
+    elsewhere["part"]["store"] = json!("thalamus-harness");
+    assert_eq!(rig.asked(&plain, &me, method, elsewhere).await, None);
     let released = rig.asked(&plain, &me, method, release.clone()).await;
     assert_eq!(released, Some(Ok(json!({"released": true}))));
 }
