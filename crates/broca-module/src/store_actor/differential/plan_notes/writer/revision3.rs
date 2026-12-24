@@ -67,13 +67,34 @@ async fn last_resolved_text_form_takes_precedence_over_the_catalog() {
         .any(|record| matches!(record, Record::RefreshApplied(_) | Record::PlanNotes(_))));
 }
 
+/// A hook that reads what it's asked about and changes nothing.
+#[derive(Default)]
+struct Reader(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl broca_core::HookPlane for Reader {
+    async fn hook(
+        &self,
+        _: &str,
+        _: &broca_protocol::BindIdentity,
+        _: Option<&broca_protocol::SessionScope>,
+        _: broca_core::hooks::HookCall,
+    ) -> Result<broca_core::hooks::HookAnswer, broca_core::HookUnavailable> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(broca_core::hooks::HookAnswer::Pass)
+    }
+}
+
+/// The refreshed plan has a hook on messages that the plan in force doesn't have. Hooks count from
+/// the acceptance on, so it's asked about the next message, before the plan itself applies. A hook
+/// that changes nothing leaves the request and the queued input as they were without it.
 #[tokio::test]
 async fn no_note_ordered_idle_start_keeps_masters_wire_and_queued_input() {
     use crate::{actor::SendKey, RunKind};
     use broca_provider::{families::OpenAiResponses, wire::WireFamily};
     let first = manifest(&plan("same", &["read"], None, None), "plan-1");
     let mut pending = manifest(&plan("same", &["read"], None, None), "plan-2");
-    let noter = Arc::new(super::super::super::controls::Noter::default());
+    let reader = Arc::new(Reader::default());
     let with_hook = super::super::super::controls::noting_plan("refuse");
     let mut config: serde_json::Value = serde_json::from_str(pending.plan.as_json_text()).unwrap();
     let hook_config: serde_json::Value =
@@ -90,7 +111,7 @@ async fn no_note_ordered_idle_start_keeps_masters_wire_and_queued_input() {
     pending.plan = broca_records::record::OpaqueJson::from_json_text(config.to_string()).unwrap();
     pending.declarations = with_hook.declarations.clone();
     let mut executor = responses(vec![text_step("a1", "ready"), text_step("a2", "done")]);
-    executor.planes.hooks = Some(noter.clone());
+    executor.planes.hooks = Some(reader.clone());
     let (module, executor) = module_with_executor(executor, true, true).await;
     send_on_same_model(&module, "r1", Some(&first)).await;
     // An unchanged rendered surface can apply at the next run without removing any notes.
@@ -133,7 +154,7 @@ async fn no_note_ordered_idle_start_keeps_masters_wire_and_queued_input() {
         .unwrap();
     assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
     module.closed().await;
-    assert_eq!(noter.calls(), 0);
+    assert_eq!(reader.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     let calls = executor.provider.inner.calls();
     let sent = OpenAiResponses.render(&openai_responses_frozen_config("gpt-6-luna"), &calls[1]);
     assert_eq!(
