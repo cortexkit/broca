@@ -169,6 +169,9 @@ async fn harness_freeze_keeps_a_persons_pause_while_a_tools_call_is_held() {
             assert_eq!(status["state"], "paused", "{status}");
             assert_eq!(status["reason"], reason.as_str(), "{status}");
             assert_eq!(status["held_calls"].as_array().unwrap().len(), 1);
+            // Asking a closed chat doesn't open it: an open would change nothing it says.
+            let opened = u64::from(open);
+            assert_eq!(super::super::cancel::position(&side).await, before + opened);
         }
         let actor = side.registry.actor_for(&side.key).await.unwrap();
         let answer = freeze_live(&actor).await;

@@ -7,12 +7,24 @@ impl Switch {
     /// Kills broca, which the daemon then starts again. It does so three times in ten minutes and
     /// then gives up, so no test here kills more often.
     pub(super) fn kill(&self) {
-        let daemon = self.rig.daemon.id().unwrap().to_string();
-        let killed = std::process::Command::new("pkill")
-            .args(["-KILL", "-P", &daemon, "-f", "ckdev-broca"])
-            .status()
-            .unwrap();
-        assert!(killed.success(), "the daemon supervises a live broca");
+        #[cfg(unix)]
+        {
+            let daemon = self.rig.daemon.id().unwrap().to_string();
+            let killed = std::process::Command::new("pkill")
+                .args(["-KILL", "-P", &daemon, "-f", "ckdev-broca"])
+                .status()
+                .unwrap();
+            assert!(killed.success(), "the daemon supervises a live broca");
+        }
+        #[cfg(windows)]
+        crate::windows_supervisor::live_child(
+            &self.rig.daemon,
+            &self.rig.root.join("data-home"),
+            "broca",
+        )
+        .expect("the daemon supervises a live broca")
+        .force_stop()
+        .unwrap();
     }
 }
 
