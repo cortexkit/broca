@@ -14,12 +14,8 @@ use crate::move_in::Project;
 use crate::registry::leaving::SealedHistoryError;
 use crate::registry::{LineageKey, LineageRegistry};
 
+pub mod offer;
 pub mod package;
-
-/// Whether this build answers the operations. It answers them as unknown until one is released
-/// that also declares them: a chat that was left can only be read by builds that know the mark,
-/// so those have to be installed everywhere first.
-pub const SERVED: bool = false;
 
 /// An operation and its decoded request.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,27 +28,44 @@ pub enum Operation {
     Package(package::Operation),
 }
 
-/// Whether `method` decides itself whether its caller may ask, instead of taking only callers of
-/// the session its route is bound to. The runner that reads a package has a route of its own,
-/// which isn't bound to the package's session.
+/// Whether `method` decides itself whether its caller may ask, as all of these operations do.
+/// Whoever may not gets the refusal that belongs to them, and the runner that reads a package has
+/// a route of its own, which isn't bound to the package's session.
 pub fn checks_its_caller(method: &str) -> bool {
-    SERVED
-        && matches!(
-            method,
-            ops::HARNESS_MOVE_PACKAGE_PAGE | ops::HARNESS_MOVE_MEDIA_PAGE
-        )
+    offer::operations().any(|operation| operation == method)
 }
 
-/// Decodes `method`'s request, or `None` for a method that isn't one of these, which every one
-/// is while they aren't `served`.
-pub fn decode(
+/// Answers `method` for the caller of a route bound to `session`, which is in `project`, or
+/// `None` when it is a method this module doesn't know: any other one, and each of these while
+/// the module doesn't offer to move chats and nothing of a move is there to end
+/// ([`offer::ends_a_move`]).
+pub async fn answer(
+    registry: &LineageRegistry,
+    session: &LineageKey,
+    principal: Option<&BindPrincipal>,
+    scope: &SendScope,
+    project: Option<Project>,
     method: &str,
     params: &Value,
-    served: bool,
-) -> Option<Result<Operation, SealedHistoryError>> {
-    if !served {
-        return None;
+) -> Option<Result<Value, SealedHistoryError>> {
+    let decoded = decode(method, params)?;
+    if registry.harness_switch().is_none() {
+        let request = decoded.as_ref().ok();
+        let ends = offer::ends_a_move(registry, session, principal, scope, method, request);
+        match ends.await {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(error) => return Some(Err(error)),
+        }
     }
+    Some(match decoded {
+        Ok(operation) => run(registry, session, principal, scope, project, operation).await,
+        Err(error) => Err(error),
+    })
+}
+
+/// Decodes `method`'s request, or `None` for a method that isn't one of these.
+fn decode(method: &str, params: &Value) -> Option<Result<Operation, SealedHistoryError>> {
     match method {
         ops::HARNESS_MOVE_FREEZE => Some(strict(params).map(Operation::Freeze)),
         ops::HARNESS_MOVE_ABORT => Some(strict(params).map(Operation::Abort)),
@@ -72,9 +85,9 @@ fn strict<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, SealedHis
     })
 }
 
-/// Runs `operation` for the caller of a route bound to `session`, which is in `project`. A part's
-/// release names its own session, so there the route only says who asks.
-pub async fn run(
+/// Runs `operation`. A part's release names its own session, so there the route only says who
+/// asks.
+async fn run(
     registry: &LineageRegistry,
     session: &LineageKey,
     principal: Option<&BindPrincipal>,
@@ -90,7 +103,9 @@ pub async fn run(
         let answer = registry.route_harness_move(session, caller, request);
         match answer.await.map_err(SealedHistoryError::Move)? {
             MoveAnswer::Freeze(answer) => Ok(serde_json::to_value(answer)),
-            MoveAnswer::Aborted => Ok::<_, SealedHistoryError>(Ok(serde_json::json!({}))),
+            MoveAnswer::Aborted | MoveAnswer::Dropped => {
+                Ok::<_, SealedHistoryError>(Ok(serde_json::json!({})))
+            }
         }
     };
     let answer = match operation {

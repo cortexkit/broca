@@ -125,6 +125,14 @@ fn context_management_takes_its_tagged_form() {
 }
 
 #[test]
+fn a_written_offer_to_move_chats_is_kept() {
+    let document = object(json!({"harness_switch": true, "chatgpt_force_https": false}));
+    let converted = convert(&document).unwrap();
+    assert_eq!(converted.document, document);
+    assert!(converted.notes.is_empty(), "{:?}", converted.notes);
+}
+
+#[test]
 fn removed_keys_go_with_a_note_each() {
     let converted = convert(&object(json!({
         "vault": {"module": "claustrum"},

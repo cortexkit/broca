@@ -119,16 +119,6 @@ async fn seed_queued_delivery(side: &Side, delivery: Option<broca_protocol::Deli
     }
 }
 
-async fn resume_command(side: &Side) {
-    let actor = side.registry.actor_for(&side.key).await.unwrap();
-    let (reply, answer) = tokio::sync::oneshot::channel();
-    assert!(actor
-        .send(crate::actor::LineageCmd::ResumeRestart { reply })
-        .await
-        .is_ok());
-    answer.await.unwrap().unwrap();
-}
-
 async fn ended_without_reading(side: &Side, run: &str) {
     broca_test_support::wait_until("background restart continuation ends", || async {
         // The terminal can be durable just before the actor consumes the task's completion.

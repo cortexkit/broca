@@ -355,11 +355,28 @@ impl<B: SessionBackend> Session<B> {
     /// The open log's records, its batches and its checkpoint, read back from the backend.
     /// Every change that replaces the log reads it here first, so an archive refuses them all
     /// while an import is unfinished: sealed, part of an import couldn't be told from a whole one.
-    /// It also refuses rows with display facts: only [`Session::seal_import_end`] checks those.
+    /// It also refuses an archive's rows with display facts: only [`Session::seal_import_end`]
+    /// checks those again before it seals them. A session in which a chat goes on seals them as
+    /// it seals its own rows.
     pub(super) async fn read_open_log(&self) -> Result<OpenLogRead, SessionError> {
         let open = self.read_imported_log().await?;
-        super::store_features::reject_imported_displays(open.0.iter().map(|(_, r)| r))?;
+        if !(self.head.takes_imported_displays() && self.chat_goes_on()) {
+            super::store_features::reject_imported_displays(open.0.iter().map(|(_, r)| r))?;
+        }
         Ok(open)
+    }
+
+    /// Whether the session shows that a chat runs in it. An archive also starts at a chosen
+    /// message, but it holds imports and nothing else: it names no earlier parts, ran nothing
+    /// itself, has no compaction provider and is never frozen for a move.
+    fn chat_goes_on(&self) -> bool {
+        let operations = &self.operations;
+        self.head.earlier.is_some()
+            || operations.native_run == Some(true)
+            || operations.view_accepted.is_some()
+            || operations.view_applied.is_some()
+            || operations.enrolled.is_some()
+            || operations.harness_freeze.is_some()
     }
 
     /// [`Session::read_open_log`] for the seal that checks each imported row it reads.

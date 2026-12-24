@@ -96,8 +96,8 @@ fn the_sample_holds_every_form_an_archive_can_have() {
 
         let rows = archive["rows"].as_array().unwrap();
         let used: BTreeSet<&str> = rows.iter().flat_map(members).collect();
-        // The two that need a later version of the format, and so archives of their own.
-        let later = [Member::LeftOut, Member::JoinedSends];
+        // Those that need a later version of the format, and so archives of their own.
+        let later = [Member::LeftOut, Member::JoinedSends, Member::LiveId];
         let all = Member::ALL.iter().filter(|member| !later.contains(member));
         let all: BTreeSet<&str> = all.map(|member| member.as_str()).collect();
         assert_eq!(used, all);
@@ -126,7 +126,10 @@ fn the_sample_holds_every_form_an_archive_can_have() {
         .map(|row| row["entry_facts"]["imported_display"]["left_out"].clone())
         .collect();
     assert_eq!(left_out, [Value::Null, json!([0, 4]), json!([2])]);
-    let rows = archives[3]["rows"].as_array().unwrap().iter();
+    let rows = archives[3]["rows"].as_array().unwrap();
+    let live_id = &rows[1]["entry_facts"]["imported_display"]["live_id"];
+    assert_eq!(live_id, "live-902");
+    let rows = rows.iter();
     let sends = rows.map(|row| {
         let sends = &row["entry_facts"]["imported_display"]["joined_sends"];
         let sends = sends.as_array().into_iter().flatten();

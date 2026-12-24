@@ -222,3 +222,26 @@ fn another_models_reasoning_is_for_people_only() {
         assert!(again.contains(&thoughts[0]) && !again.contains("moved:"));
     });
 }
+
+/// A move's list tells the compaction provider the digest of the last closed message, so that the
+/// provider can compare it with the message it knows. It is the one `session.entries` serves then,
+/// whichever module wrote the part.
+#[test]
+fn the_border_of_a_move_has_the_digest_that_entries_serve() {
+    on_a_large_stack("the_border_of_a_move_has_the_digest", || async {
+        let chat = chat(Vec::new()).await;
+        let store = chat.store();
+        for (at, part) in chat.parts.iter().enumerate() {
+            let opened = crate::move_in::PartStores::open(&*store, part).await;
+            let newest = opened.unwrap().newest().await.unwrap();
+
+            let border = part.part.through.ordinal;
+            let select = json!({"by": "after", "after_ordinal": border - 1, "limit": 1});
+            let page = entries(&chat.side, &chat.side.key, select).await.unwrap();
+            let served = &page["entries"][0];
+            assert_eq!(served["ordinal"], newest.ordinal, "part {at}");
+            assert_eq!(served["mid"], json!(newest.mid), "part {at}");
+            assert_eq!(served["digest"], json!(newest.digest), "part {at}");
+        }
+    });
+}

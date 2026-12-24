@@ -202,7 +202,7 @@ impl Rig {
     }
 
     /// Appends `record` to the closed session `key`.
-    async fn append(&self, key: &BindIdentity, record: Record) {
+    pub(super) async fn append(&self, key: &BindIdentity, record: Record) {
         self.closed(key).await;
         let backend = LocalBackend::for_state_root(CLASS.store_root(&self.root), &self.root);
         let mut session = Session::load(&backend, addr(key), &triple(key), &deployment())
@@ -878,6 +878,12 @@ async fn a_left_session_serves_no_package() {
     assert_eq!(rig.page(id).await, Err(PackageError::Gone));
     let refused = rig.export_as(&key, Some(&owner()), &request("k")).await;
     assert_eq!(refused, Err(PackageError::SessionLeft));
+    // Somebody else hears what they heard before the session was left.
+    let stranger = module("somebody-else");
+    let refused = rig.export_as(&key, Some(&stranger), &request("k")).await;
+    assert_eq!(refused, Err(PackageError::NotPermitted));
+    let refused = rig.page_as(&stranger, id, 0, 9).await;
+    assert_eq!(refused, Err(PackageError::NotPermitted));
     assert_eq!(rig.release_package(&owner(), id).await, Ok(()));
     assert_eq!(rig.files(), files);
 }
@@ -1039,25 +1045,20 @@ async fn exported_again(rig: &Rig, key: &BindIdentity) {
     assert_eq!(view.conversation.placed, 4);
 }
 
-/// The operations as they will be asked for, once they are served.
+/// The operations as they are asked for.
 #[tokio::test]
 async fn the_wire_forms_are_the_contracts() {
-    use crate::sealed_history::{decode, run};
     let rig = brief("export-wire").await;
+    let switch = crate::sealed_history::offer::HarnessSwitch::reading(&[]);
+    rig.registry.offer_harness_switch(switch);
     let key = rig.key("chat");
     seed(&rig, &key).await;
     let ask = async |method: &str, principal: &BindPrincipal, params: serde_json::Value| {
-        let operation = decode(method, &params, true).unwrap()?;
         let scope = SendScope::Internal;
-        run(
-            &rig.registry,
-            &key,
-            Some(principal),
-            &scope,
-            None,
-            operation,
-        )
-        .await
+        let (registry, asker) = (&rig.registry, Some(principal));
+        crate::sealed_history::answer(registry, &key, asker, &scope, None, method, &params)
+            .await
+            .unwrap()
     };
     let exported = json!({"move_id": MOVE, "through_mid": "m4", "reader": READER,
         "request_key": "k", "sealed": true});
@@ -1116,7 +1117,6 @@ async fn the_wire_forms_are_the_contracts() {
         let refused = ask(method, &owner(), params).await.unwrap_err();
         assert_eq!(refused.code(), "invalid_params");
         assert_eq!(refused.detail(), Some(json!({"field": field})), "{method}");
-        assert!(decode(method, &json!({}), false).is_none(), "{method}");
     }
     let released = json!({"package_id": id});
     let released = ask("harness_move.release_package", &owner(), released).await;

@@ -289,6 +289,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let workers_ai_base_url = provider_overrides
         .base_url(broca_module_serve::system_one::workers_ai::PROVIDER_ID)
         .map(str::to_owned);
+    let part_folders = broca_module_serve::part_folders::part_folders();
+    let harness_switch = broca_module_serve::config::HarnessSwitchConfig::from_settings(&settings)
+        .map_err(ServeIoError)?
+        .switch(&part_folders);
     let stop_signal = shutdown_signal()?;
     // Refuse unsupported markers before the stall log or any durable store is opened.
     state_format::prepare(&state_root).map_err(ServeIoError)?;
@@ -814,7 +818,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             }),
         run_events: Some(store_run_events.clone()),
         send_states: Some(store_run_events.clone()),
-        part_folders: broca_module_serve::part_folders::part_folders(),
+        part_folders,
     };
     if let Err(error) = store_slot.open_without_key(&store_setup).await {
         // Plain sessions stay unserved until the key loads, which opens the runtime again.
@@ -850,6 +854,9 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     }
     let registry = LineageRegistry::new_with_run_index(Arc::new(opener_builder), store_reader);
     registry.set_session_address_inventory(run_index.as_ref().unwrap().clone());
+    if let Some(switch) = harness_switch {
+        registry.offer_harness_switch(switch);
+    }
     let registry = Arc::new(registry);
     // `session.restore_from_backup` repairs sessions kept in the session store after their files
     // came back from a backup, holding each one it writes as a move does.

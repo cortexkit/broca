@@ -15,4 +15,6 @@ The rows' `imported_display.joined_sends` says which bytes of the messages' text
 | 903 | 1, inside a host's frame | 3 to 12 | `Is it on?` | `sample-sender` |
 | 903 | 2 | 0 to 11 | `Never mind.` | `sample-sender` |
 
+The reply 902 also has `live_id`, the id under which it was streamed before it was stored.
+
 The archive names `sealed-import/v2`, so a build that knows only `sealed-import/v1` refuses it.

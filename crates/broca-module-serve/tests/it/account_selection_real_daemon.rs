@@ -52,6 +52,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MODEL: &str = "claude-opus-4-8";
 #[cfg(feature = "test-clock")]
+mod harness_switch;
+#[cfg(feature = "test-clock")]
 mod head_fallback;
 mod openai_platform_media;
 const ROUTING: &str = "routing-stand-in";
@@ -1152,6 +1154,22 @@ impl Rig {
         with_scope_owner: bool,
         configure: impl FnOnce(&Routing, &mut Vault, &Upstream),
     ) -> Option<Rig> {
+        let modules = |root: &Path, daemon_config: &mut Value| {
+            if with_scope_owner {
+                account_selection_scopes::add_scope_owner(root, daemon_config);
+            }
+        };
+        Self::start_with_modules(broca_config, routing_id, clock_ms, modules, configure).await
+    }
+
+    /// A rig whose daemon also supervises what `modules` adds to its configuration.
+    async fn start_with_modules(
+        broca_config: Value,
+        routing_id: &str,
+        clock_ms: Option<u64>,
+        modules: impl FnOnce(&Path, &mut Value),
+        configure: impl FnOnce(&Routing, &mut Vault, &Upstream),
+    ) -> Option<Rig> {
         let daemon_bin = sibling_bin("ck-subc", "SUBC_CORE_BIN");
         if !daemon_bin.exists() {
             assert!(
@@ -1320,9 +1338,7 @@ impl Rig {
                     }
                 }
         });
-        if with_scope_owner {
-            account_selection_scopes::add_scope_owner(&root, &mut daemon_config);
-        }
+        modules(&root, &mut daemon_config);
         std::fs::write(
             &config_path,
             serde_json::to_vec_pretty(&daemon_config).unwrap(),

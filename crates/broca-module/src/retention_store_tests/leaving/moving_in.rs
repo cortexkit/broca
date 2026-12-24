@@ -21,6 +21,9 @@ use crate::store_actor::move_in_tests::{reference, Packed};
 use crate::store_export::{neutral_messages, tests::unread};
 use crate::store_import_stage::{FsImportStaging, ImportCut};
 
+#[path = "aborting.rs"]
+mod aborting;
+
 /// A package whose reads wait for a permit, and whose source can be exchanged.
 struct Gated {
     packed: Mutex<Arc<Packed>>,

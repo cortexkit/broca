@@ -93,6 +93,7 @@ fn kept_heads_forget_the_least_recently_used_first() {
         senders: Vec::new(),
         clock: Default::default(),
         round: None,
+        cut_unread: false,
     };
     let at = |n: u64| Position {
         version: n,

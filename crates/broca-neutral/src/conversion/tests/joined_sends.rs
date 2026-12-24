@@ -138,3 +138,27 @@ fn a_range_that_does_not_fit_its_text_is_refused() {
     messages[1].facts["joined_sends"][0]["part"] = json!("nobody");
     assert!(refusal(messages).contains("names a missing part"));
 }
+
+/// The id under which a reply was streamed comes back from a sealed row, from a chat that goes on,
+/// and from a package. It names no part, so nothing changes in it.
+#[test]
+fn the_id_of_the_live_words_stays_with_the_message() {
+    let mut messages = joined();
+    set(&mut messages[0], json!({"live_id": "live-1"}));
+    let rows = round_trip(messages.clone());
+    let stored = rows[0].facts.imported_display.as_deref().unwrap().parse();
+    assert_eq!(stored["live_id"], "live-1");
+    let page = own_rows(messages.clone(), 1, 0).unwrap();
+    for (rows, others) in [(&rows, 1), (&page.rows, 2)] {
+        let read = decode_page(rows).unwrap();
+        assert_eq!(read[0].facts["live_id"], "live-1");
+        assert_eq!(read.len(), 1 + others);
+        assert!(read[1..].iter().all(|at| !at.facts.contains_key("live_id")));
+        let mut served = Map::new();
+        crate::add_imported_facts(&rows[0].closed(), &[], &mut served).unwrap();
+        assert_eq!(served["live_id"], "live-1");
+    }
+    let mut messages = joined();
+    set(&mut messages[0], json!({"live_id": "live 1"}));
+    assert!(refusal(messages).contains("live_id: a value the member doesn't take"));
+}

@@ -38,7 +38,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// that may ask routing and move on an offer, but never resumes the old account. Other
     /// sign-in pauses wait for their retry. A queued interrupt ends a paused run now
     /// (`end_paused`). A restart pause resumes after routes register. An account-limit pause
-    /// or a spend-limit pause rebuilds its timer from its durable evidence.
+    /// or a spend-limit pause rebuilds its timer from its durable evidence. None of these moves a
+    /// run that a freeze keeps: each checks that for itself, because a command, a timer or a run's
+    /// end can also ask for it later.
     pub(super) async fn recover(&mut self) {
         self.close_saved_held_releases();
         self.bill_owed().await;
@@ -47,15 +49,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return;
         }
         let frozen = self.harness_frozen();
-        let kept = self.freeze_keeps_run();
         let operations = self.session.operations();
         let Some(run) = operations.run.as_ref().filter(|run| run.finished.is_none()) else {
             return self.drain().await;
         };
         if run.paused == Some(broca_protocol::PauseReason::Restart) && run.cancel.is_none() {
-            if kept {
-                return;
-            }
             if self.interrupt_waits_on_pause() {
                 return self.end_paused().await;
             }
@@ -64,9 +62,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             return;
         }
-        let mode = match recovery_mode(run, kept) {
+        let mode = match recovery_mode(run, self.freeze_keeps_run()) {
             Some(mode) => mode,
-            None if kept => return,
             None => {
                 if self.interrupt_waits_on_pause() {
                     return self.end_paused().await;

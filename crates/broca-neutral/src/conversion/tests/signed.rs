@@ -186,6 +186,31 @@ fn a_kept_signature_decides_which_model_a_reply_names() {
     }
 }
 
+/// Normalizing gives a signed reply the fact that its signature says. A row takes the signature's
+/// model all the same if the fact names another one: a request sends the thinking back only to the
+/// model in the origin, and any other model's provider refuses it.
+#[test]
+fn a_row_names_the_signatures_model_beside_another_fact() {
+    let mut reply = row(
+        1,
+        0,
+        Role::Assistant,
+        vec![thought("0", Some("look it up"), Some(10))],
+    );
+    reply.signatures = vec![signed("0", "model", "x")];
+    let form = keep(SignatureForm::Anthropic);
+    let mut reply = crate::normalize(reply, &form).unwrap();
+    set(
+        &mut reply,
+        json!({"reply_model": {"provider": "example-provider", "model": "another"}}),
+    );
+    let page = [reply];
+    let mut answers = Answers::of(&page).unwrap();
+    let stored = encode_row(&page, 0, &mut answers, &form, true).unwrap();
+    let origin = Some(ModelHandle::new("provider", "model"));
+    assert_eq!(stored.message.origin, origin);
+}
+
 #[test]
 fn gemini_signs_thoughts_calls_and_texts() {
     let mut reply = row(

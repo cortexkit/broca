@@ -148,6 +148,7 @@ fn each_member_is_accepted_and_comes_back_as_written() {
         json!({"run": {"run_id": "run-1", "episode": "1", "final": false}}),
         json!({"runner_entry": {"code": "host_stored_no_reply"}}),
         json!({"listed": false}),
+        json!({"live_id": format!("!~{}", "a".repeat(126))}),
         json!({"omitted": [4, 0, 3]}),
         json!({"left_out": [0]}),
         json!({"left_out": [0], "omitted": [4], "part_numbers": [null, 8, 9, null, null, 10, 11]}),
@@ -209,6 +210,17 @@ fn each_member_refuses_what_it_does_not_take() {
     use Problem::*;
     let mut refused = HashSet::new();
     for (value, member, field, block, problem) in [
+        (json!({"live_id": ""}), LiveId, None, None, BadValue),
+        (json!({"live_id": "live 1"}), LiveId, None, None, BadValue),
+        (json!({"live_id": "livé"}), LiveId, None, None, BadValue),
+        (json!({"live_id": 1}), LiveId, None, None, BadValue),
+        (
+            json!({"live_id": "a".repeat(129)}),
+            LiveId,
+            None,
+            None,
+            BadValue,
+        ),
         (
             json!({"completed_at": -1}),
             CompletedAt,
@@ -1030,6 +1042,8 @@ fn the_words_of_a_joined_send_are_those_of_its_range() {
             ("other app", None, Some("words")),
         ]
     );
+    let live = check(r#"{"live_id": "live-1"}"#, &message, None, &[]).unwrap();
+    assert!(needs_second_version(&live));
     for other in [
         json!({"omitted": [0]}),
         json!({"file_names": [{"part": 1, "name": "joined_sends"}]}),

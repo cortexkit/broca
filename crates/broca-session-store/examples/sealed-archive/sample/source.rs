@@ -364,7 +364,8 @@ fn left_out() -> Outcome<Vec<Import>> {
 }
 
 /// Messages into which a host wrote several sends that had waited: beside each other in one text, and
-/// in texts of their own, one of them framed, after the result of an earlier call.
+/// in texts of their own, one of them framed, after the result of an earlier call. The reply between
+/// them was streamed under another id.
 fn joined_sends() -> Outcome<Vec<Import>> {
     let mut rows = Rows { ordinal: FIRST };
     let mut first = rows.shown(
@@ -386,7 +387,7 @@ fn joined_sends() -> Outcome<Vec<Import>> {
             41,
             answer(vec![call("look", "look")]),
             vec![made("look", "look/1", None)],
-            json!({"part_keys": ["0"]}),
+            json!({"live_id": "live-902"}),
         )?,
         rows.shown(
             42,
@@ -644,6 +645,7 @@ impl Import {
             imported_messages: self.rows.len() as u64,
             dropped_system_messages: 0,
             sealed_move: None,
+            move_id: None,
         }
     }
 }

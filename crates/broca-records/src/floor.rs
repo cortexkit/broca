@@ -137,12 +137,14 @@ pub const HARNESS_EXPORT_FEATURE: &str = "record-fields/v18";
 /// archive's first byte.
 pub const SEALED_IMPORT_FEATURE: &str = "sealed-import/v1";
 
-/// State roots that may hold an import with one of two marks that a build which knows only the first
-/// version doesn't read:
+/// State roots that may hold an import with one of three marks that a build which knows only the
+/// first version doesn't read:
 /// - blocks of a reply that were never part of it, but thinking that its runner showed beside it.
 ///   Such a build would take them for the message's own.
 /// - the list of the sends that a host wrote into one message. Such a build would show all of them
 ///   as the first sender's.
+/// - the id under which a message was streamed before its host named it. Such a build refuses a mark
+///   that it doesn't know.
 ///
 /// The store adds this name, always together with [`SEALED_IMPORT_FEATURE`], before the first byte
 /// of an import with such a message, so an archive without one stays readable for older builds.

@@ -175,6 +175,7 @@ async fn import_with(
         imported_messages: rows.len() as u64,
         dropped_system_messages: 0,
         sealed_move: None,
+        move_id: None,
     };
     session
         .append_import(&records, Vec::new(), ids, &receipt)

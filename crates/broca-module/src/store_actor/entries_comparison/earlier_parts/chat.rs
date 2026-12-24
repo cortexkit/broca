@@ -167,7 +167,17 @@ pub async fn continuing_locked(
 /// session has a plan and a compaction provider then, as one that a move created has, and still
 /// no message.
 pub async fn started(chat: &mut Chat, parts: &[EarlierPart], name: &str) -> BindIdentity {
-    let mut start = first_start(chat).await;
+    let start = first_start(chat).await;
+    started_as(chat, parts, name, start).await
+}
+
+/// [`started`], with a run that began as `start`.
+pub async fn started_as(
+    chat: &mut Chat,
+    parts: &[EarlierPart],
+    name: &str,
+    mut start: Box<broca_session_store::record::RunStart>,
+) -> BindIdentity {
     start.run_id = format!("{name}-run");
     start.submission_id = None;
     start.send_id = None;

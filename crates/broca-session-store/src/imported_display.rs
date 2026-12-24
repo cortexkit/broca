@@ -69,6 +69,9 @@ members! {
     Run => "run",
     /// The source's runner wrote the message itself.
     RunnerEntry => "runner_entry",
+    /// The id under which the source streamed the message before its host named it. Shown, never
+    /// looked up in place of the message's id.
+    LiveId => "live_id",
     /// `false`: the source never listed the message to a person.
     Listed => "listed",
     /// The blocks the source's host left out of its model requests.
@@ -246,7 +249,7 @@ fn whole(problem: Problem) -> ImportedDisplayError {
 /// Whether `display`, a checked value, has a member that a build which knows only the first version
 /// of an archive's format (`SEALED_IMPORT_FEATURE`) can't read.
 pub(crate) fn needs_second_version(display: &Json) -> bool {
-    [Member::LeftOut, Member::JoinedSends]
+    [Member::LeftOut, Member::JoinedSends, Member::LiveId]
         .into_iter()
         .any(|member| get(display, member).is_some())
 }
@@ -434,6 +437,9 @@ impl Row<'_> {
                 at.required(entry, "code", code)?;
                 Ok(())
             }
+            Member::LiveId => is(value.as_str().is_some_and(|id| {
+                (1..=128).contains(&id.len()) && id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            })),
             Member::Omitted => {
                 let mut seen = HashSet::new();
                 for item in at.list(value)? {

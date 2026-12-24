@@ -750,6 +750,17 @@ impl Side {
     }
 }
 
+/// Asks the session to take up its run after a restart, as the restart sweep does.
+async fn resume_command(side: &Side) {
+    let actor = side.registry.actor_for(&side.key).await.unwrap();
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    assert!(actor
+        .send(crate::actor::LineageCmd::ResumeRestart { reply })
+        .await
+        .is_ok());
+    answer.await.unwrap().unwrap();
+}
+
 mod cancel;
 mod harness_freeze;
 #[path = "held/restart.rs"]

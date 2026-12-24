@@ -9,7 +9,7 @@
       "encrypted": false,
       "part": {
         "first": 901,
-        "incarnation": "32eba5fbbb5707b49c91c665699b8ddd",
+        "incarnation": "965b65e20fc9d4d28b3a741efeb55302",
         "locator": "p1.69788796a5b4c3d2.5a5d2975145e53a275fb2406aa2ac1e0527eb357f29c986e4346fa009ae20b50",
         "position": "s1.9",
         "tag_before": 40,
@@ -112,9 +112,7 @@
             "delivery_tool_call_id": null,
             "generated_under": null,
             "imported_display": {
-              "part_keys": [
-                "0"
-              ]
+              "live_id": "live-902"
             },
             "kept_notice": null,
             "legacy_view_seq": null,

@@ -155,6 +155,7 @@ async fn a_batch_keeps_the_id_of_the_list_that_priced_it() {
         assert_eq!(admitted.trust_id.as_deref(), first);
         let admitted = service.admit_tool(&fixed_request(), None).unwrap();
         assert_eq!(admitted.trust_id.as_deref(), Some(B));
+        drop(service);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -183,6 +184,7 @@ async fn a_batch_with_an_id_is_refused_when_the_feature_floor_cannot_be_raised()
     let routing = rig.store.routing(STORE_ROLE, "routed").unwrap().unwrap();
     assert!(!routing.runs.contains(A) && !routing.choice.contains(A));
     assert_eq!(routed_row(&rig).trust_id, None);
+    drop((service, rig));
     std::fs::remove_dir_all(root).unwrap();
 }
 

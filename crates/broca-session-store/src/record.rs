@@ -878,6 +878,11 @@ message! {
         /// objects so replay and first-send admission don't have to load it.
         #[serde(skip_serializing_if = "Option::is_none")]
         7 opt sealed_move: SealedMove,
+        /// The move that brought the messages in a package, by the id its coordinator gave it, so
+        /// that aborting the move finds the session it staged. Builds that don't know the field
+        /// skip it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        8 opt move_id: String,
     }
 }
 

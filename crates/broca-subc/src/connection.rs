@@ -1874,21 +1874,29 @@ impl SubcConnection {
         &self,
         module_id: &str,
         identity: &BindIdentity,
-        role: &str,
-        version: &str,
+        role: ServedRole,
         scope: Option<subc_protocol::scope::ScopeSelector>,
         retry: RouteOpenRetry,
     ) -> ConnResult<RouteHandle> {
-        self.retry_open_through_gate(GateTarget::tool_provider(module_id), retry, || {
+        let module_id = module_id.to_string();
+        let (gate, target) = match role.surface {
+            RoleSurface::Tools => (
+                GateTarget::tool_provider(&module_id),
+                RouteTarget::ToolProvider { module_id },
+            ),
+            RoleSurface::Management => (
+                GateTarget::management_surface(&module_id),
+                RouteTarget::ManagementSurface { module_id },
+            ),
+        };
+        self.retry_open_through_gate(gate, retry, || {
             self.route_open_target(
-                RouteTarget::ToolProvider {
-                    module_id: module_id.to_string(),
-                },
+                target.clone(),
                 identity,
                 scope.clone(),
                 Some(std::collections::BTreeMap::from([(
-                    role.to_owned(),
-                    version.to_owned(),
+                    role.name.to_owned(),
+                    role.version.to_owned(),
                 )])),
             )
         })
@@ -4609,6 +4617,23 @@ impl ModuleGate {
             true
         });
     }
+}
+
+/// A role, and where a module serves it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ServedRole {
+    pub(crate) name: &'static str,
+    pub(crate) version: &'static str,
+    pub(crate) surface: RoleSurface,
+}
+
+/// The surface of a module that serves a role. The role's contract says which one it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoleSurface {
+    /// The surface for the model's tools, which providers of a plan's parts share.
+    Tools,
+    /// The surface for sessions and their runs.
+    Management,
 }
 
 /// What one [`ModuleGate`] paces: one route target of one module, as the daemon tells targets
