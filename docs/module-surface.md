@@ -1985,7 +1985,7 @@ before it is given, and a repeat gets the same answer, also after a restart. The
 for another message is refused `request_id_reuse`. The message's own states and receipts don't
 change. A chat that is frozen for a move to another harness refuses `session_moving`. While the
 module shuts down for a restart the request is accepted, and the turn takes the message when it goes
-on.
+on. Recorded examples are in `crates/broca-module-serve/tests/samples/broca-send-promote-v1/`.
 
 Broca declares `retract_own_send` with `retract`. On a session with a recorded owner,
 `session.retract {submission_id}` also admits the submission's recorded daemon-attested
