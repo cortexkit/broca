@@ -58,6 +58,13 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// What a probe reads while broca waits, and why it can't start yet.
 const WAITING_FOR_SETTINGS: &str = "waiting for the daemon's settings";
 
+/// What a probe reads between broca's settings and its first served request.
+const BUILDING: &str = "starting: the settings are read, the stores and connections are not ready";
+
+/// The same for a person.
+const BUILDING_SUMMARY: &str =
+    "Model Runner is still starting. Chats can begin as soon as it is done, without a restart";
+
 /// The longest sentence for a person that the daemon passes on.
 const SUMMARY_MAX_CHARS: usize = subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS;
 
@@ -942,6 +949,30 @@ fn review_answer(schema: &Schema, frame: &Frame) -> Result<Frame, ServeIoError> 
         Ok(request) => response(frame, &super::review::review_request(schema, &request)),
         Err(error) => refusal(frame, "invalid_request", &error.to_string()),
     }
+}
+
+/// broca's answer to a health probe while it builds itself from its settings, or `None` when
+/// `frame` is anything else. It says degraded, as before the settings: the daemon takes an `ok`
+/// from a module that hasn't said it is ready for its readiness, and by default only reports a
+/// degraded module, while it restarts one that stays silent.
+pub(crate) fn answer_while_building(frame: &Frame) -> Option<Result<Frame, ServeIoError>> {
+    let probe = frame.header.ty == FrameType::Request
+        && frame.header.channel == 0
+        && matches!(
+            serde_json::from_slice(&frame.body),
+            Ok(ModuleControlRequest::HealthCheck {})
+        );
+    probe.then(|| {
+        response(
+            frame,
+            &ModuleControlResponse::HealthCheck {
+                status: HealthStatus::Degraded,
+                detail: Some(BUILDING.into()),
+                metrics: None,
+                summary: Some(BUILDING_SUMMARY.into()),
+            },
+        )
+    })
 }
 
 /// The refusal a route bind, or any other request broca can't take yet, gets while it waits.

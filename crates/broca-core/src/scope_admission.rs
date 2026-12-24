@@ -136,6 +136,51 @@ pub fn decide_owner_access(
     )))
 }
 
+/// Why the caller is not the owner a session's first run recorded, if it is not: the owner of
+/// the scope it froze, `frozen`, when the session is scoped, else the principal of its first
+/// send, `first`. A session whose first run recorded neither has no owner to hold a caller to.
+pub fn owner_mismatch(
+    frozen: Option<&SessionScope>,
+    first: Option<&BindPrincipal>,
+    principal: Option<&BindPrincipal>,
+    scope: &SendScope,
+) -> Option<OwnerMismatch> {
+    match (frozen, first) {
+        (Some(frozen), _) => (principal != Some(&frozen.owner)).then(|| OwnerMismatch::Scoped {
+            frozen: frozen.clone(),
+            presented_principal: principal.cloned(),
+            presented_scope: match scope {
+                SendScope::Stamped(stamp) => Some(stamp.scope.clone()),
+                _ => None,
+            },
+        }),
+        (None, Some(first)) => (principal != Some(first)).then(|| OwnerMismatch::FirstPrincipal {
+            first: first.clone(),
+            presented_principal: principal.cloned(),
+        }),
+        (None, None) => None,
+    }
+}
+
+/// Who may have a session's account pay for a request, or put files into the session. As
+/// [`decide_owner_access`] in a session a module started. In any other, whose first sender was a
+/// local program, only that sender ([`owner_mismatch`]): cancelling there is open to everybody, but
+/// spending somebody's money isn't.
+pub fn decide_strict_owner_access(
+    ownership: &SessionOwnershipV1,
+    principal: Option<&BindPrincipal>,
+    send: &SendScope,
+) -> Result<(), ScopeRefusal> {
+    if let Some(BindPrincipal::Reserved { .. }) = ownership.first_principal {
+        return decide_owner_access(ownership, principal, send);
+    }
+    let first = ownership.first_principal.as_ref();
+    match owner_mismatch(ownership.scope.as_ref(), first, principal, send) {
+        Some(mismatch) => Err(ScopeRefusal::OwnerMismatch(Box::new(mismatch))),
+        None => Ok(()),
+    }
+}
+
 /// Whether broca declares llm-runner's `notice_with_speaks_for` group: a send may combine
 /// `notice: true` with `speaks_for`, and a speaker may carry a display `name`. `role.describe`
 /// and send admission both read this, so admission accepts exactly what describe declares.

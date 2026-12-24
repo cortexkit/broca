@@ -18,6 +18,8 @@ const NO_RIGHT: &str = "Model Runner can't start: it isn't allowed to write to i
 const READ_ONLY: &str =
     "Model Runner can't start: the disk that holds its data folder can only be read, not written.";
 #[cfg(windows)]
+const WRONG_DRIVE: &str = "Model Runner can't start: its data folder must be on a drive formatted with NTFS, because other drives can't keep it private to your account. Move the folder to such a drive.";
+#[cfg(windows)]
 const NO_RIGHT: &str = "Model Runner can't start: Windows doesn't let it write to its data folder. In the folder's Properties, under Security, give your account Full control of it and of everything in it.";
 
 /// The finding, or none when the folder and the files a start opens in it can be written.
@@ -26,26 +28,32 @@ pub(super) fn checks(root: &Path, root_exists: bool) -> Result<Vec<Finding>, Che
     if !root_exists {
         return Ok(Vec::new());
     }
+    #[cfg(windows)]
+    if broca_module_serve::state_root_lock::drive_is_open_to_all(root) {
+        return Ok(vec![not_writable(root, WRONG_DRIVE)]);
+    }
     Ok(targets(root)
         .into_iter()
         .find_map(|path| refusal(&path).map(|summary| (path, summary)))
-        .map(|(path, summary)| {
-            let evidence = Evidence::new(
-                "path",
-                EvidenceValue::Path {
-                    category: PathCategory::Data,
-                    path: path.to_string_lossy().into_owned(),
-                },
-            );
-            finding(
-                "state.not_writable",
-                Severity::Error,
-                summary,
-                evidence.into_iter().collect(),
-            )
-        })
+        .map(|(path, summary)| not_writable(&path, summary))
         .into_iter()
         .collect())
+}
+
+fn not_writable(path: &Path, summary: &str) -> Finding {
+    let evidence = Evidence::new(
+        "path",
+        EvidenceValue::Path {
+            category: PathCategory::Data,
+            path: path.to_string_lossy().into_owned(),
+        },
+    );
+    finding(
+        "state.not_writable",
+        Severity::Error,
+        summary,
+        evidence.into_iter().collect(),
+    )
 }
 
 /// The folder first, then what is directly in it and in its log folder: what one start under

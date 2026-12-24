@@ -910,6 +910,36 @@ async fn runner_media_only_send_stores_media_without_empty_text() {
     rig.finish().await;
 }
 
+/// An accepted send notes its attachments as sent, whether it starts a run or waits behind one,
+/// and a refused one doesn't.
+#[tokio::test]
+async fn an_accepted_send_stops_its_uploads_from_counting() {
+    let mut rig = runner_media_rig("sent-uploads", WireFamilyId::AnthropicMessages, false).await;
+    let sent = |rig: &Rig, id: &str| rig.dir.join("media-uploads/sent").join(id).exists();
+    let photo = |send_id: &str, id: &str| {
+        json!({"send_id":send_id, "prompt":"look", "model":{"provider":"fake","model":"fake"},
+            "content":[{"type":"upload","upload_id":id}]})
+    };
+    let large = upload(&mut rig, "image/png", &padded_png(PERSON_PNG, 7_500_001)).await;
+    let refused = call(&mut rig, "session.send", photo("large", &large)).await;
+    assert_eq!(refusal(&refused)["code"], "media_too_large");
+    assert!(!sent(&rig, &large));
+
+    rig.script.hold_model(true);
+    rig.script.push(&[Step::Text("seen")]);
+    rig.script.push(&[Step::Text("seen, too")]);
+    for (send_id, state) in [("first", "active"), ("behind", "pending")] {
+        let id = upload(&mut rig, "image/png", PERSON_PNG).await;
+        assert!(!sent(&rig, &id));
+        let reply = result(&call(&mut rig, "session.send", photo(send_id, &id)).await);
+        assert_eq!(reply["state"], state);
+        assert!(sent(&rig, &id), "{send_id}");
+    }
+    rig.script.hold_model(false);
+    rig.wait_idle().await;
+    rig.finish().await;
+}
+
 #[tokio::test]
 async fn runner_head_reports_known_image_limits_and_omits_unknown_limits() {
     for (name, family, known) in [

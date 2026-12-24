@@ -4,6 +4,15 @@ Broca's run lifetime is separate from the `session.send` RPC: the reply acknowle
 durable admission, while the lineage actor owns execution and queued submissions.
 Shutdown must therefore count actors' work, not just the daemon's forwarded RPCs.
 
+## Health while broca starts
+
+broca registers before it is ready, and answers the daemon's health probes from then on, so a
+start that takes minutes isn't taken for a hang and killed. Until broca has its settings, a probe
+answers `degraded` with the reason it waits. From the settings to the first served request
+(opening the stores, connecting to the other modules) it answers `degraded` with a `detail` that
+begins `starting:`, a `summary` for a person, and no metrics. It never answers `ok` before it is
+ready: the daemon would take that for readiness.
+
 ## In-place daemon upgrades
 
 On macOS and Linux, broca opts in to `live-upgrade/v1`. A `module.upgrading`

@@ -15,6 +15,11 @@
 //! `<data home>/cortexkit/broca/run-index.db`, and it cannot tell a missing index from "broca is
 //! not installed". A state root anywhere else makes broca's usage vanish from astrocyte without
 //! an error on either side, so the default must be exactly this path.
+//!
+//! A person may move the folder to another drive and leave a link in its place. On macOS and Linux
+//! every path through the link works. On Windows broca refuses a link among its private files, so
+//! there it uses the folder the link leads to ([`follow_link`]), whose own access list then
+//! decides whether it is private.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -114,9 +119,64 @@ pub fn resolve_state_root_with(
     Ok(data_home.join("cortexkit").join("broca"))
 }
 
-/// [`resolve_state_root_with`] against the real process environment.
+/// [`resolve_state_root_with`] against the real process environment, with [`follow_link`].
 pub fn resolve_state_root() -> Result<PathBuf, StateRootError> {
-    resolve_state_root_with(|key| std::env::var_os(key))
+    resolve_state_root_with(|key| std::env::var_os(key)).map(follow_link)
+}
+
+/// The folder `root` leads to when it is a junction or a symbolic link on Windows, or when it
+/// doesn't exist yet and the nearest folder above it is one. Otherwise `root` as it is. A link that
+/// leads nowhere stays as it is, too, so that the start refuses it instead of making an empty
+/// folder, as when the drive it leads to isn't connected.
+pub fn follow_link(root: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        windows_link::follow(&root).unwrap_or(root)
+    }
+    #[cfg(not(windows))]
+    {
+        root
+    }
+}
+
+#[cfg(windows)]
+mod windows_link {
+    use std::path::{Path, PathBuf};
+
+    pub(super) fn follow(root: &Path) -> Option<PathBuf> {
+        for existing in root.ancestors() {
+            let Ok(metadata) = std::fs::symlink_metadata(existing) else {
+                continue;
+            };
+            if !broca_owner_only::is_reparse(&metadata) || !existing.is_dir() {
+                return None;
+            }
+            let target = match std::fs::canonicalize(existing) {
+                Ok(target) => without_prefix(target),
+                // Some drives can't say where a path ends up. The link itself still can.
+                Err(_) => existing.parent()?.join(std::fs::read_link(existing).ok()?),
+            };
+            return Some(target.join(root.strip_prefix(existing).ok()?));
+        }
+        None
+    }
+
+    /// `\\?\D:\data` as `D:\data`, the spelling people and other programs use, when both name
+    /// the same folder.
+    fn without_prefix(path: PathBuf) -> PathBuf {
+        let Some(text) = path.to_str() else {
+            return path;
+        };
+        let plain = match text.strip_prefix(r"\\?\UNC\") {
+            Some(share) => PathBuf::from(format!(r"\\{share}")),
+            None => PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text)),
+        };
+        if std::fs::canonicalize(&plain).is_ok_and(|same| same == path) {
+            plain
+        } else {
+            path
+        }
+    }
 }
 
 #[cfg(test)]

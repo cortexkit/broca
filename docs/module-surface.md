@@ -1092,6 +1092,10 @@ tools, messages, `cache_control` markers and their TTLs, adaptive thinking, effo
 byte-identical. The caller schedules and caps warms; broca performs each one exactly and reports
 what it cost.
 
+- **Who.** The session's owner. In a session that a local program started, that is this program
+  alone; a module is refused `scope_owner_mismatch`, though it may cancel a run there. The
+  `session.upload_*` operations follow the same rule, and also admit the modules listed under `senders`
+  in the plan the session was started with.
 - **Base.** While a run is generating, the exact bytes its in-flight attempt sent (their digest
   is the `request_body_sha256` that attempt's `model_attempt_finished` records). Otherwise the
   session's last request, rebuilt from its records and rendered from the frozen config; it is sent
@@ -2717,6 +2721,10 @@ Upload appends are strictly contiguous; replaying a chunk refuses
 `upload_offset_mismatch` with the current `received` count. Sends preserve the upload refusal
 codes (`unknown_upload`, `upload_gone`, `upload_not_committed`) instead of reporting a failed
 session open. A send carrying a kind the model cannot accept is refused before admission.
+
+Uploads are limited to 128 and 512 MiB for one session and 4 GiB for all of them. An upload counts
+from its `session.upload_begin` until it expires, one hour after its commit, or until a send that
+names it is accepted. It stays readable for the whole hour, so another send can name it again.
 
 `session.head.input` reports a finished episode's next model's accepted input kinds and exact
 MIME types from the in-memory catalog

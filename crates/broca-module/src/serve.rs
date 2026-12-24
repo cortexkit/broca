@@ -850,35 +850,7 @@ fn planned_baseline_wire(facts: broca_fetch_plan::BaselineFacts) -> broca_wire::
     )
 }
 
-/// Why the caller is not the owner a session's first run recorded, if it is not: the owner of
-/// the scope it froze, `frozen`, when the session is scoped, else the principal of its first
-/// send, `first`. A session whose first run recorded neither has no owner to hold a caller to.
-pub(crate) fn owner_mismatch(
-    frozen: Option<&broca_protocol::SessionScope>,
-    first: Option<&broca_protocol::BindPrincipal>,
-    principal: Option<&broca_protocol::BindPrincipal>,
-    scope: &broca_protocol::SendScope,
-) -> Option<broca_core::OwnerMismatch> {
-    match (frozen, first) {
-        (Some(frozen), _) => {
-            (principal != Some(&frozen.owner)).then(|| broca_core::OwnerMismatch::Scoped {
-                frozen: frozen.clone(),
-                presented_principal: principal.cloned(),
-                presented_scope: match scope {
-                    broca_protocol::SendScope::Stamped(stamp) => Some(stamp.scope.clone()),
-                    _ => None,
-                },
-            })
-        }
-        (None, Some(first)) => {
-            (principal != Some(first)).then(|| broca_core::OwnerMismatch::FirstPrincipal {
-                first: first.clone(),
-                presented_principal: principal.cloned(),
-            })
-        }
-        (None, None) => None,
-    }
-}
+pub(crate) use broca_core::scope_admission::owner_mismatch;
 
 /// A frozen automation's plan may grant sends only to the sender recorded in its
 /// flow/run scope. Reserved principals use the module spelling carried by `plan.senders`,
@@ -2142,7 +2114,8 @@ pub trait ServeHandler: Send + Sync {
         None
     }
 
-    /// Owner-only authorization for cancel/retract, independent of route scope and epoch.
+    /// Owner-only authorization for a request the session's account pays for, independent of the
+    /// route's scope and epoch. Cancel and retract use it unless the handler has rules of its own.
     /// A handler without recorded ownership has no protected session.
     async fn authorize_session_owner(
         &self,
@@ -3226,7 +3199,7 @@ impl ServeHandler for crate::LineageRegistry {
         scope: &broca_protocol::SendScope,
     ) -> Result<(), ServeError> {
         let ownership = self.owner_ownership(session).await?;
-        broca_core::scope_admission::decide_owner_access(&ownership, principal, scope)
+        broca_core::scope_admission::decide_strict_owner_access(&ownership, principal, scope)
             .map_err(ServeError::ScopeRefused)
     }
 
@@ -3239,10 +3212,7 @@ impl ServeHandler for crate::LineageRegistry {
     ) -> Result<(), ServeError> {
         // Admission must not synchronize the writer: even a pending StepStarted would
         // otherwise become durable before an invalid cancellation point is rejected.
-        let refusal = match self
-            .authorize_session_owner(session, principal, scope)
-            .await
-        {
+        let refusal = match self.owner_access(session, principal, scope).await {
             Ok(()) => return Ok(()),
             Err(ServeError::ScopeRefused(refusal)) => refusal,
             Err(error) => return Err(error),
@@ -3266,10 +3236,7 @@ impl ServeHandler for crate::LineageRegistry {
     ) -> Result<(), ServeError> {
         // Retraction admits the submission's recorded sender without requiring the
         // interrupt:true grant that lets a non-owner stop the running turn.
-        match self
-            .authorize_session_owner(session, principal, scope)
-            .await
-        {
+        match self.owner_access(session, principal, scope).await {
             Err(refusal @ ServeError::ScopeRefused(_)) => {
                 if let (Some(sender @ broca_protocol::BindPrincipal::Reserved { .. }), Some(id)) =
                     (principal, submission_id)
@@ -3430,7 +3397,8 @@ impl ServeHandler for crate::LineageRegistry {
                 }
             }
         }
-        match self
+        let uploads = crate::uploads::NamedUploads::of(self, &req);
+        let outcome = self
             .route_submission_with_order(
                 &req.session,
                 req.run_id,
@@ -3450,8 +3418,9 @@ impl ServeHandler for crate::LineageRegistry {
                 req.stop_sequences_named,
                 req.order,
             )
-            .await?
-        {
+            .await?;
+        uploads.note(&outcome).await;
+        match outcome {
             SendOutcome::RetentionInvalid(detail) => Err(ServeError::RetentionInvalid(detail)),
             SendOutcome::RetentionRefused(refusal) => Err(ServeError::RetentionRefused(refusal)),
             SendOutcome::SessionClassInvalid(message) => Err(ServeError::InvalidParams {

@@ -1005,7 +1005,7 @@ async fn a_chat_that_closed_because_it_was_idle_stays_closed() {
 }
 
 /// The first write of a new chat meets a full disk: its send is refused, the chat holds nothing to
-/// go on with and is not opened again by itself, and the next send starts it. An app that already
+/// go on with and is deleted instead of opened again by itself, and the next send starts it. An app that already
 /// watches the chat holds it open, so it then closes for the failed write and not as idle.
 #[cfg(feature = "test-clock")]
 #[tokio::test]
@@ -1045,6 +1045,13 @@ async fn a_new_session_whose_first_write_failed_serves_the_next_send() {
         drop(handle);
         side.until_closed().await;
         assert_eq!(side.registry.reopens_for_test(), 0, "watched={watched}");
+        // Nobody may ever write to it again, so an empty chat would stay for good.
+        let addr = broca_core::session_addr(&side.key);
+        let kept = broca_records::session_storage::session_storage_class(&side.dir, &addr);
+        assert!(
+            kept.unwrap().is_none(),
+            "watched={watched}: an empty chat is left"
+        );
 
         let sent = side.send("r2", "again").await;
         assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");

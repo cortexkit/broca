@@ -1466,12 +1466,12 @@ impl<B: SessionBackend> Session<B> {
     /// Deletes the session: its head, so the address reads as having no session, then its logs
     /// and objects (see [`SessionBackend::delete_session`]). Its writer does this, under the
     /// session's lease, when the session it created holds nothing anyone sent, so a refused
-    /// creating send leaves no session behind. A poisoned writer may not: it can't tell what its
-    /// failed append left in the log.
+    /// creating send leaves no session behind.
+    ///
+    /// That goes for a writer whose append failed, too. It can't tell what the append left in the
+    /// log, but whoever sent it was told that it wasn't taken, and only the head is asked: if
+    /// a head was written that this writer doesn't know of, nothing is deleted.
     pub async fn discard(self) -> Result<(), SessionError> {
-        if self.poisoned {
-            return Err(SessionError::Poisoned);
-        }
         self.backend
             .delete_session(&self.addr, self.version)
             .await?;
