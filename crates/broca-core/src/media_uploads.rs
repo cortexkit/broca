@@ -223,6 +223,22 @@ impl Uploads {
         Ok(entries)
     }
 
+    /// Deletes the uploads whose time is up. A new upload does the same before it takes room, but
+    /// without one, the last files a person attached would stay here unencrypted for good, even
+    /// after the chat they were for is deleted.
+    pub fn remove_expired(&self, now: u64) -> Result<(), UploadError> {
+        let _lock = match File::open(self.root.join("uploads.lock")) {
+            Ok(lock) => {
+                lock.lock()?;
+                lock
+            }
+            // Nothing was ever uploaded under a root without the lock.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        self.live_inventory(now, |path| fs::read(path)).map(|_| ())
+    }
+
     fn prune_expired(&self, expired: &[String]) -> io::Result<()> {
         if expired.is_empty() {
             return Ok(());

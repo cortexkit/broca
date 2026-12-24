@@ -3605,6 +3605,18 @@ impl LineageRegistry {
         {
             tracing::warn!(target: "retention", %error, "request dump sweep did not finish");
         }
+        let uploads = broca_core::media_uploads::Uploads::at(&service.state_root);
+        // Uploads are dated by the system's clock in seconds, as the request that began each was.
+        let now = broca_core::clock::epoch_millis().unwrap_or(0) / 1000;
+        match tokio::task::spawn_blocking(move || uploads.remove_expired(now)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(target: "retention", ?error, "expired uploads could not be removed");
+            }
+            Err(error) => {
+                tracing::warn!(target: "retention", %error, "expired upload sweep did not finish");
+            }
+        }
         let now_ms = if service
             .clock
             .refresh()
