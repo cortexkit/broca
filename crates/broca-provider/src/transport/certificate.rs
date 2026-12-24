@@ -13,12 +13,13 @@ use super::*;
 use rustls::CertificateError;
 use std::collections::HashMap;
 
-/// The `provider_code` of a connection that ended on the certificate check.
-pub(super) const CERTIFICATE_UNTRUSTED: &str = "certificate_untrusted";
+/// The `provider_code`s of a connection that ended on the certificate check: signed by an issuer
+/// this computer doesn't know (or damaged), outside its dates, or made for another address.
+pub(super) const UNTRUSTED: &str = "tls_untrusted";
+pub(super) const EXPIRED: &str = "tls_expired";
+pub(super) const WRONG_HOST: &str = "tls_wrong_host";
 /// How long a step waits for a host that has never answered in this process.
 pub(super) const UNKNOWN_HOST_WINDOW: Duration = Duration::from_secs(2 * 60);
-
-const REPLACED: &str = "This computer's network replaces the provider's security certificate, usually because of an antivirus program or a company proxy. Model Runner can't connect through it yet.";
 
 /// What this process saw of each host: `true` once it answered, `false` once a step gave up on
 /// its certificate.
@@ -69,30 +70,34 @@ pub(super) fn refused(
     provider: &str,
 ) -> Option<ProviderError> {
     let certificate = certificate_error(error)?;
-    let reason = match certificate {
+    let (code, reason) = match certificate {
         CertificateError::Expired | CertificateError::ExpiredContext { .. } => {
-            Some("has expired, or this computer's clock is wrong")
+            (EXPIRED, "has expired, or this computer's clock is wrong")
         }
         CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => {
-            Some("isn't valid yet, or this computer's clock is wrong")
+            (EXPIRED, "isn't valid yet, or this computer's clock is wrong")
         }
         CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
-            Some("was issued for another address")
+            (WRONG_HOST, "was issued for another address")
         }
-        _ => None,
-    };
-    let mut refused = transport_error(&match reason {
-        Some(reason) => format!(
-            "Model Runner can't connect to {provider}: the security certificate it was shown {reason}."
+        // Also true of a company's own model server, whose certificate the company signed.
+        _ => (
+            UNTRUSTED,
+            "comes from an issuer it doesn't know, usually an antivirus program or a company proxy in between",
         ),
-        None => REPLACED.to_owned(),
-    });
-    refused.provider_code = Some(CERTIFICATE_UNTRUSTED.into());
+    };
+    let mut refused = transport_error(&format!(
+        "Model Runner can't connect to {provider}: the security certificate it was shown {reason}."
+    ));
+    refused.provider_code = Some(code.into());
     Some(refused)
 }
 
 pub(super) fn is_refused(error: &ProviderError) -> bool {
-    error.provider_code.as_deref() == Some(CERTIFICATE_UNTRUSTED)
+    matches!(
+        error.provider_code.as_deref(),
+        Some(UNTRUSTED | EXPIRED | WRONG_HOST)
+    )
 }
 
 /// The certificate check's own error under `error`. An I/O error names the error it wraps only

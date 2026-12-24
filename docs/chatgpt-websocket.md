@@ -149,7 +149,8 @@ no new attempt starts at or after the cutoff. A connection that fails on the pro
 certificate waits as long only for a host that answered earlier in the same process, where a
 login page may have come between. For a host that never answered, the step waits two minutes, and
 once a step has given up on the host's certificate, later steps end at once until it answers.
-Such a step ends with permanent `certificate_untrusted`. While a step waits for a connection, its
+Such a step ends permanent, with `tls_untrusted` (an issuer Model Runner doesn't know),
+`tls_expired` (outside its dates) or `tls_wrong_host`. While a step waits for a connection, its
 `awaits.message` is the runner's "Waiting for the network." A failed WebSocket upgrade followed by an HTTPS
 connect failure qualifies, since the upgrade carries no model input. A failed request that may
 have written its body or sent its WebSocket request frame does not qualify.

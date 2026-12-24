@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 const CERTIFICATE: &str = "MIIBRjCB7aADAgECAgkAiWDG+1nHVnowCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyNDA0NTUzMVoYDzIxMjYxMTMwMDQ1NTMxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATMXVEHieot+XWuLtyLqlcZkg7LYtaHxyKpVnKZMRZsNqTLGD9R5Vt8CwgxyrPXMtq/qDJCM/5EezSDNPstRqEdoyYwJDAUBgNVHREEDTALgglsb2NhbGhvc3QwDAYDVR0TAQH/BAIwADAKBggqhkjOPQQDAgNIADBFAiAvUDM6OQADRh3EP2KtvqxoVwNDoUkDWJMdy811+sDFRQIhAN71ooHTG5juJAZvVbl4uyXzzOTORPuqOtzvYTaD84l9";
 const KEY: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+1P4UqK3r0leJ1y9MjP1DMN0vEJ8zYDV+gnwX/lz+XuhRANCAATMXVEHieot+XWuLtyLqlcZkg7LYtaHxyKpVnKZMRZsNqTLGD9R5Vt8CwgxyrPXMtq/qDJCM/5EezSDNPstRqEd";
 
-const REPLACED: &str = "This computer's network replaces the provider's security certificate, usually because of an antivirus program or a company proxy. Model Runner can't connect through it yet.";
+const UNKNOWN_ISSUER: &str = "the security certificate it was shown comes from an issuer it doesn't know, usually an antivirus program or a company proxy in between.";
 
 /// Serves TLS with [`CERTIFICATE`] on its own thread for as long as the tests run, and answers
 /// whatever gets through the handshake with an empty 200. Returns its address.
@@ -62,7 +62,7 @@ fn provider_at(url: &str, family: WireFamilyId) -> LiveProvider<RetryTestFamily>
 }
 
 /// An antivirus program answers in the provider's place from the first connection on, which the
-/// error in [`REPLACED`] explains to the person. The step waits two minutes, in case a login page is
+/// error explains to the person ([`UNKNOWN_ISSUER`]). The step waits two minutes, in case a login page is
 /// in the way, and ends with that explanation. The next step isn't held up at all.
 #[tokio::test]
 async fn an_untrusted_certificate_ends_the_step_after_two_minutes_and_the_next_at_once() {
@@ -73,11 +73,8 @@ async fn an_untrusted_certificate_ends_the_step_after_two_minutes_and_the_next_a
         provider.retry_clock.virtual_wait_overhead = Some(Duration::ZERO);
         let (error, attempts) = step(&provider).await;
         assert_eq!(error.class, ErrorClass::Permanent, "{family:?}: {error:?}");
-        assert_eq!(
-            error.provider_code.as_deref(),
-            Some("certificate_untrusted")
-        );
-        assert_eq!(error.message, REPLACED);
+        assert_eq!(error.provider_code.as_deref(), Some("tls_untrusted"));
+        assert!(error.message.ends_with(UNKNOWN_ISSUER), "{error:?}");
         assert!(attempts > 1);
         assert_eq!(
             waits.lock().unwrap().iter().sum::<Duration>(),
@@ -87,7 +84,7 @@ async fn an_untrusted_certificate_ends_the_step_after_two_minutes_and_the_next_a
         waits.lock().unwrap().clear();
         let (error, attempts) = step(&provider).await;
         assert_eq!(error.class, ErrorClass::Permanent);
-        assert_eq!(error.message, REPLACED);
+        assert!(error.message.ends_with(UNKNOWN_ISSUER), "{error:?}");
         assert_eq!(attempts, 1);
         assert!(waits.lock().unwrap().is_empty());
     }
@@ -107,10 +104,7 @@ async fn a_host_that_answered_before_waits_out_an_outage() {
         waits.lock().unwrap().iter().sum::<Duration>(),
         Duration::from_secs(1800)
     );
-    assert_eq!(
-        error.provider_code.as_deref(),
-        Some("certificate_untrusted")
-    );
+    assert_eq!(error.provider_code.as_deref(), Some("tls_untrusted"));
 }
 
 /// The computer has no network at first and then meets the login page: the two minutes count from
@@ -130,7 +124,7 @@ async fn the_two_minutes_count_from_the_first_refused_certificate() {
     );
 }
 
-/// What a certificate is refused for decides the text, wherever in the chain of errors the check's
+/// What a certificate is refused for decides the code and the text, wherever in the chain of errors the check's
 /// own error stands.
 #[test]
 fn each_refusal_names_its_reason() {
@@ -142,26 +136,44 @@ fn each_refusal_names_its_reason() {
         ));
         let wrapped: &(dyn Error + 'static) = &wrapped;
         let error = super::super::certificate::refused(wrapped, "anthropic").unwrap();
-        assert_eq!(
-            error.provider_code.as_deref(),
-            Some("certificate_untrusted")
-        );
-        error.message
+        let reason = error
+            .message
+            .strip_prefix(
+                "Model Runner can't connect to anthropic: the security certificate it was shown ",
+            )
+            .unwrap()
+            .to_owned();
+        (error.provider_code.unwrap(), reason)
     };
-    assert_eq!(text(CertificateError::UnknownIssuer), REPLACED);
-    assert_eq!(text(CertificateError::BadSignature), REPLACED);
-    assert_eq!(
-        text(CertificateError::Expired),
-        "Model Runner can't connect to anthropic: the security certificate it was shown has expired, or this computer's clock is wrong."
-    );
-    assert_eq!(
-        text(CertificateError::NotValidYet),
-        "Model Runner can't connect to anthropic: the security certificate it was shown isn't valid yet, or this computer's clock is wrong."
-    );
-    assert_eq!(
-        text(CertificateError::NotValidForName),
-        "Model Runner can't connect to anthropic: the security certificate it was shown was issued for another address."
-    );
+    for (refused, code, reason) in [
+        (
+            CertificateError::UnknownIssuer,
+            "tls_untrusted",
+            "comes from an issuer it doesn't know, usually an antivirus program or a company proxy in between.",
+        ),
+        (
+            CertificateError::BadSignature,
+            "tls_untrusted",
+            "comes from an issuer it doesn't know, usually an antivirus program or a company proxy in between.",
+        ),
+        (
+            CertificateError::Expired,
+            "tls_expired",
+            "has expired, or this computer's clock is wrong.",
+        ),
+        (
+            CertificateError::NotValidYet,
+            "tls_expired",
+            "isn't valid yet, or this computer's clock is wrong.",
+        ),
+        (
+            CertificateError::NotValidForName,
+            "tls_wrong_host",
+            "was issued for another address.",
+        ),
+    ] {
+        assert_eq!(text(refused), (code.to_owned(), reason.to_owned()));
+    }
     let other = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
     assert!(super::super::certificate::refused(&other, "anthropic").is_none());
 }
