@@ -404,8 +404,8 @@ fn assert_one_answers_usage(status: &Value) {
 }
 
 /// The model list stops being usable while the first answer is still coming in. The answer is
-/// kept and paid for, the request after it is never made, and every surface gives the reason: live, to a subscriber that
-/// comes back with a cursor from before the end, and after a restart.
+/// kept and paid for, the request after it is never made, and every surface gives the reason:
+/// live, to a subscriber that comes back with a cursor from before the end, and after a restart.
 #[tokio::test]
 async fn a_list_that_goes_between_two_steps_ends_the_run_with_its_cause() {
     if !run_catalog_drift_child(
