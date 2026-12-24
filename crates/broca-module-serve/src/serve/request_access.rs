@@ -26,6 +26,12 @@ pub(super) fn is_session_read(method: &str) -> bool {
     ) || method == cortexkit_role_llm_runner::ops::SESSION_MEDIA_READ
 }
 
+/// Whether `method` moves a queued send into the running turn, and this build serves that.
+pub(super) fn promotes(method: &str) -> bool {
+    method == cortexkit_role_llm_runner::ops::SESSION_PROMOTE
+        && broca_protocol::send_promote_served()
+}
+
 /// Refuses `method` on a session that is moving, moved away or was left.
 pub(super) async fn check_access<H: ServeHandler>(
     handler: &H,
@@ -50,7 +56,8 @@ pub(super) async fn authorize_route_request<H: ServeHandler>(
     method: &str,
     params: &serde_json::Value,
 ) -> Result<(), ServeError> {
-    if method == OP_SEND {
+    if method == OP_SEND || promotes(method) {
+        // The session's writer checks a send's grants, and a promotion's as those of a steer.
         handler
             .authorize_session_send(session, bind.principal.as_ref())
             .await

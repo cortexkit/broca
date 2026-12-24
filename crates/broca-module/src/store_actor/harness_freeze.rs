@@ -68,13 +68,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         let plan_sender = match order {
             Some(order) => self.ordered_sender(request, order, key)?.is_some(),
-            None => match self.string_sender(request, delivery)? {
-                StringSender::Owner => false,
-                StringSender::AsOrder(order) => {
-                    self.ordered_sender(request, &order, key)?.is_some()
+            None => {
+                match self.string_sender(request.principal.as_ref(), &request.scope, delivery)? {
+                    StringSender::Owner => false,
+                    StringSender::AsOrder(order) => {
+                        self.ordered_sender(request, &order, key)?.is_some()
+                    }
+                    StringSender::Interrupt(_) => true,
                 }
-                StringSender::Interrupt(_) => true,
-            },
+            }
         };
         if plan_sender {
             // A granted sender continues under the frozen scope, but still may not carry

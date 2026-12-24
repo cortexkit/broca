@@ -2285,7 +2285,7 @@ where
                         let queued: Vec<_> = operations
                             .queue
                             .iter()
-                            .filter(|pending| pending.ordered)
+                            .filter(|pending| pending.meets_boundaries_of(&run_id))
                             .filter_map(|pending| {
                                 ordered
                                     .get(&pending.submission_id)

@@ -590,8 +590,8 @@ one-off calls such as `llm_complete`, because the program that made the call is 
 **A message waits and nothing happens.** A message in the queue also waits when the Credential
 Vault, AI Model Routing or the model list can't answer for a moment. The Model Runner tries again
 by itself, at least once a minute. If the helper stays away for ten minutes while the computer has
-a connection, the message ends with an error that says why. `ck health` shows which module has a
-problem.
+a connection, the message ends with an error that says why. For a Credential Vault that is just
+restarting, it's five minutes. `ck health` shows which module has a problem.
 
 **ChatGPT runs keep losing their connection.** Turn on
 [`/chatgpt_force_https`](#/chatgpt_force_https) on its own. It takes effect without a restart.

@@ -5,7 +5,7 @@ use broca_records::floor::{
     CATALOG_TRUST_FEATURE, CHAT_ARRIVAL_ORDER_FEATURE, HARNESS_EXPORT_FEATURE,
     HARNESS_FREEZE_FEATURE, HOOKED_HELD_RESULT_FEATURE, LOGICAL_SERVICE_TIER_FEATURE,
     PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V7, ROUTING_ADMISSION_FEATURE,
-    SEALED_IMPORT_FEATURE_V2, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
+    SEALED_IMPORT_FEATURE_V2, SEND_PROMOTED_FEATURE, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
 };
 
 pub(super) fn reject_imported_displays<'a>(
@@ -175,6 +175,9 @@ fn checkpoint_features(state: &Operations) -> Vec<&'static str> {
     if state_has_hooked_held_result(state) {
         needed.push(HOOKED_HELD_RESULT_FEATURE);
     }
+    if state.queue.iter().any(|pending| pending.was_promoted()) {
+        needed.push(SEND_PROMOTED_FEATURE);
+    }
     needed
 }
 
@@ -198,6 +201,10 @@ fn state_has_hooked_held_result(state: &Operations) -> bool {
         .flat_map(|batch| batch.calls.iter())
         .filter_map(|call| call.saved_held_result.as_ref())
         .any(|saved| saved.hooked.is_some())
+}
+
+pub(super) fn record_promotes(record: &Record) -> bool {
+    matches!(record, Record::SendPromoted(_))
 }
 
 pub(super) fn record_names_a_package(record: &Record) -> bool {

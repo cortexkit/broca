@@ -2178,7 +2178,10 @@ mod windows_acl_tests {
         create_state_directories(&link).expect_err("a junction itself is no private folder");
 
         let root = follow_link(link.clone());
-        assert_eq!(root, moved);
+        // Compared in full: the temporary folder's own name can be a short one, such as `RUNNER~1`.
+        assert!(!root.starts_with(&link), "{}", root.display());
+        let full = |path: &Path| std::fs::canonicalize(path).unwrap();
+        assert_eq!(full(&root), full(&moved));
         let lock = state_root_lock::acquire(&root).unwrap();
         create_state_directories(&root).unwrap();
         write_engram_catalog(&root).unwrap();
@@ -2199,10 +2202,10 @@ mod windows_acl_tests {
         drop(lock);
 
         // The folder above can be the moved one, before broca ever made its own in it.
-        assert_eq!(
-            follow_link(link.join("cortexkit").join("broca")),
-            moved.join("cortexkit").join("broca")
-        );
+        let inner = Path::new("cortexkit").join("broca");
+        let below = follow_link(link.join(&inner));
+        assert!(below.ends_with(&inner), "{}", below.display());
+        assert_eq!(full(below.ancestors().nth(2).unwrap()), full(&moved));
         // An ordinary folder keeps the name it was given.
         assert_eq!(follow_link(moved.join("leases")), moved.join("leases"));
 

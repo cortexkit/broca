@@ -16,6 +16,9 @@ const LONGEST_DELAY_MS: u64 = 60_000;
 /// How long a send waits for a missing helper. Only time with a network counts: without one the
 /// vault can't renew a sign-in, for as long as that lasts.
 const HELPER_WINDOW_MS: u64 = 10 * 60 * 1000;
+/// How long a send waits for a vault that is known to be reloading, from the first refusal that
+/// said so. All of it counts: the vault is on this computer.
+const VAULT_RELOAD_WINDOW_MS: u64 = 5 * 60 * 1000;
 
 /// The queued send that waits. It holds the queue only while it is still the send that would
 /// start first: once it is taken back, expired or superseded, or an interrupt goes ahead of
@@ -42,11 +45,17 @@ struct MissingHelper {
     counted_ms: u64,
     /// Whether there is a network, asked at `refused_ms`. Unset until the answer comes.
     network: Arc<OnceLock<bool>>,
+    /// When the vault was first found reloading in this wait.
+    reload_ms: Option<u64>,
 }
 
 impl MissingHelper {
     /// The wait after a refusal at `now`, or `None` when the send has waited long enough.
-    fn after(earlier: Option<&Self>, now: u64) -> Option<Self> {
+    /// `reloading` says that the refusal came from a reloading vault.
+    fn after(earlier: Option<&Self>, now: u64, reloading: bool) -> Option<Self> {
+        let reload_ms = earlier
+            .and_then(|earlier| earlier.reload_ms)
+            .or(reloading.then_some(now));
         let (counted_ms, delay_ms) = earlier.map_or((0, FIRST_DELAY_MS), |earlier| {
             // Never more than the delay it waited: a computer that slept meanwhile gave the
             // helper no time to come back.
@@ -57,22 +66,34 @@ impl MissingHelper {
                 (earlier.delay_ms * 2).min(LONGEST_DELAY_MS),
             )
         });
-        (counted_ms < HELPER_WINDOW_MS).then(|| Self {
+        let (left_ms, delay_ms) = match reload_ms.filter(|_| reloading) {
+            // The last try falls on the end of the five minutes, not up to a minute after it.
+            Some(since) => {
+                let end = since.saturating_add(VAULT_RELOAD_WINDOW_MS);
+                let left_ms = end.saturating_sub(now);
+                (left_ms, delay_ms.min(left_ms))
+            }
+            None => (HELPER_WINDOW_MS.saturating_sub(counted_ms), delay_ms),
+        };
+        (left_ms > 0).then(|| Self {
             refused_ms: now,
             delay_ms,
             counted_ms,
             network: Arc::default(),
+            reload_ms,
         })
     }
 }
 
 /// Whether a run was refused because one of Model Runner's helpers isn't there for a moment.
 /// Every other refusal ends the send: a permanent one, one that the send itself may have caused,
-/// one answered as transient that no wait can lift (`RunError::WaitingCantHelp`), and a used-up account limit, whose refusal tells the person when the account opens again.
+/// one answered as transient that no wait can lift (`RunError::WaitingCantHelp`), and a used-up
+/// account limit, whose refusal tells the person when the account opens again.
 fn helper_is_missing(error: &broca_core::RunError) -> bool {
     use broca_core::RunError;
     match error {
         RunError::CredentialsUnavailable
+        | RunError::VaultReloadRefused(_)
         | RunError::Transient(_)
         | RunError::RoutingUnavailable(_) => true,
         RunError::AccountSelectionRefused(refusal) => {
@@ -120,8 +141,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 Some(Reason::MissingHelper(helper)) => Some(helper),
                 _ => None,
             };
+            let reloading = matches!(error, broca_core::RunError::VaultReloadRefused(_));
             let helper = helper_is_missing(error)
-                .then(|| MissingHelper::after(helper, now))
+                .then(|| MissingHelper::after(helper, now, reloading))
                 .flatten()?;
             let at = now.saturating_add(helper.delay_ms);
             Some((at, Reason::MissingHelper(helper)))

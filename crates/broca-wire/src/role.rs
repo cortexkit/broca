@@ -533,6 +533,18 @@ pub fn broca_role_describe_with_writers(
     ]
     .map(String::from)
     .to_vec();
+    let mut ops = ops;
+    if broca_protocol::send_promote_served() {
+        let at = capabilities
+            .iter()
+            .position(|name| name == cortexkit_role_llm_runner::capabilities::STEER)
+            .unwrap();
+        capabilities.insert(
+            at + 1,
+            cortexkit_role_llm_runner::capabilities::SEND_PROMOTE.into(),
+        );
+        ops.push(cortexkit_role_llm_runner::ops::SESSION_PROMOTE.into());
+    }
     if broca_protocol::REPLY_METHOD_SERVED {
         let at = capabilities
             .iter()
@@ -614,7 +626,6 @@ pub fn broca_role_describe_with_writers(
     if retention_writer {
         capabilities.push(cortexkit_role_llm_runner::capabilities::RETENTION.into());
     }
-    let mut ops = ops;
     ops.push(cortexkit_role_llm_runner::ops::SESSION_ADOPT.into());
     capabilities.extend([
         cortexkit_role_llm_runner::capabilities::ADOPT.into(),

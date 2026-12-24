@@ -50,16 +50,25 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         planned_tools: bool,
     ) -> Result<(broca_core::SessionOwnershipV1, broca_core::ScopeDecision), SendOutcome> {
         check_agent_run_tools(request, planned_tools)?;
+        self.authorize_scope(request.principal.as_ref(), &request.scope)
+            .await
+    }
+
+    /// [`Self::authorize_send_scope`] for a caller that sends nothing.
+    pub(super) async fn authorize_scope(
+        &self,
+        principal: Option<&BindPrincipal>,
+        scope: &SendScope,
+    ) -> Result<(broca_core::SessionOwnershipV1, broca_core::ScopeDecision), SendOutcome> {
         let mut ownership = self.ownership().map_err(SendOutcome::Transient)?;
-        if request.scope != SendScope::Internal {
+        if *scope != SendScope::Internal {
             ownership.reservation = self
                 .scope_reservation()
                 .await
                 .map_err(SendOutcome::Transient)?;
         }
-        let decision =
-            broca_core::decide_scope(&ownership, request.principal.as_ref(), &request.scope)
-                .map_err(SendOutcome::ScopeRefused)?;
+        let decision = broca_core::decide_scope(&ownership, principal, scope)
+            .map_err(SendOutcome::ScopeRefused)?;
         Ok((ownership, decision))
     }
 

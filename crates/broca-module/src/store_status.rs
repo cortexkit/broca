@@ -3118,12 +3118,73 @@ impl Reader<'_> {
         let lookup = SendLookup { source };
         let first_start = source.operations().owner.first_start.as_ref();
         let triple = &source.head().triple;
-        let admission = |start: &RunStart| {
-            broca_session_loop::run::admission_of_start(start, self.parts).map_err(|error| {
-                damaged(format!("the session's first run's start: {error:?}"))
-                    .serve(triple, Some(&start.run_id))
-            })
+        let own_run = self
+            .own_run_of(&lookup, assigned, send_id, principal)
+            .await?;
+        let refused = |error: StatusError| error.serve(triple, Some(&own_run.0));
+        let legacy_steers = lookup
+            .legacy_steers_allowed(&own_run)
+            .await
+            .map_err(refused)?;
+        let outcome = self
+            .send_outcome(&lookup, &own_run, send_id, legacy_steers, status_only)
+            .await
+            .map_err(refused)?
+            .ok_or(ServeError::UnknownSend)?;
+        // A chat moved as a whole copy ends the old session by releasing it while it is frozen.
+        // Nothing thaws it then, so what still waits in it is never delivered.
+        let operations = source.operations();
+        if let crate::actor::SendOutcome::Pending { submission_id, .. } = &outcome {
+            if operations.harness_freeze.is_some() && operations.released_at_ms.is_some() {
+                return Err(ServeError::send_moved(submission_id.0.clone()));
+            }
+        }
+        let baseline = match first_start.filter(|start| start.run_id == own_run.0) {
+            Some(start) => {
+                let admission = self.first_admission(triple, start)?;
+                Some(match admission.manifest.as_deref() {
+                    Some(manifest) => crate::serve::planned_baseline(manifest),
+                    None => broca_wire::BaselineWire::plan_less(
+                        admission
+                            .tools
+                            .iter()
+                            .map(|tool| tool.name.clone())
+                            .collect(),
+                        crate::serve::supported_rungs(),
+                    ),
+                })
+            }
+            None => None,
         };
+        crate::serve::send_status_reply(outcome, &own_run, || baseline)
+    }
+
+    /// The admission recorded in `start`, the session's first run's start.
+    fn first_admission(
+        &self,
+        triple: &broca_session_store::head::SessionTriple,
+        start: &RunStart,
+    ) -> Result<broca_session_loop::run::Admission, crate::serve::ServeError> {
+        broca_session_loop::run::admission_of_start(start, self.parts).map_err(|error| {
+            damaged(format!("the session's first run's start: {error:?}"))
+                .serve(triple, Some(&start.run_id))
+        })
+    }
+
+    /// The run id that the send `send_id` of `principal` was given, which names every record of the
+    /// send: its own, or that of the sender it succeeds in the plan. Another sender's send is an
+    /// unknown one.
+    async fn own_run_of<B: SessionBackend>(
+        &self,
+        lookup: &SendLookup<'_, '_, B>,
+        assigned: Option<&RunId>,
+        send_id: &str,
+        principal: Option<&broca_protocol::BindPrincipal>,
+    ) -> Result<RunId, crate::serve::ServeError> {
+        use crate::serve::ServeError;
+        let source = lookup.source;
+        let first_start = source.operations().owner.first_start.as_ref();
+        let triple = &source.head().triple;
         let (own_run, lookup_sender) =
             if let Some(sender @ broca_protocol::BindPrincipal::Reserved { .. }) = principal {
                 let admitted =
@@ -3139,7 +3200,8 @@ impl Reader<'_> {
                         .map_err(|error| plan_unreadable(triple, send_id, error))?
                 } else {
                     match first_start {
-                        Some(start) => admission(start)?
+                        Some(start) => self
+                            .first_admission(triple, start)?
                             .manifest
                             .as_deref()
                             .map(|manifest| broca_core::admission::plan_senders(&manifest.plan))
@@ -3172,41 +3234,7 @@ impl Reader<'_> {
         {
             return Err(ServeError::UnknownSend);
         }
-        let legacy_steers = lookup
-            .legacy_steers_allowed(&own_run)
-            .await
-            .map_err(refused)?;
-        let outcome = self
-            .send_outcome(&lookup, &own_run, send_id, legacy_steers, status_only)
-            .await
-            .map_err(refused)?
-            .ok_or(ServeError::UnknownSend)?;
-        // A chat moved as a whole copy ends the old session by releasing it while it is frozen.
-        // Nothing thaws it then, so what still waits in it is never delivered.
-        let operations = source.operations();
-        if let crate::actor::SendOutcome::Pending { submission_id, .. } = &outcome {
-            if operations.harness_freeze.is_some() && operations.released_at_ms.is_some() {
-                return Err(ServeError::send_moved(submission_id.0.clone()));
-            }
-        }
-        let baseline = match first_start.filter(|start| start.run_id == own_run.0) {
-            Some(start) => {
-                let admission = admission(start)?;
-                Some(match admission.manifest.as_deref() {
-                    Some(manifest) => crate::serve::planned_baseline(manifest),
-                    None => broca_wire::BaselineWire::plan_less(
-                        admission
-                            .tools
-                            .iter()
-                            .map(|tool| tool.name.clone())
-                            .collect(),
-                        crate::serve::supported_rungs(),
-                    ),
-                })
-            }
-            None => None,
-        };
-        crate::serve::send_status_reply(outcome, &own_run, || baseline)
+        Ok(own_run)
     }
 
     /// What became of the send `send_id` whose own run id is `own_run`, as a keyed retry of it
@@ -3362,6 +3390,8 @@ impl Reader<'_> {
 }
 
 mod held;
+mod place;
+pub(crate) use place::SendPlace;
 
 #[cfg(test)]
 mod cap_tests;
