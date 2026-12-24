@@ -268,8 +268,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // broca registers first, and takes the daemon's settings when the daemon manages them;
     // then it never reads the file. Under a daemon that doesn't, it reads broca.jsonc.
     let mock_provider_path = launch_mock_provider_path();
-    // The start writes into the state root (the old settings file's saved copy) before the
-    // settings arrive, so it takes the lock first.
+    // One broca per state root: take the lock before settings arrive and before any store opens.
     lock_state_root(&state_root)?;
     startup.finished("state_root_lock");
     let catalog_trust = broca_module_serve::CatalogTrustReader::open_locked(&state_root).await;
@@ -289,7 +288,6 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         Some(started) => started,
         None => return Ok(()),
     };
-    settings.log_conversion();
     let session_storage =
         broca_module_serve::config::SessionStorageConfig::from_settings(&settings)
             .map_err(ServeIoError)?;
@@ -1532,8 +1530,8 @@ fn log_serve_return_shutdown(
     }
 }
 
-/// ONE BROCA PER STATE ROOT, decided before anything touches the root: the settings gate's copy
-/// of the old settings file, the state-format decision, the stall log, store opens and every
+/// ONE BROCA PER STATE ROOT, decided before anything touches the root: the state-format
+/// decision, the stall log, store opens and every
 /// boot recovery step (fence-index rebuild, cut reconcile, crash-orphan seal, System One release)
 /// assume no other process is doing the same work on the same files. A held lock exits at once,
 /// non-zero, so the daemon counts a failed start and backs off; see `state_root_lock`.
@@ -1563,65 +1561,6 @@ struct Gated {
     consumer_routes: ConsumerRoutes,
 }
 
-/// Puts broca's settings file where the settings gate's daemon reads it,
-/// `<config home>/cortexkit/broca.jsonc`, rewritten into the schema's shapes (see
-/// `settings::rewrite`), and returns that path. `old` is the file broca read before the gate; it
-/// is left as it was. `Err` stops the start: with the file not moved, the daemon would serve broca
-/// the defaults in place of the settings the old file holds.
-fn move_settings_file(old: Option<&std::path::Path>) -> Result<std::path::PathBuf, ServeIoError> {
-    use broca_module_serve::settings::rewrite;
-    let new = rewrite::daemon_settings_file().map_err(ServeIoError)?;
-    let Some(old) = old else {
-        return Ok(new);
-    };
-    let data_dir = broca_module_serve::state_root::resolve_state_root().map_err(|error| {
-        ServeIoError(format!(
-            "broca.jsonc not moved: no state root for its old copy: {error}"
-        ))
-    })?;
-    let moved = rewrite::move_old_file(old, &new, &data_dir).map_err(|error| {
-        ServeIoError(format!(
-            "broca.jsonc at {} could not be moved to {}: {error}",
-            old.display(),
-            new.display()
-        ))
-    })?;
-    let (notes, saved, stale_old) = match moved {
-        rewrite::Moved::Nothing => (Vec::new(), None, None),
-        rewrite::Moved::Moved { notes, saved } => {
-            tracing::warn!(target: "config", from = %old.display(), to = %new.display(), "broca.jsonc copied to the path the settings gate reads; the old file is kept for older builds");
-            (notes, Some(saved), None)
-        }
-        rewrite::Moved::InPlace {
-            rewritten,
-            not_rewritten,
-            stale_old,
-        } => {
-            if let Some(error) = not_rewritten {
-                tracing::warn!(target: "config", file = %new.display(), %error, "broca.jsonc can't be read as settings; left as it is");
-            }
-            match rewritten {
-                Some(done) => (done.notes, Some(done.saved), stale_old),
-                None => (Vec::new(), None, stale_old),
-            }
-        }
-    };
-    for note in &notes {
-        tracing::warn!(
-            target: "config",
-            note = %note,
-            "broca.jsonc rewritten",
-        )
-    }
-    if let Some(saved) = saved {
-        tracing::warn!(target: "config", saved = %saved.display(), "broca.jsonc's previous bytes are saved");
-    }
-    if let Some(stale) = stale_old {
-        tracing::warn!(target: "config", stale = %stale.display(), file = %new.display(), "an older broca.jsonc is still in broca's own folder; broca no longer reads it, so edit the other file");
-    }
-    Ok(new)
-}
-
 /// Registers broca unready and gets its settings: the daemon's view when it has a settings gate,
 /// else `broca.jsonc`. `None` when the daemon stopped broca before any view arrived.
 async fn start_gated(
@@ -1631,22 +1570,18 @@ async fn start_gated(
     mock_provider_path: bool,
     startup: &mut StartupPhases,
 ) -> Result<Option<(broca_module_serve::settings::Settings, Gated)>, ServeIoError> {
-    use broca_module_serve::settings::{gate, Settings};
+    use broca_module_serve::settings::{daemon_settings_file, gate, Settings};
     let consumer_routes = launch_consumer_routes(mock_provider_path);
     const CONFIG_PATH_ENV: &str = broca_module_serve::cache_routing::CONFIG_PATH_ENV;
-    let (old_file, explicit) =
-        match broca_module_serve::config_home::config_file(CONFIG_PATH_ENV, "broca.jsonc") {
-            broca_module_serve::config_home::ConfigHome::Resolved { path, explicit } => {
-                (Some(path), explicit)
-            }
-            broca_module_serve::config_home::ConfigHome::Unresolvable => (None, false),
-        };
+    let explicit_path = std::env::var_os(CONFIG_PATH_ENV).filter(|value| !value.is_empty());
+    let explicit = explicit_path.is_some();
     // A file named by BROCA_CONFIG_PATH is read where it is and never copied into the config
-    // home, so a test or a one-off start pointed at its own file can't replace the user's
-    // settings. The daemon's gate reads only its own path, so such a start refuses under it.
-    let user_file = match (&old_file, explicit) {
-        (Some(path), true) => path.clone(),
-        _ => move_settings_file(old_file.as_deref())?,
+    // home. Otherwise broca reads the same settings file the service reads
+    // (`<config home>/cortexkit/broca.jsonc`). Neither is moved, rewritten or converted here,
+    // and the former `cortexkit/broca/` folder is never read.
+    let user_file = match explicit_path {
+        Some(path) => PathBuf::from(path),
+        None => daemon_settings_file().map_err(ServeIoError)?,
     };
     startup.finished("prepare_settings_path");
     let (mut read_half, mut write_half) =
@@ -1669,7 +1604,7 @@ async fn start_gated(
                 "{CONFIG_PATH_ENV} names {}, but the daemon manages broca's settings and reads \
                  them only from {}; unset {CONFIG_PATH_ENV}",
                 user_file.display(),
-                broca_module_serve::settings::rewrite::daemon_settings_file()
+                daemon_settings_file()
                     .map(|path| path.display().to_string())
                     .unwrap_or_else(|error| error),
             )));
@@ -1690,7 +1625,7 @@ async fn start_gated(
             }
         }
     } else {
-        // A daemon without the gate: the moved file is read as broca read the old one.
+        // A daemon without the gate: read the same file the service reads, as written.
         broca_module_serve::transport_config::use_file(&user_file).map_err(ServeIoError)?;
         let settings = Settings::read(&user_file).map_err(ServeIoError)?;
         let gate = gate::Gate::ungated(ack.negotiated_ver);

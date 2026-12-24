@@ -1,6 +1,6 @@
-//! broca under the real daemon's settings gate: an old-shape `broca.jsonc` in broca's own folder
-//! is copied, converted, to the path the daemon reads, and the settings in it reach broca through
-//! the daemon's view.
+//! broca under the real daemon's settings gate: broca takes its settings from the daemon's view
+//! of `<config home>/cortexkit/broca.jsonc` and never copies, rewrites or saves a settings file,
+//! nor reads the former `<config home>/cortexkit/broca/broca.jsonc`.
 //!
 //! It needs a `ck-subc` built with subc's `test-support` feature, named by `SUBC_GATE_CORE_BIN`:
 //! that build lets `SUBC_TEST_CONFIG_GATE=1` turn the gate on with an isolated config store, never
@@ -31,9 +31,14 @@ impl Drop for Rig {
 }
 
 impl Rig {
-    /// Starts the gated daemon with broca enabled and `old` as broca's file in its own folder.
+    /// Starts the gated daemon with broca enabled. `service_file` is written at the service's
+    /// settings path and `former_file` at broca's former folder, when given.
     /// `None` when no gate build of the daemon is named and the run doesn't require one.
-    async fn start(name: &str, old: &[u8]) -> Option<Self> {
+    async fn start(
+        name: &str,
+        service_file: Option<&[u8]>,
+        former_file: Option<&[u8]>,
+    ) -> Option<Self> {
         let Some(subc_core) = std::env::var_os("SUBC_GATE_CORE_BIN").map(PathBuf::from) else {
             assert!(
                 std::env::var_os("BROCA_REQUIRE_SUBC_GATE").is_none(),
@@ -54,12 +59,17 @@ impl Rig {
         let config_home = dir.join("config");
         let runtime_dir = dir.join("runtime");
         let data_home = runtime_dir.join("data-home");
-        let old_file = config_home.join("cortexkit/broca/broca.jsonc");
-        std::fs::create_dir_all(old_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(config_home.join("cortexkit")).unwrap();
         std::fs::create_dir_all(&runtime_dir).unwrap();
-        std::fs::write(&old_file, old).unwrap();
-        // No BROCA_CONFIG_PATH: broca finds its old file in its own folder under the config
-        // home, as on an operator's machine.
+        if let Some(bytes) = service_file {
+            std::fs::write(config_home.join("cortexkit/broca.jsonc"), bytes).unwrap();
+        }
+        if let Some(bytes) = former_file {
+            let former = config_home.join("cortexkit/broca/broca.jsonc");
+            std::fs::create_dir_all(former.parent().unwrap()).unwrap();
+            std::fs::write(former, bytes).unwrap();
+        }
+        // No BROCA_CONFIG_PATH: broca must use the service's settings path.
         let config = serde_json::json!({
             "version": 1,
             "modules": {
@@ -133,6 +143,42 @@ impl Rig {
         let data_home = self.data_home.join("cortexkit");
         super::session_client::rig_log_diagnostics(&data_home, &data_home.join("broca"))
     }
+
+    /// Sends one message to a fresh session and returns whether broca accepted and ran it.
+    async fn send_succeeds(&self) -> (bool, String) {
+        use broca_module_serve::client::{SendSpec, SessionClient};
+        let identity = broca_protocol::BindIdentity::new(&self.dir, "probe", "after-gate");
+        let conn = broca_subc::SubcConnection::connect(&self.connection_file)
+            .await
+            .expect("connect to the rig daemon");
+        let client =
+            SessionClient::bind_with_timeout(conn, "broca", identity, Duration::from_secs(20))
+                .await
+                .unwrap_or_else(|error| panic!("bind broca: {error:?}\n{}", self.logs()));
+        let outcome = super::session_client::send(
+            &client,
+            SendSpec {
+                prompt: "hi",
+                system: None,
+                provider: "mock",
+                model: "mock-model",
+                variant: None,
+                service_tier: None,
+                tools: None,
+                send_id: None,
+                max_output_tokens: None,
+                cache: None,
+                budget: None,
+                auth: None,
+                one_shot: None,
+                context_management: None,
+                session_class: None,
+                plan: None,
+            },
+        )
+        .await;
+        (outcome.is_ok(), format!("{outcome:?}"))
+    }
 }
 
 /// Every file under `dir` whose bytes are `bytes`.
@@ -152,18 +198,22 @@ fn files_holding(dir: &Path, bytes: &[u8]) -> Vec<PathBuf> {
     found
 }
 
-/// broca's old file holds `max_same_account_wait` in its tagged minutes form, which the new
-/// integer schema no longer accepts. It is copied to `<config home>/cortexkit/broca.jsonc` with
-/// that value rewritten to a plain number, its old bytes are saved in broca's state root, and the
-/// old file is left as it was. The send that follows is the proof the settings reached broca
-/// through the daemon: the settings turn session encryption off, and with the defaults (encrypted
-/// storage, and no vault in this rig) broca would refuse the send for want of the storage key.
+/// A current settings file at `<config home>/cortexkit/broca.jsonc` reaches broca through the
+/// daemon's view and is left byte for byte as it was. A stale file in broca's former folder is
+/// left byte for byte as it was too, never rewritten and never saved into broca's data folder.
+/// The send is the proof the settings came from the service file: it turns session encryption
+/// off, and with the defaults (encrypted storage, and no vault in this rig) broca would refuse
+/// the send for want of the storage key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_old_settings_file_moves_and_its_settings_reach_broca_through_the_gate() {
-    let mut old = super::stored_log::plain_storage();
-    old["max_same_account_wait"] = serde_json::json!({"kind": "minutes", "minutes": 30});
-    let old = serde_json::to_vec_pretty(&old).unwrap();
-    let Some(rig) = Rig::start("move", &old).await else {
+async fn a_current_settings_file_reaches_broca_through_the_gate() {
+    let mut current = super::stored_log::plain_storage();
+    current["max_same_account_wait"] = serde_json::json!(30);
+    let current = serde_json::to_vec_pretty(&current).unwrap();
+    let former = serde_json::to_vec_pretty(&serde_json::json!({
+        "max_same_account_wait": {"kind": "minutes", "minutes": 5}
+    }))
+    .unwrap();
+    let Some(rig) = Rig::start("current-file", Some(&current), Some(&former)).await else {
         return;
     };
     assert!(
@@ -171,52 +221,56 @@ async fn an_old_settings_file_moves_and_its_settings_reach_broca_through_the_gat
         "broca never became ready under the gate\n{}",
         rig.logs()
     );
-    let new_file = rig.config_home.join("cortexkit/broca.jsonc");
-    let moved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&new_file).expect("the moved file")).unwrap();
-    assert_eq!(moved["max_same_account_wait"], serde_json::json!(30));
-    assert_eq!(moved["session_storage"]["encryption"], "off");
+    assert_eq!(
+        std::fs::read(rig.config_home.join("cortexkit/broca.jsonc")).unwrap(),
+        current,
+        "the service settings file is unchanged"
+    );
     assert_eq!(
         std::fs::read(rig.config_home.join("cortexkit/broca/broca.jsonc")).unwrap(),
-        old,
-        "the old file is left as it was"
+        former,
+        "the former folder's file is left as it was"
     );
-    let saved = files_holding(&rig.data_home, &old);
-    assert_eq!(saved.len(), 1, "the old bytes are saved once: {saved:?}");
-
-    use broca_module_serve::client::{SendSpec, SessionClient};
-    let identity = broca_protocol::BindIdentity::new(&rig.dir, "probe", "after-gate");
-    let conn = broca_subc::SubcConnection::connect(&rig.connection_file)
-        .await
-        .expect("connect to the rig daemon");
-    let client = SessionClient::bind_with_timeout(conn, "broca", identity, Duration::from_secs(20))
-        .await
-        .unwrap_or_else(|error| panic!("bind broca: {error:?}\n{}", rig.logs()));
-    let outcome = super::session_client::send(
-        &client,
-        SendSpec {
-            prompt: "hi",
-            system: None,
-            provider: "mock",
-            model: "mock-model",
-            variant: None,
-            service_tier: None,
-            tools: None,
-            send_id: None,
-            max_output_tokens: None,
-            cache: None,
-            budget: None,
-            auth: None,
-            one_shot: None,
-            context_management: None,
-            session_class: None,
-            plan: None,
-        },
-    )
-    .await;
     assert!(
-        outcome.is_ok(),
-        "the send was refused: {outcome:?}\n{}",
+        files_holding(&rig.data_home, &former).is_empty(),
+        "broca saved no copy of a settings file"
+    );
+    let (ok, detail) = rig.send_succeeds().await;
+    assert!(ok, "the send was refused: {detail}\n{}", rig.logs());
+}
+
+/// A settings file left only at `~/.config/cortexkit/broca/broca.jsonc` is not copied and not
+/// read. broca starts from the service's defaults, so session encryption stays on and a send
+/// without a vault is refused — it would succeed if the former file's settings reached broca.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_only_in_the_former_folder_is_neither_copied_nor_read() {
+    let former = serde_json::to_vec_pretty(&super::stored_log::plain_storage()).unwrap();
+    let Some(rig) = Rig::start("former-only", None, Some(&former)).await else {
+        return;
+    };
+    assert!(
+        rig.ready().await,
+        "broca should become ready on the service's default settings\n{}",
         rig.logs()
     );
+    let (ok, detail) = rig.send_succeeds().await;
+    assert!(
+        !ok,
+        "settings from the former folder must not turn session encryption off, yet the send \
+         succeeded: {detail}\n{}",
+        rig.logs()
+    );
+    assert_eq!(
+        std::fs::read(rig.config_home.join("cortexkit/broca/broca.jsonc")).unwrap(),
+        former,
+        "the former folder's file is unchanged"
+    );
+    assert_ne!(
+        std::fs::read(rig.config_home.join("cortexkit/broca.jsonc"))
+            .ok()
+            .as_ref(),
+        Some(&former),
+        "the former file was not copied to the service settings path"
+    );
+    assert!(files_holding(&rig.data_home, &former).is_empty());
 }

@@ -226,9 +226,9 @@ provider and project policy, and **Expert** shows every setting. See
 [settings](https://github.com/cortexkit/broca/blob/master/docs/settings.md) for keys that must be
 removed from older files.
 
-Older versions kept the file at `~/.config/cortexkit/broca/broca.jsonc`. If the new file is
-missing and the old one exists, the Model Runner copies it to the new place and saves the
-original bytes in its data folder. When the new file exists, edit that one.
+Older versions kept the file at `~/.config/cortexkit/broca/broca.jsonc`. The Model Runner no
+longer reads that file or copies it, and never changes a settings file itself. Move any settings
+you still want into the file above yourself, in the shapes this page describes.
 
 ### `/storage_sync`
 
@@ -331,8 +331,8 @@ past the point where that cache expires. Set a whole number of minutes from 0 th
 - `0`: never wait; switch accounts immediately.
 - `60`: wait as long as the prompt cache lasts.
 
-Older tagged values still load: `{"kind":"minutes","minutes":N}` becomes `N`, capped at
-60, and `{"kind":"max"}` becomes 60. The file is converted before the service reads it.
+Older values such as `"max"` or `{"kind":"minutes","minutes":N}` are no longer converted:
+they are refused, naming `max_same_account_wait`. Set an integer from 0 through 60 instead.
 
 - Default: 15 minutes
 - Takes effect: restart
@@ -357,8 +357,8 @@ The address for that provider: an absolute `http://` or `https://` URL.
 
 What happens when an Anthropic model refuses a turn, chosen with
 [`/anthropic_fallbacks/mode`](#/anthropic_fallbacks/mode). Earlier versions had two other
-switches here, `server_side` and `refusal_resend`. The Model Runner no longer accepts them,
-and converting the settings replaces them with the matching `mode`.
+switches here, `server_side` and `refusal_resend`. The Model Runner no longer accepts them: a
+file that still sets either is refused, so remove it and set `mode` instead.
 
 ### `/anthropic_fallbacks/mode`
 
@@ -551,8 +551,8 @@ Runner starts with the new settings. Health can list settings waiting for a rest
 every change.
 
 **Edits to the settings file do nothing.** Edit the file the Model Runner reads. By default
-that is `~/.config/cortexkit/broca.jsonc` (or its `$XDG_CONFIG_HOME` equivalent). If the older
-`~/.config/cortexkit/broca/broca.jsonc` also exists, the log warns that it no longer applies.
+that is `~/.config/cortexkit/broca.jsonc` (or its `$XDG_CONFIG_HOME` equivalent). The older
+`~/.config/cortexkit/broca/broca.jsonc` is not read at all.
 
 **It won't start or won't become ready.**
 

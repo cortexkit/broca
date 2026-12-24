@@ -1,7 +1,7 @@
 //! Prompt-cache policy routing: resolve caller cache preferences into the frozen provider
 //! render config used by the live executor.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use broca_catalog::live::{CacheClass, CachePolicy, CacheTtl, MarkerSyntax, WireFamilyId};
@@ -51,7 +51,7 @@ struct ConfigFile {
 #[derive(Debug, Default, Deserialize)]
 struct CacheConfig {
     #[serde(default)]
-    provider_ttl: HashMap<String, RawProviderCacheRow>,
+    provider_ttl: BTreeMap<String, serde_json::Value>,
 }
 
 /// One provider's row in `cache.provider_ttl`: marker lifetimes, or a retention hint (empty
@@ -126,15 +126,24 @@ impl CacheTtlTable {
         }
     }
 
-    /// The resolved config path: `$BROCA_CONFIG_PATH` if set, else `broca.jsonc` under the
-    /// shared config home (`crate::config_home`).
-    ///
-    /// Resolution moved out of this file on 2026-09-06. It used to walk its own ladder to
-    /// `$HOME/.config/...`, as did the auth-method and vault-handle loaders — three identical
-    /// copies, all missing the `XDG_CONFIG_HOME` rung the daemon honours. The result retains
-    /// file-override provenance, though cache policy still allows any selected file to be absent.
+    /// The resolved config path: `$BROCA_CONFIG_PATH` if set and non-empty, else the service's
+    /// settings file (`<config home>/cortexkit/broca.jsonc`,
+    /// [`crate::settings::daemon_settings_file`]). Never `cortexkit/broca/broca.jsonc`.
     pub fn default_path() -> crate::config_home::ConfigHome {
-        crate::config_home::config_file(CONFIG_PATH_ENV, "broca.jsonc")
+        if let Some(explicit) = std::env::var_os(CONFIG_PATH_ENV).filter(|value| !value.is_empty())
+        {
+            return crate::config_home::ConfigHome::Resolved {
+                path: std::path::PathBuf::from(explicit),
+                explicit: true,
+            };
+        }
+        match crate::settings::daemon_settings_file() {
+            Ok(path) => crate::config_home::ConfigHome::Resolved {
+                path,
+                explicit: false,
+            },
+            Err(_) => crate::config_home::ConfigHome::Unresolvable,
+        }
     }
 
     /// Missing cache configuration keeps shipped defaults. The daemon refuses to boot on a
@@ -159,6 +168,13 @@ impl CacheTtlTable {
         let parsed: ConfigFile = settings.whole()?;
         let mut table = Self::shipped_defaults();
         for (provider, raw) in parsed.cache.provider_ttl {
+            let raw: RawProviderCacheRow = serde_json::from_value(raw).map_err(|error| {
+                format!(
+                    "cache.provider_ttl.{provider}: {error}; expected \
+                     {{\"kind\":\"markers\",\"primary\":...,\"ephemeral\":...}} or \
+                     {{\"kind\":\"retention\",\"retention\":...}}"
+                )
+            })?;
             let row = parse_provider_row(path, &provider, raw)?;
             table.rows.insert(provider, row);
         }
@@ -920,8 +936,8 @@ mod tests {
             r#"{
               // comments are accepted
               "cache": { "provider_ttl": {
-                "anthropic": { "primary": "5m", "ephemeral": "5m" },
-                "openai": { "retention": "24h" }
+                "anthropic": { "kind": "markers", "primary": "5m", "ephemeral": "5m" },
+                "openai": { "kind": "retention", "retention": "24h" }
               } }
             }"#,
         )
