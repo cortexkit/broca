@@ -61,17 +61,18 @@ async fn a_startup_mint_takes_its_answer_and_keeps_other_frames_for_the_serve_lo
         MintAnswer::Refused(error) => panic!("the mint was refused: {error:?}"),
     }
     let (mut reader, _writer) = connection.hand_over().await;
-    let kept = read_frame(&mut reader).await.unwrap().unwrap();
+    let kept = next("the settings change kept for the serve loop", &mut reader).await;
     assert_eq!((kept.header.ty, kept.header.corr), (FrameType::Push, 7));
     assert_eq!(kept.body, changed.body);
 }
 
-async fn next(daemon: &mut tokio::io::DuplexStream) -> Frame {
-    let read = read_frame(daemon);
-    broca_test_support::wait_for("a frame from broca", read, String::new)
+/// The next frame `from` yields. Fails naming `what` when none arrives.
+async fn next(what: &str, from: &mut (impl tokio::io::AsyncRead + Unpin)) -> Frame {
+    let nothing = || "no whole frame arrived, and the connection is still open".to_owned();
+    broca_test_support::wait_for(what, read_frame(from), nothing)
         .await
         .unwrap()
-        .unwrap()
+        .unwrap_or_else(|| panic!("the connection ended before {what}"))
 }
 
 fn probe(corr: u64) -> Frame {
@@ -97,7 +98,7 @@ async fn a_probe_during_the_start_is_answered_as_starting() {
     let connection = Arc::new(ModuleConnection::new(Box::new(module), gate));
 
     write_frame(&mut daemon, &probe(7)).await.unwrap();
-    let answer = next(&mut daemon).await;
+    let answer = next("the answer to a probe", &mut daemon).await;
     assert_eq!(
         (answer.header.ty, answer.header.corr),
         (FrameType::Response, 7)
@@ -120,7 +121,7 @@ async fn a_probe_during_the_start_is_answered_as_starting() {
     });
     let request = read_frame(&mut daemon).await.unwrap().unwrap();
     write_frame(&mut daemon, &probe(8)).await.unwrap();
-    let answer = next(&mut daemon).await;
+    let answer = next("the answer to a probe", &mut daemon).await;
     assert_eq!(answer.header.corr, 8);
     drop(daemon);
     let error = match mint.await.unwrap() {
@@ -145,11 +146,57 @@ async fn the_hand_over_in_the_middle_of_a_frame_loses_no_byte() {
     let (first, rest) = bytes.split_at(whole + 25);
     daemon.write_all(first).await.unwrap();
     // The answer to the first probe shows that the bytes behind it were read, too.
-    let answer = next(&mut daemon).await;
+    let answer = next("the answer to a probe", &mut daemon).await;
     assert_eq!(answer.header.corr, 7);
 
     let (mut reader, _writer) = connection.hand_over().await;
     daemon.write_all(rest).await.unwrap();
-    let kept = read_frame(&mut reader).await.unwrap().unwrap();
+    let kept = next("the frame the hand-over cut in two", &mut reader).await;
     assert_eq!((kept.header.corr, kept.body), (8, probe(8).body));
+}
+
+/// The daemon says that it is being replaced while a mint waits for its answer. The old daemon
+/// answers nothing more but can keep the connection open, so the mint must fail on the notice and
+/// not wait for the connection to close. The reason it gives, and `startup_interrupted`, let the
+/// start end as interrupted by an upgrade.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn an_upgrade_notice_ends_a_waiting_startup_mint_and_refuses_later_ones() {
+    let (module, mut daemon) = tokio::io::duplex(8192);
+    let gate = crate::settings::gate::Gate::ungated(subc_protocol::PROTOCOL_VERSION);
+    let connection = Arc::new(ModuleConnection::new(Box::new(module), gate));
+    let mint = tokio::spawn({
+        let connection = connection.clone();
+        async move {
+            connection
+                .call(&ClaimMintRequest::new(ClaimPurpose::SelfConnection))
+                .await
+        }
+    });
+    next("the mint's request", &mut daemon).await;
+    assert!(!connection.startup_interrupted());
+
+    let notice = ModuleControlCommand::Upgrading {
+        reconnect_by_ms: u64::MAX,
+    };
+    let notice = serde_json::to_vec(&notice).unwrap();
+    let notice = Frame::build(FrameType::Push, control_flags(), 0, 0, 0, notice).unwrap();
+    write_frame(&mut daemon, &notice).await.unwrap();
+
+    let refusal = |answer: Result<MintAnswer, String>| match answer {
+        Err(error) => error,
+        Ok(_) => panic!("a daemon that is being replaced minted a claim"),
+    };
+    let still = || "the mint still waits, with the connection open".to_owned();
+    let ended = broca_test_support::wait_for("the upgrade notice to end the mint", mint, still);
+    let error = refusal(ended.await.unwrap());
+    assert_eq!(error, "daemon upgrade interrupted module startup");
+    assert!(connection.startup_interrupted());
+
+    // A timeout of zero polls the call once, so it passes only if the call waits for nothing.
+    let later = ClaimMintRequest::new(ClaimPurpose::SelfConnection);
+    let later = tokio::time::timeout(std::time::Duration::ZERO, connection.call(&later)).await;
+    let error = refusal(later.expect("a later mint is refused without waiting"));
+    assert_eq!(error, "daemon upgrade interrupted module startup");
+    drop(daemon);
 }
