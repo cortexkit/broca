@@ -25,17 +25,18 @@ pub(crate) async fn check_before_creating(
 }
 
 /// Asks for a send to a session without a run before the send's plan, whose model comes from the
-/// list, is checked. The caller's right to send is settled first, and so is a key that the
-/// session already holds, as for a send that waits for a restart to start its first run.
+/// list, is checked. The caller's right to send is settled first. Returns whether the session
+/// already holds the send's key, as for one that waits for a restart to start the first run: such
+/// a send is answered from the session's records, whatever became of the list.
 pub(crate) async fn check_before_plan(
     registry: &LineageRegistry,
     session: &LineageKey,
     send_id: Option<&str>,
     principal: Option<&BindPrincipal>,
     scope: &SendScope,
-) -> Result<(), ServeError> {
+) -> Result<bool, ServeError> {
     let Some(check) = registry.send_list_check() else {
-        return Ok(());
+        return Ok(false);
     };
     registry
         .check_first_send_scope(session, principal, scope)
@@ -44,10 +45,11 @@ pub(crate) async fn check_before_plan(
         match registry.send_status(session, send_id, principal).await {
             Err(ServeError::UnknownSend) => {}
             Err(error) => return Err(error),
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(true),
         }
     }
-    check.may_admit().await.map_err(refused)
+    check.may_admit().await.map_err(refused)?;
+    Ok(false)
 }
 
 fn refused(error: RunError) -> ServeError {

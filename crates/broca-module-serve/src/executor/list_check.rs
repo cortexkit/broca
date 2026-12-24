@@ -40,7 +40,8 @@ impl ModelCallReady for ListedRun {
     }
 
     /// Looking whether a sign-in is back sends nothing, so only its sender's retry ends the run
-    /// here. Once the sign-in is back, the run ends before its next step instead.
+    /// here. Once the sign-in is back, the run ends before it takes the new sign-in's settings, or
+    /// before its next step when there are none to take.
     async fn may_resume_sign_in(&self) -> Result<(), ProviderError> {
         match self.sender_retry {
             true => self.list.check().await,

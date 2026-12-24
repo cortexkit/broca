@@ -9,6 +9,9 @@ use broca_module_serve::catalog_refresh::PollError;
 use broca_module_serve::catalog_trust::{ListSource, SendList};
 use broca_protocol::{Delivery, DeliveryOrder};
 
+mod retries;
+mod sign_ins;
+
 /// What a refresh finds.
 #[derive(Clone)]
 enum Served {
@@ -104,10 +107,22 @@ async fn ask_as(
     text: &str,
     how: How,
 ) -> Result<SendResponse, ServeError> {
+    ask_model(broca, caller, id, text, how, ("deepseek", Some("apikey"))).await
+}
+
+/// [`ask_as`], for the model of `provider`, naming a sign-in of the kind `method` if any.
+async fn ask_model(
+    broca: &Broca,
+    caller: Option<&str>,
+    id: &str,
+    text: &str,
+    how: How,
+    (provider, method): (&str, Option<&str>),
+) -> Result<SendResponse, ServeError> {
     let request = json!({
-        "model": {"provider_module_id": "deepseek", "model_id": "listed"},
+        "model": {"provider_module_id": provider, "model_id": "listed"},
         "input": [{"role": "user", "content": [{"type": "text", "text": text}]}],
-        "auth": {"method": "apikey"},
+        "auth": method.map(|method| json!({"method": method})),
     });
     let mut request: broca_protocol::SubmissionRequest = serde_json::from_value(request).unwrap();
     request.principal = caller.map(|module| broca_protocol::BindPrincipal::Reserved {
@@ -495,7 +510,7 @@ async fn a_first_sends_plan_is_not_checked_under_a_withdrawn_list() {
                 .await
         }
     };
-    may_plan("known").await.unwrap();
+    assert!(!may_plan("known").await.unwrap());
     turn(&broca.trust, Some(withdrawn()));
     let refusal = may_plan("known").await;
     assert!(
@@ -511,11 +526,89 @@ async fn a_first_sends_plan_is_not_checked_under_a_withdrawn_list() {
     model.next().await.answering().await.finish().await;
     broca.ended("known").await;
     turn(&broca.trust, Some(withdrawn()));
-    may_plan("known").await.unwrap();
+    assert!(may_plan("known").await.unwrap());
     let refusal = may_plan("new").await;
     assert!(
         matches!(refusal, Err(ServeError::CatalogWithdrawn(_))),
         "{refusal:?}"
     );
+    broca.stop().await;
+}
+
+/// An ordered send whose order can start no run sends no request of its own. It waits for a run
+/// that takes it, and whether the list may be used is asked for that run. One that may start a run
+/// is asked about.
+#[tokio::test]
+async fn an_ordered_send_that_starts_no_run_waits_without_a_question_about_the_list() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::sends::an_ordered_send_that_starts_no_run_waits_without_a_question_about_the_list",
+    ) {
+        return;
+    }
+    let _list = install_catalog(list(Some(A), 1111));
+    let computer = Computer::new("send-order").await;
+    let mut model = Model::start().await;
+    let (broca, lists) = start(&computer, &model.url, verified(A)).await;
+    assert!(is_active(
+        &ask(&broca, "first", "hello", QUEUE).await,
+        "first"
+    ));
+    model.next().await.answering().await.finish().await;
+    broca.ended("first").await;
+
+    turn(&broca.trust, Some(withdrawn()));
+    let checks = broca.trust.count_checks();
+    let waits = ask(&broca, "waits", "a note", How::Ordered(&["tool_result"])).await;
+    assert!(is_pending(&waits), "{waits:?}");
+    assert_eq!(checks.load(Ordering::SeqCst), 0);
+    let starts = How::Ordered(&["tool_result", "idle_start"]);
+    let refusal = refused(ask(&broca, "starts", "a note", starts).await);
+    assert_eq!(refusal, json!({"code": "catalog_withdrawn", "detail": {}}));
+    assert!(checks.load(Ordering::SeqCst) > 0);
+    model.assert_no_request();
+    assert_eq!(lists.reads(), 0);
+    broca.stop().await;
+}
+
+/// A session that another module's scope reserved refuses anybody else's first send for that,
+/// before its plan's model is asked about.
+#[tokio::test]
+async fn a_first_send_to_a_reserved_session_is_told_so_before_the_list_is_asked_about() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::sends::a_first_send_to_a_reserved_session_is_told_so_before_the_list_is_asked_about",
+    ) {
+        return;
+    }
+    let _list = install_catalog(list(Some(A), 1111));
+    let computer = Computer::new("send-reserved").await;
+    let (broca, _lists) = start(&computer, "http://127.0.0.1:1/v1", withdrawn()).await;
+    let module = |id: &str| broca_protocol::BindPrincipal::Reserved {
+        module_id: id.into(),
+    };
+    let database = computer.root.join("addresses.db");
+    let addresses = Arc::new(broca_store::SqliteStore::open(&database).unwrap());
+    let sessions = broca_store::session_refs::StoredSessions::new(&computer.state());
+    broca_store::session_refs::migrate(&database, &sessions).unwrap();
+    let reservation = broca_store::session_address::ScopeReservation {
+        owner: module("owner"),
+        scope_ref: "head".into(),
+    };
+    let session = session();
+    addresses
+        .resolve_session_address(&session, Some(&session.project_root), Some(&reservation))
+        .unwrap();
+    broca.registry.set_session_address_inventory(addresses);
+
+    let checks = broca.trust.count_checks();
+    let scope = broca_protocol::SendScope::Unstamped;
+    let refusal = broca
+        .registry
+        .check_creating_send_list(&session, Some("first"), Some(&module("other")), &scope)
+        .await;
+    assert!(
+        matches!(refusal, Err(ServeError::ScopeRefused(_))),
+        "{refusal:?}"
+    );
+    assert_eq!(checks.load(Ordering::SeqCst), 0);
     broca.stop().await;
 }

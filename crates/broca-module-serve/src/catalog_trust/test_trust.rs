@@ -59,6 +59,11 @@ impl TestTrust {
         self.at_next_answers(1, CatalogTrustReader::note_withdrawal);
     }
 
+    /// The count of all checks answered from now on.
+    pub fn count_checks(&self) -> Arc<AtomicUsize> {
+        self.at_next_answers(0, |_| {})
+    }
+
     /// Each of the next `times` answers expires before the check that asked can use it. Returns
     /// the count of all answers given from now on.
     #[cfg(test)]

@@ -1,9 +1,9 @@
 //! Validate and fetch a send's plan before opening the session actor.
 
-use broca_module::executor::CreatingPlanSelection;
+use broca_module::executor::{CreatingPlanSelection, CreatingPlanSelectionError};
 use broca_module::serve::{PlanState, ServeError, ServeHandler};
 use broca_protocol::{BindPrincipal, SendScope};
-use cortexkit_role_llm_runner::head_selection::PlanModelProblem;
+use cortexkit_role_llm_runner::head_selection::{self, PlanModelProblem};
 use subc_protocol::ErrorBody;
 
 /// The outer error refuses the send before its plan's model is looked at: that model comes from the
@@ -18,13 +18,32 @@ pub(super) async fn creating_plan_selection<H: ServeHandler + ?Sized>(
     if let Some(plan) = params.get("plan").filter(|plan| !plan.is_null()) {
         if matches!(handler.plan_state(session).await, PlanState::NotAdmitted) {
             let send_id = params.get("send_id").and_then(serde_json::Value::as_str);
-            handler
+            let repeats = handler
                 .check_creating_send_list(session, send_id, principal, scope)
                 .await?;
+            if repeats {
+                return Ok(named_selection(plan));
+            }
             return Ok(handler.check_creating_plan_selection(plan).await);
         }
     }
     Ok(Ok(None))
+}
+
+/// The model a repeated send's plan names, without asking whether the model list serves it. The
+/// send is compared with the one it repeats, which was checked when it was accepted.
+fn named_selection(plan: &serde_json::Value) -> CreatingPlanSelection {
+    let mut plan = plan.clone();
+    if let Some(model) = plan
+        .get_mut("model")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        // Whether a tier exists depends on the model's route, which only the list knows.
+        model.remove("service_tier");
+    }
+    let role = broca_wire::broca_role_describe(env!("CARGO_PKG_VERSION")).role;
+    head_selection::check_plan(&plan, &role, |_| Some(String::new()))
+        .map_err(CreatingPlanSelectionError::Invalid)
 }
 
 pub(super) fn invalid_plan_selection(problem: PlanModelProblem) -> ErrorBody {

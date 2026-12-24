@@ -1035,6 +1035,15 @@ where
         error.provider_code = Some("held_resume_refused".into());
         return close_interrupted(writer, seams, &admission, Some((&error, resumed))).await;
     }
+    if resolution == Resolution::Paused(PauseReason::AuthRequired)
+        && !refrozen.is_empty()
+        && !cancelling_held
+    {
+        let run_id = &admission.run_id;
+        if let Some(finished) = call_ready::refused_refreeze_end(writer, seams, run_id).await? {
+            return Ok(finished);
+        }
+    }
     // The refreezes come first, durable with the resume, so nothing the resume does renders or
     // bills under the old config or account.
     let barrier = !refrozen.is_empty();
