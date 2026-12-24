@@ -931,9 +931,9 @@ async fn connect(
         let host = url.host_str().unwrap_or_default();
         let port = url.port_or_known_default().unwrap_or_default();
         // This looks the proxy up again, which gives the same answer unless the settings have just
-        // changed. The deadline is the one around the whole connect.
+        // changed. It needs no deadline of its own: `Session::connection` ends the whole connect
+        // after `CONNECT_TIMEOUT`.
         let stream = cortexkit_tls::proxy::ConnectOptions::new()
-            .deadline((connecting_at + CONNECT_TIMEOUT).into_std())
             .proxy_tls(crate::tls::crypto_provider())
             .connect(url.scheme(), host, port)
             .await

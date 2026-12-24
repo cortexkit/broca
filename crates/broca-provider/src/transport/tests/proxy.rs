@@ -111,12 +111,6 @@ pub(in crate::transport) fn set_proxy(port: u16) {
     }
 }
 
-/// A port where nobody listens.
-async fn nobody() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 /// The settings of a TLS server that is `provider.example` for a child process of
 /// [`run_child_that_trusts_the_provider`].
 pub(in crate::transport) fn tls_config() -> Arc<rustls::ServerConfig> {
@@ -301,7 +295,8 @@ fn assert_error(ended: &Ended, class: ErrorClass, code: &str, port: u16, rest: &
 
 async fn a_proxy_that_does_not_answer_is_an_outage() {
     let closes = TestProxy::start(0, |_| Answer::Close).await;
-    for port in [nobody().await, closes.port] {
+    let nobody = ClosedPort::new();
+    for port in [nobody.port(), closes.port] {
         set_proxy(port);
         let mut provider = retry_test_provider_at(PROVIDER.into());
         let ended = failing_step(&mut provider).await;
@@ -319,7 +314,7 @@ async fn a_proxy_that_does_not_answer_is_an_outage() {
     assert!(!closes.heads().is_empty());
 
     // Without a tunnel the only connection is the one to the proxy.
-    let port = nobody().await;
+    let port = nobody.port();
     set_proxy(port);
     let mut provider = retry_test_provider_at("http://provider.example".into());
     let ended = failing_step(&mut provider).await;
@@ -398,6 +393,57 @@ async fn a_refusal_of_the_proxy_ends_the_step_after_two_minutes_and_the_next_at_
     }
 }
 
+/// What refuses the connection changes while a step waits: the same proxy wants something else, or
+/// another proxy is set that says the same. That is a new cause, so its two minutes start afresh.
+async fn a_new_cause_within_a_step_starts_the_two_minutes_afresh() {
+    const BEFORE: usize = 3;
+    for (first, then, other_proxy, code, rest) in [
+        (
+            FORBIDDEN,
+            SIGN_IN,
+            false,
+            "proxy_wants_sign_in",
+            WANTS_SIGN_IN,
+        ),
+        (SIGN_IN, FORBIDDEN, false, "proxy_refused", REFUSES),
+        (FORBIDDEN, FORBIDDEN, true, "proxy_refused", REFUSES),
+        (SIGN_IN, SIGN_IN, true, "proxy_wants_sign_in", WANTS_SIGN_IN),
+    ] {
+        let other = TestProxy::start(0, move |_| then).await;
+        let next = other.port;
+        let asked = AtomicUsize::new(0);
+        let proxy = TestProxy::start(0, move |_| {
+            let asked = asked.fetch_add(1, Ordering::SeqCst) + 1;
+            if other_proxy && asked == BEFORE {
+                set_proxy(next);
+            }
+            if asked > BEFORE {
+                then
+            } else {
+                first
+            }
+        })
+        .await;
+        set_proxy(proxy.port);
+        let mut provider = retry_test_provider_at(PROVIDER.into());
+        let ended = failing_step(&mut provider).await;
+        let port = if other_proxy { other.port } else { proxy.port };
+        assert_error(&ended, ErrorClass::Permanent, code, port, rest);
+        if other_proxy {
+            assert_eq!(proxy.heads().len(), BEFORE);
+        }
+        // One wait follows each refusal, so these are the ones after the new cause.
+        let waits = provider.retry_clock.virtual_waits.as_ref().unwrap();
+        let waits = waits.lock().unwrap();
+        assert!(waits[..BEFORE].iter().sum::<Duration>() > Duration::ZERO);
+        assert_eq!(
+            waits[BEFORE..].iter().sum::<Duration>(),
+            TWO_MINUTES,
+            "{code}, another proxy: {other_proxy}: {waits:?}"
+        );
+    }
+}
+
 /// Reaches only the host that every installation knows, and keeps what it was asked.
 struct OnlyTheCommonHost(Arc<Mutex<Vec<String>>>);
 
@@ -412,7 +458,8 @@ impl Dial for OnlyTheCommonHost {
 /// A laptop at home that still has the company's proxy set: it has a network, so the step ends
 /// after thirty minutes, and the error names the proxy.
 async fn a_proxy_of_another_network_is_named_after_thirty_minutes() {
-    let port = nobody().await;
+    let nobody = ClosedPort::new();
+    let port = nobody.port();
     set_proxy(port);
     let mut provider = retry_test_provider_at(PROVIDER.into());
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -524,6 +571,7 @@ async fn proxy_child() {
         "refusals" => {
             a_refusal_of_the_proxy_ends_the_step_after_two_minutes_and_the_next_at_once().await
         }
+        "new_cause" => a_new_cause_within_a_step_starts_the_two_minutes_afresh().await,
         "another_network" => a_proxy_of_another_network_is_named_after_thirty_minutes().await,
         "unusable" => a_proxy_of_an_unknown_kind_is_an_error().await,
         "mistyped" => a_mistyped_address_leads_nowhere().await,
@@ -577,6 +625,11 @@ fn a_proxy_that_never_answers_is_named() {
 #[test]
 fn a_proxy_that_refuses_or_wants_a_sign_in_ends_the_step_for_good() {
     run("refusals");
+}
+
+#[test]
+fn another_proxy_or_refusal_starts_the_two_minutes_afresh() {
+    run("new_cause");
 }
 
 #[test]
