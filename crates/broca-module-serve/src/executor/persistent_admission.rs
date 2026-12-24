@@ -590,6 +590,14 @@ mod tests {
                 json!({"models": [{"slug": "gpt-6.3-astra", "model_messages": {}}]}),
                 "persistent_turn_budget",
             ),
+            (
+                json!({"models": [{"slug": "gpt-6.3-astra", "model_messages": {
+                "persistent_cost_budget": {
+                    "initial_budget": 100_000, "cost_per_second": 0.5,
+                    "cost_per_prefill_token": 0.1, "cost_per_decode_token": 0.2,
+                }}}]}),
+                "Model Runner can't keep a cost budget yet",
+            ),
             (json!({"models": []}), "does not list gpt-6.3-astra"),
         ] {
             let refused = mode_for(Some(Ok(models)), false).await.unwrap_err();

@@ -1617,7 +1617,9 @@ In the contract's order (`SendRequest::check_reasoning_mode`):
   `capability.persistent_reasoning: true` (absent and `false` alike, and a model reached through
   an endpoint override, which has no row); a route other than the OpenAI Responses family (API
   key) or the ChatGPT Responses family (sign-in); and, on a ChatGPT sign-in, a models-endpoint
-  answer without `persistent_turn_budget` for the model or not listing it.
+  answer without `persistent_turn_budget` for the model or not listing it. A
+  `persistent_cost_budget` in its place is read, and the message then names it, but no run is
+  admitted with one yet.
 - `invalid_params` with `detail.field: "reasoning_mode"`: the model and route take the mode
   but the send asks for no tools (`RunControl::send_disabled_tools`): it carries `tools: []`,
   or, on a planless session, leaves its tools out after a latest run that was itself sent
