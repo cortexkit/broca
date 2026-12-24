@@ -2259,7 +2259,7 @@ pub struct LiveLoopExecutor {
     /// One process-long HTTP client. Every per-run provider gets a cheap clone so sequential
     /// episodes retain the same DNS, TCP, TLS, and HTTP connection pool.
     provider_client: ProviderHttpClient,
-    /// Asked right before each HTTP request of a run. `None` sends without asking.
+    /// Asked right before each request to a provider. `None` sends without asking.
     catalog_trust: Option<Arc<CatalogTrustReader>>,
     /// The same clock the retention sweep uses for time-dependent decisions.
     clock: broca_core::clock::Clock,
@@ -2378,13 +2378,13 @@ impl LiveLoopExecutor {
         self
     }
 
-    /// Stop every HTTP request of a run whose model list `reader` no longer permits.
+    /// Stop every request to a provider whose model list `reader` no longer permits.
     pub fn with_catalog_trust(mut self, reader: Arc<CatalogTrustReader>) -> Self {
         self.catalog_trust = Some(reader);
         self
     }
 
-    /// The HTTP client for the requests of a run whose settings are frozen under `list`.
+    /// The client for the requests of a run whose settings come from `list`.
     fn run_client(&self, list: FrozenListId) -> ProviderHttpClient {
         let client = self.provider_client.clone();
         match &self.catalog_trust {
@@ -3134,7 +3134,6 @@ impl LiveLoopExecutor {
         // A refused resume keeps its frozen config and cannot build an authenticated provider.
         let inert =
             || unverifiable_recorded_resolution(&model_id, resolution.method, family_override);
-        let frozen_list = FrozenListId::default();
         let started = timing.start();
         let resolved = if still_waiting_admission && !fresh_episode {
             Ok(inert())
@@ -3189,7 +3188,9 @@ impl LiveLoopExecutor {
                 max_output,
                 &resolution,
                 &resolve_options,
-                self.run_client(frozen_list.clone()),
+                |list| self.run_client(list),
+                (prior_run.as_ref().filter(|_| !fresh_episode))
+                    .map(|prior| prior.config.trust_id.as_deref()),
                 render,
                 (pause_only, job.send_disabled_tools),
                 tier.as_ref(),
@@ -3202,15 +3203,9 @@ impl LiveLoopExecutor {
             Err(e) => {
                 // Pre-loop resolution failure → fire the admission ack with the error and
                 // return WITHOUT touching the log (no RunStarted, no ghost run).
-                return Err(e.into());
+                return Err(e);
             }
         };
-        // A resumed run's settings still come from the list its start froze them from, whatever
-        // list is installed now.
-        frozen_list.fill(match prior_run.as_ref().filter(|_| !fresh_episode) {
-            Some(prior) => prior.config.trust_id.as_deref(),
-            None => resolved.trust_id.as_deref(),
-        });
 
         if let Some(revision) = resolution.record_version {
             resolved.provider.set_credential_revision(revision);

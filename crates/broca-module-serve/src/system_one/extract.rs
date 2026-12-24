@@ -102,6 +102,7 @@ impl SystemOne {
         service.export = self.export.clone();
         service.fact_flush = self.fact_flush.clone();
         service.tool_billing = self.tool_billing.clone();
+        service.catalog_trust = self.catalog_trust.clone();
         service.image_resolver = self.image_resolver.clone();
         Extractor {
             service: Arc::new(service),
@@ -121,7 +122,8 @@ impl SystemOne {
         self.extractor.is_some()
     }
 
-    pub(crate) async fn answer_extractor(
+    /// Answer one request on an extractor route, as [`Self::answer`] does on a classifier route.
+    pub async fn answer_extractor(
         &self,
         body: &[u8],
         principal: Option<&BindPrincipal>,
@@ -405,6 +407,7 @@ impl Extractor {
             let frozen = serde_json::to_string(&admission_rate).expect("the input rate encodes");
             let now_ms = (service.clock)();
             let admitted_at = tool.as_ref().and_then(|tool| tool.admitted_at);
+            let trust_id = trust_id.clone();
             blocking(move || {
                 let claim = BatchClaim {
                     role: &role,
@@ -426,7 +429,7 @@ impl Extractor {
             })
             .await?
         };
-        let (fresh, rate, ceiling, spent, outcomes) = match claimed {
+        let (fresh, rate, trust_id, ceiling, spent, outcomes) = match claimed {
             Claimed::Expired | Claimed::InProgress => return Err(in_progress()),
             Claimed::ScopeMismatch => return Err(scope_mismatch()),
             Claimed::Reuse { recorded_identity } => {
@@ -448,7 +451,7 @@ impl Extractor {
                         "batch expired during replay; re-send the batch",
                     ));
                 }
-                (true, admission_rate, sent_ceiling, 0, Vec::new())
+                (true, admission_rate, trust_id, sent_ceiling, 0, Vec::new())
             }
             Claimed::Resumed(record) => {
                 hold.stored = true;
@@ -469,6 +472,7 @@ impl Extractor {
                 (
                     false,
                     rate,
+                    record.trust_id,
                     record.ceiling_nanos,
                     record.spent_nanos,
                     record.outcomes,
@@ -480,6 +484,7 @@ impl Extractor {
             request,
             fresh,
             rate,
+            trust_id,
             ceiling,
             spent,
             tool: tool.is_some(),
@@ -617,6 +622,14 @@ impl Extractor {
         Ok(())
     }
 
+    /// `clairic`, checking before each request the model list that priced `batch`.
+    fn checked(&self, clairic: Arc<WorkersAi>, batch: &Dispatch<'_>) -> Arc<WorkersAi> {
+        match self.service.send_check(batch.trust_id.as_deref()) {
+            Some(check) => Arc::new(clairic.checked_by(check)),
+            None => clairic,
+        }
+    }
+
     async fn dispatch(
         &self,
         batch: &mut Dispatch<'_>,
@@ -697,7 +710,7 @@ impl Extractor {
             let provider = match &sender {
                 Some(provider) => provider.clone(),
                 None if batch.tool => match self.tool_clairic() {
-                    Ok(provider) => sender.insert(provider).clone(),
+                    Ok(provider) => sender.insert(self.checked(provider, batch)).clone(),
                     Err(refusal) => {
                         if first_call && batch.fresh {
                             self.discard_fresh(hold).await?;
@@ -705,7 +718,9 @@ impl Extractor {
                         return Err(refusal);
                     }
                 },
-                None => sender.insert(self.clairic.clone()).clone(),
+                None => sender
+                    .insert(self.checked(self.clairic.clone(), batch))
+                    .clone(),
             };
             batch.spend = Spend::Unknown;
             let answer = clairic::call(&self.service, &provider, CLAIRIC, &body).await;
@@ -888,6 +903,8 @@ struct Dispatch<'a> {
     request: &'a ExtractRequest,
     fresh: bool,
     rate: Option<i64>,
+    /// The trust id of the model list `rate` came from.
+    trust_id: Option<String>,
     ceiling: Option<u64>,
     spent: u64,
     tool: bool,

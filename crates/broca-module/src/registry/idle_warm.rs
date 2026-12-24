@@ -9,6 +9,9 @@ pub(crate) const HARNESS_FROZEN: &str = "session_moving";
 /// Why a chat that a move to another computer or an archive takes isn't warmed.
 pub(crate) const RELEASED_OR_MOVING: &str = "released_or_moving";
 
+/// The chat's warm was held back because its model list may not be used now.
+pub(crate) const WARM_WITHHELD: &str = "warm_withheld";
+
 pub(super) struct Scheduled {
     id: u64,
     due_ms: u64,
@@ -46,8 +49,9 @@ impl RegistryHandle {
         drop(stops);
         if let Some(scheduled) = scheduled {
             scheduled.cancel.cancel();
-            // A real run taking over is the ordinary end of idle warming, once per turn.
-            if reason == "real_run" {
+            // A real run taking over is the ordinary end of idle warming, once per turn. A warm
+            // that was held back is skipped without a report.
+            if ["real_run", WARM_WITHHELD].contains(&reason) {
                 tracing::debug!(target: "cache_warm", session = %broca_core::session_addr(key),
                     reason, next_due_ms = scheduled.due_ms, "idle cache warming stopped");
             } else {

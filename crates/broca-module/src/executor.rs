@@ -496,6 +496,7 @@ fn warm_failure(failure: broca_core::WarmFailure) -> WarmError {
             WarmError::AccountChanged { frozen, served }
         }
         broca_core::WarmFailure::Provider(error) => WarmError::Provider(error),
+        broca_core::WarmFailure::Withheld(error) => WarmError::Withheld(error),
     }
 }
 
@@ -639,6 +640,8 @@ pub enum WarmError {
     },
     /// The warm was sent and the provider refused it.
     Provider(Box<broca_protocol::error::ProviderError>),
+    /// The check before the send held the warm back, because its model list may not be used now.
+    Withheld(Box<broca_protocol::error::ProviderError>),
     /// A dependency, such as the credential source, failed before anything was sent.
     Unavailable(String),
 }

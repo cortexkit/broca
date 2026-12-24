@@ -459,6 +459,9 @@ pub(super) fn map_reply(
             errors::PROVIDER_ERROR,
             format!("credential read unavailable: {message}"),
         )),
+        ProviderReply::Withheld(message) => {
+            Err(ItemError::for_code(errors::PROVIDER_ERROR, message))
+        }
         // Only a model tool's gated credential answers this, and the tool turns it into a
         // refusal before anything is stored.
         ProviderReply::Unbillable(message) => Err(unbillable_error(&message)),
@@ -523,6 +526,7 @@ pub(super) fn reply_spend(reply: &ProviderReply) -> ItemSpend {
         ProviderReply::Credential(_)
         | ProviderReply::CredentialUnavailable(_)
         | ProviderReply::Unbillable(_)
+        | ProviderReply::Withheld(_)
         | ProviderReply::Unconnected(_) => return ItemSpend::Nothing,
         ProviderReply::Answered(_)
         | ProviderReply::AttributedAnswer { .. }
@@ -602,7 +606,7 @@ async fn call_provider(
             ProviderReply::Credential(_) => Some("auth_failed".into()),
             ProviderReply::CredentialUnavailable(_) => Some("credential_unavailable".into()),
             // Nothing reached the provider, so its health shows no error.
-            ProviderReply::Unbillable(_) => None,
+            ProviderReply::Unbillable(_) | ProviderReply::Withheld(_) => None,
         };
         if let Some(code) = code {
             service
@@ -1042,7 +1046,7 @@ async fn serve_claimed(
         })
         .await?
     };
-    let (fresh, frozen, ceiling, mut spent, stored) = match claimed {
+    let (fresh, frozen, trust_id, ceiling, mut spent, stored) = match claimed {
         Claimed::Expired => return Err(super::routed::unavailable_refusal(
             "batch content has expired; routing cleanup must finish before this id can be reused",
         )),
@@ -1066,12 +1070,20 @@ async fn serve_claimed(
                 super::BATCH_IN_PROGRESS_RETRY_AFTER_MS,
             ))
         }
-        Claimed::Fresh => (true, live_frozen, sent_ceiling, 0u64, Vec::new()),
+        Claimed::Fresh => (
+            true,
+            live_frozen,
+            listed.trust_id.clone(),
+            sent_ceiling,
+            0u64,
+            Vec::new(),
+        ),
         Claimed::Resumed(record) => {
             hold.stored = true;
             (
                 false,
                 serde_json::from_str(&record.frozen_row).unwrap_or_default(),
+                record.trust_id,
                 record.ceiling_nanos,
                 record.spent_nanos,
                 record.outcomes,
@@ -1129,16 +1141,9 @@ async fn serve_claimed(
     // A model tool sends only with a sign-in billed per token. The check runs once the batch
     // is held and only when an item still needs a provider call, so a stored outcome is never
     // refused for a sign-in it no longer needs; the gated credential checks each attempt again.
-    let gated;
-    let pin = if is_tool && slots.iter().any(Option::is_none) {
+    let provider = if is_tool && slots.iter().any(Option::is_none) {
         match service.tool_provider(&pin.provider) {
-            Ok(provider) => {
-                gated = ModelPin {
-                    provider,
-                    ..pin.clone()
-                };
-                &gated
-            }
+            Ok(provider) => provider,
             Err(reason) => {
                 if fresh {
                     discard_fresh(service, &request.batch_id).await;
@@ -1148,7 +1153,12 @@ async fn serve_claimed(
             }
         }
     } else {
-        pin
+        pin.provider.clone()
+    };
+    // The prices this batch keeps came from the list with this id, so its requests are judged by it.
+    let pin = &ModelPin {
+        provider: service.checked_provider(provider, trust_id.as_deref())?,
+        ..pin.clone()
     };
     let mut first_provider_call = true;
     // Outcomes found before the call's first provider call wait for it: if that call is

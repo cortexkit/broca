@@ -359,8 +359,8 @@ impl ProviderHttpClient {
     }
 
     /// A client that sends `api.anthropic.com` to a local test server, with its own gzip latch.
-    #[cfg(test)]
-    fn resolving_anthropic_api_to(address: std::net::SocketAddr, gzip_enabled: bool) -> Self {
+    #[cfg(any(test, feature = "test-harness"))]
+    pub fn resolving_anthropic_api_to(address: std::net::SocketAddr, gzip_enabled: bool) -> Self {
         Self::build(
             move || provider_client_builder().resolve(request_gzip::ANTHROPIC_API_HOST, address),
             request_gzip::RequestGzipPolicy::isolated(gzip_enabled),
@@ -1603,9 +1603,9 @@ impl<F: WireFamily + 'static> Provider for LiveProvider<F> {
     }
 
     async fn read_chatgpt_models(&self, cred: &str) -> Option<Result<Value, ModelsReadFailure>> {
-        let (served, client) = (self.current_auth(), self.client.for_host(false));
-        persistent_reasoning::read_for_run(&self.frozen, &served.auth, &served.hosts, client, cred)
-            .await
+        let served = self.current_auth();
+        let (auth, hosts) = (&served.auth, &served.hosts);
+        persistent_reasoning::read_for_run(&self.frozen, auth, hosts, &self.client, cred).await
     }
 
     /// One attempt with the credential this provider currently holds, after checking, as a step

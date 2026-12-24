@@ -353,6 +353,11 @@ pub enum RunError {
     /// durable was written, so callers may retry the same send through their standard
     /// transient-error policy.
     Transient(String),
+    /// The check before a request that this admission had to make held that request back, because
+    /// the model list the admission reads may not be used. Holds the check's error with its code
+    /// and cause. Callers get the plain transient refusal for now: whoever makes sends and queued
+    /// turns say that their model list was withdrawn must report this error the same way.
+    RequestWithheld(Box<ProviderError>),
     /// The daemon refused to forward a scoped vault credential request, then did the same on
     /// the one retry after reopening the vault route. Callers receive a transient refusal.
     VaultReloadRefused(String),
@@ -513,6 +518,7 @@ impl RunError {
             | Self::Panicked
             | Self::Transient(_)
             | Self::VaultReloadRefused(_)
+            | Self::RequestWithheld(_)
             | Self::RoutingUnavailable(_) => ErrorClass::Transient,
             Self::AccountSelectionRefused(refusal) => refusal.class,
             Self::ReasoningModeRefused(refusal) => refusal.class(),
@@ -540,6 +546,9 @@ impl std::fmt::Display for RunError {
             RunError::Upload(error) => write!(f, "{error}"),
             RunError::Transient(s) | RunError::VaultReloadRefused(s) => {
                 write!(f, "run admission temporarily unavailable: {s}")
+            }
+            RunError::RequestWithheld(error) => {
+                write!(f, "run admission temporarily unavailable: {}", error.message)
             }
             RunError::SendIdReuse { differing } => write!(
                 f,

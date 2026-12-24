@@ -263,7 +263,7 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
             code: "media_unsupported",
             message,
         },
-        RunError::Transient(_) | RunError::VaultReloadRefused(_) => {
+        RunError::Transient(_) | RunError::VaultReloadRefused(_) | RunError::RequestWithheld(_) => {
             ServeError::Transient(super::RUN_ADMISSION_RETRY.into())
         }
         RunError::CredentialsUnavailable => ServeError::CredentialsUnavailable,

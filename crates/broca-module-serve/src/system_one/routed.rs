@@ -2446,6 +2446,7 @@ async fn dispatch(
             .provider
             .with_credential(source)
             .ok_or_else(|| internal_refusal("the adapter cannot bind a routed credential"))?;
+        pin.provider = service.checked_provider(pin.provider, choice.trust_id.as_deref())?;
         journal.pending_admission = None;
         let run_index = journal.runs.len();
         journal.runs.push(Run {
@@ -2972,6 +2973,15 @@ async fn provider_call(
                 }
             }
         };
+        if let super::ProviderReply::Withheld(_) = &reply {
+            // Held back before it was sent, so there is no attempt to observe. An earlier attempt
+            // of this item was sent and stays counted.
+            if attempt == 1 {
+                let run = &mut journal.runs[run_index];
+                run.dispatched = run.dispatched.saturating_sub(1);
+            }
+            return Ok(classify::paid_answer(reply, pin).map_err(unsent));
+        }
         // The observation and its reset deadline must use the same refusal receipt time.
         let received_at_ms = (service.clock)();
         if let super::ProviderReply::Unbillable(reason) = &reply {

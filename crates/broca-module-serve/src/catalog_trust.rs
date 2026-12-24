@@ -21,9 +21,10 @@ use crate::state_root::data_home_with;
 /// Whether the served program stops requests, runs and sends whose model list isn't trusted. This
 /// one switch covers every such check, so that no build enforces only part of them: a person
 /// must never be refused before the waiting, the retries and the error texts for it are there.
-/// Before it is turned on, sends, queued turns, forks, System One, ChatGPT model reads and
-/// Responses sockets need their checks too, and the test rigs that start the real daemon need a
-/// verified trust record, because without one every model call is refused.
+/// Every request to a provider asks its check already. Before this is turned on, sends and queued
+/// turns need their check too, a fork must refuse a question whose list was replaced, System One
+/// must read its prices again from the new list, and the test rigs that start the real daemon need
+/// a verified trust record, because without one every model call is refused.
 pub const ENFORCED: bool = false;
 
 const STATUS_TOOL: &str = "catalog.status";

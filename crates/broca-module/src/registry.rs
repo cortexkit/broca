@@ -474,7 +474,7 @@ mod adopt;
 pub mod exporting;
 mod harness_move;
 mod idle_warm;
-pub(crate) use idle_warm::{HARNESS_FROZEN, RELEASED_OR_MOVING};
+pub(crate) use idle_warm::{HARNESS_FROZEN, RELEASED_OR_MOVING, WARM_WITHHELD};
 pub mod leaving;
 pub(crate) mod media_head;
 mod moving_in;

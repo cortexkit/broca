@@ -312,6 +312,8 @@ pub(crate) fn warm_error_outcome(
             error: (*error).into(),
         },
         WarmError::Unavailable(message) => return WarmOutcome::Transient(message),
+        // Not `warm_failed`, which says that the warm was sent and the provider refused it.
+        WarmError::Withheld(error) => return WarmOutcome::Transient(error.message),
     };
     WarmOutcome::Refused(broca_wire::WarmRefusal::new(detail))
 }
@@ -334,7 +336,9 @@ pub(crate) fn admission_refusal_outcome(
             tracing::warn!(?session, run_id = %run_id.0, ?error, "refused a send with an upload");
             SendOutcome::Upload(error)
         }
-        error @ (RunError::Transient(_) | RunError::VaultReloadRefused(_)) => {
+        error @ (RunError::Transient(_)
+        | RunError::VaultReloadRefused(_)
+        | RunError::RequestWithheld(_)) => {
             tracing::warn!(?session, run_id = %run_id.0, ?error, "run admission dependency unavailable");
             SendOutcome::Transient(crate::serve::RUN_ADMISSION_RETRY.into())
         }

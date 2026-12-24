@@ -9,6 +9,8 @@ use broca_records::record::{AttemptEnvelope, AttemptId, AttemptSent, BillingAtte
 use fusiform_protocol::{CatalogTrust, CatalogTrustFormat, CatalogTrustState};
 use std::io::Write as _;
 
+mod sites;
+
 fn record(state: CatalogTrustState, id: &str, since_ms: i64) -> CatalogTrust {
     CatalogTrust {
         format: CatalogTrustFormat::V1,
@@ -387,7 +389,7 @@ async fn a_warm_is_not_sent_once_its_list_is_withdrawn() {
             turn(&trust, Some(withdrawn()));
         }
         let result = warm().await;
-        let Err(broca_module::WarmError::Provider(error)) = result else {
+        let Err(broca_module::WarmError::Withheld(error)) = result else {
             panic!("the warm is held back: {result:?}");
         };
         assert_eq!(error.provider_code.as_deref(), Some("catalog_withdrawn"));

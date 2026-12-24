@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use broca_core::provider::BeforeAttempt;
+use broca_provider::{build_provider_http_client, ProviderHttpClient};
 
 use super::{ClassifierProvider, ProviderReply};
 
@@ -22,8 +24,9 @@ pub const DEFAULT_BASE_URL: &str = "https://api.typesafe.ai/v1";
 pub const CREDENTIAL_ID: &str = "apikey:typesafe";
 
 /// The TypeSafe client.
+#[derive(Clone)]
 pub struct TypeSafe {
-    http: reqwest::Client,
+    http: ProviderHttpClient,
     endpoint: url::Url,
     credential: Arc<dyn CredentialSource>,
     attempt_timeout: Duration,
@@ -43,9 +46,7 @@ impl TypeSafe {
             return Err(format!("TypeSafe base URL {base:?} names no host"));
         }
         Ok(Self {
-            http: broca_provider::transport::build_provider_http_client()
-                .without_response_decoding()
-                .clone(),
+            http: build_provider_http_client(),
             endpoint,
             credential,
             attempt_timeout,
@@ -77,10 +78,17 @@ impl ClassifierProvider for TypeSafe {
         credential: Arc<dyn CredentialSource>,
     ) -> Option<Arc<dyn ClassifierProvider>> {
         Some(Arc::new(Self {
-            http: self.http.clone(),
-            endpoint: self.endpoint.clone(),
             credential,
-            attempt_timeout: self.attempt_timeout,
+            ..self.clone()
+        }))
+    }
+    fn with_send_check(
+        &self,
+        check: Arc<dyn BeforeAttempt>,
+    ) -> Option<Arc<dyn ClassifierProvider>> {
+        Some(Arc::new(Self {
+            http: self.http.clone().with_send_check(check),
+            ..self.clone()
         }))
     }
     fn egress_host(&self) -> String {
@@ -102,6 +110,7 @@ impl ClassifierProvider for TypeSafe {
         };
         let mut request = self
             .http
+            .without_response_decoding()
             .post(self.endpoint.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
@@ -110,6 +119,11 @@ impl ClassifierProvider for TypeSafe {
                 return ProviderReply::Credential(refused);
             }
             request = request.bearer_auth(&secret.token);
+        }
+        // The credential read above may have waited, so nothing is awaited between a yes here and
+        // the send.
+        if let Err(error) = self.http.ask_send_check().await {
+            return ProviderReply::Withheld(error.message);
         }
         let attempt = async {
             let response = request.send().await?;

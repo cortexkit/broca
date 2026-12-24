@@ -3013,6 +3013,9 @@ mod tool;
 #[path = "routed/trust_id.rs"]
 mod trust_id;
 
+#[path = "routed/withheld.rs"]
+mod withheld;
+
 async fn call(rig: &RoutedRig, params: &str) -> Result<Box<serde_json::value::RawValue>, Value> {
     rig.service
         .clone()

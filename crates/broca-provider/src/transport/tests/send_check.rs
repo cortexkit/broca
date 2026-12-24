@@ -60,6 +60,8 @@ type Entry = (AttemptId, PhysicalSend, Option<AttemptEnvelope>);
 pub(in crate::transport) struct Journal {
     order: Order,
     entries: Mutex<Vec<Entry>>,
+    /// How each step's attempt had ended when its reservation was closed.
+    ended: Mutex<Vec<AttemptOutcome>>,
 }
 
 impl Journal {
@@ -67,6 +69,7 @@ impl Journal {
         Arc::new(Self {
             order: order.clone(),
             entries: Default::default(),
+            ended: Default::default(),
         })
     }
 
@@ -114,6 +117,7 @@ impl AttemptHook for Journal {
         response: Option<AttemptEnvelope>,
     ) -> Result<(), ProviderError> {
         let response = response.unwrap();
+        self.ended.lock().unwrap().push(attempt.outcome.clone());
         self.close(
             id,
             AttemptEnvelope {
@@ -145,6 +149,26 @@ impl AttemptHook for Journal {
         self.close(id, envelope);
         Ok(())
     }
+}
+
+/// The journal is told that a request held back after its reservation was cancelled, never that
+/// the provider answered it with an error.
+#[tokio::test]
+async fn a_no_after_the_reservation_tells_the_journal_the_attempt_was_cancelled() {
+    let server = ScriptedServer::start(vec![]).await;
+    let mut provider = retry_test_provider(&server, 0);
+    let check = YesFor::new(1, &server.order);
+    provider.client = provider.client.clone().with_send_check(check);
+    let journal = Journal::new(&server.order);
+    let events = step(
+        &provider,
+        CallOptions::new(vec![]),
+        Some(journal.clone()),
+        CancellationToken::new(),
+    )
+    .await;
+    assert_blocked(&events, 0);
+    assert_eq!(*journal.ended.lock().unwrap(), [AttemptOutcome::Cancelled]);
 }
 
 /// Closed as never sent: nothing a reader could take for a request that may have been billed.
@@ -641,7 +665,7 @@ async fn warm(
 }
 
 fn assert_warm_blocked(result: Result<WarmSent, WarmFailure>) {
-    let Err(WarmFailure::Provider(error)) = result else {
+    let Err(WarmFailure::Withheld(error)) = result else {
         panic!("the warm was held back: {result:?}");
     };
     assert_eq!(*error, withdrawn());
