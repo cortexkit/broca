@@ -175,6 +175,13 @@ impl broca_core::network::NetworkCheck for Network {
 }
 
 impl ProviderHttpClient {
+    /// Shares what `other` learned about each host's certificate and about the network.
+    pub(super) fn knowing_what(mut self, other: &Self) -> Self {
+        self.certificates = Arc::clone(&other.certificates);
+        self.network = Arc::clone(&other.network);
+        self
+    }
+
     /// Whether this computer has a network, as this client's requests ask it.
     pub fn network_check(&self) -> Arc<dyn broca_core::network::NetworkCheck> {
         Arc::clone(&self.network) as Arc<dyn broca_core::network::NetworkCheck>

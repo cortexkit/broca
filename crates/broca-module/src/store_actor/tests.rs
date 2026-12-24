@@ -1953,7 +1953,7 @@ async fn a_refused_queued_send_ends_and_the_next_one_runs() {
 }
 
 #[tokio::test]
-async fn vault_reload_refusal_matches_transient_for_queued_sends() {
+async fn refusals_answered_as_transient_match_it_for_queued_sends() {
     async fn refused(error: RunError) -> (serde_json::Value, serde_json::Value) {
         let reached = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -2013,7 +2013,10 @@ async fn vault_reload_refusal_matches_transient_for_queued_sends() {
     // from the mapping both share.
     let (transient, _) =
         crate::serve::admission_refusal::queued_admission_error(RunError::Transient(text.into()));
-    let (failure, status) = refused(RunError::VaultReloadRefused(text.into())).await;
+    let lasting = refused(RunError::WaitingCantHelp(text.into())).await;
+    let reload = refused(RunError::VaultReloadRefused(text.into())).await;
+    assert_eq!(reload, lasting);
+    let (failure, status) = reload;
     assert_eq!(failure["error"], serde_json::to_value(transient).unwrap());
     assert_eq!(
         failure,
@@ -2033,7 +2036,7 @@ async fn vault_reload_refusal_matches_transient_for_queued_sends() {
 }
 
 #[tokio::test]
-async fn vault_reload_refusal_matches_transient_for_direct_sends() {
+async fn refusals_answered_as_transient_match_it_for_direct_sends() {
     async fn refused(error: RunError) -> SendOutcome {
         let mut executor = executor(vec![], None);
         executor.admission_error = Some(error);
@@ -2049,6 +2052,8 @@ async fn vault_reload_refusal_matches_transient_for_direct_sends() {
     let transient = refused(RunError::Transient(text.into())).await;
     let reload = refused(RunError::VaultReloadRefused(text.into())).await;
     assert_eq!(reload, transient);
+    let lasting = refused(RunError::WaitingCantHelp(text.into())).await;
+    assert_eq!(lasting, transient);
     assert_eq!(
         reload,
         SendOutcome::Transient(crate::serve::RUN_ADMISSION_RETRY.into())

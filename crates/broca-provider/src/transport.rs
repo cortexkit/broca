@@ -340,10 +340,9 @@ impl ProviderHttpClient {
 
     /// The one-attempt HTTP/1.1 pool-escape client, with this client's request-gzip policy.
     fn http1_escape(&self) -> Self {
-        let mut escaped = Self::build(|| provider_client_builder().http1_only(), self.request_gzip);
-        escaped.certificates = Arc::clone(&self.certificates);
-        escaped.network = Arc::clone(&self.network);
-        escaped.with_test_hooks_from(self)
+        Self::build(|| provider_client_builder().http1_only(), self.request_gzip)
+            .knowing_what(self)
+            .with_test_hooks_from(self)
     }
 
     /// Tests only: carry the test-only send hooks across the escape-client rebuild, so the

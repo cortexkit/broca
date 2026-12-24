@@ -331,7 +331,9 @@ pub(crate) fn admission_refusal_outcome(
             tracing::warn!(?session, run_id = %run_id.0, ?error, "refused a send with an upload");
             SendOutcome::Upload(error)
         }
-        error @ (RunError::Transient(_) | RunError::VaultReloadRefused(_)) => {
+        error @ (RunError::Transient(_)
+        | RunError::VaultReloadRefused(_)
+        | RunError::WaitingCantHelp(_)) => {
             tracing::warn!(?session, run_id = %run_id.0, ?error, "run admission dependency unavailable");
             SendOutcome::Transient(crate::serve::RUN_ADMISSION_RETRY.into())
         }

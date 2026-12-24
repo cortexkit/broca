@@ -526,7 +526,8 @@ async fn the_unreachable_warning_names_why_the_previous_account_was_not_reused()
 
 /// The scoped routing route could not open because the run's scope ended: routing was never
 /// asked, so the session's previous account (one the fixture would otherwise reuse) is not
-/// used, and the send is refused as transient, naming the ended scope.
+/// used, and the send is refused as transient, naming the ended scope. A queued send doesn't wait
+/// for it to pass.
 #[tokio::test]
 async fn a_routing_route_refused_for_an_ended_scope_does_not_reuse_the_previous_account() {
     let routing = Arc::new(FakeRouting {
@@ -571,7 +572,7 @@ async fn a_routing_route_refused_for_an_ended_scope_does_not_reuse_the_previous_
     let error = broca_core::RunError::from(refusal);
     assert_eq!(error.admission_error_class(), ErrorClass::Transient);
     assert!(
-        matches!(&error, broca_core::RunError::Transient(reason) if reason.contains("scope_ended")),
+        matches!(&error, broca_core::RunError::WaitingCantHelp(reason) if reason.contains("scope_ended")),
         "{error:?}"
     );
 }
