@@ -211,6 +211,10 @@ Routing is resolved from each model row's `wire.npm`, `wire.api` and optional
 such as `openai.responses`. An unstated endpoint, or an unsupported
 package, shape or family token, refuses a new send with the model and the
 missing fact named. Native defaults are now published as curated facts, not local endpoint pins.
+A row whose `model.type` is exactly `realtime` is a model for live calls. A chat with it is refused
+before anything is written or sent (`open_failed`, class `permanent`), whatever `wire.family` says,
+like a chat with a model whose stated `model.kind` isn't `chat`. Such a row never decides how its
+provider's other models are routed.
 Code Assist and Meta subscription credentials permanently select their own required
 client protocol and endpoint. Go rows that Pi does not route have no published
 `wire.api`; they refuse because that fact is missing, with the model and missing fact
@@ -298,7 +302,8 @@ overridden.
 
 Broca's HELLO `routing/v1` slot declares one harness, `broca`, with `output_cap`.
 `role.describe {"serves": true}` returns its current provider and model lists, including ChatGPT
-logins (`openai`). OpenAI and Anthropic API keys use the vault's `openai-platform` and
+logins (`openai`). Models that take no chat, such as models for live calls, are left out. OpenAI
+and Anthropic API keys use the vault's `openai-platform` and
 `anthropic-platform` account provider ids. OpenCode Zen routes are not placed on broca.
 
 Broca reads the loaded catalog and its own vault listing for this answer. If it cannot give a
