@@ -1069,6 +1069,10 @@ tools, messages, `cache_control` markers and their TTLs, adaptive thinking, effo
 byte-identical. The caller schedules and caps warms; broca performs each one exactly and reports
 what it cost.
 
+- **Who.** The session's owner. In a session that a local program started, that is this program
+  alone; a module is refused `scope_owner_mismatch`, though it may cancel a run there. The
+  `session.upload_*` operations follow the same rule, and also admit the modules listed under `senders`
+  in the plan the session was started with.
 - **Base.** While a run is generating, the exact bytes its in-flight attempt sent (their digest
   is the `request_body_sha256` that attempt's `model_attempt_finished` records). Otherwise the
   session's last request, rebuilt from its records and rendered from the frozen config; it is sent

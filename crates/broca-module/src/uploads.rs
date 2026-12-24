@@ -22,7 +22,8 @@ pub(crate) async fn upload(
             &session.session,
         )));
     }
-    let owner = broca_core::scope_admission::decide_owner_access(&ownership, principal, scope);
+    let owner =
+        broca_core::scope_admission::decide_strict_owner_access(&ownership, principal, scope);
     let named = principal.is_some_and(|principal| {
         let BindPrincipal::Reserved { module_id } = principal else {
             return false;
