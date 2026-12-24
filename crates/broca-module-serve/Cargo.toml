@@ -110,6 +110,9 @@ signal-hook = "0.4"
 # Doctor opens permission-fix targets with O_NOFOLLOW. Tests also use libc to fstat descriptor 3:
 # going through /dev/fd reports a different inode than fstat on the descriptor itself on macOS.
 libc = "0.2"
+# Doctor asks whether this user may write to the data folder, without unsafe calls. Already in the
+# lockfile.
+rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
 
 [dev-dependencies]
 ck-session-import = { path = "../ck-session-import" }
