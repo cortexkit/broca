@@ -2452,6 +2452,11 @@ session usually checks authorization from verified owner, plan and send receipt 
 loading a stored view. When those facts cannot be established, the ordinary stored read path
 can still refuse the request. A refused caller never opens an actor or builds a page.
 
+`session.media_read`, `session.output_refs` and `session.output_ref_read` open what the transcript
+refers to, so they admit exactly the callers that `session.read` admits. The two output reference
+operations also admit a route opened under the session's own scope, which is how a tool reads
+another tool's output that it was given a reference to.
+
 A durably accepted refresh changes reader admission immediately, even during a run or when
 tools and system text must wait for a later prefix or history rebuild. Reader-only changes
 alter neither tools nor system text. Each open subscription rechecks its own caller and ends

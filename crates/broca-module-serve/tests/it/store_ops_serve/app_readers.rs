@@ -175,11 +175,16 @@ fn frozen(plan: &Value) -> SendPlan {
 }
 
 async fn seed(rig: &Rig, plan: &Value, run: &str) {
+    let scope = broca_protocol::SendScope::DaemonWithoutScopes;
+    seed_scoped(rig, plan, run, scope).await;
+}
+
+async fn seed_scoped(rig: &Rig, plan: &Value, run: &str, scope: broca_protocol::SendScope) {
     let mut req = request("synthetic prompt");
     req.principal = Some(broca_protocol::BindPrincipal::Reserved {
         module_id: "prefrontal-core".into(),
     });
-    req.scope = broca_protocol::SendScope::DaemonWithoutScopes;
+    req.scope = scope;
     let outcome = rig
         .registry
         .route_submission_with_order(
@@ -349,6 +354,101 @@ async fn app_readers_serve_matrix_live_and_stored() {
         );
         sample("session-read-owner.json", &owner.body);
         sample("session-read-listed.json", &listed.body);
+    }
+}
+
+/// Whoever may not read a chat may not open its attachments or the tool outputs its replies quote
+/// either, however exactly it knows their names. A module the owner lets work under the chat's
+/// scope opens a quoted output without being a reader, and still no attachment.
+#[tokio::test]
+async fn a_caller_the_reader_list_leaves_out_opens_no_attachment_and_no_quoted_output() {
+    use subc_protocol::scope::{ScopeKind, ScopeStamp};
+    let mut rig = Rig::start("app-readers-content", vec![text_step("a", "answer")]).await;
+    let image = bytes_of(PNG);
+    rig.import_with_image(&image).await;
+    let owner = broca_protocol::BindPrincipal::Reserved {
+        module_id: "prefrontal-core".into(),
+    };
+    let scope = broca_protocol::SendScope::Stamped(broca_protocol::BindScope {
+        scope: broca_protocol::SessionScope {
+            owner,
+            scope_ref: "head-1".into(),
+            scope_epoch: 1,
+            flow_id: None,
+            sender: None,
+            agent_id: None,
+            run_id: None,
+            agent_id_frozen: false,
+        },
+        kind: broca_protocol::ScopeKind::Head,
+        parent: None,
+        parent_state: None,
+        owner_authorized: true,
+    });
+    let plan = readers_plan(Some(json!([READER])), true);
+    seed_scoped(&rig, &plan, "r1", scope).await;
+    rig.bind_session(1, core()).await;
+    rig.bind_session(2, principal(READER)).await;
+    rig.bind_session(3, provider()).await;
+    rig.bind_session(4, Principal::Direct).await;
+    rig.bind_session(5, principal(STRANGER)).await;
+    for (channel, scope_ref) in [(6, "head-1"), (7, "head-2")] {
+        let bind = ModuleControlRequest::RouteBind {
+            route_channel: channel,
+            epoch: 1,
+            target: RouteTarget::ManagementSurface {
+                module_id: "broca".into(),
+            },
+            identity: SubcBindIdentity::new("runner", "head"),
+            principal: Some(principal(STRANGER)),
+            consumer_capabilities: None,
+            admission_facts: None,
+            scope: Some(
+                ScopeStamp::new(core(), scope_ref, 1, ScopeKind::Head).with_owner_authorized(true),
+            ),
+            role_versions: None,
+            call_mode: None,
+        };
+        let bound = rig.request(0, serde_json::to_value(bind).unwrap()).await;
+        assert_eq!(bound.header.ty, FrameType::Response, "{bound:?}");
+    }
+    let media = json!({"sha256": digest(&image), "offset": 0, "length": image.len()});
+    let quoted = [
+        ("session.output_refs", json!({"set_id":"none/m1"})),
+        (
+            "session.output_ref_read",
+            json!({"ref_id":"none/m1/r0","offset":0,"length":1}),
+        ),
+    ];
+    for channel in 1..=4 {
+        let read = rig
+            .result(channel, "session.media_read", media.clone())
+            .await;
+        assert_eq!(read["data"], json!(base64(&image)), "caller {channel}");
+    }
+    for channel in 5..=7 {
+        assert_eq!(
+            rig.refused(channel, "session.media_read", media.clone())
+                .await,
+            "scope_owner_mismatch",
+            "caller {channel}"
+        );
+    }
+    for (method, params) in quoted {
+        for channel in [1, 2, 3, 4, 6] {
+            assert_eq!(
+                rig.refused(channel, method, params.clone()).await,
+                "unknown_ref",
+                "{method} caller {channel}"
+            );
+        }
+        for channel in [5, 7] {
+            assert_eq!(
+                rig.refused(channel, method, params.clone()).await,
+                "scope_owner_mismatch",
+                "{method} caller {channel}"
+            );
+        }
     }
 }
 

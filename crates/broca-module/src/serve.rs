@@ -2940,6 +2940,21 @@ impl ServeHandler for crate::LineageRegistry {
                 .await
         }
         .await;
+        // A deleted session has no content left to protect. Opening an attachment or a quoted
+        // output of one answers as for an id that never existed, which the operation itself says.
+        if crate::reader_admission::opens_content(&access.op)
+            && matches!(
+                admission,
+                Err(ServeError::Open(..) | ServeError::UnknownSession | ServeError::Expired { .. })
+            )
+            && self.retention_refusal_without_head(session).is_some()
+        {
+            return broca_core::scope_admission::decide_sender_access(
+                access.principal.as_ref(),
+                None,
+            )
+            .map_err(ServeError::ScopeRefused);
+        }
         if !matches!(access.op.as_str(), "session.read" | "session.head")
             || !matches!(admission, Err(ServeError::Open(..)))
         {
