@@ -130,6 +130,11 @@ pub const HARNESS_FREEZE_FEATURE: &str = "record-fields/v17";
 /// carries them.
 pub const HARNESS_EXPORT_FEATURE: &str = "record-fields/v18";
 
+/// A session may have been asked to move a queued send into the running turn. An older reader
+/// can't decode the record of the answer, nor the mark on a promoted send that a checkpoint
+/// carries: it would hold the send back, and decide a repeated request a second time.
+pub const SEND_PROMOTED_FEATURE: &str = "record-fields/v20";
+
 /// State roots that may hold an archive: a session made from another runner's messages. It can
 /// start at a later message than the first, answer a call on the row that made it, and carry
 /// display facts and part numbers of its own. An older reader would count its messages from 1
@@ -171,6 +176,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     CATALOG_TRUST_FEATURE,
     HARNESS_FREEZE_FEATURE,
     HARNESS_EXPORT_FEATURE,
+    SEND_PROMOTED_FEATURE,
     SEALED_IMPORT_FEATURE,
     SEALED_IMPORT_FEATURE_V2,
     SESSION_STORAGE_FEATURE,
@@ -225,6 +231,7 @@ pub const FORMAT_FEATURES: &[&str] = &[
     HARNESS_FREEZE_FEATURE,
     HARNESS_EXPORT_FEATURE,
     SEALED_IMPORT_FEATURE_V2,
+    SEND_PROMOTED_FEATURE,
 ];
 
 /// The `sessions` format number this build reads, which `release-manifest.json` declares.

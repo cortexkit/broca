@@ -560,7 +560,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 
-    /// The ordered send `submission_id` while it waits in the queue, read from its records.
+    /// The ordered send `submission_id` while it waits in the queue, read from its records, with
+    /// the order it was sent with. A send promoted since is delivered by another one
+    /// (`broca_core::delivery_order::promoted_order`), but a retry must still name the order it was
+    /// sent with, and its dedupe key still counts.
     pub(super) async fn queued_order(
         &self,
         submission_id: &str,
@@ -624,8 +627,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Ok(orders)
     }
 
-    /// Which sends in the queue can start a run once the session is idle: every plain send can,
-    /// and an ordered one can only when its list names `idle_start`.
+    /// Which sends in the queue can start a run once the session is idle: every plain send and
+    /// every promoted one can, and an ordered one can only when its list names `idle_start`.
     pub(super) async fn queued_run_starts(
         &self,
         run_id: Option<&RunId>,
@@ -634,7 +637,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // By position, without copying the queue: nothing here writes, so it doesn't change.
         for index in 0..self.session.operations().queue.len() {
             let pending = &self.session.operations().queue[index];
-            if !pending.ordered || self.order_starts_runs(&pending.submission_id).await? {
+            if !pending.ordered
+                || pending.was_promoted()
+                || self.order_starts_runs(&pending.submission_id).await?
+            {
                 if run_id.is_some_and(|run| {
                     pending.submission_id.strip_prefix("sub-") == Some(run.0.as_str())
                 }) {
@@ -682,7 +688,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Ok(starts)
     }
 
-    /// Ends every queued ordered send whose expiry has passed, durably, before the queue drains.
+    /// Ends every queued ordered send whose expiry has passed, durably, before the queue drains. A
+    /// promoted send no longer expires.
     /// A send whose order can't be read back is left for the drain, which ends it naming why.
     pub(super) async fn expire_ordered(&mut self) -> Result<(), String> {
         let now = now_ms();
@@ -692,7 +699,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .operations()
             .queue
             .iter()
-            .filter(|pending| pending.ordered)
+            .filter(|pending| pending.ordered && !pending.was_promoted())
             .map(|pending| pending.submission_id.clone())
             .collect();
         for id in ids {

@@ -215,6 +215,7 @@ fn marked_fold_entries() -> (
             request_identity_digest: None,
             message_marks: Some(marks),
             waits_for_run: None,
+            promoted_into: None,
             expires_at_ms: None,
         },
     )

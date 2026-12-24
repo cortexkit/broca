@@ -140,13 +140,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// The submission id of the first queued send that starts a run on an idle session: a plain
-    /// send, or an ordered one whose list names `idle_start`. An ordered send whose order can't
+    /// send, an ordered one whose list names `idle_start`, or a promoted one, which keeps its place.
+    /// An ordered send whose order can't
     /// be read back is returned as the error, with why.
     pub(super) async fn first_to_drain(&self) -> Result<Option<String>, (String, String)> {
         // By position, without copying the queue: nothing here writes, so it doesn't change.
         for index in 0..self.session.operations().queue.len() {
             let pending = &self.session.operations().queue[index];
             let starts = !pending.ordered
+                || pending.was_promoted()
                 || self
                     .order_starts_runs(&pending.submission_id)
                     .await

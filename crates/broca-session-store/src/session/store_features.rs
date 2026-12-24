@@ -5,7 +5,7 @@ use broca_records::floor::{
     CATALOG_TRUST_FEATURE, CHAT_ARRIVAL_ORDER_FEATURE, HARNESS_EXPORT_FEATURE,
     HARNESS_FREEZE_FEATURE, LOGICAL_SERVICE_TIER_FEATURE, PERSISTENT_REASONING_FEATURE,
     RECORD_FIELDS_FEATURE_V7, ROUTING_ADMISSION_FEATURE, SEALED_IMPORT_FEATURE_V2,
-    TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
+    SEND_PROMOTED_FEATURE, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
 };
 
 pub(super) fn reject_imported_displays<'a>(
@@ -172,6 +172,9 @@ fn checkpoint_features(state: &Operations) -> Vec<&'static str> {
     if state_has_catalog_trust(state) {
         needed.push(CATALOG_TRUST_FEATURE);
     }
+    if state.queue.iter().any(|pending| pending.was_promoted()) {
+        needed.push(SEND_PROMOTED_FEATURE);
+    }
     needed
 }
 
@@ -180,6 +183,10 @@ fn mark_required(head: &mut Head, required: &str) {
         head.features.push(required.to_owned());
         head.features.sort_unstable();
     }
+}
+
+pub(super) fn record_promotes(record: &Record) -> bool {
+    matches!(record, Record::SendPromoted(_))
 }
 
 pub(super) fn record_names_a_package(record: &Record) -> bool {

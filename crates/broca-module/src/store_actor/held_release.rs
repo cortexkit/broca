@@ -153,14 +153,24 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             // notice from a sender with urgent-yield authority still must not release a hold.
             self.steer_yield(false, sender, marks.as_ref()) == Some(SteerYield::PersonMessage)
         };
-        if run.pending_steers.iter().any(|steer| {
-            let sender = steer
-                .sender
-                .as_ref()
-                .map(|module_id| BindPrincipal::Reserved {
-                    module_id: module_id.clone(),
-                });
-            is_person(sender.as_ref(), steer.message_marks.as_ref())
+        let from_person = |sender: &Option<String>, marks: &Option<serde_json::Value>| {
+            let sender = sender.as_ref().map(|module_id| BindPrincipal::Reserved {
+                module_id: module_id.clone(),
+            });
+            is_person(sender.as_ref(), marks.as_ref())
+        };
+        if run
+            .pending_steers
+            .iter()
+            .any(|steer| from_person(&steer.sender, &steer.message_marks))
+        {
+            return true;
+        }
+        let queue = &self.session.operations().queue;
+        // A send promoted into this run joins it whatever its own order, expiry and service tier
+        // say. One promoted into an earlier run waits for a turn of its own.
+        if queue.iter().any(|send| {
+            send.joins_run(&run.run_id) && from_person(&send.sender, &send.message_marks)
         }) {
             return true;
         }
@@ -172,12 +182,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 broca_protocol::frozen_service_tier(&config.frozen_render_config).to_owned()
             })
         });
-        for send in self
-            .session
-            .operations()
-            .queue
+        for send in queue
             .iter()
-            .filter(|send| send.ordered)
+            .filter(|send| send.ordered && !send.was_promoted())
         {
             if let Ok(Some(queued)) = self.queued_order(&send.submission_id).await {
                 if queued.order.modes.first() == Some(&DeliveryMode::Steer)

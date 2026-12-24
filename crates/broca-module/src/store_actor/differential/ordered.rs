@@ -1454,6 +1454,7 @@ async fn an_idle_start_sends_marks_are_kept_alike(cipher: Cipher) {
 mod frozen_tools;
 mod harness_freeze;
 mod pauses_and_retries;
+mod promoted;
 
 /// The plan of [`plan`], with a gateway sender the plan marks as carrying the person's own
 /// messages (llm-runner `call_yield`).

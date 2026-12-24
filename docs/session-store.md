@@ -127,6 +127,17 @@ compared with the receipt's digest. The store raises the name in the state root 
 head before the first such record. Only the export operations write one, and they are served only
 while the `harness_switch` setting is on.
 
+A session in which someone asked to move a queued message into the running turn takes
+`record-fields/v20`: the ledger record `SendPromoted` (kind 115) and the field
+`promoted_into` on a waiting send in a checkpoint. One record is written for every first answer to such a request, whatever it
+says, with the request's id, its caller, the send it named, the outcome and the run that was active.
+A request that comes again is answered from it. Only the outcome `promoted` changes the session: the
+send keeps its place in the queue and is delivered at that run's next step. If the run ends first, the
+send waits like any other and starts a turn of its own. An older build would hold the send back until the turn ends, and would
+decide a repeated request again. `record-fields/v19` is reserved. The store raises the name in the
+state root and the session head before the first such record. This build reads the record and writes
+none.
+
 A message that came from another runner can carry display facts that no other stored field holds
 (`EntryFacts::imported_display`). An import with such rows names `sealed-import/v1` in the state root
 and the session head before its first byte. Three of the facts are newer, and an import with one of
