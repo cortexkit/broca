@@ -45,8 +45,8 @@ mod result_form;
 mod signatures;
 
 pub use conversion::{
-    add_imported_facts, carries_results, is_minted, read_closed, reply_model, served_entry,
-    tag_through, ClosedMessage, ClosedRow, Row, RowMedium,
+    add_imported_facts, add_served_facts, carries_results, is_minted, read_closed, reply_model,
+    served_entry, tag_through, ClosedMessage, ClosedRow, Row, RowMedium,
 };
 pub use convert::{
     convert, restore, restore_source, BlockPlace, CarriedPlace, Converted, MessagePlace, NewCallId,

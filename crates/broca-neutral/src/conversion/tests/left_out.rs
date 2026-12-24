@@ -570,7 +570,8 @@ fn a_generated_chat_is_stored_as_if_the_left_out_parts_had_never_been() {
     assert!(same > 300 && left_out > 500, "{same} and {left_out}");
 }
 
-/// Model Runner says more about a call's end than a part does, and its rows have a place for it.
+/// Model Runner says how a call ended, sometimes more than its part does, and its rows have a place
+/// for it.
 #[test]
 fn an_outcome_that_says_more_than_the_part_stays() {
     let ends = |status: ToolStatus, more: Value| {
@@ -593,9 +594,10 @@ fn an_outcome_that_says_more_than_the_part_stays() {
     assert_eq!(told(page), item("a", cancelled));
     assert!(own_rows(vec![reply], 1, 0).is_err());
 
+    // What only repeats the part is kept as well, since readers were shown it with the call.
     let same = json!({"outcome": "error", "output_bytes": 7});
-    let page = leaving_out(vec![ends(ToolStatus::Error, same)]).unwrap();
-    assert_eq!(told(page), json!({"tool_call_id": "a"}));
+    let page = leaving_out(vec![ends(ToolStatus::Error, same.clone())]).unwrap();
+    assert_eq!(told(page), item("a", same));
     for (status, outcome) in [(ToolStatus::Error, "ok"), (ToolStatus::Completed, "error")] {
         let reply = ends(status, json!({"outcome": outcome}));
         assert!(leaving_out(vec![reply]).is_err(), "{outcome}");

@@ -262,6 +262,8 @@ struct Facts {
     )]
     reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
     model_fallback: Option<display::ModelFallback>,
+    #[serde(default)]
+    joined_sends: Vec<read::JoinedSend>,
     run: Option<broca_core::RunAttribution>,
     #[serde(default)]
     tool_calls: Vec<broca_wire::SessionReadToolCall>,
@@ -306,6 +308,26 @@ pub(crate) fn serve(
         response.messages.push(message);
     }
     response.row_shape = Some(row_shapes::BROCA.to_owned());
+    Ok(())
+}
+
+/// Puts `facts`, what a row of an open session that came along with its chat says beside `message`,
+/// into it, as far as `request` asks for them. The parts of the row are named by their positions.
+pub(crate) fn set_open(
+    message: &mut SessionReadMessage,
+    facts: Map<String, Value>,
+    request: &crate::store_reads::PageRequest,
+) -> Result<(), String> {
+    let mut facts: Facts =
+        serde_json::from_value(Value::Object(facts)).map_err(|error| error.to_string())?;
+    name_parts(&mut facts, message.ordinal).ok_or("a fact names no part")?;
+    keep_frames_that_fit(&mut facts, &message.message, message.ordinal);
+    if !request.include_display_facts {
+        // An open session's own rows show these two only with the other display facts.
+        facts.completed_at = None;
+        facts.file_names = Vec::new();
+    }
+    set(message, facts, request);
     Ok(())
 }
 
@@ -360,7 +382,11 @@ fn name_parts(facts: &mut Facts, ordinal: u64) -> Option<()> {
 }
 
 fn set(message: &mut SessionReadMessage, facts: Facts, request: &crate::store_reads::PageRequest) {
-    message.run = facts.run;
+    // No run of the session that serves the page wrote the message.
+    message.run = facts.run.map(|run| broca_core::RunAttribution {
+        elsewhere: true,
+        ..run
+    });
     message.tool_calls = facts.tool_calls;
     message.delivered_as = facts.delivered_as;
     // The stored form has no other place for these two, so every page of closed rows has them.
@@ -386,6 +412,7 @@ fn set(message: &mut SessionReadMessage, facts: Facts, request: &crate::store_re
     message.client_message_id = facts.client_message_id;
     message.tool_times = facts.tool_times;
     message.model_fallback = facts.model_fallback;
+    message.joined_sends = facts.joined_sends;
     message.part_orders = facts.part_orders;
     message.host_parts = facts.host_parts;
     message.host_frames = facts.host_frames;
@@ -433,7 +460,17 @@ fn keep_frames_that_fit(facts: &mut Facts, message: &Message, ordinal: u64) {
     facts.host_parts.retain(shown);
 }
 
-/// Puts what only a closed row says about its parts into `row`, the display row of `message`.
+/// Whether `message` says anything that [`display`] puts into its row.
+pub(crate) fn says_of_parts(message: &SessionReadMessage) -> bool {
+    let of_call = |time: &read::ToolTime| time.name.is_some() || time.provider_executed;
+    message.host_frames.is_some()
+        || !message.host_parts.is_empty()
+        || !message.file_names.is_empty()
+        || message.tool_times.iter().any(of_call)
+}
+
+/// Puts what only a row that another runner wrote says about its parts into `row`, the display row
+/// of `message`.
 pub(crate) fn display(message: &SessionReadMessage, row: &mut display::DisplayRow) {
     use display::{DisplayPart, TextPart};
     let mut words = Vec::new();

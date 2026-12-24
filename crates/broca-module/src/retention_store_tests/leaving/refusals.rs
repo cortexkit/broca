@@ -101,6 +101,7 @@ impl Rig {
                 include_rich_ui: false,
                 include_sealed: false,
                 include_reply_method: false,
+                without_imported_facts: false,
             }),
             StoreReadRequest::Entries { from: 1, limit: 4 },
             StoreReadRequest::HistoryHead { mid: None },
