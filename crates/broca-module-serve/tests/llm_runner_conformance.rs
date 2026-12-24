@@ -387,6 +387,8 @@ mod reply_method;
 mod retention_clock;
 #[path = "llm_runner_conformance/routed_accounts.rs"]
 mod routed_accounts;
+#[path = "llm_runner_conformance/send_promote.rs"]
+mod send_promote;
 #[path = "llm_runner_conformance/session_class.rs"]
 mod session_class;
 #[path = "llm_runner_conformance/signed_floor.rs"]
@@ -2185,6 +2187,8 @@ struct BrocaSubject {
     /// switch also adds `tool_routes` to `role.describe`, so a check of the released describe
     /// bytes turns it off.
     test_tool_routes: bool,
+    /// The cases of a queued send moved into the running turn: see [`send_promote`].
+    send_promote: bool,
     reserved_reader: bool,
     quick_session_direct: bool,
     #[cfg(feature = "test-clock")]
@@ -2214,6 +2218,7 @@ impl BrocaSubject {
             backup_classes: None,
             process_kills_disabled: false,
             test_tool_routes: true,
+            send_promote: false,
             reserved_reader: false,
             quick_session_direct: false,
             #[cfg(feature = "test-clock")]
@@ -2400,6 +2405,12 @@ impl BrocaSubject {
         #[cfg(all(debug_assertions, feature = "test-clock"))]
         if self.test_tool_routes {
             config["modules"]["broca"]["env"]["BROCA_TEST_TOOL_ROUTES"] = json!("1");
+        }
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
+        if self.send_promote {
+            let env = &mut config["modules"]["broca"]["env"];
+            env["BROCA_TEST_SEND_PROMOTE"] = json!("1");
+            env["BROCA_TEST_HELD_QUEUES"] = json!(self.held_queues());
         }
         #[cfg(unix)]
         if let Some(upgrade) = upgrade {
@@ -4070,7 +4081,22 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::MediaRefs,
             Capability::ToolMediaRefs,
         ]);
+        if self.send_promote {
+            // Only what these cases need, so that the suite skips the others.
+            return send_promote::CAPABILITIES.iter().copied().collect();
+        }
+        if broca_protocol::SEND_PROMOTE_SERVED {
+            capabilities.insert(Capability::SendPromote);
+        }
         capabilities
+    }
+
+    async fn hold_retention_queue(&self, session: &str) -> Result<bool, HarnessError> {
+        self.hold_queue(session)
+    }
+
+    async fn release_retention_queue(&self, session: &str) -> Result<(), HarnessError> {
+        self.release_queue(session)
     }
 
     fn reports_read_completed_at(&self) -> bool {
@@ -7769,6 +7795,7 @@ mod held_call_tests {
             backup_classes: None,
             process_kills_disabled: true,
             test_tool_routes: false,
+            send_promote: false,
             reserved_reader: false,
             quick_session_direct: false,
             #[cfg(feature = "test-clock")]

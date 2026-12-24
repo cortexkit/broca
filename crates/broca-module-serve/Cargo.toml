@@ -167,7 +167,7 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 test-route-close = ["broca-subc/test-route-close"]
 test-attachments = ["broca-protocol/test-attachments", "broca-core/test-attachments", "broca-provider/test-attachments", "broca-module/test-attachments", "broca-subc/test-attachments"]
 heap-profile = ["dep:broca-heap-profile"]
-test-clock = ["broca-module/test-clock", "broca-core/test-clock", "broca-provider/test-clock", "broca-protocol/test-tool-routes"]
+test-clock = ["broca-module/test-clock", "broca-core/test-clock", "broca-provider/test-clock", "broca-protocol/test-tool-routes", "broca-protocol/test-send-promote"]
 # Tests can exercise the resume deadline.
 test-hooks = ["broca-module/test-hooks"]
 # Real-daemon rigs only (the native release suites turn it on): credentials may also reach the

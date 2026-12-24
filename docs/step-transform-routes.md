@@ -45,10 +45,10 @@ or 2,000 lines). A hook that masks secrets wouldn't recognise a key that the cut
 `UncutResult::settle` is the only way to a `ToolResult`. It asks the hooks, then cuts what they
 return, for every answer of a provider:
 
-- a result and a refusal that came back on the call, and the interim content of a call that was
-  handed back;
-- the late result of a held call, also when the run takes it after a restart or before it pauses
-  for a sign-in;
+- a result and a refusal that came back on the call, and what a long call says when it is handed
+  back: its provider ends the call early, so that the run can go on, and sends the result later;
+- the late result of a held call, whose provider answers it when a person or another service has,
+  also when the run takes it after a restart or before it pauses for a sign-in;
 - a late result that is saved because the chat is frozen for a move. The hooks run before it is
   written, in the session's actor, and the thaw takes it without asking them again;
 - the final result of a call that was handed back, before broca builds the notice that brings it
@@ -63,16 +63,17 @@ What a hook gets, and what broca does with its answer:
   they stand. A result of pictures alone has no blocks; the hook is asked, and can take no
   operation.
 - `blocks` is at most 1,048,576 bytes as compact JSON (`HOOK_BLOCKS_MAX_BYTES`), before each hook
-  of a chain. When it's more, broca first cuts the result's own text to that. The counts of the final
-  cut and its note include this one. When what hooks added is over the bound by itself, the next
+  of a chain. When it's more, broca first cuts the result's own text to that. What is left out here
+  isn't kept, also when the hook changes nothing, and the counts of the final cut and its note
+  include it. When what hooks added is over the bound by itself, the next
   hook isn't asked and counts as unavailable.
 - Text from `prepend` and `append` doesn't count toward the model's limits and is never cut away. It
   stands before or after what is left of its own part. Text from `replace` counts and can be cut.
   The cut's note is the last part.
 - Broca keeps the operations and the hooks that were unavailable, never the text from before them:
   not in a record, a page, an event or a log. Records of older versions can still hold it
-  (`hooks.original`). When a hook replaced or withheld a refusal's text, only the tool's name and its
-  schema pins stay of the refusal's detail. Digests are made from the text after hooks and cut.
+  (`hooks.original`). When a hook replaced or withheld a refusal's text, only the tool's name and the
+  digests of its schema (`expected`, `current`) stay of the refusal's detail. Digests are made from the text after hooks and cut.
 
 The tool's own provider may keep the full output, for example in a file it names. A hook doesn't
 change that copy.

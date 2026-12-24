@@ -78,6 +78,18 @@ pub fn canonical_senders(
         .collect()
 }
 
+/// How the run a queued send was promoted into delivers it: as a string `delivery: "steer"`,
+/// whatever list it was sent with. It has no expiry, because a promoted send is never dropped, and
+/// no template, because its text was rendered when it was accepted.
+pub fn promoted_order() -> DeliveryOrder {
+    DeliveryOrder {
+        modes: vec![DeliveryMode::Steer, DeliveryMode::IdleStart],
+        dedupe_key: None,
+        expires_at_ms: None,
+        template: None,
+    }
+}
+
 /// The first mode of `order` possible at `boundary`, or `None` when the send must wait.
 /// `has_text` says whether the send's input is text only (required by `tool_result`).
 pub fn choose_mode(
@@ -301,6 +313,27 @@ mod tests {
             choose_mode(&order(&[IdleStart]), Boundary::STEP, true),
             None
         );
+    }
+
+    /// llm-runner delivers a promoted send as a steer, so its list is the one that a string `steer`
+    /// stands for.
+    #[test]
+    fn a_promoted_send_takes_the_list_of_a_steer() {
+        use cortexkit_role_llm_runner::{delivery_order::legacy_equivalent, send::Delivery};
+        let promoted = promoted_order();
+        assert_eq!(
+            Some(promoted.modes.clone()),
+            legacy_equivalent(Delivery::Steer)
+        );
+        assert_eq!(
+            choose_mode(&promoted, Boundary::STEP, false),
+            Some(DeliveryMode::Steer)
+        );
+        assert_eq!(
+            choose_mode(&promoted, Boundary::IDLE, false),
+            Some(DeliveryMode::IdleStart)
+        );
+        assert!(!promoted.expired_at(u64::MAX));
     }
 
     #[test]

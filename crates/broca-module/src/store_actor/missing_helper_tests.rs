@@ -51,6 +51,10 @@ impl Serving {
 async fn a_queued_send_waits_for_a_helper_and_runs_when_it_answers() {
     for (label, error) in [
         ("vault", RunError::CredentialsUnavailable),
+        (
+            "vault-reloads",
+            RunError::VaultReloadRefused("reloading".into()),
+        ),
         ("catalog", RunError::Transient("not loaded yet".into())),
         (
             "routing",
@@ -137,6 +141,56 @@ async fn a_send_ends_with_the_refusal_after_ten_minutes_and_the_next_one_runs() 
     assert_eq!(failure["error"]["provider_code"], "transient");
 }
 
+/// A vault that says it is reloading has five minutes from the first time it said so, whatever else
+/// the send waited for before, and whether or not there is a network. The last try comes at their
+/// end.
+#[tokio::test]
+async fn a_reloading_vault_has_five_minutes() {
+    let reloads = || Some(RunError::VaultReloadRefused("reloading".into()));
+    for (label, before, network) in [
+        ("alone", 0, true),
+        ("offline", 0, false),
+        ("after-another-helper", 3, true),
+    ] {
+        let mut refusals = vec![vault_away(); before];
+        refusals.extend(vec![reloads(); 100]);
+        let (fixture, serving) =
+            Fixture::new_session(&format!("helper-reload-{label}"), refusals, &[]).await;
+        serving.executor.network.store(network, Ordering::SeqCst);
+        is_pending(&serving.message("m1", "first").await, "m1");
+        serving.until_asked(1).await;
+        let mut delays = delays();
+        let mut now = START;
+        for asked in 1..=before {
+            now += delays.next().unwrap();
+            fixture.time(now);
+            serving.until_asked(asked + 1).await;
+        }
+        let end = now + 5 * MINUTE;
+        while let Some(next) = delays.next().map(|delay| now + delay) {
+            if next >= end {
+                break;
+            }
+            now = next;
+            let asked = serving.asked().len();
+            fixture.time(now);
+            serving.until_asked(asked + 1).await;
+        }
+        let asked = serving.asked().len();
+        fixture.time(end - 1);
+        serving.stays_asked(asked).await;
+        assert_eq!(serving.send_status("m1").await["state"], "pending");
+        fixture.time(end);
+        serving.until_asked(asked + 1).await;
+        fixture.time(end + 60 * MINUTE);
+        serving.stays_asked(asked + 1).await;
+        let (started, ended) = started_and_ended(&serving.close().await).await;
+        assert_eq!(started, [] as [&str; 0], "{label}");
+        assert_eq!(ended.len(), 1, "{label}");
+        assert!(ended[0].failure.is_some(), "{label}");
+    }
+}
+
 /// Without a network the vault can't renew a sign-in, for as long as that lasts. The ten minutes
 /// begin once there is a network again.
 #[tokio::test]
@@ -199,7 +253,6 @@ async fn every_other_refusal_ends_the_send_at_once() {
         ("log", RunError::Log("disk full".into())),
         ("panicked", RunError::Panicked),
         ("config", RunError::Config("no such model".into())),
-        ("reload", RunError::VaultReloadRefused("reloading".into())),
         ("lasting", RunError::WaitingCantHelp("scope_ended".into())),
         (
             "limit",

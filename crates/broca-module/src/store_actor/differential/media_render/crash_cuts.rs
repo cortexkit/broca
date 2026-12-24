@@ -367,7 +367,7 @@ async fn view(
 /// offset is a record boundary a crash can leave the log at. The bytes a log was created with
 /// (its checkpoint and the records a seal carries into it) were synced before the head named
 /// the log, so no crash leaves it shorter than that.
-async fn boundaries(
+pub(in super::super) async fn boundaries(
     dir: &Path,
     key: &BindIdentity,
     cipher: Cipher,

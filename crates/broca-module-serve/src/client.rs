@@ -417,6 +417,19 @@ impl SessionClient {
             .await
     }
 
+    /// `session.promote`: move the caller's queued send into the running turn. Repeating
+    /// `request_id` for the same send repeats the first answer.
+    pub async fn promote(
+        &self,
+        send_id: &str,
+        request_id: &str,
+    ) -> Result<cortexkit_role_llm_runner::promote::PromoteReply, ConnError> {
+        use cortexkit_role_llm_runner::{ops, promote::PromoteRequest};
+        let params = PromoteRequest::new(send_id, request_id);
+        self.request(ops::SESSION_PROMOTE, &params, "decode promote")
+            .await
+    }
+
     /// `session.subscribe`: open the held-open control stream from `from` on a DEDICATED
     /// route (a subscribe holds the route's credit until the stream ends, so it gets its own
     /// channel, never the command channel). Returns the raw frame stream; decode each event

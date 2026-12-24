@@ -100,7 +100,7 @@ fn text(text: impl Into<String>) -> ToolResult {
 
 /// A result of one text through the providers of `scripts`, and the text each was shown.
 async fn settle(
-    result: ToolResult,
+    result: impl Into<UncutResult>,
     on_unavailable: &str,
     scripts: &[Script],
 ) -> (SettledResult, Vec<String>) {
@@ -114,7 +114,7 @@ async fn settle(
 
 /// `result` through the providers of `scripts`, and the text parts each was shown.
 async fn settle_parts(
-    result: ToolResult,
+    result: impl Into<UncutResult>,
     on_unavailable: &str,
     scripts: &[Script],
 ) -> (SettledResult, Vec<Vec<String>>) {
@@ -138,7 +138,7 @@ async fn settle_parts(
         tool: "read",
         call_key: "lineage:1",
     };
-    let settled = UncutResult::from(result).settle(Some(&runtime), call).await;
+    let settled = result.into().settle(Some(&runtime), call).await;
     let seen = std::mem::take(&mut *providers.seen.lock().unwrap());
     (settled, seen)
 }
@@ -357,12 +357,48 @@ async fn an_unavailable_hook_passes_the_cut_result_or_withholds_it() {
 
     let (settled, _) = settle(text(whole), "refuse", &[unavailable]).await;
     assert_eq!(settled.reason.as_deref(), Some("post_tool_unavailable"));
+    assert!(settled.taken_out);
     assert_eq!(settled.result.cut, None);
     assert!(settled.result.is_error);
     assert_eq!(
         settled.result.output.model_text(),
         "post_tool_unavailable: p0; the call executed, but its result is withheld"
     );
+}
+
+/// The runner's own words about files don't count toward the model's limits, so an answer within
+/// them, or what the cut keeps of one over them, can be more text than a hook gets. Whatever the
+/// hook didn't get isn't kept, although it changed nothing, and the counts and the note say so.
+#[tokio::test]
+async fn what_a_passing_hook_did_not_get_is_left_out_and_counted() {
+    let notices = "[a file not shown]\n".repeat(60_000);
+    let short = notices.clone() + KEY;
+    let long = notices.clone() + &key_across_the_limit();
+    let kept = &long[..notices.len() + LIMIT];
+    let cut = ResultCut::new(0, long.len() - kept.len());
+    let stored = ToolResult {
+        cut: Some(cut),
+        ..text(format!("{kept}\n{}", tool_result_limit::cut_note(&cut)))
+    };
+    for (whole, answer) in [
+        (&short, UncutResult::within_limits(text(short.clone()))),
+        (
+            &long,
+            UncutResult::over_limits(text(long.clone()), text(kept), stored),
+        ),
+    ] {
+        assert!(answer.0.stored().output.model_text().contains("sk-live"));
+        let (settled, seen) = settle(answer, "pass", &[change_nothing]).await;
+        assert!(whole.starts_with(&seen[0]) && !seen[0].contains("sk-live"));
+
+        let kept = "[a file not shown]\n".repeat(2_000);
+        let cut = ResultCut::new(58_001, whole.len() - kept.len());
+        assert_eq!(settled.result.cut, Some(cut));
+        assert_eq!(
+            settled.result.output.model_text(),
+            format!("{kept}{}", tool_result_limit::cut_note(&cut))
+        );
+    }
 }
 
 /// An answer that an older version cut before it saved it: the hook sees what is left of it, and
@@ -567,4 +603,18 @@ async fn a_refused_call_from_a_record_asks_no_hook_and_stays_refused() {
     assert_eq!(settled.result, refused);
     assert!(settled.result.refused);
     assert!(!settled.taken_out);
+}
+
+/// The text of a refused call is cut like any other, and the cut keeps the mark.
+#[tokio::test]
+async fn a_refused_call_over_the_limits_stays_refused() {
+    let refused = ToolResult {
+        is_error: true,
+        refused: true,
+        ..text("r".repeat(LIMIT + 1))
+    };
+    let (settled, seen) = settle(refused, "refuse", &[hide_key]).await;
+    assert!(seen.is_empty());
+    assert_eq!(settled.result.cut, Some(ResultCut::new(0, 1)));
+    assert!(settled.result.refused);
 }

@@ -118,6 +118,7 @@ pub(crate) fn command_kind(command: &LineageCmd) -> &'static str {
         Cancel { .. } => "Cancel",
         CancelFrom { .. } => "CancelFrom",
         Retract { .. } => "Retract",
+        Promote { .. } => "Promote",
         SessionAdopt { .. } => "SessionAdopt",
         SessionRefresh { .. } => "SessionRefresh",
         SessionRefreshPolicy { .. } => "SessionRefreshPolicy",

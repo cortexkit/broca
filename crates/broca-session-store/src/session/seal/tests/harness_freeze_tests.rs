@@ -584,6 +584,7 @@ fn a_session_names_the_formats_of_its_move_before_it() {
         named_speaker: None,
         send_id: None,
         waits_for_run: Some(true),
+        promoted_into: None,
         expires_at_ms: Some(4),
         kept_notice: None,
     };

@@ -421,3 +421,66 @@ async fn thirty_minutes_hold_without_a_question_for_one_shots_proxies_and_local_
         assert_eq!(offline.dials.load(Ordering::SeqCst), 0, "{case}");
     }
 }
+
+/// Says that no host can be reached, and stops the step that asks.
+struct NobodyToAsk {
+    asked: Arc<AtomicUsize>,
+    stop: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl Dial for NobodyToAsk {
+    async fn connects(&self, _: &str, _: u16) -> bool {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.stop.cancel();
+        false
+    }
+}
+
+/// Whoever showed the refused certificate could be reached, so this is no outage: nobody is asked
+/// about the network, and the step keeps the two minutes of a refused certificate although the
+/// answer would be that there is no network.
+#[tokio::test]
+async fn a_refused_certificate_is_no_outage_even_when_no_host_can_be_reached() {
+    let port = super::certificate::untrusted_server()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .to_owned();
+    let mut offline = Offline::new(None, None).await;
+    let provider = &mut offline.provider;
+    // A name that isn't local, or the question wouldn't be asked anyway.
+    Arc::make_mut(&mut provider.frozen).base_url =
+        Some(format!("https://api.anthropic.com:{port}"));
+    provider.client = ProviderHttpClient::resolving_anthropic_api_to(
+        format!("127.0.0.1:{port}").parse().unwrap(),
+        false,
+    );
+    let asked = Arc::new(AtomicUsize::new(0));
+    let stop = CancellationToken::new();
+    provider.client.network = Arc::new(Network::new(
+        NobodyToAsk {
+            asked: Arc::clone(&asked),
+            stop: stop.clone(),
+        },
+        Matcher::builder().build(),
+    ));
+    let waits = use_virtual_retry_waits(provider);
+    provider.retry_clock.virtual_wait_overhead = Some(Duration::ZERO);
+
+    let events = offline.step(chat(), stop).await.ended().await;
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        0,
+        "a refused certificate made the step ask whether there is a network"
+    );
+    let error = terminal_error(&events);
+    assert_eq!(error.provider_code.as_deref(), Some("tls_untrusted"));
+    assert_eq!(error.class, ErrorClass::Permanent);
+    assert_eq!(waits.lock().unwrap().iter().sum::<Duration>(), 2 * MINUTE);
+    let awaits = awaits(&events);
+    assert!(!awaits.is_empty());
+    for awaits in &awaits {
+        assert_eq!(awaits["reason"], "provider_retry", "{awaits}");
+    }
+}

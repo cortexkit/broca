@@ -863,5 +863,6 @@ mod cut_attempt;
 mod harness_freeze;
 mod independent;
 mod offline_wait;
+mod promoted;
 mod samples;
 mod tool_batches;

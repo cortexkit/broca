@@ -87,6 +87,12 @@ mod spending {
         /// It declares that it takes a step's question without an estimate.
         takes_unpriced: AtomicBool,
         deny: Mutex<Option<&'static str>>,
+        /// The store whose reads are counted, and what it had read when a step's check began.
+        store: Mutex<Option<&'static MemoryBackend>>,
+        read_before: Mutex<Option<usize>>,
+        /// The stored bytes read from the start of each check to its question, or to the send of
+        /// a step that needs none.
+        check_reads: Mutex<Vec<usize>>,
         removed: bool,
         unlimited: bool,
         unavailable: bool,
@@ -100,6 +106,9 @@ mod spending {
                 asked: Mutex::default(),
                 takes_unpriced: AtomicBool::default(),
                 deny: Mutex::default(),
+                store: Mutex::default(),
+                read_before: Mutex::default(),
+                check_reads: Mutex::default(),
                 removed: false,
                 unlimited: false,
                 unavailable: false,
@@ -123,9 +132,22 @@ mod spending {
             self.asked.lock().unwrap().clone()
         }
 
+        fn stored_bytes_read(&self) -> Option<usize> {
+            let store = (*self.store.lock().unwrap())?;
+            Some(store.object_bytes_read() + store.log_bytes_read())
+        }
+
+        fn check_ends(&self) {
+            if let Some(before) = self.read_before.lock().unwrap().take() {
+                let read = self.stored_bytes_read().unwrap() - before;
+                self.check_reads.lock().unwrap().push(read);
+            }
+        }
+
         /// The answer to a question. Like the Spending Tracker, it takes a repeat only in the
         /// form of the first question.
         fn answer(&self, id: &str, estimate: Option<u64>) -> BudgetReply {
+            self.check_ends();
             let mut asked = self.asked.lock().unwrap();
             for (first, had) in asked.iter() {
                 assert!(
@@ -151,6 +173,7 @@ mod spending {
     #[async_trait::async_trait]
     impl BudgetOwner for Owner {
         fn needs_check(&self, selection: &AuthSelection) -> bool {
+            *self.read_before.lock().unwrap() = self.stored_bytes_read();
             selection.auth_method.as_deref() == Some("apikey")
         }
 
@@ -225,6 +248,10 @@ mod spending {
         renders: AtomicUsize,
         sent: Arc<Mutex<Vec<StepId>>>,
         first_usage: Option<Usage>,
+        /// With `first_usage`, how many steps call a tool. 0 counts as 1.
+        tool_steps: u64,
+        /// Told of each send, for its count of stored bytes.
+        owner: Option<Arc<Owner>>,
         cut_before_step_two: Mutex<Option<oneshot::Sender<()>>>,
         quota_wall: bool,
         prompt_sizes: Option<Mutex<Vec<usize>>>,
@@ -279,6 +306,9 @@ mod spending {
         }
 
         async fn step(&self, step: StepId, _: &CallOptions) -> mpsc::Receiver<NormalizedEvent> {
+            if let Some(owner) = &self.owner {
+                owner.check_ends();
+            }
             if step == StepId(2) {
                 let cut = self.cut_before_step_two.lock().unwrap().take();
                 if let Some(cut) = cut {
@@ -290,8 +320,22 @@ mod spending {
             if self.quota_wall {
                 return quota_wall();
             }
-            let tool = self.first_usage.filter(|_| step == StepId(1));
+            let tool = self
+                .first_usage
+                .filter(|_| step.0 <= self.tool_steps.max(1));
             let mut events = step_reply(tool.is_some());
+            if let (Some(_), 2.., NormalizedEvent::Control(control)) =
+                (tool, step.0, &mut events[0])
+            {
+                let ProviderControl::AssistantMessage { message } = control else {
+                    unreachable!("a scripted step starts with its message")
+                };
+                message.message_id = MessageId(format!("example-tool-step-{}", step.0));
+                let ContentBlock::ToolCall(call) = &mut message.content[0] else {
+                    unreachable!("a tool step calls a tool")
+                };
+                call.tool_call_id = ToolCallId(format!("example-call-{}", step.0));
+            }
             if let Some(usage) = tool {
                 let terminal = events.pop().unwrap();
                 let finish_reason = FinishReason::ToolCalls;
@@ -1272,54 +1316,115 @@ mod spending {
 
     /// The process can die after the owner allowed a step that had paused the run, before the
     /// step is sent. The restart adds a pause of its own, and the step is still asked about in
-    /// the form that the spending pause recorded.
+    /// the form that the spending pause recorded, also when a seal has moved that pause out of the
+    /// open log.
     #[tokio::test]
     async fn spend_limit_a_question_keeps_its_form_when_the_allowed_step_is_cut() {
-        let owner = Arc::new(Owner::new());
-        owner.takes_unpriced.store(true, SeqCst);
-        owner.install(unpriced_facts());
-        *owner.deny.lock().unwrap() = Some(SECOND_UNPRICED);
-        let model = Model {
-            render: json!({}),
-            first_usage: Some(Usage {
-                input_tokens: Some(10),
-                output_tokens: Some(10),
-                ..Usage::default()
-            }),
-            ..Model::default()
-        };
-        let mut run = Run::new(owner.clone()).await;
-        let accounts = run.accounts();
-        let admission = run.admission(VENDOR, None, "apikey", &model);
-        let paused = run.start(&model, &accounts, admission).await;
-        assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
-
-        // Armed only now: a step that wrongly didn't pause would otherwise wait here for ever.
-        let (cut, reached) = oneshot::channel();
-        *model.cut_before_step_two.lock().unwrap() = Some(cut);
-        *owner.deny.lock().unwrap() = None;
-        {
-            let mut resumed = Box::pin(run.resume(&model, &accounts));
-            tokio::select! {
-                result = &mut resumed => panic!("the run ended before the cut: {result:?}"),
-                reached = reached => reached.unwrap(),
+        for sealed in [false, true] {
+            let owner = Arc::new(Owner::new());
+            owner.takes_unpriced.store(true, SeqCst);
+            owner.install(unpriced_facts());
+            *owner.deny.lock().unwrap() = Some(SECOND_UNPRICED);
+            let model = Model {
+                render: json!({}),
+                first_usage: Some(Usage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(10),
+                    ..Usage::default()
+                }),
+                ..Model::default()
+            };
+            let mut run = Run::new(owner.clone()).await;
+            let accounts = run.accounts();
+            let admission = run.admission(VENDOR, None, "apikey", &model);
+            let paused = run.start(&model, &accounts, admission).await;
+            assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+            if sealed {
+                run.session.seal(None, NOW).await.unwrap();
             }
-        }
-        assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
-        let before = owner.asked();
-        assert_eq!(before.last(), Some(&question(SECOND_UNPRICED, None)));
 
-        owner.install(catalog_facts());
-        run.reload().await;
-        let accounts = run.accounts();
-        run.seal_restart(&model, &accounts).await;
-        let finished = run.resume(&model, &accounts).await;
-        assert!(finished.paused.is_none());
-        assert_eq!(*model.sent.lock().unwrap(), [StepId(1), StepId(2)]);
-        assert_eq!(
-            owner.asked()[before.len()..],
-            [question(RUN, Some(0)), question(SECOND_UNPRICED, None)]
-        );
+            // Armed only now: a step that wrongly didn't pause would otherwise wait here for ever.
+            let (cut, reached) = oneshot::channel();
+            *model.cut_before_step_two.lock().unwrap() = Some(cut);
+            *owner.deny.lock().unwrap() = None;
+            {
+                let mut resumed = Box::pin(run.resume(&model, &accounts));
+                tokio::select! {
+                    result = &mut resumed => panic!("the run ended before the cut: {result:?}"),
+                    reached = reached => reached.unwrap(),
+                }
+            }
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+            let before = owner.asked();
+            assert_eq!(before.last(), Some(&question(SECOND_UNPRICED, None)));
+
+            owner.install(catalog_facts());
+            run.reload().await;
+            let accounts = run.accounts();
+            run.seal_restart(&model, &accounts).await;
+            let finished = run.resume(&model, &accounts).await;
+            assert!(finished.paused.is_none());
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1), StepId(2)]);
+            assert_eq!(
+                owner.asked()[before.len()..],
+                [question(RUN, Some(0)), question(SECOND_UNPRICED, None)],
+                "sealed {sealed}"
+            );
+        }
+    }
+
+    /// Looking for a step's earlier question reads storage at most once in a process, and only
+    /// when the run's start is behind a seal. A run whose sign-in needs no check never does.
+    #[tokio::test]
+    async fn spend_limit_the_search_for_an_earlier_question_reads_storage_at_most_once() {
+        for (method, sealed) in [("apikey", true), ("apikey", false), ("oauth", true)] {
+            let label = format!("{method}, sealed {sealed}");
+            let owner = Arc::new(Owner::new());
+            let (cut, reached) = oneshot::channel();
+            let model = Model {
+                render: json!({}),
+                first_usage: Some(Usage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(10),
+                    ..Usage::default()
+                }),
+                tool_steps: 2,
+                owner: Some(owner.clone()),
+                cut_before_step_two: Mutex::new(Some(cut)),
+                ..Model::default()
+            };
+            let mut run = Run::new(owner.clone()).await;
+            *owner.store.lock().unwrap() = Some(*run.session.backend());
+            let accounts = run.accounts();
+            let mut admission = run.admission(VENDOR, None, method, &model);
+            admission.stop_when =
+                serde_json::from_value(json!([{"type": "step_count", "n": 3}])).unwrap();
+            {
+                let mut run = Box::pin(run.start(&model, &accounts, admission));
+                tokio::select! {
+                    result = &mut run => panic!("the run ended before the cut: {result:?}"),
+                    reached = reached => reached.unwrap(),
+                }
+            }
+            let fresh = std::mem::take(&mut *owner.check_reads.lock().unwrap());
+            assert_eq!(fresh, [0, 0], "{label}");
+
+            run.reload().await;
+            let accounts = run.accounts();
+            run.seal_restart(&model, &accounts).await;
+            if sealed {
+                run.session.seal(None, NOW).await.unwrap();
+            }
+            let finished = run.resume(&model, &accounts).await;
+            assert!(finished.paused.is_none(), "{label}");
+            assert_eq!(model.sent.lock().unwrap().len(), 3, "{label}");
+            let reads = owner.check_reads.lock().unwrap().clone();
+            let [first, second] = reads[..] else {
+                panic!("{label}: two steps after the restart: {reads:?}")
+            };
+            assert_eq!(first > 0, method == "apikey" && sealed, "{label}: {first}");
+            assert_eq!(second, 0, "{label}");
+        }
     }
 
     #[tokio::test]

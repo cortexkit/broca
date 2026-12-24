@@ -1,7 +1,8 @@
 use super::*;
 
-fn routed_hold_and_duplicate() -> Scenario {
-    let mut hold = tool("hold_brief", ExecutionMode::Sequential);
+/// `name` is a tool of the held-call provider ([`HeldScript`]).
+pub(super) fn routed_hold_and_duplicate(name: &str) -> Scenario {
+    let mut hold = tool(name, ExecutionMode::Sequential);
     hold.module = Some("owner".into());
     let tools = vec![hold];
     let mut manifest = planned_manifest(&tools);
@@ -23,7 +24,7 @@ fn routed_hold_and_duplicate() -> Scenario {
     {
         *declarations_frozen = Some(Box::new(
             broca_records::record::FrozenProviderDeclarations {
-                routed_tools: Some(["hold_brief".to_owned()].into()),
+                routed_tools: Some([name.to_owned()].into()),
                 ..Default::default()
             },
         ));
@@ -37,8 +38,8 @@ fn routed_hold_and_duplicate() -> Scenario {
             answer(
                 "a1",
                 vec![
-                    call("h", "hold_brief", json!({"job":1,"machine":"laptop"})),
-                    call("h", "hold_brief", json!({"job":2})),
+                    call("h", name, json!({"job":1,"machine":"laptop"})),
+                    call("h", name, json!({"job":2})),
                 ],
                 FinishReason::ToolCalls,
             ),
@@ -49,7 +50,7 @@ fn routed_hold_and_duplicate() -> Scenario {
 
 #[tokio::test]
 async fn tool_routes_duplicate_held_id_has_one_owner_across_a_crash_cut() {
-    let scenario = routed_hold_and_duplicate();
+    let scenario = routed_hold_and_duplicate("hold_brief");
     let original = new_source(&scenario, None, scenario.steps.clone()).await;
     let before_answer = original
         .batch_ends

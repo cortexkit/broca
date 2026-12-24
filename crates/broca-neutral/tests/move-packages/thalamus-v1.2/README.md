@@ -1,4 +1,4 @@
-# thalamus-move-package-v1.1
+# thalamus-move-package-v1.2
 
 One move package per harness, in the contract's `harness-move/v1` form (`cortexkit-role-llm-runner` §9.29.6), written from one synthetic chat each by the runner's `every_harness_writes_what_its_messages_hold_with_and_without_a_border` test. No live installation, login or personal data was used.
 
@@ -14,6 +14,8 @@ A package is JSON lines: a header object first (`format`, the source, the newest
 The package's id and the session's name are different at each run, so `pkg_sample` and `sample-chat` stand in their place.
 
 Each entry has `facts` since version 1.1: what `session.read` serves beside the message (`harness_move.entry_facts`), so that an app shows a moved message as before. A word in them is a part id of the entry, a number a position in the message that the result slots rebuild. Everything else is as in version 1.
+
+Since version 1.2 the facts of a reply also have `reply_model`: the provider and model that wrote it, as its harness recorded them. A reply whose harness names no model has none; `antigravity`'s chat is such a case, because its steps don't name a model and the chat has no run that would. Nothing else changed.
 
 ## Cases
 

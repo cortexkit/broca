@@ -21,3 +21,6 @@ pub(super) async fn taken_back<P, T>(seams: &Seams<'_, P, T>) {
     }
     seal.take_back_unsent().await
 }
+
+#[cfg(test)]
+mod tests;
