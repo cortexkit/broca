@@ -2750,7 +2750,8 @@ pub enum ChoiceRefusal {
     Unavailable(RoutingUnavailable),
     /// The routing route could not open because the run's scope ended or is no longer live
     /// (`code` names which). Routing was never asked, so the session's previous account is not
-    /// reused: answered as `transient`, since a send under the scope's live epoch can be admitted.
+    /// reused: answered as `transient`, since a new send under the scope's live epoch can be
+    /// admitted. This send can't, so a queued one doesn't wait.
     ScopeEnded { code: String },
     /// The run's service level can't be approved as asked: refused as a permanent error, never
     /// answered with the session's previous account.
@@ -2769,7 +2770,7 @@ impl From<ChoiceRefusal> for broca_core::RunError {
             ChoiceRefusal::ServiceTier(refusal) => {
                 broca_core::RunError::Config(refusal.to_string())
             }
-            ChoiceRefusal::ScopeEnded { code } => broca_core::RunError::Transient(format!(
+            ChoiceRefusal::ScopeEnded { code } => broca_core::RunError::WaitingCantHelp(format!(
                 "the routing route could not open because the session's scope ended ({code}); \
                  no account was chosen and nothing was written"
             )),

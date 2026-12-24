@@ -2125,8 +2125,10 @@ keep their existing behavior and omit this diagnostic.
   reset above: the send stays `pending`, without `send_awaits`, one send of a session waits at a
   time, an interrupting send goes ahead at once, `session.retract` takes it back, nothing is
   recorded, and after a restart it asks anew. Every other refusal still ends the send at once: a
-  permanent one, a used-up account limit, whose refusal says when to try again, and one the send
-  may have caused itself. A send started directly is refused at once, as before.
+  permanent one, a used-up account limit, whose refusal says when to try again, one the send may
+  have caused itself, and a `transient` one that can't pass for this send: the session's scope has
+  ended, or the plan change waiting to apply is damaged in the store. A send started directly is
+  refused at once, as before.
 - **The run's own account after a quota wall:** routing may offer an account that already
   refused the step, once it has seen the account open again. The step takes such an account
   once more. An account that refused the step twice, or that lost its sign-in during the step,
