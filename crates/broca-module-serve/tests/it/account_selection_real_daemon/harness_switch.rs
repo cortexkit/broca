@@ -127,7 +127,9 @@ impl Switch {
         method: &str,
         params: Value,
     ) -> Result<Value, Value> {
-        let identity = self.rig.session(session);
+        // Agent Coordination files a Model Runner chat under this harness, and no other is exported.
+        let mut identity = self.rig.session(session);
+        identity.harness = "broca".into();
         let owner = Principal::Reserved {
             module_id: OWNER.into(),
         };
