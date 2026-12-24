@@ -36,6 +36,8 @@ paths rather than begin an empty history (`crates/broca-module-serve/src/state_r
   system-one.db             SQLite: System One decision batches and their facts
   grants.db                 SQLite: consent grants and held tool calls
   late-results.db           SQLite: late-result intake registrations
+  *.db.damaged-<time>       a damaged run-index.db, system-one.db or grants.db (below)
+  check-databases           has the next start check those three, after a start that failed
   media-uploads/            uploads waiting to be attached to a send
   agent-data/               state of Fonso moves to other computers (cuts and their fences)
   leases/                   per-session writer leases
@@ -70,6 +72,12 @@ process dies. A second process finding the lock held logs one ERROR naming the r
 non-zero at once, without writing to the root. The file holds no data and never marks a root
 as holding state. `broca-session` does not take it
 (`crates/broca-module-serve/src/state_root_lock.rs`).
+
+A start that finds `run-index.db`, `system-one.db` or `grants.db` damaged renames the file to
+`<name>.damaged-<UTC time>`, together with SQLite's files beside it, and goes on with an empty
+one. Only SQLite's "corrupt" and "not a database" count as damage. Broca never deletes the
+renamed file, and `ck doctor` says what was lost for as long as it is there
+(`crates/broca-module-serve/src/start_databases.rs`).
 
 Retention publishes an expiry marker at
 `session-store-ephemeral/expired/<addr>/<session_id>` before deleting a session's head, logs

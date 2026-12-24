@@ -55,6 +55,10 @@ const SYSTEM_ONE_RELEASE_WAIT: Duration = Duration::from_secs(5);
 /// sends read the session store before it lists every session's head.
 const LEASE_SWEEP_DELAY: Duration = Duration::from_secs(300);
 
+/// Set from the first database a start opens until the start serves. An error in between may be
+/// damage that no open noticed.
+static OPENING_DATABASES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // Before any thread starts and any large buffer is freed. See the function for why.
     broca_memory_relief::map_large_buffers();
@@ -74,6 +78,11 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // reason for the stop. Before the logger is installed the line goes nowhere.
     if let Err(error) = &served {
         tracing::error!(target: "lifecycle", %error, "ck-broca stops because of an error");
+        if OPENING_DATABASES.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(root) = broca_module_serve::state_root::resolve_state_root() {
+                broca_module_serve::start_databases::note_failed_start(&root);
+            }
+        }
     }
     served?;
     Ok(ExitCode::SUCCESS)
@@ -442,6 +451,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let databases = broca_module_serve::start_databases::StartDatabases::begin(
         broca_module_serve::start_databases::LOCK_WAIT,
     );
+    databases.check_after_failed_start(&state_root);
+    OPENING_DATABASES.store(true, std::sync::atomic::Ordering::Relaxed);
     // This store takes a database it can't open for damaged, and makes it again.
     databases.wait_for_lock(&state_root.join(broca_module_serve::held_runtime::LATE_RESULTS_DB));
     let held_runtime = broca_module_serve::held_runtime::HeldRuntime::build(
@@ -1264,6 +1275,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         })
     };
     startup.finished("start_background_services");
+    OPENING_DATABASES.store(false, std::sync::atomic::Ordering::Relaxed);
     let serving = broca_module_serve::serve::serve_supervised(
         &conn_path,
         gated.connection,

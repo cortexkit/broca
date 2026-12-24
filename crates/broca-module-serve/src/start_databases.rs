@@ -1,8 +1,15 @@
-//! Opening broca's databases at its start, when another program may still hold one of them
-//! locked, such as a backup or a tool that copies the data folder.
+//! Opening broca's databases at its start: one that another program still holds locked, such as a
+//! backup or a tool that copies the data folder, is waited for, and a damaged one is replaced by
+//! an empty one, because no chat is kept in any of them.
+//!
+//! The damaged file is kept beside the new one, under a name [`is_set_aside`] knows, and
+//! `ck doctor` tells what was lost for as long as it is there. Damage that only a later step of
+//! the start meets ends that start. [`note_failed_start`] then has the next start check every
+//! database before it opens them.
 
 use std::cell::Cell;
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// How long one start waits for locked databases, all of them together. Nobody answers the
@@ -11,6 +18,16 @@ use std::time::{Duration, Instant};
 pub const LOCK_WAIT: Duration = Duration::from_secs(45);
 /// The pause between two tries. Each store waits for a lock by itself too, for five seconds.
 const LOCK_PAUSE: Duration = Duration::from_millis(100);
+
+/// The databases a start replaces when they are damaged.
+pub const REPLACED: [&str; 3] = ["run-index.db", "system-one.db", "grants.db"];
+/// What follows a database's name in the name of its damaged file, before the time.
+const SET_ASIDE: &str = ".damaged-";
+/// The files SQLite keeps beside a database. Renamed with it, so that the kept file stays whole
+/// and the new database never meets the old one's.
+const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
+/// Says that the last start ended after it had begun to open its databases.
+const CHECK_NEXT: &str = "check-databases";
 
 /// The databases of one start, which share one wait.
 pub struct StartDatabases {
@@ -26,9 +43,40 @@ impl StartDatabases {
         }
     }
 
-    /// Opens the database at `path` with `open`, trying again while another program holds it
-    /// locked and the shared wait lasts.
+    /// Checks every database in `root` when the last start failed over them, and sets damaged
+    /// ones aside. Call it before the first of them is opened.
+    pub fn check_after_failed_start(&self, root: &Path) {
+        let note = root.join(CHECK_NEXT);
+        if !note.is_file() {
+            return;
+        }
+        for name in REPLACED {
+            let path = root.join(name);
+            if path.is_file() && is_damaged(&path) {
+                set_aside(&path);
+            }
+        }
+        // Left there, it only costs the next start this check.
+        let _ = std::fs::remove_file(note);
+    }
+
+    /// Opens the database at `path` with `open`. While another program holds it locked and the
+    /// shared wait lasts, it is tried again. A damaged one is set aside, and `open` makes a new
+    /// one.
     pub fn open<T, E: std::fmt::Display>(
+        &self,
+        path: &Path,
+        mut open: impl FnMut(&Path) -> Result<T, E>,
+    ) -> Result<T, E> {
+        match self.open_waiting(path, &mut open) {
+            Err(error) if !is_locked(&error) && is_damaged(path) && set_aside(path) => {
+                self.open_waiting(path, open)
+            }
+            result => result,
+        }
+    }
+
+    fn open_waiting<T, E: std::fmt::Display>(
         &self,
         path: &Path,
         mut open: impl FnMut(&Path) -> Result<T, E>,
@@ -62,7 +110,7 @@ impl StartDatabases {
         if !path.is_file() {
             return;
         }
-        let _ = self.open(path, |path| {
+        let _ = self.open_waiting(path, |path| {
             let connection = broca_store::open_sqlite_writer(
                 path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -78,6 +126,91 @@ impl StartDatabases {
 /// on: "database is locked", "database table is locked", "The database file is locked".
 fn is_locked(error: &impl std::fmt::Display) -> bool {
     error.to_string().contains("is locked")
+}
+
+/// Leaves the note that has the next start check the databases in `root`.
+pub fn note_failed_start(root: &Path) {
+    let _ = broca_owner_only::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .open(root.join(CHECK_NEXT));
+}
+
+/// Whether SQLite calls the database at `path` damaged: it isn't a database, or its pages don't
+/// fit together. A lock, a full disk or missing rights are never damage. Nor is a value that
+/// breaks a rule of its table, which `quick_check` reports too: the file itself is whole.
+fn is_damaged(path: &Path) -> bool {
+    use rusqlite::{ErrorCode, OpenFlags};
+    let checked = broca_store::open_sqlite_writer(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|connection| {
+        connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
+    });
+    match checked {
+        Ok(found) => {
+            found != "ok"
+                && !found.contains(" value in ")
+                && !found.starts_with("CHECK constraint failed")
+        }
+        Err(rusqlite::Error::SqliteFailure(error, _)) => matches!(
+            error.code,
+            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Renames the damaged database at `path` and the files SQLite kept with it. Whether it is out
+/// of the way.
+fn set_aside(path: &Path) -> bool {
+    let with = |base: &Path, suffix: &str| {
+        let mut name = base.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let stamp = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+        .format("%Y%m%dT%H%M%SZ")
+        .to_string();
+    let aside = (0..)
+        .map(|attempt| match attempt {
+            0 => with(path, &format!("{SET_ASIDE}{stamp}")),
+            attempt => with(path, &format!("{SET_ASIDE}{stamp}.{attempt}")),
+        })
+        .find(|aside| !aside.exists())
+        .expect("an unused name");
+    // The database itself comes last. A start that ends in between finds it again, still damaged,
+    // while a new database beside the old one's journal would take over the journal's pages.
+    for suffix in SIDECARS {
+        match broca_owner_only::rename(with(path, suffix), with(&aside, suffix)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                log_not_set_aside(path, &error);
+                return false;
+            }
+            _ => {}
+        }
+    }
+    if let Err(error) = broca_owner_only::rename(path, &aside) {
+        log_not_set_aside(path, &error);
+        return false;
+    }
+    tracing::warn!(target: "store", path = %aside.display(),
+        "a damaged database was set aside and an empty one takes its place; ck doctor says what was lost");
+    true
+}
+
+fn log_not_set_aside(path: &Path, error: &std::io::Error) {
+    tracing::error!(target: "store", path = %path.display(), %error,
+        "a damaged database could not be set aside");
+}
+
+/// Whether the file `name` is the damaged file of the database `database`, and not one of the
+/// files SQLite kept beside it.
+pub fn is_set_aside(name: &OsString, database: &str) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(database)?.strip_prefix(SET_ASIDE))
+        .is_some_and(|rest| !SIDECARS.iter().any(|sidecar| rest.ends_with(sidecar)))
 }
 
 #[cfg(test)]
@@ -157,6 +290,101 @@ mod tests {
                 holder.join().unwrap();
             }
         });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn set_aside_files(root: &Path, database: &str) -> Vec<PathBuf> {
+        std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| is_set_aside(&entry.file_name(), database))
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    /// A database that isn't one any more is kept under another name, and the start goes on with
+    /// an empty one. The next start opens that one and sets nothing aside.
+    #[test]
+    fn a_damaged_database_is_kept_and_replaced() {
+        for (name, open) in STORES {
+            let root = root(&format!("damaged-{name}"));
+            let path = root.join(name);
+            open(&path).unwrap();
+            std::fs::write(&path, vec![0x5a; 8192]).unwrap();
+            for sidecar in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(root.join(format!("{name}{sidecar}")));
+            }
+            open(&path).expect_err("a start without the replacement ends here");
+            let databases = StartDatabases::begin(LOCK_WAIT);
+            for _ in 0..2 {
+                databases.open(&path, open).unwrap();
+                let kept = set_aside_files(&root, name);
+                assert_eq!(kept.len(), 1, "{name}: {kept:?}");
+                assert_eq!(std::fs::read(&kept[0]).unwrap(), vec![0x5a; 8192]);
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// Damage deeper in the file doesn't stop the open, but a later step of the start. That start
+    /// leaves a note, and the next one finds the damage before it opens anything.
+    #[test]
+    fn deeper_damage_is_found_by_the_start_after_a_failed_one() {
+        let root = root("deeper");
+        let path = root.join("grants.db");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE fixture (id INTEGER PRIMARY KEY, body BLOB);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+                 INSERT INTO fixture SELECT i, zeroblob(1000) FROM n;",
+            )
+            .unwrap();
+        drop(connection);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let half = bytes.len() / 2;
+        bytes[half..].fill(0x5a);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let databases = StartDatabases::begin(LOCK_WAIT);
+        databases.check_after_failed_start(&root);
+        assert!(set_aside_files(&root, "grants.db").is_empty());
+        note_failed_start(&root);
+        databases.check_after_failed_start(&root);
+        assert_eq!(set_aside_files(&root, "grants.db").len(), 1);
+        assert!(!path.exists());
+        assert!(!root.join(CHECK_NEXT).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A lock, a full disk or a folder where the database belongs is no damage, and a whole
+    /// database survives the check after a failed start.
+    #[test]
+    fn only_damage_replaces_a_database() {
+        let root = root("whole");
+        for (name, open) in STORES {
+            open(&root.join(name)).unwrap();
+        }
+        note_failed_start(&root);
+        let databases = StartDatabases::begin(Duration::ZERO);
+        databases.check_after_failed_start(&root);
+        let path = root.join("grants.db");
+        let (release, holder) = lock(&path);
+        assert!(databases.open(&path, |path| STORES[2].1(path)).is_err());
+        drop(release);
+        holder.join().unwrap();
+        databases
+            .open(&path, |_| Err::<(), _>("database or disk is full"))
+            .unwrap_err();
+        let folder = root.join("folder.db");
+        std::fs::create_dir(&folder).unwrap();
+        databases
+            .open(&folder, |path| STORES[2].1(path))
+            .unwrap_err();
+        for (name, _) in STORES {
+            assert!(set_aside_files(&root, name).is_empty(), "{name}");
+        }
+        assert!(folder.is_dir());
         std::fs::remove_dir_all(root).unwrap();
     }
 

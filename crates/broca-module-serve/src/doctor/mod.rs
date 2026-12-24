@@ -17,6 +17,7 @@ use cortexkit_doctor::{Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, S
 mod catalog;
 mod disk;
 mod permissions;
+mod replaced;
 mod settings_check;
 mod state;
 mod stores;
@@ -66,6 +67,7 @@ fn check_with_env(
     };
 
     let mut findings = state::checks(&state_root, root_exists)?;
+    findings.extend(replaced::checks(&state_root, root_exists)?);
     findings.extend(settings_check::checks(&settings_file)?);
     findings.extend(catalog::checks(&state_root));
     findings.extend(disk::checks(&state_root, root_exists)?);
