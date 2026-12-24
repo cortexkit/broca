@@ -948,7 +948,8 @@ async fn account_selection_refusals_say_by_their_code_whether_to_wait() {
 /// `error.provider_code` from the same mapping as a direct send's refusal code, with its class and
 /// retry hint: `account_limit_exhausted` for an exhausted pool, `account_selection_refused` for
 /// another transient code, `account_selection_final` for a permanent one. A quota recheck time is
-/// kept in the routing detail, not served as the provider's reset.
+/// kept in the routing detail, not served as the provider's reset. A send whose refusal passes
+/// by itself, such as `account_selection_unavailable`, stays queued and is no case here.
 #[tokio::test]
 async fn a_queued_send_refused_by_routing_ends_with_the_refusal_code() {
     let samples = std::env::var_os("BROCA_ACCOUNT_WAIT_SAMPLES").map(PathBuf::from);
@@ -970,7 +971,7 @@ async fn a_queued_send_refused_by_routing_ends_with_the_refusal_code() {
             "permanent",
         ),
         (
-            json!({"code": "account_selection_unavailable", "message": "unavailable",
+            json!({"code": "store_error", "message": "store failed",
                 "detail": {"retry_after_s": 30}}),
             "account_selection_refused",
             "transient",
@@ -1096,11 +1097,12 @@ async fn a_queued_send_refused_by_routing_ends_with_the_refusal_code() {
 }
 
 /// An ordered send (`["steer", "idle_start"]`, as prefrontal sends to a head) on an idle session
-/// starts its run as it is admitted. When routing gives that run no account decision, the send is
+/// starts its run as it is admitted. When routing has no account left for that run, the send is
 /// already queued durably, so the sender hears `pending` with its submission id, not an error. The
 /// send then ends with the refusal: `session.send_status` answers it finished with reason `error`,
-/// and `run.status` for its run carries the whole transient `routing_unavailable` error. Nothing
+/// and `run.status` for its run carries the whole transient `account_limit_exhausted` error. Nothing
 /// reaches the transcript, so the sender must read the end to know the message was not delivered.
+/// (A refusal that passes, as when routing doesn't answer, leaves the send queued instead.)
 #[tokio::test]
 async fn an_ordered_send_refused_at_its_own_start_is_pending_then_ends_with_the_refusal() {
     let samples = std::env::var_os("BROCA_ORDERED_REFUSAL_SAMPLES").map(PathBuf::from);
@@ -1116,8 +1118,15 @@ async fn an_ordered_send_refused_at_its_own_start_is_pending_then_ends_with_the_
         "{}",
         String::from_utf8_lossy(&first.body)
     );
-    *rig.executor.error.lock().unwrap() = Some(RunError::RoutingUnavailable(
-        broca_core::RoutingUnavailable::no_decision_within_budget(1_500),
+    *rig.executor.error.lock().unwrap() = Some(RunError::AccountSelectionRefused(
+        broca_core::AccountSelectionRefusal {
+            routing_code: "account_pool_exhausted".into(),
+            retry_after_s: Some(60),
+            resets_at_ms: None,
+            routing_detail: None,
+            decision_id: None,
+            class: broca_protocol::ErrorClass::Transient,
+        },
     ));
     let sent = rig
         .send_with(
@@ -1184,6 +1193,6 @@ async fn an_ordered_send_refused_at_its_own_start_is_pending_then_ends_with_the_
     let run: Value = serde_json::from_slice(&run.body).unwrap();
     let error = &run["result"]["error"];
     assert_eq!(run["result"]["state"], "error", "{run}");
-    assert_eq!(error["provider_code"], "routing_unavailable", "{run}");
+    assert_eq!(error["provider_code"], "account_limit_exhausted", "{run}");
     assert_eq!(error["class"], "transient", "{run}");
 }

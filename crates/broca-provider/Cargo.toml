@@ -39,7 +39,7 @@ test-loopback-credentials = []
 bench = ["dep:broca-replay", "dep:subc-protocol", "dep:subc-transport"]
 # The live Anthropic provider (LiveAnthropicProvider): a real HTTP/SSE front for
 # Provider::step. OFF by default so the pure normalize path stays reqwest-free.
-live = ["dep:reqwest", "dep:rustls", "dep:broca-core", "dep:broca-records", "dep:futures", "dep:async-trait", "dep:httpdate", "dep:chrono", "dep:rand", "dep:tokio-util", "dep:tokio-tungstenite", "dep:tungstenite", "dep:flate2", "tokio/rt"]
+live = ["dep:reqwest", "dep:hyper-util", "dep:rustls", "dep:broca-core", "dep:broca-records", "dep:futures", "dep:async-trait", "dep:httpdate", "dep:chrono", "dep:rand", "dep:tokio-util", "dep:tokio-tungstenite", "dep:tungstenite", "dep:flate2", "tokio/rt"]
 
 [dependencies]
 broca-owner-only.workspace = true
@@ -74,6 +74,9 @@ tokio.workspace = true
 # (gzip, deflate, br, zstd). Only the client used for `api.anthropic.com` turns them on; the client
 # for every other host leaves them off, so those requests carry no `accept-encoding` header.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "stream", "json", "gzip", "deflate", "brotli", "zstd"], optional = true }
+# The proxy settings as reqwest itself reads them, to know whether a request goes through a proxy.
+# reqwest already depends on this crate with this feature, so nothing new is compiled.
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"], optional = true }
 rustls = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }

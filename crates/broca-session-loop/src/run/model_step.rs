@@ -147,6 +147,8 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
             None => {}
         }
     }
+    let taken_back = offline_pause::taken_back(seams);
+    tokio::pin!(taken_back);
     let outcome = loop {
         // Biased: the cancel is checked before each event, as broca-core's run loop checks it
         // before its step.
@@ -155,6 +157,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
             biased;
             _ = seams.cancel.cancelled() => break Err(StepFailure::Cancelled),
             event = events.recv() => event,
+            () = &mut taken_back => break Err(StepFailure::Restarted),
             () = display::until(deadline) => {
                 join.flush_due(lanes, step_mid.as_deref(), live_display).await;
                 continue;
@@ -338,6 +341,26 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
             .await;
         if let Ok(result) = drained {
             result?;
+        }
+    }
+    // The attempts the step made before it waited for a network were handed over before the wait
+    // began, but may not have been read yet.
+    if matches!(outcome, Err(StepFailure::Restarted)) {
+        while let Ok(event) = events.try_recv() {
+            if let NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }) = event {
+                record_attempt(
+                    writer,
+                    history_parts,
+                    seams,
+                    run_id,
+                    step_id,
+                    attempt,
+                    &context,
+                    selection,
+                    responses_removals.as_deref_mut(),
+                )
+                .await?;
+            }
         }
     }
     if outcome

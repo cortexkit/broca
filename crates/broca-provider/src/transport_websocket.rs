@@ -1239,7 +1239,7 @@ async fn drive_socket(
             .await
         }
     };
-    client.certificates.answered(&request.url);
+    client.answered(&request.url);
     let mut retirement = ContinuationAttempt {
         session,
         socket: &socket,

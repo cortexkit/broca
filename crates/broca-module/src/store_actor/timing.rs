@@ -93,7 +93,7 @@ impl Event {
             | Self::Collect
             | Self::AccountLimit(_)
             | Self::SpendLimit
-            | Self::SavedReset
+            | Self::QueuedSend
             | Self::RestartRetry => None,
         }
     }

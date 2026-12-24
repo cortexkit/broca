@@ -472,13 +472,12 @@ async fn send_waits_for_a_refused_creating_send_to_discard_its_session() {
 
 /// A send ordered to start a run when the session is idle (`idle_start`) is answered `pending`,
 /// and its run starts in the background. When routing can't be reached for that run's account,
-/// the run ends with the refusal at once: `run.status` reads a transient `routing_unavailable`
-/// error and `session.send_status` reads the send finished with an error, without any later send
-/// waking the session, and admission is never retried for it.
+/// the send stays queued: `run.status` and `session.send_status` go on reading `pending`. Its run
+/// is asked for again without any later send waking the session, and both then read its end.
 #[tokio::test]
-async fn an_idle_start_send_routing_cant_admit_reads_as_an_error_on_both_status_surfaces() {
+async fn an_idle_start_send_routing_cant_admit_yet_is_pending_on_both_surfaces_and_then_runs() {
     let executor = Arc::new(FailingExecutor {
-        script: Arc::new(StubProvider::new(vec![text_step("a1", "never asked")])),
+        script: Arc::new(StubProvider::new(vec![text_step("a1", "answered later")])),
         fails_next: AtomicBool::new(false),
         fail: Notify::new(),
         temporarily_refuse_resume: AtomicBool::new(false),
@@ -515,29 +514,32 @@ async fn an_idle_start_send_routing_cant_admit_reads_as_an_error_on_both_status_
         .expect("the session opens");
     assert!(matches!(sent, SendOutcome::Pending { .. }), "{sent:?}");
 
-    let status = side.until_state("r1", "error").await;
-    assert_eq!(status["error"]["class"], "transient", "{status}");
-    assert_eq!(
-        status["error"]["provider_code"], "routing_unavailable",
-        "{status}"
-    );
-    let send_status = serde_json::to_value(
-        side.registry
-            .send_status(&side.key, "refused", None)
-            .await
-            .expect("the send's fate reads"),
-    )
-    .unwrap();
-    assert_eq!(send_status["state"], "finished", "{send_status}");
-    assert_eq!(send_status["reason"], "error", "{send_status}");
-    assert!(
-        !executor.routing_unreachable_next.load(Ordering::SeqCst),
-        "the refused run was admitted once"
-    );
+    broca_test_support::wait_until("the run is refused once", || async {
+        if executor.routing_unreachable_next.load(Ordering::SeqCst) {
+            Err("not asked for yet".into())
+        } else {
+            Ok(())
+        }
+    })
+    .await;
+    let send_status = || async {
+        let status = side.registry.send_status(&side.key, "refused", None).await;
+        serde_json::to_value(status.expect("the send's fate reads")).unwrap()
+    };
+    // The next try is two seconds away.
+    assert_eq!(side.run_status("r1").await["state"], "pending");
+    assert_eq!(send_status().await["state"], "pending");
     assert!(
         executor.script.calls().is_empty(),
         "no model request is sent for a run routing can't admit"
     );
+
+    let status = side.until_state("r1", "completed").await;
+    assert!(status.get("error").is_none(), "{status}");
+    let ended = send_status().await;
+    assert_eq!(ended["state"], "finished", "{ended}");
+    assert_eq!(ended["reason"], "completed", "{ended}");
+    assert_eq!(executor.script.calls().len(), 1);
 }
 
 #[tokio::test]

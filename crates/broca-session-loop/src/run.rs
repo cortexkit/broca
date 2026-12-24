@@ -93,6 +93,7 @@ use dispatch_records::{terminal, terminal_with_reason};
 mod client_fallback;
 mod live_step;
 mod mid_run;
+mod offline_pause;
 mod post_hooks;
 pub use mid_run::{defers_reply_method_start, tests_mid_run_refresh};
 use post_hooks::{post_assistant, post_tool};
@@ -2833,6 +2834,9 @@ where
             Err(StepFailure::Cancelled) => {
                 return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled).await;
             }
+            Err(StepFailure::Restarted) => {
+                return stops::pause_before_batch(writer, seams, admission).await;
+            }
             Err(StepFailure::NotSent) => unreachable!("only a fallback retry goes unsent"),
             Err(StepFailure::Error(error, retries, limited)) => {
                 // The error names the run's account or credential where it is scoped to one.
@@ -4145,6 +4149,8 @@ impl Served {
 
 enum StepFailure {
     Cancelled,
+    /// broca restarts, and the step waited for a network with no request out.
+    Restarted,
     /// A fallback retry the provider never sent (only a refused step's retry can be one).
     NotSent,
     /// The step failed, after this many retries. `limited` is its last attempt the provider

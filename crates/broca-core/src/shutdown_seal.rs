@@ -20,6 +20,10 @@
 //! [`ShutdownSeal::seal_and_wait`], whose wait is bounded by its caller. A provider that never
 //! uses this signal (every in-process provider) never reports an attempt in flight, so sealing
 //! it costs nothing.
+//!
+//! The run itself uses the seal too, while its step waits for a network with nothing sent: a
+//! restart then takes the step back ([`ShutdownSeal::take_back_unsent`]) instead of waiting for
+//! it, and the run sends it again afterwards.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -42,6 +46,7 @@ pub struct ShutdownSeal {
     inner: Arc<Inner>,
     routed_model: Option<ModelHandle>,
     request_facts: Option<Arc<SentRequestFacts>>,
+    waits_out_outages: bool,
 }
 
 #[derive(Default)]
@@ -71,6 +76,10 @@ struct Inner {
 struct State {
     sealed: bool,
     in_flight: bool,
+    /// The step waits for a network, with no request out.
+    waits_unsent: bool,
+    /// The run took such a step back, so none of its attempts may start any more.
+    taken_back: bool,
     /// Set when the actor's wait ran out: a record handed over afterwards is dropped, so the
     /// stopped run's seal writes nothing for an attempt the actor stopped waiting for.
     gave_up: bool,
@@ -100,7 +109,21 @@ impl ShutdownSeal {
             }),
             routed_model: None,
             request_facts: None,
+            waits_out_outages: false,
         }
+    }
+
+    /// The run's steps may wait for a network for as long as there is none. Without this a step
+    /// gives up after the time a request that can't connect is tried for: the caller of a
+    /// one-shot run waits in a call with a deadline of its own.
+    pub fn waiting_out_outages(mut self) -> Self {
+        self.waits_out_outages = true;
+        self
+    }
+
+    /// Transport side: whether a step waits for as long as there is no network.
+    pub fn waits_out_outages(&self) -> bool {
+        self.waits_out_outages
     }
 
     /// Keep sharing the run's stop signal, but label attempts handed over through this
@@ -194,16 +217,44 @@ impl ShutdownSeal {
     }
 
     /// Transport side: an HTTP attempt is about to start. Returns false once the seal has
-    /// tripped, in which case the attempt must not start. Checked under the same lock the seal
+    /// tripped or the run took the step back, in which case the attempt must not start. Checked under the same lock the seal
     /// trips under, so an attempt either starts before the seal looks (and the seal waits for
     /// its record) or never starts.
     pub fn begin_attempt(&self) -> bool {
         let mut state = self.inner.state.lock().unwrap();
-        if state.sealed {
+        if state.sealed || state.taken_back {
             return false;
         }
         state.in_flight = true;
         true
+    }
+
+    /// Transport side: the step starts or stops waiting for a network. Everything the run needs
+    /// of the step's earlier attempts must be in its hands when the wait starts.
+    pub fn set_waits_unsent(&self, waits: bool) {
+        lock(&self.inner.state).waits_unsent = waits;
+        self.inner.changed.notify_waiters();
+    }
+
+    /// Run side: resolves once the step waits for a network, having taken the step back: none of
+    /// its attempts starts afterwards. Decided under the lock [`Self::begin_attempt`] takes, so
+    /// a step whose network comes back at the same moment is either taken back unsent or goes
+    /// on. Dropped before it resolves, it changed nothing.
+    pub async fn take_back_unsent(&self) {
+        loop {
+            // Registered before the state is read, so a wait that starts in between is seen.
+            let changed = self.inner.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut state = lock(&self.inner.state);
+                if state.waits_unsent {
+                    state.taken_back = true;
+                    return;
+                }
+            }
+            changed.await;
+        }
     }
 
     /// Transport side: the attempt that [`Self::begin_attempt`] started ended on its own, and
@@ -341,6 +392,27 @@ mod tests {
         assert_eq!(sealed.step_id, StepId(3));
         assert_eq!(sealed.attempt, attempt());
         assert_eq!(seal.take_handed_over(), None);
+    }
+
+    /// A step that waits for a network can be taken back, and then none of its attempts starts; a
+    /// step with an attempt out can't.
+    #[tokio::test]
+    async fn only_a_step_that_waits_unsent_is_taken_back() {
+        let seal = ShutdownSeal::default();
+        assert!(seal.begin_attempt());
+        let run = seal.clone();
+        let taken = run.take_back_unsent();
+        tokio::pin!(taken);
+        assert!(futures::poll!(&mut taken).is_pending());
+        seal.end_attempt();
+        seal.set_waits_unsent(true);
+        seal.set_waits_unsent(false);
+        assert!(futures::poll!(&mut taken).is_pending());
+        assert!(seal.begin_attempt(), "the step went on");
+        seal.end_attempt();
+        seal.set_waits_unsent(true);
+        assert!(futures::poll!(&mut taken).is_ready());
+        assert!(!seal.begin_attempt(), "the step was taken back");
     }
 
     /// A transport that doesn't hand over within the bound leaves nothing, even when its

@@ -2,14 +2,16 @@
 
 use super::*;
 
-// Give short network outages time to recover. The first failure fixes the cutoff for the
-// whole step: no retry may start at or after it, but a send already in progress can finish.
+// Give a provider that can't be reached time to come back. The first failure fixes the cutoff:
+// no retry may start at or after it, but a send already in progress can finish. Time in which
+// this computer has no network at all doesn't count, and a new cutoff is fixed after it.
 const NETWORK_RETRY_WINDOW: Duration = Duration::from_secs(30 * 60);
 // Back off to minute-scale probes so an outage does not keep all waiting runs dialing.
 pub(super) const NETWORK_RETRY_CAP: Duration = Duration::from_secs(60);
 
 pub(super) struct NetworkRetry {
     certificates: Arc<certificate::HostCertificates>,
+    network: Arc<network::Network>,
     /// Since when the host's certificate has been refused, and for how long the step waits for
     /// it when that is shorter than an outage. A failure of another kind starts it afresh.
     refused_certificate: Option<(RetryMark, Option<Duration>)>,
@@ -27,9 +29,10 @@ pub(super) fn is_unconnectable(failure: &AttemptFailure, trace: &AttemptTrace) -
 }
 
 impl NetworkRetry {
-    pub(super) fn new(certificates: &Arc<certificate::HostCertificates>) -> Self {
+    pub(super) fn new(client: &ProviderHttpClient) -> Self {
         Self {
-            certificates: Arc::clone(certificates),
+            certificates: Arc::clone(&client.certificates),
+            network: Arc::clone(&client.network),
             refused_certificate: None,
             first_failure: None,
             next_delay: None,
@@ -67,11 +70,30 @@ impl NetworkRetry {
             self.refused_certificate = Some((failed_at, window));
         }
         let use_codex = codex_retry::applies(request.family);
-        let nominal_delay = self.next_delay.unwrap_or(if use_codex {
+        let first_delay = if use_codex {
             codex_retry::INITIAL_CONNECTION_RETRY_DELAY
         } else {
             attempt_policy::BASE_RETRY_DELAY
-        });
+        };
+        // A refused certificate was shown by something that could be reached.
+        if backoff.seal.waits_out_outages()
+            && !certificate::is_refused(&error)
+            && self.network.can_tell(&request.url)
+        {
+            match self.wait_out_outage(backoff, request, failed_at).await {
+                None => return Ok(false),
+                Some(false) => {}
+                // The request goes out at once. Should it fail again, the provider gets the
+                // whole time.
+                Some(true) => {
+                    self.first_failure = Some(backoff.clock.mark());
+                    self.next_delay = Some(first_delay);
+                    self.pending_error = None;
+                    return Ok(backoff.reset_display().await);
+                }
+            }
+        }
+        let nominal_delay = self.next_delay.unwrap_or(first_delay);
         self.next_delay = Some((nominal_delay * 2).min(NETWORK_RETRY_CAP));
         let remaining = self.remaining(backoff.clock);
         if !remaining.is_zero() {
@@ -98,6 +120,47 @@ impl NetworkRetry {
             return Err(error);
         }
         Ok(backoff.reset_display().await)
+    }
+
+    /// Waits while this computer has no network. Says whether there was a wait, or `None` when
+    /// the step was stopped meanwhile.
+    async fn wait_out_outage(
+        &self,
+        backoff: &retry_wait::Backoff<'_>,
+        request: &PreparedHttpRequest,
+        failed_at: RetryMark,
+    ) -> Option<bool> {
+        let run_id = request.run_id.as_deref();
+        let mut waits = false;
+        let waited = backoff
+            .until_there_is_a_network(
+                &self.network,
+                &request.url,
+                run_id,
+                (failed_at.at, now_millis()),
+                || {
+                    waits = true;
+                    record_decision("retrying", "no_network");
+                    tracing::info!(
+                        target: "provider",
+                        provider = provider_of(request),
+                        run_id,
+                        "a model step waits until this computer has a network"
+                    );
+                },
+            )
+            .await;
+        if waits {
+            tracing::info!(
+                target: "provider",
+                provider = provider_of(request),
+                run_id,
+                waited_ms = backoff.clock.elapsed_since(failed_at).as_millis() as u64,
+                network = waited.is_some(),
+                "a model step stopped waiting for a network"
+            );
+        }
+        waited
     }
 
     /// Also checked just before a retry starts, since preparing it can take time.
