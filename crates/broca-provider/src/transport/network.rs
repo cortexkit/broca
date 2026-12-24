@@ -113,6 +113,10 @@ impl Network {
 
     /// Whether there is a network, for a request to `url` that failed to connect at `failed_at`.
     pub(super) async fn is_there(&self, url: &str, failed_at: Instant) -> bool {
+        self.ask(Some(url), failed_at).await
+    }
+
+    async fn ask(&self, url: Option<&str>, failed_at: Instant) -> bool {
         if self.provider_answered_since(failed_at) {
             return true;
         }
@@ -127,7 +131,8 @@ impl Network {
         answers
             .out_of_reach
             .retain(|_, at| now < *at + ANSWER_STANDS);
-        let own = reqwest::Url::parse(url).ok().and_then(|url| {
+        let own = url.and_then(|url| {
+            let url = reqwest::Url::parse(url).ok()?;
             let host = url.host_str()?.trim_matches(['[', ']']).to_owned();
             Some((host, url.port_or_known_default()?))
         });
@@ -159,7 +164,22 @@ impl Network {
     }
 }
 
+/// The question of a caller that has no request URL to check, as a send that waits in the queue.
+#[async_trait]
+impl broca_core::network::NetworkCheck for Network {
+    async fn is_there(&self, failed_at: Instant) -> bool {
+        // Behind a proxy a direct connection tells nothing, so there is a network, as for a
+        // request that goes through one.
+        !self.can_tell(&format!("https://{}/", COMMON_HOST.0)) || self.ask(None, failed_at).await
+    }
+}
+
 impl ProviderHttpClient {
+    /// Whether this computer has a network, as this client's requests ask it.
+    pub fn network_check(&self) -> Arc<dyn broca_core::network::NetworkCheck> {
+        Arc::clone(&self.network) as Arc<dyn broca_core::network::NetworkCheck>
+    }
+
     /// The host of `url` answered a request.
     pub(super) fn answered(&self, url: &str) {
         self.certificates.answered(url);

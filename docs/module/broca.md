@@ -567,8 +567,9 @@ vault lists for the Model Runner, and compare the list with the login the failed
 happens next depends on whether this computer has a connection at all:
 
 - *There is no connection.* The chat waits for as long as it takes and goes on by itself within
-  about 15 seconds of the connection coming back. Nothing is lost, also when the computer or the
-  Model Runner restarts meanwhile. You can stop the turn as usual.
+  about 15 seconds of the connection coming back. Messages you send meanwhile wait behind it, in
+  their order. Nothing is lost, also when the computer or the Model Runner restarts meanwhile. You
+  can stop the turn and take waiting messages back as usual.
 - *Only this provider can't be reached.* The Model Runner tries again for 30 minutes and then ends
   the turn with an error. The time without any connection doesn't count.
 
@@ -577,6 +578,12 @@ To tell the two apart, the Model Runner opens a connection to the provider and t
 sending anything. It doesn't do this for a model on your own computer or network, or when the
 provider is reached through a proxy (`HTTPS_PROXY`). Those turns end after 30 minutes. So do
 one-off calls such as `llm_complete`, because the program that made the call is waiting for it.
+
+**A message waits and nothing happens.** A message in the queue also waits when the Credential
+Vault, AI Model Routing or the model list can't answer for a moment. The Model Runner tries again
+by itself, at least once a minute. If the helper stays away for ten minutes while the computer has
+a connection, the message ends with an error that says why. `ck health` shows which module has a
+problem.
 
 **ChatGPT runs keep losing their connection.** Turn on
 [`/chatgpt_force_https`](#/chatgpt_force_https) on its own. It takes effect without a restart.

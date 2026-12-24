@@ -4727,6 +4727,11 @@ impl RunExecutor for LiveLoopExecutor {
         )))
     }
 
+    fn network_check(&self) -> Option<Arc<dyn broca_core::network::NetworkCheck>> {
+        // No test connects to a real host, and the test clock is in no shipping build.
+        (!cfg!(any(test, feature = "test-clock"))).then(|| self.provider_client.network_check())
+    }
+
     fn provider_held_lifecycle(
         &self,
     ) -> Option<Arc<dyn broca_core::tool_plane::ProviderHeldLifecycle>> {

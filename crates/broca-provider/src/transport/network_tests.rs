@@ -145,6 +145,29 @@ fn a_proxied_or_local_request_is_never_asked_for() {
     assert!(direct.can_tell("https://192.0.2.1"));
 }
 
+/// A send in the queue has no request of its own to ask for.
+#[tokio::test(start_paused = true)]
+async fn without_a_request_only_the_common_host_is_asked() {
+    let dial = Reaches::default();
+    let mut client = build_provider_http_client();
+    client.network = Arc::new(network(&dial));
+    let check = client.network_check();
+    assert!(!check.is_there(Instant::now()).await);
+    assert_eq!(dial.asked(), [COMMON]);
+    client.answered("https://other.example/");
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert!(!check.is_there(Instant::now()).await);
+    dial.hosts.lock().unwrap().push("models.cortexkit.io");
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert!(check.is_there(Instant::now()).await);
+    let proxied = Network::new(
+        Always(false),
+        Matcher::builder().all("http://proxy.example:3128").build(),
+    );
+    client.network = Arc::new(proxied);
+    assert!(client.network_check().is_there(Instant::now()).await);
+}
+
 /// The real dialler, against a listener here: it opens a connection, sends nothing and closes.
 /// A name that can't be looked up is a no.
 #[tokio::test]

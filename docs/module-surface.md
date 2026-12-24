@@ -2082,6 +2082,20 @@ keep their existing behavior and omit this diagnostic.
   network has no request out, so the run pauses for the restart right away, in an accepting drain
   too, and sends the step again afterwards. Such a pause isn't one of the cuts that end a run with
   `restart_loop`.
+- **A queued send whose run is refused for the moment:** a send in the queue whose run is refused
+  before its start because one of the runner's helpers isn't there stays queued. These refusals
+  are the retryable `transient` of a vault listing, a sign-in or a model catalog that can't be
+  read yet, `routing_unavailable`, and routing's own `routing_not_ready` and
+  `account_selection_unavailable`. Its run is asked for again under the same run id after 2
+  seconds, doubling to 60, for up to 10 minutes of time in which this computer has a network (see
+  "Waiting without a network"; a queued send has no provider host yet, so only
+  `models.cortexkit.io` and the answers of providers count). A computer's sleep doesn't count
+  either. After that the send ends with the refusal. Everything else is as in the wait for a saved
+  reset above: the send stays `pending`, without `send_awaits`, one send of a session waits at a
+  time, an interrupting send goes ahead at once, `session.retract` takes it back, nothing is
+  recorded, and after a restart it asks anew. Every other refusal still ends the send at once: a
+  permanent one, a used-up account limit, whose refusal says when to try again, and one the send
+  may have caused itself. A send started directly is refused at once, as before.
 - **The run's own account after a quota wall:** routing may offer an account that already
   refused the step, once it has seen the account open again. The step takes such an account
   once more. An account that refused the step twice, or that lost its sign-in during the step,
