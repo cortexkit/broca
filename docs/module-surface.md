@@ -3434,6 +3434,13 @@ finishing, is refused `transient`: it can be deleted once its actor closes idle.
 is refused `operator_required` before anything reads the session; a session today's storage
 keeps is refused `not_served_on_old_storage`. `broca-session delete` calls it.
 
+### Credential audit
+
+`vault.audit` (operator only, and not one of the runner role's operations) lists the credentials
+the vault gives broca, with their account ids and states, and names each one broca's settings
+need that the vault didn't list. Any other caller gets `operator_required`, and nothing is asked
+of the vault.
+
 ### Part number map
 
 `session.tag_map` (operator only: only a direct operator connection may call it, and it is
