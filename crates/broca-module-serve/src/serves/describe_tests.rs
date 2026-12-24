@@ -50,9 +50,15 @@ fn the_offer_to_move_chats_adds_only_its_two_groups() {
         members.remove("harness_move"),
         Some(json!({"format": "harness-move/v1", "exports": ["broca"], "imports": ["broca"]}))
     );
+    // The names that the reader of parts takes, which reads every store alike.
+    let readable = broca_session_store::session::readable_features();
     assert_eq!(
         members.remove("sealed_history"),
-        Some(json!({"store": "broca", "reads": ["broca", "thalamus-harness"]}))
+        Some(json!({
+            "store": "broca",
+            "reads": ["broca", "thalamus-harness"],
+            "formats": {"broca": readable, "thalamus-harness": readable},
+        }))
     );
     let mut take = |list: &str, added: Vec<&str>| {
         let list = offered.pointer_mut(list).unwrap().as_array_mut().unwrap();

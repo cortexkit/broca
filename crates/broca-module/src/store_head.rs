@@ -20,7 +20,9 @@
 //!   session for as long as a run runs, so such a run was left by a process that stopped
 //!   without ending it, and opening the session ends it interrupted;
 //! - the input profile: from the latest run's frozen render config or the catalog;
-//! - `updated_at`: the newest time a record of the open log carries.
+//! - `updated_at`: the newest time a record of the open log carries;
+//! - `sealed_formats`: from the session's own head and the heads of the chat's earlier parts, and
+//!   only while the module offers to move chats (see `store_head/sealed_formats.rs`).
 
 use broca_core::{SessionReadLineageState, SessionReadReason, SessionReadStateKind};
 use broca_protocol::{BindIdentity, BindPrincipal, RunFinishReason, SendScope};
@@ -32,12 +34,14 @@ use broca_session_store::session::{Session, SessionError};
 use cortexkit_role_llm_runner::delivery_order::PlanSender;
 use cortexkit_role_llm_runner::head_selection::PlanModel;
 use cortexkit_role_llm_runner::read::{HeadCut, HeadInput, HeadModel, HeadSender, LastRunError};
+use cortexkit_role_llm_runner::sealed::Formats;
 use cortexkit_role_llm_runner::usage::SessionUsage;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
 mod cut_in_part;
 mod fallback;
+mod sealed_formats;
 
 /// Where a head's `input` comes from. Only the serving module can quote the catalog, so the
 /// head built from the session names the source and the module resolves it.
@@ -112,6 +116,7 @@ pub struct StoreHead {
     /// Set while the reply leaves out the model's cut, because it goes through a message in an
     /// earlier part of the chat that wasn't read yet.
     cut_in_part: Option<cut_in_part::CutInPart>,
+    formats: sealed_formats::HeadFormats,
 }
 
 /// The delivery modes a head's sender grants are drawn from: every mode the serve layer offers.
@@ -523,6 +528,7 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         clock,
         round,
         cut_in_part,
+        formats: sealed_formats::HeadFormats::of(session),
     })
 }
 
@@ -666,7 +672,13 @@ pub(crate) async fn serve_head(
         }
     };
     let mut built = built;
-    built.read_cut(store, &broca_core::session_addr(key)).await;
+    let addr = broca_core::session_addr(key);
+    built.read_cut(store, &addr).await;
+    // After the cut, which opens the part that it lies in: the head of an open part isn't read
+    // again.
+    if registry.harness_switch().is_some() {
+        built.read_formats(store, &addr).await;
+    }
     Ok(finish_head(registry, store, key, built, principal, scope).await)
 }
 
@@ -680,7 +692,10 @@ pub(crate) async fn finish_head(
     principal: Option<&BindPrincipal>,
     scope: &SendScope,
 ) -> broca_wire::HeadResponse {
-    built.known_cut(store.heads(), &broca_core::session_addr(key));
+    let addr = broca_core::session_addr(key);
+    built.known_cut(store.heads(), &addr);
+    let offered = registry.harness_switch().is_some();
+    let sealed_formats = offered.then(|| built.known_formats(store.heads(), &addr));
     let sender = built.sender(principal, scope);
     let fallback = built.round.as_ref().and_then(|round| {
         let now_ms = registry
@@ -693,6 +708,7 @@ pub(crate) async fn finish_head(
     });
     let mut reply = built.reply;
     reply.sender = sender;
+    reply.sealed_formats = sealed_formats.flatten();
     reply.fallback = fallback;
     reply.input = Some(match built.input {
         InputSource::Unknown => HeadInput::new("unknown"),
@@ -768,6 +784,8 @@ struct KeptHeadsInner {
 struct KeptHead {
     closed: Option<(broca_session_store::session::Position, Box<StoreHead>)>,
     cut: Option<(CutKey, Arc<OnceCell<HeadCut>>)>,
+    /// The formats of the chat's earlier parts, for the session of that incarnation.
+    formats: Option<([u8; 16], Arc<OnceCell<Formats>>)>,
     /// When it was last kept or read, its key in `order`.
     used: u64,
 }
@@ -797,6 +815,7 @@ impl KeptHeadsInner {
                 KeptHead {
                     closed: None,
                     cut: None,
+                    formats: None,
                     used,
                 },
             );
@@ -822,6 +841,19 @@ impl KeptHeads {
         }
         let cell = Arc::new(OnceCell::new());
         *slot = Some((key, Arc::clone(&cell)));
+        cell
+    }
+
+    /// Where the formats of the earlier parts are kept that the session at `addr` names in its head,
+    /// which never change for one `incarnation`. Reads at the same time share the first one.
+    fn formats_cell(&self, addr: &str, incarnation: [u8; 16]) -> Arc<OnceCell<Formats>> {
+        let mut kept = self.lock();
+        let slot = &mut kept.touch(addr).formats;
+        if let Some((_, cell)) = slot.as_ref().filter(|(kept, _)| *kept == incarnation) {
+            return Arc::clone(cell);
+        }
+        let cell = Arc::new(OnceCell::new());
+        *slot = Some((incarnation, Arc::clone(&cell)));
         cell
     }
 
@@ -892,6 +924,7 @@ impl KeptHeads {
                 add("ownership", serde_heap_bytes(&head.ownership));
                 add("senders", serde_heap_bytes(&head.senders));
                 add("wait_clock", head.clock.heap_bytes());
+                add("formats", head.formats.heap_bytes());
                 if let Some(round) = &head.round {
                     add(
                         "fallback_round",
@@ -902,6 +935,12 @@ impl KeptHeads {
             if let Some((_, cell)) = &entry.cut {
                 add(
                     "cut",
+                    std::mem::size_of_val(cell.as_ref()) + cell.get().map_or(0, serde_heap_bytes),
+                );
+            }
+            if let Some((_, cell)) = &entry.formats {
+                add(
+                    "formats",
                     std::mem::size_of_val(cell.as_ref()) + cell.get().map_or(0, serde_heap_bytes),
                 );
             }

@@ -429,7 +429,8 @@ session.head {} → { incarnation, history_version, first_ordinal?, last_ordinal
                        cache?: { last_sent_at_ms, ttl_ms?, expires_at_ms?, expiry_basis },
                        fallback?: { requested, answered, since_ms, until, until_ms?, category?, remaining_replies? },
                        title?, model?: { provider, model, variant? }, usage?,
-                       sender?: { modes, interrupt, owner?: true }, last_run_rich_ui? }
+                       sender?: { modes, interrupt, owner?: true }, last_run_rich_ui?,
+                       sealed_formats?: { <store>: [name] } }
 session.warm { lineage_id? } (owner only)
     → { request_body_sha256, warm_body_sha256, cache_read_tokens?, cache_write_tokens?,
         input_tokens?, ttl_ms, expires_at_ms, expiry_basis: "estimated" } (§4a)
@@ -3251,8 +3252,11 @@ contract, `CONTRACT.md` of the `cortexkit-role-llm-runner` crate).
 
 ```json
 {"harness_move": {"format": "harness-move/v1", "exports": ["broca"], "imports": ["broca"]},
- "sealed_history": {"store": "broca", "reads": ["broca", "thalamus-harness"]}}
+ "sealed_history": {"store": "broca", "reads": ["broca", "thalamus-harness"],
+                    "formats": {"broca": ["record-fields/v1", …], "thalamus-harness": […]}}}
 ```
+
+`formats` lists the names of all storage formats this build reads in a part, for each store in `reads`.
 
 With the setting off, the answer has none of this and the operations are unknown methods, except
 where one ends a move that began while the setting was on (below). The manifest never names them,
@@ -3286,6 +3290,11 @@ principal and the scope that the daemon stamped on the route.
 
 **What the operations rely on.**
 
+- While the setting is on, `session.head` carries `sealed_formats`: the names of the storage formats that another
+  runner has to know to go on with the chat, for broca's own store and for each store of the chat's
+  earlier parts, including those that the move itself adds. It is absent while the head of one
+  earlier part can't be read. A freeze with `sealed` answers the same as `sealed.formats`, and is
+  refused `transient` while they can't be told. A run that still goes on can add a name in between.
 - While a chat is frozen, `session.send` is refused `session_moving` and reads are answered. What
   the chat had accepted before runs to its end.
 - An export stores only a receipt. Each page is cut from a package made again from the frozen

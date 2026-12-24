@@ -523,3 +523,85 @@ fn a_crash_at_any_write_of_an_export_leaves_the_receipt_whole_or_absent() {
         assert!(found[0] > 1 && found[1] > 0, "{found:?}");
     });
 }
+
+/// What a freeze, a seal and an export write into the head is what the session named before any
+/// of them, also where its state needs a format that only the seal names, and where the freeze
+/// ends a send that waited too long.
+#[test]
+fn a_session_names_the_formats_of_its_move_before_it() {
+    use broca_records::floor::{
+        CATALOG_TRUST_FEATURE, HARNESS_EXPORT_FEATURE, HARNESS_FREEZE_FEATURE,
+        ROUTED_CONTEXT_WINDOW_FEATURE,
+    };
+    let undelivered = Undelivered {
+        run_id: "late".into(),
+        error: serde_json::json!({}),
+        at_ms: 5,
+    };
+    let waiting = Pending {
+        submission_id: "late".into(),
+        interrupt: false,
+        ordered: true,
+        sender: None,
+        request_identity_digest: None,
+        message_marks: None,
+        named_speaker: None,
+        send_id: None,
+        waits_for_run: Some(true),
+        expires_at_ms: Some(4),
+        kept_notice: None,
+    };
+    let ended = Record::Retraction(crate::record::Retraction {
+        submission_id: "late".into(),
+        failure: None,
+        ended: Some(crate::record::QueueEnd {
+            reason: "expired".into(),
+            at_ms: 5,
+        }),
+    });
+    let moved = [HARNESS_FREEZE_FEATURE, HARNESS_EXPORT_FEATURE];
+    for (case, more) in [
+        ("plain", None),
+        ("another format", Some(ROUTED_CONTEXT_WINDOW_FEATURE)),
+        ("undelivered", Some(CATALOG_TRUST_FEATURE)),
+        ("waiting", Some(CATALOG_TRUST_FEATURE)),
+    ] {
+        block_on(async {
+            let backend = MemoryBackend::default();
+            let key = deployment(Cipher::None);
+            let mut session = Session::create(&backend, addr(), triple(), &key, false)
+                .await
+                .unwrap();
+            let records = [start("r"), input("r", "hello"), end("r")];
+            session.append(&records, true).await.unwrap();
+            match case {
+                "another format" => session
+                    .require_record_feature(ROUTED_CONTEXT_WINDOW_FEATURE)
+                    .await
+                    .unwrap(),
+                "undelivered" => session.operations.undelivered = Some(undelivered.clone().into()),
+                "waiting" => session.operations.queue.push(waiting.clone()),
+                _ => {}
+            }
+            let mut expected: Vec<&str> = moved.into_iter().chain(more).collect();
+            expected.sort_unstable();
+            let said = session.features_after_move();
+            assert_eq!(said, expected, "{case}");
+
+            session
+                .append(&[frozen("move-1", "freeze-1")], true)
+                .await
+                .unwrap();
+            if case == "waiting" {
+                session
+                    .append(std::slice::from_ref(&ended), true)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(session.features_after_move(), said, "{case}, frozen");
+            session.seal(None, 1_000).await.unwrap();
+            session.append(&[exported("p1", "e1")], true).await.unwrap();
+            assert_eq!(session.head().features, said, "{case}");
+        });
+    }
+}

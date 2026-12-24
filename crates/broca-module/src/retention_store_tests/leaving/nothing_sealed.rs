@@ -27,7 +27,7 @@ fn records(more: Vec<Record>) -> Vec<Record> {
     records
 }
 
-async fn frozen(rig: &Rig, key: &BindIdentity) -> FreezeAnswer {
+pub(super) async fn frozen(rig: &Rig, key: &BindIdentity) -> FreezeAnswer {
     let model = Model::new("p".into(), "m".into());
     let mut request = FreezeRequest::new(MOVE, "freeze-one");
     let to = FreezeDestination::new("broca", model);

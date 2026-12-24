@@ -12,7 +12,8 @@
 //!
 //! Two changes to a session ask the earlier parts about an id: whether a view's cut, or the
 //! message an undo names, lies before the border. They ask an [`EarlierMessages`], and only once
-//! neither the session nor its head knows the id.
+//! neither the session nor its head knows the id. A freeze asks it which formats the parts are
+//! stored in.
 
 use async_trait::async_trait;
 use broca_core::compaction_v2::{protocol::read::Entry, views::MovedThrough};
@@ -25,7 +26,8 @@ use broca_session_store::record::{Record, ToolIntent};
 use broca_session_store::session::{
     PartError, PartThrough, RevertRefusal, Reverted, Session, SessionError, StoredEntry,
 };
-use cortexkit_role_llm_runner::{errors::SealedHistoryRefusal, sealed::SealedThrough};
+use cortexkit_role_llm_runner::errors::SealedHistoryRefusal;
+use cortexkit_role_llm_runner::sealed::{Formats, SealedThrough};
 
 /// Which numbers of the chat a session's reads serve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +126,7 @@ pub(crate) async fn call_by_key<B: SessionBackend>(
     }))
 }
 
-/// Finds a message of a chat among the parts that hold its older messages.
+/// Answers about the parts that hold a chat's older messages.
 #[async_trait]
 pub trait EarlierMessages: Send + Sync {
     /// The number of the message with id `mid`, or `None` when none of `parts` holds it. `parts`
@@ -137,6 +139,10 @@ pub trait EarlierMessages: Send + Sync {
         parts: &[EarlierPart],
         mid: &str,
     ) -> Result<Option<u64>, SealedHistoryRefusal>;
+
+    /// The names of the formats that a reader of `parts` has to know, for each of their stores.
+    /// Fails when the head of one part can't be read, and reads nothing but heads.
+    async fn formats(&self, parts: &[EarlierPart]) -> Result<Formats, PartError>;
 }
 
 /// [`EarlierMessages::message_by_id`] of `earlier`. Without anyone to ask, `parts` can't be read
@@ -239,4 +245,27 @@ pub async fn revert<B: SessionBackend>(
         refusal => refusal,
     };
     Err(UndoRefusal::Session(SessionError::RevertRefused(refusal)))
+}
+
+/// Answers for tests whose session names earlier parts that no store holds. It finds no message in
+/// them, but tells their formats, which every freeze asks for.
+#[cfg(test)]
+pub(crate) struct OnlyFormats;
+
+#[cfg(test)]
+#[async_trait]
+impl EarlierMessages for OnlyFormats {
+    async fn message_by_id(
+        &self,
+        parts: &[EarlierPart],
+        mid: &str,
+    ) -> Result<Option<u64>, SealedHistoryRefusal> {
+        message_before(None, parts, mid).await
+    }
+
+    async fn formats(&self, parts: &[EarlierPart]) -> Result<Formats, PartError> {
+        let names = || vec![broca_records::floor::SEALED_IMPORT_FEATURE.to_owned()];
+        let stores = parts.iter().map(|part| part.store.clone());
+        Ok(stores.map(|store| (store, names())).collect())
+    }
 }

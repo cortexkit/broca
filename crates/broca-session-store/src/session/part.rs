@@ -130,6 +130,12 @@ impl fmt::Display for PartError {
 
 impl std::error::Error for PartError {}
 
+/// The format names that a part's session may need of this build's reader. It refuses a part with
+/// any other name as [`PartError::Unsupported`], whichever store holds the part.
+pub fn readable_features() -> &'static [&'static str] {
+    broca_records::floor::KNOWN_FEATURES
+}
+
 /// Why a session with sealed messages gives no reference to them.
 #[derive(Debug)]
 pub enum NoPartRef {
@@ -259,6 +265,28 @@ impl<B: SessionBackend> SealedPart<B> {
             pinned: Mutex::new(Arc::new(pinned)),
             calls: Mutex::default(),
         })
+    }
+
+    /// The format names that a reader of the part `part` needs, as the head of its session has
+    /// them. They can hold a name that this build doesn't know, with which [`SealedPart::open`]
+    /// refuses the part. Reads the head and nothing else, so it checks the reference only as far as
+    /// the head can.
+    pub async fn features_of(
+        backend: &B,
+        deployment: &DeploymentKey,
+        part: &PartRef,
+    ) -> Result<Vec<String>, PartError> {
+        let names = Names::of(part)?;
+        let stored = backend.read_head(&names.addr).await;
+        let (stored, _) = stored.map_err(reader::storage)?.ok_or(PartError::Missing)?;
+        let (head, _) = head::open(&stored, deployment).map_err(reader::no_head)?;
+        reader::check_head(&head, &names, part)?;
+        Ok(head.features)
+    }
+
+    /// [`SealedPart::features_of`] of this part, from the head that is read already.
+    pub fn features(&self) -> Vec<String> {
+        Attempt::first(self).reader().pinned.features().to_vec()
     }
 
     /// The reference the part was opened with.
