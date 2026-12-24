@@ -37,23 +37,41 @@ pub fn vault_wait_said() -> bool {
     VAULT_WAIT_SAID
 }
 
-/// Records the wait in this process, and tells it too when `said`.
+/// Records the wait on this thread until the returned value is dropped, and tells it too when
+/// `said`. Only on this thread, because tests of one process run beside each other, and those that
+/// check the build with the switches off must not see it. An actor under `#[tokio::test]` runs on
+/// its test's thread.
 #[cfg(all(debug_assertions, feature = "test-vault-wait"))]
-pub fn record_vault_wait_for_test(said: bool) {
-    use std::sync::atomic::Ordering::SeqCst;
-    test::RECORDED.store(true, SeqCst);
-    test::SAID.store(said, SeqCst);
+#[must_use = "the switches are off again once this is dropped"]
+pub fn record_vault_wait_for_test(said: bool) -> RecordedForTest {
+    test::RECORDED.set(true);
+    test::SAID.set(said);
+    RecordedForTest(std::marker::PhantomData)
+}
+
+/// See [`record_vault_wait_for_test`]. It stays on the thread that it switched.
+#[cfg(all(debug_assertions, feature = "test-vault-wait"))]
+pub struct RecordedForTest(std::marker::PhantomData<*const ()>);
+
+#[cfg(all(debug_assertions, feature = "test-vault-wait"))]
+impl Drop for RecordedForTest {
+    fn drop(&mut self) {
+        test::RECORDED.set(false);
+        test::SAID.set(false);
+    }
 }
 
 #[cfg(all(debug_assertions, feature = "test-vault-wait"))]
 mod test {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::cell::Cell;
+    use std::thread::LocalKey;
 
-    pub(super) static RECORDED: AtomicBool = AtomicBool::new(false);
-    pub(super) static SAID: AtomicBool = AtomicBool::new(false);
+    std::thread_local! {
+        pub(super) static RECORDED: Cell<bool> = const { Cell::new(false) };
+        pub(super) static SAID: Cell<bool> = const { Cell::new(false) };
+    }
 
-    pub(super) fn on(switch: &AtomicBool, variable: &str) -> bool {
-        switch.load(Ordering::SeqCst)
-            || std::env::var_os(variable).is_some_and(|value| value == "1")
+    pub(super) fn on(switch: &'static LocalKey<Cell<bool>>, variable: &str) -> bool {
+        switch.get() || std::env::var_os(variable).is_some_and(|value| value == "1")
     }
 }

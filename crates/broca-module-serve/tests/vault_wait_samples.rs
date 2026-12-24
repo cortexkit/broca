@@ -93,7 +93,7 @@ async fn answers(rig: &mut Rig) -> [Frame; 3] {
 
 #[tokio::test]
 async fn vault_wait_reader_samples() {
-    broca_protocol::vault_wait::record_vault_wait_for_test(true);
+    let _switches = broca_protocol::vault_wait::record_vault_wait_for_test(true);
     let mut rig = Rig::start("vault-wait").await;
     let clock = rig.dir.join("test-clock");
     std::fs::write(&clock, json!({"now_ms": START}).to_string()).unwrap();
