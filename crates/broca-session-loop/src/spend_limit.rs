@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use broca_protocol::spend_budget::{
-    CardPolicy, Kind, SpendLimitReached, Verdict, VerdictRequest, MAX_NANOS,
+    CardPolicy, Kind, SpendLimitReached, UnpricedVerdictRequest, Verdict, VerdictRequest, MAX_NANOS,
 };
 use broca_protocol::{BindIdentity, SessionScope, Usage};
 use broca_provider::spec::CostSchedule;
@@ -73,6 +73,19 @@ pub trait BudgetOwner: Send + Sync {
         question: Question,
         deadline: Instant,
     ) -> BudgetReply;
+    /// Asks for a step whose price nobody knows, added to the run's hold without an estimate.
+    /// `None` means that the owner doesn't declare that it takes such a question, and then
+    /// nothing was asked.
+    async fn unpriced_verdict(
+        &self,
+        _session: &BindIdentity,
+        _scope: Option<&SessionScope>,
+        _request: UnpricedVerdictRequest,
+        _question: Question,
+        _deadline: Instant,
+    ) -> Option<BudgetReply> {
+        None
+    }
     fn verdict_timed_out(&self) {}
     /// True for any acknowledged release, including a hold already gone on the owner.
     async fn release(&self, run_id: &str, hold_id: String) -> bool;
@@ -101,6 +114,39 @@ pub(crate) struct Quote {
     // Keep the token counts for an accelerated recheck against current rates, without rendering
     // again. Standard rechecks retain their original estimate.
     pub reprice_usage: Option<Usage>,
+    /// The catalog doesn't know the price, so the step's question goes out without an estimate
+    /// if the owner takes one. Once the step was asked about, this says how: a repeat must have
+    /// or lack the estimate exactly as the first question did, whatever the catalog says by then.
+    pub unpriced: bool,
+}
+
+/// The longest request id the budget contract allows, in bytes.
+const MAX_REQUEST_ID_BYTES: usize = 128;
+
+/// The id of the question about step `step` with an estimate.
+fn priced_step_id(run_id: &str, step: u64) -> String {
+    format!("{run_id}:step-{step}")
+}
+
+/// The id of the question about step `step` without an estimate. It's an id of its own, so an id
+/// always stands for the same form of question: the owner refuses a repeat that adds an estimate,
+/// and a pause recorded under either id says how to ask again after a restart. `None` when the id
+/// would be longer than the contract allows; such a step is asked about with an estimate of 0.
+fn unpriced_step_id(run_id: &str, step: u64) -> Option<String> {
+    let id = format!("{}:unpriced", priced_step_id(run_id, step));
+    (id.len() <= MAX_REQUEST_ID_BYTES).then_some(id)
+}
+
+/// Whether the question `request_id` about step `step` had no estimate. `None` when it isn't a
+/// question about that step.
+pub(crate) fn asked_unpriced(run_id: &str, step: u64, request_id: &str) -> Option<bool> {
+    if request_id == priced_step_id(run_id, step) {
+        Some(false)
+    } else if unpriced_step_id(run_id, step).as_deref() == Some(request_id) {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 /// A recorded sign-in for looking up the run's hold after a restart.
@@ -289,6 +335,12 @@ impl RunBudget {
             .unwrap_or(false)
     }
 
+    /// Whether this process has asked about any step of the run yet. Before that, only the run's
+    /// recorded pause can tell how a step was asked about.
+    pub(crate) fn has_asked(&self) -> bool {
+        self.state.lock().unwrap().last_checked.is_some()
+    }
+
     pub(crate) fn is_checked(&self, step: u64) -> bool {
         self.state.lock().unwrap().checked_step == Some(step)
     }
@@ -332,23 +384,53 @@ impl RunBudget {
         question: Question,
         deadline: Instant,
     ) -> BudgetReply {
-        if Instant::now() >= deadline {
-            self.owner.verdict_timed_out();
-            return BudgetReply::Unavailable;
-        }
-        match tokio::time::timeout_at(
-            deadline,
-            self.owner
-                .verdict(&self.session, scope, request, question, deadline),
-        )
-        .await
-        {
-            Ok(reply) => reply,
-            Err(_) => {
-                self.owner.verdict_timed_out();
-                BudgetReply::Unavailable
+        let ask = self
+            .owner
+            .verdict(&self.session, scope, request, question, deadline);
+        self.within(deadline, ask)
+            .await
+            .unwrap_or(BudgetReply::Unavailable)
+    }
+
+    /// The question's answer, or `None` once `deadline` has passed.
+    async fn within<T>(&self, deadline: Instant, ask: impl Future<Output = T>) -> Option<T> {
+        if Instant::now() < deadline {
+            if let Ok(answer) = tokio::time::timeout_at(deadline, ask).await {
+                return Some(answer);
             }
         }
+        self.owner.verdict_timed_out();
+        None
+    }
+
+    /// Asks about a step on the run's hold: without an estimate when the price is unknown and the
+    /// owner takes such a question, else with one. `quote` then holds the question as asked.
+    async fn ask_step(
+        &self,
+        scope: Option<&SessionScope>,
+        (run_id, step): (&str, u64),
+        quote: &mut Quote,
+        question: Question,
+        deadline: Instant,
+    ) -> BudgetReply {
+        if let Some(id) = unpriced_step_id(run_id, step).filter(|_| quote.unpriced) {
+            let request = without_estimate(&id, &quote.request);
+            let ask =
+                self.owner
+                    .unpriced_verdict(&self.session, scope, request, question, deadline);
+            match self.within(deadline, ask).await {
+                // The owner takes no such question.
+                Some(None) => {}
+                asked => {
+                    quote.request.request_id = id;
+                    return asked.flatten().unwrap_or(BudgetReply::Unavailable);
+                }
+            }
+        }
+        quote.unpriced = false;
+        quote.request.request_id = priced_step_id(run_id, step);
+        self.ask(scope, quote.request.clone(), question, deadline)
+            .await
     }
 
     pub(crate) async fn check(
@@ -357,10 +439,10 @@ impl RunBudget {
         run_id: &str,
         selection: &AuthSelection,
         step: u64,
-        estimate: u64,
+        cost: StepCost,
         reprice_usage: Option<Usage>,
     ) -> Option<Box<SpendLimitPause>> {
-        let request = request(run_id, selection, estimate);
+        let request = request(run_id, selection, cost.nanos);
         self.remember_lookup(run_id, scope, &request);
         match self
             .authorize(
@@ -370,6 +452,7 @@ impl RunBudget {
                 Quote {
                     request,
                     reprice_usage,
+                    unpriced: cost.unpriced,
                 },
                 Question::Dispatch,
             )
@@ -437,10 +520,9 @@ impl RunBudget {
                 }
             }
         };
-        quote.request.request_id = format!("{run_id}:step-{step}");
         quote.request.hold_id = Some(hold_id);
         match self
-            .ask(scope, quote.request.clone(), question, deadline)
+            .ask_step(scope, (run_id, step), &mut quote, question, deadline)
             .await
         {
             BudgetReply::Answer(verdict) => match *verdict {
@@ -502,8 +584,11 @@ impl RunBudget {
                 }
             }
         };
-        let extend =
-            ask(format!("{run_id}:step-{step}:fallback-{nth}"), estimate).with_hold_id(hold_id);
+        let extend = ask(
+            format!("{}:fallback-{nth}", priced_step_id(run_id, step)),
+            estimate,
+        )
+        .with_hold_id(hold_id);
         match self.ask(scope, extend, Question::Dispatch, deadline).await {
             BudgetReply::Answer(verdict) => match *verdict {
                 Verdict::Allow { hold_id, .. } => {
@@ -585,6 +670,22 @@ pub(crate) fn request(id: &str, selection: &AuthSelection, estimate: u64) -> Ver
             .as_ref()
             .unwrap_or(&selection.credential_id),
     )
+}
+
+/// The question `priced` about a step, as `id` and without its estimate.
+fn without_estimate(id: &str, priced: &VerdictRequest) -> UnpricedVerdictRequest {
+    let mut request = UnpricedVerdictRequest::new(id, priced.kind);
+    request.credential_id.clone_from(&priced.credential_id);
+    request.hold_id.clone_from(&priced.hold_id);
+    request
+}
+
+/// What a step is expected to cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StepCost {
+    pub nanos: u64,
+    /// The catalog doesn't know the price, so `nanos` is 0 for want of one.
+    pub unpriced: bool,
 }
 
 fn detail(verdict: Verdict) -> Option<SpendLimitReached> {
@@ -697,18 +798,48 @@ mod tests {
         let run = RunBudget::new(owner.clone(), session.clone());
         let run_id = "example-run";
         assert!(run
-            .check(None, run_id, &selection, 1, 21, None)
+            .check(
+                None,
+                run_id,
+                &selection,
+                1,
+                StepCost {
+                    nanos: 21,
+                    unpriced: false
+                },
+                None
+            )
             .await
             .is_none());
         assert!(run
-            .check(None, run_id, &selection, 2, 34, None)
+            .check(
+                None,
+                run_id,
+                &selection,
+                2,
+                StepCost {
+                    nanos: 34,
+                    unpriced: false
+                },
+                None
+            )
             .await
             .is_none());
         // The check answered, but the sending process loses all its memory before dispatch.
         drop(run);
         let resumed = RunBudget::new(owner.clone(), session);
         assert!(resumed
-            .check(None, run_id, &selection, 2, 34, None)
+            .check(
+                None,
+                run_id,
+                &selection,
+                2,
+                StepCost {
+                    nanos: 34,
+                    unpriced: false
+                },
+                None
+            )
             .await
             .is_none());
         let requests = owner.requests.lock().unwrap();

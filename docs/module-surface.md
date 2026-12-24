@@ -1026,6 +1026,15 @@ request. A run already paused on the Spending Tracker's verdict ends that way to
 is gone, and stays paused while broca cannot rebuild its estimate for any other reason.
 Flex reserves at the Standard price, though it needs its own.
 
+If the catalog has no Standard price for the model, broca can't estimate the step. To a Spending
+Tracker that declares `budget-unpriced/v1` and `budget-unpriced-extend/v1` it says so: the step's
+`budget.verdict` leaves `est_cost_nanos` out. Any other gets an estimate of 0. The two questions
+have different ids, `<run id>:step-<n>:unpriced` and `<run id>:step-<n>`, so an id always stands
+for one form. A step that paused the run is asked about again under the id of its first question,
+also after a restart and also when the catalog has learned or lost the price since. If the longer
+id would exceed the contract's 128 bytes, the step gets an estimate of 0. The question that opens
+the run's hold buys nothing and always has an estimate of 0.
+
 A refusal fallback is a second paid request: before broca sends one, it needs a price for its own
 model and a reservation of its own (`<run id>:step-<n>:fallback-<k>`, on the run's hold, asked for
 with `card: "never"`). Without either, the fallback is not sent and the model's refusal stands.
