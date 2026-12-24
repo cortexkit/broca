@@ -1,0 +1,1 @@
+{"kind":"display","event":{"type":"run_status","run_id":"sample-offline-run","state":"active","reason":"no_network","awaits":{"party":"runner","reason":"no_network","since_ms":1800000000000,"message":{"text":"Waiting for the network.","from":"runner"}}},"seq":3}

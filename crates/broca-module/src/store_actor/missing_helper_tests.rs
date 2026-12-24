@@ -10,7 +10,7 @@ use serde_json::json;
 use super::saved_reset_wait_tests::{
     is_pending, refused, started_and_ended, Fixture, Serving, START,
 };
-use super::tests::{request, send_as, texts};
+use super::tests::{request, send, send_as, texts};
 use super::*;
 
 const MINUTE: u64 = 60_000;
@@ -200,6 +200,7 @@ async fn every_other_refusal_ends_the_send_at_once() {
         ("panicked", RunError::Panicked),
         ("config", RunError::Config("no such model".into())),
         ("reload", RunError::VaultReloadRefused("reloading".into())),
+        ("lasting", RunError::WaitingCantHelp("scope_ended".into())),
         (
             "limit",
             refused(
@@ -220,6 +221,52 @@ async fn every_other_refusal_ends_the_send_at_once() {
         assert_eq!(started, [] as [&str; 0], "{label}");
         assert_eq!(ended.len(), 1, "{label}");
         assert!(ended[0].failure.is_some(), "{label}");
+    }
+}
+
+/// A send whose session scope has ended can't run, however long it waits. It ends at once, and so
+/// does each one behind it with the same refusal; the first that can run starts, all without the
+/// clock moving. Its sender reads the same transient refusal as before.
+#[tokio::test]
+async fn a_send_no_wait_can_help_ends_at_once_and_the_next_one_starts() {
+    let ended_scope = || Some(RunError::WaitingCantHelp("scope_ended".into()));
+    let fixture = Fixture::new("helper-lasting");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let serving = fixture
+        .serve(
+            vec![None, ended_scope(), ended_scope(), None],
+            &["running", "done"],
+            Some(gate.clone()),
+            false,
+        )
+        .await;
+    let first = send(&serving.commands, "r0", "before").await;
+    assert!(matches!(first, SendOutcome::Active { .. }), "{first:?}");
+    for run in ["m1", "m2", "m3"] {
+        is_pending(&send(&serving.commands, run, run).await, run);
+    }
+    // Each notification lets one run answer: the one before, and the one that can start.
+    gate.notify_one();
+    broca_test_support::wait_until("the last send's run is asked for", || async {
+        let asked = serving.asked_runs();
+        (asked.len() == 4)
+            .then_some(())
+            .ok_or_else(|| format!("{asked:?}"))
+    })
+    .await;
+    gate.notify_one();
+    serving.until_asked(4).await;
+    let asked = serving.asked();
+    let (started, ended) = started_and_ended(&serving.close().await).await;
+    let at_once = |run: &str| (run.to_owned(), START);
+    assert_eq!(asked, ["r0", "m1", "m2", "m3"].map(at_once));
+    assert_eq!(started, ["r0", "m3"]);
+    assert_eq!(ended.len(), 2);
+    for (end, submission) in ended.iter().zip(["sub-m1", "sub-m2"]) {
+        assert_eq!(end.submission_id, submission);
+        let failure = serde_json::to_value(end.failure.as_ref().unwrap()).unwrap();
+        assert_eq!(failure["error"]["class"], "transient");
+        assert_eq!(failure["error"]["provider_code"], "transient");
     }
 }
 

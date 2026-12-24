@@ -4931,7 +4931,8 @@ fn media_preflight_error(error: broca_core::RunError) -> ServeError {
             message,
         },
         broca_core::RunError::Transient(message)
-        | broca_core::RunError::VaultReloadRefused(message) => ServeError::Transient(message),
+        | broca_core::RunError::VaultReloadRefused(message)
+        | broca_core::RunError::WaitingCantHelp(message) => ServeError::Transient(message),
         error => ServeError::InvalidParams {
             field: "content".into(),
             message: error.to_string(),

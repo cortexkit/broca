@@ -28,6 +28,8 @@ required-features = ["live"]
 test-attachments = ["broca-core/test-attachments"]
 # E2E-only virtual retry waits; keeps transport retry decisions real without waiting out backoff.
 test-harness = []
+# Tests of other crates only: a provider client on a computer whose network the test switches.
+test-clock = []
 # Real-daemon rigs only: a credential may also be sent to the local machine, where the rigs'
 # stand-in providers listen. A sign-in's vault record lists only its provider's real host, which
 # a rig can't change. Release builds never turn this on.

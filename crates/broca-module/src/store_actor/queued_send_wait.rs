@@ -68,7 +68,7 @@ impl MissingHelper {
 
 /// Whether a run was refused because one of Model Runner's helpers isn't there for a moment.
 /// Every other refusal ends the send: a permanent one, one that the send itself may have caused,
-/// and a used-up account limit, whose refusal tells the person when the account opens again.
+/// one answered as transient that no wait can lift (`RunError::WaitingCantHelp`), and a used-up account limit, whose refusal tells the person when the account opens again.
 fn helper_is_missing(error: &broca_core::RunError) -> bool {
     use broca_core::RunError;
     match error {
