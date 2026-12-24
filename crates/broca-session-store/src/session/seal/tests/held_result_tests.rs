@@ -119,7 +119,9 @@ fn saved(batch: &str, call: &str, key: &str, event: &str) -> HarnessHeldResult {
             is_error: false,
             cut: Some(ResultCut::new(1, 4)),
             provider_error_code: None,
+            refused: false,
         },
+        hooked: None,
     }
 }
 

@@ -514,8 +514,10 @@ impl broca_core::tool_plane::ToolPlane for GatedTools {
                     ),
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: true,
-                },
+                }
+                .into(),
                 code: "tool_major_changed".into(),
                 detail: broca_core::tool_plane::refusal_detail("aft", Some(refusal)),
             };
@@ -1952,7 +1954,7 @@ async fn a_refused_queued_send_ends_and_the_next_one_runs() {
 }
 
 #[tokio::test]
-async fn vault_reload_refusal_matches_transient_for_queued_sends() {
+async fn refusals_answered_as_transient_match_it_for_queued_sends() {
     async fn refused(error: RunError) -> (serde_json::Value, serde_json::Value) {
         let reached = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -2008,10 +2010,16 @@ async fn vault_reload_refusal_matches_transient_for_queued_sends() {
     }
 
     let text = "vault credential lookup failed";
-    let transient = refused(RunError::Transient(text.into())).await;
-    let reload = refused(RunError::VaultReloadRefused(text.into())).await;
-    assert_eq!(reload, transient);
-    let (failure, status) = reload;
+    let (failure, status) = refused(RunError::WaitingCantHelp(text.into())).await;
+    // These two leave the send queued at first, so what it ends with is read from the mapping that
+    // all three share.
+    for waits in [
+        RunError::Transient(text.into()),
+        RunError::VaultReloadRefused(text.into()),
+    ] {
+        let (error, _) = crate::serve::admission_refusal::queued_admission_error(waits);
+        assert_eq!(failure["error"], serde_json::to_value(error).unwrap());
+    }
     assert_eq!(
         failure,
         serde_json::json!({
@@ -2030,7 +2038,7 @@ async fn vault_reload_refusal_matches_transient_for_queued_sends() {
 }
 
 #[tokio::test]
-async fn vault_reload_refusal_matches_transient_for_direct_sends() {
+async fn refusals_answered_as_transient_match_it_for_direct_sends() {
     async fn refused(error: RunError) -> SendOutcome {
         let mut executor = executor(vec![], None);
         executor.admission_error = Some(error);
@@ -2046,6 +2054,8 @@ async fn vault_reload_refusal_matches_transient_for_direct_sends() {
     let transient = refused(RunError::Transient(text.into())).await;
     let reload = refused(RunError::VaultReloadRefused(text.into())).await;
     assert_eq!(reload, transient);
+    let lasting = refused(RunError::WaitingCantHelp(text.into())).await;
+    assert_eq!(lasting, transient);
     assert_eq!(
         reload,
         SendOutcome::Transient(crate::serve::RUN_ADMISSION_RETRY.into())

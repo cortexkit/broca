@@ -839,7 +839,7 @@ fn queued_send(delivery: Option<&str>) -> Record {
     })
 }
 
-fn sleep_then_done(duration_ms: u64) -> Vec<Vec<NormalizedEvent>> {
+pub(crate) fn sleep_then_done(duration_ms: u64) -> Vec<Vec<NormalizedEvent>> {
     vec![
         finished(
             vec![clock_call(
@@ -1134,6 +1134,123 @@ async fn an_ordered_send_that_cannot_join_the_run_leaves_a_sleep_alone() {
     let ran = run_persistent(sleep_then_done(50), vec![ordered, queued_send(None)]).await;
     let slept = tool_text(&ran.asked[1], "c1");
     assert!(slept.ends_with(" seconds\nSleep completed."), "{slept}");
+}
+
+/// A queued send that waits, sent with another service tier and with the list `modes` when given,
+/// whose `pre_user` hooks changed its words, and which was promoted into the run `into` since.
+pub(crate) fn promoted_send(modes: Option<&[&str]>, into: Option<&str>) -> Vec<Record> {
+    let mut records = Vec::new();
+    if let Some(modes) = modes {
+        records.push(Record::DeliveryOrdered(
+            broca_session_store::record::DeliveryOrdered {
+                submission_id: "sub-1".into(),
+                order: serde_json::json!({"modes": modes, "expires_at_ms": 1}),
+                sent_by: None,
+            },
+        ));
+    }
+    let Record::QueuedSend(mut queued) = queued_send(None) else {
+        unreachable!()
+    };
+    queued.request = Some(serde_json::json!({"service_tier_level": "fast"}).into());
+    queued.receipt = Some(
+        serde_json::json!({"hooks": {"ops": [], "final": [{
+            "role": "user",
+            "content": [{"type": "text", "text": "words the hooks left"}],
+        }]}})
+        .into(),
+    );
+    records.push(Record::QueuedSend(queued));
+    records.extend(into.map(|run_id| {
+        Record::SendPromoted(broca_session_store::record::SendPromoted {
+            request_id: "ask-1".into(),
+            caller: "reserved:chat".into(),
+            send_id: "send-1".into(),
+            submission_id: Some("sub-1".into()),
+            outcome: broca_session_store::record::PromoteOutcome::Promoted,
+            reason: None,
+            run_id: Some(run_id.into()),
+            at_ms: 1,
+        })
+    }));
+    records
+}
+
+/// A promoted send joins its run's next step, with the words its hooks left when it was accepted.
+/// What it was sent with doesn't hold it back: not a list that names no mode of a step, not an
+/// expiry that has passed, not another service tier.
+#[tokio::test]
+async fn a_promoted_send_joins_the_next_step_once() {
+    for modes in [None, Some(&["idle_start"][..]), Some(&["tool_result"])] {
+        let sent = promoted_send(modes, Some("persistent"));
+        let ran = run_persistent(sleep_then_done(1), sent).await;
+        assert_joined_once(&ran, &format!("{modes:?}")).await;
+    }
+}
+
+/// The run after the one a send was promoted into leaves it in the queue, whatever its own list
+/// says: it waits for a turn of its own.
+#[tokio::test]
+async fn a_send_promoted_into_an_earlier_run_waits_for_its_own_turn() {
+    for modes in [None, Some(&["steer"][..]), Some(&["tool_result", "steer"])] {
+        let sent = promoted_send(modes, Some("earlier"));
+        let ran = run_persistent(sleep_then_done(1), sent).await;
+        let queue = &ran.session.operations.queue;
+        assert_eq!(queue.len(), 1, "{modes:?}");
+        let asked = serde_json::to_string(&ran.asked.last().unwrap().prompt).unwrap();
+        assert!(!asked.contains("words the hooks left"), "{modes:?}");
+        let records = ran.session.open_log_records().await.unwrap();
+        assert!(!records.iter().any(|(_, record)| matches!(
+            record,
+            Record::Delivery(_) | Record::ResultAppend(_) | Record::SendEnded(_)
+        )));
+    }
+}
+
+/// A promoted send that asked to ride on a tool result is a message of its own at the next step,
+/// as a steer is.
+#[tokio::test]
+async fn a_promoted_send_never_rides_on_a_tool_result() {
+    let steps = vec![
+        finished(vec![read_call("c1")], FinishReason::ToolCalls),
+        finished(
+            vec![ContentBlock::Text {
+                text: "done".into(),
+            }],
+            FinishReason::Stop,
+        ),
+    ];
+    let sent = promoted_send(Some(&["tool_result", "steer"]), Some("persistent"));
+    let ran = run_persistent(steps, sent).await;
+    assert_joined_once(&ran, "after a tool call").await;
+    let records = ran.session.open_log_records().await.unwrap();
+    assert!(!records
+        .iter()
+        .any(|(_, record)| matches!(record, Record::ResultAppend(_))));
+}
+
+async fn assert_joined_once(ran: &Ran, what: &str) {
+    let records = ran.session.open_log_records().await.unwrap();
+    let modes: Vec<_> = records
+        .iter()
+        .filter_map(|(_, record)| match record {
+            Record::Delivery(delivery) => Some(delivery.mode.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(modes, ["steer"], "{what}");
+    assert!(ran.session.operations.queue.is_empty(), "{what}");
+    assert!(!records
+        .iter()
+        .any(|(_, record)| matches!(record, Record::SendEnded(_))));
+    let asked: Vec<String> = ran
+        .asked
+        .iter()
+        .map(|opts| serde_json::to_string(&opts.prompt).unwrap())
+        .collect();
+    let times = |words: &str| asked.last().unwrap().matches(words).count();
+    assert_eq!(times("words the hooks left"), 1, "{what}: {asked:?}");
+    assert_eq!(times("are you there?"), 0, "{what}: {asked:?}");
 }
 
 /// A pending Fast steer can neither land on a Standard step nor wake its clock. A

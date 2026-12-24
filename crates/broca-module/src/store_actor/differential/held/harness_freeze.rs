@@ -38,7 +38,10 @@ async fn freeze_for(actor: &crate::registry::ActorHandle, name: &str) -> FreezeA
 }
 
 /// Lifts the freeze of [`freeze_live`] as the coordinator does.
-pub(super) async fn thaw_parked(side: &Side, actor: &crate::registry::ActorHandle) {
+pub(in crate::store_actor::differential::held) async fn thaw_parked(
+    side: &Side,
+    actor: &crate::registry::ActorHandle,
+) {
     abort(side, actor, "one").await;
 }
 
@@ -302,6 +305,7 @@ async fn harness_freeze_refuses_a_wake_for_a_call_held_for_a_person() {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             },
         );

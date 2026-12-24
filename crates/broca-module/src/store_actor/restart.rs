@@ -192,6 +192,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             })
     }
 
+    /// Whether a send that would start a run on this idle session waits in the queue instead.
+    pub(super) fn holds_queue(&self) -> bool {
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
+        if held_for_test(&self.key.session) {
+            return true;
+        }
+        self.is_accepting_drain()
+    }
+
     pub(super) fn is_accepting_drain(&self) -> bool {
         self.registry
             .as_ref()
@@ -384,6 +393,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             "restart-paused run not continued; sealed interrupted");
         Ok(())
     }
+}
+
+/// Whether a test holds the queue of `session`: a file of that name lies in the folder
+/// `BROCA_TEST_HELD_QUEUES`. The contract's test kit asks for an idle session whose sends wait, which
+/// broca otherwise has only while it shuts down.
+#[cfg(all(debug_assertions, feature = "test-clock"))]
+fn held_for_test(session: &str) -> bool {
+    std::env::var_os("BROCA_TEST_HELD_QUEUES")
+        .is_some_and(|folder| std::path::Path::new(&folder).join(session).exists())
 }
 
 #[cfg(test)]

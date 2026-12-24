@@ -8,8 +8,11 @@ The workspace manifests share the normal feature sets for Tokio, serde_json,
 tokio-util, futures, async-trait, sha2, rustls and the pinned tungstenite clients. Members
 inherit those definitions rather than adding their own features. Optional provider
 dependencies remain optional, behind `live`; inheritance does not enable them.
-Provider HTTPS and WebSocket connections use rustls with AWS-LC and WebPKI roots,
-preferring hybrid X25519MLKEM768 while still offering X25519.
+Provider HTTPS and WebSocket connections use rustls with AWS-LC, checking certificates
+against `webpki-roots` first and against the computer's own certificate list
+(`cortexkit-tls`, optional behind `live`) only when the built-in list doesn't know the
+issuer. They prefer hybrid X25519MLKEM768 while still offering X25519, and provider
+HTTPS offers `http/1.1` in ALPN.
 
 Tokio's `test-util` is **dev-only**, declared identically in every member. It must
 not enter the production graph: its paused-clock support adds synchronization to

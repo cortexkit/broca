@@ -654,6 +654,7 @@ fn convert_block(
                 output,
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: block
                     .get("is_error")
                     .and_then(Value::as_bool)

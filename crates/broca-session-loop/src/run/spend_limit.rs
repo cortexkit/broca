@@ -1,6 +1,6 @@
 use super::*;
 use crate::account_move::{AtWall, Move, QuotaWall};
-use crate::spend_limit::{estimate, request, Quote, Recheck, RunBudget};
+use crate::spend_limit::{asked_unpriced, estimate, request, Quote, Recheck, RunBudget, StepCost};
 use broca_provider::spec::CostSchedule;
 use broca_session_store::record::{SpendLimitPause, SpendLimitQuestion};
 
@@ -241,6 +241,12 @@ impl<'a> Priced<'a> {
         rates.input.is_some() && rates.output.is_some()
     }
 
+    /// Whether an estimate of `nanos` is 0 only because the catalog doesn't know the price. A
+    /// model whose stated price is 0 costs nothing, and that is an estimate.
+    fn unpriced(&self, budget: &RunBudget, nanos: u64) -> bool {
+        nanos == 0 && !self.has_price(budget)
+    }
+
     /// `usage` for a model that has not seen the prompt yet: whatever another model read from its
     /// cache is billed here as new input or as a cache write, whichever costs more.
     fn unseen(&self, budget: &RunBudget, usage: Usage) -> Usage {
@@ -389,21 +395,71 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
     if priced.is_fallback && matches!(round_fallback(writer), Ok(Some((_, true)))) {
         usage = priced.unseen(budget, usage);
     }
-    let estimate = match priced.estimate(budget, usage) {
-        Ok(cost) => cost,
+    let nanos = match priced.estimate(budget, usage) {
+        Ok(nanos) => nanos,
         Err(_) if budget.owner_removed().await => return Ok(None),
         Err(error) => return Err(error),
     };
+    let unpriced = asked_before(writer, budget, &admission.run_id, step)
+        .await
+        .unwrap_or_else(|| priced.unpriced(budget, nanos));
     Ok(budget
         .check(
             admission.send.scope.as_ref(),
             &admission.run_id,
             selection,
             step,
-            estimate,
+            StepCost { nanos, unpriced },
             tier.map(|_| usage),
         )
         .await)
+}
+
+/// Whether the step's question before a restart, if there was one, had no estimate. Only the
+/// recorded pause of that question tells, which a later pause for the restart itself can follow.
+/// `None` when nothing says that the step was asked about. A question that paused the run in this
+/// process never gets here: waking the run repeats it, and the step then counts as checked.
+async fn asked_before<W: Writer>(
+    writer: &W,
+    budget: &RunBudget,
+    run_id: &str,
+    step: u64,
+) -> Option<bool> {
+    if budget.has_asked() {
+        return None;
+    }
+    match recorded_question(writer, run_id, step).await {
+        Ok(asked) => asked,
+        Err(error) => {
+            tracing::warn!(target: "budget", %run_id, ?error,
+                "could not read how the step was asked about before the restart");
+            None
+        }
+    }
+}
+
+/// How the newest recorded pause on a question about this step asked it. Storage is read only
+/// when a seal moved the run's start out of the open log.
+async fn recorded_question<W: Writer>(
+    writer: &W,
+    run_id: &str,
+    step: u64,
+) -> Result<Option<bool>, LoopError> {
+    let asked = |pause: &Pause| {
+        let evidence = pause.spend_limit.as_ref()?;
+        (pause.run_id == run_id && evidence.question == SpendLimitQuestion::BudgetOwner)
+            .then(|| asked_unpriced(run_id, step, &evidence.request_id))?
+    };
+    let mut records = writer.open_run_tail(run_id, 0).await?;
+    if records.is_empty() {
+        // The pause can be behind that seal too, and the restart's own pause comes after it. But
+        // every pause on this step comes after the newest answered step.
+        records = writer.newest_answered_step().await?;
+    }
+    Ok(records.iter().rev().find_map(|(_, record)| match record {
+        Record::Pause(pause) => asked(pause),
+        _ => None,
+    }))
 }
 
 pub(super) enum Wake<P> {
@@ -578,9 +634,13 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                     let Some(cost) = estimate_usage(usage) else {
                         return Ok(missing_wake_price(budget, seams, admission).await);
                     };
+                    let asked = asked_unpriced(&admission.run_id, step, &evidence.request_id);
                     Quote {
                         request: request(&evidence.request_id, selection, cost),
                         reprice_usage: tiered.then_some(usage),
+                        unpriced: asked.unwrap_or_else(|| {
+                            priced.iter().any(|priced| priced.unpriced(budget, cost))
+                        }),
                     }
                 }
             };

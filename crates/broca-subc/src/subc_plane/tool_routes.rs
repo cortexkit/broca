@@ -536,7 +536,9 @@ mod tests {
                 "tool_schema_changed" | "tool_major_changed" => assert!(matches!(actual,
                     DispatchResult::Refused { code: reported, detail, .. } if reported == code && detail["routed_target"] == true)),
                 _ => {
-                    assert!(matches!(actual, DispatchResult::Completed(result) if result.is_error))
+                    assert!(
+                        matches!(actual, DispatchResult::Completed(result) if result.is_error())
+                    )
                 }
             }
             assert_eq!(conn.attempts.load(Ordering::SeqCst), 1, "{code}");
@@ -570,7 +572,7 @@ mod tests {
                 &ToolOpenGuard::default().signals(),
             )
             .await;
-        assert!(matches!(actual, DispatchResult::Completed(result) if result.is_error));
+        assert!(matches!(actual, DispatchResult::Completed(result) if result.is_error()));
         assert_eq!(conn.attempts.load(Ordering::SeqCst), 1);
     }
 
@@ -729,6 +731,7 @@ mod tests {
         let DispatchResult::Completed(result) = plane.dispatch(&ctx, &call).await else {
             panic!("an oversized refusal replied after send");
         };
+        let result = crate::content_v1::stored(result);
         assert!(result.is_error);
         assert_eq!(
             result.provider_error_code.as_deref(),

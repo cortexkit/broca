@@ -1263,6 +1263,20 @@ impl<B: SessionBackend> Session<B> {
             self.require_record_feature(broca_records::floor::HARNESS_EXPORT_FEATURE)
                 .await?;
         }
+        // A build that can't read the member would ask the hooks again.
+        if records
+            .iter()
+            .any(store_features::record_has_hooked_held_result)
+        {
+            self.require_record_feature(broca_records::floor::HOOKED_HELD_RESULT_FEATURE)
+                .await?;
+        }
+        // A build that can't read it would ask again about a request already answered, and hold
+        // back a send that the running turn owes.
+        if records.iter().any(store_features::record_promotes) {
+            self.require_record_feature(broca_records::floor::SEND_PROMOTED_FEATURE)
+                .await?;
+        }
         let timing = crate::metrics::Phase::Append
             .start()
             .with_session(|| Some(self.addr.0.clone()));
@@ -1466,12 +1480,12 @@ impl<B: SessionBackend> Session<B> {
     /// Deletes the session: its head, so the address reads as having no session, then its logs
     /// and objects (see [`SessionBackend::delete_session`]). Its writer does this, under the
     /// session's lease, when the session it created holds nothing anyone sent, so a refused
-    /// creating send leaves no session behind. A poisoned writer may not: it can't tell what its
-    /// failed append left in the log.
+    /// creating send leaves no session behind.
+    ///
+    /// That goes for a writer whose append failed, too. It can't tell what the append left in the
+    /// log, but whoever sent it was told that it wasn't taken, and only the head is asked: if
+    /// a head was written that this writer doesn't know of, nothing is deleted.
     pub async fn discard(self) -> Result<(), SessionError> {
-        if self.poisoned {
-            return Err(SessionError::Poisoned);
-        }
         self.backend
             .delete_session(&self.addr, self.version)
             .await?;

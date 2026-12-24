@@ -7,11 +7,12 @@ use crate::head::Head;
 use crate::record::{self, PartKind, Record};
 use broca_records::floor::{
     CATALOG_TRUST_FEATURE as V16, CHAT_ARRIVAL_ORDER_FEATURE as V10, HARNESS_EXPORT_FEATURE as V18,
-    HARNESS_FREEZE_FEATURE as V17, KNOWN_FEATURES, LOGICAL_SERVICE_TIER_FEATURE as V15,
-    PERSISTENT_REASONING_FEATURE as V8, RECORD_FIELDS_FEATURE_V1 as V1,
-    RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3, RECORD_FIELDS_FEATURE_V4 as V4,
-    RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6, RECORD_FIELDS_FEATURE_V7 as V7,
-    ROUTED_CONTEXT_WINDOW_FEATURE as V11, ROUTING_ADMISSION_FEATURE as V13, SEALED_IMPORT_FEATURE,
+    HARNESS_FREEZE_FEATURE as V17, HOOKED_HELD_RESULT_FEATURE as V19, KNOWN_FEATURES,
+    LOGICAL_SERVICE_TIER_FEATURE as V15, PERSISTENT_REASONING_FEATURE as V8,
+    RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3,
+    RECORD_FIELDS_FEATURE_V4 as V4, RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6,
+    RECORD_FIELDS_FEATURE_V7 as V7, ROUTED_CONTEXT_WINDOW_FEATURE as V11,
+    ROUTING_ADMISSION_FEATURE as V13, SEALED_IMPORT_FEATURE, SEND_PROMOTED_FEATURE as V20,
     SESSION_ADOPTED_FEATURE as V14, STOPPED_STEP_USAGE_FEATURE as V9, TOOL_REMOVALS_FEATURE as V12,
     TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
 };
@@ -68,6 +69,7 @@ const MESSAGES: &[MessageCoverage] = &[
     message::<record::ToolIntent>(&[(15, "wake_at_ms", V8)]),
     message::<record::Pause>(&[(6, "spend_limit", V6), (7, "routing_admission", V13)]),
     message::<record::ConfigRefrozen>(&[(5, "context_limit", V11)]),
+    message::<record::HarnessHeldResult>(&[(8, "hooked", V19)]),
     message::<record::HarnessExported>(&[(2, "receipt", V18)]),
     message::<crate::fold::operations::HarnessFreeze>(&[(3, "exports", V18)]),
     message::<record::View>(&[
@@ -114,6 +116,7 @@ const MESSAGES: &[MessageCoverage] = &[
         (6, "message_marks", V1),
         (7, "named_speaker", V1),
         (11, "kept_notice", V1),
+        (12, "promoted_into", V20),
     ]),
     message::<Operations>(&[
         (27, "source_lineage", V1),
@@ -200,6 +203,7 @@ const KINDS: &[FloorRow] = &[
     (112, "HarnessThawed", V17),
     (113, "HarnessHeldResult", V17),
     (114, "HarnessExported", V18),
+    (115, "SendPromoted", V20),
 ];
 
 // The existing tool-routes floor covers the routed plan variant, not the record kinds or setup
@@ -368,6 +372,20 @@ fn harness_export_floor_is_not_raised_on_open() {
     assert_eq!(V18, "record-fields/v18");
     check_floor(V18);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V18));
+}
+
+#[test]
+fn hooked_held_result_floor_is_not_raised_on_open() {
+    assert_eq!(V19, "record-fields/v19");
+    check_floor(V19);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V19));
+}
+
+#[test]
+fn send_promoted_floor_is_not_raised_on_open() {
+    assert_eq!(V20, "record-fields/v20");
+    check_floor(V20);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V20));
 }
 
 #[test]

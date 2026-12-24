@@ -58,8 +58,9 @@ fn check_with_env(
     mode: Mode,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Vec<Finding>, CheckError> {
-    let state_root =
-        broca_module_serve::state_root::resolve_state_root_with(&env).map_err(|_| CheckError)?;
+    let state_root = broca_module_serve::state_root::resolve_state_root_with(&env)
+        .map(broca_module_serve::state_root::follow_link)
+        .map_err(|_| CheckError)?;
     let settings_file = managed_settings_file(&env)?;
     let root_exists = match std::fs::symlink_metadata(&state_root) {
         Ok(_) => true,

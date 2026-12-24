@@ -51,7 +51,7 @@ mod abandoned_call {
                 wake.clone(),
                 Arc::new(move |id, _| {
                     seen.fetch_add(1, Ordering::SeqCst);
-                    Some(broca_core::outcome_unknown_result(id))
+                    Some(broca_core::outcome_unknown_result(id).into())
                 }),
             ));
             rig.intake =

@@ -499,6 +499,7 @@ fn tool(
         output,
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error,
     };
     Ok((call, format!("{mid}/{call_id}"), result, media))

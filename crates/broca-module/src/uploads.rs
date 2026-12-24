@@ -22,7 +22,8 @@ pub(crate) async fn upload(
             &session.session,
         )));
     }
-    let owner = broca_core::scope_admission::decide_owner_access(&ownership, principal, scope);
+    let owner =
+        broca_core::scope_admission::decide_strict_owner_access(&ownership, principal, scope);
     let named = principal.is_some_and(|principal| {
         let BindPrincipal::Reserved { module_id } = principal else {
             return false;
@@ -54,6 +55,53 @@ pub(crate) async fn upload(
                 tracing::warn!(?session, ?error, "refused an upload request");
             }
         })
+}
+
+/// The uploads a send names, to be noted as sent once it is accepted.
+pub(crate) struct NamedUploads {
+    store: Option<broca_core::media_uploads::Uploads>,
+    session: LineageKey,
+    ids: Vec<String>,
+}
+
+impl NamedUploads {
+    pub(crate) fn of(registry: &LineageRegistry, send: &crate::serve::SendRequest) -> Self {
+        Self {
+            store: registry.upload_store(),
+            session: send.session.clone(),
+            ids: (send.request.content.iter())
+                .map(|part| part.upload_id().to_owned())
+                .collect(),
+        }
+    }
+
+    /// Notes them as sent when `outcome` says the session took the send, which has stored their
+    /// bytes. A failure only leaves them counting against the upload limits until they expire.
+    pub(crate) async fn note(self, outcome: &crate::actor::SendOutcome) {
+        use crate::actor::SendOutcome;
+        let taken = matches!(
+            outcome,
+            SendOutcome::Active { .. }
+                | SendOutcome::Pending { .. }
+                | SendOutcome::Finished { .. }
+                | SendOutcome::Paused { .. }
+        );
+        let Some(store) = self.store.filter(|_| taken && !self.ids.is_empty()) else {
+            return;
+        };
+        let (session, ids) = (self.session, self.ids);
+        let noted = tokio::task::spawn_blocking(move || {
+            store
+                .mark_sent(&session, &ids, crate::person_media::now_seconds())
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()));
+        if let Err(error) = noted {
+            tracing::warn!(target: "broca.uploads", %error,
+                "sent attachments could not be marked; they count against the upload limits until they expire");
+        }
+    }
 }
 
 fn apply(

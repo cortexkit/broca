@@ -415,6 +415,7 @@ mod tests {
                     },
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: false,
                 };
                 drop(slots.deposit(&bind, &tool_call_id, key, result));

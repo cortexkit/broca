@@ -30,6 +30,8 @@ struct Cutting {
     on_seal: OnSeal,
     /// The ordinal each call's first attempt is recorded with (`StepRuntime::first_attempt`).
     first_attempts: Arc<std::sync::Mutex<Vec<u32>>>,
+    /// Whether each call may wait for as long as there is no network.
+    waits_out_outages: Arc<std::sync::Mutex<Vec<bool>>>,
     sent_at_ms: u64,
     render_config: Option<Value>,
     resume_gates: Vec<Arc<independent::ResumeGate>>,
@@ -47,6 +49,8 @@ enum OnSeal {
     /// The call registers its attempt and then never answers the seal, as a transport stuck
     /// past the actor's wait.
     NeverHandsOver,
+    /// The call's one attempt couldn't connect, and it waits for a network with nothing sent.
+    WaitsForNetwork,
 }
 
 impl Cutting {
@@ -60,6 +64,7 @@ impl Cutting {
             hung: Arc::default(),
             on_seal: OnSeal::Ignores,
             first_attempts: Arc::default(),
+            waits_out_outages: Arc::default(),
             sent_at_ms: 1_000,
             render_config: None,
             resume_gates: Vec::new(),
@@ -110,6 +115,7 @@ impl Cutting {
             .filter(|_| self.on_seal != OnSeal::Ignores)
             .map(|seal| seal.with_routed_model(routed_model));
         let hands_over = self.on_seal == OnSeal::HandsOver;
+        let offline = self.on_seal == OnSeal::WaitsForNetwork;
         let sent_at_ms = self.sent_at_ms;
         tokio::spawn(async move {
             if seal.as_ref().is_some_and(|seal| !seal.begin_attempt()) {
@@ -120,6 +126,17 @@ impl Cutting {
                 if tx.send(event).await.is_err() {
                     return;
                 }
+            }
+            if let Some(seal) = seal.as_ref().filter(|_| offline) {
+                assert!(
+                    seal.waits_out_outages(),
+                    "a chat's step waits for a network"
+                );
+                let attempt = offline_wait::unconnected_attempt(&digest);
+                let finished = broca_protocol::ProviderControl::AttemptFinished { attempt };
+                let _ = tx.send(NormalizedEvent::Control(finished)).await;
+                seal.end_attempt();
+                seal.set_waits_unsent(true);
             }
             hung.notify_one();
             if let Some(seal) = seal.filter(|_| hands_over) {
@@ -237,6 +254,12 @@ impl broca_core::provider::Provider for Cutting {
             .lock()
             .unwrap()
             .push(runtime.first_attempt);
+        self.waits_out_outages.lock().unwrap().push(
+            runtime
+                .seal
+                .as_ref()
+                .is_some_and(broca_core::ShutdownSeal::waits_out_outages),
+        );
         match self.call(step_id, &opts, runtime.seal, runtime.cancel) {
             Some(cut) => cut,
             None => {
@@ -839,5 +862,7 @@ async fn a_cut_step_does_not_count_against_the_step_limit() {
 mod cut_attempt;
 mod harness_freeze;
 mod independent;
+mod offline_wait;
+mod promoted;
 mod samples;
 mod tool_batches;

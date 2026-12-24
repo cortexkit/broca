@@ -478,10 +478,10 @@ pub(crate) enum SleepEnd {
     Restart,
 }
 
-/// Whether input waits to join the running run: a steer, an interrupting send, or an ordered
-/// send whose list can be delivered at a step boundary (`broca_core::delivery_order`). A plain
-/// queued send, or an ordered one that can only start a run, waits for the run to end, so it
-/// doesn't wake a sleep.
+/// Whether input waits to join the running run: a steer, an interrupting send, a send promoted into
+/// this run, or an ordered send whose list can be delivered at a step boundary
+/// (`broca_core::delivery_order`). A plain queued send, or an ordered one that can only start a run,
+/// waits for the run to end, so it doesn't wake a sleep.
 async fn input_joins_run<W: Writer>(
     writer: &mut W,
     read: &mut super::OrderedSendsRead,
@@ -496,10 +496,12 @@ async fn input_joins_run<W: Writer>(
     {
         return Ok(true);
     }
+    let run = operations.run.as_ref();
+    let run_id = run.map_or("", |run| run.run_id.as_str());
     if !operations
         .queue
         .iter()
-        .any(|send| send.ordered && !send.expired_at(now_ms))
+        .any(|send| send.meets_boundaries_of(run_id) && !send.expired_at(now_ms))
     {
         return Ok(false);
     }
@@ -562,6 +564,7 @@ async fn sleep<W: Writer, P, T>(
             output: ToolOutput::Text { text: text.into() },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         },
         end,
@@ -605,6 +608,28 @@ pub(crate) fn project<W: Writer>(
 
 #[cfg(test)]
 mod tests {
+    /// A send that is promoted while the run sleeps ends the sleep. One promoted into an earlier
+    /// run, or not at all, leaves it alone.
+    #[tokio::test]
+    async fn a_send_promoted_into_this_run_wakes_its_sleep() {
+        use crate::persistent_tests::{api_frozen, promoted_send, run_frozen, sleep_then_done};
+        let list = Some(&["idle_start"][..]);
+        for (into, modes, wakes) in [
+            (Some("persistent"), None, true),
+            (Some("persistent"), list, true),
+            (Some("earlier"), None, false),
+            (Some("earlier"), list, false),
+            (None, None, false),
+        ] {
+            let mut ran = run_frozen(api_frozen(), sleep_then_done(1), Vec::new()).await;
+            let sent = promoted_send(modes, into);
+            ran.session.append(&sent, true).await.unwrap();
+            let mut read = super::super::OrderedSendsRead::for_run(&ran.admission);
+            let joins = super::input_joins_run(&mut ran.session, &mut read, 1).await;
+            assert_eq!(joins.unwrap(), wakes, "{into:?} {modes:?}");
+        }
+    }
+
     #[test]
     fn a_resumed_sleep_keeps_the_start_and_wake_time_its_intent_recorded() {
         use super::super::call_plan::{clock_plan, CallPlan};

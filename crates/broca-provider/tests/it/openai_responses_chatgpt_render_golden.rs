@@ -74,6 +74,7 @@ pub(crate) fn fixed_request() -> CallOptions {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             })],
         },

@@ -123,8 +123,8 @@ impl LlmToolsConfig {
 /// refusal stands). It is frozen per episode at admission. The fallback targets are fixed in code
 /// (`broca_core::refusal_fallback::CLIENT_FALLBACK_TABLE`), with no per-model override.
 ///
-/// The two keys earlier builds read, `server_side` and `refusal_resend`, are gone: the settings
-/// conversion removes them with a note naming each, and this reader refuses either by name.
+/// The two keys earlier builds read, `server_side` and `refusal_resend`, are gone: settings are
+/// read as written, and the schema and this reader refuse either by name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnthropicFallbackConfig {
     pub mode: broca_core::refusal_fallback::RefusalFallbackMode,
@@ -313,8 +313,8 @@ pub struct AccountLimitPauseConfig {
 }
 
 impl AccountLimitPauseConfig {
-    /// Its section of broca's settings: a number of minutes from 0 through 60. Conversion turns
-    /// the older tagged forms into this integer before the reader sees them.
+    /// Its section of broca's settings: a number of minutes from 0 through 60. Older tagged
+    /// forms and `"max"` refuse by name rather than converting.
     pub fn from_settings(settings: &crate::settings::Settings) -> Result<Self, String> {
         let max_same_account_wait = match settings.get("max_same_account_wait") {
             None => broca_core::SameAccountWait::default(),
@@ -341,11 +341,7 @@ mod account_limit_pause_config_tests {
 
     #[test]
     fn max_same_account_wait_defaults_and_typed_values() {
-        for text in [
-            "{}",
-            r#"{"account_limit_pause":false}"#,
-            r#"{"storage_sync":{"full_flush":true}}"#,
-        ] {
+        for text in ["{}", r#"{"storage_sync":{"full_flush":true}}"#] {
             assert_eq!(
                 AccountLimitPauseConfig::parse(text)
                     .unwrap()
@@ -357,15 +353,6 @@ mod account_limit_pause_config_tests {
             ("0", broca_core::SameAccountWait::Minutes(0)),
             ("42", broca_core::SameAccountWait::Minutes(42)),
             ("60", broca_core::SameAccountWait::Minutes(60)),
-            ("\"max\"", broca_core::SameAccountWait::Minutes(60)),
-            (
-                r#"{"kind":"minutes","minutes":90}"#,
-                broca_core::SameAccountWait::Minutes(60),
-            ),
-            (
-                r#"{"kind":"max"}"#,
-                broca_core::SameAccountWait::Minutes(60),
-            ),
         ] {
             assert_eq!(
                 AccountLimitPauseConfig::parse(&format!(r#"{{"max_same_account_wait":{value}}}"#))
@@ -375,26 +362,41 @@ mod account_limit_pause_config_tests {
             );
         }
         for value in [
-            "null", "true", "false", "-1", "61", "1.5", "1.0", "\"15\"", "\"MAX\"", "{}", "[]",
+            "null",
+            "true",
+            "false",
+            "-1",
+            "61",
+            "1.5",
+            "1.0",
+            "\"15\"",
+            "\"MAX\"",
+            "{}",
+            "[]",
+            "\"max\"",
+            r#"{"kind":"minutes","minutes":90}"#,
+            r#"{"kind":"max"}"#,
         ] {
-            assert!(AccountLimitPauseConfig::parse(&format!(
-                r#"{{"max_same_account_wait":{value}}}"#
-            ))
-            .unwrap_err()
-            .contains("max_same_account_wait"));
+            let error =
+                AccountLimitPauseConfig::parse(&format!(r#"{{"max_same_account_wait":{value}}}"#))
+                    .unwrap_err();
+            assert!(error.contains("max_same_account_wait"), "{value}: {error}");
+            assert!(
+                error.contains("integer from 0 through 60"),
+                "{value}: {error}"
+            );
         }
     }
 
+    /// `account_limit_pause` was replaced by `max_same_account_wait`. Settings are read as
+    /// written now, so the removed key refuses by name instead of being dropped.
     #[test]
-    fn the_removed_account_limit_pause_key_is_dropped_without_parsing_its_value() {
+    fn the_removed_account_limit_pause_key_is_refused_by_name() {
         for value in ["true", "false", "null", "1", "{}", "[]", "\"bad\""] {
-            let config =
+            let error =
                 AccountLimitPauseConfig::parse(&format!(r#"{{"account_limit_pause":{value}}}"#))
-                    .unwrap();
-            assert_eq!(
-                config.max_same_account_wait,
-                broca_core::SameAccountWait::Minutes(15)
-            );
+                    .unwrap_err();
+            assert!(error.contains("account_limit_pause"), "{value}: {error}");
         }
     }
 }

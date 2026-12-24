@@ -18,19 +18,34 @@ use super::*;
 use crate::session_cmd::SendKey;
 
 /// When every test starts.
-const START: u64 = 1_000_000;
+pub(super) const START: u64 = 1_000_000;
 
 /// Refuses each run with the next scripted refusal; a run with none left runs its model.
-struct Routed {
+pub(super) struct Routed {
     inner: tests::LoopExecutor,
     clock: broca_core::Clock,
     refusals: Mutex<VecDeque<Option<broca_core::RunError>>>,
     /// Every run asked for: which, and when.
     asked: Mutex<Vec<(String, u64)>>,
+    pub(super) network: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Says whether there is a network as its test decides.
+struct Switched(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait::async_trait]
+impl broca_core::network::NetworkCheck for Switched {
+    async fn is_there(&self, _: tokio::time::Instant) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 #[async_trait::async_trait]
 impl RunExecutor for Routed {
+    fn network_check(&self) -> Option<Arc<dyn broca_core::network::NetworkCheck>> {
+        Some(Arc::new(Switched(Arc::clone(&self.network))))
+    }
+
     async fn execute_on_store(
         &self,
         job: StoreRunJob,
@@ -51,7 +66,7 @@ impl RunExecutor for Routed {
     }
 }
 
-fn refused(code: &str, detail: Value) -> broca_core::RunError {
+pub(super) fn refused(code: &str, detail: Value) -> broca_core::RunError {
     broca_core::RunError::AccountSelectionRefused(broca_core::AccountSelectionRefusal {
         routing_code: code.into(),
         retry_after_s: None,
@@ -70,21 +85,21 @@ fn waits_until(at_ms: u64) -> Option<broca_core::RunError> {
     ))
 }
 
-struct Fixture {
-    root: std::path::PathBuf,
-    clock: broca_core::Clock,
-    backend: &'static MemoryBackend,
-    parts: SharedParts,
+pub(super) struct Fixture {
+    pub(super) root: std::path::PathBuf,
+    pub(super) clock: broca_core::Clock,
+    pub(super) backend: &'static MemoryBackend,
+    pub(super) parts: SharedParts,
 }
 
-struct Serving {
-    executor: Arc<Routed>,
-    commands: Commands,
-    served: JoinHandle<Session<&'static MemoryBackend>>,
+pub(super) struct Serving {
+    pub(super) executor: Arc<Routed>,
+    pub(super) commands: Commands,
+    pub(super) served: JoinHandle<Session<&'static MemoryBackend>>,
 }
 
 impl Fixture {
-    fn new(label: &str) -> Self {
+    pub(super) fn new(label: &str) -> Self {
         let root = broca_test_support::scratch_root()
             .join(format!("saved-reset-{label}-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -101,7 +116,7 @@ impl Fixture {
         }
     }
 
-    fn time(&self, now_ms: u64) {
+    pub(super) fn time(&self, now_ms: u64) {
         std::fs::write(
             self.root.join("test-clock"),
             json!({"now_ms": now_ms}).to_string(),
@@ -111,7 +126,7 @@ impl Fixture {
     }
 
     /// The session's actor, not yet served; the session is created the first time.
-    async fn actor(
+    pub(super) async fn actor(
         &self,
         refusals: Vec<Option<broca_core::RunError>>,
         answers: &[&str],
@@ -127,6 +142,7 @@ impl Fixture {
             clock: self.clock.clone(),
             refusals: Mutex::new(refusals.into()),
             asked: Mutex::default(),
+            network: Arc::new(true.into()),
         });
         let addr = SessionAddr(ADDR.into());
         let session = if reopen {
@@ -150,7 +166,7 @@ impl Fixture {
         (executor, actor)
     }
 
-    async fn serve(
+    pub(super) async fn serve(
         &self,
         refusals: Vec<Option<broca_core::RunError>>,
         answers: &[&str],
@@ -166,7 +182,7 @@ impl Fixture {
         }
     }
 
-    async fn new_session(
+    pub(super) async fn new_session(
         label: &str,
         refusals: Vec<Option<broca_core::RunError>>,
         answers: &[&str],
@@ -178,16 +194,16 @@ impl Fixture {
 }
 
 impl Serving {
-    fn asked(&self) -> Vec<(String, u64)> {
+    pub(super) fn asked(&self) -> Vec<(String, u64)> {
         self.executor.asked.lock().unwrap().clone()
     }
 
-    fn asked_runs(&self) -> Vec<String> {
+    pub(super) fn asked_runs(&self) -> Vec<String> {
         self.asked().into_iter().map(|(run, _)| run).collect()
     }
 
     /// Waits until `count` runs were asked for and the refused ones were taken back.
-    async fn until_asked(&self, count: usize) {
+    pub(super) async fn until_asked(&self, count: usize) {
         broca_test_support::wait_until("the run is asked for", || async {
             let asked = self.asked();
             if asked.len() >= count {
@@ -202,7 +218,7 @@ impl Serving {
     }
 
     /// Lets the actor act on whatever is due, and checks that no run was asked for.
-    async fn stays_asked(&self, count: usize) {
+    pub(super) async fn stays_asked(&self, count: usize) {
         for _ in 0..20 {
             tests::status(&self.commands).await;
             tokio::task::yield_now().await;
@@ -211,7 +227,7 @@ impl Serving {
     }
 
     /// An ordered send that may start a run on an idle session, as an agent's message is sent.
-    async fn order(&self, run_id: &str, text: &str, order: Value) -> SendOutcome {
+    pub(super) async fn order(&self, run_id: &str, text: &str, order: Value) -> SendOutcome {
         let key = SendKey::SendId(format!("key-{run_id}"));
         let request = self.commands.caller().shape(run_id, &key, request(text));
         let (reply, answer) = oneshot::channel();
@@ -236,12 +252,12 @@ impl Serving {
         answer.await.unwrap()
     }
 
-    async fn message(&self, run_id: &str, text: &str) -> SendOutcome {
+    pub(super) async fn message(&self, run_id: &str, text: &str) -> SendOutcome {
         self.order(run_id, text, json!({"modes": ["idle_start"]}))
             .await
     }
 
-    async fn retract(&self, run_id: &str) -> RetractOutcome {
+    pub(super) async fn retract(&self, run_id: &str) -> RetractOutcome {
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(LineageCmd::Retract {
@@ -253,7 +269,7 @@ impl Serving {
     }
 
     /// What `session.send_status` answers.
-    async fn send_status(&self, run_id: &str) -> Value {
+    pub(super) async fn send_status(&self, run_id: &str) -> Value {
         use crate::store_reads::{StoreReadOutcome, StoreReadReply, StoreReadRequest};
         let (reply, answer) = oneshot::channel();
         self.commands
@@ -275,14 +291,14 @@ impl Serving {
         serde_json::to_value(status.unwrap()).unwrap()
     }
 
-    async fn close(self) -> Session<&'static MemoryBackend> {
+    pub(super) async fn close(self) -> Session<&'static MemoryBackend> {
         idle(&self.commands).await;
         drop(self.commands);
         self.served.await.unwrap()
     }
 }
 
-fn is_pending(outcome: &SendOutcome, run_id: &str) {
+pub(super) fn is_pending(outcome: &SendOutcome, run_id: &str) {
     assert!(
         matches!(outcome, SendOutcome::Pending { submission_id, .. }
             if submission_id.0 == format!("sub-{run_id}")),
@@ -291,7 +307,7 @@ fn is_pending(outcome: &SendOutcome, run_id: &str) {
 }
 
 /// Every run the session's records start, in order, and every send they take back or end.
-async fn started_and_ended(
+pub(super) async fn started_and_ended(
     session: &Session<&'static MemoryBackend>,
 ) -> (Vec<String>, Vec<Retraction>) {
     let mut started = Vec::new();
@@ -661,7 +677,7 @@ async fn a_waiting_send_that_expired_is_not_asked_for_again() {
         reason: Some(json!("expired")),
     });
     serving_actor.actor.append_own(expired).await.unwrap();
-    serving_actor.actor.settle_saved_reset_wait().await;
+    serving_actor.actor.settle_queued_send_wait().await;
     serving_actor.actor.run_to_end().await;
     assert_eq!(serving_actor.asked(), ["m1", "m2"]);
 }
@@ -708,14 +724,14 @@ async fn a_drain_that_starts_nothing_puts_the_next_try_off() {
         .unwrap_err();
     assert!(direct.actor.session.poisoned());
     for tried in [START + 5_000, START + 20_000] {
-        assert_eq!(direct.actor.saved_reset_deadline(), Some(tried));
+        assert_eq!(direct.actor.queued_send_deadline(), Some(tried));
         fixture.time(tried);
-        direct.actor.wake_saved_reset().await;
-        direct.actor.settle_saved_reset_wait().await;
+        direct.actor.wake_queued_send().await;
+        direct.actor.settle_queued_send_wait().await;
         assert!(direct.actor.run.is_none());
         assert_eq!(direct.asked(), ["m1"]);
     }
-    assert_eq!(direct.actor.saved_reset_deadline(), Some(START + 35_000));
+    assert_eq!(direct.actor.queued_send_deadline(), Some(START + 35_000));
 }
 
 /// An actor driven command by command, for what only the actor itself shows.
@@ -772,14 +788,14 @@ async fn a_waiting_session_is_not_closed_as_idle() {
         actor: &mut actor,
     };
     direct.message("m1", "first").await;
-    assert!(direct.actor.idle_holds().contains(&"saved_reset_wait"));
+    assert!(direct.actor.idle_holds().contains(&"queued_send_wait"));
     let long = std::time::Duration::from_secs(3_600);
     assert!(direct.actor.at_idle_deadline(long).await.is_none());
     // Once the run started, the wait holds nothing any more.
     fixture.time(START + 5_000);
-    direct.actor.wake_saved_reset().await;
+    direct.actor.wake_queued_send().await;
     direct.actor.run_to_end().await;
-    direct.actor.settle_saved_reset_wait().await;
+    direct.actor.settle_queued_send_wait().await;
     assert_eq!(direct.asked(), ["m1", "m1"]);
     assert!(direct.actor.idle_holds().is_empty());
     assert!(direct.actor.at_idle_deadline(long).await.is_some());
@@ -809,9 +825,9 @@ async fn a_draining_module_leaves_the_waiting_send_for_the_restart() {
     };
     direct.message("m1", "first").await;
     registry.begin_accepting_drain(u64::MAX);
-    assert_eq!(direct.actor.saved_reset_deadline(), None);
+    assert_eq!(direct.actor.queued_send_deadline(), None);
     fixture.time(START + 5_000);
-    direct.actor.wake_saved_reset().await;
+    direct.actor.wake_queued_send().await;
     assert_eq!(direct.asked(), ["m1"]);
     assert_eq!(direct.actor.session.operations().queue.len(), 1);
 }
@@ -828,11 +844,11 @@ async fn a_stopping_module_does_not_ask_again() {
         actor: &mut actor,
     };
     direct.message("m1", "first").await;
-    assert_eq!(direct.actor.saved_reset_deadline(), Some(START + 5_000));
+    assert_eq!(direct.actor.queued_send_deadline(), Some(START + 5_000));
     direct.actor.stop_for_shutdown().await;
-    assert_eq!(direct.actor.saved_reset_deadline(), None);
+    assert_eq!(direct.actor.queued_send_deadline(), None);
     fixture.time(START + 5_000);
-    direct.actor.wake_saved_reset().await;
+    direct.actor.wake_queued_send().await;
     assert_eq!(direct.asked(), ["m1"]);
     assert_eq!(direct.actor.session.operations().queue.len(), 1);
 }

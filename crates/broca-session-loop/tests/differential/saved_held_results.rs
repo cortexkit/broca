@@ -3,6 +3,7 @@ use broca_protocol::content::ResultCut;
 use broca_session_store::fold::operations::Resolution;
 use broca_session_store::record::{
     CallOutcome, CancelPoint, CancelRequest, HarnessFrozen, HarnessHeldResult, HarnessThawed,
+    HookedHeldResult,
 };
 
 const SAVED: &str = "saved result for c2";
@@ -87,6 +88,7 @@ fn saved_payload() -> ToolResult {
         is_error: false,
         cut: Some(ResultCut::new(1, 4)),
         provider_error_code: None,
+        refused: false,
     }
 }
 
@@ -113,10 +115,26 @@ fn thaw_record() -> Record {
 }
 
 async fn seed(source: &Source, thawed: bool) -> Start {
+    seed_with(source, thawed, 1, saved_payload(), None).await
+}
+
+/// The chat after `result` was saved for its held call at `position` while it was frozen.
+async fn seed_with(
+    source: &Source,
+    thawed: bool,
+    position: usize,
+    result: ToolResult,
+    hooked: Option<HookedHeldResult>,
+) -> Start {
     let mut start = source.cut(source.records.len());
     let mut session = reopen(&start).await;
     let run = session.operations.run.as_ref().unwrap();
-    let held = run.open_batch.as_ref().unwrap().held_reply(1).unwrap();
+    let held = run
+        .open_batch
+        .as_ref()
+        .unwrap()
+        .held_reply(position)
+        .unwrap();
     let mut records = vec![
         freeze_record(),
         Record::HarnessHeldResult(Arc::new(HarnessHeldResult {
@@ -126,7 +144,8 @@ async fn seed(source: &Source, thawed: bool) -> Start {
             module: held.module.clone(),
             call_key: held.call_key.clone(),
             event_id: "late-event".into(),
-            result: saved_payload(),
+            result,
+            hooked,
         })),
     ];
     if thawed {
@@ -533,4 +552,71 @@ async fn a_frozen_run_that_needs_no_person_takes_its_saved_result() {
         outcome_of(&settled.records, "c2"),
         Some(CallOutcome::Completed)
     );
+}
+
+/// A result taken before the run pauses for a sign-in is checked like one taken while the run waits
+/// for it: words stand for a picture that this call never captured.
+#[tokio::test]
+async fn a_result_taken_at_a_sign_in_pause_names_no_uncaptured_picture() {
+    let (scenario, source) = parked_batch().await;
+    let plane = scenario.plane();
+    plane.held.deposits.lock().unwrap().push(saved_payload());
+    let start = source.cut(source.records.len());
+    let paused = SIGNED_OUT_ON_RESUME
+        .scope(
+            (),
+            Box::pin(new_source_with_plane(
+                &scenario,
+                Some(start),
+                vec![],
+                &plane,
+            )),
+        )
+        .await;
+    assert!(matches!(
+        paused.records.last(),
+        Some(Record::Pause(pause)) if pause.reason == PauseReason::AuthRequired
+    ));
+    let ToolOutput::Parts { parts } = &result_of(&paused.records, "c2").output else {
+        panic!("the result keeps its parts");
+    };
+    let words = broca_protocol::content::media_not_shown_marker(
+        &uncaptured_media(),
+        broca_protocol::MediaMarkerReason::Provenance,
+    );
+    assert!(parts.contains(&ToolOutputPart::Text { text: words.into() }));
+    assert!(!parts
+        .iter()
+        .any(|part| matches!(part, ToolOutputPart::Media { .. })));
+}
+
+/// A saved result says where its call ran only when the call's provider wrote it. One that the
+/// runner wrote, for a call that never ran, says so in its record.
+#[tokio::test]
+async fn a_saved_result_of_the_runner_does_not_say_where_the_call_ran() {
+    let mut scenario = tool_routes_holds::routed_hold_and_duplicate("hold");
+    let step = vec![call("h", "hold", json!({"job": 1, "machine": "laptop"}))];
+    scenario.steps[0] = answer("a1", step, FinishReason::ToolCalls);
+    let source = new_source(&scenario, None, scenario.steps[..1].to_vec()).await;
+    let ran_on = cortexkit_role_llm_runner::tool_routes::ToolRoutes::ran_on_text("laptop");
+    for (unanswered, says_where) in [(Some(true), false), (None, true)] {
+        let saved = ToolResult {
+            tool_call_id: ToolCallId("h".into()),
+            output: ToolOutput::error("The tool never ran."),
+            is_error: true,
+            cut: None,
+            provider_error_code: None,
+            refused: unanswered.is_some(),
+        };
+        let hooked = HookedHeldResult {
+            unanswered,
+            ..Default::default()
+        };
+        let start = seed_with(&source, true, 0, saved, Some(hooked)).await;
+        let resumed = new_source(&scenario, Some(start), scenario.steps[1..].to_vec()).await;
+        assert_eq!(run_end_of(&resumed).reason, RunFinishReason::Completed);
+        let told = result_of(&resumed.records, "h").output.model_text();
+        assert!(told.contains("The tool never ran."), "{told}");
+        assert_eq!(told.contains(&ran_on), says_where, "{told}");
+    }
 }

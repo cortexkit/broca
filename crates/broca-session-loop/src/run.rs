@@ -24,6 +24,7 @@ use broca_core::tool_plane::{
     BatchCtx, DispatchKey, DispatchRegistration, DispatchResult, ProviderHeldLifecycle,
     ProviderHeldRecorder, ProviderHeldReply, ToolPlane,
 };
+use broca_core::UncutResult;
 use broca_protocol::approval::ApprovalResponse;
 use broca_protocol::caller::{PauseReason, RunFinishReason};
 use broca_protocol::content::{AssistantMessage, Message, Role, ToolCall, ToolOutput, ToolResult};
@@ -43,10 +44,10 @@ use broca_records::record::{ComputedTagRules, FrozenProviderDeclarations, NoDisp
 use broca_session_store::codec::{Digest, Message as _};
 use broca_session_store::fold::operations::{CallState, Operations, Resolution};
 use broca_session_store::record::{
-    Assistant, BatchEnd, BatchStart, CallOutcome, CancelPoint, CeilingDecided, Delivery, Input,
-    Notice, PartKind, PartRef, Pause, Placement, Record, Redo, ResultAppend, Resumed, RunEnd,
-    RunStart, SendEnded, SetupStub, StepEnd, StepStart, ToolHeld, ToolIntent, ToolOutcome,
-    ToolReply,
+    Assistant, BatchEnd, BatchStart, CallOutcome, CancelPoint, CeilingDecided, Delivery,
+    HarnessHeldResult, Input, Notice, PartKind, PartRef, Pause, Placement, Record, Redo,
+    ResultAppend, Resumed, RunEnd, RunStart, SendEnded, SetupStub, StepEnd, StepStart, ToolHeld,
+    ToolIntent, ToolOutcome, ToolReply,
 };
 use broca_session_store::session::SessionError;
 use futures::channel::oneshot;
@@ -93,6 +94,7 @@ use dispatch_records::{terminal, terminal_with_reason};
 mod client_fallback;
 mod live_step;
 mod mid_run;
+mod offline_pause;
 mod post_hooks;
 pub use mid_run::{defers_reply_method_start, tests_mid_run_refresh};
 use post_hooks::{post_assistant, post_tool};
@@ -109,7 +111,7 @@ pub mod plan_notes;
 use plan_notes::{removed_tools, with_plan_system};
 pub mod persistent;
 mod resolved;
-use resolved::{resolve, Resolved};
+use resolved::{resolve, Resolved, Unanswered};
 mod stopped_usage;
 mod stops;
 pub(crate) mod waiting_cut;
@@ -1240,6 +1242,7 @@ fn error_result(id: &ToolCallId, message: &str) -> ToolResult {
         output: ToolOutput::error(message.to_string()),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }
@@ -2276,7 +2279,7 @@ where
                         let queued: Vec<_> = operations
                             .queue
                             .iter()
-                            .filter(|pending| pending.ordered)
+                            .filter(|pending| pending.meets_boundaries_of(&run_id))
                             .filter_map(|pending| {
                                 ordered
                                     .get(&pending.submission_id)
@@ -2832,6 +2835,9 @@ where
             Err(StepFailure::Cancelled) => {
                 return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled).await;
             }
+            Err(StepFailure::Restarted) => {
+                return stops::pause_before_batch(writer, seams, admission).await;
+            }
             Err(StepFailure::NotSent) => unreachable!("only a fallback retry goes unsent"),
             Err(StepFailure::Error(error, retries, limited)) => {
                 // The error names the run's account or credential where it is scoped to one.
@@ -2854,7 +2860,7 @@ where
                     let retry = match *failure {
                         MediaFailure::BeforeSend(over) => {
                             if matches!(opts.media_fit, broca_protocol::media_limits::Fit::Check) {
-                                media_step.exceeded(over, fallback);
+                                media_step.exceeded(&seams.bind.session, over, fallback);
                                 true
                             } else {
                                 false
@@ -4144,6 +4150,8 @@ impl Served {
 
 enum StepFailure {
     Cancelled,
+    /// broca restarts, and the step waited for a network with no request out.
+    Restarted,
     /// A fallback retry the provider never sent (only a refused step's retry can be one).
     NotSent,
     /// The step failed, after this many retries. `limited` is its last attempt the provider
@@ -4786,7 +4794,7 @@ fn no_dispatch(
     now: u64,
 ) {
     let result = broca_core::tool_results::no_dispatch_result(id, reason);
-    let digest = Digest(Sha256::digest(result.encode()).into());
+    let digest = dispatch_records::result_digest(&result);
     let is_error = result.is_error;
     records.push(Record::ToolReply(ToolReply {
         run_id: run_id.into(),
@@ -4925,14 +4933,18 @@ async fn withdraw<P, T>(seams: &Seams<'_, P, T>, closed: &[ProviderHeldReply]) {
 fn checked(ctx: &BatchCtx, mut answer: DispatchResult) -> DispatchResult {
     if let DispatchResult::Completed(result) | DispatchResult::Yielded { result, .. } = &mut answer
     {
-        let captured = ctx
-            .media_capture
-            .as_ref()
-            .map(|capture| capture.captured_for(&ctx.batch_id, &result.tool_call_id))
-            .unwrap_or_default();
-        broca_core::tool_media::enforce_provenance(result, &captured);
+        checked_result(ctx, result);
     }
     answer
+}
+
+fn checked_result(ctx: &BatchCtx, result: &mut UncutResult) {
+    let captured = ctx
+        .media_capture
+        .as_ref()
+        .map(|capture| capture.captured_for(&ctx.batch_id, result.tool_call_id()))
+        .unwrap_or_default();
+    result.enforce_provenance(&captured);
 }
 
 /// A model answer's text through the post-assistant hooks: each accepted edit is applied to the

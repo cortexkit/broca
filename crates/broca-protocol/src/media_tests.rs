@@ -54,6 +54,7 @@ fn media_serialization_goldens_round_trip() {
             output: ToolOutput::Parts { parts },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error,
         }));
     }
@@ -165,6 +166,7 @@ fn multipart_tagging_preserves_media_and_numbers_only_once() {
                 output: ToolOutput::Parts { parts },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             })],
         );

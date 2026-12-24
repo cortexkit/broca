@@ -185,15 +185,19 @@ impl ToolPlane for HoldingTools {
         let live = self.5.lock().unwrap().clone();
         if let Some(live) = live.as_ref().filter(|_| call.tool_call_id.0 == "c2") {
             live.sibling.pause().await;
-            return DispatchResult::Completed(ToolResult {
-                tool_call_id: call.tool_call_id.clone(),
-                output: ToolOutput::Text {
-                    text: "ordinary sibling".into(),
-                },
-                cut: None,
-                provider_error_code: None,
-                is_error: false,
-            });
+            return DispatchResult::Completed(
+                ToolResult {
+                    tool_call_id: call.tool_call_id.clone(),
+                    output: ToolOutput::Text {
+                        text: "ordinary sibling".into(),
+                    },
+                    cut: None,
+                    provider_error_code: None,
+                    refused: false,
+                    is_error: false,
+                }
+                .into(),
+            );
         }
         let for_person = self
             .6
@@ -930,6 +934,7 @@ async fn held_restart(cipher: Cipher, yield_at_stop: bool) {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             },
         );
@@ -1410,6 +1415,7 @@ async fn held_record_boundary_cuts_rejoin_without_redispatch(cipher: Cipher) {
         },
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: false,
     };
     let synced =

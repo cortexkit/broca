@@ -486,6 +486,7 @@ fn flush_tracked_pending(
                     ),
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: true,
                 }),
                 None,
@@ -785,6 +786,7 @@ mod tests {
             output: ToolOutput::Text { text: text.into() },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         })
     }
@@ -981,6 +983,7 @@ mod tests {
                         },
                         cut: None,
                         provider_error_code: None,
+                        refused: false,
                         is_error: false,
                     }),
                 ],
@@ -1021,6 +1024,7 @@ mod tests {
                     },
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: false,
                 })
             );
@@ -1156,6 +1160,7 @@ mod tests {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             })
         };

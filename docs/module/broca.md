@@ -13,6 +13,8 @@ work with over time in the Alfonso app. In commands and file names the Model Run
   own log. It never runs a tool again just because it can't tell whether the tool already ran. It
   may ask the model again for a reply that was cut off; the provider may already have charged for
   the first one.
+- **Waits until the internet is back.** Without a connection a chat waits, for an hour or for a
+  weekend, and goes on by itself. See [Troubleshooting](#troubleshooting).
 - **Talks to many providers.** Anthropic, OpenAI, ChatGPT, Google Gemini, Amazon Bedrock, and
   many whose service works like OpenAI's.
 - **Answers single questions for programs.** Automations and programs can have a text classified,
@@ -102,6 +104,9 @@ On every platform:
 - **Model providers**, usually over HTTPS or a WebSocket. The Model Catalog supplies the usual
   addresses. A provider override ([`/providers/base_url`](#/providers/base_url)) can use plain
   HTTP, and a gateway login supplies its own address.
+- **`models.cortexkit.io`**, only while a message can't reach its provider, to find out whether
+  the computer has a connection at all. The Model Runner opens a connection to it and to the
+  provider and closes it again without sending anything.
 - **Other modules, through the CortexKit service.** The service tells the Model Runner who is
   calling, and decides which calls reach it.
 - **The message broker**, when the Message Bus is installed. The Model Runner publishes run
@@ -112,6 +117,14 @@ On every platform:
 - **Files.** It keeps session data in its data folder. Its settings file, the service's
   connection file and optional request dumps can live elsewhere. Its file access is not limited
   to these folders.
+
+Model Runner accepts a provider's security certificate when either its built-in list or this
+computer's own certificate list trusts it; it asks this computer's list only when the built-in
+list doesn't know who issued the certificate. It therefore works behind a company proxy or an
+antivirus program that inspects encrypted connections, using the certificates the computer
+accepts. Whoever manages this computer's certificate list (its administrator or your company) can
+then read what goes through such a connection, as they can with your browser: your messages, files
+and pictures, the results of tools, the model's answers, and the sign-in or key for that provider.
 
 ### What it stores and where
 
@@ -213,9 +226,9 @@ provider and project policy, and **Expert** shows every setting. See
 [settings](https://github.com/cortexkit/broca/blob/master/docs/settings.md) for keys that must be
 removed from older files.
 
-Older versions kept the file at `~/.config/cortexkit/broca/broca.jsonc`. If the new file is
-missing and the old one exists, the Model Runner copies it to the new place and saves the
-original bytes in its data folder. When the new file exists, edit that one.
+Older versions kept the file at `~/.config/cortexkit/broca/broca.jsonc`. The Model Runner no
+longer reads that file or copies it, and never changes a settings file itself. Move any settings
+you still want into the file above yourself, in the shapes this page describes.
 
 ### `/storage_sync`
 
@@ -318,8 +331,8 @@ past the point where that cache expires. Set a whole number of minutes from 0 th
 - `0`: never wait; switch accounts immediately.
 - `60`: wait as long as the prompt cache lasts.
 
-Older tagged values still load: `{"kind":"minutes","minutes":N}` becomes `N`, capped at
-60, and `{"kind":"max"}` becomes 60. The file is converted before the service reads it.
+Older values such as `"max"` or `{"kind":"minutes","minutes":N}` are no longer converted:
+they are refused, naming `max_same_account_wait`. Set an integer from 0 through 60 instead.
 
 - Default: 15 minutes
 - Takes effect: restart
@@ -344,8 +357,8 @@ The address for that provider: an absolute `http://` or `https://` URL.
 
 What happens when an Anthropic model refuses a turn, chosen with
 [`/anthropic_fallbacks/mode`](#/anthropic_fallbacks/mode). Earlier versions had two other
-switches here, `server_side` and `refusal_resend`. The Model Runner no longer accepts them,
-and converting the settings replaces them with the matching `mode`.
+switches here, `server_side` and `refusal_resend`. The Model Runner no longer accepts them: a
+file that still sets either is refused, so remove it and set `mode` instead.
 
 ### `/anthropic_fallbacks/mode`
 
@@ -538,8 +551,8 @@ Runner starts with the new settings. Health can list settings waiting for a rest
 every change.
 
 **Edits to the settings file do nothing.** Edit the file the Model Runner reads. By default
-that is `~/.config/cortexkit/broca.jsonc` (or its `$XDG_CONFIG_HOME` equivalent). If the older
-`~/.config/cortexkit/broca/broca.jsonc` also exists, the log warns that it no longer applies.
+that is `~/.config/cortexkit/broca.jsonc` (or its `$XDG_CONFIG_HOME` equivalent). The older
+`~/.config/cortexkit/broca/broca.jsonc` is not read at all.
 
 **It won't start or won't become ready.**
 
@@ -557,6 +570,28 @@ existing encrypted sessions still need their keys.
 
 **A run fails because of a login.** Run `broca-session credential-audit` to see which logins the
 vault lists for the Model Runner, and compare the list with the login the failed run names.
+
+**A chat says "Waiting for the network."** Your message couldn't reach the AI provider. What
+happens next depends on whether this computer has a connection at all:
+
+- *There is no connection.* The chat waits for as long as it takes and goes on by itself within
+  about 15 seconds of the connection coming back. Messages you send meanwhile wait behind it, in
+  their order. Nothing is lost, also when the computer or the Model Runner restarts meanwhile. You
+  can stop the turn and take waiting messages back as usual.
+- *Only this provider can't be reached.* The Model Runner tries again for 30 minutes and then ends
+  the turn with an error. The time without any connection doesn't count.
+
+To tell the two apart, the Model Runner opens a connection to the provider and to
+`models.cortexkit.io`, where every installation gets its model list, and closes it again without
+sending anything. It doesn't do this for a model on your own computer or network, or when the
+provider is reached through a proxy (`HTTPS_PROXY`). Those turns end after 30 minutes. So do
+one-off calls such as `llm_complete`, because the program that made the call is waiting for it.
+
+**A message waits and nothing happens.** A message in the queue also waits when the Credential
+Vault, AI Model Routing or the model list can't answer for a moment. The Model Runner tries again
+by itself, at least once a minute. If the helper stays away for ten minutes while the computer has
+a connection, the message ends with an error that says why. For a Credential Vault that is just
+restarting, it's five minutes. `ck health` shows which module has a problem.
 
 **ChatGPT runs keep losing their connection.** Turn on
 [`/chatgpt_force_https`](#/chatgpt_force_https) on its own. It takes effect without a restart.

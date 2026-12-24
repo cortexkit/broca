@@ -385,6 +385,7 @@ impl HeldBytes for ToolResult {
             is_error: _,
             cut: _,
             provider_error_code,
+            refused: _,
         } = self;
         tool_call_id.heap_bytes() + output.heap_bytes() + provider_error_code.heap_bytes()
     }

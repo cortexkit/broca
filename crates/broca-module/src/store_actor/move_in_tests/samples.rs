@@ -5,7 +5,7 @@ use super::*;
 /// A sample's lines and media, and the header `header` added to its first line.
 pub(crate) fn sample(harness: &str, header: Value) -> Packed {
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../broca-neutral/tests/move-packages/thalamus-v1.1")
+        .join("../broca-neutral/tests/move-packages/thalamus-v1.2")
         .join(harness);
     let bytes = std::fs::read(folder.join("package.jsonl")).unwrap();
     let mut media = BTreeMap::new();

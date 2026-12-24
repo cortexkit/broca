@@ -31,7 +31,7 @@ fn known_features_prints_the_sorted_table_and_nothing_else() {
     // from the helper alone would let an unintended table change pass unnoticed.
     assert_eq!(
         expected,
-        "record-fields/v1\nrecord-fields/v10\nrecord-fields/v11\nrecord-fields/v12\nrecord-fields/v13\nrecord-fields/v14\nrecord-fields/v15\nrecord-fields/v16\nrecord-fields/v17\nrecord-fields/v18\nrecord-fields/v2\nrecord-fields/v3\nrecord-fields/v4\nrecord-fields/v5\nrecord-fields/v6\nrecord-fields/v7\nrecord-fields/v8\nrecord-fields/v9\nsealed-import/v1\nsealed-import/v2\nsession-storage/v1\ntool-routes/v1\nusage-facts/v1\n"
+        "record-fields/v1\nrecord-fields/v10\nrecord-fields/v11\nrecord-fields/v12\nrecord-fields/v13\nrecord-fields/v14\nrecord-fields/v15\nrecord-fields/v16\nrecord-fields/v17\nrecord-fields/v18\nrecord-fields/v19\nrecord-fields/v2\nrecord-fields/v20\nrecord-fields/v3\nrecord-fields/v4\nrecord-fields/v5\nrecord-fields/v6\nrecord-fields/v7\nrecord-fields/v8\nrecord-fields/v9\nsealed-import/v1\nsealed-import/v2\nsession-storage/v1\ntool-routes/v1\nusage-facts/v1\n"
     );
     assert!(!broca_records::floor::KNOWN_FEATURES.contains(&"usage-facts/v1"));
     assert!(output.stderr.is_empty(), "{:?}", output.stderr);

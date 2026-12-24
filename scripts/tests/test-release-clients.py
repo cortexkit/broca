@@ -37,7 +37,7 @@ class StageClientsTests(unittest.TestCase):
             repo = root / "repo"
             scripts = repo / "scripts"
             scripts.mkdir(parents=True)
-            for name in ("stage-release.sh", "dsym.sh", "feature-floor.sh", "running-image.sh", "signing-posture.sh", "nonshipping-markers.sh"):
+            for name in ("stage-release.sh", "build-mac-release.sh", "dsym.sh", "feature-floor.sh", "running-image.sh", "signing-posture.sh", "nonshipping-markers.sh"):
                 shutil.copy2(ROOT / "scripts" / name, scripts / name)
             (scripts / "lib").mkdir()
             shutil.copy2(ROOT / "scripts/lib/artifact-probe.sh", scripts / "lib/artifact-probe.sh")
@@ -72,7 +72,7 @@ target="${CARGO_TARGET_DIR:-target}/release"
 mkdir -p "$target"
 for name in ck-broca broca-session; do
  case " $* " in *" --bin $name "*) ;; *) continue ;; esac
- printf '#!/bin/sh\necho "%s 0.0.2"\n' "$name" > "$target/$name"
+ printf '#!/bin/sh\n# %s\necho "%s 0.0.2"\n' "$CK_BUILD_REV" "$name" > "$target/$name"
  chmod 755 "$target/$name"
 done
 ''',
@@ -136,7 +136,8 @@ exec "$REAL_SHASUM" "$@"
                 else:
                     declared.write_bytes(b"stale declaration\n")
             stale_inode = declared.lstat().st_ino if stale else None
-            result = subprocess.run(["bash", str(script)], cwd=repo, env=env, text=True,
+            # test-stage-release.py covers the build on a server.
+            result = subprocess.run(["bash", str(script), "--build-here"], cwd=repo, env=env, text=True,
                                     capture_output=True, timeout=60)
             yield result, root, artifact, revision, stale_inode
 

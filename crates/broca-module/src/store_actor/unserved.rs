@@ -17,6 +17,7 @@ pub(super) fn reopen(command: LineageCmd) {
         // The registry can route another resume to a fresh actor.
         LineageCmd::ResumeHeld { reply } => drop(reply),
         LineageCmd::AcceptHeldResult { reply, .. } => drop(reply),
+        LineageCmd::SettleLateResult { reply, .. } => drop(reply),
         LineageCmd::HarnessMove { reply, .. } => {
             let _ = reply.send(None);
         }
@@ -39,6 +40,7 @@ pub(super) fn reopen(command: LineageCmd) {
             let _ = reply.send(RetractOutcome::Reopen);
         }
         LineageCmd::SessionAdopt { reply, .. } => drop(reply),
+        LineageCmd::Promote { reply, .. } => drop(reply),
         LineageCmd::SessionRefresh { reply, .. } => {
             let _ = reply.send(crate::actor::SessionRefreshOutcome::Reopen);
         }
@@ -106,6 +108,9 @@ pub(super) fn refuse(command: LineageCmd) {
         LineageCmd::AcceptHeldResult { reply, .. } => {
             let _ = reply.send(Err(unserved("a late tool result")));
         }
+        LineageCmd::SettleLateResult { reply, .. } => {
+            let _ = reply.send(Err(unserved("a late tool result")));
+        }
         LineageCmd::Import { reply, .. } => {
             let _ = reply.send(crate::actor::ImportOutcome::Error(
                 broca_core::ImportError::Log(unserved("an import")),
@@ -146,6 +151,7 @@ pub(super) fn refuse(command: LineageCmd) {
         | LineageCmd::Cancel { .. }
         | LineageCmd::CancelFrom { .. }
         | LineageCmd::Retract { .. }
+        | LineageCmd::Promote { .. }
         | LineageCmd::SessionAdopt { .. }
         | LineageCmd::SessionRefresh { .. }
         | LineageCmd::SessionRefreshPolicy { .. }

@@ -43,6 +43,7 @@ pub(crate) use harness_move::validate_held_result;
 pub(crate) use harness_move::{validate_exported, validate_move_keys};
 pub use harness_move::{
     HarnessExported, HarnessFrozen, HarnessHeldResult, HarnessPackage, HarnessThawed,
+    HookedHeldResult,
 };
 use tool_removals::{moved_subject, validate_refresh_applied};
 pub(crate) use tool_removals::{validate_plan_notes, validate_removals};
@@ -1224,7 +1225,7 @@ message! {
         3 req tool_call_id: ToolCallId,
         4 req outcome: CallOutcome,
         /// SHA-256 of the result as stored on the transcript, so budget and repetition rules can
-        /// fold from the ledger without reading the result.
+        /// fold from the ledger without reading the result. Its `refused` mark isn't covered.
         5 req result_digest: Digest,
         6 req is_error: bool,
         7 opt reason: String,
@@ -2187,6 +2188,48 @@ message! {
     }
 }
 
+crate::values! {
+    /// What the runner decided about a request to move a queued send into the running turn, as
+    /// llm-runner's `PromoteReply` answers it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum PromoteOutcome {
+        /// The send was queued and a run was active: that run takes it at its next step, as a
+        /// steer. If the run ends first, the send starts a turn of its own from its old place.
+        1 Promoted,
+        /// It had already started a run or joined one.
+        2 Delivered,
+        /// It is still queued as before, because no run was active.
+        3 NotPromoted,
+        /// The caller has no such send, or it ended without being delivered.
+        4 NotQueued,
+    }
+}
+
+message! {
+    /// The first answer to one `session.promote` request: a queued send is moved into the running
+    /// turn, or why it wasn't. One is written for every first answer, before it is given, so that
+    /// a repeat of the request is answered the same after a restart and never decides again. Only
+    /// the outcome `Promoted` changes the session's state.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct SendPromoted {
+        1 req request_id: String,
+        /// The attested caller, as `BindPrincipal::canonical_owner_string` spells it. Request ids
+        /// are kept apart by caller, as send ids are.
+        2 req caller: String,
+        3 req send_id: String,
+        /// The queued submission `send_id` named. Absent when the caller has no such send.
+        4 opt submission_id: String,
+        5 req outcome: PromoteOutcome,
+        /// Why a send that is still queued wasn't promoted, as llm-runner's `PromoteReason` spells
+        /// it.
+        6 opt reason: String,
+        /// The run that was active when this was decided: the one a promoted send was moved into.
+        7 opt run_id: String,
+        8 req at_ms: u64,
+    }
+}
+
 message! {
     /// The context-ceiling check before a step's request: the request doesn't fit the model's
     /// window even after the compaction provider's answer, so the run ends without sending it.
@@ -2685,6 +2728,7 @@ records! {
         112 HarnessThawed,
         113 HarnessHeldResult shared,
         114 HarnessExported,
+        115 SendPromoted,
     }
 }
 
@@ -2712,6 +2756,8 @@ pub fn marks_kept_notice(marks: Option<&serde_json::Value>) -> Option<bool> {
         .then_some(true)
 }
 
+#[cfg(test)]
+mod promotion_tests;
 #[cfg(test)]
 mod render_identity_tests;
 #[cfg(test)]

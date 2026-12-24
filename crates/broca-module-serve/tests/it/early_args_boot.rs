@@ -11,9 +11,10 @@ impl Scratch {
         let root = broca_test_support::scratch_root()
             .join(format!("broca-early-args-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let config_dir = root.join("config/cortexkit/broca");
+        let config_dir = root.join("config/cortexkit");
         std::fs::create_dir_all(&config_dir).unwrap();
-        // An obsolete key: loading this config warns, exposing accidental config/logger startup.
+        // An obsolete settings file at the service's path: reading or rewriting settings during
+        // a probe would expose itself in the file or in logger startup.
         std::fs::write(
             config_dir.join("broca.jsonc"),
             r#"{"wal_archive_idle_retention_days": 7}"#,
@@ -46,6 +47,11 @@ impl Scratch {
             "usage errors and probes must not initialise the logger"
         );
         assert!(!self.root.join("state").exists(), "state root created");
+        assert_eq!(
+            std::fs::read(self.root.join("config/cortexkit/broca.jsonc")).unwrap(),
+            r#"{"wal_archive_idle_retention_days": 7}"#.as_bytes(),
+            "a probe must not touch the settings file"
+        );
     }
 }
 

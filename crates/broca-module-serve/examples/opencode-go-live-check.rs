@@ -468,6 +468,7 @@ fn append_tool_results(
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             })],
         ));
@@ -501,6 +502,7 @@ fn append_dry_run_tool_exchange(
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         })],
     ));

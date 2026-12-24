@@ -622,6 +622,7 @@ impl HeldScript {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         });
     }
@@ -639,8 +640,12 @@ impl HeldScript {
 
 #[async_trait]
 impl ProviderHeldLifecycle for HeldScript {
-    fn deposited_result(&self, _ctx: &BatchCtx, reply: &ProviderHeldReply) -> Option<ToolResult> {
-        self.deposited(&reply.tool_call_id)
+    fn deposited_result(
+        &self,
+        _ctx: &BatchCtx,
+        reply: &ProviderHeldReply,
+    ) -> Option<broca_core::UncutResult> {
+        self.deposited(&reply.tool_call_id).map(Into::into)
     }
 
     async fn wait(
@@ -658,7 +663,7 @@ impl ProviderHeldLifecycle for HeldScript {
             self.deposit(&call.tool_call_id);
         }
         match self.deposited(&call.tool_call_id) {
-            Some(result) => DispatchResult::Completed(result),
+            Some(result) => DispatchResult::Completed(result.into()),
             None => std::future::pending().await,
         }
     }
@@ -906,13 +911,21 @@ impl ToolPlane for Spy {
                 };
             }
             "unsent_with_proof" => {
-                return DispatchResult::Completed(ToolResult {
-                    tool_call_id: call.tool_call_id.clone(),
-                    output: ToolOutput::module_unavailable("aft", "module_warming", "test refusal"),
-                    cut: None,
-                    provider_error_code: None,
-                    is_error: true,
-                });
+                return DispatchResult::Completed(
+                    ToolResult {
+                        tool_call_id: call.tool_call_id.clone(),
+                        output: ToolOutput::module_unavailable(
+                            "aft",
+                            "module_warming",
+                            "test refusal",
+                        ),
+                        cut: None,
+                        provider_error_code: None,
+                        refused: false,
+                        is_error: true,
+                    }
+                    .into(),
+                );
             }
             _ => {}
         }
@@ -982,8 +995,10 @@ impl ToolPlane for Spy {
                     },
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: false,
-                },
+                }
+                .into(),
                 carrier: "provider".into(),
             };
         }
@@ -993,48 +1008,64 @@ impl ToolPlane for Spy {
         }
         // A result big enough that the next request goes over a small window.
         if call.tool_name == "big" {
-            return DispatchResult::Completed(ToolResult {
-                tool_call_id: call.tool_call_id.clone(),
-                output: ToolOutput::Text {
-                    text: "x".repeat(8_000).into(),
-                },
-                cut: None,
-                provider_error_code: None,
-                is_error: false,
-            });
+            return DispatchResult::Completed(
+                ToolResult {
+                    tool_call_id: call.tool_call_id.clone(),
+                    output: ToolOutput::Text {
+                        text: "x".repeat(8_000).into(),
+                    },
+                    cut: None,
+                    provider_error_code: None,
+                    refused: false,
+                    is_error: false,
+                }
+                .into(),
+            );
         }
         // A structured result, which no ride rides on off the compaction contract.
         if call.tool_name == "json" {
-            return DispatchResult::Completed(ToolResult {
-                tool_call_id: call.tool_call_id.clone(),
-                output: ToolOutput::Json {
-                    value: json!({"rows": 2}).into(),
-                },
-                cut: None,
-                provider_error_code: None,
-                is_error: false,
-            });
+            return DispatchResult::Completed(
+                ToolResult {
+                    tool_call_id: call.tool_call_id.clone(),
+                    output: ToolOutput::Json {
+                        value: json!({"rows": 2}).into(),
+                    },
+                    cut: None,
+                    provider_error_code: None,
+                    refused: false,
+                    is_error: false,
+                }
+                .into(),
+            );
         }
         if call.tool_name == "loop_test_poll" {
-            return DispatchResult::Completed(ToolResult {
-                tool_call_id: call.tool_call_id.clone(),
-                output: ToolOutput::Text {
-                    text: call.tool_call_id.0.clone().into(),
-                },
-                cut: None,
-                provider_error_code: None,
-                is_error: false,
-            });
+            return DispatchResult::Completed(
+                ToolResult {
+                    tool_call_id: call.tool_call_id.clone(),
+                    output: ToolOutput::Text {
+                        text: call.tool_call_id.0.clone().into(),
+                    },
+                    cut: None,
+                    provider_error_code: None,
+                    refused: false,
+                    is_error: false,
+                }
+                .into(),
+            );
         }
         // An error result, which a ride may ride on.
         if call.tool_name == "broken" {
-            return DispatchResult::Completed(ToolResult {
-                tool_call_id: call.tool_call_id.clone(),
-                output: ToolOutput::error("no such file"),
-                cut: None,
-                provider_error_code: None,
-                is_error: true,
-            });
+            return DispatchResult::Completed(
+                ToolResult {
+                    tool_call_id: call.tool_call_id.clone(),
+                    output: ToolOutput::error("no such file"),
+                    cut: None,
+                    provider_error_code: None,
+                    refused: false,
+                    is_error: true,
+                }
+                .into(),
+            );
         }
         self.inner.dispatch_guarded(ctx, call, key, guard).await
     }
@@ -1106,13 +1137,17 @@ async fn photo(ctx: &BatchCtx, call: &ToolCall) -> DispatchResult {
             .chain([altered, foreign])
             .map(|media| ToolOutputPart::Media { media }),
     );
-    DispatchResult::Completed(ToolResult {
-        tool_call_id: call.tool_call_id.clone(),
-        output: ToolOutput::Parts { parts },
-        cut: None,
-        provider_error_code: None,
-        is_error: false,
-    })
+    DispatchResult::Completed(
+        ToolResult {
+            tool_call_id: call.tool_call_id.clone(),
+            output: ToolOutput::Parts { parts },
+            cut: None,
+            provider_error_code: None,
+            refused: false,
+            is_error: false,
+        }
+        .into(),
+    )
 }
 
 /// Every media part in the window reads back from the session as the bytes it names. Only the
@@ -1186,6 +1221,13 @@ tokio::task_local! {
     /// When set, a run [`new_with_actions`] resumes finds its account signed out at the start of
     /// the resume, so it pauses for sign-in instead of going on.
     static SIGNED_OUT_ON_RESUME: ();
+}
+
+/// The refusal a resumed run finds at its start under [`SIGNED_OUT_ON_RESUME`].
+fn signed_out() -> Option<broca_protocol::ProviderError> {
+    let error = json!({"class": "auth_required", "message": "the account is signed out"});
+    let error = serde_json::from_value(error).expect("a provider error decodes");
+    SIGNED_OUT_ON_RESUME.try_with(|()| error).ok()
 }
 
 tokio::task_local! {
@@ -3298,7 +3340,7 @@ async fn new_source_with_plane(
         accepting_drain: None,
         model_call_ready: provider.model_call_ready(),
         shutdown_seal: None,
-        pause_for_auth_at_start: None,
+        pause_for_auth_at_start: signed_out(),
         account_continue: spending.as_deref(),
     };
     let sealing = SEALING.try_with(|cause| *cause).ok();
@@ -5546,15 +5588,7 @@ async fn new_with_actions(
             steer_yields: None,
             stop,
             shutdown_seal: None,
-            pause_for_auth_at_start: SIGNED_OUT_ON_RESUME
-                .try_with(|()| {
-                    serde_json::from_value(json!({
-                        "class": "auth_required",
-                        "message": "the account is signed out",
-                    }))
-                    .expect("a provider error decodes")
-                })
-                .ok(),
+            pause_for_auth_at_start: signed_out(),
             ..seams
         };
         let second = through!(writer, |w| finishes(resume(w, &parts, &restarted)).await)

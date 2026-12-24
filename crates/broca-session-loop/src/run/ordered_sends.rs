@@ -1,5 +1,6 @@
-//! Reading the queue's sends that carry a delivery order, which a running run delivers at its
-//! step boundaries and batch closes, and ending one whose records can't be found.
+//! Reading the queue's sends that carry a delivery order or were promoted into the running run,
+//! which a running run delivers at its step boundaries and batch closes, and ending one whose
+//! records can't be found.
 
 use super::*;
 use broca_records::record::Hooks;
@@ -10,7 +11,7 @@ enum UnreadableSend {
     InvalidInputHooks,
 }
 
-/// A queued send with a delivery order, as a boundary delivers it.
+/// A queued send with a delivery order, its own or a promoted send's, as a boundary delivers it.
 pub(super) struct OrderedSend {
     pub(super) order: DeliveryOrder,
     /// False leaves the send waiting for another run, but it can still expire here.
@@ -65,9 +66,9 @@ fn module_or_broca(principal: Option<&broca_protocol::BindPrincipal>) -> String 
 }
 
 /// What a run has read of each ordered send waiting in the queue, by submission id, with the
-/// queue entry it was read for. A send's records never change once it is queued, so each is read
-/// and decoded once while it waits rather than at every boundary; one whose entry changes is read
-/// again, and one that leaves the queue is forgotten.
+/// queue entry it was read for. What a send was queued with never changes, so each is read and
+/// decoded once while it waits rather than at every boundary; one whose entry changes, as a
+/// promotion changes it, is read again, and one that leaves the queue is forgotten.
 pub(super) struct OrderedSendsRead {
     tier: Box<str>,
     entries: std::collections::HashMap<
@@ -88,10 +89,11 @@ impl OrderedSendsRead {
     }
 }
 
-/// The queue's sends that carry a delivery order, read from their records (or from what `read`
-/// kept of them): the order, the input, who sent each send, and when it was accepted. A send
-/// whose order or request record can't be found, or whose saved input edits can't be read, is
-/// taken out of the queue (see [`end_unreadable_sends`]) rather than blocking later boundaries.
+/// The queue's sends that carry a delivery order or were promoted into this run, read from their
+/// records (or from what `read` kept of them): the order, the input, who sent each send, and when
+/// it was accepted. A send whose order or request record can't be found, or whose saved input edits
+/// can't be read, is taken out of the queue (see [`end_unreadable_sends`]) rather than blocking
+/// later boundaries.
 pub(super) async fn ordered_sends<W: Writer>(
     writer: &mut W,
     read: &mut OrderedSendsRead,
@@ -100,12 +102,14 @@ pub(super) async fn ordered_sends<W: Writer>(
     // run's copy of the queue may lag. Without catching up, a send queued while a tool ran
     // would miss that tool's results and wait for a later boundary.
     writer.caught_up().await?;
+    let run = writer.operations().run.as_ref();
+    let run_id = run.map(|run| run.run_id.clone()).unwrap_or_default();
     // In queue order, so the records ending any unreadable ones are written in that order.
     let waiting: Vec<broca_session_store::fold::operations::Pending> = writer
         .operations()
         .queue
         .iter()
-        .filter(|pending| pending.ordered)
+        .filter(|pending| pending.meets_boundaries_of(&run_id))
         .cloned()
         .collect();
     read.entries
@@ -119,7 +123,7 @@ pub(super) async fn ordered_sends<W: Writer>(
             continue;
         }
         let records = writer.send_records(&id).await?;
-        match ordered_send(&id, &records, &read.tier)? {
+        match ordered_send(&id, pending.joins_run(&run_id), &records, &read.tier)? {
             Ok(send) => {
                 let send = Arc::new(send);
                 read.entries
@@ -198,18 +202,30 @@ async fn end_unreadable_sends<W: Writer>(
     Ok(())
 }
 
-/// Decodes the ordered send. The inner error refuses only this send, for missing records or
-/// unreadable hook edits; the outer error is a run-loop failure.
+/// Decodes the ordered send. One that was `promoted` into this run takes a steer's order in place
+/// of its own, and joins the run whatever service tier it was sent with: it then runs at the
+/// turn's. The inner error refuses only this send, for missing records or unreadable hook edits;
+/// the outer error is a run-loop failure.
 fn ordered_send(
     id: &str,
+    promoted: bool,
     records: &[Record],
     run_tier: &str,
 ) -> Result<Result<OrderedSend, UnreadableSend>, LoopError> {
     let id = id.to_owned();
-    let order = records.iter().find_map(|record| match record {
-        Record::DeliveryOrdered(ordered) => Some(ordered.order.clone()),
-        _ => None,
-    });
+    let order = if promoted {
+        Some(broca_core::delivery_order::promoted_order())
+    } else {
+        records
+            .iter()
+            .find_map(|record| match record {
+                Record::DeliveryOrdered(ordered) => Some(ordered.order.clone()),
+                _ => None,
+            })
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| LoopError::Parts(e.to_string()))?
+    };
     let queued = records.iter().find_map(|record| match record {
         Record::QueuedSend(queued) => Some(queued),
         _ => None,
@@ -217,8 +233,6 @@ fn ordered_send(
     let (Some(order), Some(queued)) = (order, queued) else {
         return Ok(Err(UnreadableSend::MissingRecords));
     };
-    let order: DeliveryOrder =
-        serde_json::from_value(order).map_err(|e| LoopError::Parts(e.to_string()))?;
     let receipt_value = queued
         .receipt
         .as_ref()
@@ -280,9 +294,10 @@ fn ordered_send(
         .collect();
     Ok(Ok(OrderedSend {
         order,
-        tier_matches: crate::queue::service_tier_level(queued)
-            .map_err(LoopError::Parts)?
-            .is_none_or(|level| level == run_tier),
+        tier_matches: promoted
+            || crate::queue::service_tier_level(queued)
+                .map_err(LoopError::Parts)?
+                .is_none_or(|level| level == run_tier),
         input,
         written_at_ms: queued.written_at_ms,
         send_id,
@@ -315,7 +330,7 @@ pub(super) fn tool_batch_deliveries(
     let pending: Vec<&OrderedSend> = operations
         .queue
         .iter()
-        .filter(|pending| pending.ordered)
+        .filter(|pending| pending.meets_boundaries_of(run_id))
         .filter_map(|pending| ordered.get(&pending.submission_id))
         .map(Arc::as_ref)
         .collect();
@@ -359,7 +374,11 @@ pub(super) fn tool_batch_deliveries(
         ..Boundary::tool_batch(carrier.is_some())
     };
     let mut records = Vec::new();
-    for pending in operations.queue.iter().filter(|pending| pending.ordered) {
+    for pending in operations
+        .queue
+        .iter()
+        .filter(|pending| pending.meets_boundaries_of(run_id))
+    {
         let Some(send) = ordered.get(&pending.submission_id) else {
             continue;
         };

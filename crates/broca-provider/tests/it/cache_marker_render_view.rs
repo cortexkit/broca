@@ -667,6 +667,7 @@ fn anthropic_tail_marker_skips_a_final_turn_system_message_under_order_two() {
         output: broca_protocol::content::ToolOutput::Text { text: "a b".into() },
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: false,
     });
     let mut nudge = msg(Role::System, vec![text("use the search tool")]);

@@ -24,10 +24,12 @@ use broca_protocol::caller::ControlUnit;
 mod activity;
 mod durability;
 mod held_calls;
+mod hooks_first;
 mod older_records;
 mod one_barrier;
 mod one_end;
 mod outcomes;
+mod refused;
 mod repeated_ids;
 mod replays;
 mod unchanged;
@@ -54,6 +56,10 @@ pub(super) enum Answer {
     Lost,
     /// Handed back with this interim content; the provider still owes its own answer.
     Yielded(&'static str),
+    /// Refused by the provider that received it, with this message, which its detail repeats.
+    Refused(&'static str),
+    /// [`IMAGE`] between two texts.
+    Around(&'static str, &'static str),
     /// Held until its late result arrives.
     Held,
 }
@@ -75,6 +81,8 @@ pub(crate) struct Script {
     /// Said when a call of the tool `cut_in_hook` reaches its hook, which never answers.
     in_hook: Notify,
     unavailable: bool,
+    /// What the script answers for a tool's result, as the hook provider of a plan that asks one.
+    post_tool: hooks_first::PostTool,
 }
 
 impl Script {
@@ -178,18 +186,25 @@ impl Script {
             output,
             cut: None,
             provider_error_code: None,
+            refused: false,
         };
         let text = |text: &str| done(ToolOutput::Text { text: text.into() });
         Some(match &self.answers[id] {
-            Answer::Text(answer) => DispatchResult::Completed(text(answer)),
-            Answer::Error(output) => DispatchResult::Completed(done(output.clone())),
-            Answer::Cut(kept, cut) => DispatchResult::Completed(ToolResult {
-                cut: Some(*cut),
-                ..text(kept)
-            }),
-            Answer::Denied(reason) => DispatchResult::Completed(done(ToolOutput::Denied {
-                reason: (*reason).into(),
-            })),
+            Answer::Text(answer) => DispatchResult::Completed(text(answer).into()),
+            Answer::Error(output) => DispatchResult::Completed(done(output.clone()).into()),
+            Answer::Cut(kept, cut) => DispatchResult::Completed(
+                ToolResult {
+                    cut: Some(*cut),
+                    ..text(kept)
+                }
+                .into(),
+            ),
+            Answer::Denied(reason) => DispatchResult::Completed(
+                done(ToolOutput::Denied {
+                    reason: (*reason).into(),
+                })
+                .into(),
+            ),
             Answer::Images => {
                 let capture = ctx.media_capture.as_ref().expect("the run captures media");
                 let mut parts = Vec::new();
@@ -205,15 +220,38 @@ impl Script {
                         .expect("the image is valid");
                     parts.push(ToolOutputPart::Media { media });
                 }
-                DispatchResult::Completed(done(ToolOutput::Parts { parts }))
+                DispatchResult::Completed(done(ToolOutput::Parts { parts }).into())
             }
             Answer::Lost => DispatchResult::SentButOutcomeUnknown {
                 reason: "no reply came".into(),
             },
             Answer::Yielded(interim) => DispatchResult::Yielded {
-                result: text(interim),
+                result: text(interim).into(),
                 carrier: "tools".into(),
             },
+            Answer::Refused(message) => DispatchResult::Refused {
+                result: done(ToolOutput::error(*message)).into(),
+                code: "tool_major_changed".into(),
+                detail: json!({
+                    "provider": "tools",
+                    "refusal": {"tool": call.tool_name, "message": message},
+                }),
+            },
+            Answer::Around(before, after) => {
+                let capture = ctx.media_capture.as_ref().expect("the run captures media");
+                let media = capture
+                    .capture(
+                        &ctx.batch_id,
+                        &call.tool_call_id,
+                        IMAGE.to_vec(),
+                        "image/png".into(),
+                    )
+                    .await
+                    .expect("the image is valid");
+                let text = |text: &str| ToolOutputPart::Text { text: text.into() };
+                let parts = vec![text(before), ToolOutputPart::Media { media }, text(after)];
+                DispatchResult::Completed(done(ToolOutput::Parts { parts }).into())
+            }
             Answer::Held => return None,
         })
     }
@@ -243,6 +281,9 @@ impl broca_core::HookPlane for Script {
         call: broca_core::hooks::HookCall,
     ) -> Result<broca_core::hooks::HookAnswer, broca_core::HookUnavailable> {
         use broca_core::hooks::{HookAnswer, Subject};
+        if let Subject::PostTool { blocks, .. } = call.subject {
+            return Ok(self.post_tool.answer(blocks).await);
+        }
         let Subject::PreTool { tool, .. } = &call.subject else {
             return Ok(HookAnswer::Pass);
         };
@@ -596,6 +637,7 @@ impl Side {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             },
         );

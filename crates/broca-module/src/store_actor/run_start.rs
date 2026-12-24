@@ -214,6 +214,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             (None, _) => None,
         }
         .unwrap_or_default();
+        let one_shot = one_shot || self.one_shot_runs.contains(&run_id);
+        // Nobody looks after a chat while its computer has no network, so it waits. The caller
+        // of a one-shot run waits in a call with a deadline of its own.
+        let seal = if one_shot {
+            seal
+        } else {
+            seal.waiting_out_outages()
+        };
         let (keep_warm, warming) = match keep_warm {
             Some((driver, warming)) => (
                 Some(driver as Arc<dyn broca_core::keep_warm_wait::KeepWarmDriver<_>>),
@@ -428,7 +436,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.run = Some(ActiveRun {
             restart_from_seq: self.restart_admitting.then(|| self.session.next_seq()),
             cancelling_pause,
-            one_shot: one_shot || self.one_shot_runs.contains(&run_id),
+            one_shot,
             account_limit_resume: false,
             preserve_auth_pause: mode == StoreRunMode::ProbeSignIn,
             run_id,

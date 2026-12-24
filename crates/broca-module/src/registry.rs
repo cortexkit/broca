@@ -1600,6 +1600,18 @@ impl LineageRegistry {
         Ok(self.durable_ownership_checks(key).await?.owner)
     }
 
+    /// Whether the caller may cancel a run of the session or retract a message, as its owner.
+    pub(crate) async fn owner_access(
+        &self,
+        key: &LineageKey,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        scope: &broca_protocol::SendScope,
+    ) -> Result<(), crate::serve::ServeError> {
+        let ownership = self.owner_ownership(key).await?;
+        broca_core::scope_admission::decide_owner_access(&ownership, principal, scope)
+            .map_err(crate::serve::ServeError::ScopeRefused)
+    }
+
     /// Read the submission's original sender even after delivery or retraction, so retries
     /// retain the same authorization. Missing or ambiguous attribution grants no exception.
     pub(crate) async fn recorded_submission_sender(
@@ -3211,6 +3223,41 @@ impl LineageRegistry {
             .map_err(|_| "session actor closed before accepting a late result")?;
         rx.await
             .map_err(|_| "session actor closed before deciding a late result".to_owned())?
+    }
+
+    pub(crate) async fn settle_late_result(
+        &self,
+        session: &LineageKey,
+        call_key: &str,
+        result: broca_core::UncutResult,
+    ) -> Result<crate::held_slots::LateSettlement, String> {
+        use crate::held_slots::LateSettlement;
+        if self.inner.restore_fences.fenced(session) {
+            return Err("session_moving: a restore holds this session".into());
+        }
+        let actor = match self.actor_for(session).await {
+            Ok(actor) => actor,
+            Err(
+                error @ (OpenError::SessionMoved { .. }
+                | OpenError::SessionArchived { .. }
+                | OpenError::SessionLeft
+                | OpenError::Expired { .. }
+                | OpenError::UnknownSession),
+            ) => return Ok(LateSettlement::Refused(error.to_string())),
+            Err(error) => return Err(error.to_string()),
+        };
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        actor
+            .send(crate::actor::LineageCmd::SettleLateResult {
+                call_key: call_key.to_owned(),
+                result,
+                reply,
+            })
+            .await
+            .map_err(|_| "session actor closed before its hooks saw a late result")?;
+        rx.await
+            .map_err(|_| "session actor closed before its hooks answered".to_owned())?
+            .map(LateSettlement::Settled)
     }
 
     /// Boot recovery for provider-held calls: open every session that has an intake

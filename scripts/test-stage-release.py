@@ -26,6 +26,7 @@ import hashlib
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -82,15 +83,28 @@ def strip_block():
 
 
 def dsym_block():
-    """The real Darwin dSYM extraction and strip sequence, without invoking Cargo."""
+    """The real check that the build's dSYM belongs to its program."""
     src = SCRIPT.read_text()
-    start = src.index("# Save line tables before stripping the Mach-O.")
+    start = src.index("# scripts/build-mac-release.sh saved the line tables")
     end = src.index("# REFUSE AN UNSTRIPPED RELEASE BINARY", start)
     block = src[start:end]
-    for required in ("dsymutil", 'strip -S "$BUILT"', 'broca_dsym_matches_binary "$BUILT" "$BUILT_DSYM"'):
-        if required not in block:
-            raise AssertionError(f"the dSYM sequence has no {required!r}")
+    if 'broca_dsym_matches_binary "$BUILT" "$BUILT_DSYM"' not in block:
+        raise AssertionError("the extracted block no longer checks the dSYM")
     return block
+
+
+def write_mac_build_tools(binroot):
+    """Fake `dsymutil` and `strip`, which note what they were asked to do."""
+    (binroot / "dsymutil").write_text(
+        "#!/bin/sh\n"
+        'printf "dsymutil|%s\\n" "$1" >> "$TOOL_LOG"\n'
+        'mkdir -p "$3/Contents/Resources/DWARF"\n'
+        'printf "debug symbols\\n" > "$3/Contents/Resources/DWARF/ck-broca"\n'
+    )
+    (binroot / "strip").write_text(
+        "#!/bin/sh\n"
+        'printf "strip|%s|%s\\n" "$1" "$2" >> "$TOOL_LOG"\n'
+    )
 
 
 # Fake `nm` behaviours, keyed by the path nm is asked to read: the script's -g control program
@@ -197,16 +211,6 @@ def run_staging(
     else:
         raise AssertionError(f"unknown codesign stub {codesign!r}")
     if uname == "Darwin":
-        (binroot / "dsymutil").write_text(
-            "#!/bin/sh\n"
-            'printf "dsymutil|%s\\n" "$1" >> "$TOOL_LOG"\n'
-            'mkdir -p "$3/Contents/Resources/DWARF"\n'
-            'printf "debug symbols\\n" > "$3/Contents/Resources/DWARF/ck-broca"\n'
-        )
-        (binroot / "strip").write_text(
-            "#!/bin/sh\n"
-            'printf "strip|%s|%s\\n" "$1" "$2" >> "$TOOL_LOG"\n'
-        )
         (binroot / "dwarfdump").write_text(
             "#!/bin/sh\n"
             'path=$2\n'
@@ -326,7 +330,7 @@ class StagingPublishArms(unittest.TestCase):
         )
         self.assertEqual(check.returncode, 0, f"the sidecar must verify: {check.stdout}{check.stderr}")
 
-    def test_dsym_is_extracted_uuid_checked_then_stripped_and_published(self):
+    def test_the_dsym_is_checked_against_the_program_and_published(self):
         proc, present = run_staging(
             self.tmp, uname="Darwin", codesign="works", nm="stripped",
             debug_info=True, instrument_publish=True,
@@ -342,20 +346,13 @@ class StagingPublishArms(unittest.TestCase):
 
         tools = (self.tmp / "tools.log").read_text().splitlines()
         build = str(self.tmp / "ck-broca.built")
-        dsym = next(i for i, line in enumerate(tools) if line == f"dsymutil|{build}")
-        stripped = next(i for i, line in enumerate(tools) if line == f"strip|-S|{build}")
-        nm_binary = next(i for i, line in enumerate(tools) if line == f"nm|{build}")
-        self.assertLess(dsym, stripped, tools)
-        self.assertLess(stripped, nm_binary, tools)
+        self.assertIn(f"nm|{build}", tools)
         self.assertIn(f"dwarfdump|{build}", tools)
         self.assertIn(f"dwarfdump|{build}.dSYM", tools)
         self.assertEqual(
             (self.tmp / "publish.log").read_text().splitlines(),
             ["copy|sidecar", "rename|sidecar", "copy|dsym", "rename|dsym", "copy|artifact", "rename|artifact"],
         )
-        source = SCRIPT.read_text()
-        self.assertIn("CARGO_PROFILE_RELEASE_DEBUG=line-tables-only", source)
-        self.assertIn("CARGO_PROFILE_RELEASE_STRIP=none", source)
 
     def test_a_dsym_uuid_mismatch_refuses_before_signing_or_publication(self):
         proc, present = run_staging(
@@ -641,23 +638,12 @@ class BuildFailureRemedyArms(unittest.TestCase):
         self.assertIn("cargo update -w", out)
 
     def test_release_build_keeps_progress_visible_without_reporting_it_as_an_error(self):
-        src = SCRIPT.read_text()
-        build = src[src.index("# The build's stderr goes to the terminal"):src.index("# Cargo builds into CARGO_TARGET_DIR")]
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
-            (root / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
-            cargo = root / "cargo"
-            cargo.write_text(
-                "#!/usr/bin/env bash\n"
-                "for arg in \"$@\"; do [[ $arg != --quiet ]] || exit 42; done\n"
-                "echo '   Compiling fixture v1.0.0' >&2\n"
-                "exit 42\n"
-            )
-            cargo.chmod(0o755)
-            proc = subprocess.run(
-                ["bash", "-c", "set -eu -o pipefail\nFEATURES=\n" + build_failure_block() + build],
-                cwd=root, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "TMPDIR": directory},
-                capture_output=True, text=True, timeout=30,
+            proc = run_build(
+                root, "Linux",
+                cargo="for arg in \"$@\"; do [[ $arg != --quiet ]] || exit 42; done\n"
+                "echo '   Compiling fixture v1.0.0' >&2\nexit 42\n",
             )
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertIn("Compiling fixture v1.0.0", proc.stderr)
@@ -665,10 +651,157 @@ class BuildFailureRemedyArms(unittest.TestCase):
         self.assertNotIn("first error:", proc.stderr)
 
 
+REV = "1" * 40
+# What the fake Cargo builds: a program that names the commit it was stamped with, and the profile.
+CARGO_BUILDS = (
+    'echo "cargo|$*" >> "$TOOL_LOG"\n'
+    "mkdir -p target/release\n"
+    "for program in ck-broca broca-session; do\n"
+    '  echo "$program $CK_BUILD_STAMPED $CK_BUILD_REV $CK_BUILD_LOCK_DIGEST" > target/release/$program\n'
+    '  echo "${CARGO_PROFILE_RELEASE_DEBUG:-} ${CARGO_PROFILE_RELEASE_STRIP:-}" >> target/release/$program\n'
+    "done\n"
+)
+# A fake `ck motor run`: it notes its options, runs the command in `server`, which stands for the
+# build server's copy of the checkout, and gives the one returned file back.
+CK_RUNS = (
+    'echo "ck|$*" >> "$TOOL_LOG"\n'
+    'while [ "$1" != -- ]; do [ "$1" = --return-path ] && back=$2; shift; done\n'
+    "shift\n"
+    'here=$PWD; cd server; "$@" || exit\n'
+    'cp "${back#"$here/"}" "$back"\n'
+)
+
+
+def run_build(root, uname, *, cargo=CARGO_BUILDS, ck=CK_RUNS, features="", here=""):
+    """Runs the staging script's own build step, up to its check of what was built, in `root`."""
+    src = SCRIPT.read_text()
+    start = src.index("release_dir=\"${CARGO_TARGET_DIR:-target}/release\"")
+    end = src.index('broca_refuse_nonshipping_markers "$BUILT" stage-release')
+    binroot = root / "stub"
+    binroot.mkdir()
+    write_mac_build_tools(binroot)
+    # A Mac's tar takes compression options that Linux's tar doesn't know.
+    plain_tar = (
+        "arguments=()\n"
+        'while [ $# -gt 0 ]; do\n'
+        '  if [ "$1" = --options ]; then shift; else arguments+=("$1"); fi; shift\n'
+        "done\n"
+        f'exec {shutil.which("tar")} "${{arguments[@]}}"\n'
+    )
+    for name, body in (
+        ("cargo", cargo), ("ck", ck), ("uname", f'echo "{uname}"\n'),
+        ("git", f'echo "{REV}"\n'), ("tar", plain_tar),
+    ):
+        (binroot / name).write_text("#!/usr/bin/env bash\n" + body)
+    for tool in binroot.iterdir():
+        tool.chmod(0o755)
+    for checkout in (root, root / "server"):
+        checkout.mkdir(exist_ok=True)
+        (checkout / "scripts").mkdir()
+        (checkout / "scripts/lib").symlink_to(ROOT / "scripts/lib", target_is_directory=True)
+        shutil.copy(ROOT / "scripts/build-mac-release.sh", checkout / "scripts")
+        (checkout / "Cargo.lock").write_text("locked\n")
+        (checkout / "target").mkdir()
+    older = root / "target/release/ck-broca.dSYM/older"
+    older.parent.mkdir(parents=True)
+    older.write_text("older")
+    lock = hashlib.sha256(b"locked\n").hexdigest()
+    prelude = (
+        f"set -eu -o pipefail\nROOT={shlex.quote(str(root))}\nFEATURES={features}\nBUILD_HERE={here}\n"
+        f"export CK_BUILD_STAMPED=1 CK_BUILD_REV={REV} CK_BUILD_LOCK_DIGEST={lock}\n"
+    )
+    environment = {name: value for name, value in os.environ.items() if name != "CARGO_TARGET_DIR"}
+    return subprocess.run(
+        ["bash", "-c", prelude + build_failure_block() + src[start:end]],
+        cwd=root,
+        env={
+            **environment, "PATH": f"{binroot}:{os.environ['PATH']}", "TMPDIR": str(root),
+            "TOOL_LOG": str(root / "tools.log"), "CK_BIN": str(binroot / "ck"),
+        },
+        capture_output=True, text=True, timeout=60,
+    )
+
+
+class MacBuildArms(unittest.TestCase):
+    """The programs for a Mac are built on the server, unless somebody asks for a build here."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name).resolve()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def log(self):
+        return (self.root / "tools.log").read_text().splitlines()
+
+    def built(self, checkout, program="ck-broca"):
+        return checkout / "target/release" / program
+
+    def test_a_mac_program_is_built_on_the_server_and_comes_back_whole(self):
+        proc = run_build(self.root, "Darwin", features="heap-profile")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        calls = self.log()
+        self.assertTrue(calls[0].startswith("ck|motor run --platform macos "), calls)
+        self.assertEqual([call.split("|")[0] for call in calls], ["ck", "cargo", "dsymutil", "strip", "strip"])
+        self.assertIn("--features heap-profile", calls[1])
+        for program in ("ck-broca", "broca-session"):
+            here, there = self.built(self.root, program), self.built(self.root / "server", program)
+            self.assertEqual(here.read_text(), there.read_text())
+            self.assertIn(f"{program} 1 {REV} ", here.read_text())
+            self.assertIn("line-tables-only none", here.read_text())
+        # Nothing is left of the build that lay here before.
+        dsym = self.root / "target/release/ck-broca.dSYM"
+        self.assertEqual([path.name for path in dsym.iterdir()], ["Contents"])
+        self.assertFalse((self.root / "target/mac-release.tar.xz").exists())
+
+    def test_build_here_uses_no_server(self):
+        proc = run_build(self.root, "Darwin", here="1")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual([call.split("|")[0] for call in self.log()], ["cargo", "dsymutil", "strip", "strip"])
+        self.assertIn(f"ck-broca 1 {REV} ", self.built(self.root).read_text())
+
+    def test_linux_builds_where_it_is_staged(self):
+        proc = run_build(self.root, "Linux")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual([call.split("|")[0] for call in self.log()], ["cargo"])
+
+    def test_a_server_that_refuses_ends_the_staging(self):
+        proc = run_build(self.root, "Darwin", ck="echo 'error: no macOS runner' >&2\nexit 200\n")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("first error: error: no macOS runner", proc.stderr)
+
+    def test_a_program_of_another_commit_is_refused(self):
+        proc = run_build(self.root, "Darwin", here="1", cargo=CARGO_BUILDS.replace("$CK_BUILD_REV", "2" * 40))
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn(f"doesn't name the commit {REV}", proc.stderr)
+
+    def test_the_server_builds_only_the_commit_and_lock_it_is_asked_for(self):
+        shutil.copytree(ROOT / "scripts/lib", self.root / "scripts/lib")
+        shutil.copy(ROOT / "scripts/build-mac-release.sh", self.root / "scripts")
+        (self.root / "Cargo.lock").write_text("locked\n")
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q",
+             "--allow-empty", "-m", "one"], cwd=self.root, check=True,
+        )
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.root, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        lock = hashlib.sha256(b"locked\n").hexdigest()
+        for rev, digest in ((REV, lock), (head, "0" * 64)):
+            proc = subprocess.run(
+                ["bash", "scripts/build-mac-release.sh", rev, digest],
+                cwd=self.root, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stdout)
+            self.assertIn(f"not {rev} with {digest}", proc.stderr)
+
+
 if __name__ == "__main__":
     # A dropped or renamed arm leaves the run green with fewer tests in it, so the count is pinned.
     anchors = unittest.defaultTestLoader.loadTestsFromModule(__import__(__name__)).countTestCases()
     print(f"stage-release suite anchors: {anchors}", flush=True)
-    if anchors != 22:
+    if anchors != 28:
         raise SystemExit("stage-release suite anchor count changed")
     unittest.main(verbosity=2)

@@ -63,7 +63,7 @@ fn config_home_matches_shared_path_golden() {
         };
         assert_eq!(config_home_with(env), expected, "{name}");
         for (var, file) in [
-            ("BROCA_CONFIG_PATH", "broca.jsonc"),
+            ("BROCA_DEVTOOLS_HANDLES", "dev-tools-handles.json"),
             ("BROCA_AUTH_METHODS_PATH", "auth-methods.json"),
         ] {
             let file_expected = match &expected {

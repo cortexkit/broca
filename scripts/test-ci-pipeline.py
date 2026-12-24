@@ -1118,9 +1118,25 @@ class WorkflowGraph(unittest.TestCase):
         for name in ('SUBC', 'AIMOCK', 'VAULT'):
             self.assertEqual(job['env'][f'BROCA_REQUIRE_{name}'], '1')
         rust_version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['rust-version']
-        msrv = next(step for step in job['steps'] if step.get('with', {}).get('toolchain'))
-        self.assertEqual(msrv['with']['toolchain'], rust_version)
+        chosen = [step['with']['toolchain'] for step in job['steps']
+                  if step.get('uses', '').startswith('dtolnay/rust-toolchain@')]
+        self.assertEqual(chosen, ['${{ env.RUST_VERSION }}', rust_version])
         self.assertIn(f'cargo +{rust_version} check --locked --workspace --all-targets', runs)
+
+    def test_every_workflow_names_the_same_rust_version(self):
+        """With "stable", the lints of a new Rust fail a commit that passed the day before."""
+        versions = set()
+        for path in sorted((ROOT / '.github/workflows').glob('*.yml')):
+            workflow = self.workflow(path.name)
+            for job in workflow['jobs'].values():
+                for step in job.get('steps', []):
+                    if not step.get('uses', '').startswith('dtolnay/rust-toolchain@'):
+                        continue
+                    toolchain = str(step.get('with', {}).get('toolchain', ''))
+                    self.assertRegex(toolchain, r'^(\$\{\{ env\.RUST_VERSION \}\}(-.*)?|1\.\d+)$', path.name)
+                    versions.add(workflow['env']['RUST_VERSION'])
+        self.assertEqual(len(versions), 1, versions)
+        self.assertRegex(versions.pop(), r'^1\.\d+\.\d+$')
 
     def test_store_contention_runs_on_all_three_native_platforms(self):
         jobs = self.workflow('ci.yml')['jobs']

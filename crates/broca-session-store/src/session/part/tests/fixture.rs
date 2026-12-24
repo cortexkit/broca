@@ -297,6 +297,7 @@ pub(super) fn result(id: &str, output: &str, picture: Option<&[u8]>) -> ContentB
         is_error: false,
         cut: None,
         provider_error_code: None,
+        refused: false,
     })
 }
 

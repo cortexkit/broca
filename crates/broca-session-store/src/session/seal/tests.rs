@@ -393,6 +393,7 @@ fn a_tools_result_is_not_the_message_that_lost_something(cipher: Cipher) {
                 output: ToolOutput::Text { text: "ok".into() },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             },
             finished_at_ms: None,

@@ -156,7 +156,7 @@ pub fn manifest(module_id: &str) -> ModuleManifest {
 ///
 /// The operations that move a chat between harnesses are left out. A setting decides whether they
 /// are served, and the manifest goes out before the settings arrive. A caller learns of them from
-/// `role.describe`, as it does of the fork operations.
+/// `role.describe`.
 pub(crate) fn management_operations() -> Vec<ManagementOperation> {
     let mut operations = vec![
         ManagementOperation {
@@ -407,6 +407,14 @@ pub(crate) fn management_operations() -> Vec<ManagementOperation> {
             ),
         },
         ManagementOperation {
+            name: broca_wire::plan_view::OP_SESSION_PLAN_VIEW.to_string(),
+            kind: ManagementOperationKind::Query,
+            description: Some(
+                "Read the plan the session runs on and the change waiting to replace it, as the session's readers may."
+                    .to_string(),
+            ),
+        },
+        ManagementOperation {
             name: OP_ADOPT.to_string(),
             kind: ManagementOperationKind::Mutate,
             description: Some("Confirm the owner's applied plan, or open a session under its plain scope without sending a message.".into()),
@@ -452,6 +460,27 @@ pub(crate) fn management_operations() -> Vec<ManagementOperation> {
             ),
         },
         ManagementOperation {
+            name: cortexkit_role_llm_runner::ops::SESSION_FORK_PREPARE.to_string(),
+            kind: ManagementOperationKind::Mutate,
+            description: Some(
+                "Open a fork of the session on its newest model request, to ask questions the session never sees; answered only to the modules its plan names."
+                    .to_string(),
+            ),
+        },
+        ManagementOperation {
+            name: cortexkit_role_llm_runner::ops::SESSION_FORK_ASK.to_string(),
+            kind: ManagementOperationKind::Mutate,
+            description: Some(
+                "Ask one question on a fork, with one model call; answered only to the module that opened it."
+                    .to_string(),
+            ),
+        },
+        ManagementOperation {
+            name: cortexkit_role_llm_runner::ops::SESSION_FORK_END.to_string(),
+            kind: ManagementOperationKind::Mutate,
+            description: Some("End a fork; answered only to the module that opened it.".to_string()),
+        },
+        ManagementOperation {
             name: OP_VAULT_AUDIT.to_string(),
             kind: ManagementOperationKind::Query,
             description: Some(
@@ -473,6 +502,13 @@ pub(crate) fn management_operations() -> Vec<ManagementOperation> {
         kind: ManagementOperationKind::Query,
         description: Some("Read bounded media bytes referenced by the bound session.".into()),
     });
+    if broca_protocol::send_promote_served() {
+        operations.push(ManagementOperation {
+            name: cortexkit_role_llm_runner::ops::SESSION_PROMOTE.into(),
+            kind: ManagementOperationKind::Mutate,
+            description: Some("Move the caller's queued send into the running turn.".into()),
+        });
+    }
     operations
 }
 
@@ -557,7 +593,11 @@ fn findings_changed_event() -> subc_protocol::manifest::EventDeclaration {
 
     let mut event =
         subc_protocol::manifest::EventDeclaration::new(FINDINGS_EVENT, FINDINGS_VERSION)
-            .with_headers(vec![EVENT_KEY_HEADER.into()]);
+            .with_headers(vec![EVENT_KEY_HEADER.into()])
+            // Approval cards for automations put "When " before it.
+            .with_summary(Some(
+                "Model Runner's own check finds a problem, or one is gone".into(),
+            ));
     event.body_schema = Some(serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -1078,6 +1118,7 @@ mod provenance_tests {
                 "name": "findings_changed",
                 "version": 1,
                 "headers": ["event_key"],
+                "summary": "Model Runner's own check finds a problem, or one is gone",
                 "body_schema": {
                     "$schema": "https://json-schema.org/draft/2020-12/schema",
                     "type": "object",

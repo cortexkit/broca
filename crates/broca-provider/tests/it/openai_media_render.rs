@@ -54,6 +54,7 @@ fn request(media: &[MediaRef], tool: bool) -> CallOptions {
             tool_call_id: ToolCallId("call".into()),
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: true,
             output: ToolOutput::Parts { parts },
         })]
@@ -563,6 +564,7 @@ fn responses_media_only_and_marker_only_tool_results_retain_all_parts() {
                 tool_call_id: ToolCallId("only".into()),
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: true,
                 output: ToolOutput::Parts {
                     parts: parts.clone(),

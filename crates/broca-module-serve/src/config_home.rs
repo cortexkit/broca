@@ -1,8 +1,9 @@
 //! Where broca's operator-edited config files live — resolved ONCE, for every file.
 //!
-//! Cache, billing, auth-method and dev-tools handle loaders share this resolver so a new home
-//! variable cannot move only some of their files. Ignoring a configured home can silently
-//! select shipped defaults instead of an operator's overrides.
+//! Auth-method and dev-tools handle loaders share this resolver for their module-directory
+//! files so a new home variable cannot move only some of them. Ignoring a configured home can
+//! silently select shipped defaults instead of an operator's overrides. (`broca.jsonc` is not
+//! one of these files: it lives at `crate::settings::daemon_settings_file`.)
 //!
 //! The authority is the subc supervisor's `default_config_home`, last checked against
 //! subconscious f4e71180 (`crates/subc-daemon/src/daemon_config.rs`). Its golden table is
@@ -310,13 +311,15 @@ mod tests {
         );
     }
 
-    /// Config files share one ladder so a home-variable change cannot move only some files.
+    /// Module-directory config files share one ladder so a home-variable change cannot move
+    /// only some files. (`broca.jsonc` is not one of them: it lives beside `broca/`, at
+    /// `settings::daemon_settings_file`.)
     #[test]
     fn every_config_file_shares_one_directory() {
         let env = env_of(&[("XDG_CONFIG_HOME", "/xdg")]);
         for (var, file) in [
-            ("BROCA_CONFIG_PATH", "broca.jsonc"),
             ("BROCA_AUTH_METHODS_PATH", "auth-methods.json"),
+            ("BROCA_DEVTOOLS_HANDLES", "dev-tools-handles.json"),
         ] {
             assert_eq!(
                 config_file_with(&env, var, file),
@@ -334,7 +337,7 @@ mod tests {
 mod config_loading {
     use super::*;
     use crate::auth_routing::{MethodConfig, METHODS_PATH_ENV};
-    use crate::cache_routing::{CacheTtlTable, CONFIG_PATH_ENV};
+    use crate::cache_routing::CacheTtlTable;
     use crate::vault_config::VaultHandles;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -454,12 +457,13 @@ mod config_loading {
     fn cache_missing_keeps_shipped_defaults_for_both_origins() {
         let fixture = Fixture::new();
         for explicit in [false, true] {
-            let table = CacheTtlTable::load_resolved(fixture.resolve(
-                CONFIG_PATH_ENV,
-                "broca.jsonc",
-                explicit,
-            ))
-            .unwrap();
+            let path = if explicit {
+                fixture.0.join("named-broca.jsonc")
+            } else {
+                fixture.0.join("cortexkit/broca.jsonc")
+            };
+            let table =
+                CacheTtlTable::load_resolved(ConfigHome::Resolved { path, explicit }).unwrap();
             assert_eq!(
                 table,
                 CacheTtlTable::shipped_defaults(),

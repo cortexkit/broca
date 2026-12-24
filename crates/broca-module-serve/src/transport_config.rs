@@ -30,8 +30,8 @@ static FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Validates `path`, the settings file boot read every other setting from, and makes each attempt
 /// read the switch from it again, so an outage switch takes effect on active runs. The file
-/// must be the same one: boot moves the settings out of broca's old folder, and the copy left
-/// there no longer reaches this build.
+/// must be the same one: boot reads settings from this file only, never from a copy left in
+/// another folder.
 pub fn use_file(path: &Path) -> Result<(), String> {
     load(path)?;
     let _ = FILE.set(path.to_owned());

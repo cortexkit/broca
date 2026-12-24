@@ -14,6 +14,7 @@ fn page(key: &str, id: &str, text: &str, next: Option<&str>) -> SessionReadRespo
             output: broca_protocol::content::ToolOutput::Text { text: text.into() },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         }),
     }]);

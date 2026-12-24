@@ -524,6 +524,7 @@ impl Writer {
                     },
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: false,
                 },
                 finished_at_ms: Some(self.now() + 700),
