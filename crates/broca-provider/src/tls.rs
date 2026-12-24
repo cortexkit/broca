@@ -12,6 +12,13 @@ pub fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+/// The AWS-LC crypto provider, the same one that [`install_crypto_provider`] installs. TLS settings
+/// take it from here and not from the process default, which someone else may have set to a
+/// provider without hybrid key exchange or with other signature schemes.
+pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 /// The certificate check and protocol defaults shared by every TLS connection this
 /// process makes to providers. Built once per process: clones share the `Arc` verifier
 /// and rustls's in-memory session resumption store, so reconnects can resume sessions
@@ -20,11 +27,7 @@ fn shared_config() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            // Pass the same provider `install_crypto_provider` installs explicitly rather than
-            // reading the process default, so a default provider installed by someone else
-            // cannot silently drop hybrid key exchange or change signature schemes.
-            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-            let config = cortexkit_tls::client_config(provider)
+            let config = cortexkit_tls::client_config(crypto_provider())
                 .expect("the aws-lc-rs default provider supports rustls's default TLS versions");
             Arc::new(config)
         })

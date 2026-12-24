@@ -745,7 +745,6 @@ dependencies = [
  "flate2",
  "futures",
  "httpdate",
- "hyper-util",
  "memchr",
  "proptest",
  "rand 0.9.4",
@@ -757,6 +756,7 @@ dependencies = [
  "subc-protocol",
  "subc-transport",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
@@ -1216,6 +1216,16 @@ name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
+
+[[package]]
+name = "core-foundation"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91e195e091a93c46f7102ec7818a2aa394e1e1771c3ab4825963fa03e45afb8f"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
 
 [[package]]
 name = "core-foundation"
@@ -1742,15 +1752,21 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-tls"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb8ca04837b02394e2692eb281e1c3dab499b1b224d1692bab501483947f9123"
+checksum = "051ade93e0e86daa8024925aca726cf191cfc1b51889e5f94b7d2da3eea05828"
 dependencies = [
+ "base64",
+ "percent-encoding",
  "rustls",
  "rustls-native-certs",
+ "system-configuration",
+ "tokio",
+ "tokio-rustls",
  "tracing",
  "webpki-root-certs",
  "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3865,7 +3881,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
 dependencies = [
  "bitflags 2.13.0",
- "core-foundation",
+ "core-foundation 0.10.1",
  "core-foundation-sys",
  "libc",
  "security-framework-sys",
@@ -4330,6 +4346,27 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "system-configuration"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a13f3d0daba03132c0aa9767f98351b3488edc2c100cda2d2ec2b04f3d8d3c8b"
+dependencies = [
+ "bitflags 2.13.0",
+ "core-foundation 0.9.4",
+ "system-configuration-sys",
+]
+
+[[package]]
+name = "system-configuration-sys"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
 ]
 
 [[package]]

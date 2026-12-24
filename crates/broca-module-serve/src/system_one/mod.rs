@@ -1286,6 +1286,9 @@ mod workers_ai_tests;
 mod openai_decisions_tests;
 
 #[cfg(test)]
+mod proxy_tests;
+
+#[cfg(test)]
 pub(crate) mod test_sign_in;
 
 #[cfg(test)]

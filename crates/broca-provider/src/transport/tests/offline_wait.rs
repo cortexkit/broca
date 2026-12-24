@@ -2,9 +2,8 @@
 //! connects to a real host: a scripted dialler says whether there is a network.
 
 use super::*;
-use crate::transport::network::{Dial, Network};
+use crate::transport::network::{no_proxy, Dial, Network};
 use broca_core::ShutdownSeal;
-use hyper_util::client::proxy::matcher::Matcher;
 
 /// Which hosts can be reached, from when on.
 #[derive(Clone)]
@@ -99,7 +98,7 @@ impl Offline {
                 }),
                 dials: Arc::clone(&dials),
             },
-            Matcher::builder().build(),
+            no_proxy(),
         ));
         let asked = Arc::new(AskedForToken::default());
         Self {
@@ -384,27 +383,59 @@ async fn the_shutdown_seal_finds_no_attempt_in_flight() {
     assert_eq!(Instant::now(), asked);
 }
 
-/// A one-shot run, a proxied request and a model server at home get the plain thirty minutes,
-/// and nobody is asked about the network.
+/// Behind a proxy a step waits out an outage as any other. The time runs as soon as the proxy can
+/// be reached, or only the common host: then the computer has a network, and the proxy or the
+/// provider is what is missing.
 #[tokio::test(start_paused = true)]
-async fn thirty_minutes_hold_without_a_question_for_one_shots_proxies_and_local_servers() {
-    for case in ["one_shot", "proxied", "local"] {
+async fn a_proxied_step_waits_only_while_neither_the_proxy_nor_the_common_host_answers() {
+    let behind_a_proxy = |proxy: bool, common: bool| async move {
+        let mut offline = Offline::new(None, None).await;
+        offline.provider.client.network = Arc::new(Network::new(
+            OnlyThese { proxy, common },
+            Box::new(|_| Some(("proxy.example".to_owned(), 3128))),
+        ));
+        offline
+    };
+    let offline = behind_a_proxy(false, false).await;
+    let mut step = offline.step(chat(), Default::default()).await;
+    assert_eq!(step.waits().await.1, 1, "the attempt that found no network");
+    tokio::time::sleep(60 * MINUTE).await;
+    assert!(step.events.try_recv().is_err(), "still waiting");
+
+    for (proxy, common) in [(true, false), (false, true)] {
+        let offline = behind_a_proxy(proxy, common).await;
+        let events = offline.step(chat(), Default::default()).await.ended().await;
+        assert_eq!(offline.started.elapsed(), 30 * MINUTE);
+        assert_eq!(terminal_error(&events).class, ErrorClass::Transient);
+    }
+}
+
+/// Reaches the proxy or the common host, and must not be asked for another one.
+struct OnlyThese {
+    proxy: bool,
+    common: bool,
+}
+
+#[async_trait::async_trait]
+impl Dial for OnlyThese {
+    async fn connects(&self, host: &str, port: u16) -> bool {
+        match (host, port) {
+            ("proxy.example", 3128) => self.proxy,
+            ("models.cortexkit.io", 443) => self.common,
+            other => panic!("asked for {other:?}"),
+        }
+    }
+}
+
+/// A one-shot run and a model server at home get the plain thirty minutes, and nobody is asked
+/// about the network.
+#[tokio::test(start_paused = true)]
+async fn thirty_minutes_hold_without_a_question_for_one_shots_and_local_servers() {
+    for case in ["one_shot", "local"] {
         let mut offline = Offline::new(None, None).await;
         let mut seal = chat();
-        let dial = Reachable {
-            provider_at: None,
-            others_at: None,
-            back: Arc::new(|| ()),
-            dials: Arc::clone(&offline.dials),
-        };
         match case {
             "one_shot" => seal = ShutdownSeal::default(),
-            "proxied" => {
-                offline.provider.client.network = Arc::new(Network::new(
-                    dial,
-                    Matcher::builder().all("http://proxy.example:3128").build(),
-                ));
-            }
             _ => {
                 Arc::make_mut(&mut offline.provider.frozen).base_url =
                     Some("http://127.0.0.1:9".into());
@@ -463,7 +494,7 @@ async fn a_refused_certificate_is_no_outage_even_when_no_host_can_be_reached() {
             asked: Arc::clone(&asked),
             stop: stop.clone(),
         },
-        Matcher::builder().build(),
+        no_proxy(),
     ));
     let waits = use_virtual_retry_waits(provider);
     provider.retry_clock.virtual_wait_overhead = Some(Duration::ZERO);

@@ -106,7 +106,9 @@ On every platform:
   HTTP, and a gateway login supplies its own address.
 - **`models.cortexkit.io`**, only while a message can't reach its provider, to find out whether
   the computer has a connection at all. The Model Runner opens a connection to it and to the
-  provider and closes it again without sending anything.
+  provider (or to the proxy, when one is set) and closes it again without sending anything.
+- **The proxy of your network**, when one is set on this computer. See
+  [Behind a proxy](#behind-a-proxy).
 - **Other modules, through the CortexKit service.** The service tells the Model Runner who is
   calling, and decides which calls reach it.
 - **The message broker**, when the Message Bus is installed. The Model Runner publishes run
@@ -125,6 +127,32 @@ antivirus program that inspects encrypted connections, using the certificates th
 accepts. Whoever manages this computer's certificate list (its administrator or your company) can
 then read what goes through such a connection, as they can with your browser: your messages, files
 and pictures, the results of tools, the model's answers, and the sign-in or key for that provider.
+
+#### Behind a proxy
+
+Some company networks let programs reach the internet only through a proxy. The Model Runner uses
+the proxy that is set on this computer for every connection to an AI provider. It takes the first
+of these that is set:
+
+1. the variable `HTTPS_PROXY` (`HTTP_PROXY` for a provider with an `http://` address),
+2. the variable `ALL_PROXY`,
+3. on macOS and Windows, the proxy in the computer's network settings.
+
+Hosts in the variable `NO_PROXY` are reached directly, and so are the exceptions in the network
+settings when the proxy comes from there. This computer and private addresses in your own network
+never go through the proxy.
+
+- A change of the network settings counts for new connections after at most 30 seconds. A variable
+  counts from the next start of the Model Runner, and only if the program that starts it, the
+  CortexKit service, has it.
+- HTTP, HTTPS and SOCKS5 proxies work. If the proxy wants a name and password, put them into the
+  variable: `HTTPS_PROXY=http://name:password@proxy.example:8080`. The Model Runner never shows or
+  logs them. It can't sign in to a proxy with your Windows account.
+- If the proxy fails, the Model Runner never goes around it.
+- A script that chooses the proxy (a PAC file or "automatic detection") isn't run. When nothing
+  else is set, the Model Runner connects directly.
+
+What each error of a proxy means is under [Troubleshooting](#troubleshooting).
 
 ### What it stores and where
 
@@ -583,9 +611,27 @@ happens next depends on whether this computer has a connection at all:
 
 To tell the two apart, the Model Runner opens a connection to the provider and to
 `models.cortexkit.io`, where every installation gets its model list, and closes it again without
-sending anything. It doesn't do this for a model on your own computer or network, or when the
-provider is reached through a proxy (`HTTPS_PROXY`). Those turns end after 30 minutes. So do
-one-off calls such as `llm_complete`, because the program that made the call is waiting for it.
+sending anything. When a proxy is set, it asks the proxy instead of the provider. It doesn't do
+this for a model on your own computer or network. Those turns end after 30 minutes. So do one-off
+calls such as `llm_complete`, because the program that made the call is waiting for it.
+
+**An error names "the proxy that is set on this computer".** The connection failed at the
+[proxy](#behind-a-proxy), before anything reached the AI provider. The error says which proxy and
+has one of three codes:
+
+- `proxy_unreachable`: the proxy doesn't answer, takes too long, or its address can't be used. The
+  Model Runner has tried for 30 minutes. If you are no longer in the network the proxy belongs to,
+  for example at home with a company laptop, connect to that network or take the proxy out of the
+  computer's network settings or the variable. Otherwise check the address there.
+- `proxy_wants_sign_in`: the proxy wants a name and password, and there are none or they are wrong.
+  Put them into `HTTPS_PROXY` as shown under [Behind a proxy](#behind-a-proxy), or ask whoever runs
+  the network. The turn ends after two minutes, and later turns end at once until it works.
+- `proxy_refused`: the proxy doesn't let you connect to this provider, or can't reach it itself.
+  Ask whoever runs the network to allow the address that the error names. The turn ends after two
+  minutes, or after 30 when the provider has answered since the Model Runner started, because the
+  company's own line may be down.
+
+Your message stays in the chat. Send it again once the proxy works.
 
 **A message waits and nothing happens.** A message in the queue also waits when the Credential
 Vault, AI Model Routing or the model list can't answer for a moment. The Model Runner tries again
