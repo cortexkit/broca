@@ -5508,6 +5508,8 @@ async fn codex_cancel_during_a_long_server_wait_stops_before_resend() {
 pub(super) mod certificate;
 #[path = "tests/network_retry.rs"]
 mod network_retry;
+#[path = "tests/offline_wait.rs"]
+mod offline_wait;
 
 /// Every family other than the two OpenAI Responses families uses this retry schedule: a
 /// `Retry-After` is capped at 120 s, and a 429 without one is still retried on the 2 s

@@ -398,7 +398,9 @@ pub struct StepLiveness {
 pub use cortexkit_role_llm_runner::run::RunStatusStepPhase;
 
 /// The retry wait all live readers expose. Once a known long wait is visible it stays visible
-/// until its owner clears it, even when less than a second remains before the next attempt.
+/// until its owner clears it, even when less than a second remains before the next attempt. A
+/// wait that names no next attempt is one whose end nobody knows, so it is shown at once: it is
+/// published only when it begins.
 pub fn visible_retry_awaits(
     wait: Option<&cortexkit_role_llm_runner::awaits::RunAwaits>,
     now_ms: u64,
@@ -407,7 +409,7 @@ pub fn visible_retry_awaits(
         now_ms.saturating_sub(wait.since_ms) >= 1000
             || wait
                 .next_ms
-                .is_some_and(|next| next.saturating_sub(wait.since_ms) >= 1000)
+                .is_none_or(|next| next.saturating_sub(wait.since_ms) >= 1000)
     })
     .cloned()
     .map(|mut wait| {

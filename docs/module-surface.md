@@ -2061,6 +2061,27 @@ keep their existing behavior and omit this diagnostic.
   recorded: after a restart a queued send asks again by itself, and an interrupted step is sent
   again. A send started directly, whose caller waits for the answer, is refused at once with
   `resets_at_ms`.
+- **Waiting without a network:** a model request that couldn't connect is tried again for 30
+  minutes, and then the step ends with the transient `connection_failed`. Before each new try the
+  runner asks whether this computer has a network at all. It has one when a provider answered any
+  run of this process after the failure, when a TCP connection to the request's own host and port
+  opens, or when one to `models.cortexkit.io:443` does. These connections carry no bytes; each
+  gets 3 seconds, one question is asked at a time for the whole process, and an answer stands for
+  10 seconds. While the answer is no, no attempt is made or recorded, the question is asked again
+  every 15 seconds, and the step waits without a limit. Once it is yes, the request goes out at
+  once, with the bytes rendered at first and a token that is valid then, and the 30 minutes start
+  anew. Meanwhile the run is `active` with `awaits: {party: "runner", reason: "no_network",
+  since_ms, message: {text: "Waiting for the network.", from: "runner"}}` on `run.status`,
+  `session.head` and the subscribe stream. It has no `next_ms` and no `deadline_ms`: nobody knows
+  when, and broca doesn't give up. While there is a network and only the provider can't be
+  reached, `awaits` is an ordinary `provider_retry` with `next_ms`. The plain 30 minutes apply,
+  and nothing is asked, for a request that goes through a proxy, for a host on this computer or in
+  the local network (loopback, private and link-local addresses), for a refused certificate, and
+  for the run of a send with `one_shot` (`llm_complete` among them), whose caller waits in a call
+  of its own. A cancel ends the wait at once. So does a restart: a step that waits without a
+  network has no request out, so the run pauses for the restart right away, in an accepting drain
+  too, and sends the step again afterwards. Such a pause isn't one of the cuts that end a run with
+  `restart_loop`.
 - **The run's own account after a quota wall:** routing may offer an account that already
   refused the step, once it has seen the account open again. The step takes such an account
   once more. An account that refused the step twice, or that lost its sign-in during the step,
@@ -2142,7 +2163,8 @@ times appear as `next_ms` only while future. The old `reason`, `deadline_ms` and
 `resume_not_before_ms` fields retain their meanings.
 
 In-step provider retry waits are actor-held memory, never durable records. They appear once
-the wait has lasted a second, or immediately when a delay of at least a second is known.
+the wait has lasted a second, or immediately when a delay of at least a second is known or when
+nobody knows how long it lasts (`no_network`).
 Subscribe carries live wait changes as display events, `event.type: run_status`, with no durable
 cursor. A plain subscriber attaching during a wait also gets a status snapshot rebuilt from the
 actor-held retry slot; a cleared wait or a passed `next_ms` cannot reappear on replay. A subscriber
@@ -2993,7 +3015,8 @@ that boundary. A run whose model step is still in flight after grace, with no ca
 step dispatched, is paused for the restart too, and the replacement sends that step again from
 its start with the same request bytes; crash recovery does the same for a run a crash left
 mid-step. A step cut three times in a row ends the run `Interrupted` with reason
-`restart_loop`. A tool still in flight after grace is sealed `Interrupted` with
+`restart_loop`. A step that waits without a network is not cut but pauses at once (see
+"Waiting without a network" above). A tool still in flight after grace is sealed `Interrupted` with
 `outcome_unknown`. A retry of a paused run's send while it waits for the restart is answered
 with the pause, naming the run.
 The manifest declares `runs_in_flight`, `opening`, `closing`, and

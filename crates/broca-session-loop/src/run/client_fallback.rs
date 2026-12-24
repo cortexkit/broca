@@ -372,7 +372,9 @@ impl<W: Writer, P: Provider, T> AfterRefusal<'_, '_, '_, W, P, T> {
                         next = attempt.saturating_add(retries).saturating_add(1);
                         continue;
                     }
-                    Err(StepFailure::Cancelled) => return Ok(Err(StepFailure::Cancelled)),
+                    Err(failure @ (StepFailure::Cancelled | StepFailure::Restarted)) => {
+                        return Ok(Err(failure));
+                    }
                     // The step counts the failed retry's attempts that were sent. A provider that
                     // reports its attempts says which those are: a failure before the request
                     // left (a model call that wasn't ready, a request that didn't render) sent

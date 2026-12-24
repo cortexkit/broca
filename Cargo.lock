@@ -745,6 +745,7 @@ dependencies = [
  "flate2",
  "futures",
  "httpdate",
+ "hyper-util",
  "memchr",
  "proptest",
  "rand 0.9.4",
