@@ -3,32 +3,21 @@
 Standing rules for every worker in this repository. A brief can tighten them but never loosen
 them. Start with `CONTRIBUTING.md` and the public contracts under `docs/`.
 
-## Build and test on the local machine
+## Build and test on the build servers
 
-- Run builds, tests and lint locally. Start every cargo command with
-  `nice -n 10 env CARGO_INCREMENTAL=0`, so builds yield to the person using the machine. Never
-  clear the compiler wrapper: if your shell sets `RUSTC_WRAPPER` or `CARGO_BUILD_RUSTC_WRAPPER`
-  empty, `unset` them first.
-- Use the build server only for what needs its platform: Windows-only behaviour
-  (`runon: "windows"`), or a test that runs only on Linux (`runon: "linux,4c,12gb"`). A remote Linux
-  job can't change files git tracks, so edit tracked files locally, and name any file a remote job
-  regenerates in `return_paths`.
-- Never run the native release suites yourself (`.cortexkit/scripts/native-release-suites.sh`:
-  the tests that need the real daemon, process kills or nats-server). The head that merges your
-  work runs them once per merged batch. List the native tests your change needs.
-- **One exception the head may make:** when this machine is overloaded, the head's brief may move
-  your builds and tests to the Linux build server. Follow the brief then, without asking. Commit
-  through a server attestation:
-  1. Run `bash scripts/linux-quickcheck-attest.sh --output .cortexkit/linux-attestation.txt
-     <crates>` with `runon: "linux,4c,12gb"`, `CARGO_BUILD_JOBS=4`, a 60-minute `timeout` and
-     `return_paths: [".cortexkit/linux-attestation.txt"]`. Always state the memory: a job that
-     names none gets 2 GiB per vCPU, and broca's attestation runs out at 8 GiB. 8-vCPU hosts are
-     often full, so a 4-vCPU job usually starts sooner. A refusal before the job starts (capacity,
-     or `workspace_setup_failed`) means it never ran: retry it once before asking.
-  2. Run `cp .cortexkit/linux-attestation.txt "$(git rev-parse --git-path
-     broca-linux-quickcheck-attestation)"` locally.
-  3. Run `scripts/gated-commit.sh`. It reuses the attestation when the tree matches, and runs only
-     fmt and the layout check here. Change no tracked file between steps 1 and 3.
+- Run every build, test and lint on the Linux build server: `runon: "linux,4c,12gb"`, with
+  `CARGO_INCREMENTAL=0`. Never run cargo on this machine, except `cargo fmt`: one worker's local
+  build takes about 30 GB of its disk.
+- Always state the memory; a job that names none gets 2 GiB per vCPU, which is too little here. 4
+  vCPUs usually start sooner than 8. Put the lint and the tests of one crate into one job.
+- Windows-only behaviour runs on `runon: "windows"`. `cfg(windows)` code is checked on Linux with
+  clippy and `--target x86_64-pc-windows-gnu`.
+- A remote job sees your checkout as it is, but no ignored file and nothing under `.cortexkit/`. It
+  can't change files git tracks, so edit those here, and name any file a job regenerates in
+  `return_paths`. A returned file overwrites what you changed here meanwhile.
+- The tests that need the real daemon run on Linux too: see Integration prerequisites. Never run
+  the native release suites (`.cortexkit/scripts/native-release-suites.sh`) yourself. The head that
+  merges your work runs them once per merged batch. List the native tests your change needs.
 
 ## Test only what you changed
 
@@ -43,14 +32,15 @@ testing proves your change, in minutes, not hours:
   `scripts/linux-preflight.sh` or `scripts/prepush.sh`.
 - A failure that looks unrelated: rerun that one test by name on your base commit, never a suite.
 - A filtered run longer than about 15 minutes means the filter is too broad. Narrow it.
-- Don't run clippy or fmt separately while iterating: the commit gate runs both once. When you
-  change `cfg` code, also run clippy once with `--target x86_64-pc-windows-gnu`.
+- Run clippy once, before your last commit, on the crates you changed
+  (`cargo clippy --locked --all-targets -p <crate> -- -D warnings`).
 - Keep the normal build directory. Never set a separate `CARGO_TARGET_DIR` for a run.
 - Update any pin, golden, manifest count or lockfile check your change covers.
 
-Commit only through `scripts/gated-commit.sh`, never a plain `git commit`. Stage the change and
-run it: it runs fmt, clippy and the unit tests of the crates it derives from your diff, locally.
-That is the only crate-wide run you make. A root manifest or lockfile change adds `broca-subc`.
+Commit with a plain `git commit` on your own branch, after `cargo fmt --all`,
+`bash scripts/check-file-sizes.sh` and the filtered tests above. Don't run
+`scripts/linux-quickcheck-attest.sh` or `scripts/gated-commit.sh`: the head runs the complete check
+once, on the tree your work is merged into, and nothing reaches master without it.
 
 Report each command, its pass and fail counts, and every failing test name.
 
@@ -86,8 +76,10 @@ report.
 
 ## Integration prerequisites
 
-Some integration tests need built external binaries or a mock provider server. If the checkout
-has a `.test-rigs/` folder, these are staged there (`ck-subc`, `fake-aft-stub`, `fake-surface`,
+Some integration tests need built external binaries or a mock provider server. The programs for
+Linux come from this repository's own CI (artifact `fixtures-Linux` of a CI run); ask the head to
+put them into your checkout, and never commit them. If the checkout has a `.test-rigs/` folder,
+these are staged there (`ck-subc`, `fake-aft-stub`, `fake-surface`,
 `ck-claustrum`, `ck-auth`, `claustrum-checkout`); point `SUBC_CORE_BIN`, `FAKE_AFT_STUB_BIN`,
 `FAKE_SURFACE_BIN`, `CK_CLAUSTRUM_BIN`, `CK_AUTH_BIN` and `CK_CLAUSTRUM_CHECKOUT` at them. Install
 the mock provider with `npm ci` when running aimock tests.
