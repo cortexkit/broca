@@ -436,17 +436,11 @@ impl Switch {
     }
 }
 
-/// What a message is, without what a session says about it: each session has its own history. The
-/// model that wrote a reply is left out as well: until `REPLY_MODEL_SERVED` is on, a package names
-/// it only beside a signature that the provider put on the reply's reasoning, and these replies
-/// have none.
+/// What a message is, without what a session says about it: each session has its own history.
 fn facts(messages: &[Value]) -> Vec<Value> {
     let names = ["ordinal", "mid", "role", "message", "written_at"];
     let kept = |message: &Value| {
-        let mut kept = names.map(|name| (name.to_owned(), message[name].clone()));
-        if let Some(written) = kept[3].1.as_object_mut() {
-            written.remove("origin");
-        }
+        let kept = names.map(|name| (name.to_owned(), message[name].clone()));
         Value::Object(kept.into_iter().collect())
     };
     messages.iter().map(kept).collect()

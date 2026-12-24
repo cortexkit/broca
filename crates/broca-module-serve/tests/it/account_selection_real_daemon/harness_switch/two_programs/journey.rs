@@ -40,11 +40,32 @@ pub(super) struct Served {
 
 impl Both {
     pub(super) async fn served(&self, chat: &Chat) -> Served {
-        Served {
+        let mut served = self.pages_of(chat).await;
+        served.entries = self.entries(chat).await;
+        served
+    }
+
+    /// The pages of `chat`, without its entries. Both name the model that wrote each reply,
+    /// whichever runner it was written in. [`known_faults`] has the one exception.
+    async fn pages_of(&self, chat: &Chat) -> Served {
+        let served = Served {
             messages: self.messages(chat).await,
             rows: self.rows(chat).await,
-            entries: self.entries(chat).await,
+            entries: Vec::new(),
+        };
+        let replies = served.messages.iter().zip(&served.rows);
+        for (message, row) in replies.filter(|(message, _)| message["role"] == "assistant") {
+            let shown = &row["row"]["model"];
+            assert!(shown.is_string(), "{}: {row}", chat.session);
+            let model = &message["reply_model"];
+            if model.is_null() && chat.runner == OPENCODE && message["row_shape"] == "broca" {
+                continue;
+            }
+            let name = |member: &str| model[member].as_str().unwrap_or("nobody");
+            let named = format!("{}/{}", name("provider"), name("model"));
+            assert_eq!(*shown, named, "{}: {message}", chat.session);
         }
+        served
     }
 
     /// [`Both::served`] before the session `chat` got its first message.
@@ -52,11 +73,7 @@ impl Both {
         if chat.runner != MODEL_RUNNER {
             return self.served(chat).await;
         }
-        Served {
-            messages: self.messages(chat).await,
-            rows: self.rows(chat).await,
-            entries: Vec::new(),
-        }
+        self.pages_of(chat).await
     }
 
     /// The id of the chat's newest message.
@@ -120,13 +137,12 @@ fn lasting(mut message: Value, runner: Runner) -> Value {
     message
 }
 
-/// Leaves out of a display row what a runner may say or not, and what neither runner says of a
-/// reply that the other one's model wrote: which model it was, and what the reply cites.
+/// Leaves out of a display row what a runner may say or not, and what is known only where a reply
+/// was written: what it cites.
 fn lasting_row(mut row: Value, runner: Runner) -> Value {
     let number = row["ordinal"].as_u64().unwrap();
     row.as_object_mut().unwrap().remove("part_keys");
     let shown = row["row"].as_object_mut().unwrap();
-    shown.remove("model");
     shown.remove("output_refs");
     for part in shown["parts"].as_array_mut().unwrap() {
         // A result is a part of its own, or belongs to the part of its call.
@@ -268,35 +284,53 @@ fn closed_differences(
     if !after.entries.is_empty() {
         let pairs = through(&before.entries).into_iter();
         let pairs = pairs.zip(through(&after.entries));
-        let (old, new): (Vec<_>, Vec<_>) =
-            pairs.map(|(old, new)| lasting_entries(old, new)).unzip();
+        let pairs = pairs.map(|(mut old, mut new)| {
+            let number = old["ordinal"].as_u64().unwrap();
+            if is_foreign(parts, number, is) && only_answers_calls(before, number) {
+                // Once closed, such an entry has the role that the shared library gives it. Its
+                // digest changes with the role this one time.
+                old["role"] = json!("user");
+                for entry in [&mut old, &mut new] {
+                    entry.as_object_mut().unwrap().remove("digest");
+                }
+            }
+            lasting_entries(old, new)
+        });
+        let (old, new): (Vec<_>, Vec<_>) = pairs.unzip();
         differences("entries", &json!(old), &json!(new), &mut found);
     }
     found
 }
 
-/// The two faults of Third-Party Harnesses that are known today, as [`closed_differences`] says
-/// them. `before` is what this module served of the chat that then went back there with `parts`,
-/// and the messages up to `came_along` had come from there while they were in use.
+/// Whether message `number` holds only results of tools, so that its entry has no parts.
+fn only_answers_calls(served: &Served, number: u64) -> bool {
+    let mut messages = served.messages.iter();
+    let message = messages.find(|message| message["ordinal"] == number);
+    message.unwrap()["role"] == "tool"
+}
+
+/// What Third-Party Harnesses doesn't say yet of the messages that a run of this module wrote and
+/// this module sealed, as [`closed_differences`] says it. `before` is what this module served of
+/// the chat that then went back there with `parts`, and the messages up to `came_along` had come
+/// from there while they were in use.
 ///
-/// - A message that came along and was closed here has no `run` and no `completed_at` there.
-/// - The last message of a part that this module wrote says there that its run goes on.
+/// - Its `session.read` doesn't say which model wrote a reply.
+/// - An entry that only answers calls still has the role it had while it was open.
 fn known_faults(before: &Served, parts: &Value, came_along: u64) -> Vec<String> {
     let mut known = Vec::new();
     for message in &before.messages {
         let number = message["ordinal"].as_u64().unwrap();
-        if number > came_along || !is_foreign(parts, number, OPENCODE) {
+        if !(came_along + 1..=last_closed(parts)).contains(&number) {
             continue;
         }
-        for name in ["completed_at", "run"] {
-            let had = &message[name];
-            if !had.is_null() {
-                known.push(format!("read[{}].{name}: {had} became null", number - 1));
-            }
+        let (at, model) = (number - 1, &message["reply_model"]);
+        if !model.is_null() {
+            known.push(format!("read[{at}].reply_model: {model} became null"));
+        }
+        if only_answers_calls(before, number) {
+            known.push(format!("entries[{at}].role: \"user\" became \"assistant\""));
         }
     }
-    let last = last_closed(parts) - 1;
-    known.push(format!("read[{last}].run.final: true became false"));
     known
 }
 
@@ -320,10 +354,21 @@ fn ordered(served: &Served, parts: &Value) -> Vec<(u64, bool)> {
         .collect()
 }
 
+/// The role and the digest of each closed message. A compaction provider compares the digest of the
+/// message that its view cuts through, and would take another one for changed history. So within one
+/// session a closed message has the same ones whenever it's read.
+fn closed_digests(served: &Served, parts: &Value) -> Vec<Value> {
+    let closed = served.entries.iter();
+    let closed = closed.filter(|entry| entry["ordinal"].as_u64().unwrap() <= last_closed(parts));
+    closed
+        .map(|entry| json!([entry["ordinal"], entry["role"], entry["digest"]]))
+        .collect()
+}
+
 /// Everything that was said in the chat, in order, whichever messages hold it: each text, file,
-/// call and result with its role and its time. The carrier of a call is left out, because only a
-/// runner that isn't it has to name it. So are the measures of a picture and the outcome of a call,
-/// which not every runner tells.
+/// call and result with its role, its time and the model that wrote it. The carrier of a call is
+/// left out, because only a runner that isn't it has to name it. So are the measures of a picture
+/// and the outcome of a call, which not every runner tells.
 pub(super) fn said(served: &Served) -> Vec<Value> {
     let mut said = Vec::new();
     for row in &served.rows {
@@ -341,7 +386,8 @@ pub(super) fn said(served: &Served) -> Vec<Value> {
             let result = part["type"] == "tool_result";
             said.push(match result {
                 true => part,
-                false => json!({"role": shown["role"], "at": row["written_at"], "part": part}),
+                false => json!({"role": shown["role"], "at": row["written_at"],
+                    "model": shown["model"], "part": part}),
             });
         }
     }
@@ -774,6 +820,8 @@ async fn a_chat_goes_to_model_runner_and_back() {
     both.asks_with_what_is_in_use(&second, "Tell me about hazelnuts", hidden)
         .await;
     let before = both.served(&second).await;
+    let digests = closed_digests(&before, out.parts());
+    assert_eq!(digests, closed_digests(&after, out.parts()));
 
     let third = Chat::new(OPENCODE, "third-chat");
     let back = both.switch(&second, &third, "back", out.parts()).await;
@@ -791,6 +839,9 @@ async fn a_chat_goes_to_model_runner_and_back() {
         .await;
     let last = both.served(&third).await;
     assert_eq!(ordered(&last, back.parts()), ordered(&after, back.parts()));
+    let digests = closed_digests(&last, back.parts());
+    assert_eq!(digests, closed_digests(&after, back.parts()));
+    assert_eq!(digests.len() as u64, back.border());
     assert_whole(&last);
     assert_eq!(said(&last)[..said(&before).len()], said(&before));
     both.finish();
