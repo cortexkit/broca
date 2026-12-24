@@ -467,6 +467,10 @@ pub fn broca_role_describe_with_writers(
         cortexkit_role_llm_runner::capabilities::ADMISSION_REPORTS,
         cortexkit_role_llm_runner::capabilities::RUN_CANCEL,
         cortexkit_role_llm_runner::capabilities::RUN_CANCEL_BY_INTERRUPT,
+        // A run stopped while the model is still answering drops that unfinished reply and
+        // tells the model nothing of the stop, so a reader may show words it saw live and
+        // say the model doesn't have them (llm-runner §6.2, `stopped_reply`).
+        cortexkit_role_llm_runner::capabilities::STOPPED_REPLY,
         cortexkit_role_llm_runner::capabilities::RETRACT,
         cortexkit_role_llm_runner::capabilities::RETRACT_OWN_SEND,
         "dispatch_attribution",
@@ -1772,7 +1776,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "4fecfe7a544cbe70c4b15628a236672e87eae163834c6bec1afb7f47c13113da",
+            "7e59c92f03ef98c7c168f22ed6c41a060cd87ce768d6b4b326ce09fee07fcae2",
         );
     }
 
@@ -1977,7 +1981,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "3a8ffba8333f2a28fc1e9d3819c884d444b39bb140693746f63c46ecbe651c6c";
+        "666801ef120d63962f6723853e215647d4361901723802584c456870ac829e4b";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =
