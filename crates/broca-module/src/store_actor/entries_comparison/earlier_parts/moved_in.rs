@@ -299,7 +299,7 @@ fn the_border_of_a_move_has_the_digest_that_entries_serve() {
 }
 
 /// Hands the view `edits` over, which applies at the next request.
-async fn apply(side: &Side, version: u64, edits: Vec<Edit>) {
+pub(super) async fn apply(side: &Side, version: u64, edits: Vec<Edit>) {
     let view = json!({"view": View::seal(version, edits)});
     let accepted = side
         .compaction(Some("ck-mc"), "session.apply_view", view)
@@ -308,7 +308,7 @@ async fn apply(side: &Side, version: u64, edits: Vec<Edit>) {
 }
 
 /// The one reference in the newest reply, with the text of the output that it opens.
-async fn newest_citation(side: &Side) -> (Value, Option<String>) {
+pub(super) async fn newest_citation(side: &Side) -> (Value, Option<String>) {
     let page = history(side, &side.key, json!({"form": "display", "limit": 1})).await;
     let newest = page["messages"][0]["ordinal"].as_u64().unwrap();
     let mut cited = cited(side, &side.key, newest).await;

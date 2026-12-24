@@ -436,7 +436,7 @@ pub(crate) async fn request_showed<B: SessionBackend>(
 }
 
 /// [`request_showed`] over the rows that hold the reply, message number `reply`.
-async fn showed_in(
+pub(crate) async fn showed_in(
     rows: &impl Rows,
     session_id: Id128,
     reply: u64,
@@ -447,6 +447,8 @@ async fn showed_in(
     };
     let written = rows.entries(reply, PageDirection::Forward, 1).await?;
     let facts = written.first().and_then(|entry| entry.state.facts.as_ref());
+    // The mark is on no row from before the current compaction contract, whose requests numbered
+    // their parts in another way.
     let Some(facts) = facts.filter(|facts| facts.render_tags) else {
         return Ok(false);
     };
@@ -454,13 +456,11 @@ async fn showed_in(
         return Ok(false);
     };
     let run = rows.records_by_id(IdKind::RunId, run).await?;
-    let start = run.iter().find_map(|(seq, record)| match record {
-        Record::RunStart(start) => Some((*seq, start)),
-        _ => None,
+    let start = run.iter().find_map(|(seq, record)| {
+        let started = matches!(record, Record::RunStart(_));
+        started.then_some(*seq)
     });
-    // Off the compaction contract, requests number their parts in another way.
-    let Some((start, _)) = start.filter(|(_, start)| start.compaction_plan_version.is_some())
-    else {
+    let Some(start) = start else {
         return Ok(false);
     };
     let Some(under) = facts.generated_under.as_deref() else {
@@ -681,6 +681,9 @@ async fn view_written_under(
     // A view that doesn't parse is read as none applied.
     Ok(view.ok())
 }
+
+#[cfg(test)]
+mod view_tests;
 
 #[cfg(test)]
 mod block_order_tests {
