@@ -487,6 +487,23 @@ pub trait PlanAdmitter: Send + Sync {
     fn admits_output_refs(&self) -> bool {
         false
     }
+
+    /// The folder on this computer that `scope`'s owner names for its session now. An admitter
+    /// that can't ask the daemon knows of none.
+    async fn scope_folder(&self, _scope: &broca_protocol::SessionScope) -> ScopeFolder {
+        ScopeFolder::None
+    }
+}
+
+/// What the daemon knows of the folder a scope's session works in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeFolder {
+    At(std::path::PathBuf),
+    /// The scope isn't live, or its owner named no folder.
+    None,
+    /// The daemon couldn't be asked, or the scope's owner hasn't told it of its scopes yet since
+    /// the daemon started.
+    Unknown,
 }
 
 /// An admitted plan: the manifest to freeze.

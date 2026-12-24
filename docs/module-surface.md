@@ -1856,8 +1856,9 @@ The exact `broca-unscoped-v1` storage namespace is exempt: it is never a filesys
 directory, even if a directory with that name exists in the process's working directory.
 Legacy directory-root sessions retain the guard.
 A scoped session is also accepted when the folder its scope names (`workdir`) exists: a session
-keeps its `project_root` when it moves to another computer, where that path means nothing. The
-refusal then names `workdir`.
+keeps its `project_root` when it moves to another computer, where that path means nothing. An
+app's route names no scope, so for a message that arrives there, broca asks the daemon for the
+scope the session has recorded. The refusal then names that `workdir`.
 
 **This is deliberate.** Writes create durable state under a key derived from the bind
 triple, and appending new state beneath a root that is gone (or running tools there) is

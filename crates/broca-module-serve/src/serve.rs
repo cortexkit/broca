@@ -413,6 +413,48 @@ async fn execute_class_root_refusal(
     ))
 }
 
+/// [`execute_class_root_refusal`] for a send. An app's route carries a person's message and names
+/// no scope, so after a move to this computer neither the session nor the route names a folder
+/// here. `recorded` finds out what the scope the session has recorded says; it is asked only then.
+async fn send_root_refusal(
+    session: &BrocaBindIdentity,
+    stamped: Option<&crate::scope_workdir::StampedProject>,
+    recorded: impl std::future::Future<Output = broca_fetch_plan::ScopeFolder>,
+) -> Option<String> {
+    use broca_fetch_plan::ScopeFolder;
+    let refused = execute_class_root_refusal(session, stamped).await?;
+    if stamped.is_some_and(|stamped| stamped.workdir.is_some()) {
+        return Some(refused);
+    }
+    match recorded.await {
+        ScopeFolder::At(folder) => {
+            let recorded = crate::scope_workdir::StampedProject {
+                workdir: Some(folder),
+                project_id: None,
+            };
+            execute_class_root_refusal(session, Some(&recorded)).await
+        }
+        ScopeFolder::None => Some(refused),
+        // The run opens its routes under the same scope, and waits there for the daemon to know
+        // it. A refusal here would be final for something that may pass within seconds.
+        ScopeFolder::Unknown => None,
+    }
+}
+
+/// The folder the scope recorded for `session` names on this computer.
+async fn recorded_scope_folder<H: ServeHandler>(
+    handler: &Arc<H>,
+    session: &BrocaBindIdentity,
+) -> broca_fetch_plan::ScopeFolder {
+    let Some(admitter) = handler.plan_admitter() else {
+        return broca_fetch_plan::ScopeFolder::None;
+    };
+    match handler.frozen_scope(session).await {
+        Some(scope) => admitter.scope_folder(&scope).await,
+        None => broca_fetch_plan::ScopeFolder::None,
+    }
+}
+
 fn to_broca_identity(id: &SubcBindIdentity) -> BrocaBindIdentity {
     BrocaBindIdentity {
         project_root: broca_protocol::session::UNSCOPED_SESSION_ROOT.into(),

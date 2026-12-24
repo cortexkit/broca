@@ -583,8 +583,12 @@ where
             } else {
                 inherit_frozen
             };
-            if let Some(detail) =
-                execute_class_root_refusal(session, bind.stamped_project.as_ref()).await
+            if let Some(detail) = send_root_refusal(
+                session,
+                bind.stamped_project.as_ref(),
+                recorded_scope_folder(handler, session),
+            )
+            .await
             {
                 return send_error(
                     writer,
