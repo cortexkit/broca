@@ -255,6 +255,52 @@ mod tests {
         assert_eq!(settled, Vec::<String>::new(), "routing never got the end");
     }
 
+    /// Routing that says "not yet" to a report hasn't got it, whatever it names as the cause.
+    #[tokio::test]
+    async fn an_end_report_routing_cannot_take_yet_stays_pending() {
+        for code in ["routing_not_ready", "account_selection_unavailable"] {
+            let body = json!({"code": code, "message": "loading", "detail": {}});
+            let reply = Ok(Err(serde_json::to_vec(&body).unwrap()));
+            let (requests, _, settled) =
+                observe_settling(CapabilitySupport::NotDeclared, None, reply).await;
+            assert_eq!(requests, [the_call()], "{code}");
+            assert_eq!(settled, Vec::<String>::new(), "{code}");
+        }
+    }
+
+    /// While routing can't be asked whether it reads the bus, a report goes both ways. Offered
+    /// again, it isn't put on the bus again.
+    #[tokio::test(start_paused = true)]
+    async fn a_report_offered_again_is_published_once() {
+        let not_ready = br#"{"code":"routing_not_ready","message":"loading"}"#;
+        let routing = Arc::new(Routing {
+            stream: CapabilitySupport::Unknown,
+            requests: Mutex::default(),
+            reply: Ok(Err(not_ready.to_vec())),
+            delay: Duration::ZERO,
+        });
+        let bus = Arc::new(Bus {
+            acks: true,
+            published: Mutex::default(),
+            delay: Duration::ZERO,
+        });
+        let client = RoutingClient::new(routing.clone(), AccountSelectionConfig::default());
+        client.set_route_facts(bus.clone());
+        let reporter = crate::account_routing::RunReporter::start(
+            Arc::new(client),
+            "adm1".into(),
+            "run-1".into(),
+            None,
+            Arc::new(std::sync::atomic::AtomicU64::new(100)),
+            "published-once".into(),
+        );
+        broca_core::AccountReporter::run_started(reporter.as_ref(), 1);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let offered = routing.requests.lock().unwrap().len();
+        assert!(offered > 3, "{offered}");
+        assert_eq!(bus.published.lock().unwrap().len(), 1);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_timed_out_bus_publish_leaves_the_full_direct_observation_budget() {
         let routing = Arc::new(Routing {

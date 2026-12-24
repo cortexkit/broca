@@ -41,6 +41,30 @@ pub(super) async fn describe_either_owner(
     }
 }
 
+/// The folder `scope`'s owner names for its session now, whichever epoch the scope is at.
+pub(crate) async fn scope_folder(
+    describer: &dyn ScopeDescriber,
+    scope: &SessionScope,
+) -> broca_fetch_plan::ScopeFolder {
+    use broca_fetch_plan::ScopeFolder;
+    let Ok(owner) = owner_principal(scope) else {
+        return ScopeFolder::None;
+    };
+    let Ok(answer) = describe_either_owner(describer, &owner, &scope.scope_ref).await else {
+        return ScopeFolder::Unknown;
+    };
+    match answer.status {
+        ScopeStatus::Live => answer
+            .stamp
+            .and_then(|stamp| stamp.workdir)
+            .map_or(ScopeFolder::None, |folder| ScopeFolder::At(folder.into())),
+        ScopeStatus::NotLive if !answer.owner_synced && answer.owner_configured => {
+            ScopeFolder::Unknown
+        }
+        _ => ScopeFolder::None,
+    }
+}
+
 /// Read one `scope.describe` answer for a scope a route was opened under at `opened_epoch`.
 pub(super) fn read_describe(opened_epoch: u64, answer: &DescribedScope) -> ScopeReading {
     match answer.status {

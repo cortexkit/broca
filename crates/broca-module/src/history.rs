@@ -126,8 +126,31 @@ pub fn project(entry: &SessionReadMessage, limits: Option<&Limits>) -> DisplayRo
     row.model_fallback.clone_from(&entry.model_fallback);
     row.runner_entry.clone_from(&entry.runner_entry);
     row.host_frames.clone_from(&entry.host_frames);
+    row.joined_sends.clone_from(&entry.joined_sends);
     if entry.message.role == Role::Assistant {
         row.reply_method = entry.reply_method;
+    }
+    row
+}
+
+/// The display row of `entry`, a message of a page with every display fact, but for its output
+/// references. `closed` says that another runner's store holds the page.
+pub(crate) fn display_row(
+    entry: &SessionReadMessage,
+    closed: bool,
+    limits: Option<&Limits>,
+) -> DisplayRow {
+    use crate::chat_parts::closed_rows;
+    let mut row = project(entry, limits);
+    if closed || closed_rows::says_of_parts(entry) {
+        closed_rows::display(entry, &mut row);
+    }
+    if entry.message.role == Role::Assistant {
+        row.rich_ui.clone_from(&entry.rich_ui);
+    }
+    if entry.message.role == Role::User {
+        // The store recorded each message's client id beside it.
+        row.client_message_id.clone_from(&entry.client_message_id);
     }
     row
 }
@@ -135,7 +158,7 @@ pub fn project(entry: &SessionReadMessage, limits: Option<&Limits>) -> DisplayRo
 /// One entry of the raw form: the message as `session.read` serves it, with the time it was
 /// written, which the raw form always carries. Of the facts a display-facts read adds, the raw
 /// form keeps the sender and the send's caller-visible id. The contract gives it no place for the
-/// model that wrote a reply.
+/// model that wrote a reply, nor for the sends that one message holds.
 pub fn raw_entry(entry: &SessionReadMessage, written_at: u64) -> Value {
     let mut value = serde_json::to_value(entry).expect("history entry JSON");
     for field in [
@@ -146,6 +169,7 @@ pub fn raw_entry(entry: &SessionReadMessage, written_at: u64) -> Value {
         "tool_times",
         "notices",
         "reply_model",
+        "joined_sends",
     ] {
         value
             .as_object_mut()
@@ -360,17 +384,7 @@ pub async fn read<H: ServeHandler + ?Sized>(
     let mut messages = Vec::new();
     for (entry, written_at) in entries.iter().zip(creation_times) {
         let value = if request.form() == HistoryForm::Display {
-            let mut row = project(entry, request.limits.as_ref());
-            if row_shape.is_some() {
-                crate::chat_parts::closed_rows::display(entry, &mut row);
-            }
-            if entry.message.role == Role::Assistant {
-                row.rich_ui = entry.rich_ui.clone();
-            }
-            if entry.message.role == Role::User {
-                // The store recorded each message's client id beside it.
-                row.client_message_id.clone_from(&entry.client_message_id);
-            }
+            let mut row = display_row(entry, row_shape.is_some(), request.limits.as_ref());
             if let Some(refs) = refs.get(&entry.ordinal.saturating_sub(1)) {
                 row = refs.attach(row);
             }

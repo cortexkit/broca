@@ -139,12 +139,16 @@ mod warm_body;
 use warm_body::read_warm_body_legacy;
 mod tool_name_restore;
 use tool_name_restore::ToolNameRestoringNormalizer;
+mod certificate;
 #[path = "transport/completion.rs"]
 mod completion;
 #[path = "transport/content_gaps.rs"]
 mod content_gaps;
+mod network;
 #[path = "transport/network_retry.rs"]
 mod network_retry;
+mod retry_clock;
+use retry_clock::{RetryClock, RetryMark};
 #[path = "transport/retry_after.rs"]
 pub(crate) mod retry_after;
 use retry_after::parse_retry_after_header;
@@ -235,6 +239,10 @@ pub struct ProviderHttpClient {
     decoding: reqwest::Client,
     journaled: Arc<JournaledHttpClients>,
     request_gzip: request_gzip::RequestGzipPolicy,
+    /// What this process saw of each host's certificate, shared by every clone of the client.
+    certificates: Arc<certificate::HostCertificates>,
+    /// Whether this computer has a network at all, shared by every clone of the client.
+    network: Arc<network::Network>,
     chatgpt_connections: ChatgptConnections,
     cache_sessions: cache_runtime::Sessions,
     #[cfg(feature = "test-harness")]
@@ -289,6 +297,8 @@ impl ProviderHttpClient {
             }),
             request_gzip,
             chatgpt_connections: ChatgptConnections::default(),
+            certificates: Arc::default(),
+            network: Arc::default(),
             cache_sessions: cache_runtime::Sessions::default(),
             #[cfg(feature = "test-harness")]
             warm_reply: None,
@@ -328,7 +338,8 @@ impl ProviderHttpClient {
     /// The one-attempt HTTP/1.1 pool-escape client, with this client's request-gzip policy and
     /// send check.
     fn http1_escape(&self) -> Self {
-        let mut escaped = Self::build(|| provider_client_builder().http1_only(), self.request_gzip);
+        let mut escaped = Self::build(|| provider_client_builder().http1_only(), self.request_gzip)
+            .knowing_what(self);
         escaped.send_check = self.send_check.clone();
         escaped.with_test_hooks_from(self)
     }
@@ -384,6 +395,8 @@ impl From<reqwest::Client> for ProviderHttpClient {
             }),
             request_gzip: request_gzip::RequestGzipPolicy::isolated(false),
             chatgpt_connections: ChatgptConnections::default(),
+            certificates: Arc::default(),
+            network: Arc::default(),
             cache_sessions: cache_runtime::Sessions::default(),
             #[cfg(feature = "test-harness")]
             warm_reply: None,
@@ -812,6 +825,7 @@ pub fn build_single_attempt_http_client() -> ProviderHttpClient {
 fn provider_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .retry(reqwest::retry::never())
+        .use_preconfigured_tls(crate::tls::http_client_config())
         .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
 }
@@ -2348,7 +2362,8 @@ impl StreamRateWindow {
     }
 }
 
-// Both schedules give an unsent connect failure up to 30 minutes for the network to recover.
+// Both schedules give an unsent connect failure up to 30 minutes for the provider to be reached
+// again, not counting the time in which this computer has no network (see `network`).
 // Those waits double with jitter up to 60 s and spend none of the ordinary retry budgets.
 // Otherwise a transient failure (including 429) gets MAX_ATTEMPTS sends and a 2 s jittered
 // doubling delay with a 30 s nominal cap. The worst computed wait total is 72 s. Longer
@@ -2359,104 +2374,6 @@ impl StreamRateWindow {
 // All observed ChatGPT response cuts fell in 901.1–901.3 s after send; allow a small
 // timing margin when recognizing the backend's 900 s response deadline.
 const CHATGPT_RESPONSE_DEADLINE_THRESHOLD: Duration = Duration::from_secs(895);
-
-/// Where the attempt loop waits between sends and reads how long it has been retrying.
-///
-/// In production this is plain tokio time. Tests can switch one provider to virtual waits, which
-/// return at once and are counted as elapsed retry time, so a schedule worth minutes of waiting
-/// runs in milliseconds against a real HTTP server. (Tokio's paused clock cannot do this: while an
-/// attempt waits on socket IO the runtime looks idle and jumps straight to the header timeout.)
-#[derive(Clone, Default)]
-struct RetryClock {
-    // Tests can measure a long attempt without advancing socket or retry deadlines.
-    #[cfg(test)]
-    virtual_attempt_elapsed: Option<Duration>,
-    #[cfg(any(test, feature = "test-harness"))]
-    virtual_waits: Option<Arc<std::sync::Mutex<Vec<Duration>>>>,
-    #[cfg(test)]
-    virtual_retry_attempts: Option<Arc<std::sync::Mutex<std::collections::VecDeque<Duration>>>>,
-    #[cfg(test)]
-    virtual_wait_overhead: Option<Duration>,
-}
-
-/// A point on a [`RetryClock`] from which retry time is measured.
-#[derive(Clone, Copy)]
-struct RetryMark {
-    at: Instant,
-    #[cfg(test)]
-    virtual_at: Option<Instant>,
-    #[cfg(any(test, feature = "test-harness"))]
-    virtual_waits_before: usize,
-}
-
-impl RetryClock {
-    fn attempt_elapsed(&self, mark: RetryMark) -> Duration {
-        #[cfg(test)]
-        if let Some(attempts) = &self.virtual_retry_attempts {
-            let elapsed = attempts
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("scripted attempt clock");
-            attempt_test_hooks::advance(elapsed);
-            return elapsed;
-        }
-        self.elapsed_since(mark)
-    }
-    fn mark(&self) -> RetryMark {
-        RetryMark {
-            at: Instant::now(),
-            #[cfg(test)]
-            virtual_at: attempt_test_hooks::virtual_now(),
-            #[cfg(any(test, feature = "test-harness"))]
-            virtual_waits_before: self
-                .virtual_waits
-                .as_ref()
-                .map_or(0, |waits| waits.lock().unwrap().len()),
-        }
-    }
-
-    fn elapsed_since(&self, mark: RetryMark) -> Duration {
-        #[cfg(test)]
-        if let Some(at) = mark.virtual_at {
-            return attempt_test_hooks::deadline_now().duration_since(at);
-        }
-        let elapsed = mark.at.elapsed();
-        #[cfg(test)]
-        let elapsed = self.virtual_wait_overhead.unwrap_or(elapsed);
-        #[cfg(any(test, feature = "test-harness"))]
-        if let Some(waits) = &self.virtual_waits {
-            let waited: Duration = waits.lock().unwrap()[mark.virtual_waits_before..]
-                .iter()
-                .sum();
-            return elapsed + waited;
-        }
-        elapsed
-    }
-
-    async fn sleep(&self, delay: Duration) {
-        #[cfg(test)]
-        let delay = attempt_test_hooks::delay(delay);
-        #[cfg(test)]
-        attempt_test_hooks::record(attempt_test_hooks::Event::Wait(delay));
-        // Even with no virtual waits, so that release admission rejects any linked test-harness
-        // transport. A field, because every program carries the list of its log sentences.
-        #[cfg(feature = "test-harness")]
-        tracing::info!(
-            marker = "BROCA_TEST_HARNESS_VIRTUAL_RETRY_WAITS_V1",
-            "a test waits"
-        );
-        #[cfg(any(test, feature = "test-harness"))]
-        if let Some(waits) = &self.virtual_waits {
-            waits.lock().unwrap().push(delay);
-            #[cfg(test)]
-            attempt_test_hooks::advance(delay);
-            tokio::task::yield_now().await;
-            return;
-        }
-        tokio::time::sleep(delay).await;
-    }
-}
 
 /// Why a transient attempt failed. This tag stays inside the transport: public error classes do
 /// not distinguish a broken stream from deterministic response decoding.
@@ -2553,7 +2470,7 @@ impl AttemptFailure {
 pub use crate::request_dump::request_dump_filename;
 
 pub(crate) fn now_millis() -> u64 {
-    system_time_millis(SystemTime::now())
+    broca_core::clock::epoch_millis().unwrap_or(0)
 }
 
 fn system_time_millis(time: SystemTime) -> u64 {
@@ -2852,7 +2769,7 @@ where
 {
     let use_codex = codex_retry::applies(request.family);
     let mut attempts = AttemptState::new(use_codex);
-    let mut network = network_retry::NetworkRetry::default();
+    let mut network = network_retry::NetworkRetry::new(shared_client);
     let backoff = retry_wait::Backoff {
         seal: &step_seal,
         cancel,
@@ -3649,6 +3566,18 @@ impl StepSeal<'_> {
         }
     }
 
+    /// Whether the step waits for as long as this computer has no network.
+    fn waits_out_outages(&self) -> bool {
+        self.seal.is_some_and(ShutdownSeal::waits_out_outages)
+    }
+
+    /// Tells the run that its step waits with no request out, so a restart needn't wait for it.
+    fn set_waits_unsent(&self, waits: bool) {
+        if let Some(seal) = self.seal {
+            seal.set_waits_unsent(waits);
+        }
+    }
+
     fn hand_over(&self, attempt: ModelAttempt) {
         if let Some(seal) = self.seal {
             seal.hand_over(self.step_id, attempt);
@@ -4036,20 +3965,8 @@ async fn send_attempt(
                 )
             }
         })?
-        .map_err(|e| {
-            let outcome = if e.is_connect() {
-                if trace.attempt_hook.is_some() {
-                    trace.sent_at_ms = None;
-                    trace.sent_at = None;
-                    trace.content_gaps = ContentGaps::default();
-                }
-                AttemptOutcome::ConnectFailed
-            } else {
-                AttemptOutcome::NoStatus
-            };
-            let e = without_endpoint(e, account_path);
-            AttemptFailure::transport(transport_error(&e.to_string()), outcome)
-        })?;
+        .map_err(|error| failure::of_send(error, request, account_path, trace))?;
+    client.answered(&request.url);
     deadlines.headers();
     if trace.attempt_hook.is_some() {
         trace.vendor_request_id = vendor_request_id(response.headers());

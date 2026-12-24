@@ -18,6 +18,7 @@ fn result(output: ToolOutput) -> ContentBlock {
         output,
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     })
 }

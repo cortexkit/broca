@@ -211,6 +211,10 @@ Routing is resolved from each model row's `wire.npm`, `wire.api` and optional
 such as `openai.responses`. An unstated endpoint, or an unsupported
 package, shape or family token, refuses a new send with the model and the
 missing fact named. Native defaults are now published as curated facts, not local endpoint pins.
+A row whose `model.type` is exactly `realtime` is a model for live calls. A chat with it is refused
+before anything is written or sent (`open_failed`, class `permanent`), whatever `wire.family` says,
+like a chat with a model whose stated `model.kind` isn't `chat`. Such a row never decides how its
+provider's other models are routed.
 Code Assist and Meta subscription credentials permanently select their own required
 client protocol and endpoint. Go rows that Pi does not route have no published
 `wire.api`; they refuse because that fact is missing, with the model and missing fact
@@ -298,7 +302,8 @@ overridden.
 
 Broca's HELLO `routing/v1` slot declares one harness, `broca`, with `output_cap`.
 `role.describe {"serves": true}` returns its current provider and model lists, including ChatGPT
-logins (`openai`). OpenAI and Anthropic API keys use the vault's `openai-platform` and
+logins (`openai`). Models that take no chat, such as models for live calls, are left out. OpenAI
+and Anthropic API keys use the vault's `openai-platform` and
 `anthropic-platform` account provider ids. OpenCode Zen routes are not placed on broca.
 
 Broca reads the loaded catalog and its own vault listing for this answer. If it cannot give a
@@ -429,8 +434,9 @@ session.head {} → { incarnation, history_version, first_ordinal?, last_ordinal
                        cache?: { last_sent_at_ms, ttl_ms?, expires_at_ms?, expiry_basis },
                        fallback?: { requested, answered, since_ms, until, until_ms?, category?, remaining_replies? },
                        title?, model?: { provider, model, variant? }, usage?,
-                       sender?: { modes, interrupt, owner?: true }, last_run_rich_ui? }
-session.warm { lineage_id? }
+                       sender?: { modes, interrupt, owner?: true }, last_run_rich_ui?,
+                       sealed_formats?: { <store>: [name] } }
+session.warm { lineage_id? } (owner only)
     → { request_body_sha256, warm_body_sha256, cache_read_tokens?, cache_write_tokens?,
         input_tokens?, ttl_ms, expires_at_ms, expiry_basis: "estimated" } (§4a)
 run.result { run_id } → { run_id, state, usage, reason?, error?, final_message?: { ordinal, mid, text } }
@@ -481,7 +487,8 @@ Under llm-runner 0.6.13 §4.7, assistant rows carry their recorded producing mod
 Imported or adopted messages without one omit `model` (unknown); the projection
 never guesses or copies the session's current model. Messages written by a run keep theirs.
 Display rows alone expose the output-reference descriptors from §9.13: the reply
-set on `row.output_refs`, and each opted-in call's set on its tool-call part.
+set on `row.output_refs`, and each opted-in call's set on its tool-call part. A reply that came
+along when its chat moved here has none.
 A reply's row has none of them while a reference in it leads into an earlier part of the chat that
 can't be read; `session.output_refs` then refuses that reply's set as `sealed_part_unreadable`.
 Default `session.read`, `run.status`, stored messages and subscribe bytes are unchanged.
@@ -498,6 +505,9 @@ never zero.
 model. `cut` identifies the entry just before it, using that entry's compaction digest and
 Unix-millisecond creation time. Without a marker for the applied view, a nonempty chat reports
 `first_ordinal: 1` and omits `cut`. Ordinary reads still start at 1 on compacted chats.
+After a move, `cut` can name the last message of the chat's earlier parts. While that part can't be
+read, the head reports no cut, and the next request tries again. The head in a release's
+`revision_changed` refusal names such a cut only if a head has read that message before.
 
 `session.head.model` is the latest recorded next-send selection. Broca declares the
 `head_selection` capability group in `role.describe`; it lets an admitted creating plan or
@@ -847,6 +857,15 @@ The `llm-runner/v1` role ops (`role.describe`, `session.head`, `run.result`, `ru
   call if the previous 19 settled results were identical. A different result resets the stop
   count. Parallel sibling calls don't wait for one another; if the streak crosses 20 inside
   a parallel batch, broca checks it at the next batch boundary.
+  A call that was refused before its tool ran is not a failure of the tool. That is a call a
+  `pre_tool` hook refused (`pre_tool_denied`, `pre_tool_unavailable`), one the approval policy
+  denied, and a held call its provider settled `not_started`, whatever the reason. Its result
+  never gets a note, since every note suggests another way to the goal. It neither adds to nor
+  clears the counts behind the notes about failures and unchanged results, so failures before
+  and after it count together. It counts as before towards `tool_loop`. An unknown tool, invalid
+  arguments, an unreachable tool and a provider's refusal of a call it received still count as
+  failures. The mark is stored with the result and is on no page, entry, event, digest or move
+  package; results stored before it existed keep the notes they were sent with.
 - `session.baseline` and the admitting send's `baseline`: sessions are admitted without a fetch
   plan, so `items` is empty and `composition_digest` absent; `tool_names` are the first
   episode's tools; both generations are 0. The send reply carries it only when the session's
@@ -1016,6 +1035,15 @@ request. A run already paused on the Spending Tracker's verdict ends that way to
 is gone, and stays paused while broca cannot rebuild its estimate for any other reason.
 Flex reserves at the Standard price, though it needs its own.
 
+If the catalog has no Standard price for the model, broca can't estimate the step. To a Spending
+Tracker that declares `budget-unpriced/v1` and `budget-unpriced-extend/v1` it says so: the step's
+`budget.verdict` leaves `est_cost_nanos` out. Any other gets an estimate of 0. The two questions
+have different ids, `<run id>:step-<n>:unpriced` and `<run id>:step-<n>`, so an id always stands
+for one form. A step that paused the run is asked about again under the id of its first question,
+also after a restart and also when the catalog has learned or lost the price since. If the longer
+id would exceed the contract's 128 bytes, the step gets an estimate of 0. The question that opens
+the run's hold buys nothing and always has an estimate of 0.
+
 A refusal fallback is a second paid request: before broca sends one, it needs a price for its own
 model and a reservation of its own (`<run id>:step-<n>:fallback-<k>`, on the run's hold, asked for
 with `card: "never"`). Without either, the fallback is not sent and the model's refusal stands.
@@ -1064,11 +1092,17 @@ tools, messages, `cache_control` markers and their TTLs, adaptive thinking, effo
 byte-identical. The caller schedules and caps warms; broca performs each one exactly and reports
 what it cost.
 
+- **Who.** The session's owner. In a session that a local program started, that is this program
+  alone; a module is refused `scope_owner_mismatch`, though it may cancel a run there. The
+  `session.upload_*` operations follow the same rule, and also admit the modules listed under `senders`
+  in the plan the session was started with.
 - **Base.** While a run is generating, the exact bytes its in-flight attempt sent (their digest
   is the `request_body_sha256` that attempt's `model_attempt_finished` records). Otherwise the
   session's last request, rebuilt from its records and rendered from the frozen config; it is sent
   only if it renders to the digest its step recorded, else refused `warm_prefix_unavailable`. A
   running run is never a refusal.
+- **Who may ask.** Only the session's owner, because a warm is a paid request on the session's
+  account. Anybody else is refused `scope_owner_mismatch`, whatever state the session is in.
 - **Refusals**, each decided before anything is sent and with a pinned golden body under
   `crates/broca-wire/tests/golden/warm_refusal.*.json` (`code` equals `detail.kind`):
   `lineage_changed`, `run_paused`, `account_walled` (the latest attempt hit
@@ -1596,7 +1630,9 @@ In the contract's order (`SendRequest::check_reasoning_mode`):
   `capability.persistent_reasoning: true` (absent and `false` alike, and a model reached through
   an endpoint override, which has no row); a route other than the OpenAI Responses family (API
   key) or the ChatGPT Responses family (sign-in); and, on a ChatGPT sign-in, a models-endpoint
-  answer without `persistent_turn_budget` for the model or not listing it.
+  answer without `persistent_turn_budget` for the model or not listing it. A
+  `persistent_cost_budget` in its place is read, and the message then names it, but no run is
+  admitted with one yet.
 - `invalid_params` with `detail.field: "reasoning_mode"`: the model and route take the mode
   but the send asks for no tools (`RunControl::send_disabled_tools`): it carries `tools: []`,
   or, on a planless session, leaves its tools out after a latest run that was itself sent
@@ -1850,6 +1886,10 @@ directory revives the session; nothing about it was destroyed.
 The exact `broca-unscoped-v1` storage namespace is exempt: it is never a filesystem
 directory, even if a directory with that name exists in the process's working directory.
 Legacy directory-root sessions retain the guard.
+A scoped session is also accepted when the folder its scope names (`workdir`) exists: a session
+keeps its `project_root` when it moves to another computer, where that path means nothing. An
+app's route names no scope, so for a message that arrives there, broca asks the daemon for the
+scope the session has recorded. The refusal then names that `workdir`.
 
 **This is deliberate.** Writes create durable state under a key derived from the bind
 triple, and appending new state beneath a root that is gone (or running tools there) is
@@ -2050,6 +2090,43 @@ keep their existing behavior and omit this diagnostic.
   recorded: after a restart a queued send asks again by itself, and an interrupted step is sent
   again. A send started directly, whose caller waits for the answer, is refused at once with
   `resets_at_ms`.
+- **Waiting without a network:** a model request that couldn't connect is tried again for 30
+  minutes, and then the step ends with the transient `connection_failed`. Before each new try the
+  runner asks whether this computer has a network at all. It has one when a provider answered any
+  run of this process after the failure, when a TCP connection to the request's own host and port
+  opens, or when one to `models.cortexkit.io:443` does. These connections carry no bytes; each
+  gets 3 seconds, one question is asked at a time for the whole process, and an answer stands for
+  10 seconds. While the answer is no, no attempt is made or recorded, the question is asked again
+  every 15 seconds, and the step waits without a limit. Once it is yes, the request goes out at
+  once, with the bytes rendered at first and a token that is valid then, and the 30 minutes start
+  anew. Meanwhile the run is `active` with `awaits: {party: "runner", reason: "no_network",
+  since_ms, message: {text: "Waiting for the network.", from: "runner"}}` on `run.status`,
+  `session.head` and the subscribe stream. It has no `next_ms` and no `deadline_ms`: nobody knows
+  when, and broca doesn't give up. While there is a network and only the provider can't be
+  reached, `awaits` is an ordinary `provider_retry` with `next_ms`. The plain 30 minutes apply,
+  and nothing is asked, for a request that goes through a proxy, for a host on this computer or in
+  the local network (loopback, private and link-local addresses), for a refused certificate, and
+  for the run of a send with `one_shot` (`llm_complete` among them), whose caller waits in a call
+  of its own. A cancel ends the wait at once. So does a restart: a step that waits without a
+  network has no request out, so the run pauses for the restart right away, in an accepting drain
+  too, and sends the step again afterwards. Such a pause isn't one of the cuts that end a run with
+  `restart_loop`.
+- **A queued send whose run is refused for the moment:** a send in the queue whose run is refused
+  before its start because one of the runner's helpers isn't there stays queued. These refusals
+  are the retryable `transient` of a vault listing, a sign-in or a model catalog that can't be
+  read yet, `routing_unavailable`, and routing's own `routing_not_ready` and
+  `account_selection_unavailable`. Its run is asked for again under the same run id after 2
+  seconds, doubling to 60, for up to 10 minutes of time in which this computer has a network (see
+  "Waiting without a network"; a queued send has no provider host yet, so only
+  `models.cortexkit.io` and the answers of providers count). A computer's sleep doesn't count
+  either. After that the send ends with the refusal. Everything else is as in the wait for a saved
+  reset above: the send stays `pending`, without `send_awaits`, one send of a session waits at a
+  time, an interrupting send goes ahead at once, `session.retract` takes it back, nothing is
+  recorded, and after a restart it asks anew. Every other refusal still ends the send at once: a
+  permanent one, a used-up account limit, whose refusal says when to try again, one the send may
+  have caused itself, and a `transient` one that can't pass for this send: the session's scope has
+  ended, or the plan change waiting to apply is damaged in the store. A send started directly is
+  refused at once, as before.
 - **The run's own account after a quota wall:** routing may offer an account that already
   refused the step, once it has seen the account open again. The step takes such an account
   once more. An account that refused the step twice, or that lost its sign-in during the step,
@@ -2131,7 +2208,8 @@ times appear as `next_ms` only while future. The old `reason`, `deadline_ms` and
 `resume_not_before_ms` fields retain their meanings.
 
 In-step provider retry waits are actor-held memory, never durable records. They appear once
-the wait has lasted a second, or immediately when a delay of at least a second is known.
+the wait has lasted a second, or immediately when a delay of at least a second is known or when
+nobody knows how long it lasts (`no_network`).
 Subscribe carries live wait changes as display events, `event.type: run_status`, with no durable
 cursor. A plain subscriber attaching during a wait also gets a status snapshot rebuilt from the
 actor-held retry slot; a cleared wait or a passed `next_ms` cannot reappear on replay. A subscriber
@@ -2252,6 +2330,27 @@ use the same stored strings, not a current tool catalog. A prepared call decline
 dispatch keeps its key but has no dispatch schema pin.
 `reply_model: {provider, model}` on an assistant entry names the model that wrote it, as recorded
 with it; `REPLY_MODEL_SERVED` keeps it off until every reader of a move package knows it.
+`joined_sends: [{part, start, end, sender, …}]` on a user entry says that another runner's host wrote
+several sends into this one message, and which bytes of its texts are whose words. The entry and its
+display-history row carry it, for messages that came with a chat and for closed ones. Broca never
+joins sends itself, so no other message has it, and raw history leaves it out.
+
+**Messages that came along with a chat.** A message that a move brought into a session is served as
+it was before the move, whether broca or another runner wrote it: with its `run`, `completed_at`,
+`part_orders`, `rich_ui`, `model_fallback`, `delivered_as`, calls, times and notices, and with what
+only another runner records (`host_parts`, `host_frames`, `runner_entry`, `file_names`, a call's
+shown name). Each member needs the same opt-in as on broca's own messages: `run`, `delivered_as` and
+`tool_calls` none, `rich_ui` and `reply_method` their own, every other one
+`include_display_facts`. `file_names` needs it too, except on a page of closed rows.
+
+- `run` names the run that wrote the message in the session it came from. The new session never ran
+  it, so `run.status` and `run.result` don't know it.
+- A reply that came along has no output references: its display row has no `output_refs`, and
+  `session.output_refs` refuses its set. They are known only where the reply was written.
+- The message itself can differ where the move has no place for something: the failing module of a
+  tool error (its text still names it), and blocks that only a provider can read when no request can
+  send them back. After such a block the part names move up. Until `REPLY_MODEL_SERVED` is on, the
+  origin of a reply without a kept signature is lost as well, and so is `model` of its display row.
 
 For sessions held by `broca-session-store`, an assistant reply routed to the refusal fallback
 carries `model_fallback: {requested, answered, by, cause, category?}` on a `session.read` entry
@@ -2444,6 +2543,21 @@ session usually checks authorization from verified owner, plan and send receipt 
 loading a stored view. When those facts cannot be established, the ordinary stored read path
 can still refuse the request. A refused caller never opens an actor or builds a page.
 
+`session.media_read`, `session.output_refs` and `session.output_ref_read` open what the transcript
+refers to, so they admit exactly the callers that `session.read` admits. The two output reference
+operations also admit a route opened under the session's own scope, which is how a tool reads
+another tool's output that it was given a reference to.
+
+`run.result`, `run.tool_calls` and `run.admission` hold the chat's text and the arguments of its
+tool calls, and every run event names a run id. So they admit the callers that `session.read`
+admits, and also a plan-named sender, for a run that its own send opened. A run that it only
+steered isn't its own, and `succeeds` gives no right to the runs of a predecessor.
+
+`awaits.person.on` names the account a run waits for, which often is the person's email address.
+With or without `readers`, only the session's owner, the listed readers and direct local operator
+connections get it. Everybody else who may read an answer or event with `awaits` gets it without
+`on`.
+
 A durably accepted refresh changes reader admission immediately, even during a run or when
 tools and system text must wait for a later prefix or history rebuild. Reader-only changes
 alter neither tools nor system text. Each open subscription rechecks its own caller and ends
@@ -2455,8 +2569,7 @@ read access only when the next run applies that plan.
 A reader grant authorizes no send, cancel or retract. `session.send_status` and `send.status`
 retain their own-send checks: under a reader policy, only the owner and current plan-named
 senders are admitted, with a sender limited to its own sends or the predecessor named by
-its current `succeeds` grant. `run.result` and `run.tool_calls` keep their existing rules.
-The reader member is stored inside the existing opaque plan and its refresh setup parts;
+its current `succeeds` grant. The reader member is stored inside the existing opaque plan and its refresh setup parts;
 plans omitting it keep their previous stored bytes.
 
 ## 16. Subscribe to a terminal run
@@ -2647,6 +2760,10 @@ Upload appends are strictly contiguous; replaying a chunk refuses
 codes (`unknown_upload`, `upload_gone`, `upload_not_committed`) instead of reporting a failed
 session open. A send carrying a kind the model cannot accept is refused before admission.
 
+Uploads are limited to 128 and 512 MiB for one session and 4 GiB for all of them. An upload counts
+from its `session.upload_begin` until it expires, one hour after its commit, or until a send that
+names it is accepted. It stays readable for the whole hour, so another send can name it again.
+
 `session.head.input` reports a finished episode's next model's accepted input kinds and exact
 MIME types from the in-memory catalog
 and adapter MIME filter without changing the recorded config or fetching catalog data.
@@ -2735,7 +2852,8 @@ and the registered session's own records, never from a projection: an entry for 
 call
 is mapped with the same `content/v1` mapper a synchronous reply uses (`not_started` and
 `expired` become error results whose text is pinned by golden), deposited in the call's slot,
-and the session's actor resumes a paused run into its original batch, which writes the result
+and the session's actor resumes a paused run into its original batch, which asks the tool's
+`post_tool` hooks, cuts what they return to the model's limits, writes the result
 as the call's result at the call's position and syncs it. Only then is the entry acked,
 through exactly the cursor the provider returned. An entry whose call already has its terminal
 (including an inline answer), whose dispatching run has ended, whose kind is unknown, or which
@@ -2947,7 +3065,8 @@ that boundary. A run whose model step is still in flight after grace, with no ca
 step dispatched, is paused for the restart too, and the replacement sends that step again from
 its start with the same request bytes; crash recovery does the same for a run a crash left
 mid-step. A step cut three times in a row ends the run `Interrupted` with reason
-`restart_loop`. A tool still in flight after grace is sealed `Interrupted` with
+`restart_loop`. A step that waits without a network is not cut but pauses at once (see
+"Waiting without a network" above). A tool still in flight after grace is sealed `Interrupted` with
 `outcome_unknown`. A retry of a paused run's send while it waits for the restart is answered
 with the pause, naming the run.
 The manifest declares `runs_in_flight`, `opening`, `closing`, and
@@ -2961,13 +3080,14 @@ resolve, its recorded account must match the served account, tool routes must be
 available, and stamped scopes must pass synchronization and access checks. It
 continues the same run and send IDs, records a `Resumed` record, and reconstructs
 provider request bytes from the session's records. A readable session refused by admission is
-sealed `Interrupted` with the refusal reason. An unreadable session is only logged at WARN: no
+sealed `Interrupted` with the refusal reason, except when the refusal is transient, such as a vault
+that can't serve the sign-in yet: the run then stays paused and is tried again after 2 s, with
+the wait doubling to at most 60 s, until its pause is older than the window below. An unreadable session is only logged at WARN: no
 bytes or metadata are changed, and other sessions still resume.
 
-A restart pause is continued only within one hour of the
-time it records. A restart takes seconds to minutes, so an older pause was left by a long
-outage and its caller has stopped waiting. Such a run, or one whose pause records no time,
-is not continued: when its session is next opened (at startup for every session with an
+A restart pause is continued within 14 days of the time it records, as long as a sign-in is
+waited for, so a chat goes on by itself after a night, a weekend or a holiday with the computer
+off. An older run, or one whose pause records no time, is not continued: when its session is next opened (at startup for every session with an
 unfinished run) the run is sealed `Interrupted` with `restart_resume_expired`, no provider
 request is sent for it, and the session's queue drains. The caller decides whether to send
 again. A paused run with a cancel pending still ends `Cancelled`.
@@ -3163,7 +3283,7 @@ the answer says `idle: true`:
   `login_capture` as its reason. The answer names it in `paused` as `auth_required`, `spend_limit`
   or `tool_held`. `awaits.party` stays `runner` for every held call. One call for a person keeps
   its whole batch. What arrives meanwhile starts nothing and isn't lost: late results are saved,
-  and after the abort the run takes them.
+  as their `post_tool` hooks and the cut left them, and after the abort the run takes them.
 - A run whose account limit is known to last more than 15 minutes from now is named as well, as
   `account_limit`. It keeps its timer, so it goes on at that time if the freeze still stands.
 - After `idle: true` nothing runs in the session until the freeze is lifted, in this process or a
@@ -3223,6 +3343,93 @@ are exact for a source newest, or both `unminted:` markers for an added newest. 
 line reports the count and reason. The wrapper prevents this partial rehearsal list from
 being mistaken for a real import reply, and contains no message content. `--tag-floor` requires
 `--moves-out`; seeding also validates that imported part numbers fit above that floor.
+
+### Moving a chat between harnesses without copying its closed history
+
+With the `harness_switch` setting on ([settings](settings.md#harness_switch)), broca serves the
+`harness_move` and `sealed_history` groups of the `llm-runner/v1` role (sections 9.29 and 9.31 of the role's
+contract, `CONTRACT.md` of the `cortexkit-role-llm-runner` crate).
+`role.describe` then lists both groups and their nine operations, with the members
+
+```json
+{"harness_move": {"format": "harness-move/v1", "exports": ["broca"], "imports": ["broca"]},
+ "sealed_history": {"store": "broca", "reads": ["broca", "thalamus-harness"],
+                    "formats": {"broca": ["record-fields/v1", …], "thalamus-harness": […]}}}
+```
+
+`formats` lists the names of all storage formats this build reads in a part, for each store in `reads`.
+
+With the setting off, the answer has none of this and the operations are unknown methods, except
+where one ends a move that began while the setting was on (below). The manifest never names them,
+because it is sent before broca has its settings.
+
+The module that owns a chat moves it. It freezes the chat's session, exports the messages in use
+for the runner that takes them, and has that runner import them. The closed messages stay where
+they were written, as *sealed parts* that the new session names. After the new session has started,
+the old one is left, for good.
+
+| Operation | On the route of | Answers | Refusals of its own |
+| --- | --- | --- | --- |
+| `harness_move.freeze {move_id, request_key, sealed?}` | the old session | `{idle, queued, paused?, through?, sealed?}`; ask again until `idle` | `harness_move_conflict`, `harness_move_key_reused`, `sealed_history_required`, `sealed_history_unavailable {reason}`, `session_left` |
+| `harness_move.export {move_id, through_mid, reader, request_key, sealed?}` | the old session | `{package_id, format, bytes, sha256, entries, media}` | `harness_move_not_frozen`, `harness_move_source_advanced {newest_mid}`, `harness_move_unsupported {harness}`, `harness_move_key_reused`, `sealed_history_required`, `sealed_history_unavailable {reason}`, `session_left` |
+| `harness_move.package_page {package_id, offset, limit}` | any session | `{package_id, offset, data_base64, sha256, next_offset}` | `harness_move_package_gone` |
+| `harness_move.media_page {package_id, media_ref, offset, limit}` | any session | the same, with `media_ref` | `harness_move_package_gone` |
+| `harness_move.import {package, move_id, to, model, session_name?, request_key, sealed?}` | the new session | `{session_id_new, session_ref_new, list?}` | `harness_move_package_invalid {reason, line?}`, `harness_move_source_unavailable`, `harness_move_package_gone`, `harness_move_numbering_differs {source_entry}`, `harness_move_unsupported {harness}`, `harness_move_key_reused`, `message_id_repeated {mid}`, `sealed_part_unreadable {through, reason}`, `session_exists`, `session_left` |
+| `harness_move.abort {move_id, request_key}` | the old or the new session | `{}` | `harness_move_started`, `harness_move_conflict`, `harness_move_key_reused`, `session_left` |
+| `harness_move.release_package {package_id}` | any session | `{}` | |
+| `sealed_history.leave {move_id, request_key}` | the old session | `{}` | `session_not_frozen` |
+| `sealed_history.release_part {part, request_key}` | any session | `{released}` | `sealed_part_in_use` |
+
+Each of them also answers `invalid_params {field}` for a request it can't read, and `transient`
+when the same request may succeed later.
+
+**Who may ask.** Only the module that owns the session, on a route of its own and not on one of a
+flow or a run. A page is also read by the module that the export named as `reader`. Everyone else
+is refused `harness_move_not_permitted`, before anything about the chat is said: not whether it is
+frozen, was left, or came from elsewhere. broca checks this itself for each operation, from the
+principal and the scope that the daemon stamped on the route.
+
+**What the operations rely on.**
+
+- While the setting is on, `session.head` carries `sealed_formats`: the names of the storage formats that another
+  runner has to know to go on with the chat, for broca's own store and for each store of the chat's
+  earlier parts, including those that the move itself adds. It is absent while the head of one
+  earlier part can't be read. A freeze with `sealed` answers the same as `sealed.formats`, and is
+  refused `transient` while they can't be told. A run that still goes on can add a name in between.
+- While a chat is frozen, `session.send` is refused `session_moving` and reads are answered. What
+  the chat had accepted before runs to its end.
+- An export stores only a receipt. Each page is cut from a package made again from the frozen
+  session, so the same bytes come after a restart. A package can be read for 24 hours, and until
+  the freeze is lifted, a later freeze seals more messages, the session is left or the package is
+  released.
+- A freeze with `sealed` seals the messages before the cut of the applied view. The same move may
+  ask again under a new `request_key`, for example after the chat was summarized: broca then
+  applies the newer view and answers the later end of the sealed messages. The first key keeps its
+  answer.
+- A chat that never closed a message answers an empty list of parts. Its package holds every
+  message, and it needs no part afterwards. When a view cuts but nothing before its cut can be
+  sealed, `idle` comes without `sealed`, and the export is refused `sealed_history_unavailable
+  {reason: "cut_not_sealed"}`.
+- An import reads the package of another runner on a route to that runner's `llm-runner/v1` role,
+  and a package of broca itself directly. It publishes the new session whole or not at all.
+- A message that reached the chat before it moved isn't run again. A `session.send` with the
+  `client_message_id` and the sender of a message that came along, or of one of the newest 4,096
+  sealed messages of broca's last session of the chat, is answered as delivered with that
+  message's id. For sealed messages this holds for seven days before and after the import. The
+  same ids with another text are refused `send_id_reuse {field: "client_message_id"}`.
+- `harness_move.abort` in the old session lifts the freeze. In the new session it deletes what the
+  same move brought there, as long as no message was sent to it; after that it is refused
+  `harness_move_started`. For any other move it changes nothing and answers `{}`.
+- Every request can be repeated after a lost answer or a restart, and gets the answer it would have
+  had.
+
+**With the setting off,** broca still answers what ends a move: `harness_move.abort` for a session
+that a move has ever frozen or that a move has brought to broca, `sealed_history.leave` for a
+session that a move has ever frozen, and `sealed_history.release_part` for a part whose session was
+left. These aren't declared then, and a caller who may not use them gets `unknown_method`, like
+everyone for every other chat. A package that is being read when the setting is turned off can't be
+read further, so its move has to be aborted. Reads across a chat's parts, the refusals of a frozen
+or left session, and the keeping of parts don't depend on the setting.
 
 ### Restoring the new storage from a backup
 
@@ -3342,6 +3549,13 @@ finishing, is refused `transient`: it can be deleted once its actor closes idle.
 is refused `operator_required` before anything reads the session; a session today's storage
 keeps is refused `not_served_on_old_storage`. `broca-session delete` calls it.
 
+### Credential audit
+
+`vault.audit` (operator only, and not one of the runner role's operations) lists the credentials
+the vault gives broca, with their account ids and states, and names each one broca's settings
+need that the vault didn't list. Any other caller gets `operator_required`, and nothing is asked
+of the vault.
+
 ### Part number map
 
 `session.tag_map` (operator only: only a direct operator connection may call it, and it is
@@ -3415,7 +3629,8 @@ the tool and expected pin against what it sent and copies the refusal's expected
 values verbatim, whether bare schema digests or full pins. The refusal code is the signal, even
 if the digests are equal. Routed-target refusals, missing or malformed schema evidence,
 `tool_semantics_changed` refusals, and successful calls do not emit this event. The call's error
-result still reaches the model, subject to the usual post-tool hooks. The runner neither retries
+result still reaches the model, subject to the usual post-tool hooks and then the cut to the model's
+limits (see [Step-transform routes](step-transform-routes.md#tool-results)). The runner neither retries
 the call nor fetches a catalog in response to the refusal.
 
 Broca sends a top-level `step: {message_id, index, earlier, done}` on a model
@@ -3494,10 +3709,19 @@ With that declaration, the request renderer does not use broca's age-out budget.
 checks per-item eligibility and the stated request-wide limits. Known count and side breaks can
 join an earlier ride; the request-byte check uses the complete encoded body after rendering.
 A `media_over_limit` ride names the broken limits in `media_over`. The answer applies to the
-same step. If the answer is `nothing` or fitting is still needed, broca replaces the oldest
-unprotected items with its stable `reason=request_cap` note. Unanswered user media are never
-replaced. A new attachment over its own per-item limit fails `media_too_large`; an item that
-cannot be sent at all does not cause a ride. If the remaining request is still oversized and
+same step. If the answer is `nothing` or fitting is still needed, broca replaces items with its
+stable `reason=request_cap` note. It chooses anew for each request from the whole chat, in an order
+that keeps the choice the same from step to step, so the cached prompt survives:
+
+1. Some providers take large images only up to a number of images in a request, for example none
+   over 3,000 pixels once there are more than 20. When that is the only broken limit, the images over
+   the side length go, all at once, if they are at most a quarter of the number and all answered.
+2. Otherwise the oldest go, as many as the request is over the limit, rounded up to a multiple of a
+   quarter of the limit. At a limit of 100 images, the 101st makes the oldest 25 go, and the next
+   change comes with the 126th. Bytes go in the same steps.
+
+Unanswered user media are never replaced. A new attachment over its own per-item limit fails
+`media_too_large`; an item that cannot be sent at all does not cause a ride. If the remaining request is still oversized and
 no more media can be marked, the model provider decides whether it fits.
 
 A positively identified upstream media refusal on the negotiated path gives compaction a chance

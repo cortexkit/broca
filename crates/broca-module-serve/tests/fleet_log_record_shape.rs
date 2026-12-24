@@ -11,24 +11,17 @@
 //! own sites declare: the `target:` on the site is the only thing that decides the component,
 //! and a site that lost it, or named the wrong one, would still pass a synthetic check.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-/// The site under test: while broca starts, a `broca.jsonc` that still sets a removed key
-/// logs a warning whose logger is `broca.config` (the module, then the component that wrote it).
-const OBSOLETE_KEY_CONFIG: &str = r#"{"wal_archive_idle_retention_days": 7}"#;
-
+/// The site under test: `settings::review` logs `"settings view refused"` with `target: "config"`
+/// when a view fails one of broca's settings readers. Its logger is `broca.config` (the module,
+/// then the component that wrote it).
 fn rig_dir() -> PathBuf {
     let dir = broca_test_support::scratch_root()
         .join(format!("broca-fleet-log-shape-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create the rig directory");
     dir
-}
-
-fn write_config(dir: &Path) -> PathBuf {
-    let path = dir.join("broca.jsonc");
-    std::fs::write(&path, OBSOLETE_KEY_CONFIG).expect("write the config");
-    path
 }
 
 #[test]
@@ -43,17 +36,18 @@ fn a_production_warning_carries_the_module_id_and_the_component_it_declared() {
     config.spec = Some("info".to_string());
     let handle = cortexkit_log::init(config).expect("no other subscriber in this test process");
 
-    let path = write_config(&dir);
-    // The only test in this binary, so no other thread reads the variable.
-    std::env::set_var("BROCA_CONFIG_PATH", &path);
-    let settings = broca_module_serve::settings::Settings::read_file().expect("read the config");
-    settings.log_conversion();
+    // A string `base_url` passes the schema while the provider reader refuses its scheme, so
+    // `review` reaches the reader's `target: "config"` warning.
+    let view = serde_json::json!({"providers": {"typesafe": {"base_url": "ftp://invalid"}}});
+    let refused =
+        broca_module_serve::settings::review::review(broca_module_serve::settings::schema(), &view);
+    assert!(refused.is_err(), "the view must fail review to warn");
 
     let rendered = std::fs::read_to_string(handle.path()).expect("read the log segment");
     let line = rendered
         .lines()
-        .find(|line| line.contains("in an older shape"))
-        .unwrap_or_else(|| panic!("the conversion warning never reached the segment:\n{rendered}"));
+        .find(|line| line.contains("settings view refused"))
+        .unwrap_or_else(|| panic!("the config warning never reached the segment:\n{rendered}"));
 
     let record = cortexkit_log::parse_line(line).unwrap_or_else(|error| {
         panic!("the record is not a readable fleet log line: {error}: {line}")
@@ -76,12 +70,9 @@ fn a_production_warning_carries_the_module_id_and_the_component_it_declared() {
          root level: {line}"
     );
     assert!(
-        record
-            .body
-            .starts_with("broca.jsonc in an older shape note=")
-            && record
-                .body
-                .contains("removed wal_archive_idle_retention_days"),
+        record.body.starts_with("settings view refused")
+            && !record.body.starts_with("broca:")
+            && record.body.contains("providers"),
         "the message begins with its own words: the attribution now lives in the logger name, \
          and a surviving `broca:` prefix would repeat it: {line}"
     );

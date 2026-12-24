@@ -23,7 +23,7 @@ use super::leaving::{may_move, MAX_MOVE_ID, MAX_REQUEST_KEY};
 use super::{LineageKey, LineageRegistry, OpenError, RegistryHandle};
 use crate::chat_border::Served;
 use crate::move_package::{
-    self, BuildError, Held, Order, Package, PackageMedium, Packages, PAGE_MAX,
+    self, BuildError, Held, MadeFrom, Order, Package, PackageMedium, Packages, PAGE_MAX,
 };
 use crate::serve::ServeError;
 use crate::store_export::ExportError;
@@ -48,6 +48,8 @@ pub enum PackageError {
     },
     /// The chat can't be handed over, whoever asks and whenever.
     Unsupported(String),
+    /// The session runs under another harness name than the one this runner exports.
+    OtherHarness(String),
     /// The caller is neither the session's owner nor the module the package is for.
     NotPermitted,
     /// The request's key made an export with other parameters.
@@ -74,7 +76,7 @@ impl PackageError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidParams { .. } => errors::INVALID_PARAMS,
-            Self::Unsupported(_) => errors::HARNESS_MOVE_UNSUPPORTED,
+            Self::Unsupported(_) | Self::OtherHarness(_) => errors::HARNESS_MOVE_UNSUPPORTED,
             Self::NotPermitted => errors::HARNESS_MOVE_NOT_PERMITTED,
             Self::KeyReused => errors::HARNESS_MOVE_KEY_REUSED,
             Self::NotFrozen(_) => errors::HARNESS_MOVE_NOT_FROZEN,
@@ -92,6 +94,7 @@ impl PackageError {
             Self::InvalidParams { message, .. }
             | Self::Unsupported(message)
             | Self::Transient(message) => message.clone(),
+            Self::OtherHarness(_) => "this runner exports no chats of the session's harness".into(),
             Self::NotPermitted => {
                 "only the session's owner and the package's reader may do this".into()
             }
@@ -117,6 +120,7 @@ impl PackageError {
         Some(match self {
             Self::InvalidParams { field, .. } => serde_json::json!({ "field": field }),
             Self::Unsupported(_) => serde_json::json!({ "harness": move_package::HARNESS }),
+            Self::OtherHarness(harness) => serde_json::json!({ "harness": harness }),
             Self::SourceAdvanced { newest_mid } => serde_json::json!({ "newest_mid": newest_mid }),
             Self::HistoryUnavailable(reason) => serde_json::json!({ "reason": reason }),
             _ => return None,
@@ -181,10 +185,16 @@ impl LineageRegistry {
             return Err(not_frozen);
         };
         let addr = SessionAddr(broca_core::session_addr(key));
-        runtime.refuse_left(&addr)?;
+        // Before anything else, so that nobody else learns even that the chat went on elsewhere.
         let ownership = self.owner_ownership(key).await?;
         if !may_move(&ownership, principal, scope) {
             return Err(PackageError::NotPermitted);
+        }
+        runtime.refuse_left(&addr)?;
+        // The header names the harness by the one word that this runner exports, and the chat's
+        // compaction provider finds what it knows of the chat by the session's own.
+        if key.harness != move_package::HARNESS {
+            return Err(PackageError::OtherHarness(key.harness.clone()));
         }
         let view = self.package_view(&runtime, key).await?;
         let view = view.ok_or_else(|| not_frozen.clone())?;
@@ -198,7 +208,7 @@ impl LineageRegistry {
             return Err(PackageError::NotFrozen(reason));
         }
         let sealed = sealed_for(&view, request.sealed).await?;
-        let newest_mid = newest_mid(&view, &sealed).await?;
+        let newest_mid = newest_mid(&view, sealed.as_deref().unwrap_or_default()).await?;
         if newest_mid != request.through_mid {
             return Err(PackageError::SourceAdvanced { newest_mid });
         }
@@ -225,13 +235,14 @@ impl LineageRegistry {
             request_key: request.request_key.clone(),
             reader: request.reader.clone(),
             through_mid: request.through_mid.clone(),
-            after: border(&order.sealed),
+            after: border(order.sealed.as_deref().unwrap_or_default()),
             bytes: package.length(),
             sha256: package.sha256.clone(),
             entries: package.count,
             media: package.media.len() as u64,
             media_bytes: package.media_bytes,
             created_at_ms: order.created_at_ms,
+            sealed: request.sealed.then_some(true),
         };
         // Kept before it is recorded, so that packages in memory are counted at all times.
         packages.keep(
@@ -240,6 +251,7 @@ impl LineageRegistry {
                 package_id: order.package_id.clone(),
                 receipt: receipt.clone(),
                 package,
+                made_from: MadeFrom::of(&*view),
                 seen_at: None,
             },
         );
@@ -412,6 +424,11 @@ impl LineageRegistry {
         let packages = &self.inner.packages;
         if runtime.left_mark(&addr)?.is_some() {
             packages.forget(&addr.0, None);
+            // Its packages are gone, which only their readers and the session's owner hear.
+            let view = runtime.current_view(key).await?;
+            if let Some(export) = view.as_ref().and_then(|view| exported(view, package_id)) {
+                self.admit(key, principal, scope, &export.receipt).await?;
+            }
             return Err(PackageError::Gone);
         }
         let position = stored_position(&runtime, key, &addr).await?;
@@ -434,17 +451,22 @@ impl LineageRegistry {
             return Err(PackageError::Gone);
         }
         self.check_age(&addr, package_id, receipt)?;
-        if let Some(held) = packages.get(&addr.0, package_id) {
+        // Under one freeze a later view can still be applied and more messages sealed. A package
+        // from before isn't the session's any more, though it is in memory.
+        let made_from = MadeFrom::of(&*view);
+        let current = |held: &Held| held.made_from == made_from;
+        if let Some(held) = packages.get(&addr.0, package_id).filter(current) {
             packages.seen(&addr.0, package_id, view.position());
             return Ok(held);
         }
 
         let _making = packages.making.lock().await;
         // Whoever held it before may have made this very package.
-        if let Some(held) = packages.get(&addr.0, package_id) {
+        if let Some(held) = packages.get(&addr.0, package_id).filter(current) {
             return Ok(held);
         }
-        let sealed = match sealed_for(&view, receipt.after > 0).await {
+        packages.forget(&addr.0, Some(package_id));
+        let sealed = match sealed_for(&view, receipt.leaves_sealed()).await {
             Ok(sealed) => sealed,
             Err(PackageError::Transient(message)) => return Err(PackageError::Transient(message)),
             Err(_) => return Err(PackageError::Gone),
@@ -458,7 +480,8 @@ impl LineageRegistry {
         let made = make(packages, &runtime, key, &view, &order).await;
         let package = match made {
             Ok(package) if package.sha256 == receipt.sha256 => package,
-            // Another build exported it, whose lines this one doesn't write.
+            // The freeze sealed more since, or another build exported it, whose lines this one
+            // doesn't write.
             Ok(_) => {
                 tracing::warn!(session = %addr.0, "an exported package isn't the same any more");
                 return Err(PackageError::Gone);
@@ -474,6 +497,7 @@ impl LineageRegistry {
             package_id: package_id.to_owned(),
             receipt: receipt.clone(),
             package,
+            made_from,
             seen_at: Some(view.position()),
         };
         packages.keep(&addr.0, held.clone());
@@ -539,7 +563,7 @@ fn repeated(export: &HarnessExport, request: &ExportRequest) -> Result<ExportAns
     let receipt = &export.receipt;
     let same = receipt.through_mid == request.through_mid
         && receipt.reader == request.reader
-        && (receipt.after > 0) == request.sealed;
+        && receipt.leaves_sealed() == request.sealed;
     if !same {
         return Err(PackageError::KeyReused);
     }
@@ -563,11 +587,12 @@ fn exported<'a>(view: &'a View, package_id: &str) -> Option<&'a HarnessExport> {
     freeze.export(package_id)
 }
 
-/// The sealed parts that an export of `view` leaves behind, or none when it takes the whole chat.
-async fn sealed_for(view: &View, sealed: bool) -> Result<Vec<SealedPart>, PackageError> {
+/// The sealed parts that an export of `view` leaves behind, if it is asked to leave any. An empty
+/// list says that nothing of the chat is sealed yet.
+async fn sealed_for(view: &View, sealed: bool) -> Result<Option<Vec<SealedPart>>, PackageError> {
     if !sealed {
         return match view.earlier().is_empty() {
-            true => Ok(Vec::new()),
+            true => Ok(None),
             false => Err(PackageError::HistoryRequired),
         };
     }
@@ -583,10 +608,10 @@ async fn sealed_for(view: &View, sealed: bool) -> Result<Vec<SealedPart>, Packag
             PackageError::HistoryUnavailable("enrollment_not_sealed")
         }
     })?;
-    if parts.is_empty() {
-        return Err(PackageError::HistoryUnavailable("nothing_sealed"));
+    if parts.is_empty() && move_package::view_cuts(view).await.map_err(cant_build)? {
+        return Err(PackageError::HistoryUnavailable("cut_not_sealed"));
     }
-    Ok(parts)
+    Ok(Some(parts))
 }
 
 /// The number of the last message that stays behind, or 0.

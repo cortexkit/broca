@@ -80,6 +80,7 @@ fn multi_message_batch() -> Vec<Record> {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             },
             finished_at_ms: Some(12),

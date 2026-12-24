@@ -1,7 +1,7 @@
 //! `EntryFacts::imported_display`: what a harness records about a message and no other stored
 //! field holds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use broca_protocol::content::{ContentBlock, Message};
 use broca_protocol::json::Json;
@@ -117,6 +117,13 @@ impl Marks {
     pub fn omits(&self, block: usize) -> bool {
         let omitted = self.get(Member::Omitted).and_then(Value::as_array);
         omitted.is_some_and(|all| all.contains(&json!(block)))
+    }
+
+    /// The parts that were never in the message, by their ids.
+    pub fn left_out(&self) -> BTreeSet<String> {
+        let blocks = self.get(Member::LeftOut).and_then(Value::as_array);
+        let blocks = blocks.into_iter().flatten();
+        blocks.map(ToString::to_string).collect()
     }
 
     pub fn file_name(&self, block: usize) -> Option<&str> {

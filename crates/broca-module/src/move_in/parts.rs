@@ -10,6 +10,7 @@ use cortexkit_role_llm_runner::sealed::{self, SealedThrough};
 use serde_json::json;
 
 use super::{id_repeated, invalid_package, MoveInError};
+use crate::chat_parts::{self, PartRows, Rows};
 use crate::store_import::ImportRefusal;
 use crate::store_open::StoreRuntime;
 
@@ -63,12 +64,40 @@ open_part!(LocalBackend);
 #[cfg(test)]
 open_part!(&'static broca_session_store::backend::MemoryBackend);
 
+/// A part that another module wrote. Its messages are closed rows, and only their own reader knows
+/// which blocks `session.entries` serves and with which numbers.
+struct ClosedPart(PartRows);
+
+#[async_trait]
+impl OpenPart for ClosedPart {
+    async fn holds(&self, mid: &str) -> Result<bool, PartError> {
+        let found = self.0.by_mid(mid).await;
+        Ok(found.map_err(|_| self.0.error())?.is_some())
+    }
+
+    async fn newest(&self) -> Result<Cursor, PartError> {
+        let Self(rows) = self;
+        let read = async {
+            let newest = rows.served().newest;
+            let forward = PageDirection::Forward;
+            let stored = rows.compaction_entries(newest, forward, 1).await?;
+            crate::store_entries::projected(rows, &stored).await
+        };
+        let entry = read.await.map_err(|_| rows.error())?.pop();
+        let entry = entry.ok_or(PartError::Damaged)?;
+        Ok(Cursor::new(entry.ordinal, &entry.mid, &entry.digest))
+    }
+}
+
 #[async_trait]
 impl PartStores for StoreRuntime {
     async fn open(&self, part: &EarlierPart) -> Result<Box<dyn OpenPart>, PartError> {
         // Read from its files, not taken as another read left it open: the import looks whether the
         // part is there now.
-        let open = Box::pin(crate::chat_parts::open(self, part)).await?;
+        let open = Box::pin(chat_parts::open(self, part)).await?;
+        if chat_parts::is_closed(part) {
+            return Ok(Box::new(ClosedPart(chat_parts::rows_of(open.into(), part))));
+        }
         Ok(Box::new(open.part))
     }
 
@@ -106,8 +135,9 @@ const WHOLE: SessionStart = SessionStart {
 };
 
 impl Earlier {
-    /// Checks the list `parts` by the rules both runners have and by the store's own, and opens
-    /// every part. An empty list is a chat that brings all its messages along.
+    /// Checks the list `parts` by the store's rules and opens every part. The rules that both
+    /// runners have were checked with the package's header, which has the same list. An empty list
+    /// is a chat that brings all its messages along.
     pub async fn open(
         stores: &dyn PartStores,
         parts: &[sealed::SealedPart],
@@ -122,7 +152,6 @@ impl Earlier {
             });
         };
         let invalid = || invalid_package("invalid_sealed_parts");
-        sealed::check_parts(parts).map_err(|_| invalid())?;
         let first_ordinal = last.through.ordinal.checked_add(1).ok_or_else(invalid)?;
         let beginning = SessionBeginning {
             start: SessionStart {

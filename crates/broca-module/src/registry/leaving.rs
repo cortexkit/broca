@@ -7,7 +7,7 @@
 //! of its part.
 
 use broca_core::SessionOwnershipV1;
-use broca_protocol::{BindPrincipal, SendScope};
+use broca_protocol::{BindPrincipal, SendScope, SessionScope};
 use broca_records::move_fence::left::{self, Left, LeftSession};
 use broca_session_store::backend::SessionAddr;
 use broca_session_store::codec::hex;
@@ -132,8 +132,20 @@ pub(crate) fn may_move(
     principal: Option<&BindPrincipal>,
     scope: &SendScope,
 ) -> bool {
-    let sender_route = matches!(scope, SendScope::Stamped(bind)
-        if bind.scope.flow_id.is_some() || bind.scope.run_id.is_some());
+    let scope = match scope {
+        SendScope::Stamped(bind) => Some(&bind.scope),
+        _ => None,
+    };
+    may_move_in(ownership, principal, scope)
+}
+
+/// [`may_move`] for a caller whose route has the session scope `scope`, if any.
+pub(crate) fn may_move_in(
+    ownership: &SessionOwnershipV1,
+    principal: Option<&BindPrincipal>,
+    scope: Option<&SessionScope>,
+) -> bool {
+    let sender_route = scope.is_some_and(|scope| scope.flow_id.is_some() || scope.run_id.is_some());
     owns(ownership, principal) && !sender_route
 }
 
@@ -410,7 +422,8 @@ impl LineageRegistry {
         if *expect == crate::store_head::revision(&view) {
             return Ok(None);
         }
-        let head = runtime.head_of(key, &view).await?;
+        let mut head = runtime.head_of(key, &view).await?;
+        head.read_cut(runtime, &broca_core::session_addr(key)).await;
         Ok(Some(Box::new(
             self.handle()
                 .finish_head(runtime, key, head, principal, scope)

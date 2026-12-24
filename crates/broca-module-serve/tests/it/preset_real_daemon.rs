@@ -266,7 +266,14 @@ pub(super) async fn dispatch(
     let result = plane.dispatch(&ctx, call).await;
     plane.batch_finished(&ctx).await.unwrap();
     match result {
-        DispatchResult::Completed(result) => result,
+        DispatchResult::Completed(result) => {
+            let call = broca_core::PostToolCall {
+                step_id: 1,
+                tool: &call.tool_name,
+                call_key: "",
+            };
+            result.settle(None, call).await.result
+        }
         other => panic!("call not completed: {other:?}"),
     }
 }

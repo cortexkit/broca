@@ -30,6 +30,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/train/') }}
 
 env:
+  # Named, because a new Rust brings new lints: with "stable" an unchanged commit can fail.
+  RUST_VERSION: '1.100.1'
   CARGO_TERM_COLOR: always
   # Workflow-wide, not per step: any step that runs a script importing a shared module under
   # scripts/lib/ leaves a __pycache__ there, and the clean-worktree check at the end rightly
@@ -68,8 +70,9 @@ jobs:
         with:
           persist-credentials: false
           path: broca
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, given the version
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
@@ -96,7 +99,9 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, given the version
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           shared-key: store-contention
@@ -116,7 +121,9 @@ jobs:
           persist-credentials: false
       - name: Train preconditions
         run: python3 scripts/check-train-preconditions.py
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, given the version
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
       # The pre-push coverage audit tests itself against a real `cargo nextest list` inventory.
       - uses: taiki-e/install-action@2eb6de229bc778f7df20e106e4b34e9a364c73e6 # nextest
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -154,7 +161,9 @@ jobs:
         with:
           persist-credentials: false
           path: broca
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, given the version
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
       - uses: taiki-e/install-action@2eb6de229bc778f7df20e106e4b34e9a364c73e6 # nextest
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         id: cargo-cache
@@ -221,7 +230,9 @@ jobs:
         with:
           persist-credentials: false
           path: broca
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, given the version
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
       - uses: taiki-e/install-action@2eb6de229bc778f7df20e106e4b34e9a364c73e6 # nextest
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -278,7 +289,9 @@ jobs:
         with:
           persist-credentials: false
           path: broca
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, given the version
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: broca -> target
@@ -332,8 +345,9 @@ jobs:
         with:
           persist-credentials: false
           path: broca
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, given the version
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           components: clippy
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -419,8 +433,9 @@ jobs:
 
 
 
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, given the version
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           components: clippy, rustfmt
 
 
@@ -459,7 +474,8 @@ jobs:
         shell: bash
 
       - name: Lib/bin tests and doctests (live and test-clock)
-        timeout-minutes: 45
+        # GitHub's Windows machines differ: the same tests took between 28 and 47 minutes.
+        timeout-minutes: 70
         env:
           BROCA_REQUIRE_SUBC: "1"
           BROCA_REQUIRE_AIMOCK: "1"

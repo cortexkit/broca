@@ -628,6 +628,7 @@ mod tests {
                     },
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: false,
                 },
             )],

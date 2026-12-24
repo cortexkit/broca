@@ -211,6 +211,13 @@ impl Opened {
         opened
     }
 
+    /// The part `named`, if it is open. It isn't kept open any longer for that.
+    pub(super) fn open_already(&self, named: &EarlierPart) -> Option<Arc<OpenPart>> {
+        let inner = locked(&self.0);
+        let kept = inner.kept.iter().find(|kept| kept.named == *named)?;
+        kept.cell.get().cloned()
+    }
+
     /// Starts the task that closes unused parts, unless it runs already.
     fn close_later(self: &Arc<Self>, inner: &mut Inner) {
         if inner.closing || inner.kept.is_empty() {
@@ -225,6 +232,12 @@ impl Opened {
     #[cfg(all(test, feature = "test-clock"))]
     pub(crate) fn opens(&self) -> usize {
         locked(&self.0).opens
+    }
+
+    /// Closes every part that no question holds.
+    #[cfg(all(test, feature = "test-clock"))]
+    pub(crate) fn forget(&self) {
+        locked(&self.0).kept.clear();
     }
 
     #[cfg(all(test, feature = "test-clock"))]

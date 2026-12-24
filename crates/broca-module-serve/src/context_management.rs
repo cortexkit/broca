@@ -23,8 +23,8 @@
 //!
 //! ```jsonc
 //! {"context_management": {
-//!     "default": "none",
-//!     "projects": {"/workspace/scratch": "none"}
+//!     "default": {"kind": "none"},
+//!     "projects": {"/workspace/scratch": {"kind": "none"}}
 //! }}
 //! ```
 
@@ -46,9 +46,9 @@ pub struct ContextManagementConfig {
 #[serde(deny_unknown_fields)]
 struct Section {
     #[serde(default)]
-    default: Option<Configured>,
+    default: Option<serde_json::Value>,
     #[serde(default)]
-    projects: BTreeMap<String, Configured>,
+    projects: BTreeMap<String, serde_json::Value>,
 }
 
 /// A context management value as broca's settings write it.
@@ -146,19 +146,33 @@ impl ContextManagementConfig {
         };
         let section: Section = serde_json::from_value(section.clone()).map_err(|error| {
             format!(
-                "parse broca config {}: context_management {section}: {error}",
+                "parse broca config {}: context_management: {error}",
                 settings.source()
             )
         })?;
-        Self::new(
-            section.default.map(Into::into),
-            section
-                .projects
-                .into_iter()
-                .map(|(root, value)| (root, value.into()))
-                .collect(),
-        )
-        .map_err(|error| format!("parse broca config {}: {error}", settings.source()))
+        // Read each value in its tagged shape as written, naming its key and `kind` when an
+        // older untagged value (a bare string or `{"transform": ...}`) no longer parses.
+        let configured = |value: serde_json::Value, key: &str| {
+            serde_json::from_value::<Configured>(value).map_err(|error| {
+                format!(
+                    "parse broca config {}: {key}: {error}; expected a tagged object with \
+                     \"kind\" (for example {{\"kind\":\"none\"}})",
+                    settings.source()
+                )
+            })
+        };
+        let global = section
+            .default
+            .map(|value| configured(value, "context_management.default"))
+            .transpose()?
+            .map(Into::into);
+        let mut projects: BTreeMap<String, ContextManagement> = BTreeMap::new();
+        for (root, value) in section.projects {
+            let key = format!("context_management.projects[{root:?}]");
+            projects.insert(root, configured(value, &key)?.into());
+        }
+        Self::new(global, projects)
+            .map_err(|error| format!("parse broca config {}: {error}", settings.source()))
     }
 
     /// A missing file means no configured defaults; an unreadable or malformed one refuses boot.
@@ -301,8 +315,8 @@ mod tests {
         // Other loaders own other root keys.
         "providers": {},
         "context_management": {
-            "default": "none",
-            "projects": {"/work/scratch/": "none",},
+            "default": {"kind": "none"},
+            "projects": {"/work/scratch/": {"kind": "none"}},
         },
     }"#;
 
@@ -521,24 +535,51 @@ mod tests {
 
     #[test]
     fn malformed_config_refuses_boot_by_name() {
+        // Current tagged values broca cannot serve refuse by key and reason.
         for (text, needle) in [
             (
-                r#"{"context_management":{"default":"compaction"}}"#,
+                r#"{"context_management":{"default":{"kind":"compaction"}}}"#,
                 "context_management.default: \"compaction\" is not available yet",
             ),
             (
-                r#"{"context_management":{"default":{"transform":"magic-context"}}}"#,
+                r#"{"context_management":{"default":{"kind":"transform","provider":"magic-context"}}}"#,
                 "context_management.default: {\"transform\": \"magic-context\"} names a \
                  whole-array prompt transform, which broca no longer runs",
             ),
             (
-                r#"{"context_management":{"projects":{"/p":{"transform":" "}}}}"#,
+                r#"{"context_management":{"projects":{"/p":{"kind":"transform","provider":" "}}}}"#,
                 "context_management.projects[\"/p\"]: {\"transform\": \" \"}",
+            ),
+        ] {
+            let error = ContextManagementConfig::parse(text).unwrap_err();
+            assert!(error.contains(needle), "{text}: {error}");
+        }
+        // Older untagged values are not converted: they refuse naming the key and `kind`.
+        for (text, key) in [
+            (
+                r#"{"context_management":{"default":"compaction"}}"#,
+                "context_management.default",
+            ),
+            (
+                r#"{"context_management":{"default":{"transform":"magic-context"}}}"#,
+                "context_management.default",
             ),
             (
                 r#"{"context_management":{"default":"summarize"}}"#,
-                "context_management",
+                "context_management.default",
             ),
+            (
+                r#"{"context_management":{"projects":{"/p":"none"}}}"#,
+                "context_management.projects",
+            ),
+        ] {
+            let error = ContextManagementConfig::parse(text).unwrap_err();
+            assert!(
+                error.contains(key) && error.contains("kind"),
+                "{text}: {error}"
+            );
+        }
+        for (text, needle) in [
             (r#"{"context_management":{"defualt":"none"}}"#, "defualt"),
             (r#"{"context_management":null}"#, "context_management"),
         ] {

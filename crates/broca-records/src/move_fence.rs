@@ -111,20 +111,21 @@ fn sync_file(file: &fs::File) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Establish a directory and repeat every publication barrier up to the supplied
-/// state root. Existing directories may be remnants of an interrupted creation;
-/// their existence does not prove that their parent entries were synced.
-/// The state root must already exist. No directory above it is created or synced.
-/// Directory barriers are implemented on Unix and Windows NTFS; see `sync_dir`.
-pub fn durable_dir(state_root: &Path, path: &Path) -> io::Result<()> {
-    let root = fs::canonicalize(state_root).map_err(|error| {
-        io::Error::new(
+/// The state root and the directory `path` in it, which may not exist yet, each named by `name`.
+fn resolve_directory(
+    name: broca_owner_only::NamePath<'_>,
+    state_root: &Path,
+    path: &Path,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let root = name(state_root).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => io::Error::new(
             error.kind(),
             format!(
                 "move state root {} must already exist: {error}",
                 state_root.display()
             ),
-        )
+        ),
+        _ => error,
     })?;
     if !fs::is_dir(&root) {
         return Err(invalid(format!(
@@ -135,7 +136,7 @@ pub fn durable_dir(state_root: &Path, path: &Path) -> io::Result<()> {
     let mut target = std::path::absolute(path)?;
     let mut missing = Vec::new();
     loop {
-        match fs::canonicalize(&target) {
+        match name(&target) {
             Ok(existing) => {
                 target = existing;
                 break;
@@ -165,6 +166,18 @@ pub fn durable_dir(state_root: &Path, path: &Path) -> io::Result<()> {
             target.push(name);
         }
     }
+    Ok((root, target))
+}
+
+/// Establish a directory and repeat every publication barrier up to the supplied
+/// state root. Existing directories may be remnants of an interrupted creation;
+/// their existence does not prove that their parent entries were synced.
+/// The state root must already exist. No directory above it is created or synced.
+/// Directory barriers are implemented on Unix and Windows NTFS; see `sync_dir`.
+pub fn durable_dir(state_root: &Path, path: &Path) -> io::Result<()> {
+    let (root, target) = broca_owner_only::by_real_path(&|path| fs::canonicalize(path), |name| {
+        resolve_directory(name, state_root, path)
+    })?;
     let relative = target.strip_prefix(&root).map_err(|_| {
         invalid(format!(
             "move directory {} is outside state root {}",

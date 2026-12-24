@@ -510,6 +510,23 @@ async fn a_non_chat_catalog_model_is_refused_at_admission() {
         }))
         .unwrap(),
     );
+    // Two models for live calls. The catalog names a format for the first, which it doesn't speak.
+    for (model, family) in [
+        ("openai/gpt-live-1.2", Some("openai.responses")),
+        ("openai/gpt-live-2", None),
+    ] {
+        let mut row = serde_json::json!({
+            "existence": "present",
+            "model.type": "realtime",
+            "wire.api": {"value": "https://api.openai.com/v1", "from": "curated"},
+        });
+        if let Some(family) = family {
+            row["wire.family"] = serde_json::json!(family);
+        }
+        response
+            .models
+            .insert(model.into(), serde_json::from_value(row).unwrap());
+    }
     let cache = Arc::new(broca_catalog::CatalogCache::empty());
     cache
         .install_for_test(response, broca_catalog::CatalogSource::Fusiform)
@@ -557,6 +574,20 @@ async fn a_non_chat_catalog_model_is_refused_at_admission() {
         run_error.admission_error_class(),
         broca_protocol::ErrorClass::Permanent
     );
+    for model in ["openai/gpt-live-1.2", "openai/gpt-live-2"] {
+        let error = resolve(model)
+            .err()
+            .unwrap_or_else(|| panic!("{model} must not resolve for a chat send"));
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("'{model}' is a model for live calls")),
+            "{message}"
+        );
+        assert_eq!(
+            RunError::from(error).admission_error_class(),
+            broca_protocol::ErrorClass::Permanent
+        );
+    }
     resolve("anthropic/resume-tier").expect("a chat row with no stated kind still resolves");
 }
 
@@ -586,6 +617,7 @@ fn deepseek_history() -> broca_protocol::CallOptions {
                 output: ToolOutput::Text { text: "contents".into() },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             })],
         ),

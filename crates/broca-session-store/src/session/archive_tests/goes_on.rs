@@ -5,7 +5,7 @@ use super::imports::{end, ids, import, receipt, start, Import, ROWS};
 use super::*;
 use crate::head::SessionBeginning;
 use crate::record::{Notice, ResultAppend};
-use crate::session::{Carry, NewInputMedia, SealedPart};
+use crate::session::{Carry, NewInputMedia, PageDirection, SealedPart};
 
 cipher_tests!(
     a_chat_that_goes_on_takes_a_text_delivered_with_a_result,
@@ -15,7 +15,8 @@ cipher_tests!(
     a_chat_goes_on_with_no_message_in_use,
     a_receipt_can_follow_the_rows,
     numbers_given_to_messages_that_are_gone_stay_taken,
-    a_sent_message_is_found_in_a_part,
+    facts_are_read_back_without_the_messages,
+    a_joined_message_must_be_one_of_its_own_sends,
 );
 
 const FIRST: u64 = START.first_ordinal;
@@ -309,59 +310,73 @@ fn a_receipt_can_follow_the_rows(cipher: Cipher) {
     });
 }
 
-fn a_sent_message_is_found_in_a_part(cipher: Cipher) {
+fn facts_are_read_back_without_the_messages(cipher: Cipher) {
     block_on(async {
         let backend = MemoryBackend::default();
         let mut session = staged(&backend, cipher).await;
-        for n in 0..3u64 {
+        // Messages of several blocks, sealed in two segments.
+        for n in 0..12u64 {
             let run = format!("run-{n}");
-            let ordinal = FIRST + 2 * n;
-            let mut begun = of_run(start(&run), &run);
-            if let Record::RunStart(start) = &mut begun {
-                start.send_id = Some(format!("send-{n}"));
+            let ordinal = FIRST + n;
+            let placed = facts(ordinal, session.message_id(2), 100 + 10 * n, None);
+            let said = text(&format!("ask {n} {}", "x".repeat(9_000)));
+            let records = [
+                of_run(start(&run), &run),
+                of_run(input(vec![said]), &run),
+                placed,
+                end(&run),
+            ];
+            session.append(&records, true).await.unwrap();
+            if [5, 10].contains(&n) {
+                let sealed = session.seal_at_entry(ordinal, &Carry::default(), 1).await;
+                sealed.unwrap().unwrap();
             }
-            let mut asked = facts(ordinal, session.message_id(2), 100 + 10 * n, None);
-            if let Record::EntryFacts(facts) = &mut asked {
-                let facts = std::sync::Arc::make_mut(facts);
-                facts.client_message_id = Some(format!("app-{n}"));
-                facts.run_id = Some(run.as_str().into());
-            }
-            let answered = facts(ordinal + 1, session.message_id(4), 101 + 10 * n, None);
-            session
-                .append(
-                    &[
-                        begun,
-                        of_run(input(vec![text(&format!("ask {n}"))]), &run),
-                        asked,
-                        of_run(assistant(vec![text("answer")]), &run),
-                        answered,
-                        end(&run),
-                    ],
-                    true,
-                )
-                .await
-                .unwrap();
         }
-        // The last run's messages stay in use.
-        session
-            .seal_at_entry(FIRST + 4, &Carry::default(), 1)
-            .await
-            .unwrap()
-            .unwrap();
         let named = session.sealed_part().await.unwrap().unwrap();
-        assert_eq!(named.through.ordinal, FIRST + 3);
+        let last = named.through.ordinal;
+        assert_eq!(last, FIRST + 9);
         let part = SealedPart::open(&backend, &deployment(cipher), &named)
             .await
             .unwrap();
-        for n in 0..2 {
-            let (send, app) = (format!("send-{n}"), format!("app-{n}"));
-            let sent = part.sent_message(&send, &app).await.unwrap().unwrap();
-            assert_eq!(sent.entry.ordinal, FIRST + 2 * n);
-            assert_eq!(*sent.entry.message.content, [text(&format!("ask {n}"))]);
+        let all = part.entries(FIRST, PageDirection::Forward, 100).await;
+        let all: Vec<_> = all
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.state.facts.unwrap())
+            .collect();
+        assert_eq!(all.len(), 10);
+        for (from, limit, wanted) in [
+            (last, 100, 0..10),
+            (u64::MAX - 1, 3, 7..10),
+            (FIRST + 6, 4, 3..7),
+            (FIRST, 5, 0..1),
+            (FIRST - 1, 5, 0..0),
+            (last, 0, 0..0),
+        ] {
+            let read = part.facts_back(from, limit).await.unwrap();
+            assert_eq!(read, all[wanted], "{from} {limit}");
         }
-        for (send, app) in [("send-0", "app-9"), ("send-2", "app-2"), ("other", "app-0")] {
-            assert_eq!(part.sent_message(send, app).await.unwrap(), None, "{send}");
-        }
+    });
+}
+
+/// A message that says it is a send which its list doesn't have is refused before anything is
+/// written. The same message with a send of the list is taken.
+fn a_joined_message_must_be_one_of_its_own_sends(cipher: Cipher) {
+    use super::imports::{joined, write};
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let mut session = staged(&backend, cipher).await;
+        let mut other = joined("one", FIRST);
+        other.facts(0).client_message_id = Some("app-3".into());
+        let before = snapshot(&backend).await;
+        let refused = write(&mut session, &other, ids(&[&other])).await;
+        let refused = format!("{:?}", refused.unwrap_err());
+        assert!(refused.contains("joined_sends: contradicts"), "{refused}");
+        assert_eq!(snapshot(&backend).await, before);
+
+        let one = joined("one", FIRST);
+        write(&mut session, &one, ids(&[&one])).await.unwrap();
+        super::imports::reads(&session, cipher, &[&one]).await;
     });
 }
 

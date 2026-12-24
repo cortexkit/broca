@@ -419,7 +419,7 @@ fn applied_answer(state: &State) -> Result<Box<RawValue>, Refusal> {
 }
 
 mod earlier;
-pub(crate) use earlier::projected;
+pub(crate) use earlier::{entries_of, projected};
 pub(crate) mod move_list;
 mod page;
 

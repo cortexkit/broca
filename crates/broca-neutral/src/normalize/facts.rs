@@ -1,7 +1,7 @@
 //! The facts that `session.read` serves beside a message, in the form in which they are stored.
 
 use cortexkit_role_compaction::part::{Part, PartBody, ToolPart, ToolStatus};
-use cortexkit_role_compaction::read::{Entry, HostFrame, HostPart, Role};
+use cortexkit_role_compaction::read::{Entry, HostFrame, HostPart};
 use cortexkit_role_llm_runner::read::ReplyModel;
 use serde_json::{json, Map, Value};
 
@@ -35,12 +35,11 @@ pub(super) fn normalize(
     }
     let (entry, facts) = (&mut message.entry, &mut message.facts);
     written_at(ordinal, entry, facts)?;
-    if entry.role == Role::Assistant {
-        reply_model(facts, &message.signatures);
-    }
+    reply_model(facts, &message.signatures);
     part_keys(ordinal, facts, ids)?;
     part_orders(ordinal, facts, ids)?;
     host_frames(ordinal, facts, ids)?;
+    joined_sends(ordinal, facts, ids)?;
     notices(ordinal, facts, ids)?;
     tools(ordinal, facts, &entry.parts, unstored)
 }
@@ -69,7 +68,8 @@ fn written_at(ordinal: u64, entry: &mut Entry, facts: &mut Facts) -> Result<(), 
 
 /// A row names one model for a reply. Beside a signature that is kept it has to be the one that made
 /// the signature, or the provider refuses the next request. What a runner wrote itself is no
-/// model's, whatever is said beside it.
+/// model's, whatever is said beside it. Only a reply keeps signatures, so another message's fact is
+/// left for the encoder to refuse.
 fn reply_model(facts: &mut Facts, signatures: &[PartSignature]) {
     let made_by = match signatures.first() {
         _ if facts.contains_key("runner_entry") => None,
@@ -259,6 +259,20 @@ fn host_frames(ordinal: u64, facts: &mut Facts, ids: &Ids) -> Result<(), Convert
     Ok(())
 }
 
+/// The list of the sends that one message holds names their parts. The ranges count bytes of the
+/// parts' texts, and no text is changed on the way into a row.
+fn joined_sends(ordinal: u64, facts: &mut Facts, ids: &Ids) -> Result<(), ConvertError> {
+    let Some(sends) = facts.get_mut("joined_sends") else {
+        return Ok(());
+    };
+    let refuse = || unsupported(ordinal, "invalid joined_sends fact");
+    for send in sends.as_array_mut().ok_or_else(refuse)? {
+        let new = ids.get(ordinal, &named(send).ok_or_else(refuse)?)?;
+        send["part"] = json!(new.parse::<u64>().expect("a new id is a position"));
+    }
+    Ok(())
+}
+
 /// A notice names the block that holds the result it rode on. OpenCode has the call and its result
 /// in one block, the stored message in two.
 fn notices(ordinal: u64, facts: &mut Facts, ids: &Ids) -> Result<(), ConvertError> {
@@ -394,12 +408,14 @@ fn in_call_order(
     }
 }
 
-/// Members of a `tool_times` item that say what the call's part says. They are compared and then
-/// taken off, so that a copy with them equals one without.
+/// Members of a `tool_times` item that say what the call's part says. In a sealed file they are
+/// compared and then taken off, so that a copy with them equals one without. No harness runner
+/// serves them today, so such a file refuses a difference.
 ///
-/// No harness runner serves them today, so a sealed file refuses a difference. Model Runner's say
-/// more than its part: that an error came from a cancel, and the size of a result with its files
-/// counted. A chat that moves keeps those, unless the outcome says the opposite of the part.
+/// Model Runner records how a call ended and how much it gave, and shows both with the call. A chat
+/// that moves keeps them, or its readers would miss them afterwards. They can say more than the
+/// part: that an error came from a cancel, and the size of a result with its files counted. Only an
+/// outcome that says the opposite of the part is refused.
 fn derived(
     ordinal: u64,
     time: &mut Facts,
@@ -425,6 +441,9 @@ fn derived(
             continue;
         };
         if Some(&had) == expected.as_ref() {
+            if unstored == Unstored::LeaveOut && name != "provider_executed" {
+                time.insert(name.into(), had);
+            }
             continue;
         }
         let succeeded = tool.status == ToolStatus::Completed;

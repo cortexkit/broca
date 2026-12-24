@@ -639,10 +639,10 @@ async fn post_tool_replace_requires_frozen_grant() {
         let result = only(&records, "tool_outcome");
         if grants {
             assert_eq!(result["result"]["output"]["text"], "replacement");
-            assert_eq!(
-                result["hooks"]["original"],
-                json!({"tool_call_id":"c","is_error":false,"output":{"kind":"text","text":"worked"}})
-            );
+            // The text from before the hook is nowhere, but which hook changed it is recorded.
+            assert!(result["hooks"].get("original").is_none(), "{result}");
+            assert_eq!(result["hooks"]["ops"][0]["op"], "replace");
+            assert!(!result.to_string().contains("worked"), "{result}");
         } else {
             assert_eq!(result["reason"], "post_tool_unavailable");
             assert!(result.to_string().contains(MODULE));
@@ -1041,13 +1041,17 @@ async fn post_tool_excludes_structured_json_between_caps() {
     .await;
     rig.script.tool_results.lock().unwrap().insert(
         "c".into(),
-        broca_core::DispatchResult::Completed(ToolResult {
-            tool_call_id: ToolCallId("c".into()),
-            output,
-            cut: None,
-            provider_error_code: None,
-            is_error: false,
-        }),
+        broca_core::DispatchResult::Completed(
+            ToolResult {
+                tool_call_id: ToolCallId("c".into()),
+                output,
+                cut: None,
+                provider_error_code: None,
+                refused: false,
+                is_error: false,
+            }
+            .into(),
+        ),
     );
     rig.script.push(&[Step::Call("c"), Step::Text("done")]);
     result(&send(&mut rig, "first", Some(&plan), None).await);

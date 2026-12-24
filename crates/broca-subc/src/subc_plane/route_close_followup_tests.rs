@@ -211,7 +211,7 @@ async fn followup_stale_refusal_does_not_orphan_a_sibling_replacement() {
     gate.release.notify_one();
     let result = dispatch.await.unwrap();
     assert!(
-        matches!(&result, DispatchResult::Completed(result) if !result.is_error),
+        matches!(&result, DispatchResult::Completed(result) if !result.is_error()),
         "{result:?}"
     );
     assert_eq!(

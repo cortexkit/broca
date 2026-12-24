@@ -1063,6 +1063,101 @@ async fn every_manifest_management_operation_answers_or_names_its_role() {
     rig.finish().await;
 }
 
+/// Every word in the program's own source that could be an operation's name: each string of lower
+/// case letters, underscores and dots, and each contract constant (`ops::RUN_STATUS`) as the name
+/// it stands for.
+fn possible_operations() -> std::collections::BTreeSet<String> {
+    fn files(folder: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, found);
+            } else if path.extension().is_some_and(|kind| kind == "rs") {
+                found.push(path);
+            }
+        }
+    }
+    let name = |c: char| c.is_ascii_lowercase() || c == '_' || c == '.';
+    let constant = |c: char| c.is_ascii_uppercase() || c == '_';
+    let mut names = std::collections::BTreeSet::new();
+    for source in ["broca-module-serve", "broca-module", "broca-wire"] {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(source)
+            .join("src");
+        let mut found = Vec::new();
+        files(&folder, &mut found);
+        for file in found {
+            let text = std::fs::read_to_string(file).unwrap();
+            names.extend(
+                text.split('"')
+                    .filter(|word| !word.is_empty() && word.chars().all(name))
+                    .map(str::to_owned),
+            );
+            for after in text.split("ops::").skip(1) {
+                let end = after.find(|c| !constant(c)).unwrap_or(after.len());
+                names.insert(after[..end].to_ascii_lowercase().replacen('_', ".", 1));
+            }
+        }
+    }
+    names
+}
+
+/// The other direction of the walk above: an operation the management route answers is in the
+/// manifest. Every possible name in the source is asked for, so one that is served and forgotten
+/// in the manifest is found without a second list to keep.
+#[tokio::test]
+async fn every_operation_management_answers_is_in_the_manifest() {
+    // broca knows this operation and says that it doesn't serve it, as llm-runner asks for.
+    let answered_as_unsupported = "session.promote";
+    let manifest = broca_module_serve::manifest::manifest("broca");
+    let listed: std::collections::BTreeSet<_> = manifest
+        .provides
+        .iter()
+        .filter_map(|role| match role {
+            subc_protocol::manifest::ProviderRole::ManagementSurface {
+                operations,
+                observability,
+                ..
+            } => Some((operations, observability)),
+            _ => None,
+        })
+        .flat_map(|(operations, observability)| {
+            let operations = operations.iter().map(|operation| operation.name.clone());
+            operations.chain(observability.iter().map(|surface| surface.name.clone()))
+        })
+        .collect();
+    let possible = possible_operations();
+    for name in [
+        "session.fork_prepare",
+        "session.send",
+        "events_get",
+        answered_as_unsupported,
+    ] {
+        assert!(possible.contains(name), "the source scan misses {name}");
+    }
+    let mut rig = Rig::start_with_tools().await;
+    bind_permission_pair(&mut rig, 1, 2, Principal::Direct, false).await;
+    let mut unlisted = Vec::new();
+    for name in possible.difference(&listed) {
+        let reply = rig.request(1, name).await;
+        let refused = reply.header.ty == FrameType::Error;
+        if refused && body(&reply)["code"] == json!("unknown_method") {
+            continue;
+        }
+        if name == answered_as_unsupported {
+            assert!(refused && body(&reply)["code"] == json!("unsupported"));
+            continue;
+        }
+        unlisted.push(name.clone());
+    }
+    assert!(
+        unlisted.is_empty(),
+        "served, but not in the manifest: {unlisted:?}"
+    );
+    rig.finish().await;
+}
+
 #[test]
 fn manifest_does_not_advertise_unimplemented_roles_or_operations() {
     use subc_protocol::manifest::ProviderRole;

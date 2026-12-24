@@ -297,6 +297,7 @@ pub(super) fn result(id: &str, output: &str, picture: Option<&[u8]>) -> ContentB
         is_error: false,
         cut: None,
         provider_error_code: None,
+        refused: false,
     })
 }
 
@@ -803,6 +804,7 @@ pub(super) fn import_receipt() -> ImportReceipt {
         imported_messages: ROUND,
         dropped_system_messages: 0,
         sealed_move: None,
+        move_id: None,
     }
 }
 

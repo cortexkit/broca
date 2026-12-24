@@ -557,6 +557,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
         }
     }
 
+    /// Waits until no seeding reads the session's records any more.
+    #[cfg(all(test, feature = "test-clock"))]
+    pub(crate) async fn finish_seeding(&self) {
+        while matches!(self.publisher.lock().unwrap().live, Live::Seeding { .. }) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
     /// Seeds the live projection in the background when nothing seeds it: before the first
     /// seeding, and after it lost continuity. The seeding reads the open log over a backend of
     /// its own, from its checkpoint through the session's durable end, and never blocks the

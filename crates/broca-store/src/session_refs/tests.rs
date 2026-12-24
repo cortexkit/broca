@@ -99,6 +99,39 @@ fn store_lookup_finds_a_session_in_any_storage_class() {
     }
 }
 
+/// The Finder leaves a `.DS_Store` in the folder of a store's sessions once somebody has looked
+/// into it, and people leave notes and folders of their own. None of it is a session, and none of
+/// it keeps a census from finishing.
+#[test]
+fn what_lies_between_the_sessions_is_no_session() {
+    let root = broca_test_support::scratch_root()
+        .join(format!("session-ref-stray-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    drop(SqliteStore::open(root.join("run-index.db")).unwrap());
+    let session = BindIdentity::new("/realistic/project/root", "broca", "beside a stray file");
+    stored(&root, &session);
+    let heads = broca_records::session_storage::StorageClass::Durable
+        .store_root(&root)
+        .join("heads");
+    std::fs::write(heads.join(".DS_Store"), b"\0\0\0\x01Bud1").unwrap();
+    std::fs::write(heads.join("notes.txt"), b"mine").unwrap();
+    std::fs::create_dir(heads.join("untitled folder")).unwrap();
+
+    let sessions = StoredSessions::new(&root);
+    let listed: Vec<_> = sessions.addresses().unwrap().into_iter().collect();
+    assert_eq!(listed, [session_addr(&session)]);
+    migrate(&root.join("run-index.db"), &sessions).unwrap();
+    let store = SqliteStore::open(root.join("run-index.db")).unwrap();
+    let reference = agent_session_ref(&session);
+    let found = store
+        .session_refs([reference.as_str()].into_iter())
+        .unwrap();
+    assert!(found.complete);
+    assert_eq!(found.sessions.len(), 1);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn historical_triples_never_alias_a_physical_address() {
     let store = SqliteStore::open_in_memory().unwrap();

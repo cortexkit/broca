@@ -427,6 +427,7 @@ async fn failed_image_capture_keeps_the_numbered_label_before_its_failure_line()
             output: stored_output,
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         })],
     );
@@ -903,6 +904,7 @@ fn frozen_profiles_leave_text_only_request_bytes_unchanged_in_every_family() {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             })],
         ),

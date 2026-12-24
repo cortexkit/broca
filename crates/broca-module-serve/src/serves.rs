@@ -73,6 +73,9 @@ pub(crate) async fn describe(
             capability != cortexkit_role_llm_runner::capabilities::TAG_READ_HISTORY
         });
     }
+    if let Some(switch) = handler.harness_switch() {
+        describe.role = switch.declare(describe.role);
+    }
     describe.session_class.backup_classes = handler.backup_classes();
     if let Some(source) = source {
         describe.role.serves = Some(source.snapshot().await);
@@ -269,12 +272,14 @@ fn record<'a>(models: &mut CatalogModels<'a>, provider: &'a str, model: &'a str,
     }
 }
 
-/// The runner contract's provider id rule (`check_serves`): a lowercase letter, then lowercase
-/// letters, digits, `.`, `_` or `-`, at most 64 bytes.
+/// The runner contract's provider id rule (`check_serves`): a lowercase letter or a digit, then
+/// lowercase letters, digits, `.`, `_` or `-`, at most 64 bytes.
 fn contract_provider_id(provider: &str) -> bool {
     let mut bytes = provider.bytes();
     provider.len() <= 64
-        && bytes.next().is_some_and(|first| first.is_ascii_lowercase())
+        && bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
@@ -288,9 +293,9 @@ fn add_entry<'a>(
     if provider == "opencode" || models.admitted.is_empty() {
         return Ok(());
     }
-    // The contract only carries provider ids that start with a lowercase letter, and the
-    // catalog has ids it can't carry (`302ai`). Such a provider can't be placed through
-    // routing, so leave it out. One such id must not fail the whole harness's list.
+    // The catalog is free to list a provider under an id the contract can't carry, such as one
+    // with an uppercase letter. Such a provider can't be placed through routing, so leave it
+    // out. One such id must not fail the whole harness's list.
     if !contract_provider_id(provider) {
         static NOTED: std::sync::Once = std::sync::Once::new();
         NOTED.call_once(|| {
@@ -329,6 +334,13 @@ mod describe_tests;
 mod tests {
     use super::*;
 
+    /// Whether the contract accepts a served list of these entries.
+    fn contract_accepts(entries: Vec<ServesEntry>) -> bool {
+        let probe = Serves::new("check")
+            .with_harnesses(BTreeMap::from([(BROCA_HARNESS.to_owned(), entries)]));
+        check_serves(&probe, Some(&BROCA_HARNESSES.map(String::from))).is_ok()
+    }
+
     #[test]
     fn a_provider_id_the_contract_cannot_carry_is_left_out_without_failing_the_list() {
         let models = Models {
@@ -336,16 +348,41 @@ mod tests {
             refused: vec![],
         };
         let mut entries = BTreeMap::new();
-        add_entry(&mut entries, "302ai", &models).unwrap();
-        add_entry(&mut entries, "abacus", &models).unwrap();
-        assert_eq!(entries.keys().copied().collect::<Vec<_>>(), ["abacus"]);
-        let probe = Serves::new("check").with_harnesses(BTreeMap::from([(
-            BROCA_HARNESS.to_owned(),
-            entries.into_values().collect(),
-        )]));
-        check_serves(&probe, Some(&BROCA_HARNESSES.map(String::from))).unwrap();
-        assert!(!contract_provider_id("302ai"));
-        assert!(contract_provider_id("kimi-code-plan-global"));
+        for provider in ["302ai", "302AI", "abacus"] {
+            add_entry(&mut entries, provider, &models).unwrap();
+        }
+        assert_eq!(
+            entries.keys().copied().collect::<Vec<_>>(),
+            ["302ai", "abacus"]
+        );
+        assert!(contract_accepts(entries.into_values().collect()));
+    }
+
+    /// Our copy of the contract's id rule agrees with the contract's own check, id by id.
+    #[test]
+    fn the_provider_id_rule_is_the_contracts() {
+        let longest = "a".repeat(64);
+        let too_long = "a".repeat(65);
+        for (provider, carried) in [
+            ("302ai", true),
+            ("0", true),
+            ("kimi-code-plan-global", true),
+            ("company.gateway-2_x", true),
+            (longest.as_str(), true),
+            ("", false),
+            ("302AI", false),
+            ("-ai", false),
+            (".ai", false),
+            ("302 ai", false),
+            (too_long.as_str(), false),
+        ] {
+            assert_eq!(contract_provider_id(provider), carried, "{provider:?}");
+            assert_eq!(
+                contract_accepts(vec![ServesEntry::new(provider, ServesModels::All)]),
+                carried,
+                "{provider:?}"
+            );
+        }
     }
 
     #[test]

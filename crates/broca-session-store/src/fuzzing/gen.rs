@@ -440,6 +440,7 @@ impl Gen for ToolResult {
             cut: None,
             provider_error_code: None,
             is_error: gen(g),
+            refused: gen(g),
         }
     }
 }
@@ -651,6 +652,7 @@ mod records {
         imported_messages,
         dropped_system_messages,
         sealed_move,
+        move_id,
     });
     crate::fuzzing::gen::fields!(SealedMove {
         reader,
@@ -1335,6 +1337,11 @@ mod records {
                         call_key: gen(g),
                         event_id: gen(g),
                         result,
+                        hooked: bool::gen(g).then(|| HookedHeldResult {
+                            reason: gen(g),
+                            hooks: gen(g),
+                            unanswered: gen(g),
+                        }),
                     }
                     .into(),
                 )
@@ -1358,6 +1365,7 @@ mod records {
             media: gen(g),
             media_bytes: gen(g),
             created_at_ms: gen(g),
+            sealed: gen(g),
         }
     }
 

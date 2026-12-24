@@ -4146,3 +4146,57 @@ async fn a_check_that_turns_during_backoff_stops_the_retry_after_a_reconnect() {
     assert_eq!(seen.requests.len(), 1, "one response.create was written");
     assert!(seen.http_bodies.is_empty());
 }
+
+/// ChatGPT answered over its socket, and then a hotel's login page takes its place: the socket
+/// counts as an answer of that host, so the step waits as long as for any outage. Both are reached
+/// at one port, which passes plain connections to the mock and TLS ones to a server whose
+/// certificate nothing trusts.
+#[tokio::test]
+async fn a_host_that_answered_a_socket_waits_out_an_outage() {
+    let mock = Mock::start(vec![text_events()], false, false).await;
+    let plain = mock.url.strip_prefix("http://").unwrap().to_owned();
+    let untrusted = super::tests::certificate::untrusted_server();
+    let untrusted = untrusted
+        .strip_prefix("https://localhost:")
+        .map(|port| format!("127.0.0.1:{port}"))
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let (plain, untrusted) = (plain.clone(), untrusted.clone());
+            tokio::spawn(async move {
+                let mut first = [0];
+                client.peek(&mut first).await.unwrap();
+                // A TLS handshake record begins with this byte.
+                let to = if first == [0x16] { untrusted } else { plain };
+                let mut server = tokio::net::TcpStream::connect(to).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+
+    let mut provider = codex_provider(&mock);
+    Arc::make_mut(&mut provider.frozen).base_url = Some(format!("http://{front}"));
+    let waits = Arc::new(Mutex::new(Vec::new()));
+    provider.retry_clock.virtual_waits = Some(waits.clone());
+    provider.retry_clock.virtual_wait_overhead = Some(Duration::ZERO);
+    step(&provider, 1, &opts()).await;
+    {
+        let seen = mock.observed.lock().unwrap();
+        assert_eq!(seen.requests.len(), 1, "the socket answered");
+        assert!(seen.http_bodies.is_empty(), "no HTTPS request did");
+    }
+    assert!(waits.lock().unwrap().is_empty());
+
+    Arc::make_mut(&mut provider.frozen).base_url = Some(format!("https://{front}"));
+    let events = step(&provider, 2, &opts()).await;
+    assert_eq!(
+        terminal_error(&events).provider_code.as_deref(),
+        Some("tls_untrusted")
+    );
+    assert_eq!(
+        waits.lock().unwrap().iter().sum::<Duration>(),
+        Duration::from_secs(1800)
+    );
+}

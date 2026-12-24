@@ -934,6 +934,10 @@ impl LateResultsIntake {
                     .deliver_settled(module, std::slice::from_ref(entry), &rows, views)
                     .await
                 {
+                    if reason == crate::held_slots::HELD_UNTIL_RESTART {
+                        pinned.push(key);
+                        continue;
+                    }
                     // The entry is retried from its pin on a later pull. The reason names the
                     // failure only, never the entry's result, so it is safe at INFO.
                     tracing::info!(

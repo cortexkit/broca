@@ -143,13 +143,22 @@ capped at 120 s, 240 s waiting budget).
 
 Both schedules make an exception when no connection could be made and no model request was
 written. The step retries for up to 30 minutes from the first such failure, with jittered
-backoff capped at 60 seconds. The retries do not spend the ordinary send or waiting budgets.
+backoff capped at 60 seconds. Time in which the computer has no network at all doesn't count, and
+no attempt is made in it (see "Waiting without a network" in
+[module-surface.md](module-surface.md)). The retries do not spend the ordinary send or waiting budgets.
 If the cutoff arrives without a connection, the step ends with transient `connection_failed`;
-no new attempt starts at or after the cutoff. A failed WebSocket upgrade followed by an HTTPS
+no new attempt starts at or after the cutoff. A connection that fails on the provider's
+certificate waits as long only for a host that answered earlier in the same process, where a
+login page may have come between. For a host that never answered, the step waits two minutes, and
+once a step has given up on the host's certificate, later steps end at once until it answers.
+Such a step ends permanent, with `tls_untrusted` (an issuer neither the built-in list nor
+this computer's list trusts), `tls_expired` (outside its dates) or `tls_wrong_host`. While a step
+waits for a connection, its `awaits.message` is the runner's "Waiting for the network." A failed WebSocket upgrade followed by an HTTPS
 connect failure qualifies, since the upgrade carries no model input. A failed request that may
 have written its body or sent its WebSocket request frame does not qualify.
 The usual cancellation, receiver closure and shutdown seal stop the wait. An accepting drain
-does not stop an active step on its own.
+does not stop an active step on its own, except one that waits without a network: the run takes
+that step back and pauses.
 
 - **Server retry time.** Only the `Retry-After` header (whole seconds or an HTTP date) counts,
   read from an HTTPS answer, a refused upgrade, or the `headers` of a wrapped socket error frame

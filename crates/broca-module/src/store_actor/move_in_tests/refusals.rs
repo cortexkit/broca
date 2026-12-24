@@ -122,6 +122,13 @@ async fn a_header_that_says_something_else_refuses_the_chat() {
     line.extend_from_slice(&no_floor.bytes[end..]);
     no_floor.bytes = line;
     let no_floor = (no_floor.request(), no_floor);
+    let packed_again = packed(header(true));
+    let end = packed_again.bytes.iter().position(|byte| *byte == b'\n');
+    let (line, rest) = packed_again.bytes.split_at(end.unwrap());
+    let other = json!({"package_id": "package-2"});
+    let mut another = Packed::with_header(line, rest, BTreeMap::new(), other);
+    another.header["package_id"] = json!("package-1");
+    let another = (another.request(), another);
     let mut later = sealed();
     later.parts[0].through.tag_checkpoint = 41;
     for ((packed, request), reason) in [
@@ -130,6 +137,12 @@ async fn a_header_that_says_something_else_refuses_the_chat() {
             "invalid_tag_floor",
         ),
         ((no_floor.1, no_floor.0), "invalid_tag_floor"),
+        // Nothing above it could be numbered.
+        (
+            of(with("tag_floor", json!(9_007_199_254_740_991_u64))),
+            "invalid_tag_floor",
+        ),
+        ((another.1, another.0), "header_mismatch"),
         (
             of(with("compaction", json!({"provider": PROVIDER}))),
             "malformed_line",
@@ -357,4 +370,112 @@ async fn a_message_at_another_place_is_found_before_anybody_sees_it() {
         compare(&package.entries, &converted, &stored[..stored.len() - 1]),
         Err(last)
     );
+}
+
+/// The chat's compaction provider finds what it knows of the chat by the source session's own
+/// name. A list without it would be refused there, after the chat is gone from its source.
+#[tokio::test]
+async fn a_list_needs_the_name_of_its_source() {
+    let mut header = header(true);
+    header["compaction"] = json!({"provider": PROVIDER, "preset": "head"});
+    header["source"] = json!({"runner_module": RUNNER, "harness": "opencode2",
+        "session_ref": "source-chat", "model": {"provider": "provider", "model": "model"}});
+    let packed = Arc::new(Packed::of(&[], &BTreeMap::new(), header));
+    let mut actor = empty(None).await;
+    let command = command(&packed, packed.request(), Told::default());
+    let refused = refusal(asked(&mut actor, command).await);
+    assert_eq!(refused.code, "harness_move_package_invalid");
+    assert_eq!(
+        refused.detail,
+        Some(json!({"reason": "missing_source_session", "line": 1}))
+    );
+    assert!(actor.session.earlier().is_empty(), "nothing is taken in");
+}
+
+/// Serves the pages that `page` makes of a package's bytes.
+struct Strange {
+    bytes: Vec<u8>,
+    page: fn(&[u8], u64) -> Page,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl PackageSource for Strange {
+    async fn page(&self, read: PageRead<'_>) -> Result<Page, PageError> {
+        let before = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if before > 20 {
+            return Err(PageError::Unavailable("it is read on and on".into()));
+        }
+        Ok((self.page)(&self.bytes, read.offset))
+    }
+}
+
+/// A source whose pages don't add up to the package it named: each is refused at the page that is
+/// wrong, though its bytes have the digest it says.
+#[tokio::test]
+async fn pages_that_dont_add_up_are_refused() {
+    fn page(bytes: &[u8], next_offset: Option<u64>) -> Page {
+        Page::new(bytes.to_vec(), next_offset)
+    }
+    let mut words = text(1, "mid-1");
+    let Part::Text(part) = &mut words.parts[0] else {
+        unreachable!("the message is a text");
+    };
+    // More than one page may have.
+    part.text = "x".repeat(1_200_000);
+    let packed = Packed::of(&[words], &BTreeMap::new(), header(false));
+    for (name, make, pages) in [
+        (
+            "too much at once",
+            (|bytes, _| page(bytes, None)) as fn(&[u8], u64) -> Page,
+            1,
+        ),
+        (
+            "more than it named",
+            |bytes, offset| {
+                let most = &bytes[..1_000_000];
+                page(most, Some(offset + most.len() as u64))
+            },
+            2,
+        ),
+        (
+            "a next page somewhere else",
+            |bytes, offset| {
+                let half = bytes.len() / 2;
+                match offset {
+                    0 => page(&bytes[..half], Some(half as u64 + 1)),
+                    _ => page(&bytes[half..], None),
+                }
+            },
+            1,
+        ),
+    ] {
+        let source = Strange {
+            bytes: packed.bytes.clone(),
+            page: make,
+            reads: Default::default(),
+        };
+        let read = crate::move_in::package::read(&source, &packed.request()).await;
+        let Err(crate::move_in::MoveInError::Refused(refused)) = read else {
+            panic!("{name}: {read:?}");
+        };
+        assert_eq!(refused.code, "harness_move_package_invalid", "{name}");
+        assert_eq!(refused.detail.unwrap()["reason"], "size_mismatch", "{name}");
+        let reads = source.reads.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(reads, pages, "{name}");
+    }
+    // The same bytes in halves are the package.
+    let source = Strange {
+        bytes: packed.bytes.clone(),
+        page: |bytes, offset| {
+            let half = bytes.len() / 2;
+            match offset {
+                0 => page(&bytes[..half], Some(half as u64)),
+                _ => page(&bytes[half..], None),
+            }
+        },
+        reads: Default::default(),
+    };
+    let read = crate::move_in::package::read(&source, &packed.request()).await;
+    assert_eq!(read.unwrap().entries.len(), 1);
 }

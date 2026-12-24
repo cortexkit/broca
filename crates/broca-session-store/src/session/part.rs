@@ -36,7 +36,7 @@ use crate::fold::operations::Enrollment;
 use crate::head;
 use crate::idindex::IdKind;
 use crate::keys::{Cipher, DeploymentKey};
-use crate::record::Record;
+use crate::record::{EntryFacts, Record};
 
 mod backend;
 mod last;
@@ -44,7 +44,6 @@ mod names;
 mod numbers;
 mod reader;
 mod records;
-mod sends;
 mod shown;
 
 use backend::ReadOnly;
@@ -131,6 +130,12 @@ impl fmt::Display for PartError {
 
 impl std::error::Error for PartError {}
 
+/// The format names that a part's session may need of this build's reader. It refuses a part with
+/// any other name as [`PartError::Unsupported`], whichever store holds the part.
+pub fn readable_features() -> &'static [&'static str] {
+    broca_records::floor::KNOWN_FEATURES
+}
+
 /// Why a session with sealed messages gives no reference to them.
 #[derive(Debug)]
 pub enum NoPartRef {
@@ -191,14 +196,6 @@ pub struct PartMedia {
     /// The medium's bytes, checked against the reference. `None` when the message was stored
     /// without them.
     pub bytes: Option<Vec<u8>>,
-}
-
-/// The message that a send placed.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SentMessage {
-    pub entry: StoredEntry,
-    /// How the run it is in ended. `None` when no sealed record says so.
-    pub ended: Option<broca_protocol::caller::RunFinishReason>,
 }
 
 /// A sealed part, open for reading (see the module docs).
@@ -270,6 +267,28 @@ impl<B: SessionBackend> SealedPart<B> {
         })
     }
 
+    /// The format names that a reader of the part `part` needs, as the head of its session has
+    /// them. They can hold a name that this build doesn't know, with which [`SealedPart::open`]
+    /// refuses the part. Reads the head and nothing else, so it checks the reference only as far as
+    /// the head can.
+    pub async fn features_of(
+        backend: &B,
+        deployment: &DeploymentKey,
+        part: &PartRef,
+    ) -> Result<Vec<String>, PartError> {
+        let names = Names::of(part)?;
+        let stored = backend.read_head(&names.addr).await;
+        let (stored, _) = stored.map_err(reader::storage)?.ok_or(PartError::Missing)?;
+        let (head, _) = head::open(&stored, deployment).map_err(reader::no_head)?;
+        reader::check_head(&head, &names, part)?;
+        Ok(head.features)
+    }
+
+    /// [`SealedPart::features_of`] of this part, from the head that is read already.
+    pub fn features(&self) -> Vec<String> {
+        Attempt::first(self).reader().pinned.features().to_vec()
+    }
+
     /// The reference the part was opened with.
     pub fn reference(&self) -> &PartRef {
         &self.part
@@ -315,16 +334,14 @@ impl<B: SessionBackend> SealedPart<B> {
         read!(self, reader => reader.entry_by_mid(mid))
     }
 
-    /// The message that the send `send_id` placed, if it came with the app's id
-    /// `client_message_id`. Reads the index of send ids and a few blocks. `None` for a send this
-    /// session never recorded, one whose message isn't in the part, and one that came in with an
-    /// import: only what the session was sent itself is in that index.
-    pub async fn sent_message(
+    /// The facts of up to `limit` messages that end with message `from`, oldest first, without the
+    /// messages: what they say isn't even decoded. Reads the blocks that hold them.
+    pub async fn facts_back(
         &self,
-        send_id: &str,
-        client_message_id: &str,
-    ) -> Result<Option<SentMessage>, PartError> {
-        read!(self, reader => reader.sent_message(send_id, client_message_id))
+        from: u64,
+        limit: usize,
+    ) -> Result<Vec<Arc<EntryFacts>>, PartError> {
+        read!(self, reader => reader.facts_back(from, limit))
     }
 
     /// The block with part number `number`, in the numbering `session.entries` serves, or `None`

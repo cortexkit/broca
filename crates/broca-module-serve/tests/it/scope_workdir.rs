@@ -17,6 +17,11 @@ use subc_protocol::scope::{ScopeKind, ScopeStamp};
 use subc_protocol::session::{ModuleControlRequest, ModuleControlResponse};
 use subc_protocol::{BindIdentity as SubcBindIdentity, FrameType, RouteTarget};
 
+/// Held by each test here. They all bind sessions with a folder, and the program counts those for
+/// the whole process: under `cargo test`, which runs tests of one binary beside each other, a
+/// second test would change the counts that another one compares.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn scope_owner() -> subc_protocol::Principal {
     subc_protocol::Principal::Reserved {
         module_id: "prefrontal-core".into(),
@@ -73,6 +78,26 @@ async fn bind_at(
     BindIdentity::new(route_root, rig.session.harness.clone(), name)
 }
 
+/// Wait until the session of `channel` is idle.
+async fn settle(rig: &mut Rig, channel: u16) {
+    broca_test_support::wait_for(
+        "scoped session becomes idle",
+        async {
+            loop {
+                let status = rig
+                    .request(channel, json!({"method": "run.status", "params": {}}))
+                    .await;
+                if result(&status)["state"] == "idle" {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+        || format!("channel {channel} never went idle"),
+    )
+    .await;
+}
+
 /// Send `prompt` on `channel` and wait for the session to go idle; returns the run id.
 async fn send_and_settle(rig: &mut Rig, channel: u16, send_id: &str) -> String {
     rig.script.push(&[Step::Text("done")]);
@@ -90,22 +115,7 @@ async fn send_and_settle(rig: &mut Rig, channel: u16, send_id: &str) -> String {
         .as_str()
         .expect("an admitted send names its run")
         .to_owned();
-    broca_test_support::wait_for(
-        "scoped session becomes idle",
-        async {
-            loop {
-                let status = rig
-                    .request(channel, json!({"method": "run.status", "params": {}}))
-                    .await;
-                if result(&status)["state"] == "idle" {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        },
-        || format!("channel {channel} never went idle"),
-    )
-    .await;
+    settle(rig, channel).await;
     run_id
 }
 
@@ -232,13 +242,12 @@ fn facts_of(rig: &Rig, run_id: &str) -> Vec<Value> {
 
 #[tokio::test]
 async fn existing_sessions_keep_their_key_and_new_scoped_sessions_use_workdir() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     let mut rig = Rig::start_with_scopes("scope-workdir").await;
     let root: PathBuf = rig.session.project_root.clone();
     let elsewhere = rig.dir.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
 
-    // Keep stamped-folder sends in this test so the process-wide comparison counters have
-    // no other test changing their matching/differing totals.
     let before = workdir_counters(&mut rig).await;
 
     let same = bind_stamped(&mut rig, 8, "stamped-same", &root).await;
@@ -351,11 +360,25 @@ async fn existing_sessions_keep_their_key_and_new_scoped_sessions_use_workdir() 
             .await;
         }
     }
+
+    // A session that came from another computer keeps that computer's path as its key.
+    let theirs = BindIdentity::new(
+        "/home/another-user/app",
+        rig.session.harness.clone(),
+        "from-another-computer",
+    );
+    rig.store
+        .record_session(&broca_core::session_addr(&theirs), &theirs)
+        .unwrap();
+    bind_stamped(&mut rig, 14, "from-another-computer", &elsewhere).await;
+    let run = send_and_settle(&mut rig, 14, "first-here").await;
+    assert_keyed_by_bind(&rig, &theirs, &[run], Some(&elsewhere)).await;
     rig.finish().await;
 }
 
 #[tokio::test]
 async fn ambiguous_and_incomplete_addresses_refuse_before_any_session_is_stored() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     let mut rig = Rig::start_with_scopes("address-refusal").await;
     let counters_before = health_metrics(&mut rig).await["session_address_refusals"].clone();
     let first = BindIdentity::new(
@@ -444,6 +467,7 @@ async fn ambiguous_and_incomplete_addresses_refuse_before_any_session_is_stored(
 
 #[tokio::test]
 async fn inventory_wait_refusals_keep_the_precise_transient_code_and_reason() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     use broca_module::registry::SessionInventoryReadiness;
     use broca_store::session_address::{InventoryUnavailable, SessionAddressError};
 
@@ -516,4 +540,150 @@ async fn inventory_wait_refusals_keep_the_precise_transient_code_and_reason() {
         .is_none());
         rig.finish().await;
     }
+}
+
+/// Admits a plan without items, and answers for the folder of a session's recorded scope.
+struct FolderOfScope {
+    folder: std::sync::Mutex<broca_fetch_plan::ScopeFolder>,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl broca_fetch_plan::PlanAdmitter for FolderOfScope {
+    async fn admit(
+        &self,
+        plan: &broca_fetch_plan::Plan,
+        _session: &BindIdentity,
+        _scope: Option<&broca_protocol::SessionScope>,
+    ) -> Result<broca_fetch_plan::Admitted, broca_fetch_plan::Refusal> {
+        Ok(broca_fetch_plan::Admitted {
+            manifest: broca_records::record::PlanManifest {
+                route_providers: Vec::new(),
+                rich_ui: None,
+                plan: broca_records::record::OpaqueJson::from_json_text(plan.text.clone()).unwrap(),
+                plan_identity: plan.identity.clone(),
+                composition_digest: plan.composition_digest.clone(),
+                fetches: vec![],
+                tools: std::sync::Arc::new(vec![]),
+                system_text: String::new(),
+                system_digest: String::new(),
+                join_version: 1,
+                role_versions: Default::default(),
+                declarations: vec![],
+            },
+        })
+    }
+
+    async fn scope_folder(
+        &self,
+        scope: &broca_protocol::SessionScope,
+    ) -> broca_fetch_plan::ScopeFolder {
+        self.asked.lock().unwrap().push(scope.scope_ref.clone());
+        self.folder.lock().unwrap().clone()
+    }
+}
+
+/// A chat came from another computer, and the person writes in the app: that message arrives over
+/// the app's own route, which names no scope and no folder. It goes by the folder of the scope the
+/// chat recorded.
+#[tokio::test]
+async fn an_apps_message_to_a_moved_chat_goes_by_the_folder_of_the_chats_scope() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    use broca_fetch_plan::ScopeFolder;
+    let mut rig = Rig::start("moved-app-message").await;
+    let here = rig.dir.join("app-here");
+    std::fs::create_dir_all(&here).unwrap();
+    let admitter = std::sync::Arc::new(FolderOfScope {
+        folder: std::sync::Mutex::new(ScopeFolder::None),
+        asked: Default::default(),
+    });
+    rig.registry().set_plan_admitter(admitter.clone());
+    let theirs = BindIdentity::new(
+        "/home/another-user/app",
+        rig.session.harness.clone(),
+        "moved",
+    );
+    rig.store
+        .record_session(&broca_core::session_addr(&theirs), &theirs)
+        .unwrap();
+    bind_stamped(&mut rig, 14, "moved", &here).await;
+    let composition = json!({"providers": []});
+    let digest = cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap();
+    rig.script.push(&[Step::Text("done")]);
+    let first = rig
+        .request(
+            14,
+            json!({"method": "session.send", "params": {
+                "prompt": "hi", "send_id": "the-owners",
+                "model": {"provider": "fake", "model": "fake"},
+                "plan": {
+                    "tool_items": [], "system_text_items": [], "step_transform_items": [],
+                    "composition": composition, "composition_digest": digest,
+                    "senders": [{"module": "occipital", "idle_start": true}],
+                },
+            }}),
+        )
+        .await;
+    assert_eq!(result(&first)["state"], "active");
+    settle(&mut rig, 14).await;
+    assert_eq!(*admitter.asked.lock().unwrap(), Vec::<String>::new());
+
+    let app = ModuleControlRequest::RouteBind {
+        route_channel: 15,
+        epoch: 1,
+        target: RouteTarget::ManagementSurface {
+            module_id: "broca".into(),
+        },
+        identity: SubcBindIdentity::new(rig.session.harness.clone(), "moved"),
+        principal: Some(subc_protocol::Principal::Reserved {
+            module_id: "occipital".into(),
+        }),
+        consumer_capabilities: None,
+        admission_facts: None,
+        scope: None,
+        role_versions: None,
+        call_mode: None,
+    };
+    let bound = rig.request(0, serde_json::to_value(app).unwrap()).await;
+    assert_eq!(bound.header.ty, FrameType::Response);
+    let gone = rig.dir.join("not-made-here-yet");
+    for (at, (folder, refused)) in [
+        (ScopeFolder::None, Some(theirs.project_root.clone())),
+        (ScopeFolder::At(gone.clone()), Some(gone)),
+        (ScopeFolder::At(here), None),
+        (ScopeFolder::Unknown, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *admitter.folder.lock().unwrap() = folder;
+        let message = json!({"method": "session.send", "params": {
+            "prompt": "from the person", "send_id": format!("the-persons-{at}"),
+            "model": {"provider": "fake", "model": "fake"},
+        }});
+        match refused {
+            Some(named) => {
+                let reply = rig.request(15, message).await;
+                assert_eq!(reply.header.ty, FrameType::Error, "case {at}");
+                let refusal: Value = serde_json::from_slice(&reply.body).unwrap();
+                assert_eq!(refusal["code"], "invalid_project_root");
+                assert_eq!(
+                    refusal["message"],
+                    format!("project root does not exist: {}", named.display())
+                );
+            }
+            None => {
+                rig.script.push(&[Step::Text("done")]);
+                let reply = rig.request(15, message).await;
+                assert_eq!(result(&reply)["state"], "active", "case {at}");
+                settle(&mut rig, 14).await;
+            }
+        }
+        assert_eq!(
+            *admitter.asked.lock().unwrap(),
+            vec!["head-moved"; at + 1],
+            "asked once for each message"
+        );
+    }
+    rig.finish().await;
 }

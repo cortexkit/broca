@@ -15,6 +15,7 @@ use broca_provider::{
 use tokio::sync::Notify;
 
 use super::*;
+use crate::content_v1::stored;
 
 #[cfg(not(feature = "test-attachments"))]
 mod release_tool_capture_tests;
@@ -489,6 +490,7 @@ async fn approved_fence_precedes_route_and_input_checks() {
     let DispatchResult::Completed(repeated) = result else {
         panic!("fenced call must return its prior result")
     };
+    let (repeated, prior) = (stored(repeated), stored(prior));
     assert_eq!(
         serde_json::to_value(repeated).unwrap(),
         serde_json::to_value(prior).unwrap()
@@ -703,7 +705,7 @@ async fn wait_for_closed_routes(conn: &ScriptedToolPlaneConnection, count: usize
 
 fn assert_completed_success(outcome: DispatchResult) {
     assert!(
-        matches!(outcome, DispatchResult::Completed(result) if !result.is_error),
+        matches!(outcome, DispatchResult::Completed(result) if !result.is_error()),
         "scripted tool call should complete successfully"
     );
 }
@@ -1481,7 +1483,7 @@ async fn legacy_dispatch_rendering_goldens() {
         let DispatchResult::Completed(result) = plane.dispatch(&ctx, &call).await else {
             panic!("legacy call did not complete");
         };
-        let rendered = crate::content_v1::tests::render_model_request(result);
+        let rendered = crate::content_v1::tests::render_model_request(stored(result));
         assert_eq!(String::from_utf8(rendered).unwrap(), golden.trim_end());
         assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 1);
     }
@@ -1517,6 +1519,7 @@ fn legacy_map_call_tool_result(id: &ToolCallId, raw: &serde_json::Value) -> Tool
         output,
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error,
     }
 }
@@ -1685,6 +1688,7 @@ fn result(text: &str) -> ToolResult {
         output: ToolOutput::Text { text: text.into() },
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: false,
     }
 }
@@ -2142,7 +2146,7 @@ async fn a_new_catalog_generation_replaces_the_snapshot_before_the_next_batch() 
         .unwrap();
     let outcome = plane.dispatch(&second, &tool_call).await;
     assert!(
-        matches!(&outcome, DispatchResult::Completed(result) if result.is_error),
+        matches!(&outcome, DispatchResult::Completed(result) if result.is_error()),
         "an ambiguous tool must not be dispatched: {outcome:?}"
     );
     plane.batch_finished(&second).await.unwrap();
@@ -2546,6 +2550,7 @@ async fn oversized_reloading_refusal_remains_an_undelivered_call() {
     let DispatchResult::Completed(result) = plane.dispatch(&ctx, &tool_call).await else {
         panic!("a final refusal must complete the call");
     };
+    let result = stored(result);
     assert!(result.is_error);
     assert!(result.cut.is_none());
     assert!(result.provider_error_code.is_none());
@@ -2605,7 +2610,7 @@ async fn module_reloading_prose_and_other_codes_do_not_trigger_resend() {
             .await
             .unwrap();
         match plane.dispatch(&ctx, &tool_call).await {
-            DispatchResult::Completed(result) => assert!(result.is_error),
+            DispatchResult::Completed(result) => assert!(result.is_error()),
             other => panic!("expected a terminal refusal, got {other:?}"),
         }
         assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 1);
@@ -2633,6 +2638,7 @@ async fn tool_role_refusals_are_permanent_keep_detail_and_never_resend() {
         let DispatchResult::Completed(result) = plane.dispatch(&ctx, &call).await else {
             panic!("not terminal")
         };
+        let result = stored(result);
         assert!(result.is_error);
         assert_eq!(
             result.output,
@@ -2746,7 +2752,7 @@ async fn a_rejection_that_is_not_pre_send_is_never_redispatched() {
         .unwrap();
 
     match plane.dispatch(&ctx, &tool_call).await {
-        DispatchResult::Completed(result) => assert!(result.is_error),
+        DispatchResult::Completed(result) => assert!(result.is_error()),
         other => panic!("expected a model-visible rejection, got {other:?}"),
     }
     assert_eq!(
@@ -3204,19 +3210,20 @@ fn fence_does_not_cross_session_dedup() {
     fence.insert(
         &batch,
         (session_key("/tmp/a", "runner", "sessionA"), id.clone()),
-        result("A"),
+        result("A").into(),
     );
 
     // Session B's identically-named call is NOT a fence hit (different session key).
-    assert_eq!(
-        fence.get(&(session_key("/tmp/b", "runner", "sessionB"), id.clone())),
-        None,
+    assert!(
+        fence
+            .get(&(session_key("/tmp/b", "runner", "sessionB"), id.clone()))
+            .is_none(),
         "the same tool_call_id under a DIFFERENT session must not be a fence hit"
     );
     // Session A's repeat IS a hit (same session + id) and returns the exact fenced result.
     let hit = fence.get(&(session_key("/tmp/a", "runner", "sessionA"), id));
     assert_eq!(
-        hit,
+        hit.map(stored),
         Some(result("A")),
         "session A's repeat call returns its original result"
     );
@@ -3231,11 +3238,11 @@ fn fence_eviction_stays_within_the_batchs_session() {
     let a = session_key("/tmp/a", "runner", "sessionA");
     let b = session_key("/tmp/b", "runner", "sessionB");
     let id = ToolCallId("c1".into());
-    fence.insert(&batch, (a.clone(), id.clone()), result("A"));
-    fence.insert(&batch, (b.clone(), id.clone()), result("B"));
+    fence.insert(&batch, (a.clone(), id.clone()), result("A").into());
+    fence.insert(&batch, (b.clone(), id.clone()), result("B").into());
     fence.evict_batch(&(a.clone(), batch));
     assert!(fence.get(&(a, id.clone())).is_none());
-    assert_eq!(fence.get(&(b, id)), Some(result("B")));
+    assert_eq!(fence.get(&(b, id)).map(stored), Some(result("B")));
 }
 
 /// EVICTION: a batch's fence entries are gone after its terminal — bounded growth.
@@ -3249,17 +3256,17 @@ fn fence_evicts_a_batchs_entries_on_terminal() {
     fence.insert(
         &b1,
         (session.clone(), ToolCallId("c1".into())),
-        result("r1"),
+        result("r1").into(),
     );
     fence.insert(
         &b1,
         (session.clone(), ToolCallId("c2".into())),
-        result("r2"),
+        result("r2").into(),
     );
     fence.insert(
         &b2,
         (session.clone(), ToolCallId("c3".into())),
-        result("r3"),
+        result("r3").into(),
     );
     assert_eq!(fence.len(), 3);
 
@@ -3417,8 +3424,11 @@ async fn a_non_compaction_hook_providers_tool_and_hook_routes_share_one_identity
         conn.route_open_role_within(
             "dual",
             &ctx.bind,
-            "step-transform-provider",
-            "v2",
+            crate::connection::ServedRole {
+                name: "step-transform-provider",
+                version: "v2",
+                surface: crate::connection::RoleSurface::Tools,
+            },
             None,
             crate::RouteOpenRetry::default_patience(),
         )
@@ -3849,7 +3859,7 @@ async fn a_waiting_aft_bash_reply_after_120s_completes_the_call() {
     )
     .await;
     assert!(
-        matches!(&outcome, DispatchResult::Completed(result) if !result.is_error),
+        matches!(&outcome, DispatchResult::Completed(result) if !result.is_error()),
         "a waiting bash call must outlast a 150s reply; got {outcome:?}"
     );
     assert!(elapsed >= Duration::from_secs(150), "elapsed {elapsed:?}");
@@ -4114,6 +4124,44 @@ mod scope_carrier {
             .cached_route_channel_for_scope(&ctx.bind, ctx.scope.as_ref(), "aft")
             .expect("the batch opened a route");
         RouteHandle::synthetic(channel)
+    }
+
+    /// The folder a session works in now is the one its scope names at whatever epoch it is live,
+    /// and not knowing it yet is told apart from there being none.
+    #[tokio::test]
+    async fn a_scopes_folder_comes_from_its_live_epoch() {
+        use broca_fetch_plan::ScopeFolder;
+        let describer = ScriptedDescriber::default();
+        let head = scope("head", 1);
+        let folder = |answer: Result<DescribedScope, String>| {
+            describer.script("head", vec![answer]);
+            scope_folder(&describer, &head)
+        };
+        let mut moved = live("head", 7, "none").unwrap();
+        assert_eq!(folder(Ok(moved.clone())).await, ScopeFolder::None);
+        let stamp = moved.stamp.take().unwrap();
+        moved.stamp = Some(stamp.with_workdir(Some("/here/app".into())));
+        assert_eq!(
+            folder(Ok(moved.clone())).await,
+            ScopeFolder::At("/here/app".into())
+        );
+        let not_live = |owner_synced, owner_configured| DescribedScope {
+            status: ScopeStatus::NotLive,
+            scope_epoch: None,
+            owner_synced,
+            owner_configured,
+            stamp: None,
+        };
+        assert_eq!(
+            folder(Ok(not_live(false, true))).await,
+            ScopeFolder::Unknown
+        );
+        assert_eq!(folder(Ok(not_live(true, true))).await, ScopeFolder::None);
+        assert_eq!(folder(Ok(not_live(false, false))).await, ScopeFolder::None);
+        assert_eq!(
+            folder(Err("no connection".into())).await,
+            ScopeFolder::Unknown
+        );
     }
 
     /// Start a scoped batch of one `read` call under `head` epoch 1, as run `r`.
@@ -5215,6 +5263,7 @@ mod scope_carrier {
         let (scoped, read) = started(&plane).await;
         match plane.dispatch(&scoped, &read).await {
             DispatchResult::Completed(result) => {
+                let result = stored(result);
                 assert!(result.is_error);
                 let ToolOutput::Error { message, .. } = &result.output else {
                     panic!("expected an error result, got {result:?}");
@@ -5258,7 +5307,7 @@ mod scope_carrier {
                 code,
                 detail,
             } => {
-                assert!(result.is_error);
+                assert!(result.is_error());
                 assert_eq!(code, "tool_major_changed");
                 assert_eq!(
                     detail,
@@ -5869,7 +5918,7 @@ mod call_keepalive {
             };
             let (outcome, enqueued) = tokio::join!(dispatch, work);
             assert!(
-                matches!(outcome, DispatchResult::Completed(ref r) if !r.is_error),
+                matches!(outcome, DispatchResult::Completed(ref r) if !r.is_error()),
                 "{outcome:?}"
             );
             assert_eq!(enqueued.elapsed(), Duration::from_secs(110));

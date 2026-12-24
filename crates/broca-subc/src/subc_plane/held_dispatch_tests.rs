@@ -251,15 +251,19 @@ impl ProviderHeldLifecycle for Rig {
             "lifecycle acted before the held record sync"
         );
         self.waits.fetch_add(1, Ordering::SeqCst);
-        DispatchResult::Completed(ToolResult {
-            tool_call_id: call.tool_call_id.clone(),
-            output: ToolOutput::Text {
-                text: "late terminal".into(),
-            },
-            cut: None,
-            provider_error_code: None,
-            is_error: false,
-        })
+        DispatchResult::Completed(
+            ToolResult {
+                tool_call_id: call.tool_call_id.clone(),
+                output: ToolOutput::Text {
+                    text: "late terminal".into(),
+                },
+                cut: None,
+                provider_error_code: None,
+                refused: false,
+                is_error: false,
+            }
+            .into(),
+        )
     }
 }
 
@@ -405,7 +409,7 @@ fn completed(result: DispatchResult) -> ToolResult {
     let DispatchResult::Completed(result) = result else {
         panic!("expected completed result, got {result:?}")
     };
-    result
+    crate::content_v1::stored(result)
 }
 
 #[tokio::test]
@@ -558,7 +562,8 @@ async fn installing_the_runtime_declares_held_replies_and_stages_eligible_calls(
                 &call.tool_call_id,
                 &json!({"content":[{"type":"text","text":"terminal"}]})
             )
-            .0,
+            .0
+            .result,
             "installed={installed}: ordinary terminal text keeps its legacy bytes"
         );
     }

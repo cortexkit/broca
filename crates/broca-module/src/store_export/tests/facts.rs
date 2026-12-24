@@ -75,6 +75,42 @@ async fn how_a_reply_is_shown_travels() {
     assert_eq!(last.get("rich_ui"), None);
 }
 
+/// Logs of an older form lack some of the facts that reads show beside a message, so a message from
+/// such a log is served with none of them. That goes for the model of a reply too.
+#[tokio::test]
+async fn a_reply_served_without_display_facts_names_no_model() {
+    let mut runs = Runs::new(&Shape::production(0), 0);
+    let steps = [
+        runs.start("r1"),
+        runs.tool_step("r1", 1, 1),
+        runs.finish("r1", 2),
+    ];
+    let mut batches = steps.concat();
+    let is_reply = |batch: &&mut Vec<Record>| {
+        let mut records = batch.iter();
+        records.any(|record| matches!(record, Record::Assistant(_)))
+    };
+    let first = batches.iter_mut().find(is_reply).unwrap();
+    for record in first {
+        if let Record::EntryFacts(facts) = record {
+            Arc::make_mut(facts).no_display_facts = Some(true);
+        }
+    }
+    let session = session(batches).await;
+    let _served = ServedModel::set(true);
+    let newest = Served::of(&session).newest;
+    let parts = MemoryParts::default();
+    let exported = neutral_messages(&session, &parts, 0, newest, &unread()).await;
+    let exported = exported.unwrap();
+    let replies = exported
+        .iter()
+        .filter(|message| message.entry.role == NeutralRole::Assistant);
+    let named: Vec<_> = replies
+        .map(|message| message.facts.contains_key("reply_model"))
+        .collect();
+    assert_eq!(named, [false, true]);
+}
+
 /// A message whose calls aren't all answered is half a turn, whatever its run is said to do.
 #[tokio::test]
 async fn a_turn_with_open_calls_is_refused() {

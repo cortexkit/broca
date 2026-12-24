@@ -2,7 +2,7 @@
 //! module owns runner cancellation, durability attribution, and the output byte ceiling.
 
 use async_trait::async_trait;
-use broca_protocol::BindIdentity;
+use broca_protocol::{content::ResultCut, BindIdentity};
 use broca_records::{record::HookOp, record::Hooks, record::OpaqueJson, record::PlanManifest};
 pub use cortexkit_role_step_transform_provider::{
     answer::HookAnswer,
@@ -15,6 +15,7 @@ use cortexkit_role_step_transform_provider::{
         check_reduction, hook_order, Declaration, Hook, OnUnavailable, Op, Phase, Subscription,
     },
 };
+use cortexkit_role_tool_provider::result::text_lines;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -221,6 +222,12 @@ pub struct Trace {
     pub unavailable: Vec<String>,
 }
 impl Trace {
+    /// The trace of a tool result's hooks. It never keeps the text from before them: that may hold
+    /// exactly what a hook took out.
+    pub fn without_subject(&self) -> Option<Box<Hooks>> {
+        self.metadata(Value::Null, Value::Null, false)
+    }
+
     pub fn metadata(
         &self,
         original: Value,
@@ -238,6 +245,161 @@ impl Trace {
             unavailable: (!self.unavailable.is_empty()).then(|| self.unavailable.clone()),
         }))
     }
+}
+
+/// The most bytes a tool result's text parts take in a hook call, as the compact JSON of `blocks`.
+pub const HOOK_BLOCKS_MAX_BYTES: usize = 1_048_576;
+
+/// The text parts of a tool result while its hooks run: one for each of the subject's `blocks`.
+#[derive(Clone, Debug, Default)]
+pub struct ToolTexts {
+    pub parts: Vec<ToolText>,
+    /// What is missing at the end of the texts the hooks saw.
+    pub left_out: Option<ResultCut>,
+}
+
+/// Where the additions of the hooks stand in one text part. They don't count toward the model's
+/// limits and no cut takes them away, unlike the text between them.
+#[derive(Clone, Copy, Debug)]
+pub struct ToolText {
+    /// Which of the result's text parts this is, counted before any was cut away.
+    pub index: usize,
+    /// How many bytes at the start and at the end of the text hooks added.
+    before: usize,
+    after: usize,
+    /// A hook replaced the text, so the text between the additions isn't the tool's own any more.
+    pub replaced: bool,
+}
+
+impl ToolText {
+    /// The additions before, the text itself and the additions after.
+    pub fn split<'t>(&self, block: &'t str) -> (&'t str, &'t str, &'t str) {
+        let (before, rest) = block.split_at(self.before);
+        let (body, after) = rest.split_at(rest.len() - self.after);
+        (before, body, after)
+    }
+
+    pub fn has_additions(&self) -> bool {
+        self.before + self.after > 0
+    }
+
+    fn note(&mut self, op: &Operation) {
+        match op {
+            Operation::Prepend { text, .. } => self.before += text.len(),
+            Operation::Append { text, .. } => self.after += text.len(),
+            Operation::Replace { .. } => {
+                (self.before, self.after, self.replaced) = (0, 0, true);
+            }
+            _ => unreachable!("unknown operations are refused before they are applied"),
+        }
+    }
+}
+
+impl ToolTexts {
+    fn new(count: usize, left_out: Option<ResultCut>) -> Self {
+        let parts = (0..count).map(|index| ToolText {
+            index,
+            before: 0,
+            after: 0,
+            replaced: false,
+        });
+        Self {
+            parts: parts.collect(),
+            left_out,
+        }
+    }
+
+    fn note(&mut self, op: &Operation) {
+        let block = op.block().expect("checked block index") as usize;
+        self.parts[block].note(op);
+    }
+
+    /// Cuts the result's own text so that `blocks` fits [`HOOK_BLOCKS_MAX_BYTES`]: the first part
+    /// that doesn't fit is cut, and the parts after it go, except for what hooks added to them.
+    /// False when the additions alone don't fit.
+    fn bound(&mut self, blocks: &mut Vec<String>) -> bool {
+        const BRACKETS: usize = 2;
+        const QUOTES_AND_COMMA: usize = 3;
+        let mut left = HOOK_BLOCKS_MAX_BYTES + 1 - BRACKETS;
+        for (text, block) in self.parts.iter().zip(&*blocks) {
+            if text.has_additions() {
+                let (before, _, after) = text.split(block);
+                let added = QUOTES_AND_COMMA + json_bytes(before) + json_bytes(after);
+                let Some(rest) = left.checked_sub(added) else {
+                    return false;
+                };
+                left = rest;
+            }
+        }
+        let mut cut: Option<ResultCut> = None;
+        let mut gone = Vec::new();
+        for (at, (text, block)) in self.parts.iter().zip(blocks.iter_mut()).enumerate() {
+            let around = if text.has_additions() {
+                0
+            } else {
+                QUOTES_AND_COMMA
+            };
+            let body = text.split(block).1;
+            let kept = match left.checked_sub(around) {
+                Some(room) if cut.is_none() => json_prefix(body, room),
+                _ => 0,
+            };
+            if cut.is_none() && kept == body.len() && around <= left {
+                left -= around + json_bytes(body);
+                continue;
+            }
+            let omitted = ResultCut::new(
+                text_lines(body) - text_lines(&body[..kept]),
+                body.len() - kept,
+            );
+            cut = crate::uncut_result::add_cuts(cut, Some(omitted));
+            let start = text.before + kept;
+            block.replace_range(start..start + omitted.bytes_omitted, "");
+            if block.is_empty() {
+                gone.push(at);
+            }
+        }
+        for at in gone.into_iter().rev() {
+            self.parts.remove(at);
+            blocks.remove(at);
+        }
+        self.left_out = crate::uncut_result::add_cuts(self.left_out, cut);
+        true
+    }
+}
+
+/// The bytes a character takes in a compact JSON string, as `serde_json` writes it.
+fn json_char_bytes(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        '\0'..='\u{1f}' => 6,
+        ch => ch.len_utf8(),
+    }
+}
+
+fn json_bytes(text: &str) -> usize {
+    text.chars().map(json_char_bytes).sum()
+}
+
+/// How much of `text` takes at most `budget` bytes in a JSON string: all of it, or its last
+/// complete line that fits. When not even the first line fits, the last character that does, and
+/// never the first half of a `\r\n`.
+fn json_prefix(text: &str, budget: usize) -> usize {
+    let (mut used, mut line_end) = (0, 0);
+    for (at, ch) in text.char_indices() {
+        used += json_char_bytes(ch);
+        if used > budget {
+            let mid_pair = ch == '\n' && text[..at].ends_with('\r');
+            return match line_end {
+                0 => at - usize::from(mid_pair),
+                end => end,
+            };
+        }
+        if ch == '\n' {
+            line_end = at + 1;
+        }
+    }
+    text.len()
 }
 
 /// Why a live hook chain was cancelled, distinct from provider unavailability.
@@ -260,6 +422,8 @@ pub struct ChainOutput {
     pub refusal: Option<(String, String, bool)>,
     pub cancellation: Option<HookCancellation>,
     pub ask: Option<broca_records::record::DeferredAsk>,
+    /// How a tool result's texts are made up; `None` for every other subject.
+    pub tool_texts: Option<ToolTexts>,
 }
 impl ChainOutput {
     fn fallback(&self, remaining: &[(&HookItem, &Subscription, &Declaration)]) -> Self {
@@ -297,6 +461,28 @@ impl HookRuntime<'_> {
         &self,
         subject: Subject,
         trace: Trace,
+        observe: impl FnMut(&ChainOutput) -> bool,
+    ) -> ChainOutput {
+        self.run_chain(subject, trace, None, observe).await
+    }
+
+    /// The hooks of a tool result, whose subject lists its text parts. `left_out` is what an earlier
+    /// cut already took off their end.
+    pub(crate) async fn post_tool_chain(
+        &self,
+        subject: Subject,
+        trace: Trace,
+        left_out: Option<ResultCut>,
+    ) -> ChainOutput {
+        let texts = ToolTexts::new(subject.blocks().map_or(0, <[String]>::len), left_out);
+        self.run_chain(subject, trace, Some(texts), |_| true).await
+    }
+
+    async fn run_chain(
+        &self,
+        subject: Subject,
+        trace: Trace,
+        tool_texts: Option<ToolTexts>,
         mut observe: impl FnMut(&ChainOutput) -> bool,
     ) -> ChainOutput {
         let matching = self.plan.matching(&subject);
@@ -307,17 +493,28 @@ impl HookRuntime<'_> {
             refusal: None,
             cancellation: None,
             ask: None,
+            tool_texts,
         };
         if !observe(&output.fallback(&matching)) {
             std::future::pending::<()>().await;
         }
         for (index, (item, sub, declaration)) in matching.iter().enumerate() {
+            // A result whose additions alone are over the bound can't be sent to a further hook,
+            // which is then unavailable for it.
+            let fits = match (&mut output.tool_texts, &mut output.subject) {
+                (Some(texts), Subject::PostTool { blocks, .. }) => texts.bound(blocks),
+                _ => true,
+            };
+            // `tool_texts.left_out` says how many lines and bytes are missing at the end of the
+            // texts. The hook contract gets an optional member `cut` for it. `HookCall` of the
+            // hook library in use here doesn't have that member yet; it is to be set on `call`.
             let call = HookCall::new(output.subject.clone())
                 .with_item(item.preset.clone(), item.params.clone());
             let answer = tokio::select! {
                 biased;
                 _ = cancelled(self.cancel) => HookCompletion::Cancelled(HookCancellation::CallerCancel),
                 _ = cancelled(self.stop) => HookCompletion::Cancelled(HookCancellation::StopRequested),
+                _ = std::future::ready(()), if !fits => HookCompletion::Answer(None),
                 answer = tokio::time::timeout(std::time::Duration::from_millis(sub.budget_ms.min(STEP_TRANSFORM_HOOK_CAP)),
                     self.plane.hook(&item.provider, self.bind, self.scope, call)) => HookCompletion::Answer(answer.ok().and_then(Result::ok)),
             };
@@ -377,6 +574,9 @@ impl HookRuntime<'_> {
                         _ => unreachable!("check_answer permits ops only on text subjects"),
                     };
                     *blocks = apply_ops(blocks, &ops).expect("checked block indices");
+                    if let Some(texts) = &mut output.tool_texts {
+                        ops.iter().for_each(|op| texts.note(op));
+                    }
                     output
                         .trace
                         .ops

@@ -27,6 +27,7 @@
 //! - **What happens to a part that no row can hold** ([`Unstored`]). A sealed file must hold every
 //!   message in full, so there the message is refused. A chat that moves goes on without the part.
 
+use std::collections::BTreeSet;
 use std::io;
 
 use cortexkit_role_compaction::read::Entry;
@@ -44,8 +45,8 @@ mod result_form;
 mod signatures;
 
 pub use conversion::{
-    add_imported_facts, carries_results, is_minted, read_closed, reply_model, tag_through,
-    ClosedMessage, ClosedRow, Row, RowMedium,
+    add_imported_facts, add_served_facts, carries_results, is_minted, read_closed, reply_model,
+    served_entry, tag_through, ClosedMessage, ClosedRow, Row, RowMedium,
 };
 pub use convert::{
     convert, restore, restore_source, BlockPlace, CarriedPlace, Converted, MessagePlace, NewCallId,
@@ -66,9 +67,20 @@ pub struct NeutralMessage {
     /// times and parts in order. A tool part holds its result.
     ///
     /// In a row a part's id is its position among the message's blocks. The producer gives the
-    /// harness's own ids. Converting replaces them, also where `facts`, `media` and `signatures`
-    /// name a part.
+    /// harness's own ids. Converting replaces them, also where `facts`, `media`, `signatures` and
+    /// `left_out` name a part.
+    ///
+    /// The parts that `left_out` names are here too, with the digest that includes them, although
+    /// `session.entries` doesn't serve them: [`served_entry`] takes them out.
     pub entry: Entry,
+    /// The ids of the parts of `entry` that were never in the message: thinking that its harness
+    /// showed beside a reply but kept outside it, so no model gets it. Each is a reasoning part
+    /// without a signature. Empty for nearly all messages.
+    ///
+    /// Only a sealed row can hold this ([`Results::Inline`]). In a chat that goes on, the row that a
+    /// model is sent and the one that is closed later are the same, so nothing has to tell them
+    /// apart, and [`convert`] stores such a part like any other.
+    pub left_out: BTreeSet<String>,
     /// The highest `§N§` number given before this message. A message can have no numbered part,
     /// and a chat can skip numbers, so this can't be derived from the parts.
     ///

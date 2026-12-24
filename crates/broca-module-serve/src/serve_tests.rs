@@ -488,6 +488,41 @@ async fn tag_checkpoint_mismatch_logs_expected_and_sent() {
     assert!(!format!("{logs:?}").contains("/private/project"));
 }
 
+/// An import whose history doesn't decode names no single member at fault, and the decoder's error
+/// quotes the value it stopped at: a message of the chat. The reply may say so to the caller who
+/// sent it; the log, which a person hands to others, may not.
+#[tokio::test]
+async fn a_refused_import_logs_no_word_of_the_chat() {
+    let session = BrocaBindIdentity::new("/private/project", "runner", "import-log");
+    let bind = import_log_bind();
+    let secret = "my diagnosis came back today";
+    let origin = serde_json::json!({"kind": "import", "source_ref": "thalamus:ses_head"});
+    for (method, params) in [
+        (
+            OP_IMPORT,
+            serde_json::json!({
+                "import_id": "imp-1",
+                "messages": [{"role": "user", "content": secret}],
+                "origin": origin,
+            }),
+        ),
+        (
+            OP_IMPORT,
+            serde_json::json!({"import_id": "imp-1", "source": secret, "origin": origin}),
+        ),
+        (
+            OP_INSTALL_VIEW,
+            serde_json::json!({"view": {}, "tag_checkpoint": secret, "other": 1}),
+        ),
+    ] {
+        let (frame, logs) = import_log_request(method, params, &session, &bind).await;
+        let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body["code"], "invalid_params", "{body}");
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert!(!format!("{logs:?}").contains(secret), "{logs:?}");
+    }
+}
+
 /// A refused inline import logs one INFO line with the operation, the wire code and the refused
 /// member, while the reply keeps the old code-only bytes.
 #[tokio::test]
@@ -1080,6 +1115,7 @@ fn result_envelope_preserves_legacy_json_shape() {
                 part_orders: Vec::new(),
                 host_parts: Vec::new(),
                 host_frames: None,
+                joined_sends: Vec::new(),
                 runner_entry: None,
                 file_names: Vec::new(),
                 described: None,
@@ -1118,6 +1154,7 @@ fn result_envelope_preserves_legacy_json_shape() {
                 part_orders: Vec::new(),
                 host_parts: Vec::new(),
                 host_frames: None,
+                joined_sends: Vec::new(),
                 runner_entry: None,
                 file_names: Vec::new(),
                 described: None,
@@ -1241,6 +1278,7 @@ async fn an_oversized_subscribe_unit_ends_the_stream_with_a_typed_error() {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         },
     };
@@ -1841,6 +1879,15 @@ impl ServeHandler for GatedStatusHandler {
             self.release.notified().await;
         }
         Ok(())
+    }
+
+    async fn authorize_session_owner(
+        &self,
+        session: &BrocaBindIdentity,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        _scope: &broca_protocol::SendScope,
+    ) -> Result<(), ServeError> {
+        self.authorize_session(session, principal).await
     }
 
     async fn send(&self, _req: SendRequest) -> Result<SendResponse, ServeError> {
@@ -4410,7 +4457,12 @@ async fn a_cancelled_write_that_started_finishes_and_answers_normally() {
     bind_test_route(&mut daemon, "writing").await;
     // The write's authorization holds it after it took its turn.
     test_request(&mut daemon, OP_WARM, 3).await;
-    handler.entered.notified().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        handler.entered.notified(),
+    )
+    .await
+    .expect("the write asks for its authorization");
     write_frame(&mut daemon, &cancel_frame(1, 3)).await.unwrap();
     write_frame(
         &mut daemon,

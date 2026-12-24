@@ -84,7 +84,9 @@ fn apply_to_targets(targets: &[PathBuf]) -> Result<u64, ()> {
 }
 
 fn doctor_state_root() -> Result<PathBuf, ()> {
-    broca_module_serve::state_root::resolve_state_root_with(doctor_env).map_err(|_| ())
+    broca_module_serve::state_root::resolve_state_root_with(doctor_env)
+        .map(broca_module_serve::state_root::follow_link)
+        .map_err(|_| ())
 }
 
 fn doctor_env(key: &str) -> Option<std::ffi::OsString> {

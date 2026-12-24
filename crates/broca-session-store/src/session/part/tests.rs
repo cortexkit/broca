@@ -28,6 +28,7 @@ cipher_tests!(
     a_reference_outlives_every_change_that_keeps_its_messages,
     a_reference_ends_with_the_message_it_names,
     an_undone_message_is_not_found,
+    facts_after_an_undo_into_a_segment_are_the_new_messages_own,
     a_reader_goes_on_after_the_owner_replaced_a_page,
 );
 
@@ -455,6 +456,37 @@ async fn undo_to_round_one(session: &mut Session<&MemoryBackend>) {
 /// A message that an undo dropped isn't found by its id, though another one has its place now, nor
 /// by the key of its call, though the records of the call stay. It makes no difference whether the
 /// undone messages were sealed before.
+/// An undo into the middle of a sealed segment leaves the segment's object as it is and only ends
+/// it earlier, so the undone messages' facts still lie in it, under numbers that the messages
+/// written since have, too. Read alone, the facts are those of the messages a reader is served.
+fn facts_after_an_undo_into_a_segment_are_the_new_messages_own(cipher: Cipher) {
+    let backend = MemoryBackend::default();
+    block_on(async {
+        let mut session = chat(&backend, cipher, 3, 1).await;
+        let before = session.sealed_part().await.unwrap().unwrap();
+        let before = open(&backend, cipher, &before).await.unwrap();
+        let undone = before.entry(ROUND + 1).await.unwrap().unwrap();
+        undo_to_round_one(&mut session).await;
+        rounds(&mut session, 2..4, "").await;
+        seal_before(&mut session, 3).await;
+
+        let part = session.sealed_part().await.unwrap().unwrap();
+        let last = part.through.ordinal;
+        let part = open(&backend, cipher, &part).await.unwrap();
+        let served = part.entries(1, PageDirection::Forward, ALL).await.unwrap();
+        let served: Vec<_> = served
+            .into_iter()
+            .map(|entry| entry.state.facts.unwrap())
+            .collect();
+        let read = part.facts_back(last, ALL).await.unwrap();
+        let numbers: Vec<_> = read.iter().map(|facts| facts.ordinal).collect();
+        assert_eq!(numbers, (1..=last).collect::<Vec<_>>());
+        assert_eq!(read, served);
+        let resent = &read[ROUND as usize];
+        assert_ne!(resent.mid, undone.state.facts.unwrap().mid);
+    });
+}
+
 fn an_undone_message_is_not_found(cipher: Cipher) {
     for sealed in [1, 3] {
         let backend = MemoryBackend::default();

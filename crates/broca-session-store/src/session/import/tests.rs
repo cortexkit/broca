@@ -180,6 +180,7 @@ fn receipt() -> ImportReceipt {
         imported_messages: 3,
         dropped_system_messages: 1,
         sealed_move: None,
+        move_id: None,
     }
 }
 

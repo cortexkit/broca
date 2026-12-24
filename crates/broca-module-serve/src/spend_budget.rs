@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -6,15 +7,17 @@ use tokio::time::Instant;
 use broca_catalog::runtime::CatalogSnapshot;
 use broca_core::{AuthSelection, ChargeBasis};
 use broca_module_serve::account_routing::ListingCache;
-use broca_protocol::spend_budget::{self as wire, ReleaseReply, ReleaseRequest, VerdictRequest};
+use broca_protocol::spend_budget::{
+    self as wire, ReleaseReply, ReleaseRequest, UnpricedVerdictRequest, VerdictRequest,
+};
 use broca_protocol::{BindIdentity, SessionScope};
 use broca_provider::spec::CostSchedule;
-use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
+use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question, CHECK_BOUND};
 use broca_subc::{CatalogEntry, RouteHandle, RouteOpenRetry, ScopeDescriber, SubcConnection};
 use serde::Serialize;
 use serde_json::Value;
+use subc_protocol::scope::ScopeStatus;
 
-const BOUND: Duration = Duration::from_millis(300);
 static OUTAGE: Mutex<bool> = Mutex::new(false);
 
 pub(crate) struct Client {
@@ -22,7 +25,61 @@ pub(crate) struct Client {
     identity: BindIdentity,
     scope: Arc<dyn ScopeDescriber>,
     listing: Arc<ListingCache>,
+    confirmed: LastConfirmed,
     route: tokio::sync::Mutex<Option<(String, RouteHandle)>>,
+    bound: Duration,
+}
+
+/// The spending service's module, and what it declares that it takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Owner {
+    module: String,
+    /// It takes a question without an estimate that adds to a hold.
+    extends_unpriced: bool,
+}
+
+/// The agent and project a question is about, as far as the daemon confirms them.
+#[derive(Clone, Default)]
+struct Attribution {
+    agent_id: Option<String>,
+    project_id: Option<String>,
+}
+
+/// The last attribution the daemon confirmed for each scope, by the scope's ref.
+///
+/// After a restart the daemon knows no scope until the scope's owner has told it again, which has
+/// taken 40 s. Without this, the limits set for one agent or project would not be checked in that
+/// time. The daemon keeps a scope's agent and project within one epoch, so an older answer for
+/// the same epoch is as good as a new one.
+#[derive(Default)]
+struct LastConfirmed(Mutex<HashMap<String, (SessionScope, Attribution)>>);
+
+impl LastConfirmed {
+    /// Each worker's scope is new, so all are dropped once this many have come together. A scope
+    /// that still sends requests is noted again when its next one is checked.
+    const MAX: usize = 4096;
+
+    fn note(&self, scope: &SessionScope, attribution: &Attribution) {
+        let mut confirmed = self.0.lock().unwrap();
+        if confirmed.len() >= Self::MAX && !confirmed.contains_key(&scope.scope_ref) {
+            confirmed.clear();
+        }
+        let known = (scope.clone(), attribution.clone());
+        confirmed.insert(scope.scope_ref.clone(), known);
+    }
+
+    fn get(&self, scope: &SessionScope) -> Option<Attribution> {
+        let confirmed = self.0.lock().unwrap();
+        let (known, attribution) = confirmed.get(&scope.scope_ref)?;
+        (known == scope).then(|| attribution.clone())
+    }
+
+    fn forget(&self, scope: &SessionScope) {
+        let mut confirmed = self.0.lock().unwrap();
+        if (confirmed.get(&scope.scope_ref)).is_some_and(|(known, _)| known == scope) {
+            confirmed.remove(&scope.scope_ref);
+        }
+    }
 }
 
 enum Unanswered {
@@ -42,13 +99,22 @@ impl Client {
             identity,
             scope,
             listing,
+            confirmed: Default::default(),
             route: Default::default(),
+            bound: CHECK_BOUND,
         }
     }
 
-    async fn owner_module(&self) -> Result<String, Unanswered> {
+    /// Waits long enough for a stand-in on a loaded machine, in tests that need its answer.
+    #[cfg(test)]
+    pub(crate) fn patient(mut self) -> Self {
+        self.bound = Duration::from_secs(30);
+        self
+    }
+
+    async fn owner(&self) -> Result<Owner, Unanswered> {
         let entries = self.conn.catalog_roster().await.map_err(unavailable)?;
-        owner_module(&entries).map(str::to_owned)
+        owner(&entries)
     }
 
     async fn route(&self, module: &str) -> Result<RouteHandle, Unanswered> {
@@ -79,47 +145,73 @@ impl Client {
         &self,
         session: &BindIdentity,
         scope: Option<&SessionScope>,
-        request: &mut VerdictRequest,
         deadline: Instant,
-    ) {
-        request.agent_id = None;
-        request.project_id = None;
-        let Some(scope) = scope else { return };
+    ) -> Attribution {
+        let Some(scope) = scope else {
+            return Attribution::default();
+        };
         // A slow describe must leave time for the owner to check overall and sign-in limits.
         let describe_budget = deadline.saturating_duration_since(Instant::now()) / 2;
-        let stamp = tokio::time::timeout(describe_budget, async {
-            let principal: subc_protocol::Principal =
-                serde_json::from_value(serde_json::to_value(&scope.owner).ok()?).ok()?;
-            let described = self
-                .scope
-                .describe(&principal, &scope.scope_ref)
-                .await
-                .ok()?;
-            described.stamp.filter(|stamp| {
-                stamp.scope_epoch == scope.scope_epoch
-                    && stamp.scope_ref == scope.scope_ref
-                    && stamp.owner == principal
-            })
+        let described = tokio::time::timeout(describe_budget, async {
+            let principal: subc_protocol::Principal = serde_json::to_value(&scope.owner)
+                .and_then(serde_json::from_value)
+                .map_err(|error| format!("unreadable scope owner: {error}"))?;
+            let described = self.scope.describe(&principal, &scope.scope_ref).await?;
+            Ok::<_, String>((principal, described))
         })
-        .await;
-        let Ok(Some(stamp)) = stamp else {
-            tracing::warn!(target: "budget", session = %session.session, "could not confirm the session scope; checking spend without agent or project attribution");
-            return;
+        .await
+        .unwrap_or_else(|_| Err("the daemon did not answer in time".into()));
+        // Only an answer about the scope itself may end what an earlier one confirmed.
+        let (stamp, reason, answered) = match described {
+            Ok((_, described))
+                if described.status == ScopeStatus::NotLive
+                    && !described.owner_synced
+                    && described.owner_configured =>
+            {
+                let reason = "the scope's owner has not synced since the daemon started";
+                (None, reason.to_owned(), false)
+            }
+            Ok((principal, described)) => {
+                let reason = format!(
+                    "the daemon does not confirm the recorded scope: {:?}",
+                    described.status
+                );
+                let stamp = described.stamp.filter(|stamp| {
+                    stamp.scope_epoch == scope.scope_epoch
+                        && stamp.scope_ref == scope.scope_ref
+                        && stamp.owner == principal
+                });
+                (stamp, reason, true)
+            }
+            Err(reason) => (None, reason, false),
+        };
+        let Some(stamp) = stamp else {
+            if answered {
+                self.confirmed.forget(scope);
+            } else if let Some(known) = self.confirmed.get(scope) {
+                tracing::info!(target: "budget", session = %session.session, %reason, "checking spend with the agent and project the daemon confirmed last");
+                return known;
+            }
+            tracing::warn!(target: "budget", session = %session.session, %reason, "could not confirm the session scope; checking spend without agent or project attribution");
+            return Attribution::default();
         };
         let attrs = stamp.attributes;
         let agent = attrs.agent_id.or(attrs.on_behalf_of_agent);
         // Ordinary head scopes don't freeze an agent ID. The daemon keeps the scoped agent
         // stable within an epoch, and routing attributes from the same confirmed stamp.
-        if scope
+        let confirmed = scope
             .agent_id
             .as_ref()
-            .is_none_or(|frozen| Some(frozen) == agent.as_ref())
-        {
-            request.agent_id = agent;
-        } else {
+            .is_none_or(|frozen| Some(frozen) == agent.as_ref());
+        if !confirmed {
             tracing::warn!(target: "budget", session = %session.session, "session scope no longer names its frozen agent; checking spend without agent attribution");
         }
-        request.project_id = stamp.project_id;
+        let attribution = Attribution {
+            agent_id: agent.filter(|_| confirmed),
+            project_id: stamp.project_id,
+        };
+        self.confirmed.note(scope, &attribution);
+        attribution
     }
 
     async fn call<T>(
@@ -134,7 +226,7 @@ impl Client {
             .map_err(unavailable)?;
         let reply = self
             .conn
-            .route_unary_reply(&route, body, BOUND)
+            .route_unary_reply(&route, body, self.bound)
             .await
             .map_err(unavailable)?
             .map_err(|error| unavailable(error.code))?;
@@ -142,7 +234,7 @@ impl Client {
     }
 }
 
-fn owner_module(entries: &[CatalogEntry]) -> Result<&str, Unanswered> {
+fn owner(entries: &[CatalogEntry]) -> Result<Owner, Unanswered> {
     let mut providers = entries
         .iter()
         .filter(|entry| broca_subc::catalog_entry_provides(entry, wire::CONTRACT))
@@ -157,7 +249,18 @@ fn owner_module(entries: &[CatalogEntry]) -> Result<&str, Unanswered> {
     if present.next().is_some() {
         return Err(unavailable("more than one budget provider is present"));
     }
-    Ok(&owner.module_id)
+    // The contract lets a spender leave the estimate out under the first name, and name a hold
+    // in such a question only under the second as well.
+    let extends_unpriced = [
+        wire::BUDGET_UNPRICED_CAPABILITY,
+        wire::BUDGET_UNPRICED_EXTEND_CAPABILITY,
+    ]
+    .iter()
+    .all(|name| broca_subc::catalog_entry_provides(owner, name));
+    Ok(Owner {
+        module: owner.module_id.clone(),
+        extends_unpriced,
+    })
 }
 
 fn unavailable(error: impl std::fmt::Display) -> Unanswered {
@@ -231,6 +334,10 @@ pub(crate) fn accelerated_rates(
 
 #[async_trait::async_trait]
 impl BudgetOwner for Client {
+    fn bound(&self) -> Duration {
+        self.bound
+    }
+
     fn needs_check(&self, selection: &AuthSelection) -> bool {
         // Without a frozen method the old routing key is not a vault id. Do not infer
         // plan coverage from a coincidentally identical spelling in the listing.
@@ -245,7 +352,7 @@ impl BudgetOwner for Client {
 
     async fn removed(&self) -> bool {
         // A stopped owner still has limits. Only an unfiltered roster can prove absence.
-        if matches!(self.owner_module().await, Err(Unanswered::Removed)) {
+        if matches!(self.owner().await, Err(Unanswered::Removed)) {
             outage(&OUTAGE, false, "no registered budget/v1 provider");
             true
         } else {
@@ -289,9 +396,11 @@ impl BudgetOwner for Client {
     ) -> BudgetReply {
         bounded_verdict(
             async {
-                let module = self.owner_module().await?;
-                self.attribute(session, scope, &mut request, deadline).await;
-                self.call(&module, wire::VERDICT, request, decode_verdict_reply)
+                let owner = self.owner().await?;
+                let about = self.attribute(session, scope, deadline).await;
+                request.agent_id = about.agent_id;
+                request.project_id = about.project_id;
+                self.call(&owner.module, wire::VERDICT, request, decode_verdict_reply)
                     .await
             },
             question,
@@ -301,15 +410,40 @@ impl BudgetOwner for Client {
         .await
     }
 
+    async fn unpriced_verdict(
+        &self,
+        session: &BindIdentity,
+        scope: Option<&SessionScope>,
+        mut request: UnpricedVerdictRequest,
+        question: Question,
+        deadline: Instant,
+    ) -> Option<BudgetReply> {
+        let owner = tokio::time::timeout_at(deadline, self.owner())
+            .await
+            .unwrap_or_else(|_| Err(unavailable("no module roster in time")));
+        if owner.as_ref().is_ok_and(|owner| !owner.extends_unpriced) {
+            return None;
+        }
+        let ask = async {
+            let owner = owner?;
+            let about = self.attribute(session, scope, deadline).await;
+            request.agent_id = about.agent_id;
+            request.project_id = about.project_id;
+            self.call(&owner.module, wire::VERDICT, request, decode_verdict_reply)
+                .await
+        };
+        Some(bounded_verdict(ask, question, &OUTAGE, deadline).await)
+    }
+
     fn verdict_timed_out(&self) {
         outage(&OUTAGE, false, "no budget answer within 300 ms");
     }
 
     async fn release(&self, run_id: &str, hold_id: String) -> bool {
-        let result = tokio::time::timeout(BOUND, async {
-            let module = self.owner_module().await?;
+        let result = tokio::time::timeout(self.bound, async {
+            let owner = self.owner().await?;
             self.call(
-                &module,
+                &owner.module,
                 wire::RELEASE,
                 ReleaseRequest::new(hold_id),
                 decode_release_reply,
@@ -355,14 +489,41 @@ mod tests {
         let stopped = entry("installed", "stopped", wire::CONTRACT);
         let running = entry("ready", "running", wire::CONTRACT);
         assert!(matches!(
-            owner_module(std::slice::from_ref(&other)),
+            owner(std::slice::from_ref(&other)),
             Err(Unanswered::Removed)
         ));
         assert!(matches!(
-            owner_module(&[other, stopped.clone()]),
+            owner(&[other, stopped.clone()]),
             Err(Unanswered::Unavailable(_))
         ));
-        assert!(matches!(owner_module(&[stopped, running]), Ok("ready")));
+        assert!(matches!(owner(&[stopped, running]), Ok(owner) if owner.module == "ready"));
+    }
+
+    /// The estimate may be left out only for an owner that declares both names the contract asks
+    /// for: a question without an estimate, and one that names a hold.
+    #[test]
+    fn only_an_owner_that_declares_it_is_asked_without_an_estimate() {
+        for (declared, extends) in [
+            (vec![], false),
+            (vec!["budget-unpriced/v1"], false),
+            (vec!["budget-unpriced-extend/v1"], false),
+            (
+                vec!["budget-unpriced/v1", "budget-unpriced-extend/v1"],
+                true,
+            ),
+        ] {
+            let mut provides = vec![wire::CONTRACT];
+            provides.extend(&declared);
+            let mut entry =
+                serde_json::to_value(CatalogEntry::new("tracker", vec![], vec![])).unwrap();
+            entry["state"] = serde_json::json!("running");
+            entry["capabilities"] = serde_json::json!({"provides": provides});
+            let entry: CatalogEntry = serde_json::from_value(entry).unwrap();
+            let Ok(owner) = owner(&[entry]) else {
+                panic!("a running owner is found")
+            };
+            assert_eq!(owner.extends_unpriced, extends, "{declared:?}");
+        }
     }
 
     #[test]
@@ -376,7 +537,7 @@ mod tests {
             entry["state"] = serde_json::json!(state);
             entry["capabilities"]["provides"] = serde_json::json!([wire::CONTRACT]);
             let entry: CatalogEntry = serde_json::from_value(entry.clone()).unwrap();
-            assert!(matches!(owner_module(&[entry]), Ok("sample-reader")));
+            assert!(matches!(owner(&[entry]), Ok(owner) if owner.module == "sample-reader"));
         }
     }
 
@@ -404,7 +565,7 @@ mod tests {
             std::future::pending(),
             Question::Dispatch,
             &state,
-            Instant::now() + BOUND,
+            Instant::now() + CHECK_BOUND,
         );
         tokio::pin!(slow);
         assert!(futures::poll!(&mut slow).is_pending());
@@ -417,7 +578,7 @@ mod tests {
             std::future::ready(Err(Unanswered::Removed)),
             Question::Dispatch,
             &state,
-            Instant::now() + BOUND,
+            Instant::now() + CHECK_BOUND,
         )
         .await;
         assert!(matches!(reply, BudgetReply::Removed));
@@ -426,7 +587,7 @@ mod tests {
                 std::future::ready(Ok(wire::Verdict::allow())),
                 Question::Dispatch,
                 &state,
-                Instant::now() + BOUND,
+                Instant::now() + CHECK_BOUND,
             )
             .await;
             assert!(matches!(
@@ -438,7 +599,7 @@ mod tests {
             std::future::ready(Err(unavailable("route refused"))),
             Question::Dispatch,
             &state,
-            Instant::now() + BOUND,
+            Instant::now() + CHECK_BOUND,
         )
         .await;
         assert_eq!(
@@ -477,7 +638,7 @@ mod tests {
                 std::future::ready(decode_verdict_reply(body.as_bytes())),
                 Question::Dispatch,
                 &state,
-                Instant::now() + BOUND,
+                Instant::now() + CHECK_BOUND,
             )
             .await;
             assert!(matches!(reply, BudgetReply::Unavailable), "{body}");
@@ -500,6 +661,55 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    /// What a question without an estimate looks like on the wire, and how the owner answers it,
+    /// from the owner's own samples.
+    #[test]
+    fn spend_limit_unpriced_samples_match_what_this_client_sends_and_reads() {
+        let sample = |bytes: &[u8]| -> Value { serde_json::from_slice(bytes).unwrap() };
+        let step = sample(include_bytes!(
+            "../tests/fixtures/budget-unpriced-extend-v1/unpriced-step.json"
+        ));
+        let ours = UnpricedVerdictRequest::new("example-run:step-1", wire::Kind::Embedding)
+            .with_project_id("pj-example")
+            .with_hold_id("example-hold");
+        assert_eq!(
+            step["request"]["params"],
+            serde_json::to_value(&ours).unwrap()
+        );
+        let decode =
+            |sample: &Value| decode_verdict_reply(&serde_json::to_vec(&sample["reply"]).unwrap());
+        let repeat = sample(include_bytes!(
+            "../tests/fixtures/budget-unpriced-extend-v1/repeat.json"
+        ));
+        assert_eq!(repeat["request"], step["request"]);
+        for allowed in [&step, &repeat] {
+            assert!(matches!(
+                decode(allowed),
+                Ok(wire::Verdict::Allow { hold_id: Some(hold), .. }) if hold == "example-hold"
+            ));
+        }
+        let refused = sample(include_bytes!(
+            "../tests/fixtures/budget-unpriced-extend-v1/refuse-at-limit.json"
+        ));
+        assert!(matches!(
+            decode(&refused),
+            Ok(wire::Verdict::Refuse { limit }) if limit.spent_nanos == 5_000_000_000
+        ));
+        // A repeat that adds an estimate gets no verdict, which is why a step's question keeps
+        // its form.
+        let changed = sample(include_bytes!(
+            "../tests/fixtures/budget-unpriced-extend-v1/malformed-added-estimate.json"
+        ));
+        assert_eq!(
+            changed["request"]["params"]["request_id"],
+            step["request"]["params"]["request_id"]
+        );
+        assert!(matches!(
+            decode(&changed),
+            Err(Unanswered::Unavailable(code)) if code == "malformed"
+        ));
     }
 
     /// The owner's sample replies decode through the same `result`-unwrapping path production

@@ -190,6 +190,9 @@ impl Step {
 pub struct Script {
     /// Run the real OpenAI Chat transport against this fixture instead of scripted events.
     pub model_url: Mutex<Option<String>>,
+    /// Send those real requests with this client instead of one of the provider's own.
+    #[cfg(feature = "test-clock")]
+    pub model_client: Mutex<Option<broca_provider::transport::ProviderHttpClient>>,
     /// Optional real tool transport for serve-path tests; ordinary scripts keep their fake plane.
     pub tool_plane: Mutex<Option<Arc<dyn broca_core::ToolPlane>>>,
     pub held_lifecycle: Mutex<Option<Arc<dyn broca_core::tool_plane::ProviderHeldLifecycle>>>,
@@ -616,15 +619,19 @@ impl ToolPlane for ScriptedTools {
         {
             return result;
         }
-        DispatchResult::Completed(ToolResult {
-            tool_call_id: call.tool_call_id.clone(),
-            output: ToolOutput::Text {
-                text: "worked".into(),
-            },
-            cut: None,
-            provider_error_code: None,
-            is_error: false,
-        })
+        DispatchResult::Completed(
+            ToolResult {
+                tool_call_id: call.tool_call_id.clone(),
+                output: ToolOutput::Text {
+                    text: "worked".into(),
+                },
+                cut: None,
+                provider_error_code: None,
+                refused: false,
+                is_error: false,
+            }
+            .into(),
+        )
     }
 
     async fn dispatch_guarded(
@@ -820,7 +827,12 @@ impl RunExecutor for CoreExec {
                 use broca_provider::{families, transport::LiveProvider, wire::AuthHandle};
                 let mut frozen = families::openai_chat_frozen_config(&req.model.model_id);
                 frozen.base_url = Some(url.clone());
-                LiveProvider::new(families::OpenAiChat, frozen, AuthHandle::None)
+                let live = LiveProvider::new(families::OpenAiChat, frozen, AuthHandle::None);
+                #[cfg(feature = "test-clock")]
+                if let Some(client) = self.script.model_client.lock().unwrap().clone() {
+                    return live.sending_with(client);
+                }
+                live
             }),
             if matches!(mode, StoreRunMode::Fresh) {
                 self.script.chat_frozen.lock().unwrap().clone()

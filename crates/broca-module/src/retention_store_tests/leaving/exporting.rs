@@ -202,7 +202,7 @@ impl Rig {
     }
 
     /// Appends `record` to the closed session `key`.
-    async fn append(&self, key: &BindIdentity, record: Record) {
+    pub(super) async fn append(&self, key: &BindIdentity, record: Record) {
         self.closed(key).await;
         let backend = LocalBackend::for_state_root(CLASS.store_root(&self.root), &self.root);
         let mut session = Session::load(&backend, addr(key), &triple(key), &deployment())
@@ -238,6 +238,8 @@ async fn an_export_answers_what_its_pages_hold_and_the_same_key_answers_the_same
         other["source"]["session_ref"]
     );
     assert_eq!(header["source"]["harness"], "broca");
+    // The chat's compaction provider knows the session by this name.
+    assert_eq!(header["source"]["session"], one.session);
     assert_eq!(
         header["source"]["model"],
         json!({"provider": "p", "model": "m"})
@@ -330,6 +332,7 @@ async fn an_export_that_came_too_late_is_not_recorded() {
             media: 0,
             media_bytes: 0,
             created_at_ms: 1,
+            sealed: Some(true),
         },
     };
     let record = |command| StoreCommand::RecordExport(Box::new(command));
@@ -736,13 +739,6 @@ async fn an_export_is_refused_with_its_reason_and_writes_nothing() {
             "harness_move_unsupported",
             Some(json!({"harness": "broca"})),
         ),
-        // Nothing of it is sealed, so there are no parts to leave behind.
-        (
-            &short,
-            with(&|_| ()),
-            "sealed_history_unavailable",
-            Some(json!({"reason": "nothing_sealed"})),
-        ),
         (
             &frozen,
             with(&|request| request.reader = String::new()),
@@ -878,6 +874,12 @@ async fn a_left_session_serves_no_package() {
     assert_eq!(rig.page(id).await, Err(PackageError::Gone));
     let refused = rig.export_as(&key, Some(&owner()), &request("k")).await;
     assert_eq!(refused, Err(PackageError::SessionLeft));
+    // Somebody else hears what they heard before the session was left.
+    let stranger = module("somebody-else");
+    let refused = rig.export_as(&key, Some(&stranger), &request("k")).await;
+    assert_eq!(refused, Err(PackageError::NotPermitted));
+    let refused = rig.page_as(&stranger, id, 0, 9).await;
+    assert_eq!(refused, Err(PackageError::NotPermitted));
     assert_eq!(rig.release_package(&owner(), id).await, Ok(()));
     assert_eq!(rig.files(), files);
 }
@@ -1039,25 +1041,20 @@ async fn exported_again(rig: &Rig, key: &BindIdentity) {
     assert_eq!(view.conversation.placed, 4);
 }
 
-/// The operations as they will be asked for, once they are served.
+/// The operations as they are asked for.
 #[tokio::test]
 async fn the_wire_forms_are_the_contracts() {
-    use crate::sealed_history::{decode, run};
     let rig = brief("export-wire").await;
+    let switch = crate::sealed_history::offer::HarnessSwitch::reading(&[]);
+    rig.registry.offer_harness_switch(switch);
     let key = rig.key("chat");
     seed(&rig, &key).await;
     let ask = async |method: &str, principal: &BindPrincipal, params: serde_json::Value| {
-        let operation = decode(method, &params, true).unwrap()?;
         let scope = SendScope::Internal;
-        run(
-            &rig.registry,
-            &key,
-            Some(principal),
-            &scope,
-            None,
-            operation,
-        )
-        .await
+        let (registry, asker) = (&rig.registry, Some(principal));
+        crate::sealed_history::answer(registry, &key, asker, &scope, None, method, &params)
+            .await
+            .unwrap()
     };
     let exported = json!({"move_id": MOVE, "through_mid": "m4", "reader": READER,
         "request_key": "k", "sealed": true});
@@ -1116,7 +1113,6 @@ async fn the_wire_forms_are_the_contracts() {
         let refused = ask(method, &owner(), params).await.unwrap_err();
         assert_eq!(refused.code(), "invalid_params");
         assert_eq!(refused.detail(), Some(json!({"field": field})), "{method}");
-        assert!(decode(method, &json!({}), false).is_none(), "{method}");
     }
     let released = json!({"package_id": id});
     let released = ask("harness_move.release_package", &owner(), released).await;

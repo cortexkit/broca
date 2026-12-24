@@ -84,6 +84,7 @@ fn prompt(with_tags: bool) -> Vec<Message> {
                         },
                         cut: None,
                         provider_error_code: None,
+                        refused: false,
                         is_error: false,
                     }),
                     ContentBlock::ToolResult(ToolResult {
@@ -93,6 +94,7 @@ fn prompt(with_tags: bool) -> Vec<Message> {
                         },
                         cut: None,
                         provider_error_code: None,
+                        refused: false,
                         is_error: false,
                     }),
                 ],

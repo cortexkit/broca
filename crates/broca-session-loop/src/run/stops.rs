@@ -89,6 +89,7 @@ pub(super) async fn hard_stop<W: Writer, P, T>(
             output: ToolOutput::error(message.to_string()),
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: true,
         };
         terminal(&mut records, run_id, &batch_id, result, outcome, now);
@@ -183,6 +184,7 @@ pub(super) async fn stopped_batch_in<W: Writer, P, T>(
             output: ToolOutput::error(NOT_DISPATCHED.to_string()),
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: true,
         };
         terminal(

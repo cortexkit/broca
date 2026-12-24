@@ -179,7 +179,7 @@ pub(super) async fn take_deposited<W: Writer, P, T>(
     let mut records = Vec::new();
     let mut delivered = Vec::new();
     for held in known_calls(writer).into_iter().filter_map(|call| call.held) {
-        let Some(result) = lifecycle.deposited_result(&ctx, &held) else {
+        let Some(mut result) = lifecycle.deposited_result(&ctx, &held) else {
             continue;
         };
         let Some(call) = planned
@@ -198,22 +198,17 @@ pub(super) async fn take_deposited<W: Writer, P, T>(
             intent.as_ref().and_then(|intent| intent.args.as_ref()),
         );
         let call = call.as_ref();
-        let resolved = match checked(&ctx, DispatchResult::Completed(result)) {
-            DispatchResult::Completed(result) => {
-                let fact = intent
-                    .as_ref()
-                    .and_then(|intent| intent.tool_route.as_ref())
-                    .and_then(|route| serde_json::from_value(route.parse()).ok());
-                let answered = dispatch::target_answered(&result);
-                let mut resolved =
-                    post_tool(hooks.as_ref(), batch.step_id, call, &held.call_key, result).await;
-                if let Some(fact) = fact.filter(|_| answered) {
-                    dispatch::append_route_part(&mut resolved.result, &fact);
-                }
-                resolved
-            }
-            other => resolve(call, other).into(),
-        };
+        checked_result(&ctx, &mut result);
+        let fact = intent
+            .as_ref()
+            .and_then(|intent| intent.tool_route.as_ref())
+            .and_then(|route| serde_json::from_value(route.parse()).ok());
+        let answered = dispatch::target_answered(&result);
+        let mut resolved =
+            post_tool(hooks.as_ref(), batch.step_id, call, &held.call_key, result).await;
+        if let Some(fact) = fact.filter(|_| answered) {
+            dispatch::append_route_part(&mut resolved.result, &fact);
+        }
         if let Some(answered) = after
             .calls
             .iter_mut()

@@ -53,6 +53,7 @@ pub(super) fn clock_plan(call: &ToolCall, known: &[Known], now_ms: u64) -> Optio
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error,
         },
     };
@@ -337,6 +338,7 @@ pub(super) fn gate_call(
                     output: broca_core::tool_plane::permanent_refusal_output(code, detail.as_ref()),
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: true,
                 },
                 reason: Some(code.clone()),

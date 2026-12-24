@@ -118,8 +118,10 @@ impl ToolPlane for Tools {
                 output: ToolOutput::error("tool/route rejected: tool_major_changed"),
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: true,
-            },
+            }
+            .into(),
             code: "tool_major_changed".into(),
             detail: json!({"provider": "aft", "refusal": {"tool": "bash"}}),
         }

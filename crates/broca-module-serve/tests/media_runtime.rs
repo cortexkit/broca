@@ -4,8 +4,6 @@ mod delivery_rig;
 mod refusals;
 #[path = "media_runtime/tool_outputs.rs"]
 mod tool_outputs;
-#[path = "common/ungated_daemon.rs"]
-mod ungated_daemon;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use broca_core::tool_plane::{BatchCtx, DispatchResult, ToolPlane};
@@ -86,17 +84,26 @@ impl ToolPlane for ImageTool {
                 {"type":"resource","resource":{"uri":"fixture:///tool.pdf","mimeType":"application/pdf","blob":STANDARD.encode(TOOL_PDF)}},
                 {"type":"text","text":"after-media"}
             ]})).unwrap();
-            broca_subc::content_v1::map_content_v1_result(&call.tool_call_id, &reply)
-                .unwrap()
-                .output
+            let mapped =
+                broca_subc::content_v1::map_content_v1_result(&call.tool_call_id, &reply).unwrap();
+            let call = broca_core::PostToolCall {
+                step_id: 1,
+                tool: &call.tool_name,
+                call_key: "",
+            };
+            mapped.settle(None, call).await.result.output
         };
-        DispatchResult::Completed(ToolResult {
-            tool_call_id: call.tool_call_id.clone(),
-            output,
-            cut: None,
-            provider_error_code: None,
-            is_error: false,
-        })
+        DispatchResult::Completed(
+            ToolResult {
+                tool_call_id: call.tool_call_id.clone(),
+                output,
+                cut: None,
+                provider_error_code: None,
+                refused: false,
+                is_error: false,
+            }
+            .into(),
+        )
     }
 }
 
@@ -759,74 +766,6 @@ async fn media_read_boundaries(rig: &mut Rig) {
     assert_eq!(refusal(&reply)["code"], "unknown_media");
 }
 
-/// An old file's `media` key, whatever its value, is removed with one note when broca reads its
-/// settings, and never refuses the start. broca reads the file once it has registered with a
-/// daemon that doesn't manage its settings, here a stand-in that answers only its HELLO.
-#[tokio::test]
-async fn obsolete_media_does_not_refuse_boot() {
-    let root =
-        broca_test_support::scratch_root().join(format!("media-boot-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    let config = root.join("broca.jsonc");
-    let connection = root.join("subc-connection.json");
-    let daemon = ungated_daemon::spawn(&connection).await;
-    for text in [
-        r#"{"media":{"enabeld":true}}"#,
-        r#"{"media":{"enabled":"yes"}}"#,
-        r#"{"media":null}"#,
-    ] {
-        std::fs::write(&config, text).unwrap();
-        let tag = digest(text.as_bytes());
-        let data_home = root.join(format!("data-{tag}"));
-        let logs = data_home.join("cortexkit/broca/logs");
-        let stderr = root.join(format!("stderr-{tag}.log"));
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ck-broca"))
-            .arg("--subc")
-            .arg(&connection)
-            .env("BROCA_CONFIG_PATH", &config)
-            .env("BROCA_STATE_ROOT", root.join(format!("state-{tag}")))
-            .env("XDG_DATA_HOME", &data_home)
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env("HOME", root.join("home"))
-            .env_remove("SUBC_LAUNCH_NONCE_FD")
-            .env_remove("SUBC_LAUNCH_NONCE")
-            .env_remove("SUBC_MODULE_ID")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::fs::File::create(&stderr).unwrap())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let fixed_message = "broca.jsonc in an older shape";
-        let note = "removed media:";
-        let read_logs = || {
-            std::fs::read_dir(&logs)
-                .map(|entries| {
-                    entries
-                        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
-                        .collect::<String>()
-                })
-                .unwrap_or_default()
-        };
-        broca_test_support::wait_until("broca to read its settings", || async {
-            let text = read_logs();
-            if text.contains(fixed_message) && text.contains(note) {
-                Ok(())
-            } else {
-                Err(std::fs::read_to_string(&stderr).unwrap_or_default())
-            }
-        })
-        .await;
-        let _ = child.kill().await;
-        let error = std::fs::read_to_string(&stderr).unwrap_or_default();
-        assert!(!error.contains("parse media"), "{error}");
-        let log_text = read_logs();
-        assert_eq!(log_text.matches(fixed_message).count(), 1, "{log_text}");
-        assert_eq!(log_text.matches(note).count(), 1, "{log_text}");
-    }
-    daemon.abort();
-    std::fs::remove_dir_all(root).unwrap();
-}
-
 async fn runner_media_rig(tag: &str, family: WireFamilyId, held: bool) -> Rig {
     let mut rig = Rig::start(tag).await;
     broca_core::media_uploads::create_upload_directories(&rig.dir).unwrap();
@@ -906,6 +845,36 @@ async fn runner_media_only_send_stores_media_without_empty_text() {
     assert_eq!(error["code"], "invalid_params");
     assert_eq!(error["detail"]["field"], "template");
     assert_eq!(rig.records().await, before);
+    rig.finish().await;
+}
+
+/// An accepted send notes its attachments as sent, whether it starts a run or waits behind one,
+/// and a refused one doesn't.
+#[tokio::test]
+async fn an_accepted_send_stops_its_uploads_from_counting() {
+    let mut rig = runner_media_rig("sent-uploads", WireFamilyId::AnthropicMessages, false).await;
+    let sent = |rig: &Rig, id: &str| rig.dir.join("media-uploads/sent").join(id).exists();
+    let photo = |send_id: &str, id: &str| {
+        json!({"send_id":send_id, "prompt":"look", "model":{"provider":"fake","model":"fake"},
+            "content":[{"type":"upload","upload_id":id}]})
+    };
+    let large = upload(&mut rig, "image/png", &padded_png(PERSON_PNG, 7_500_001)).await;
+    let refused = call(&mut rig, "session.send", photo("large", &large)).await;
+    assert_eq!(refusal(&refused)["code"], "media_too_large");
+    assert!(!sent(&rig, &large));
+
+    rig.script.hold_model(true);
+    rig.script.push(&[Step::Text("seen")]);
+    rig.script.push(&[Step::Text("seen, too")]);
+    for (send_id, state) in [("first", "active"), ("behind", "pending")] {
+        let id = upload(&mut rig, "image/png", PERSON_PNG).await;
+        assert!(!sent(&rig, &id));
+        let reply = result(&call(&mut rig, "session.send", photo(send_id, &id)).await);
+        assert_eq!(reply["state"], state);
+        assert!(sent(&rig, &id), "{send_id}");
+    }
+    rig.script.hold_model(false);
+    rig.wait_idle().await;
     rig.finish().await;
 }
 

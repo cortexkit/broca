@@ -1,15 +1,43 @@
 use super::*;
 use crate::actor::LineageCmd;
 use crate::harness_move::{check_caller, MoveAnswer, MoveCaller, MoveRefusal, MoveRequest};
+use crate::sealed_history::offer::HarnessSwitch;
 
 fn unavailable(error: OpenError) -> MoveRefusal {
     MoveRefusal::Unavailable(error.to_string())
 }
 
 impl LineageRegistry {
-    /// Routes a request to freeze a session for a move to another harness, or to lift the freeze,
-    /// through the session's actor.
+    /// Offers to move chats between harnesses from now on. The first call decides.
+    pub fn offer_harness_switch(&self, switch: HarnessSwitch) {
+        let _ = self.inner.harness_switch.set(switch);
+    }
+
+    /// The offer to move chats between harnesses, or `None` while there is none.
+    pub fn harness_switch(&self) -> Option<&HarnessSwitch> {
+        self.inner.harness_switch.get()
+    }
+
+    /// Freezes a session for a move to another harness, or aborts a move: lifts the freeze, or
+    /// deletes the session that the move brought the chat to.
     pub async fn route_harness_move(
+        &self,
+        key: &LineageKey,
+        caller: MoveCaller,
+        request: MoveRequest,
+    ) -> Result<MoveAnswer, MoveRefusal> {
+        let (principal, scope) = (caller.principal.clone(), caller.scope.clone());
+        let answer = self.ask_actor_to_move(key, caller, request).await?;
+        if answer == MoveAnswer::Dropped {
+            // The actor has recorded the release. This waits until the session is deleted, so
+            // that the answer says that the older messages aren't needed here any more.
+            let deleted = self.route_session_release(key, principal, &scope, None);
+            deleted.await.map_err(unavailable)?;
+        }
+        Ok(answer)
+    }
+
+    async fn ask_actor_to_move(
         &self,
         key: &LineageKey,
         caller: MoveCaller,
@@ -27,7 +55,7 @@ impl LineageRegistry {
                     check_caller(&ownership, &caller)?;
                     return Err(MoveRefusal::Left);
                 }
-                Err(OpenError::UnknownSession) => {
+                Err(OpenError::UnknownSession | OpenError::Expired { .. }) => {
                     return match request {
                         // Nothing of the move is here, so there is nothing to lift.
                         MoveRequest::Abort(_) => Ok(MoveAnswer::Aborted),

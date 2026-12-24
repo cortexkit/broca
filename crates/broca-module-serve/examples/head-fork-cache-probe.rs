@@ -261,6 +261,7 @@ fn head_options(corpus: &Corpus, result_bytes: usize) -> CallOptions {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             }));
             call_index += 1;

@@ -29,6 +29,8 @@ use serde_json::{json, Value};
 use crate::spec::WireFamilyId;
 use crate::wire::FrozenRenderConfig;
 
+pub mod cost_budget;
+
 /// The Responses renderer version a persistent API-key run is frozen at. It is the version after
 /// audio input's, and renders everything that version does. An older build refuses to resume such
 /// a run (`renderer_version_drift`) rather than drop the mode and change its requests.
@@ -653,27 +655,40 @@ pub fn chatgpt_models_url(base_url: &str) -> String {
     )
 }
 
-/// The persistent texts the models endpoint's answer `models` serves for the model `slug`
-/// (`model_messages.persistent_instructions` and `model_messages.persistent_turn_budget`).
-/// `Err` names what is missing: a model without a turn budget can't run in persistent mode.
-pub fn served_persistent_texts(
-    models: &Value,
-    slug: &str,
-) -> Result<ServedPersistentTexts, String> {
-    let model = models
+/// The entry of the model `slug` in the models endpoint's answer `models`.
+fn served_model<'a>(models: &'a Value, slug: &str) -> Result<&'a Value, String> {
+    models
         .get("models")
         .and_then(Value::as_array)
         .ok_or("the models endpoint answered without a model list")?
         .iter()
         .find(|model| model.get("slug").and_then(Value::as_str) == Some(slug))
-        .ok_or_else(|| format!("the models endpoint does not list {slug}"))?;
-    let messages = model.get("model_messages").unwrap_or(&Value::Null);
-    let budget = messages
+        .ok_or_else(|| format!("the models endpoint does not list {slug}"))
+}
+
+/// The persistent texts the models endpoint's answer `models` serves for the model `slug`
+/// (`model_messages.persistent_instructions` and `model_messages.persistent_turn_budget`).
+/// `Err` names what is missing: a model without a turn budget can't run in persistent mode, not
+/// even with a cost budget in its place (see [`cost_budget`]).
+pub fn served_persistent_texts(
+    models: &Value,
+    slug: &str,
+) -> Result<ServedPersistentTexts, String> {
+    let messages = served_model(models, slug)?
+        .get("model_messages")
+        .unwrap_or(&Value::Null);
+    let Some(budget) = messages
         .get("persistent_turn_budget")
         .filter(|budget| !budget.is_null())
-        .ok_or_else(|| {
-            format!("the models endpoint serves no persistent_turn_budget for {slug}")
-        })?;
+    else {
+        return Err(match cost_budget::served_cost_budget(models, slug)? {
+            Some(_) => format!(
+                "the models endpoint serves {slug} a persistent_cost_budget and no \
+                 persistent_turn_budget, and Model Runner can't keep a cost budget yet"
+            ),
+            None => format!("the models endpoint serves no persistent_turn_budget for {slug}"),
+        });
+    };
     let turn_budget: TurnBudget = serde_json::from_value(budget.clone())
         .map_err(|_| format!("{slug}'s persistent_turn_budget is not a valid turn budget"))?;
     let (instructions_template, vendored_instructions) =

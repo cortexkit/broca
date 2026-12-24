@@ -38,6 +38,7 @@ use crate::store_import_stage::MemoryImportStaging;
 
 mod costs;
 mod list;
+mod pages;
 mod refusals;
 mod reply_model;
 pub(crate) mod samples;
@@ -51,21 +52,26 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// The Setup of a chat that goes on with the model of `request`.
+pub(super) fn setup_for(request: &SealMoveList) -> MoveSetup {
+    use broca_core::compaction_v2::{conditions, protocol::setup::ModelRef};
+    let model = ModelRef::new(&request.model.provider, &request.model.model);
+    let facts = conditions::conditions(model, 200_000, 0, false);
+    MoveSetup {
+        runner: "broca".into(),
+        context_window: facts.context_window,
+        output_reserve: facts.output_reserve,
+        rules: facts.rules,
+    }
+}
+
 /// Runs no model. It knows every model, and sends its signatures back in one form.
 struct Knows(Option<SignatureForm>);
 
 #[async_trait]
 impl RunExecutor for Knows {
     async fn move_setup(&self, request: &SealMoveList) -> Result<MoveSetup, String> {
-        use broca_core::compaction_v2::{conditions, protocol::setup::ModelRef};
-        let model = ModelRef::new(&request.model.provider, &request.model.model);
-        let facts = conditions::conditions(model, 200_000, 0, false);
-        Ok(MoveSetup {
-            runner: "broca".into(),
-            context_window: facts.context_window,
-            output_reserve: facts.output_reserve,
-            rules: facts.rules,
-        })
+        Ok(setup_for(request))
     }
 
     async fn signature_form(&self, _model: &ModelHandle) -> Result<Option<SignatureForm>, String> {
@@ -215,6 +221,10 @@ impl Packed {
         header: Value,
     ) -> Self {
         let mut whole: Value = serde_json::from_slice(line).unwrap();
+        // The recorded packages are from before a package named its session.
+        if header.get("sealed").is_some() {
+            whole["source"]["session"] = json!("source-session");
+        }
         for (name, value) in header.as_object().unwrap() {
             whole[name] = value.clone();
         }
@@ -354,20 +364,23 @@ fn deployment() -> DeploymentKey {
     DeploymentKey::new(1, &[9; 32])
 }
 
+fn triple() -> SessionTriple {
+    SessionTriple {
+        project_root: "/project".into(),
+        harness: "broca".into(),
+        session: "new-chat".into(),
+    }
+}
+
 type Actor = StoreActor<&'static MemoryBackend>;
 
 /// The actor of an empty session.
 async fn empty(form: Option<SignatureForm>) -> Actor {
     let backend: &'static MemoryBackend = Box::leak(Box::default());
-    let triple = SessionTriple {
-        project_root: "/project".into(),
-        harness: "broca".into(),
-        session: "new-chat".into(),
-    };
     let session = Session::create(
         backend,
         SessionAddr(ADDR.into()),
-        triple,
+        triple(),
         &deployment(),
         false,
     )
@@ -509,7 +522,7 @@ fn prompt<B: SessionBackend>(session: &Session<B>) -> Vec<Message> {
 /// import itself runs on the way, and what comes out the second time goes in and out unchanged.
 pub(crate) async fn out_and_back<B: SessionBackend>(
     session: &Session<B>,
-    _parts: &dyn Parts,
+    parts: &dyn Parts,
     exported: &[NeutralMessage],
 ) {
     let Some(media) = media_of(session, exported).await else {
@@ -520,6 +533,9 @@ pub(crate) async fn out_and_back<B: SessionBackend>(
         Signatures::Drop => (None, ModelHandle::new("provider", "model")),
     };
     let first = Served::of(session).first;
+    if first == 1 {
+        pages::stay_the_same(session, parts, &media, form, &model).await;
+    }
     for border in [false, true] {
         let mut messages = exported.to_vec();
         // The chat may begin before or after the message that the border puts it behind.

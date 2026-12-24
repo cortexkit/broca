@@ -275,6 +275,15 @@ fn a_discarded_session_reads_as_never_created(cipher: Cipher) {
             Err(SessionError::Backend(crate::backend::BackendError::Fenced))
         ));
         current.append(&[input("kept")], true).await.unwrap();
+        // The same writer, once its own append has failed, may still delete the session.
+        #[cfg(feature = "fs-override")]
+        {
+            crate::backend::fill_disk_for_next_append_for_test();
+            current.append(&[input("lost")], true).await.unwrap_err();
+            assert!(current.poisoned());
+            current.discard().await.unwrap();
+            assert_eq!(backend.read_head(&addr()).await.unwrap(), None);
+        }
     });
     std::fs::remove_dir_all(&root).unwrap();
 

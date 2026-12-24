@@ -11,6 +11,15 @@
 pub use cortexkit_role_llm_runner::awaits::{AwaitParty, RunAwaits};
 use serde::{Deserialize, Serialize};
 
+/// The runner's own words for a wait in which no provider answered at all, so there is nothing to
+/// quote.
+pub fn network_wait_message() -> cortexkit_role_llm_runner::awaits::AwaitMessage {
+    cortexkit_role_llm_runner::awaits::AwaitMessage::new(
+        "Waiting for the network.",
+        cortexkit_role_llm_runner::awaits::AwaitMessageFrom::Runner,
+    )
+}
+
 /// Quote only text whose origin the retained error shape proves. Generic error messages mix
 /// runner prose with provider words, and WebSocket diagnostics deliberately withhold frame text.
 pub fn await_message(
@@ -389,7 +398,9 @@ pub struct StepLiveness {
 pub use cortexkit_role_llm_runner::run::RunStatusStepPhase;
 
 /// The retry wait all live readers expose. Once a known long wait is visible it stays visible
-/// until its owner clears it, even when less than a second remains before the next attempt.
+/// until its owner clears it, even when less than a second remains before the next attempt. A
+/// wait that names no next attempt is one whose end nobody knows, so it is shown at once: it is
+/// published only when it begins.
 pub fn visible_retry_awaits(
     wait: Option<&cortexkit_role_llm_runner::awaits::RunAwaits>,
     now_ms: u64,
@@ -398,7 +409,7 @@ pub fn visible_retry_awaits(
         now_ms.saturating_sub(wait.since_ms) >= 1000
             || wait
                 .next_ms
-                .is_some_and(|next| next.saturating_sub(wait.since_ms) >= 1000)
+                .is_none_or(|next| next.saturating_sub(wait.since_ms) >= 1000)
     })
     .cloned()
     .map(|mut wait| {

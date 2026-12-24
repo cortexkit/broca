@@ -5,7 +5,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustls::{pki_types::ServerName, ClientConfig, ClientConnection, NamedGroup, RootCertStore};
+use rustls::{pki_types::ServerName, ClientConfig, ClientConnection, NamedGroup};
 
 const HOSTS: &[&str] = &[
     "api.anthropic.com",
@@ -27,12 +27,7 @@ fn main() {
         hosts.extend(HOSTS.iter().map(|host| (*host).to_owned()));
     }
 
-    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let config = Arc::new(broca_provider::tls::http_client_config());
     for host in hosts {
         match negotiated_group(&host, Arc::clone(&config)) {
             Ok(group) => println!("{host}: {group:?}"),

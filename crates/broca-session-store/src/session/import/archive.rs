@@ -242,6 +242,7 @@ impl<'a> OpenGroup<'a> {
                 row.turn,
                 &facts.notices,
             )
+            .and_then(|checked| imported_display::check_own_send(facts).map(|()| checked))
             .map_err(|error| format!("message {}: {error}", row.ordinal))?;
             self.group.displays.push((position, checked));
         }

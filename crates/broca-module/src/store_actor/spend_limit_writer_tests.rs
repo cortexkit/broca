@@ -520,6 +520,19 @@ impl Fixture {
         self.wake().await;
     }
 
+    /// Waits for what reads the session's records in the background, so that a test counts only
+    /// what its own check reads. A run that starts has the image index built from them on a
+    /// thread of its own, and one that is refused at the spending limit ends without it. Opening
+    /// a session has its live display read them, too.
+    async fn finish_background_reads(&mut self) {
+        if let Some(build) = self.actor.media_build.take() {
+            self.actor.media_built(build.await).await;
+        }
+        if let Some(fanout) = &self.actor.fanout {
+            fanout.finish_seeding().await;
+        }
+    }
+
     async fn wake(&mut self) {
         self.actor.wake_spend_limit().await;
         if self.actor.run.is_some() {
@@ -1063,6 +1076,8 @@ async fn paused_after(
         .await
         .unwrap();
     if sealed {
+        // The closed session shares the store with the new one, so its reads would be counted.
+        fixture.finish_background_reads().await;
         fixture = fixture.reopen().await;
     }
     fixture
@@ -1110,6 +1125,7 @@ async fn spend_limit_check_of_a_waiting_run_reads_nothing_stored() {
             // The check at the open asks at once; the next is the one the minute timer makes.
             fixture.tick(START).await;
             assert_eq!(fixture.executor.rechecks.load(Ordering::SeqCst), 1);
+            fixture.finish_background_reads().await;
             let before = stored_bytes_read(fixture.backend);
             fixture.tick(START + 60_000).await;
             let after = stored_bytes_read(fixture.backend);
@@ -1136,7 +1152,8 @@ async fn account_pauses_of_a_long_run_are_found_without_reading_the_run() {
     for lane in [Lane::AccountLimit, Lane::AuthRequired] {
         for sealed in [true, false] {
             for records in [1_000, 50_000] {
-                let fixture = paused_after(lane, Vec::new(), records, sealed).await;
+                let mut fixture = paused_after(lane, Vec::new(), records, sealed).await;
+                fixture.finish_background_reads().await;
                 let before = stored_bytes_read(fixture.backend);
                 let pause = match lane {
                     Lane::AccountLimit => fixture.actor.current_account_limit().await,

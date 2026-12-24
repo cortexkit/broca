@@ -39,6 +39,10 @@ pub struct RunAttribution {
     /// Projection metadata stored with the row, exposed beside (not inside) its wire run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<broca_protocol::tags::DeliveryAttribution>,
+    /// The run belongs to another session: the message came along when its chat moved. Never
+    /// served.
+    #[serde(skip)]
+    pub elsewhere: bool,
 }
 /// A replay could not produce a coherent state.
 #[derive(Debug, Clone, PartialEq)]

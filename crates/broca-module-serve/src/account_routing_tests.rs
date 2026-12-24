@@ -2411,6 +2411,7 @@ fn published_and_deployed_refusal_classes_are_mapped_by_name() {
         "account_pool_reserve_limited",
         "account_quota_unknown",
         "account_selection_unavailable",
+        "routing_not_ready",
         "pin_generation_conflict",
         "no_eligible_account",
         "store_error",
@@ -2621,6 +2622,18 @@ async fn account_selection_unavailable_is_refused_transient_not_a_fallback() {
         refusal_for("account_selection_unavailable").await,
         transient("account_selection_unavailable")
     );
+}
+
+/// Routing answers this while it starts, and on a new computer until its first model list is there.
+#[test]
+fn a_routing_that_is_not_ready_is_asked_again_after_its_pause() {
+    let body =
+        br#"{"code":"routing_not_ready","message":"loading","detail":{"retry_after_ms":1500}}"#;
+    let AccountForOutcome::Refused(refusal) = classify_account_for_reply(Err(body.to_vec())) else {
+        panic!("a refusal by name");
+    };
+    assert_eq!(refusal.class, ErrorClass::Transient);
+    assert_eq!(refusal.retry_after_s, Some(2));
 }
 
 #[tokio::test]
@@ -3150,6 +3163,100 @@ async fn run_finished_is_sent_once_for_every_terminal_reason() {
         );
         assert_eq!(client.counters.get("observe_disabled"), 2);
     }
+}
+
+/// Reports a run that started and ended.
+fn reports_of_a_whole_run(routing: &Arc<FakeRouting>) {
+    let reporter = RunReporter::start(
+        Arc::new(client(routing)),
+        "run-1".into(),
+        "run-1".into(),
+        None,
+        Arc::new(AtomicU64::new(100)),
+        next_session_id(),
+    );
+    broca_core::AccountReporter::run_started(reporter.as_ref(), 1);
+    reporter.finish(9, RunFinishReason::Completed);
+}
+
+fn kinds(reports: &[Value]) -> Vec<&str> {
+    let kinds = reports.iter().map(|body| body["kind"].as_str().unwrap());
+    kinds.collect()
+}
+
+/// Routing refuses every report while it starts. Each is offered again until routing takes it, and
+/// the next one only then, so that routing never hears of a run's end before its start.
+#[tokio::test(start_paused = true)]
+async fn a_report_routing_cannot_take_yet_is_offered_again_before_the_next() {
+    for (code, detail) in [
+        ("routing_not_ready", json!({"retry_after_ms": 1000})),
+        ("account_selection_unavailable", json!({"retry_after_s": 1})),
+    ] {
+        let routing = FakeRouting::refusing(code, detail);
+        reports_of_a_whole_run(&routing);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let refused = routing.observed();
+        assert!(refused.len() > 2, "{code}: {refused:?}");
+        assert!(kinds(&refused)
+            .iter()
+            .all(|kind| *kind == "admission_started"));
+        assert!(
+            refused.iter().all(|body| *body == refused[0]),
+            "{refused:?}"
+        );
+
+        *routing.reply.lock().unwrap() = Some(Ok(Ok(br#"{"result":{}}"#.to_vec())));
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let observed = routing.observed();
+        let taken = kinds(&observed[refused.len()..]);
+        assert_eq!(taken, ["admission_started", "run_finished"], "{code}");
+    }
+}
+
+/// Each time that routing isn't ready has two minutes of its own.
+#[tokio::test(start_paused = true)]
+async fn a_second_start_of_routing_is_waited_out_like_the_first() {
+    let routing = FakeRouting::refusing("routing_not_ready", json!({}));
+    let not_ready = routing.reply.lock().unwrap().clone();
+    let reporter = RunReporter::start(
+        Arc::new(client(&routing)),
+        "run-1".into(),
+        "run-1".into(),
+        None,
+        Arc::new(AtomicU64::new(100)),
+        next_session_id(),
+    );
+    broca_core::AccountReporter::run_started(reporter.as_ref(), 1);
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    *routing.reply.lock().unwrap() = None;
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    *routing.reply.lock().unwrap() = not_ready;
+    reporter.finish(9, RunFinishReason::Completed);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let observed = routing.observed();
+    let ends = kinds(&observed)
+        .into_iter()
+        .filter(|kind| *kind == "run_finished");
+    assert!(ends.count() > 2, "{observed:?}");
+}
+
+/// A refusal that lasts isn't asked away: two minutes after the first one, each further report is
+/// offered once.
+#[tokio::test(start_paused = true)]
+async fn reports_do_not_pile_up_behind_a_routing_that_stays_unready() {
+    let routing = FakeRouting::refusing("routing_not_ready", json!({"retry_after_ms": 60_000}));
+    reports_of_a_whole_run(&routing);
+    tokio::time::sleep(Duration::from_secs(119)).await;
+    let early = routing.observed();
+    // Never more than ten seconds between two offers, however long a pause routing asks for.
+    assert!(early.len() >= 11, "{}", early.len());
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    let observed = routing.observed();
+    let ends = kinds(&observed)
+        .into_iter()
+        .filter(|kind| *kind == "run_finished");
+    assert_eq!(ends.count(), 1);
+    assert!(observed.len() <= early.len() + 2, "{}", observed.len());
 }
 
 #[tokio::test]

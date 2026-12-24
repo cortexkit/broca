@@ -185,15 +185,19 @@ impl ToolPlane for HoldingTools {
         let live = self.5.lock().unwrap().clone();
         if let Some(live) = live.as_ref().filter(|_| call.tool_call_id.0 == "c2") {
             live.sibling.pause().await;
-            return DispatchResult::Completed(ToolResult {
-                tool_call_id: call.tool_call_id.clone(),
-                output: ToolOutput::Text {
-                    text: "ordinary sibling".into(),
-                },
-                cut: None,
-                provider_error_code: None,
-                is_error: false,
-            });
+            return DispatchResult::Completed(
+                ToolResult {
+                    tool_call_id: call.tool_call_id.clone(),
+                    output: ToolOutput::Text {
+                        text: "ordinary sibling".into(),
+                    },
+                    cut: None,
+                    provider_error_code: None,
+                    refused: false,
+                    is_error: false,
+                }
+                .into(),
+            );
         }
         let for_person = self
             .6
@@ -250,6 +254,8 @@ struct HeldExecutor {
     /// loop records the time of a restart pause, so the fixture does too; `0` is now.
     pause_age_ms: std::sync::atomic::AtomicU64,
     refuse_restart: std::sync::atomic::AtomicBool,
+    /// Refuses this many restart resumes because the sign-in can't be read for the moment.
+    restart_unavailable: AtomicUsize,
     saved_resume_attempts: AtomicUsize,
     saved_resume_refusal: std::sync::Mutex<Option<RunError>>,
     before_resume: std::sync::Mutex<Option<RunCut>>,
@@ -300,6 +306,7 @@ impl HeldExecutor {
             pause_as: Default::default(),
             pause_age_ms: Default::default(),
             refuse_restart: false.into(),
+            restart_unavailable: AtomicUsize::new(0),
             saved_resume_attempts: AtomicUsize::new(0),
             saved_resume_refusal: Default::default(),
             before_resume: Default::default(),
@@ -372,14 +379,20 @@ impl RunExecutor for HeldExecutor {
                 };
             }
         }
-        if self.refuse_restart.load(Ordering::SeqCst)
-            && mode == StoreRunMode::Resume
+        let resumes_restart = mode == StoreRunMode::Resume
             && writer
                 .operations()
                 .run
                 .as_ref()
-                .is_some_and(|run| run.paused == Some(broca_protocol::PauseReason::Restart))
-        {
+                .is_some_and(|run| run.paused == Some(broca_protocol::PauseReason::Restart));
+        if resumes_restart && self.restart_unavailable.load(Ordering::SeqCst) > 0 {
+            self.restart_unavailable.fetch_sub(1, Ordering::SeqCst);
+            return StoreRunEnd {
+                parts,
+                result: Err(StoreRunError::Admission(RunError::CredentialsUnavailable)),
+            };
+        }
+        if self.refuse_restart.load(Ordering::SeqCst) && resumes_restart {
             return StoreRunEnd {
                 parts,
                 result: Err(StoreRunError::Admission(RunError::Config(
@@ -750,6 +763,17 @@ impl Side {
     }
 }
 
+/// Asks the session to take up its run after a restart, as the restart sweep does.
+async fn resume_command(side: &Side) {
+    let actor = side.registry.actor_for(&side.key).await.unwrap();
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    assert!(actor
+        .send(crate::actor::LineageCmd::ResumeRestart { reply })
+        .await
+        .is_ok());
+    answer.await.unwrap().unwrap();
+}
+
 mod cancel;
 mod harness_freeze;
 #[path = "held/restart.rs"]
@@ -910,6 +934,7 @@ async fn held_restart(cipher: Cipher, yield_at_stop: bool) {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             },
         );
@@ -1390,6 +1415,7 @@ async fn held_record_boundary_cuts_rejoin_without_redispatch(cipher: Cipher) {
         },
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: false,
     };
     let synced =
@@ -1477,6 +1503,7 @@ async fn held_record_boundary_cuts_rejoin_without_redispatch(cipher: Cipher) {
             pause_as: Default::default(),
             pause_age_ms: Default::default(),
             refuse_restart: false.into(),
+            restart_unavailable: AtomicUsize::new(0),
             saved_resume_attempts: Default::default(),
             saved_resume_refusal: Default::default(),
             before_resume: Default::default(),

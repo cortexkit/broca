@@ -52,6 +52,7 @@ fn message(value: &Value) -> Message {
                     },
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: false,
                 }));
             }
@@ -268,6 +269,7 @@ fn anthropic_template_outside_a_user_to_reply_gap_renders_as_a_user_note() {
                 output: ToolOutput::Text { text: "a".into() },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             })],
         );

@@ -35,8 +35,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if self.warm.is_some() {
             holds.push("manual_warm");
         }
-        if self.saved_reset_wait.is_some() {
-            holds.push("saved_reset_wait");
+        if self.restart_retry.at().is_some() {
+            holds.push("restart_retry");
+        }
+        if self.queued_send_wait.is_some() {
+            holds.push("queued_send_wait");
         }
         if self.summary_build.is_some() {
             holds.push("compaction_view");

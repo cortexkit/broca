@@ -55,6 +55,7 @@ fn outage_result(tool_call_id: &str) -> ToolResult {
         output: ToolOutput::module_unavailable("aft", OUTAGE_CODE, OUTAGE_DETAIL),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }
@@ -67,7 +68,7 @@ async fn finished_session(tag: &str, call_id: &'static str, result: ToolResult) 
         .tool_results
         .lock()
         .unwrap()
-        .insert(call_id.into(), DispatchResult::Completed(result));
+        .insert(call_id.into(), DispatchResult::Completed(result.into()));
     rig.send("send-1", "hi", None).await;
     rig.wait_for_finished(1).await;
     rig.wait_idle().await;
@@ -86,6 +87,7 @@ fn plain_error_result(tool_call_id: &str) -> ToolResult {
         output: ToolOutput::error("plain failure"),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }

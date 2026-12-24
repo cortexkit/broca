@@ -269,6 +269,91 @@ fn chatgpt_models_share_brocas_output_cap_harness() {
     assert_eq!(chatgpt.except.as_deref().unwrap(), ["decision-fixture"]);
 }
 
+/// The served list built from `rows` alone, with no gateway, checked by the contract.
+fn served_from(rows: Value) -> Serves {
+    let cache = CatalogCache::empty();
+    let response: FusiformCatalogResponse = serde_json::from_value(json!({
+        "source": "test", "resolved_at_ms": 1, "catalog_version": 1, "models": rows,
+    }))
+    .unwrap();
+    cache
+        .install_for_test(response, CatalogSource::Fusiform)
+        .unwrap();
+    let listing = ScopedList {
+        credentials: vec![],
+        grants: 0,
+        grant_tuples: vec![],
+        view: "fixture".into(),
+    };
+    let serves =
+        broca_module_serve::serves::snapshot_from_loaded(&cache.snapshot().unwrap(), &listing);
+    let declared = broca_module_serve::manifest::BROCA_HARNESSES.map(String::from);
+    check_serves(&serves, Some(&declared)).unwrap();
+    serves
+}
+
+/// Routing must never place a chat on a model for live calls, whether or not the catalog still
+/// names a request format for it.
+#[test]
+fn models_for_live_calls_are_left_out_of_the_served_list() {
+    let chat = json!({
+        "existence": "present",
+        "wire.npm": {"value": "@ai-sdk/openai", "from": "test"},
+        "wire.api": {"value": "https://openai.example/v1", "from": "test"},
+    });
+    let live = json!({
+        "existence": "present",
+        "model.type": "realtime",
+        "wire.api": {"value": "https://openai.example/v1", "from": "test"},
+    });
+    let mut live_with_family = live.clone();
+    live_with_family["wire.family"] = json!("openai.responses");
+    let serves = served_from(json!({
+        "openai/a-live": live,
+        "openai/gpt-fixture": chat,
+        "openai/gpt-live": live_with_family,
+        "only-live/one": live,
+        "only-live/two": live_with_family,
+    }));
+    let entries = serves.list_for(Some("broca")).unwrap();
+    let excepts: BTreeMap<_, _> = entries
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry.models, ServesModels::All);
+            (entry.provider.as_str(), entry.except.clone())
+        })
+        .collect();
+    let live_models = Some(vec!["a-live".to_owned(), "gpt-live".to_owned()]);
+    assert_eq!(
+        excepts,
+        BTreeMap::from([
+            ("anthropic-platform", None),
+            ("openai", live_models.clone()),
+            ("openai-platform", live_models),
+        ])
+    );
+}
+
+/// A provider id may start with a digit. `served_from` checks the whole list with the contract.
+#[test]
+fn a_provider_whose_id_starts_with_a_digit_is_served() {
+    let row = |npm: &str| {
+        json!({
+            "existence": "present",
+            "wire.npm": {"value": npm, "from": "test"},
+            "wire.api": {"value": "https://api.302.ai/v1", "from": "test"},
+        })
+    };
+    let serves = served_from(json!({
+        "302ai/kimi-k3": row("@ai-sdk/openai-compatible"),
+        "302ai/unsupported": row("other-sdk"),
+    }));
+    let entry = &serves.list_for(Some("broca")).unwrap()[0];
+    assert_eq!(entry.provider, "302ai");
+    assert_eq!(entry.models, ServesModels::All);
+    assert_eq!(entry.except.as_deref().unwrap(), ["unsupported"]);
+}
+
 #[tokio::test]
 async fn role_describe_serves_tracks_complete_catalog_and_gateway_snapshots() {
     let dir = tmpdir("describe-serves");

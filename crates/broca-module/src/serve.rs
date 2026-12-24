@@ -699,6 +699,7 @@ pub fn session_read_response(
                 part_orders: Vec::new(),
                 host_parts: Vec::new(),
                 host_frames: None,
+                joined_sends: Vec::new(),
                 runner_entry: None,
                 file_names: Vec::new(),
                 message: message.message,
@@ -849,35 +850,7 @@ fn planned_baseline_wire(facts: broca_fetch_plan::BaselineFacts) -> broca_wire::
     )
 }
 
-/// Why the caller is not the owner a session's first run recorded, if it is not: the owner of
-/// the scope it froze, `frozen`, when the session is scoped, else the principal of its first
-/// send, `first`. A session whose first run recorded neither has no owner to hold a caller to.
-pub(crate) fn owner_mismatch(
-    frozen: Option<&broca_protocol::SessionScope>,
-    first: Option<&broca_protocol::BindPrincipal>,
-    principal: Option<&broca_protocol::BindPrincipal>,
-    scope: &broca_protocol::SendScope,
-) -> Option<broca_core::OwnerMismatch> {
-    match (frozen, first) {
-        (Some(frozen), _) => {
-            (principal != Some(&frozen.owner)).then(|| broca_core::OwnerMismatch::Scoped {
-                frozen: frozen.clone(),
-                presented_principal: principal.cloned(),
-                presented_scope: match scope {
-                    broca_protocol::SendScope::Stamped(stamp) => Some(stamp.scope.clone()),
-                    _ => None,
-                },
-            })
-        }
-        (None, Some(first)) => {
-            (principal != Some(first)).then(|| broca_core::OwnerMismatch::FirstPrincipal {
-                first: first.clone(),
-                presented_principal: principal.cloned(),
-            })
-        }
-        (None, None) => None,
-    }
-}
+pub(crate) use broca_core::scope_admission::owner_mismatch;
 
 /// A frozen automation's plan may grant sends only to the sender recorded in its
 /// flow/run scope. Reserved principals use the module spelling carried by `plan.senders`,
@@ -2038,8 +2011,13 @@ pub trait ServeHandler: Send + Sync {
     async fn check_release_migration(&self, session: &LineageKey) -> Result<(), ServeError> {
         self.check_migration(session, true).await
     }
-    /// Answers `method` when it takes a chat in, leaves a session or releases a part, or `None` when it doesn't,
-    /// or when this build doesn't serve those yet (`crate::sealed_history`).
+    /// The offer to move chats between harnesses, which `role.describe` declares, or `None`
+    /// while the module makes none.
+    fn harness_switch(&self) -> Option<&crate::sealed_history::offer::HarnessSwitch> {
+        None
+    }
+    /// Answers `method` when it belongs to a move of a chat between harnesses, or `None` when it
+    /// doesn't or isn't served here (`crate::sealed_history::answer`).
     async fn sealed_history(
         &self,
         _session: &LineageKey,
@@ -2105,13 +2083,19 @@ pub trait ServeHandler: Send + Sync {
             .await
     }
 
-    /// Authorize `run.result` by the session's sender, not by its plan reader list.
-    async fn authorize_run_result(
+    /// Whether the caller may see which account a run of `session` waits for. When that can't be
+    /// told, the caller doesn't see it.
+    async fn sees_awaited_account(
         &self,
         session: &LineageKey,
         principal: Option<&broca_protocol::BindPrincipal>,
-    ) -> Result<(), ServeError> {
-        self.authorize_session(session, principal).await
+    ) -> bool {
+        let access = crate::reader_admission::ReadAccess {
+            principal: principal.cloned(),
+            op: crate::reader_admission::AWAITED_ACCOUNT.into(),
+            ..Default::default()
+        };
+        self.authorize_session_read(session, &access).await.is_ok()
     }
 
     /// Reader policies are served only for sessions kept, or being created, in the session store.
@@ -2133,7 +2117,8 @@ pub trait ServeHandler: Send + Sync {
         None
     }
 
-    /// Owner-only authorization for cancel/retract, independent of route scope and epoch.
+    /// Owner-only authorization for a request the session's account pays for, independent of the
+    /// route's scope and epoch. Cancel and retract use it unless the handler has rules of its own.
     /// A handler without recorded ownership has no protected session.
     async fn authorize_session_owner(
         &self,
@@ -2938,6 +2923,23 @@ impl ServeHandler for crate::LineageRegistry {
                 .await
         }
         .await;
+        // A deleted session has no content left to protect. Opening an attachment or a quoted
+        // output of one answers as for an id that never existed, which the operation itself says.
+        // So does an answer about a run, which can also match the run id of an expired session.
+        if (crate::reader_admission::opens_content(&access.op)
+            || crate::reader_admission::gives_run_answers(&access.op))
+            && matches!(
+                admission,
+                Err(ServeError::Open(..) | ServeError::UnknownSession | ServeError::Expired { .. })
+            )
+            && self.retention_refusal_without_head(session).is_some()
+        {
+            return broca_core::scope_admission::decide_sender_access(
+                access.principal.as_ref(),
+                None,
+            )
+            .map_err(ServeError::ScopeRefused);
+        }
         if !matches!(access.op.as_str(), "session.read" | "session.head")
             || !matches!(admission, Err(ServeError::Open(..)))
         {
@@ -2955,23 +2957,6 @@ impl ServeHandler for crate::LineageRegistry {
             .map_err(ServeError::ScopeRefused)?;
         self.check_fate_migration(session).await?;
         Err(expired.into())
-    }
-
-    async fn authorize_run_result(
-        &self,
-        session: &LineageKey,
-        principal: Option<&broca_protocol::BindPrincipal>,
-    ) -> Result<(), ServeError> {
-        let admission = self.authorize_session(session, principal).await;
-        if matches!(admission, Err(ServeError::Open(..)))
-            && self.retention_refusal_without_head(session).is_some()
-        {
-            // The deleted session has no sender. Leave the expiry decision to the result read,
-            // which can match the request's run ID after migration and parameter checks.
-            return broca_core::scope_admission::decide_sender_access(principal, None)
-                .map_err(ServeError::ScopeRefused);
-        }
-        admission
     }
 
     async fn fork_prepare(
@@ -3054,13 +3039,12 @@ impl ServeHandler for crate::LineageRegistry {
         method: &str,
         params: &serde_json::Value,
     ) -> Option<Result<serde_json::Value, crate::registry::leaving::SealedHistoryError>> {
-        use crate::sealed_history::{decode, run, SERVED};
-        Some(match decode(method, params, SERVED)? {
-            Ok(operation) => {
-                Box::pin(run(self, session, principal, scope, project, operation)).await
-            }
-            Err(error) => Err(error),
-        })
+        let answer =
+            crate::sealed_history::answer(self, session, principal, scope, project, method, params);
+        Box::pin(answer).await
+    }
+    fn harness_switch(&self) -> Option<&crate::sealed_history::offer::HarnessSwitch> {
+        crate::LineageRegistry::harness_switch(self)
     }
     async fn check_release_migration(&self, session: &LineageKey) -> Result<(), ServeError> {
         match self.check_move(session, true) {
@@ -3218,7 +3202,7 @@ impl ServeHandler for crate::LineageRegistry {
         scope: &broca_protocol::SendScope,
     ) -> Result<(), ServeError> {
         let ownership = self.owner_ownership(session).await?;
-        broca_core::scope_admission::decide_owner_access(&ownership, principal, scope)
+        broca_core::scope_admission::decide_strict_owner_access(&ownership, principal, scope)
             .map_err(ServeError::ScopeRefused)
     }
 
@@ -3231,10 +3215,7 @@ impl ServeHandler for crate::LineageRegistry {
     ) -> Result<(), ServeError> {
         // Admission must not synchronize the writer: even a pending StepStarted would
         // otherwise become durable before an invalid cancellation point is rejected.
-        let refusal = match self
-            .authorize_session_owner(session, principal, scope)
-            .await
-        {
+        let refusal = match self.owner_access(session, principal, scope).await {
             Ok(()) => return Ok(()),
             Err(ServeError::ScopeRefused(refusal)) => refusal,
             Err(error) => return Err(error),
@@ -3258,10 +3239,7 @@ impl ServeHandler for crate::LineageRegistry {
     ) -> Result<(), ServeError> {
         // Retraction admits the submission's recorded sender without requiring the
         // interrupt:true grant that lets a non-owner stop the running turn.
-        match self
-            .authorize_session_owner(session, principal, scope)
-            .await
-        {
+        match self.owner_access(session, principal, scope).await {
             Err(refusal @ ServeError::ScopeRefused(_)) => {
                 if let (Some(sender @ broca_protocol::BindPrincipal::Reserved { .. }), Some(id)) =
                     (principal, submission_id)
@@ -3422,7 +3400,8 @@ impl ServeHandler for crate::LineageRegistry {
                 }
             }
         }
-        match self
+        let uploads = crate::uploads::NamedUploads::of(self, &req);
+        let outcome = self
             .route_submission_with_order(
                 &req.session,
                 req.run_id,
@@ -3442,8 +3421,9 @@ impl ServeHandler for crate::LineageRegistry {
                 req.stop_sequences_named,
                 req.order,
             )
-            .await?
-        {
+            .await?;
+        uploads.note(&outcome).await;
+        match outcome {
             SendOutcome::RetentionInvalid(detail) => Err(ServeError::RetentionInvalid(detail)),
             SendOutcome::RetentionRefused(refusal) => Err(ServeError::RetentionRefused(refusal)),
             SendOutcome::SessionClassInvalid(message) => Err(ServeError::InvalidParams {
@@ -4955,7 +4935,8 @@ fn media_preflight_error(error: broca_core::RunError) -> ServeError {
             message,
         },
         broca_core::RunError::Transient(message)
-        | broca_core::RunError::VaultReloadRefused(message) => ServeError::Transient(message),
+        | broca_core::RunError::VaultReloadRefused(message)
+        | broca_core::RunError::WaitingCantHelp(message) => ServeError::Transient(message),
         error => ServeError::InvalidParams {
             field: "content".into(),
             message: error.to_string(),

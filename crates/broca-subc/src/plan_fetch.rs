@@ -389,6 +389,16 @@ impl broca_fetch_plan::PlanAdmitter for SubcPlanAdmitter {
         true
     }
 
+    async fn scope_folder(
+        &self,
+        scope: &broca_protocol::SessionScope,
+    ) -> broca_fetch_plan::ScopeFolder {
+        match &self.describer {
+            Some(describer) => crate::subc_plane::scope_folder(&**describer, scope).await,
+            None => broca_fetch_plan::ScopeFolder::None,
+        }
+    }
+
     async fn admit(
         &self,
         plan: &broca_fetch_plan::Plan,

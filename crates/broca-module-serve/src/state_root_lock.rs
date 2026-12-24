@@ -58,6 +58,8 @@ impl StateRootLock {
 pub enum StateRootLockError {
     /// Another process holds the lock.
     Held { root: PathBuf, lock: PathBuf },
+    /// The root is on a drive whose files every account of the computer can read.
+    Drive { root: PathBuf },
     /// The root or the lock file could not be created, opened or locked.
     Io {
         action: &'static str,
@@ -76,6 +78,13 @@ impl fmt::Display for StateRootLockError {
                  so this one exits without touching it.",
                 root.display(),
                 lock.display()
+            ),
+            Self::Drive { root } => write!(
+                f,
+                "refusing to start: Model Runner's data folder must be on a drive formatted with \
+                 NTFS, because other drives can't keep it private to your account. Move {} to such \
+                 a drive.",
+                root.display()
             ),
             Self::Io {
                 action,
@@ -98,6 +107,26 @@ impl std::error::Error for StateRootLockError {}
 /// When the root already exists and the lock is held elsewhere, this writes nothing: opening
 /// an existing lock file neither truncates nor modifies it.
 pub fn acquire(root: &Path) -> Result<StateRootLock, StateRootLockError> {
+    let acquired = acquire_on_any_drive(root);
+    #[cfg(windows)]
+    if matches!(acquired, Err(StateRootLockError::Io { .. })) && drive_is_open_to_all(root) {
+        return Err(StateRootLockError::Drive {
+            root: root.to_path_buf(),
+        });
+    }
+    acquired
+}
+
+/// Whether the drive of `root`, or of the nearest folder above it that exists, keeps no access
+/// lists. `false` when it can't be told.
+#[cfg(windows)]
+pub fn drive_is_open_to_all(root: &Path) -> bool {
+    root.ancestors()
+        .find(|path| path.exists())
+        .is_some_and(|path| matches!(broca_owner_only::drive_keeps_access_lists(path), Ok(false)))
+}
+
+fn acquire_on_any_drive(root: &Path) -> Result<StateRootLock, StateRootLockError> {
     create_root_if_missing(root)?;
     let path = root.join(LOCK_FILE);
     let file = broca_owner_only::OpenOptions::new()
@@ -275,5 +304,93 @@ mod tests {
             "the child exited before the lock was checked, so the check proves nothing"
         );
         reacquired.expect("the child holds no copy of the lock descriptor");
+    }
+
+    /// A small disk in a file, formatted as exFAT and mounted in a folder until it is dropped.
+    /// Making one takes an elevated account, which GitHub's Windows machines give a test.
+    #[cfg(windows)]
+    struct ExFat {
+        scratch: Scratch,
+        folder: PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl ExFat {
+        fn mount() -> Result<Self, String> {
+            let scratch = Scratch::new("exfat");
+            let folder = scratch.0.join("drive");
+            std::fs::create_dir(&folder).unwrap();
+            let disk = Self { scratch, folder };
+            let file = disk.scratch.0.join("disk.vhd");
+            disk.diskpart(&format!(
+                "create vdisk file=\"{0}\" maximum=64\nselect vdisk file=\"{0}\"\nattach vdisk\n\
+                 create partition primary\nformat fs=exfat quick\nassign mount=\"{1}\"\n",
+                file.display(),
+                disk.folder.display()
+            ))?;
+            Ok(disk)
+        }
+
+        fn diskpart(&self, commands: &str) -> Result<(), String> {
+            let script = self.scratch.0.join("diskpart.txt");
+            std::fs::write(&script, commands).unwrap();
+            let done = std::process::Command::new("diskpart")
+                .arg("/s")
+                .arg(&script)
+                .output()
+                .map_err(|error| error.to_string())?;
+            let said = String::from_utf8_lossy(&done.stdout).into_owned();
+            done.status.success().then_some(()).ok_or(said)
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for ExFat {
+        fn drop(&mut self) {
+            let file = self.scratch.0.join("disk.vhd");
+            let _ = self.diskpart(&format!(
+                "select vdisk file=\"{}\"\ndetach vdisk\n",
+                file.display()
+            ));
+        }
+    }
+
+    /// Every account of the computer can read what is on an exFAT drive, so a data folder there is
+    /// refused, whether it exists already or not, with the one thing a person can do about it. An
+    /// account that may not make such a drive tests with one the computer has, such as a CD.
+    #[cfg(windows)]
+    #[test]
+    fn windows_a_data_folder_on_a_drive_without_access_lists_is_refused_by_name() {
+        let (disk, folder) = match ExFat::mount() {
+            Ok(disk) => {
+                let folder = disk.folder.clone();
+                (Some(disk), folder)
+            }
+            Err(refused) => {
+                let mut letters = ('A'..='Z').map(|letter| PathBuf::from(format!(r"{letter}:\")));
+                let folder = letters.find(|drive| {
+                    matches!(broca_owner_only::drive_keeps_access_lists(drive), Ok(false))
+                });
+                let none = "no drive without access lists, and none could be made: ";
+                (None, folder.unwrap_or_else(|| panic!("{none}{refused}")))
+            }
+        };
+        println!("tested on {}", folder.display());
+        let root = folder.join("broca");
+        for _ in 0..2 {
+            let error = acquire(&root).expect_err("the drive keeps nothing private");
+            assert!(
+                matches!(&error, StateRootLockError::Drive { root: r } if *r == root),
+                "{error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains("must be on a drive formatted with NTFS"),
+                "{message}"
+            );
+        }
+        assert!(drive_is_open_to_all(&folder));
+        assert!(!drive_is_open_to_all(&std::env::temp_dir()));
+        drop(disk);
     }
 }

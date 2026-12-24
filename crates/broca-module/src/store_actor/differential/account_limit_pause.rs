@@ -1306,14 +1306,51 @@ async fn account_limit_refused_resume_seals_and_drains_alike() {
     broca_test_support::pin!("alike", terminals[0]);
 }
 
-/// A resume refused because a dependency was briefly unavailable records that failure's own
-/// transient class, not a permanent fault.
+impl Side {
+    /// Waits until the refusal set with `refuse_transient` met a wake and the actor is idle again.
+    async fn refused_once(&self) {
+        broca_test_support::wait_until("the wake was refused", || async {
+            if self.executor.refuse_transient.load(Ordering::SeqCst) {
+                Err("no wake came yet".to_owned())
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        self.idle().await;
+    }
+}
+
+/// A computer that slept past the wake asks before its network is back, and the vault can't renew
+/// the sign-in yet. The run stays paused and goes on a moment later.
+#[tokio::test]
+async fn account_limit_resume_refused_for_the_moment_is_tried_again() {
+    let side = Side::new(true).await;
+    side.paused().await;
+    side.executor.refuse_transient.store(true, Ordering::SeqCst);
+    side.set_time(RESET);
+    side.refused_once().await;
+    assert_eq!(side.state("r1").await["state"], "paused");
+    assert_eq!(side.executor.provider.calls.load(Ordering::SeqCst), 1);
+    side.set_time(RESET + 2_000);
+    side.calls(2).await;
+    side.executor.provider.release_success.notify_one();
+    side.wait_state("r1", "completed").await;
+    side.idle().await;
+    side.stop().await;
+}
+
+/// A dependency that stays unavailable ends the run after ten minutes of tries, with that
+/// failure's own transient class, not as a permanent fault.
 #[tokio::test]
 async fn account_limit_resume_refused_transiently_keeps_the_transient_class() {
     let side = Side::new(true).await;
     side.paused().await;
     side.executor.refuse_transient.store(true, Ordering::SeqCst);
     side.set_time(RESET);
+    side.refused_once().await;
+    side.executor.refuse_transient.store(true, Ordering::SeqCst);
+    side.set_time(RESET + 10 * 60_000);
     let state = side.wait_state("r1", "interrupted").await;
     assert_eq!(state["error"]["class"], "transient", "{state}");
     assert_eq!(

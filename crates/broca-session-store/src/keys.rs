@@ -115,8 +115,13 @@ pub(crate) mod test_entropy {
 }
 
 /// A random 128-bit id from the OS random source.
+#[cfg_attr(feature = "fs-override", track_caller)]
 pub fn random_id() -> Id128 {
     let mut id = [0u8; 16];
+    #[cfg(feature = "fs-override")]
+    if broca_records::repeatable::fill(&mut id, std::panic::Location::caller()) {
+        return Id128(id);
+    }
     random_bytes(&mut id);
     Id128(id)
 }

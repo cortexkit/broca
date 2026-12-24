@@ -164,6 +164,7 @@ fn add_exchange(
                 output: ToolOutput::Parts { parts },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             })],
         ));

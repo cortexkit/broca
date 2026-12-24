@@ -87,6 +87,7 @@ fn saved_payload() -> ToolResult {
         is_error: false,
         cut: Some(ResultCut::new(1, 4)),
         provider_error_code: None,
+        refused: false,
     }
 }
 
@@ -127,6 +128,7 @@ async fn seed(source: &Source, thawed: bool) -> Start {
             call_key: held.call_key.clone(),
             event_id: "late-event".into(),
             result: saved_payload(),
+            hooked: None,
         })),
     ];
     if thawed {

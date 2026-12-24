@@ -81,6 +81,11 @@ reproduce the cycle guidance in that run's requests.
 New runs freeze that value. Before publishing their start, the store raises the name in the
 state root and adds it to the authenticated session head, which carries it on a move.
 
+The mark on the result of a call that was refused before its tool ran (`ToolResult.refused`) takes
+no floor name either. Repetition guidance leaves a marked result out. An older build skips the
+mark, so if it continues such a run it adds the guidance from the third refusal on, and the prompt
+cache is read again from there. Results stored without the mark count as failures, as before.
+
 A persistent-reasoning run (the render config member `persistent_reasoning`, its notes, a
 runner-owned sleep's wake time and `provider_item` content) takes `record-fields/v8`. Before
 publishing such a run's start, the store raises the name in the state root and the session head
@@ -111,19 +116,44 @@ A session frozen for a move to another harness takes `record-fields/v17`: the le
 saved while its call can't go on), and the fields that carry the freeze and the saved result into
 a sealed checkpoint. An older build would admit messages or resume a paused run. This build writes
 all three records, and raises `record-fields/v17` in the state root and in the session head before
-the first freeze and the first saved result. The operations that freeze and thaw a session
-(`harness_move.freeze` and `harness_move.abort`) are answered as unknown methods while
-`broca_module::sealed_history::SERVED` is false, so no session is frozen before it is switched on.
+the first freeze and the first saved result. A session is only ever frozen by
+`harness_move.freeze`, which is an unknown method unless the `harness_switch` setting is on
+(`broca_module::sealed_history::offer`). `record-fields/v17` stays in the session's head from the
+first freeze on, and that is how broca knows, with the setting off, that a move may still have to be ended there.
+
+A saved result whose `post_tool` hooks were asked takes `record-fields/v19`: the member `hooked` of
+`HarnessHeldResult` holds what they did, and `result` is what they returned, cut to the model's
+limits. The thaw then takes it without asking them again; a build that skipped the member would ask
+them a second time, so it is must-understand. The store raises the name in the state root and the
+session head before the first such record, and before a checkpoint that carries one. A result whose
+tool has no such hook has no `hooked` and needs only `record-fields/v17`. Results that older builds
+saved have none either, and go through the hooks at the thaw.
 
 A frozen session whose messages were exported for another runner takes `record-fields/v18`: the
 ledger record `HarnessExported` (kind 114), and the receipts a checkpoint carries with the freeze
 (`HarnessFreeze.exports`, the newest 32). A record with a receipt says what an export answered: its
-request key, its reader, the messages it covers, and the package's length, digest, totals and time.
+request key, its reader, whether sealed messages stay behind, the messages it covers, and the
+package's length, digest, totals and time.
 A record without one says that the package was released. A thaw drops all of them. The package's
 bytes are never stored: each page is cut from a package made again from the frozen session and
 compared with the receipt's digest. The store raises the name in the state root and the session
-head before the first such record. Only the export operations write one, and this build doesn't
-serve them yet.
+head before the first such record. Only the export operations write one, and they are served only
+while the `harness_switch` setting is on.
+
+A message that came from another runner can carry display facts that no other stored field holds
+(`EntryFacts::imported_display`). An import with such rows names `sealed-import/v1` in the state root
+and the session head before its first byte. Three of the facts are newer, and an import with one of
+them names `sealed-import/v2` as well: `left_out` (blocks that were shown beside a reply but were
+never part of it), `joined_sends` (which bytes of a message are whose words, where a host wrote
+several sends into one) and `live_id` (the id under which a message was streamed before its host
+named it). A build that doesn't know the name refuses the session.
+
+This build reads `sealed-import/v2` and can also write it, in the same release. Only a chat that
+moves here from another harness brings such a message, and broca takes one in only while the
+`harness_switch` setting is on. The setting is off by default, so it is what holds the writer back:
+wherever it is off, this release is only a reader. Turn it on for real chats only once the release
+after this one runs on every computer. After a move that brought such a message, going back to a
+release that doesn't know the name is refused, as for any other name on the floor.
 
 What a freeze does to work that the session had accepted before it is worked out from these records
 and the run's own, never from a further mark. An unfinished run goes on by itself, also after a
@@ -279,6 +309,12 @@ in the store that holds them, and its own messages start at the number after the
   can't be read the folder isn't created, and no part is released. Sessions whose files came back
   into a root that has the folder are added to it by `session.restore_from_backup`, before it
   repairs anything.
+- **A move that is given up.** The import's receipt keeps the id of the move that brought the
+  messages (`ImportReceipt.move_id`, optional; older builds skip it). `harness_move.abort` for that
+  move releases the new session: one `Retention` record, from which on it takes no message, and
+  then its deletion. A process that ends in between finds the release at its next start and deletes
+  the session, or does so when the abort is repeated. With the head gone, its name no longer holds
+  a part. Once a message was sent to the new session, the abort is refused `harness_move_started`.
 - **What isn't carried yet.** A session with earlier parts, or one that was left, is refused
   `sealed_history_not_carried` by moves to another computer, archives and restores, because the
   copy would lose the older messages.

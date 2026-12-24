@@ -38,7 +38,8 @@ async fn moved(side: &mut Side, run: &str, text: &str) -> (BindIdentity, u64) {
     let header = json!({
         "tag_floor": 100,
         "sealed": {"parts": [reference(&part)]},
-        "source": {"runner_module": "broca", "harness": "broca", "session_ref": "old",
+        "source": {"runner_module": "broca", "harness": "broca", "session": "old",
+            "session_ref": "old",
             "model": {"provider": "provider", "model": "model"}},
     });
     let packed = Packed::of(&entries, &Default::default(), header);
@@ -133,6 +134,54 @@ fn a_text_sent_with_a_result_is_sent_with_it_again() {
     );
 }
 
+/// A reply that came along names its run, but this session never ran it. It knows neither what the
+/// run was admitted with nor which part each number stood for. So the reply's row has no
+/// references, which says that they can't be told, and a question for them is refused. An empty set
+/// would say that the reply names nothing, and one made here that it names what doesn't exist.
+#[test]
+fn a_reply_that_came_along_has_no_references() {
+    on_a_large_stack("a_reply_that_came_along_has_no_references", || async {
+        let steps = vec![
+            text_step("a4", "It says $$tc(5)."),
+            text_step("b1", "On it goes."),
+        ];
+        let mut side = noted_session(steps).await;
+        later_run(&side, "r3", "third").await;
+        let shown = async |side: &Side, ordinal: u64| {
+            let request = json!({"form": "display", "from_ordinal": ordinal, "limit": 1});
+            let page = history(side, &side.key, request).await;
+            page["messages"][0]["row"].clone()
+        };
+        let newest = side
+            .registry
+            .read(SessionReadRequest::new(side.key.clone(), None, None));
+        let newest = newest.await.unwrap().messages.pop().unwrap();
+        let before = shown(&side, newest.ordinal).await;
+        assert_eq!(before["output_refs"]["count"], 1);
+
+        moved(&mut side, "r3", "third").await;
+        let after = shown(&side, newest.ordinal).await;
+        assert_eq!(after["text"], before["text"]);
+        assert_eq!(after.get("output_refs"), None);
+        let read = read_one(&side, &side.key, newest.ordinal).await;
+        assert_eq!(read["mid"], json!(newest.mid));
+        assert_eq!(read["run"]["run_id"], "r3");
+
+        movers_run(&side, "m1", "go on", Some(compacting_manifest(true))).await;
+        let own = shown(&side, newest.ordinal + 2).await;
+        let own = own["output_refs"]["set_id"].as_str().unwrap();
+        let (session, message) = own.split_once('/').unwrap();
+        assert_eq!(message, format!("m{}", newest.ordinal + 1));
+        let ask = async |ordinal: u64| {
+            let set = format!("{session}/m{}", ordinal - 1);
+            let list = serde_json::from_value(json!({"set_id": set})).unwrap();
+            side.registry.output_refs(&side.key, &list).await.unwrap()
+        };
+        assert!(ask(newest.ordinal + 2).await.is_ok());
+        assert!(ask(newest.ordinal).await.is_err());
+    });
+}
+
 /// Another model's thinking has no signature that is usable here. A person still reads it, with
 /// the model that thought it. DeepSeek, which gets the reasoning of its own replies as plain text,
 /// doesn't get this one, and a second move takes the words along.
@@ -220,5 +269,28 @@ fn another_models_reasoning_is_for_people_only() {
             .unwrap();
         let again = json!(broca_neutral::package::to_package(&again).unwrap()).to_string();
         assert!(again.contains(&thoughts[0]) && !again.contains("moved:"));
+    });
+}
+
+/// A move's list tells the compaction provider the digest of the last closed message, so that the
+/// provider can compare it with the message it knows. It is the one `session.entries` serves then,
+/// whichever module wrote the part.
+#[test]
+fn the_border_of_a_move_has_the_digest_that_entries_serve() {
+    on_a_large_stack("the_border_of_a_move_has_the_digest", || async {
+        let chat = chat(Vec::new()).await;
+        let store = chat.store();
+        for (at, part) in chat.parts.iter().enumerate() {
+            let opened = crate::move_in::PartStores::open(&*store, part).await;
+            let newest = opened.unwrap().newest().await.unwrap();
+
+            let border = part.part.through.ordinal;
+            let select = json!({"by": "after", "after_ordinal": border - 1, "limit": 1});
+            let page = entries(&chat.side, &chat.side.key, select).await.unwrap();
+            let served = &page["entries"][0];
+            assert_eq!(served["ordinal"], newest.ordinal, "part {at}");
+            assert_eq!(served["mid"], json!(newest.mid), "part {at}");
+            assert_eq!(served["digest"], json!(newest.digest), "part {at}");
+        }
     });
 }

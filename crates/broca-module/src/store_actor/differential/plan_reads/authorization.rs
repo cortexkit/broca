@@ -18,6 +18,7 @@ fn read(principal: Option<BindPrincipal>) -> ReadAccess {
         principal,
         op: "session.read".into(),
         send: None,
+        run: None,
     }
 }
 
@@ -26,6 +27,16 @@ fn send_status(module: &str, id: &str) -> ReadAccess {
         principal: Some(principal(module)),
         op: "send.status".into(),
         send: Some((Some(RunId(id.into())), id.into())),
+        run: None,
+    }
+}
+
+fn run_result(module: &str, run: &str) -> ReadAccess {
+    ReadAccess {
+        principal: Some(principal(module)),
+        op: "run.result".into(),
+        send: None,
+        run: Some(RunId(run.into())),
     }
 }
 
@@ -182,6 +193,12 @@ async fn closed_authorization_matches_full_view_across_reader_and_sender_refresh
             },
             false,
         ),
+        (run_result("prefrontal", "r1"), true),
+        (run_result("sender", "r1"), false),
+        // The sender's message never opened a run.
+        (run_result("sender", "sent"), false),
+        (run_result("sender", "no-such-run"), false),
+        (run_result("stranger", "r1"), false),
     ];
     reads_match(&m, &cases, false).await;
     let next = policy(
@@ -288,6 +305,7 @@ async fn closed_authorization_matches_legacy_and_import_ownership() {
                 imported_messages: 1,
                 dropped_system_messages: 0,
                 sealed_move: None,
+                move_id: None,
             },
         )
         .await

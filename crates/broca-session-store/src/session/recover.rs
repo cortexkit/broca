@@ -1010,6 +1010,7 @@ fn repair_reply(run_id: &str, id: &ToolCallId, call: &Call<'_>, now_ms: u64) -> 
             output: ToolOutput::error(text),
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: true,
         },
         finished_at_ms: Some(now_ms),

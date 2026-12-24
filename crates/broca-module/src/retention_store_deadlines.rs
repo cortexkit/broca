@@ -68,6 +68,13 @@ pub(super) fn load(root: &Path) -> Deadlines {
         .collect()
 }
 
+/// When the kept file in `root` was last written, or none without one.
+pub(super) fn saved_at_ms(root: &Path) -> Option<u64> {
+    let written = std::fs::metadata(root.join(FILE)).ok()?.modified().ok()?;
+    let since = written.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_millis()).ok()
+}
+
 /// Replaces the kept deadlines in `root` with `deadlines`: written beside the file, then
 /// renamed over it, so a reader finds the old file or the new one whole.
 pub(super) fn save(root: &Path, deadlines: &Deadlines) -> std::io::Result<()> {

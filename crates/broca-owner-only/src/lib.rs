@@ -1,7 +1,11 @@
 //! Creation-time permissions and native filesystem operations for broca's private state.
 #![deny(unsafe_code)]
 
-use std::{fs::File, io, path::Path};
+use std::{
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+};
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -88,6 +92,42 @@ impl OpenOptions {
     }
 }
 
+/// How long [`rename`] waits on Windows for another program to let go of a file.
+#[cfg(windows)]
+const RENAME_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Renames `from` over `to`. Windows refuses that while another program has either file open
+/// without sharing deletion, as some virus scanners, search indexers and backup programs do for a
+/// moment after a file was written. So on Windows such a refusal is tried again for up to a
+/// second, on the calling thread; a lasting refusal is returned after that.
+pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        const ACCESS_DENIED: i32 = 5;
+        const SHARING_VIOLATION: i32 = 32;
+        let give_up = std::time::Instant::now() + RENAME_WAIT;
+        let mut pause = std::time::Duration::from_millis(5);
+        loop {
+            match std::fs::rename(&from, &to) {
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(ACCESS_DENIED | SHARING_VIOLATION)
+                    ) && std::time::Instant::now() < give_up =>
+                {
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(std::time::Duration::from_millis(100));
+                }
+                result => return result,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
+    }
+}
+
 pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
     create_directory(path.as_ref(), false)
 }
@@ -161,6 +201,43 @@ pub fn repair(path: impl AsRef<Path>) -> io::Result<()> {
     windows::repair(path.as_ref())
 }
 
+/// Whether the drive that holds `path`, which must exist, keeps access lists. exFAT and FAT drives
+/// keep none, so every account of the computer can read what is on them, and [`validate`] refuses
+/// every file there.
+#[cfg(windows)]
+pub fn drive_keeps_access_lists(path: impl AsRef<Path>) -> io::Result<bool> {
+    windows::drive_keeps_access_lists(path.as_ref())
+}
+
+/// Names a file by its path, as `std::fs::canonicalize` does.
+pub type NamePath<'a> = &'a dyn Fn(&Path) -> io::Result<PathBuf>;
+
+/// Calls `resolve` with `canonicalize`, which it uses for each path it compares with another.
+///
+/// Some drives on Windows (RAM disks, some cloud and encrypted drives) can't say what a path leads
+/// to, and answer "Incorrect function". There `resolve` starts again, with paths that are only made
+/// absolute: all of them, so that a folder and what lies in it are always named alike. A junction
+/// inside the folder isn't noticed on such a drive, which is acceptable because only somebody who
+/// can already write into the folder can make one.
+pub fn by_real_path<T>(
+    canonicalize: NamePath<'_>,
+    resolve: impl Fn(NamePath<'_>) -> io::Result<T>,
+) -> io::Result<T> {
+    let resolved = resolve(canonicalize);
+    #[cfg(windows)]
+    {
+        const INCORRECT_FUNCTION: i32 = 1;
+        if matches!(&resolved, Err(error) if error.raw_os_error() == Some(INCORRECT_FUNCTION)) {
+            return resolve(&|path| {
+                // As `canonicalize`, it knows no path that doesn't exist.
+                std::fs::metadata(path)?;
+                std::path::absolute(path)
+            });
+        }
+    }
+    resolved
+}
+
 /// True for every Windows reparse point, including junctions which are not Rust symlinks.
 pub fn is_reparse(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -180,7 +257,6 @@ mod unix_tests {
     use std::{
         io::Write,
         os::unix::fs::PermissionsExt,
-        path::PathBuf,
         sync::atomic::{AtomicU64, Ordering},
     };
     struct Fixture(PathBuf);
@@ -277,7 +353,7 @@ mod unix_tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use std::{io::Read, io::Write, os::windows::ffi::OsStrExt, path::PathBuf};
+    use std::{io::Read, io::Write, os::windows::ffi::OsStrExt};
     use test_support::{acl_snapshot, assert_protected_private, broaden, reset_acl, BroadParent};
     #[test]
     fn windows_creation_ignores_broad_parent_acl() {
@@ -316,6 +392,69 @@ mod windows_tests {
             .is_err());
         reset_acl(&path);
         assert_eq!(std::fs::read(&path).unwrap(), b"unchanged");
+    }
+
+    /// Another program, such as a virus scanner, has the target open without sharing deletion.
+    /// The rename waits until it lets go, and gives the refusal back when it never does.
+    #[test]
+    fn windows_rename_waits_for_a_program_that_holds_the_target() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let fixture = BroadParent::new("held-rename");
+        let (from, to) = (fixture.path.join("new"), fixture.path.join("held"));
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&to, b"old").unwrap();
+        let hold = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&to)
+                .unwrap()
+        };
+        let held = hold();
+        std::fs::rename(&from, &to).expect_err("the held target refuses a plain rename");
+        rename(&from, &to).expect_err("a target held for good is still refused");
+        assert_eq!(std::fs::read(&from).unwrap(), b"new");
+        drop(held);
+        let held = hold();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        rename(&from, &to).expect("the rename waits for the holder to let go");
+        release.join().unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+    }
+
+    /// A drive that can't say what a path leads to: every path is then only made absolute, the
+    /// ones already resolved, too. Any other error stays one.
+    #[test]
+    fn windows_drives_without_real_paths_get_absolute_ones() {
+        let fixture = BroadParent::new("no-real-paths");
+        let (folder, file) = (fixture.path.clone(), fixture.path.join("file"));
+        std::fs::write(&file, b"x").unwrap();
+        let both = |canonicalize: NamePath<'_>| {
+            by_real_path(canonicalize, |name| Ok((name(&folder)?, name(&file)?)))
+        };
+        let real = both(&|path| std::fs::canonicalize(path)).unwrap();
+        assert!(real.0.to_string_lossy().starts_with(r"\\?\"), "{real:?}");
+
+        // Only the file's drive has no answer. The folder would keep its other spelling.
+        let half = both(&|path| {
+            if path == file {
+                Err(io::Error::from_raw_os_error(1))
+            } else {
+                std::fs::canonicalize(path)
+            }
+        });
+        assert_eq!(half.unwrap(), (folder.clone(), file.clone()));
+
+        let missing = by_real_path(&|_| Err(io::Error::from_raw_os_error(1)), |name| {
+            name(&fixture.path.join("missing"))
+        });
+        assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
+        let refused = both(&|_| Err(io::Error::from_raw_os_error(5)));
+        assert_eq!(refused.unwrap_err().raw_os_error(), Some(5));
     }
 
     #[test]

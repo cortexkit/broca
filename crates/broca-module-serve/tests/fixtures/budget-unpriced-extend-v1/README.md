@@ -1,0 +1,1 @@
+Sample exchanges from the Spending Tracker sample set `budget-unpriced-extend-v1` (all ids synthetic): a step whose price is unknown added to a run's hold without an estimate. Kept byte-identical so `spend_budget`'s test pins the owner's real wire shape. The set's other samples, a step with a price and the spending status, aren't copied.

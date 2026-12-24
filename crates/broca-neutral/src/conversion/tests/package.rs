@@ -15,6 +15,7 @@ use cortexkit_role_llm_runner::harness_move::{
 use super::generated::{chat, with_forms, Dice};
 use super::left_out::leaving_out;
 use super::*;
+use crate::normalize::normalize_for;
 use crate::package::{from_package, to_package};
 use crate::{
     restore, restore_source, Fetch, ResultCut, ResultForm, ResultItem, Signature, SignatureForm,
@@ -25,6 +26,27 @@ use crate::{
 fn files(reference: &str) -> Fetch {
     let mime = reference.split_once(':').unwrap().1.to_owned();
     Arc::new(move |_| Ok(mime.clone().into_bytes()))
+}
+
+/// A number in a package's facts counts the message as it is rebuilt from the slots of its results. So
+/// the list of the sends in a message still names their texts, and the bytes in them.
+#[test]
+fn the_sends_in_one_message_travel_with_their_places() {
+    use super::joined_sends::{expected, joined, sends};
+    let rows = encode_page(joined()).unwrap();
+    let messages = restore(&rows).unwrap();
+    let packed = travel(to_package(&messages).unwrap());
+    let facts = json!(packed[1].facts);
+    let numbers = facts["joined_sends"].as_array().unwrap().iter();
+    let numbers: Vec<_> = numbers.map(|send| send["part"].clone()).collect();
+    assert_eq!(numbers, [1, 1, 2], "the result counts as the first");
+    let back = from_package(packed, &files).unwrap();
+    assert_eq!(sends(&back[1]), expected());
+    // Into a sealed row again, and into a chat that goes on, where the result stands apart.
+    let sealed = encode_page(back.clone()).unwrap();
+    assert_eq!(sends(&restore(&sealed).unwrap()[1]), expected());
+    let page = leaving_out(back).unwrap();
+    assert_eq!(sends(&restore(&page.rows).unwrap()[2]), expected());
 }
 
 /// The entries after the contract's encoder and decoder, which check them.
@@ -233,7 +255,9 @@ fn a_generated_chat_travels_and_is_stored() {
             let kept = place.parts.iter().filter(|part| part.block.is_some());
             assert_eq!(source.entry.parts.len(), kept.count());
             if page.left_out.iter().all(|left| left.source != place.source) {
-                assert_eq!(*source, normalize(arrived.clone()).unwrap());
+                let expected =
+                    normalize_for(arrived.clone(), &Signatures::Drop, Unstored::LeaveOut);
+                assert_eq!(*source, expected.unwrap());
                 formed += source.result_forms.len();
             }
         }

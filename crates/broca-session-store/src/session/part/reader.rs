@@ -17,7 +17,7 @@ use crate::directory::{DirectoryError, PageMemo};
 use crate::head::{self, Head, HeadError, Residence};
 use crate::idindex::{self, IdKind, IndexError, IndexPages, IndexRoot};
 use crate::keys::{DataKey, UnwrapError};
-use crate::record::{ImportedIdMap, Record};
+use crate::record::{EntryFacts, ImportedIdMap, Record};
 use crate::segment::SegmentError;
 use crate::session::import::{id_map_name, is_broca_id_form};
 use crate::session::media::{object_name, read_object, record_objects};
@@ -62,40 +62,11 @@ impl Pinned {
         part: &PartRef,
         (stored, head, key): (Vec<u8>, Head, DataKey),
     ) -> PartResult<Self> {
-        let known =
-            |feature: &String| broca_records::floor::KNOWN_FEATURES.contains(&feature.as_str());
+        let known = |feature: &String| super::readable_features().contains(&feature.as_str());
         if !head.features.iter().all(known) {
             return Err(PartError::Unsupported);
         }
-        match &head.residence {
-            Residence::Local(()) | Residence::Moving(_) => {}
-            // The owner finishes or repairs the session when it opens it; a reader can't.
-            Residence::Creating(_) | Residence::Recovering(_) => return Err(PartError::Io),
-            Residence::Moved(_) | Residence::Archived(_) => return Err(PartError::Missing),
-        }
-        let tag_before = head.tag_before();
-        if names::identity(&head.triple) != names.identity
-            || names::incarnation(&head.incarnation) != names.incarnation
-            || (part.first, part.tag_before) != (head.first_ordinal(), tag_before)
-            || part.through.ordinal < part.first
-        {
-            return Err(PartError::Mismatch);
-        }
-        let sealed = head
-            .transcript_dir
-            .as_ref()
-            .and_then(|root| root.last_ordinal);
-        if sealed.is_none_or(|last| last < part.through.ordinal) {
-            // An older copy of the session doesn't hold the part's end yet. In a session whose
-            // history was cut back, a record it already gave a seq to was dropped, and that seq
-            // is never given again.
-            let dropped = head.history_version > 0 && names.seq < head.next_seq;
-            return Err(if dropped {
-                PartError::Mismatch
-            } else {
-                PartError::Missing
-            });
-        }
+        check_head(&head, names, part)?;
         let kept = Kept::default();
         let place = Place {
             backend,
@@ -167,9 +138,48 @@ impl Pinned {
         .await
     }
 
+    /// The formats that the part's session needs of a reader, as its head names them.
+    pub(super) fn features(&self) -> &[String] {
+        &self.head.features
+    }
+
     pub(super) fn stored(&self) -> (&[u8], &DataKey) {
         (&self.stored, &self.key)
     }
+}
+
+/// Checks what the head alone says of `part`: that it is the session's, that the session can be
+/// read, and that its sealed history reaches the part's end.
+pub(super) fn check_head(head: &Head, names: &Names, part: &PartRef) -> PartResult<()> {
+    match &head.residence {
+        Residence::Local(()) | Residence::Moving(_) => {}
+        // The owner finishes or repairs the session when it opens it; a reader can't.
+        Residence::Creating(_) | Residence::Recovering(_) => return Err(PartError::Io),
+        Residence::Moved(_) | Residence::Archived(_) => return Err(PartError::Missing),
+    }
+    if names::identity(&head.triple) != names.identity
+        || names::incarnation(&head.incarnation) != names.incarnation
+        || (part.first, part.tag_before) != (head.first_ordinal(), head.tag_before())
+        || part.through.ordinal < part.first
+    {
+        return Err(PartError::Mismatch);
+    }
+    let sealed = head
+        .transcript_dir
+        .as_ref()
+        .and_then(|root| root.last_ordinal);
+    if sealed.is_none_or(|last| last < part.through.ordinal) {
+        // An older copy of the session doesn't hold the part's end yet. In a session whose
+        // history was cut back, a record it already gave a seq to was dropped, and that seq
+        // is never given again.
+        let dropped = head.history_version > 0 && names.seq < head.next_seq;
+        return Err(if dropped {
+            PartError::Mismatch
+        } else {
+            PartError::Missing
+        });
+    }
+    Ok(())
 }
 
 /// One try of a read. A try that misses an object may be followed by one more, from the head as
@@ -261,22 +271,41 @@ impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
         direction: PageDirection,
         limit: usize,
     ) -> Result<Vec<StoredEntry>, SessionError> {
-        let (first, through) = (self.part.first, self.part.through.ordinal);
         let (from, limit) = match direction {
-            PageDirection::Forward => (from.max(first), limit),
-            PageDirection::Backward if from < first => return Ok(Vec::new()),
-            PageDirection::Backward => {
-                let last = from.min(through);
-                let held = last - first + 1;
-                let read = u64::try_from(limit).unwrap_or(u64::MAX).min(held);
-                (last + 1 - read, limit.min(read as usize))
-            }
+            PageDirection::Forward => (from.max(self.part.first), limit),
+            PageDirection::Backward => match self.back_from(from, limit) {
+                Some((first, last)) => (first, (last - first + 1) as usize),
+                None => return Ok(Vec::new()),
+            },
         };
         let range = self.range();
         let mut memo = self.take_pages();
         let (read, _) = range.scan(from, limit, &mut memo).await?;
         self.keep_pages(memo);
         self.whole_turns(&range, read).await
+    }
+
+    /// The first and the last of the part's messages, at most `limit`, that end with message
+    /// `from`. `None` when there is none.
+    fn back_from(&self, from: u64, limit: usize) -> Option<(u64, u64)> {
+        let last = from.min(self.part.through.ordinal);
+        let held = (last + 1).checked_sub(self.part.first)?;
+        let read = u64::try_from(limit).unwrap_or(u64::MAX).min(held);
+        (read > 0).then_some((last + 1 - read, last))
+    }
+
+    pub(super) async fn facts_back(
+        &self,
+        from: u64,
+        limit: usize,
+    ) -> Result<Vec<Arc<EntryFacts>>, SessionError> {
+        let Some((first, last)) = self.back_from(from, limit) else {
+            return Ok(Vec::new());
+        };
+        let mut memo = self.take_pages();
+        let facts = self.range().facts(first, last, &mut memo).await?;
+        self.keep_pages(memo);
+        Ok(facts)
     }
 
     /// `read` with each call joined to its results, as a session serves them, except that the

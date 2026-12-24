@@ -45,6 +45,7 @@ fn read_result(id: &str, text: &str) -> Message {
             output: ToolOutput::Text { text: text.into() },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         })],
     )

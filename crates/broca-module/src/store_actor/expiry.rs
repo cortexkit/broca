@@ -170,15 +170,13 @@ impl Timer {
     }
 }
 
+/// Waits until `clock` reads `deadline`, also when the computer sleeps in between.
 pub(super) async fn wait(deadline: Option<u64>, clock: &broca_core::clock::Clock) {
-    match deadline {
-        Some(deadline) => {
-            tokio::time::sleep(std::time::Duration::from_millis(
-                deadline.saturating_sub(clock.now_ms()),
-            ))
-            .await
-        }
-        None => std::future::pending().await,
+    let Some(deadline) = deadline else {
+        return std::future::pending().await;
+    };
+    while let Some(sleep) = clock.sleep_toward(deadline) {
+        tokio::time::sleep(sleep).await;
     }
 }
 

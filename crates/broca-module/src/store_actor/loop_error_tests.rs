@@ -218,12 +218,22 @@ impl Side {
         key: BindIdentity,
         executor: Arc<FailingExecutor>,
     ) -> Self {
+        Self::closing_after(dir, key, executor, IDLE).await
+    }
+
+    /// [`Self::at`] whose session closes once it was idle for `idle`.
+    async fn closing_after(
+        dir: std::path::PathBuf,
+        key: BindIdentity,
+        executor: Arc<FailingExecutor>,
+        idle: std::time::Duration,
+    ) -> Self {
         let executor: Arc<dyn RunExecutor> = executor;
         let runtime = crate::store_open::StoreRuntime::open(
             &dir,
             broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
             Arc::clone(&executor),
-            IDLE,
+            idle,
         )
         .await
         .unwrap();
@@ -233,7 +243,7 @@ impl Side {
                 executor,
                 std::sync::Arc::new(crate::store_open::StoreSlot::loaded(Arc::new(runtime))),
             )
-            .with_idle_ttl(IDLE),
+            .with_idle_ttl(idle),
         ));
         Self {
             dir,
@@ -278,6 +288,17 @@ impl Side {
                 None,
             )
             .await
+    }
+
+    /// Waits until no actor serves the session. Asking for the slot opens nothing.
+    async fn until_closed(&self) {
+        broca_test_support::wait_until("the session closes", || async {
+            match self.registry.slot_state(&self.key) {
+                None => Ok(()),
+                Some(state) => Err(state.to_owned()),
+            }
+        })
+        .await;
     }
 
     async fn run_status(&self, run_id: &str) -> Value {
@@ -451,13 +472,12 @@ async fn send_waits_for_a_refused_creating_send_to_discard_its_session() {
 
 /// A send ordered to start a run when the session is idle (`idle_start`) is answered `pending`,
 /// and its run starts in the background. When routing can't be reached for that run's account,
-/// the run ends with the refusal at once: `run.status` reads a transient `routing_unavailable`
-/// error and `session.send_status` reads the send finished with an error, without any later send
-/// waking the session, and admission is never retried for it.
+/// the send stays queued: `run.status` and `session.send_status` go on reading `pending`. Its run
+/// is asked for again without any later send waking the session, and both then read its end.
 #[tokio::test]
-async fn an_idle_start_send_routing_cant_admit_reads_as_an_error_on_both_status_surfaces() {
+async fn an_idle_start_send_routing_cant_admit_yet_is_pending_on_both_surfaces_and_then_runs() {
     let executor = Arc::new(FailingExecutor {
-        script: Arc::new(StubProvider::new(vec![text_step("a1", "never asked")])),
+        script: Arc::new(StubProvider::new(vec![text_step("a1", "answered later")])),
         fails_next: AtomicBool::new(false),
         fail: Notify::new(),
         temporarily_refuse_resume: AtomicBool::new(false),
@@ -494,29 +514,32 @@ async fn an_idle_start_send_routing_cant_admit_reads_as_an_error_on_both_status_
         .expect("the session opens");
     assert!(matches!(sent, SendOutcome::Pending { .. }), "{sent:?}");
 
-    let status = side.until_state("r1", "error").await;
-    assert_eq!(status["error"]["class"], "transient", "{status}");
-    assert_eq!(
-        status["error"]["provider_code"], "routing_unavailable",
-        "{status}"
-    );
-    let send_status = serde_json::to_value(
-        side.registry
-            .send_status(&side.key, "refused", None)
-            .await
-            .expect("the send's fate reads"),
-    )
-    .unwrap();
-    assert_eq!(send_status["state"], "finished", "{send_status}");
-    assert_eq!(send_status["reason"], "error", "{send_status}");
-    assert!(
-        !executor.routing_unreachable_next.load(Ordering::SeqCst),
-        "the refused run was admitted once"
-    );
+    broca_test_support::wait_until("the run is refused once", || async {
+        if executor.routing_unreachable_next.load(Ordering::SeqCst) {
+            Err("not asked for yet".into())
+        } else {
+            Ok(())
+        }
+    })
+    .await;
+    let send_status = || async {
+        let status = side.registry.send_status(&side.key, "refused", None).await;
+        serde_json::to_value(status.expect("the send's fate reads")).unwrap()
+    };
+    // The next try is two seconds away.
+    assert_eq!(side.run_status("r1").await["state"], "pending");
+    assert_eq!(send_status().await["state"], "pending");
     assert!(
         executor.script.calls().is_empty(),
         "no model request is sent for a run routing can't admit"
     );
+
+    let status = side.until_state("r1", "completed").await;
+    assert!(status.get("error").is_none(), "{status}");
+    let ended = send_status().await;
+    assert_eq!(ended["state"], "finished", "{ended}");
+    assert_eq!(ended["reason"], "completed", "{ended}");
+    assert_eq!(executor.script.calls().len(), 1);
 }
 
 #[tokio::test]
@@ -903,40 +926,139 @@ async fn a_failed_write_during_a_run_loses_no_acknowledged_send() {
     assert_eq!(finished, ["r1", "r2", "r4"]);
 }
 
-/// The first write of a new chat meets a full disk: its send is refused, and the next one starts
-/// the chat.
+/// The disk fills up while a run is going and another send is already queued, and nobody asks the
+/// chat for anything afterwards. Once the disk has room it goes on by itself: the cut run ends,
+/// then the queued send runs, and a subscriber sees both on the stream it had.
 #[cfg(feature = "test-clock")]
 #[tokio::test]
-async fn a_new_session_whose_first_write_failed_serves_the_next_send() {
+async fn a_chat_goes_on_by_itself_after_a_failed_write() {
     let executor = Arc::new(FailingExecutor {
-        script: Arc::new(StubProvider::new(vec![text_step("a2", "answer")])),
+        script: Arc::new(StubProvider::new(vec![
+            text_step("a1", "first answer"),
+            text_step("a2", "queued answer"),
+        ])),
+        fails_next: AtomicBool::new(true),
+        fail: Notify::new(),
+        temporarily_refuse_resume: AtomicBool::new(false),
+        routing_unreachable_next: AtomicBool::new(false),
+        close_gate: None,
+    });
+    let side = Side::new(Arc::clone(&executor)).await;
+    side.registry.enable_restart_resumes();
+    side.registry.reopen_soon_for_test();
+    let sent = side.send("r1", "first").await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    let (sink, mut deliveries) = mpsc::channel(256);
+    side.registry
+        .route_subscribe(&side.key, crate::fanout::FromCursor::Start, sink)
+        .await
+        .unwrap();
+    let queued = side.send("r2", "queued").await;
+    assert!(matches!(queued, SendOutcome::Pending { .. }), "{queued:?}");
+    broca_session_store::backend::fill_disk_for_next_append_for_test();
+    executor.fail.notify_one();
+
+    // Only the stream is watched: a status read would open the session.
+    let mut finished = Vec::new();
+    while finished.len() < 2 {
+        let delivery = broca_test_support::wait_for(
+            "both runs' ends on the subscription",
+            deliveries.recv(),
+            || format!("{finished:?}"),
+        )
+        .await
+        .expect("the stream outlives the actor that failed");
+        if let crate::fanout::Delivery::Control(event) = delivery {
+            if let Some(broca_protocol::caller::ControlUnit::RunFinished {
+                run_id: Some(id),
+                reason,
+                ..
+            }) = &event.1
+            {
+                assert_eq!(*reason, broca_protocol::RunFinishReason::Completed);
+                finished.push(id.0.clone());
+            }
+        }
+    }
+    assert_eq!(finished, ["r1", "r2"]);
+    assert_eq!(side.registry.reopens_for_test(), 1);
+}
+
+/// A chat nobody uses closes to give its memory back, and stays closed.
+#[tokio::test]
+async fn a_chat_that_closed_because_it_was_idle_stays_closed() {
+    let executor = Arc::new(FailingExecutor {
+        script: Arc::new(StubProvider::new(vec![text_step("a1", "answer")])),
         fails_next: AtomicBool::new(false),
         fail: Notify::new(),
         temporarily_refuse_resume: AtomicBool::new(false),
         routing_unreachable_next: AtomicBool::new(false),
         close_gate: None,
     });
-    let side = Side::new(executor).await;
-    // Created here, so that the write that fails is the send's and not the creation's.
-    let handle = side
-        .registry
-        .actor_for_mode(
-            &side.key,
-            None,
-            None,
-            false,
-            Some(crate::registry::StoreCreation::Send),
-        )
-        .await
-        .unwrap();
-    broca_session_store::backend::fill_disk_for_next_append_for_test();
-    let refused = side.send("r1", "written to a full disk").await;
-    assert!(matches!(refused, SendOutcome::Error(_)), "{refused:?}");
-    drop(handle);
-
-    let sent = side.send("r2", "again").await;
+    let dir = scratch_dir();
+    let key = BindIdentity::new(dir.join("project"), "store-actor", "s1");
+    let idle = std::time::Duration::from_millis(50);
+    let side = Side::closing_after(dir, key, executor, idle).await;
+    let sent = side.send("r1", "first").await;
     assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
-    side.until_state("r2", "completed").await;
+    side.until_state("r1", "completed").await;
+    side.until_closed().await;
+    assert_eq!(side.registry.reopens_for_test(), 0);
+}
+
+/// The first write of a new chat meets a full disk: its send is refused, the chat holds nothing to
+/// go on with and is deleted instead of opened again by itself, and the next send starts it. An app that already
+/// watches the chat holds it open, so it then closes for the failed write and not as idle.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn a_new_session_whose_first_write_failed_serves_the_next_send() {
+    for watched in [false, true] {
+        let executor = Arc::new(FailingExecutor {
+            script: Arc::new(StubProvider::new(vec![text_step("a2", "answer")])),
+            fails_next: AtomicBool::new(false),
+            fail: Notify::new(),
+            temporarily_refuse_resume: AtomicBool::new(false),
+            routing_unreachable_next: AtomicBool::new(false),
+            close_gate: None,
+        });
+        let side = Side::new(executor).await;
+        // Created here, so that the write that fails is the send's and not the creation's.
+        let handle = side
+            .registry
+            .actor_for_mode(
+                &side.key,
+                None,
+                None,
+                false,
+                Some(crate::registry::StoreCreation::Send),
+            )
+            .await
+            .unwrap();
+        let (sink, _deliveries) = mpsc::channel(256);
+        if watched {
+            side.registry
+                .route_subscribe(&side.key, crate::fanout::FromCursor::Start, sink)
+                .await
+                .unwrap();
+        }
+        broca_session_store::backend::fill_disk_for_next_append_for_test();
+        let refused = side.send("r1", "written to a full disk").await;
+        assert!(matches!(refused, SendOutcome::Error(_)), "{refused:?}");
+        drop(handle);
+        side.until_closed().await;
+        assert_eq!(side.registry.reopens_for_test(), 0, "watched={watched}");
+        // Nobody may ever write to it again, so an empty chat would stay for good.
+        let addr = broca_core::session_addr(&side.key);
+        let kept = broca_records::session_storage::session_storage_class(&side.dir, &addr);
+        assert!(
+            kept.unwrap().is_none(),
+            "watched={watched}: an empty chat is left"
+        );
+
+        let sent = side.send("r2", "again").await;
+        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+        side.until_state("r2", "completed").await;
+    }
 }
 
 /// A run ends, but the disk is full and its end isn't written, and then the process is

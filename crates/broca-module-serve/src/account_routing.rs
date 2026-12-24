@@ -123,6 +123,11 @@ pub const CONTINUE_BUDGET: Duration = Duration::from_secs(10);
 /// The most one report waits for routing's reply. Reports are sent from a task of their own,
 /// so this bounds how far a stuck routing module can delay the NEXT report, never a run.
 pub const OBSERVE_BUDGET: Duration = Duration::from_secs(5);
+/// How long a run's report is offered again while routing says that it can't take one yet, as it
+/// does while it starts. Routing counts a run against its account until it hears of the run's end.
+const OBSERVE_AGAIN_FOR: Duration = Duration::from_secs(120);
+/// The longest pause between two offers of one report.
+const OBSERVE_AGAIN_MAX_WAIT: Duration = Duration::from_secs(10);
 /// The most one route fact waits for the bus to acknowledge it, apart from [`OBSERVE_BUDGET`]:
 /// a bus that is slow or down must leave the direct call its whole budget.
 pub const ROUTE_FACT_PUBLISH_BUDGET: Duration = Duration::from_secs(2);
@@ -914,6 +919,7 @@ pub fn classify_refusal(code: &str) -> ErrorClass {
         | "account_pool_reserve_limited"
         | "account_quota_unknown"
         | "account_selection_unavailable"
+        | "routing_not_ready"
         | SPEND_LIMIT_REACHED
         | "pin_generation_conflict"
         | "store_error"
@@ -939,6 +945,13 @@ fn classify_routing_refusal(code: &str, detail: &Value) -> ErrorClass {
         return ErrorClass::Transient;
     }
     classify_refusal(code)
+}
+
+/// The pause that a refusal's `detail` asks for before the next try. Routing names it in seconds,
+/// or in milliseconds while it starts.
+fn asked_pause(detail: &Value) -> Option<Duration> {
+    let seconds = detail["retry_after_s"].as_u64().map(Duration::from_secs);
+    seconds.or_else(|| detail["retry_after_ms"].as_u64().map(Duration::from_millis))
 }
 
 #[derive(Deserialize)]
@@ -1106,7 +1119,9 @@ fn classify_reply(
                     let retry_after_s = if code == "account_hold" && resets_at_ms.is_some() {
                         reset_wait
                     } else {
-                        detail["retry_after_s"].as_u64().or(reset_wait)
+                        asked_pause(&detail)
+                            .map(|pause| pause.as_millis().div_ceil(1000) as u64)
+                            .or(reset_wait)
                     };
                     let class = classify_routing_refusal(code, &detail);
                     AccountForOutcome::Refused(AccountSelectionRefusal {
@@ -2023,10 +2038,48 @@ impl RoutingClient {
         }
     }
 
-    /// Send one report. Capability discovery, bus publish and the direct call have separate
-    /// budgets so a slow bus publish does not shorten the direct fallback. A run's stored end
-    /// stays pending until delivery; other observations are not retried here.
+    /// Send one report once. A run's stored end stays pending until delivery; other observations
+    /// are not retried.
     pub async fn observe(&self, params: Value) {
+        self.offer(params, &mut false).await;
+    }
+
+    /// Send one report, and again while routing can't take it yet, until [`OBSERVE_AGAIN_FOR`] after
+    /// `refused_since`: from then on each report is offered once, so that they don't pile up. For
+    /// a task of its own: the reports after this one wait behind it, so routing gets a run's
+    /// reports in their order.
+    async fn observe_until_taken(
+        &self,
+        params: Value,
+        refused_since: &mut Option<tokio::time::Instant>,
+    ) {
+        let mut published = false;
+        let mut wait = Duration::from_secs(1);
+        while let Some(refused) = self.offer(params.clone(), &mut published).await {
+            let since = *refused_since.get_or_insert_with(tokio::time::Instant::now);
+            wait = wait.max(refused.wait).min(OBSERVE_AGAIN_MAX_WAIT);
+            if since.elapsed() + wait > OBSERVE_AGAIN_FOR {
+                if !published {
+                    tracing::warn!(
+                        target: "accounts",
+                        kind = %params["kind"].as_str().unwrap_or("?"),
+                        code = %refused.code,
+                        "account report was not delivered: routing can't take it",
+                    );
+                }
+                return;
+            }
+            tokio::time::sleep(wait).await;
+            wait *= 2;
+        }
+        *refused_since = None;
+    }
+
+    /// Offer one report to routing. Capability discovery, bus publish and the direct call have
+    /// separate budgets so a slow bus publish does not shorten the direct fallback. `published`
+    /// says whether the bus has the report already, and is set once it does. Returns routing's
+    /// refusal when it can't take reports yet.
+    async fn offer(&self, params: Value, published: &mut bool) -> Option<NotYet> {
         let deadline = tokio::time::Instant::now() + OBSERVE_BUDGET;
         if params["kind"] == "transient_backoff"
             || params["kind"] == "credential_refused"
@@ -2036,11 +2089,11 @@ impl RoutingClient {
                 .await
             {
                 Ok(Ok(true)) => {}
-                Ok(Ok(false)) => return,
+                Ok(Ok(false)) => return None,
                 failed => {
                     self.counters.bump("observe_failed");
                     tracing::warn!(target: "accounts", ?failed, "cannot discover routing's observe_backoff group; backoff report dropped");
-                    return;
+                    return None;
                 }
             }
         }
@@ -2067,11 +2120,11 @@ impl RoutingClient {
             .await
             {
                 Ok(Ok(true)) => {}
-                Ok(Ok(false)) => return,
+                Ok(Ok(false)) => return None,
                 failed => {
                     self.counters.bump("observe_failed");
                     tracing::warn!(target: "accounts", ?failed, "cannot discover routing's observe_credential_refused group; credential report dropped");
-                    return;
+                    return None;
                 }
             }
         }
@@ -2085,11 +2138,11 @@ impl RoutingClient {
             .await
             {
                 Ok(crate::routing_capabilities::CapabilitySupport::Declared) => {}
-                Ok(crate::routing_capabilities::CapabilitySupport::NotDeclared) => return,
+                Ok(crate::routing_capabilities::CapabilitySupport::NotDeclared) => return None,
                 failed => {
                     self.counters.bump("observe_failed");
                     tracing::warn!(target: "accounts", ?failed, "cannot discover routing's observe_model_retired group; model retirement report dropped");
-                    return;
+                    return None;
                 }
             }
         }
@@ -2103,17 +2156,25 @@ impl RoutingClient {
             )
             .await
                 == Ok(crate::routing_capabilities::CapabilitySupport::Declared);
-        if streamed && self.publish_route_fact(ACCOUNT_OBSERVE_OP, &params).await {
-            self.counters.bump("observe_sent");
-            self.delivered(&params).await;
-            return;
+        if streamed {
+            *published = *published || self.publish_route_fact(ACCOUNT_OBSERVE_OP, &params).await;
+            if *published {
+                self.counters.bump("observe_sent");
+                self.delivered(&params).await;
+                return None;
+            }
         }
-        let answered = self.observe_directly(&params).await;
-        if !streamed {
-            self.publish_route_fact(ACCOUNT_OBSERVE_OP, &params).await;
+        let direct = self.observe_directly(&params).await;
+        if !streamed && !*published {
+            *published = self.publish_route_fact(ACCOUNT_OBSERVE_OP, &params).await;
         }
-        if answered {
-            self.delivered(&params).await;
+        match direct {
+            Direct::Answered => {
+                self.delivered(&params).await;
+                None
+            }
+            Direct::NotDelivered => None,
+            Direct::NotYet(refused) => Some(refused),
         }
     }
 
@@ -2144,22 +2205,21 @@ impl RoutingClient {
         }
     }
 
-    /// Send one observation as the direct `route.account_observe` call, and say whether routing
-    /// answered it (took it, or refused it by name). A report it refused is not worth resending.
-    async fn observe_directly(&self, params: &Value) -> bool {
+    /// Send one observation as the direct `route.account_observe` call.
+    async fn observe_directly(&self, params: &Value) -> Direct {
         let body =
             match serde_json::to_vec(&json!({ "method": ACCOUNT_OBSERVE_OP, "params": params })) {
                 Ok(body) => body,
                 Err(_) => {
                     self.counters.bump("observe_failed");
-                    return false;
+                    return Direct::NotDelivered;
                 }
             };
         let kind = params["kind"].as_str().unwrap_or("?").to_string();
         match tokio::time::timeout(OBSERVE_BUDGET, self.transport.request(body)).await {
             Ok(Ok(Ok(_))) => {
                 self.counters.bump("observe_sent");
-                true
+                Direct::Answered
             }
             Ok(Ok(Err(error))) => {
                 let decoded = serde_json::from_slice::<ErrorBodyView>(&error).ok();
@@ -2168,7 +2228,7 @@ impl RoutingClient {
                     // Routing still records reports for the decisions it computes without
                     // acting on them when account selection is switched off.
                     self.counters.bump("observe_disabled");
-                    return true;
+                    return Direct::Answered;
                 }
                 self.counters.bump("observe_failed");
                 if let Some(code) = code.filter(|code| is_message_plane_code(code)) {
@@ -2178,7 +2238,16 @@ impl RoutingClient {
                         code = %code,
                         "account report was not delivered",
                     );
-                    return false;
+                    return Direct::NotDelivered;
+                }
+                if let Some(refused) =
+                    decoded.filter(|body| classify_refusal(&body.code) == ErrorClass::Transient)
+                {
+                    let detail = refused.detail.unwrap_or(Value::Null);
+                    return Direct::NotYet(NotYet {
+                        code: refused.code,
+                        wait: asked_pause(&detail).unwrap_or_default(),
+                    });
                 }
                 tracing::warn!(
                     target: "accounts",
@@ -2186,7 +2255,7 @@ impl RoutingClient {
                     error = %String::from_utf8_lossy(&error),
                     "routing refused an account report",
                 );
-                true
+                Direct::Answered
             }
             Ok(Err(cause)) => {
                 self.counters.bump("observe_failed");
@@ -2196,7 +2265,7 @@ impl RoutingClient {
                     error = %cause,
                     "account report was not delivered",
                 );
-                false
+                Direct::NotDelivered
             }
             Err(_) => {
                 self.counters.bump("observe_failed");
@@ -2206,7 +2275,7 @@ impl RoutingClient {
                     timeout_s = OBSERVE_BUDGET.as_secs(),
                     "account report got no reply",
                 );
-                false
+                Direct::NotDelivered
             }
         }
     }
@@ -2235,6 +2304,22 @@ impl RoutingClient {
             .map(|_| ())
             .map_err(|error| format!("fork admission release: {error:?}"))
     }
+}
+
+/// What became of one direct `route.account_observe` call.
+enum Direct {
+    /// Routing took the report, or refused it for what it says: it isn't worth sending again.
+    Answered,
+    /// Routing never answered.
+    NotDelivered,
+    NotYet(NotYet),
+}
+
+/// Routing's word that it can't take any report now.
+struct NotYet {
+    code: String,
+    /// The pause that routing asks for, zero when it names none.
+    wait: Duration,
 }
 
 /// How a fresh run's account was chosen, before its credential is read.
@@ -2665,7 +2750,8 @@ pub enum ChoiceRefusal {
     Unavailable(RoutingUnavailable),
     /// The routing route could not open because the run's scope ended or is no longer live
     /// (`code` names which). Routing was never asked, so the session's previous account is not
-    /// reused: answered as `transient`, since a send under the scope's live epoch can be admitted.
+    /// reused: answered as `transient`, since a new send under the scope's live epoch can be
+    /// admitted. This send can't, so a queued one doesn't wait.
     ScopeEnded { code: String },
     /// The run's service level can't be approved as asked: refused as a permanent error, never
     /// answered with the session's previous account.
@@ -2684,7 +2770,7 @@ impl From<ChoiceRefusal> for broca_core::RunError {
             ChoiceRefusal::ServiceTier(refusal) => {
                 broca_core::RunError::Config(refusal.to_string())
             }
-            ChoiceRefusal::ScopeEnded { code } => broca_core::RunError::Transient(format!(
+            ChoiceRefusal::ScopeEnded { code } => broca_core::RunError::WaitingCantHelp(format!(
                 "the routing route could not open because the session's scope ended ({code}); \
                  no account was chosen and nothing was written"
             )),
@@ -3442,6 +3528,8 @@ impl RunReporter {
             let mut admitted_target: Option<AdmittedTarget> = None;
             let mut latest_headers: Option<BTreeMap<String, String>> = None;
             let mut last_failed_attempt_at_ms: Option<u64> = None;
+            // Since when routing has taken no report of this run.
+            let mut refused_since: Option<tokio::time::Instant> = None;
             while let Some(event) = rx.recv().await {
                 match event {
                     ReportEvent::Admitted {
@@ -3467,7 +3555,10 @@ impl RunReporter {
                             continue;
                         };
                         client
-                            .observe(admission_started_body(&id, &admission_id, &run_id))
+                            .observe_until_taken(
+                                admission_started_body(&id, &admission_id, &run_id),
+                                &mut refused_since,
+                            )
                             .await;
                     }
                     ReportEvent::Backoff {
@@ -3493,7 +3584,9 @@ impl RunReporter {
                                 &admission_id,
                             );
                             body.insert("retry_at_ms".into(), json!(retry_at_ms));
-                            client.observe(Value::Object(body)).await;
+                            client
+                                .observe_until_taken(Value::Object(body), &mut refused_since)
+                                .await;
                         }
                     }
                     ReportEvent::CredentialRefused {
@@ -3505,12 +3598,15 @@ impl RunReporter {
                             event_id_or_count(&client, store_session.as_deref(), wal_seq)
                         {
                             client
-                                .observe(credential_refused_body(
-                                    &format!("{id}:credential_refused"),
-                                    &admission_id,
-                                    credential_id.as_deref(),
-                                    provider_code.as_deref(),
-                                ))
+                                .observe_until_taken(
+                                    credential_refused_body(
+                                        &format!("{id}:credential_refused"),
+                                        &admission_id,
+                                        credential_id.as_deref(),
+                                        provider_code.as_deref(),
+                                    ),
+                                    &mut refused_since,
+                                )
                                 .await;
                         }
                     }
@@ -3595,11 +3691,11 @@ impl RunReporter {
                                 served.as_ref(),
                             ),
                         };
-                        client.observe(body).await;
+                        client.observe_until_taken(body, &mut refused_since).await;
                         if let Some(body) = admitted_target.as_ref().and_then(|target| {
                             model_retired_body(&id, &admission_id, target, &attempt)
                         }) {
-                            client.observe(body).await;
+                            client.observe_until_taken(body, &mut refused_since).await;
                         }
                     }
                     ReportEvent::Moved {
@@ -3621,13 +3717,16 @@ impl RunReporter {
                             event_id_or_count(&client, store_session.as_deref(), wal_seq)
                         {
                             client
-                                .observe(admission_moved_body(
-                                    &id,
-                                    &admission_id,
-                                    &run_id,
-                                    &credential_id,
-                                    account.as_deref(),
-                                ))
+                                .observe_until_taken(
+                                    admission_moved_body(
+                                        &id,
+                                        &admission_id,
+                                        &run_id,
+                                        &credential_id,
+                                        account.as_deref(),
+                                    ),
+                                    &mut refused_since,
+                                )
                                 .await;
                         }
                     }
@@ -3636,13 +3735,16 @@ impl RunReporter {
                             event_id_or_count(&client, store_session.as_deref(), wal_seq)
                         {
                             client
-                                .observe(run_finished_body(
-                                    &id,
-                                    &admission_id,
-                                    &run_id,
-                                    reason,
-                                    latest_headers.as_ref(),
-                                ))
+                                .observe_until_taken(
+                                    run_finished_body(
+                                        &id,
+                                        &admission_id,
+                                        &run_id,
+                                        reason,
+                                        latest_headers.as_ref(),
+                                    ),
+                                    &mut refused_since,
+                                )
                                 .await;
                         }
                         break;

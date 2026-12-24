@@ -13,6 +13,64 @@ fn served_role_description_pins_the_complete_writer_reply() {
     assert_eq!(bytes, golden);
 }
 
+/// What the module declares once it offers to move chats: today's answer with both groups, their
+/// members and their operations added, in the contract's own form.
+#[test]
+fn the_offer_to_move_chats_adds_only_its_two_groups() {
+    use broca_module::chat_parts::PartFolder;
+    use broca_module::sealed_history::offer::HarnessSwitch;
+    use cortexkit_role_llm_runner::capabilities::{group_ops, HARNESS_MOVE, SEALED_HISTORY};
+    use cortexkit_role_llm_runner::describe::check_describe;
+    use serde_json::{json, Value};
+
+    let today: Value =
+        serde_json::from_str(include_str!("../../tests/golden/served_role_describe.json")).unwrap();
+    let checked = check_describe(&today).unwrap();
+    assert!(checked.harness_move.is_none() && checked.sealed_history.is_none());
+    for group in [HARNESS_MOVE, SEALED_HISTORY] {
+        assert!(!checked.capabilities.iter().any(|name| name == group));
+    }
+
+    let mut offered = with_account_service_tiers(broca_wire::broca_role_describe_with_writers(
+        "0.0.0-writer-golden",
+        true,
+        crate::RETENTION_WRITER_ENABLED,
+        true,
+    ));
+    let folders = [PartFolder {
+        store: "thalamus-harness",
+        root: "/data".into(),
+    }];
+    offered.role = HarnessSwitch::reading(&folders).declare(offered.role);
+    let mut offered = serde_json::to_value(offered).unwrap();
+    check_describe(&offered).unwrap_or_else(|problems| panic!("{problems:?}"));
+
+    let members = offered.as_object_mut().unwrap();
+    assert_eq!(
+        members.remove("harness_move"),
+        Some(json!({"format": "harness-move/v1", "exports": ["broca"], "imports": ["broca"]}))
+    );
+    // The names that the reader of parts takes, which reads every store alike.
+    let readable = broca_session_store::session::readable_features();
+    assert_eq!(
+        members.remove("sealed_history"),
+        Some(json!({
+            "store": "broca",
+            "reads": ["broca", "thalamus-harness"],
+            "formats": {"broca": readable, "thalamus-harness": readable},
+        }))
+    );
+    let mut take = |list: &str, added: Vec<&str>| {
+        let list = offered.pointer_mut(list).unwrap().as_array_mut().unwrap();
+        let from = list.len() - added.len();
+        assert_eq!(list.split_off(from), added);
+    };
+    take("/capabilities", vec![HARNESS_MOVE, SEALED_HISTORY]);
+    let methods = [HARNESS_MOVE, SEALED_HISTORY].map(|group| group_ops(group).unwrap());
+    take("/majors/0/ops", methods.concat());
+    assert_eq!(offered, today);
+}
+
 /// With the per-provider map declared, only its own rows offer a level; an empty map offers none.
 /// Without the map, a caller falls back to the older per-wire speeds, never to another level.
 #[test]

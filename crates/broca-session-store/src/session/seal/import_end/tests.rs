@@ -211,6 +211,7 @@ fn receipt(messages: u64) -> ImportReceipt {
         imported_messages: messages,
         dropped_system_messages: 0,
         sealed_move: None,
+        move_id: None,
     }
 }
 

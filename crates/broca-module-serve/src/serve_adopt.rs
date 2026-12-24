@@ -69,7 +69,9 @@ pub(super) async fn serve_adopt<H: ServeHandler + 'static>(
         .await;
     }
     let opening = if let Some(scope) = &scope {
-        if let Some(detail) = execute_class_root_refusal(session).await {
+        if let Some(detail) =
+            execute_class_root_refusal(session, bind.stamped_project.as_ref()).await
+        {
             return send_error(
                 writer,
                 ver,

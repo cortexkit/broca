@@ -245,6 +245,55 @@ async fn a_pass_reads_its_bound_of_heads_and_the_next_goes_on_after_them() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A computer that is never on for long gets one pass a start. Each start's first pass takes its
+/// place from the clock, so that together they reach every session instead of the first ones again
+/// and again.
+#[tokio::test]
+async fn the_first_passes_of_short_starts_reach_every_session() {
+    let root = state_root("short-starts");
+    let mut logs = Vec::new();
+    for name in ["a", "b", "c", "d", "e"] {
+        let key = key(&root, name);
+        let replaced = finished(&root, StorageClass::Ordinary, &key, SEALED_AT).await;
+        logs.push((key, replaced));
+    }
+    let slot = slot(&root).await;
+    let leases = Arc::new(FileLeaseStore::new(root.join("leases")));
+    for start in 0..3 {
+        let now_ms = SEALED_AT + GRACE_MS + start * super::SWEEP_INTERVAL_MS;
+        let sweep = sweep(&root, slot.clone(), leases.clone(), &[], now_ms).with_bounds(2, 16);
+        sweep
+            .from_clock
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(sweep.sweep_once(&CancellationToken::new()).read, 2);
+    }
+    for (key, replaced) in &logs {
+        assert!(
+            !holds(&root, StorageClass::Ordinary, key, replaced),
+            "{key:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A file that the Finder or a person left beside the session folders isn't one of them, so it
+/// doesn't count as a session whose head can't be read.
+#[tokio::test]
+async fn a_stray_file_beside_the_sessions_fails_no_pass() {
+    let root = state_root("stray");
+    let key = key(&root, "z");
+    let replaced = finished(&root, StorageClass::Ordinary, &key, SEALED_AT).await;
+    let heads = StorageClass::Ordinary.store_root(&root).join("heads");
+    std::fs::write(heads.join(".DS_Store"), b"\0\0\0\x01Bud1").unwrap();
+    let slot = slot(&root).await;
+    let leases = Arc::new(FileLeaseStore::new(root.join("leases")));
+    let sweep = sweep(&root, slot, leases, &[], SEALED_AT + GRACE_MS);
+    let pass = sweep.sweep_once(&CancellationToken::new());
+    assert_eq!((pass.read, pass.collected, pass.failed), (1, 1, 0));
+    assert!(!holds(&root, StorageClass::Ordinary, &key, &replaced));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A pass lists session folders without checking each for a head, so a folder a creation or a
 /// move left without one is read like any other and found to hold nothing due; it neither fails
 /// the pass nor stops it before the sessions after it.

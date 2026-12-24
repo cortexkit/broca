@@ -252,6 +252,9 @@ pub struct PageRequest {
     pub include_reply_method: bool,
     /// The reader knows pages of closed rows, which another module wrote (see `chat_parts`).
     pub include_sealed: bool,
+    /// Leave out what only a row that came with its chat says beside its message. An export adds
+    /// that itself, since it names a part by its position and not as a page does.
+    pub without_imported_facts: bool,
 }
 
 impl PageRequest {
@@ -267,6 +270,7 @@ impl PageRequest {
             include_rich_ui: req.include_rich_ui,
             include_reply_method: req.include_reply_method,
             include_sealed: req.include_sealed,
+            without_imported_facts: false,
         }
     }
 }
@@ -461,8 +465,10 @@ pub(crate) async fn execute_head<B: SessionBackend>(
                 ctx.live_step
                     .and_then(|live| live.step.as_ref())
                     .and_then(|step| step.retry_awaits.as_deref()),
-                ctx.heads,
-                ctx.settled.map(|(settled, addr)| (&settled.walks, addr)),
+                crate::store_head::Kept {
+                    heads: ctx.heads,
+                    walks: ctx.settled.map(|(settled, addr)| (&settled.walks, addr)),
+                },
             )
             .await
             .map_err(|error| {

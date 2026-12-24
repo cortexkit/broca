@@ -1190,6 +1190,10 @@ impl LocalBackend {
     /// a pass that reads only some of them finds a missing head when it reads one
     /// ([`Self::read_stored_head`] answers `None`). Checking every folder costs a file lookup
     /// each, 13 s for the 171,000 folders one store held, where listing them took 0.3 s.
+    ///
+    /// What isn't named by a session's address isn't one. macOS leaves a `.DS_Store` file in each
+    /// folder the Finder has shown, and reading a head in that file fails instead of finding none,
+    /// which would fail a whole pass over the sessions each time.
     pub fn session_folders(&self) -> Result<Vec<SessionAddr>, BackendError> {
         let entries = match std::fs::read_dir(self.root.join("heads")) {
             Ok(entries) => entries,
@@ -1199,7 +1203,9 @@ impl LocalBackend {
         let mut folders = Vec::new();
         for entry in entries {
             let entry = entry?;
-            if let Some(name) = entry.file_name().to_str() {
+            let name = entry.file_name();
+            let address = |name: &&str| broca_records::part_names::is_address(name);
+            if let Some(name) = name.to_str().filter(address) {
                 folders.push(SessionAddr(name.to_owned()));
             }
         }
@@ -1481,7 +1487,7 @@ fn write_file(
     drop(file);
     probe.time("head_rename", || {
         let target = dir.join(name);
-        step(Step::Rename, || std::fs::rename(&temp, &target))?;
+        step(Step::Rename, || broca_owner_only::rename(&temp, &target))?;
         #[cfg(test)]
         crate::session::after_creation_path_io("head rename", &target);
         Ok::<(), io::Error>(())

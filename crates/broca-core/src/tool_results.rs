@@ -1,4 +1,4 @@
-//! Tool-hook subjects and synthetic tool results shared by dispatch and recovery.
+//! Pre-tool hook subjects and synthetic tool results shared by dispatch and recovery.
 
 use broca_protocol::{StepId, ToolCall, ToolCallId, ToolOutput, ToolResult};
 use broca_records::{record::DispatchOutcome, record::NoDispatchReason};
@@ -13,6 +13,7 @@ pub fn route_drained_result(id: &ToolCallId, reason: &str) -> ToolResult {
         )),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }
@@ -23,6 +24,7 @@ pub(crate) fn error_result(call: &ToolCall, message: &str) -> ToolResult {
         output: ToolOutput::error(message),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }
@@ -68,11 +70,19 @@ pub fn no_dispatch_result(tool_call_id: &ToolCallId, reason: &NoDispatchReason) 
             None => ToolOutput::error(detail),
         },
     };
+    let refused = match reason {
+        NoDispatchReason::Denied { .. } | NoDispatchReason::PolicyBlocked { .. } => true,
+        // The model or the tool is at fault here, so the result counts as a failure.
+        NoDispatchReason::ArgumentsIncomplete { .. }
+        | NoDispatchReason::ValidationFailed { .. }
+        | NoDispatchReason::Unavailable { .. } => false,
+    };
     ToolResult {
         tool_call_id: tool_call_id.clone(),
         output,
         cut: None,
         provider_error_code: None,
+        refused,
         is_error: true,
     }
 }
@@ -98,6 +108,7 @@ pub fn live_outcome_unknown_result(tool_call_id: &ToolCallId, reason: &str) -> T
         output,
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }
@@ -116,6 +127,7 @@ pub fn outcome_unknown_result(tool_call_id: &ToolCallId) -> ToolResult {
         output: ToolOutput::error(OUTCOME_UNKNOWN_TEXT),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }
@@ -130,6 +142,7 @@ pub fn not_dispatched_result(tool_call_id: &ToolCallId) -> ToolResult {
         output: ToolOutput::error(NOT_DISPATCHED_TEXT),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }
@@ -159,6 +172,7 @@ pub fn provider_held_close_result(
             )),
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: true,
         },
         outcome,
@@ -201,53 +215,11 @@ pub fn pre_tool_refusal(
     } else {
         text.into()
     };
-    (error_result(call, &message), reason)
-}
-
-/// A tool result after its post-tool hooks: the edited text in the original output's form, or
-/// a withheld result when a hook the plan requires was unavailable. Also returns the outcome's
-/// reason code and the hook trace.
-pub fn transformed_tool_result(
-    original: &ToolResult,
-    output: &crate::hooks::ChainOutput,
-) -> (
-    ToolResult,
-    Option<String>,
-    Option<Box<broca_records::record::Hooks>>,
-) {
-    let mut result = original.clone();
-    let mut reason = None;
-    if let Some((provider, _, _)) = &output.refusal {
-        reason = Some("post_tool_unavailable".into());
-        result.output = ToolOutput::error(format!(
-            "post_tool_unavailable: {provider}; the call executed, but its result is withheld"
-        ));
-        result.is_error = true;
-    } else if let crate::hooks::Subject::PostTool { blocks, .. } = &output.subject {
-        if !output.operations.is_empty() {
-            let text = blocks[0].clone();
-            result.output = match &original.output {
-                ToolOutput::Error { .. } => ToolOutput::error(text),
-                ToolOutput::Denied { .. } if text.starts_with("denied: ") => ToolOutput::Denied {
-                    reason: text[8..].into(),
-                },
-                _ => ToolOutput::Text { text: text.into() },
-            };
-        }
-    }
-    let metadata = output.trace.metadata(
-        serde_json::to_value(original).unwrap(),
-        serde_json::to_value(&result).unwrap(),
-        false,
-    );
-    (result, reason, metadata)
-}
-
-/// The text a post-tool hook sees for a result: the model's text for it, with media as markers
-/// (provenance permits only captured references). Never called for a JSON result, which stays
-/// hookless.
-pub fn post_tool_text(result: &ToolResult) -> String {
-    result.output.model_text()
+    let result = ToolResult {
+        refused: true,
+        ..error_result(call, &message)
+    };
+    (result, reason)
 }
 
 #[cfg(test)]

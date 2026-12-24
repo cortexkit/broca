@@ -3334,6 +3334,8 @@ mod tag_read_tests;
 mod chat_starts;
 #[cfg(feature = "test-clock")]
 mod earlier_parts;
+#[cfg(feature = "test-clock")]
+pub(super) use earlier_parts::on_a_large_stack;
 
 #[path = "entries_comparison/message_ids.rs"]
 mod message_ids;

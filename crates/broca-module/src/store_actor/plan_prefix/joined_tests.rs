@@ -24,6 +24,7 @@ fn result(id: &str) -> Message {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         })],
     )

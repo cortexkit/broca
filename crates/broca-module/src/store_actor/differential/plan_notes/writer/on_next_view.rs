@@ -1056,7 +1056,8 @@ fn with_executor(
         runtime.backend(storage),
         runtime.deployment_shared(),
         cipher,
-    );
+    )
+    .with_earlier_messages(Arc::new(crate::chat_border::OnlyFormats));
     actor.registry = Some(module.registry.handle());
     actor
 }

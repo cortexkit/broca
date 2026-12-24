@@ -130,12 +130,30 @@ pub const HARNESS_FREEZE_FEATURE: &str = "record-fields/v17";
 /// carries them.
 pub const HARNESS_EXPORT_FEATURE: &str = "record-fields/v18";
 
+/// A session frozen for a move to another harness may hold a late result that its post-tool hooks
+/// have already seen (`HarnessHeldResult.hooked`). A reader that drops the member would ask the
+/// hooks a second time once the freeze is lifted.
+pub const HOOKED_HELD_RESULT_FEATURE: &str = "record-fields/v19";
+
 /// State roots that may hold an archive: a session made from another runner's messages. It can
 /// start at a later message than the first, answer a call on the row that made it, and carry
 /// display facts and part numbers of its own. An older reader would count its messages from 1
 /// and misread the rest. The store adds this name to the state root's floor before it writes an
 /// archive's first byte.
 pub const SEALED_IMPORT_FEATURE: &str = "sealed-import/v1";
+
+/// State roots that may hold an import with one of three marks that a build which knows only the
+/// first version doesn't read:
+/// - blocks of a reply that were never part of it, but thinking that its runner showed beside it.
+///   Such a build would take them for the message's own.
+/// - the list of the sends that a host wrote into one message. Such a build would show all of them
+///   as the first sender's.
+/// - the id under which a message was streamed before its host named it. Such a build refuses a mark
+///   that it doesn't know.
+///
+/// The store adds this name, always together with [`SEALED_IMPORT_FEATURE`], before the first byte
+/// of an import with such a message, so an archive without one stays readable for older builds.
+pub const SEALED_IMPORT_FEATURE_V2: &str = "sealed-import/v2";
 
 /// Feature names this build accepts from session logs, store cuts and session moves. A name
 /// added here also goes to the end of [`FORMAT_FEATURES`].
@@ -158,7 +176,9 @@ pub const KNOWN_FEATURES: &[&str] = &[
     CATALOG_TRUST_FEATURE,
     HARNESS_FREEZE_FEATURE,
     HARNESS_EXPORT_FEATURE,
+    HOOKED_HELD_RESULT_FEATURE,
     SEALED_IMPORT_FEATURE,
+    SEALED_IMPORT_FEATURE_V2,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];
@@ -210,6 +230,8 @@ pub const FORMAT_FEATURES: &[&str] = &[
     SEALED_IMPORT_FEATURE,
     HARNESS_FREEZE_FEATURE,
     HARNESS_EXPORT_FEATURE,
+    SEALED_IMPORT_FEATURE_V2,
+    HOOKED_HELD_RESULT_FEATURE,
 ];
 
 /// The `sessions` format number this build reads, which `release-manifest.json` declares.

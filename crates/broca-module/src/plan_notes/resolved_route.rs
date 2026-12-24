@@ -1,6 +1,7 @@
 use broca_core::RunControl;
 use broca_protocol::{session_change::NoteKind, tool_addition::ToolAdditionForm, ModelHandle};
 use broca_provider::{turn_system, wire::FrozenRenderConfig};
+use broca_session_loop::parts::PartReadError;
 use broca_session_store::fold::operations::Plan;
 
 pub(crate) fn form(model: &ModelHandle, frozen: &serde_json::Value) -> Option<ToolAdditionForm> {
@@ -67,9 +68,20 @@ pub fn reconcile_note_route(
     let manifest = read_manifest()
         .or_else(|_| read_manifest())
         .map_err(|error| {
-            broca_core::RunError::Transient(format!(
-                "the late plan apply could not read the pending manifest: {error:?}"
-            ))
+            let text =
+                format!("the late plan apply could not read the pending manifest: {error:?}");
+            // A part that couldn't be read just now may be readable later; one that is damaged
+            // or missing won't be.
+            let damaged = pending
+                .manifest
+                .parts
+                .iter()
+                .any(|part| matches!(parts.get_checked(part), Err(PartReadError::Damaged(_))));
+            if damaged {
+                broca_core::RunError::WaitingCantHelp(text)
+            } else {
+                broca_core::RunError::Transient(text)
+            }
         })?;
     let valid_scope =
         crate::plan_episode::require_confining_scope(Some(&manifest), req.scope.as_ref()).is_ok();
@@ -135,15 +147,16 @@ fn drop_unrenderable(control: &mut RunControl, plan: Option<&Plan>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use broca_core::run::NoteRouteApply;
+    use broca_core::{run::NoteRouteApply, RunError};
     use broca_protocol::session_change::{DeliveredNote, NotesDelivery, NOTE_FORM_TURN_SYSTEM};
+    use broca_session_loop::parts::Parts;
+    use broca_session_store::{
+        codec::Digest,
+        record::{PartKind, PartRef},
+    };
 
-    #[test]
-    fn late_route_without_note_form_preserves_a_recorded_pending_moved_refusal() {
-        let config = broca_provider::families::anthropic_apikey_frozen_config("claude-opus-5-5");
-        assert!(!turn_system::supported(&config));
-        let frozen = serde_json::to_value(&config).unwrap();
-        let mut req = broca_core::RunRequest::from_submission(
+    fn run_request() -> broca_core::RunRequest {
+        broca_core::RunRequest::from_submission(
             serde_json::from_value(serde_json::json!({
                 "model": {"provider_module_id": "anthropic", "model_id": "claude-opus-5-5"},
                 "input": [{"role": "user", "content": [{"type": "text", "text": "Read a file"}]}]
@@ -152,7 +165,76 @@ mod tests {
             broca_protocol::RunId("late-route".into()),
             broca_protocol::BindIdentity::new("/synthetic", "tests", "replay"),
             broca_protocol::SubmissionId("submission".into()),
+        )
+    }
+
+    /// Parts that can't be read, as damaged or only for the moment.
+    struct Unreadable {
+        damaged: bool,
+    }
+
+    impl Parts for Unreadable {
+        fn put(&mut self, _: PartKind, _: &serde_json::Value) -> Result<PartRef, String> {
+            unreachable!("only reads happen here")
+        }
+
+        fn get(&self, _: &PartRef) -> Result<serde_json::Value, String> {
+            Err("unreadable".into())
+        }
+
+        fn get_checked(&self, _: &PartRef) -> Result<serde_json::Value, PartReadError> {
+            Err(if self.damaged {
+                PartReadError::Damaged("unreadable".into())
+            } else {
+                PartReadError::Transient("unreadable".into())
+            })
+        }
+    }
+
+    /// A queued send waits for a stored part that can't be read just now, and not for a damaged
+    /// one. Both refusals read the same.
+    #[test]
+    fn only_a_damaged_pending_manifest_is_a_refusal_no_wait_can_help() {
+        let config = broca_provider::families::anthropic_apikey_frozen_config("claude-opus-5-5");
+        let frozen = serde_json::to_value(&config).unwrap();
+        let mut plan = Plan::default();
+        plan.pending.get_or_insert_default().manifest.parts = vec![PartRef {
+            kind: PartKind::Plan,
+            digest: Digest([7; 32]),
+        }];
+        let refused = |damaged| {
+            let mut control = RunControl {
+                note_route: Some(NoteRouteApply {
+                    family: None,
+                    wire_model_id: Some("another-model".into()),
+                }),
+                ..Default::default()
+            };
+            let parts = Unreadable { damaged };
+            reconcile_note_route(
+                &mut control,
+                &mut run_request(),
+                Some(&plan),
+                &parts,
+                &frozen,
+            )
+            .unwrap_err()
+        };
+        let (damaged, passing) = (refused(true), refused(false));
+        assert!(
+            matches!(damaged, RunError::WaitingCantHelp(_)),
+            "{damaged:?}"
         );
+        assert!(matches!(passing, RunError::Transient(_)), "{passing:?}");
+        assert_eq!(damaged.to_string(), passing.to_string());
+    }
+
+    #[test]
+    fn late_route_without_note_form_preserves_a_recorded_pending_moved_refusal() {
+        let config = broca_provider::families::anthropic_apikey_frozen_config("claude-opus-5-5");
+        assert!(!turn_system::supported(&config));
+        let frozen = serde_json::to_value(&config).unwrap();
+        let mut req = run_request();
         let mut control = RunControl {
             note_route: Some(NoteRouteApply {
                 family: Some(frozen["family_id"].as_str().unwrap().into()),

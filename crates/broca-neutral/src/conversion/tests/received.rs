@@ -185,22 +185,12 @@ fn moved(
                     item["call_carrier"] = carrier.clone();
                 }
                 if name == "tool_times" {
-                    // What the call's part says, and the reason that a call without a result has
-                    // when nothing else is known.
+                    // That the provider ran the call, which its part says, and the reason that a
+                    // call without a result has when nothing else is known.
                     let time = item.as_object_mut().unwrap();
                     let calls = parts.iter().filter(|part| part["kind"] == "tool");
                     let is_its = |call: &&Value| call["call_id"] == time["tool_call_id"];
                     let call = calls.clone().find(is_its).unwrap();
-                    let status = match call["status"].as_str().unwrap() {
-                        "completed" => "ok",
-                        status => status,
-                    };
-                    if time.get("outcome") == Some(&json!(status)) {
-                        time.remove("outcome");
-                    }
-                    if time.get("output_bytes") == call.get("output_bytes") {
-                        time.remove("output_bytes");
-                    }
                     if time.get("provider_executed") == call.get("provider_executed") {
                         time.remove("provider_executed");
                     }

@@ -57,6 +57,17 @@ crate::message! {
         8 req media: u64,
         9 req media_bytes: u64,
         10 req created_at_ms: u64,
+        /// `Some(true)` when the export was asked to leave the sealed messages where they are, also
+        /// if the chat has none. A receipt from before this was recorded has none, and then `after`
+        /// alone says it: a chat without sealed messages could only be exported as a whole.
+        11 opt sealed: bool,
+    }
+}
+
+impl HarnessPackage {
+    /// Whether the export was asked to leave the sealed messages where they are.
+    pub fn leaves_sealed(&self) -> bool {
+        self.sealed.unwrap_or(self.after > 0)
     }
 }
 
@@ -65,6 +76,24 @@ crate::message! {
 const MAX_PACKAGE_ID: usize = 128;
 const MAX_READER: usize = 256;
 const MAX_THROUGH_MID: usize = 1_024;
+
+crate::message! {
+    /// What the post-tool hooks did with a saved late result, for the call's outcome.
+    #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+    pub struct HookedHeldResult {
+        /// The outcome's reason when a hook that had to answer was unavailable and the result is
+        /// withheld.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        1 opt reason: String,
+        /// The hooks' operations, in the form of `ToolOutcome.hooks`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        2 opt hooks: broca_protocol::json::Json,
+        /// `Some(true)` when the result isn't an answer of the call's own provider, as the text of
+        /// the hooks no longer tells.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        3 opt unanswered: bool,
+    }
+}
 
 crate::message! {
     /// A late result saved for a frozen call, without placing a reply or settling the call.
@@ -79,6 +108,13 @@ crate::message! {
         /// Only the store codec carries the payload; diagnostic record dumps do not.
         #[serde(skip_serializing)]
         7 req result: ToolResult,
+        /// Present when the call's tool has a post-tool hook and nothing is left for it to see:
+        /// `result` is what the hooks returned, cut to the model's limits, or the runner's own words
+        /// for a call that never ran, and settles the call as it is. Absent when no hook is
+        /// subscribed for the tool, for an unknown outcome, and on results that an older build
+        /// saved before asking the hooks.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        8 opt [must] hooked: HookedHeldResult,
     } => validate_held_result
 }
 
@@ -91,6 +127,7 @@ impl std::fmt::Debug for HarnessHeldResult {
             .field("module", &self.module)
             .field("call_key", &self.call_key)
             .field("event_id", &self.event_id)
+            .field("hooked", &self.hooked.is_some())
             .finish_non_exhaustive()
     }
 }

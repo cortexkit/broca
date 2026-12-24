@@ -43,6 +43,7 @@ pub(crate) use harness_move::validate_held_result;
 pub(crate) use harness_move::{validate_exported, validate_move_keys};
 pub use harness_move::{
     HarnessExported, HarnessFrozen, HarnessHeldResult, HarnessPackage, HarnessThawed,
+    HookedHeldResult,
 };
 use tool_removals::{moved_subject, validate_refresh_applied};
 pub(crate) use tool_removals::{validate_plan_notes, validate_removals};
@@ -878,6 +879,11 @@ message! {
         /// objects so replay and first-send admission don't have to load it.
         #[serde(skip_serializing_if = "Option::is_none")]
         7 opt sealed_move: SealedMove,
+        /// The move that brought the messages in a package, by the id its coordinator gave it, so
+        /// that aborting the move finds the session it staged. Builds that don't know the field
+        /// skip it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        8 opt move_id: String,
     }
 }
 
@@ -1219,7 +1225,7 @@ message! {
         3 req tool_call_id: ToolCallId,
         4 req outcome: CallOutcome,
         /// SHA-256 of the result as stored on the transcript, so budget and repetition rules can
-        /// fold from the ledger without reading the result.
+        /// fold from the ledger without reading the result. Its `refused` mark isn't covered.
         5 req result_digest: Digest,
         6 req is_error: bool,
         7 opt reason: String,

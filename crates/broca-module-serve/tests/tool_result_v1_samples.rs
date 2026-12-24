@@ -56,8 +56,10 @@ async fn sample(v1: bool) -> Vec<u8> {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: error,
             }
+            .into()
         };
         rig.script
             .tool_results

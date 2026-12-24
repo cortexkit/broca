@@ -1,8 +1,10 @@
 //! What taking a chat in costs, however long its sealed history is.
 
+use broca_session_store::record::Record;
 use broca_session_store::session::SealedPart as OpenedPart;
 use broca_session_store::synthetic::{write_long, Long};
 
+use super::super::sent_before;
 use super::*;
 
 /// The messages of the two chats.
@@ -85,4 +87,65 @@ async fn a_long_chat_comes_in_like_a_short_one() {
         long.3 <= short.3 + 4 * (LONG - SHORT),
         "{short:?} and {long:?}"
     );
+}
+
+/// The first send after an import looks for its message in the last 4,096 messages of the session
+/// before, however long that session is. What they say isn't decoded, and each piece of their files
+/// is read about once.
+#[tokio::test]
+async fn the_look_for_a_repeated_send_has_a_limit() {
+    let mut costs = Vec::new();
+    for messages in [4_200, 16_000] {
+        let backend: &'static MemoryBackend = Box::leak(Box::default());
+        let triple = SessionTriple {
+            project_root: "/project".into(),
+            harness: "broca".into(),
+            session: "long-chat".into(),
+        };
+        let addr = SessionAddr("0123456789abcdef".into());
+        let mut session = Session::create(backend, addr, triple, &deployment(), false)
+            .await
+            .unwrap();
+        let long = Long {
+            window: 40,
+            ..Long::new(messages)
+        };
+        let named = |batch: &mut Vec<Record>| {
+            for record in batch {
+                if let Record::EntryFacts(facts) = record {
+                    let facts = Arc::make_mut(facts);
+                    facts.client_message_id = Some(format!("app-{}", facts.ordinal));
+                }
+            }
+        };
+        write_long(&mut session, &long, named).await.unwrap();
+        let part = session.sealed_part().await.unwrap().unwrap();
+        let through = part.through.ordinal;
+        let part = OpenedPart::open(backend, &deployment(), &part)
+            .await
+            .unwrap();
+
+        let before = (backend.object_reads(), backend.object_bytes_read());
+        let begun = std::time::Instant::now();
+        let sends = sent_before::sends_in(&part, 0).await.unwrap();
+        let took = begun.elapsed();
+        let reads = backend.object_reads() - before.0;
+        let bytes = backend.object_bytes_read() - before.1;
+        println!("{messages} messages: {took:?}, {reads} reads, {bytes} bytes");
+        assert_eq!(sends.len(), 4_096);
+        let oldest = sends.values().map(|sends| sends[0].ordinal).min();
+        assert_eq!(oldest, Some(through - 4_095));
+        costs.push((reads, bytes));
+
+        // Only the last messages are young enough: one page of facts is read, or two.
+        let young = 1_700_000_000_000 + (through - 9) * 1_500;
+        let before = backend.object_bytes_read();
+        assert_eq!(sent_before::sends_in(&part, young).await.unwrap().len(), 10);
+        assert!(backend.object_bytes_read() - before < bytes / 4);
+    }
+    let [short, long] = costs[..] else {
+        unreachable!("two chats were read");
+    };
+    assert!(long.0 <= 2 * short.0, "{short:?} and {long:?}");
+    assert!(long.1 <= short.1 + short.1 / 2, "{short:?} and {long:?}");
 }

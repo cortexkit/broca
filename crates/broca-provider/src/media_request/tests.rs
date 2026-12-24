@@ -435,6 +435,7 @@ impl Fixture {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             })],
         )
@@ -1222,6 +1223,166 @@ fn other_png(png: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&crc(chunk).to_be_bytes());
     out.extend_from_slice(&png[end..]);
     out
+}
+
+/// Which images are still shown of a request that has one image per side in `sides`, each of 100
+/// encoded bytes and the last of them not answered yet, after the last-resort fit to `profile`.
+fn shown_after_the_fit(sides: &[u32], profile: &MediaProfile) -> Vec<usize> {
+    let fixture = Fixture::new();
+    let images = sides.iter().map(|&side| MediaRef {
+        width: Some(side),
+        ..fixture.media.clone()
+    });
+    let mut bundle = PreparedBundle {
+        prompt: vec![Message::new(
+            Role::User,
+            images.clone().map(ContentBlock::Media).collect(),
+        )],
+        media: images
+            .enumerate()
+            .map(|(block, reference)| PreparedMedia {
+                id: Occurrence {
+                    capture: MediaId {
+                        record: 1,
+                        message: 0,
+                        block,
+                        part: None,
+                    },
+                    repetition: 0,
+                },
+                location: MediaLocation {
+                    message: 0,
+                    block,
+                    part: None,
+                },
+                reference,
+                carrier: MediaCarrier::Native,
+                protected: block + 1 == sides.len(),
+                tool: false,
+                base64: "a".repeat(100),
+            })
+            .collect(),
+    };
+    let body = |bundle: &PreparedBundle| vec![0; bundle.encoded_media_bytes() as usize];
+    fit_to_statement(profile, &Fit::LastResort, &mut bundle, body).unwrap();
+    bundle
+        .media
+        .iter()
+        .map(|item| item.location.block)
+        .collect()
+}
+
+/// Limits of `(above, pixels)`, and nothing else that these tests reach.
+fn sides_above(rules: &[(u32, u32)]) -> MediaProfile {
+    let mut profile = profile();
+    let rule = |&(above_count, max_side_px): &(u32, u32)| DimensionLimit {
+        above_count,
+        max_side_px,
+        counts_documents: false,
+    };
+    profile.dimension_limits = rules.iter().map(rule).collect();
+    profile
+}
+
+#[test]
+fn a_few_large_images_go_first_and_stay_the_same_ones() {
+    let profile = sides_above(&[(20, 2_000)]);
+    let mut sides = vec![1_024; 21];
+    (sides[3], sides[8]) = (4_096, 2_500);
+    for added in 0..3 {
+        let expected: Vec<usize> = (0..21 + added).filter(|at| ![3, 8].contains(at)).collect();
+        assert_eq!(shown_after_the_fit(&sides, &profile), expected);
+        sides.push(1_024);
+    }
+    sides.truncate(20);
+    assert_eq!(
+        shown_after_the_fit(&sides, &profile),
+        (0..20).collect::<Vec<_>>(),
+        "20 images may have any size"
+    );
+}
+
+/// The model must see a large image once, so older ones go while it is new. Each request chooses anew
+/// from the whole chat, so those come back when the large one goes.
+#[test]
+fn a_large_image_pushes_out_old_ones_only_until_it_is_answered() {
+    let profile = sides_above(&[(20, 2_000)]);
+    let mut sides = vec![1_024; 20];
+    sides.push(4_096);
+    assert_eq!(
+        shown_after_the_fit(&sides, &profile),
+        (5..21).collect::<Vec<_>>(),
+        "it isn't answered yet, so the oldest go"
+    );
+    for added in 1..3 {
+        sides.push(1_024);
+        let all_but_it: Vec<usize> = (0..21 + added).filter(|at| *at != 20).collect();
+        assert_eq!(shown_after_the_fit(&sides, &profile), all_but_it);
+    }
+}
+
+#[test]
+fn the_oldest_go_when_many_images_or_an_unanswered_one_are_large() {
+    let above_20 = sides_above(&[(20, 2_000)]);
+    let mut sides = vec![1_024; 22];
+    sides[5..11].fill(3_000);
+    assert_eq!(
+        shown_after_the_fit(&sides, &above_20),
+        (5..22).collect::<Vec<_>>(),
+        "six large images are more than a quarter of 20"
+    );
+
+    let mut sides = vec![1_024; 22];
+    (sides[5], sides[21]) = (3_000, 3_000);
+    assert_eq!(
+        shown_after_the_fit(&sides, &above_20),
+        (5..22).collect::<Vec<_>>(),
+        "the last image must stay, so the limit isn't met without the other one"
+    );
+
+    let mut sides = vec![1_024; 22];
+    sides[5..9].fill(5_000);
+    assert_eq!(
+        shown_after_the_fit(&sides, &sides_above(&[(12, 4_000), (20, 2_000)])),
+        (12..22).collect::<Vec<_>>(),
+        "four are few of 20 but more than a quarter of 12, which needs the most"
+    );
+}
+
+#[test]
+fn the_oldest_go_when_the_long_side_is_not_the_only_broken_limit() {
+    let mut profile = sides_above(&[(20, 2_000)]);
+    profile.image.max_count = Some(22);
+    let mut sides = vec![1_024; 23];
+    sides[9] = 4_096;
+    assert_eq!(
+        shown_after_the_fit(&sides, &profile),
+        (5..23).collect::<Vec<_>>()
+    );
+}
+
+/// The border moves only once in a quarter of the limit, not with every image.
+#[test]
+fn the_oldest_go_in_steps_of_a_quarter_of_the_limit() {
+    let mut by_count = sides_above(&[]);
+    by_count.image.max_count = Some(100);
+    for (images, left_out) in [(100, 0), (101, 25), (125, 25), (126, 50)] {
+        assert_eq!(
+            shown_after_the_fit(&vec![1_024; images], &by_count),
+            (left_out..images).collect::<Vec<_>>(),
+            "{images} images"
+        );
+    }
+
+    let mut by_bytes = sides_above(&[]);
+    by_bytes.request_cap_bytes = 2_000;
+    for (images, left_out) in [(20, 0), (21, 5), (25, 5), (26, 10)] {
+        assert_eq!(
+            shown_after_the_fit(&vec![1_024; images], &by_bytes),
+            (left_out..images).collect::<Vec<_>>(),
+            "{images} images of 100 bytes"
+        );
+    }
 }
 
 /// A view's image counts toward the request's limits like the session's own media, and is never

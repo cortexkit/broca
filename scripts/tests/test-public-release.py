@@ -188,7 +188,7 @@ class Workflow(unittest.TestCase):
         steps = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']['steps']
         home, = [i for i, step in enumerate(steps) if 'CARGO_HOME' in step.get('run', '')]
         self.assertEqual(steps[home]['if'], "runner.os == 'Windows'")
-        self.assertEqual(steps[home]['run'], 'echo \'CARGO_HOME=C:\\cargo\' >> "$GITHUB_ENV"')
+        self.assertEqual(steps[home]['run'], 'echo \'CARGO_HOME=C:\\ckhome\' >> "$GITHUB_ENV"')
         # The toolchain step writes CARGO_HOME too, and the later value wins.
         toolchain, = [i for i, step in enumerate(steps)
                       if step.get('uses', '').startswith('dtolnay/rust-toolchain@')]

@@ -19,10 +19,14 @@ use cortexkit_role_llm_runner::session_retention::{ReleaseExpect, ReleaseState};
 
 #[path = "leaving/exporting.rs"]
 mod exporting;
+#[path = "leaving/formats.rs"]
+mod formats;
 #[path = "leaving/kills.rs"]
 mod kills;
 #[path = "leaving/moving_in.rs"]
 mod moving_in;
+#[path = "leaving/nothing_sealed.rs"]
+mod nothing_sealed;
 #[path = "leaving/parts.rs"]
 mod parts;
 #[path = "leaving/refusals.rs"]

@@ -24,6 +24,7 @@ use broca_core::tool_plane::{
     BatchCtx, DispatchKey, DispatchRegistration, DispatchResult, ProviderHeldLifecycle,
     ProviderHeldRecorder, ProviderHeldReply, ToolPlane,
 };
+use broca_core::UncutResult;
 use broca_protocol::approval::ApprovalResponse;
 use broca_protocol::caller::{PauseReason, RunFinishReason};
 use broca_protocol::content::{AssistantMessage, Message, Role, ToolCall, ToolOutput, ToolResult};
@@ -43,10 +44,10 @@ use broca_records::record::{ComputedTagRules, FrozenProviderDeclarations, NoDisp
 use broca_session_store::codec::{Digest, Message as _};
 use broca_session_store::fold::operations::{CallState, Operations, Resolution};
 use broca_session_store::record::{
-    Assistant, BatchEnd, BatchStart, CallOutcome, CancelPoint, CeilingDecided, Delivery, Input,
-    Notice, PartKind, PartRef, Pause, Placement, Record, Redo, ResultAppend, Resumed, RunEnd,
-    RunStart, SendEnded, SetupStub, StepEnd, StepStart, ToolHeld, ToolIntent, ToolOutcome,
-    ToolReply,
+    Assistant, BatchEnd, BatchStart, CallOutcome, CancelPoint, CeilingDecided, Delivery,
+    HarnessHeldResult, Input, Notice, PartKind, PartRef, Pause, Placement, Record, Redo,
+    ResultAppend, Resumed, RunEnd, RunStart, SendEnded, SetupStub, StepEnd, StepStart, ToolHeld,
+    ToolIntent, ToolOutcome, ToolReply,
 };
 use broca_session_store::session::SessionError;
 use futures::channel::oneshot;
@@ -95,6 +96,7 @@ use dispatch_records::{terminal, terminal_with_reason};
 mod client_fallback;
 mod live_step;
 mod mid_run;
+mod offline_pause;
 mod post_hooks;
 pub use mid_run::{defers_reply_method_start, tests_mid_run_refresh};
 use post_hooks::{post_assistant, post_tool};
@@ -111,7 +113,7 @@ pub mod plan_notes;
 use plan_notes::{removed_tools, with_plan_system};
 pub mod persistent;
 mod resolved;
-use resolved::{resolve, Resolved};
+use resolved::{resolve, Resolved, Unanswered};
 mod stopped_usage;
 mod stops;
 pub(crate) mod waiting_cut;
@@ -124,7 +126,9 @@ mod submit;
 pub use sealing::{continues_after_cut, seal, RESTART_RESENDS};
 use submit::{pending_submit, submitted, PendingSubmit};
 mod send_facts;
+mod served;
 pub use send_facts::SendFacts;
+use served::Served;
 mod setup;
 use setup::{store_setup, Setup};
 mod ordered_sends;
@@ -1238,6 +1242,7 @@ fn error_result(id: &ToolCallId, message: &str) -> ToolResult {
         output: ToolOutput::error(message.to_string()),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }
@@ -2836,6 +2841,9 @@ where
             Err(StepFailure::Cancelled) => {
                 return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled).await;
             }
+            Err(StepFailure::Restarted) => {
+                return stops::pause_before_batch(writer, seams, admission).await;
+            }
             Err(StepFailure::NotSent) => unreachable!("only a fallback retry goes unsent"),
             Err(StepFailure::Error(error, retries, limited)) => {
                 // The error names the run's account or credential where it is scoped to one.
@@ -2858,7 +2866,7 @@ where
                     let retry = match *failure {
                         MediaFailure::BeforeSend(over) => {
                             if matches!(opts.media_fit, broca_protocol::media_limits::Fit::Check) {
-                                media_step.exceeded(over, fallback);
+                                media_step.exceeded(&seams.bind.session, over, fallback);
                                 true
                             } else {
                                 false
@@ -4072,84 +4080,10 @@ struct Step {
     refusal: Option<broca_protocol::provider::RefusalStop>,
 }
 
-/// What the provider said about how it served a step, from its `StepFinished`, recorded exactly
-/// as reported: absent stays absent, and nothing is filled from the request.
-#[derive(Default)]
-struct Served {
-    /// The provider's own terminal token. A token longer than 64 bytes is left out rather than
-    /// cut.
-    raw_finish_reason: Option<String>,
-    service_tier_used: Option<String>,
-    speed_used: Option<String>,
-    /// The model that answered when the provider handed the request to another model itself.
-    served_model: Option<String>,
-    /// One usage entry per model that ran, when the provider reported them.
-    usage_iterations: Option<Vec<broca_protocol::usage::UsageIteration>>,
-}
-
-impl Served {
-    /// The step end's `fallback` members: the facts the step records about the refusal fallback,
-    /// in the `StepFallback` shape. `None` when there are none.
-    fn members(&self, refusal: crate::refusal::Committed) -> Result<Option<Value>, LoopError> {
-        let fallback = broca_records::record::StepFallback {
-            served_model: self.served_model.clone(),
-            usage_iterations: self.usage_iterations.clone(),
-            route: refusal.route,
-            refusal_fallback: refusal.schedule,
-            refusal_after_tool_use: refusal.after_tool_use,
-        };
-        let Value::Object(mut members) =
-            serde_json::to_value(&fallback).map_err(|e| LoopError::Parts(e.to_string()))?
-        else {
-            return Err(LoopError::Parts(
-                "step fallback facts are not an object".into(),
-            ));
-        };
-        if let Some(reason) = &self.raw_finish_reason {
-            members.insert("raw_finish_reason".into(), json!(reason));
-        }
-        Ok((!members.is_empty()).then_some(Value::Object(members)))
-    }
-
-    /// The step's usage split by the model each part counts under, using
-    /// `StepServing::usage_by_model`, as `StepEnd::by_model` and `StepRefused::by_model` record it:
-    /// `route_model` is the refusal fallback's model when the step was routed there.
-    fn shares(
-        &self,
-        admission: &Admission,
-        route_model: Option<&broca_protocol::request::ModelHandle>,
-        usage: Usage,
-    ) -> Vec<broca_session_store::record::ModelStepUsage> {
-        let serving = broca_core::refusal_fallback::StepServing {
-            route_model,
-            served_model: self.served_model.as_deref(),
-            usage,
-            iterations: self.usage_iterations.as_deref(),
-        };
-        let variant = admission.variant.as_deref().filter(|v| !v.is_empty());
-        serving
-            .usage_by_model(&admission.model, variant)
-            .into_iter()
-            .map(
-                |(provider, model, variant, usage)| broca_session_store::record::ModelStepUsage {
-                    provider: provider.to_owned(),
-                    model: model.to_owned(),
-                    variant: variant.map(str::to_owned),
-                    usage,
-                },
-            )
-            .collect()
-    }
-
-    /// The step's whole usage: the sum over the models that ran when the provider reported
-    /// iterations, else `usage`.
-    fn total(&self, usage: Usage) -> Usage {
-        broca_protocol::usage::step_usage(usage, self.usage_iterations.as_deref())
-    }
-}
-
 enum StepFailure {
     Cancelled,
+    /// broca restarts, and the step waited for a network with no request out.
+    Restarted,
     /// A fallback retry the provider never sent (only a refused step's retry can be one).
     NotSent,
     /// The step failed, after this many retries. `limited` is its last attempt the provider
@@ -4792,7 +4726,7 @@ fn no_dispatch(
     now: u64,
 ) {
     let result = broca_core::tool_results::no_dispatch_result(id, reason);
-    let digest = Digest(Sha256::digest(result.encode()).into());
+    let digest = dispatch_records::result_digest(&result);
     let is_error = result.is_error;
     records.push(Record::ToolReply(ToolReply {
         run_id: run_id.into(),
@@ -4931,14 +4865,18 @@ async fn withdraw<P, T>(seams: &Seams<'_, P, T>, closed: &[ProviderHeldReply]) {
 fn checked(ctx: &BatchCtx, mut answer: DispatchResult) -> DispatchResult {
     if let DispatchResult::Completed(result) | DispatchResult::Yielded { result, .. } = &mut answer
     {
-        let captured = ctx
-            .media_capture
-            .as_ref()
-            .map(|capture| capture.captured_for(&ctx.batch_id, &result.tool_call_id))
-            .unwrap_or_default();
-        broca_core::tool_media::enforce_provenance(result, &captured);
+        checked_result(ctx, result);
     }
     answer
+}
+
+fn checked_result(ctx: &BatchCtx, result: &mut UncutResult) {
+    let captured = ctx
+        .media_capture
+        .as_ref()
+        .map(|capture| capture.captured_for(&ctx.batch_id, result.tool_call_id()))
+        .unwrap_or_default();
+    result.enforce_provenance(&captured);
 }
 
 /// A model answer's text through the post-assistant hooks: each accepted edit is applied to the

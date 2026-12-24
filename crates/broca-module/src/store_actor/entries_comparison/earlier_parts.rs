@@ -13,6 +13,10 @@ use crate::store_read::reply_model::tests::Served;
 mod calls;
 mod chat;
 mod cuts;
+mod formats;
+mod head;
+mod joined_sends;
+mod left_out;
 mod moved_in;
 mod named;
 mod opened;
@@ -28,7 +32,10 @@ mod unreadable;
 use chat::{chat, read_one, Chat};
 
 /// Runs `test` on a stack that holds the futures of a whole chat's runs in a test build.
-fn on_a_large_stack<F: Future<Output = ()>>(name: &str, test: impl FnOnce() -> F + Send + 'static) {
+pub(in crate::store_actor) fn on_a_large_stack<F: Future<Output = ()>>(
+    name: &str,
+    test: impl FnOnce() -> F + Send + 'static,
+) {
     let thread = std::thread::Builder::new()
         .stack_size(32 << 20)
         .name(name.into());

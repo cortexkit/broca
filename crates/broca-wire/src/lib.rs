@@ -1276,16 +1276,20 @@ pub struct SessionReadMessage {
     /// entry stored from an ordered message, served only with `include_display_facts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub part_orders: Vec<cortexkit_role_llm_runner::read::PartOrder>,
-    /// The parts a host wrote, on a closed row whose runner recorded them.
+    /// The parts a host wrote, on a message from another runner that recorded them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
-    /// The text a host put around a person's words, on a closed row.
+    /// The text a host put around a person's words, on a message from another runner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_frames: Option<Vec<cortexkit_role_llm_runner::attribution::HostFrame>>,
-    /// What the runner itself added to the chat with this message, on a closed row.
+    /// The sends that another runner's host wrote into this one message: which bytes of its texts
+    /// are whose words. Served only with `include_display_facts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joined_sends: Vec<cortexkit_role_llm_runner::read::JoinedSend>,
+    /// What another runner itself added to the chat with this message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_entry: Option<cortexkit_role_llm_runner::display::RunnerEntry>,
-    /// The names a harness kept for the message's files, on a closed row.
+    /// The names another runner kept for the message's files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_names: Vec<cortexkit_role_llm_runner::read::FileName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1355,6 +1359,8 @@ impl Serialize for SessionReadMessage {
             host_parts: &'a [cortexkit_role_llm_runner::read::HostPart],
             #[serde(skip_serializing_if = "Option::is_none")]
             host_frames: &'a Option<Vec<cortexkit_role_llm_runner::attribution::HostFrame>>,
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            joined_sends: &'a [cortexkit_role_llm_runner::read::JoinedSend],
             #[serde(skip_serializing_if = "Option::is_none")]
             runner_entry: &'a Option<cortexkit_role_llm_runner::display::RunnerEntry>,
             #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -1401,6 +1407,7 @@ impl Serialize for SessionReadMessage {
             part_orders: &self.part_orders,
             host_parts: &self.host_parts,
             host_frames: &self.host_frames,
+            joined_sends: &self.joined_sends,
             runner_entry: &self.runner_entry,
             file_names: &self.file_names,
             delivered_as: &self.delivered_as,

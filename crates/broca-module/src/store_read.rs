@@ -24,6 +24,7 @@ use broca_session_store::fold::conversation::BlockKind;
 use broca_session_store::record::{Record, RunStart};
 use broca_session_store::session::{Session, SessionError, StoredEntry};
 
+mod came_along;
 mod earlier;
 mod model_fallback;
 pub(crate) mod parked_page;
@@ -187,6 +188,8 @@ pub struct StorePage {
     pub reply_methods: BTreeMap<u64, broca_protocol::reply_method::ReplyMethod>,
     /// The model that wrote each assistant message, where it is known, by one-based ordinal.
     pub reply_models: BTreeMap<u64, cortexkit_role_llm_runner::read::ReplyModel>,
+    /// The rows that came along when their chat moved into the session.
+    pub(crate) came_along: came_along::CameAlong,
     /// For each message a run numbered under its computed part-number rules, by zero-based
     /// ordinal: that run's id and the number before the message's first part
     /// (`EntryFacts::runner_tag_base`).
@@ -356,6 +359,7 @@ async fn read_page_with_facts<B: SessionBackend>(
         }
         _ => Vec::new(),
     };
+    let came_along = came_along::rows(source, &entries).await?;
     let page = SessionReadPage {
         messages,
         next_from_ordinal,
@@ -373,6 +377,7 @@ async fn read_page_with_facts<B: SessionBackend>(
         stamps,
         reply_methods,
         reply_models,
+        came_along,
         numbering,
         clean_replies,
         closed,
@@ -380,7 +385,9 @@ async fn read_page_with_facts<B: SessionBackend>(
 }
 
 /// Imports keep riding sends beside the assistant call. Readers attach those notices to
-/// the corresponding result part, including when a page starts at the results message.
+/// the corresponding result part, including when a page starts at the results message. A chat that
+/// moved has most of these sends twice, beside the call for the model and with the results for
+/// readers, and the second copy says more. So what the results' own facts tell isn't told again.
 async fn imported_notices<B: SessionBackend>(
     source: &PageSource<'_, B>,
     entry: &StoredEntry,
@@ -428,7 +435,12 @@ async fn imported_notices<B: SessionBackend>(
         }) else {
             continue;
         };
+        let told = entry.state.facts.iter().flat_map(|facts| &facts.notices);
+        let mut told = told.filter(|told| told.call_key == call.call_key);
         if let (Some(send_id), Some(notice)) = (&delivered.send_id, &delivered.notice) {
+            if told.any(|told| told.send_id == *send_id) {
+                continue;
+            }
             let mut fact = cortexkit_role_llm_runner::read::NoticeFact::new(
                 part as u32,
                 send_id,
@@ -781,6 +793,7 @@ async fn page_from<B: SessionBackend>(
         stamps,
         reply_methods,
         reply_models,
+        came_along,
         numbering,
         clean_replies,
         closed,
@@ -868,6 +881,11 @@ async fn page_from<B: SessionBackend>(
     crate::store_calls::attribute_tool_calls(source, &mut response, &turns)
         .await
         .map_err(read_failed)?;
+    // After every lookup that takes a message's run for one of the session's: the run that such a
+    // message names is one of the session it came from.
+    if !request.without_imported_facts {
+        came_along::attach(came_along, &turns, &mut response, request).map_err(read_failed)?;
+    }
     if let PageSource::Part { rows, .. } = source {
         if rows.closed {
             crate::chat_parts::closed_rows::serve(rows, &mut response, closed, request)
@@ -1197,6 +1215,7 @@ fn page_message(
             episode: run_id.to_owned(),
             is_final: next_run != Some(run_id) && ended,
             delivery: delivery.clone(),
+            elsewhere: false,
         }
     });
     Ok(SessionReadMessage {

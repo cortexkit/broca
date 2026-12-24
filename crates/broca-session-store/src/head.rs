@@ -16,7 +16,7 @@
 //! mode only: a head failing its check in the mode it names is damage, never read in the other
 //! mode.
 
-use broca_records::floor::SEALED_IMPORT_FEATURE;
+use broca_records::floor::{SEALED_IMPORT_FEATURE, SEALED_IMPORT_FEATURE_V2};
 
 use crate::codec::{ByteBuf, DecodeError, DecodeErrorKind, Id128, Message as _};
 use crate::keys::{self, Cipher, DataKey, DeploymentKey, UnwrapError};
@@ -257,11 +257,12 @@ impl Head {
     /// Whether the rows an import writes into the session may carry `EntryFacts::imported_display`:
     /// only an archive's may, whose head has both the start and the feature.
     pub(crate) fn takes_imported_displays(&self) -> bool {
-        self.start.is_some()
-            && self
-                .features
-                .iter()
-                .any(|name| name == SEALED_IMPORT_FEATURE)
+        self.start.is_some() && self.names(SEALED_IMPORT_FEATURE)
+    }
+
+    /// Whether the session says that it needs a reader that knows `feature`.
+    pub(crate) fn names(&self, feature: &str) -> bool {
+        self.features.iter().any(|name| name == feature)
     }
 
     /// Refuses a head whose account of where the session begins can't be true. A writer checks it
@@ -272,13 +273,13 @@ impl Head {
     }
 
     /// The start and the feature are written together, so a head with only one of them wasn't
-    /// written by a session store. Opening it would count its messages from the wrong ordinal.
+    /// written by a session store. Opening it would count its messages from the wrong ordinal. The
+    /// second version of the feature is only ever added to the first.
     fn check_start(&self) -> Result<(), DecodeError> {
-        let featured = self
-            .features
-            .iter()
-            .any(|name| name == SEALED_IMPORT_FEATURE);
-        let refused = match (&self.start, featured) {
+        let refused = match (&self.start, self.names(SEALED_IMPORT_FEATURE)) {
+            (_, false) if self.names(SEALED_IMPORT_FEATURE_V2) => {
+                "the feature sealed-import/v2 without sealed-import/v1"
+            }
             (None, false) => return Ok(()),
             (Some(start), true) => return start.check(),
             (Some(_), false) => "start without the feature sealed-import/v1",

@@ -736,6 +736,7 @@ mod tests {
                 part_orders: Vec::new(),
                 host_parts: Vec::new(),
                 host_frames: None,
+                joined_sends: Vec::new(),
                 runner_entry: None,
                 file_names: Vec::new(),
                 run: None,

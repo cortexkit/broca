@@ -35,6 +35,7 @@ use broca_core::tool_plane::{
     BatchCtx, DispatchResult, HeldRelease, LateResultRegistration, ProviderHeldLifecycle,
     ProviderHeldReply,
 };
+use broca_core::UncutResult;
 use broca_protocol::{BindIdentity, ToolCall, ToolCallId, ToolResult};
 use cortexkit_role_tool_provider::late_results::LateEntry;
 use tokio::sync::{oneshot, Notify};
@@ -53,7 +54,7 @@ struct Slot {
     intake: Option<SlotIntake>,
     /// The late result, once deposited. Kept until the batch has synced it, so a batch that
     /// paused before taking it finds it again when it resumes.
-    result: Option<ToolResult>,
+    result: Option<UncutResult>,
     taken: bool,
     /// Wakes a waiting batch when a result is deposited.
     arrived: Arc<Notify>,
@@ -120,7 +121,7 @@ impl HeldSlots {
         session: &BindIdentity,
         tool_call_id: &ToolCallId,
         call_key: &str,
-        result: ToolResult,
+        result: impl Into<UncutResult>,
     ) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
         let mut slots = self.slots.lock().expect("held slots");
@@ -128,7 +129,7 @@ impl HeldSlots {
             .entry((session.clone(), tool_call_id.clone()))
             .or_default();
         slot.call_key = Some(call_key.to_owned());
-        slot.result = Some(result);
+        slot.result = Some(result.into());
         slot.intake = None;
         slot.taken = false;
         self.notify_deposit(session, call_key, slot, tx);
@@ -141,7 +142,7 @@ impl HeldSlots {
         tool_call_id: &ToolCallId,
         (run_id, batch_id): (&str, &str),
         event_id: String,
-        result: ToolResult,
+        result: UncutResult,
     ) -> Result<oneshot::Receiver<()>, String> {
         let mut slots = self.slots.lock().expect("held slots");
         let slot = slots
@@ -238,7 +239,7 @@ impl HeldSlots {
     }
 
     /// The deposited result for this call, if it answers the key the held record names.
-    fn take_ready(&self, key: &(BindIdentity, ToolCallId), call_key: &str) -> Option<ToolResult> {
+    fn take_ready(&self, key: &(BindIdentity, ToolCallId), call_key: &str) -> Option<UncutResult> {
         let mut slots = self.slots.lock().expect("held slots");
         let slot = slots.get_mut(key)?;
         if slot.call_key.as_deref() != Some(call_key) {
@@ -313,7 +314,7 @@ impl ProviderHeldLifecycle for HeldSlots {
         }
     }
 
-    fn deposited_result(&self, ctx: &BatchCtx, reply: &ProviderHeldReply) -> Option<ToolResult> {
+    fn deposited_result(&self, ctx: &BatchCtx, reply: &ProviderHeldReply) -> Option<UncutResult> {
         self.take_ready(
             &(ctx.bind.clone(), reply.tool_call_id.clone()),
             &reply.call_key,
@@ -429,7 +430,7 @@ impl ProviderHeldLifecycle for HeldSlots {
 /// Maps a late entry to the result it settles its held call with; `None` for an entry that is
 /// not a settlement. Supplied by the daemon, which reads result bodies with the tool plane's
 /// own `content/v1` mapper.
-pub type EntryMapper = dyn Fn(&ToolCallId, &LateEntry) -> Option<ToolResult> + Send + Sync;
+pub type EntryMapper = dyn Fn(&ToolCallId, &LateEntry) -> Option<UncutResult> + Send + Sync;
 
 /// Asks a session to let its run take a deposited result: resume it if it is paused on a held
 /// call, and do nothing if a run is live (its batch is waiting in the slot already).
@@ -440,6 +441,18 @@ pub trait HeldRunResumer: Send + Sync {
     #[doc(hidden)]
     async fn accept_late_result(&self, _entry: HeldIntake) -> Result<HeldIntakeDecision, String> {
         Err("this resumer does not accept held results".into())
+    }
+
+    /// The final result of the handed-back call `call_key`, as `session` may show it: through the
+    /// post-tool hooks subscribed for its tool, then cut to the model's limits. An error is worth
+    /// another try at a later pull.
+    async fn settle_late_result(
+        &self,
+        _session: &BindIdentity,
+        _call_key: &str,
+        _result: UncutResult,
+    ) -> Result<LateSettlement, String> {
+        Err("this resumer asks no hooks about a late result".into())
     }
 
     /// Send `notice` to `session` as a notice from the call's provider (llm-runner
@@ -454,6 +467,13 @@ pub trait HeldRunResumer: Send + Sync {
     }
 }
 
+/// What became of a handed-back call's final result before its notice is built.
+pub enum LateSettlement {
+    Settled(ToolResult),
+    /// The session is gone for good, so no notice can reach it.
+    Refused(String),
+}
+
 /// Internal handoff from the daemon's feed to the owning session actor.
 #[doc(hidden)]
 pub struct HeldIntake {
@@ -461,8 +481,12 @@ pub struct HeldIntake {
     pub(crate) registration: LateResultRegistration,
     pub(crate) tool_call_id: ToolCallId,
     pub(crate) event_id: String,
-    pub(crate) result: Option<ToolResult>,
+    pub(crate) result: Option<UncutResult>,
 }
+
+/// Why a late result isn't taken by a program that is about to restart: its run is paused
+/// already, so the next program takes the entry. This is no failure.
+pub(crate) const HELD_UNTIL_RESTART: &str = "the held call waits for the restart";
 
 #[doc(hidden)]
 pub enum HeldIntakeDecision {
@@ -516,7 +540,7 @@ pub fn notice_text(
         "The {tool} call {} (key {call_key}) you got an interim result for has now {ended}. \
          Its final result:\n\n{}",
         call.tool_call_id.0,
-        broca_core::tool_results::post_tool_text(result)
+        result.output.model_text()
     )
 }
 
@@ -528,6 +552,15 @@ impl HeldRunResumer for crate::registry::LineageRegistry {
 
     async fn accept_late_result(&self, entry: HeldIntake) -> Result<HeldIntakeDecision, String> {
         self.route_held_result(entry).await
+    }
+
+    async fn settle_late_result(
+        &self,
+        session: &BindIdentity,
+        call_key: &str,
+        result: UncutResult,
+    ) -> Result<LateSettlement, String> {
+        crate::registry::LineageRegistry::settle_late_result(self, session, call_key, result).await
     }
 }
 
@@ -576,12 +609,13 @@ impl HeldDelivery for SlotDelivery {
         tool_call_id: &ToolCallId,
         entry: &LateEntry,
     ) -> Result<HeldDeliveryOutcome, String> {
-        let mut result = (self.mapper)(tool_call_id, entry);
-        if let Some(result) = result.as_mut() {
+        let result = (self.mapper)(tool_call_id, entry).map(|result| {
             if registration.routed {
-                annotate_routed_late_result(entry.kind(), result);
+                annotate_routed_late_result(entry.kind(), result)
+            } else {
+                result
             }
-        }
+        });
         let (synced, cancel) = match self
             .resumer
             .accept_late_result(HeldIntake {
@@ -618,6 +652,14 @@ impl HeldDelivery for SlotDelivery {
         let Some(result) = (self.mapper)(&call.tool_call_id, entry) else {
             return Err(format!("a {} entry settles no call", entry.kind));
         };
+        let result = match self
+            .resumer
+            .settle_late_result(&registration.bind, &registration.call_key, result)
+            .await?
+        {
+            LateSettlement::Settled(result) => result,
+            LateSettlement::Refused(reason) => return Ok(NoticeOutcome::Refused(reason)),
+        };
         let notice = LateNotice {
             carrier: registration.module.clone(),
             call_key: registration.call_key.clone(),
@@ -631,15 +673,15 @@ impl HeldDelivery for SlotDelivery {
 
 fn annotate_routed_late_result(
     kind: cortexkit_role_tool_provider::late_results::EntryKind,
-    result: &mut ToolResult,
-) {
+    result: UncutResult,
+) -> UncutResult {
     use cortexkit_role_tool_provider::late_results::EntryKind;
     // The provider accepted the hold, but the tool never ran. Keep that distinction
     // for routed result decoration without changing earlier route-free results.
-    if let (EntryKind::NotStarted, broca_protocol::ToolOutput::Error { code, .. }) =
-        (kind, &mut result.output)
-    {
-        *code = Some("not_started".into());
+    if kind == EntryKind::NotStarted {
+        result.with_error_code("not_started")
+    } else {
+        result
     }
 }
 
@@ -656,16 +698,29 @@ mod tests {
             output: ToolOutput::error("The tool never ran."),
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: true,
         };
-        let mut not_started = result.clone();
-        annotate_routed_late_result(EntryKind::NotStarted, &mut not_started);
+
+        let not_started = settled(annotate_routed_late_result(
+            EntryKind::NotStarted,
+            result.clone().into(),
+        ));
         assert!(
             matches!(not_started.output, ToolOutput::Error { code: Some(code), message, .. } if code == "not_started" && message == "The tool never ran.")
         );
-        let mut answered = result.clone();
-        annotate_routed_late_result(EntryKind::Result, &mut answered);
-        assert_eq!(answered, result);
+        let answered = annotate_routed_late_result(EntryKind::Result, result.clone().into());
+        assert_eq!(settled(answered), result);
+    }
+
+    /// What a call without a hook gets of `result`.
+    fn settled(result: UncutResult) -> ToolResult {
+        let call = broca_core::PostToolCall {
+            step_id: 1,
+            tool: "ask",
+            call_key: "lin:4",
+        };
+        futures::executor::block_on(result.settle(None, call)).result
     }
 
     fn ctx() -> BatchCtx {
@@ -704,6 +759,7 @@ mod tests {
             output: ToolOutput::Text { text: text.into() },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         }
     }
@@ -723,7 +779,7 @@ mod tests {
         let DispatchResult::Completed(result) = waiting.await.unwrap() else {
             panic!("the deposit settles the call")
         };
-        assert_eq!(result, answer("late"));
+        assert_eq!(settled(result), answer("late"));
         assert!(
             delivered.try_recv().is_err(),
             "a deposit is not delivered before the batch syncs its terminal"
@@ -754,7 +810,7 @@ mod tests {
         else {
             panic!("the resumed batch finds the deposit")
         };
-        assert_eq!(result, answer("late"));
+        assert_eq!(settled(result), answer("late"));
     }
 
     /// Redelivering a result whose earlier delivery gave up keeps only the waiters still
@@ -812,7 +868,7 @@ mod tests {
                 &call.tool_call_id,
                 (&ctx.run_id.0, &ctx.batch_id.0),
                 event.into(),
-                answer(text),
+                answer(text).into(),
             )
         };
         let mut first = deposit("first", "winning payload").unwrap();
@@ -827,7 +883,7 @@ mod tests {
         let DispatchResult::Completed(result) = taken else {
             panic!("a deposit must complete the waiting call");
         };
-        assert_eq!(result, answer("winning payload"));
+        assert_eq!(settled(result), answer("winning payload"));
         assert_eq!(first.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         assert_eq!(retry.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         slots.terminal_synced(&ctx, &call.tool_call_id).await;

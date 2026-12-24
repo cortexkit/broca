@@ -17,9 +17,11 @@ use cortexkit_doctor::{Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, S
 mod catalog;
 mod disk;
 mod permissions;
+mod replaced;
 mod settings_check;
 mod state;
 mod stores;
+mod writable;
 
 const MANIFEST: &str = include_str!("../../doctor-manifest.json");
 
@@ -56,8 +58,9 @@ fn check_with_env(
     mode: Mode,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Vec<Finding>, CheckError> {
-    let state_root =
-        broca_module_serve::state_root::resolve_state_root_with(&env).map_err(|_| CheckError)?;
+    let state_root = broca_module_serve::state_root::resolve_state_root_with(&env)
+        .map(broca_module_serve::state_root::follow_link)
+        .map_err(|_| CheckError)?;
     let settings_file = managed_settings_file(&env)?;
     let root_exists = match std::fs::symlink_metadata(&state_root) {
         Ok(_) => true,
@@ -65,7 +68,14 @@ fn check_with_env(
         Err(_) => return Err(CheckError),
     };
 
+    let not_writable = writable::checks(&state_root, root_exists)?;
+    if !not_writable.is_empty() {
+        // The other checks read what may be closed to this user, and one that can't read fails
+        // the whole answer, which would hide the finding that explains it.
+        return Ok(not_writable);
+    }
     let mut findings = state::checks(&state_root, root_exists)?;
+    findings.extend(replaced::checks(&state_root, root_exists)?);
     findings.extend(settings_check::checks(&settings_file)?);
     findings.extend(catalog::checks(&state_root));
     findings.extend(disk::checks(&state_root, root_exists)?);

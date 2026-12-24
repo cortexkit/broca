@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 // The upload maximum is derived from the largest media-store maximum (video).
 // Session bytes, upload count and global bytes are operator safety bounds, not
 // limits imposed by cortexkit_role_llm_runner::attachments. Begin prunes expired
-// staging across all sessions before checking either quota.
+// staging across all sessions before checking either quota. An upload an accepted send
+// named no longer counts against them, though it stays readable until it expires.
 pub const UPLOAD_MAX: u64 = largest_store_maximum();
 pub const SESSION_MAX: u64 = 512 * 1024 * 1024;
 pub const SESSION_UPLOAD_MAX: u64 = 128;
@@ -108,7 +109,7 @@ struct Metadata {
 /// synced to disk on every start, not only when created: an existing folder may be left from
 /// a create that crashed before its sync.
 pub fn create_upload_directories(state_root: &Path) -> io::Result<()> {
-    for child in ["objects", "refs"] {
+    for child in ["objects", "refs", SENT] {
         let path = state_root.join("media-uploads").join(child);
         broca_records::move_fence::durable_dir(state_root, &path).map_err(|error| {
             io::Error::new(
@@ -126,6 +127,11 @@ pub fn create_upload_directories(state_root: &Path) -> io::Result<()> {
     broca_records::move_fence::sync_dir(&state_root.join("media-uploads"))?;
     Ok(())
 }
+
+/// The folder that holds one empty file for each upload named by an accepted send. The file's name is
+/// the upload's id. It lies beside the metadata instead of being a member of it, because an older
+/// broca refuses metadata with a member it doesn't know, and with it every new upload.
+const SENT: &str = "sent";
 
 pub struct Uploads {
     root: PathBuf,
@@ -183,6 +189,37 @@ impl Uploads {
         self.root.join("objects").join(id)
     }
 
+    fn sent_path(&self, id: &str) -> PathBuf {
+        self.root.join(SENT).join(id)
+    }
+
+    /// Notes that an accepted send named the uploads `ids` of `identity`, so they stop counting
+    /// against the session's and the shared limit. A note a crash loses only makes its upload
+    /// count until it expires, so nothing is synced.
+    pub fn mark_sent(
+        &self,
+        identity: &BindIdentity,
+        ids: &[String],
+        now: u64,
+    ) -> Result<(), UploadError> {
+        let _lock = self.lock()?;
+        for id in ids {
+            match self.load(identity, id, now) {
+                Ok(meta) if meta.committed => {}
+                Ok(_) => continue,
+                Err(error) if matches!(error.code, "unknown_upload" | "upload_gone") => continue,
+                Err(error) => return Err(error),
+            }
+            broca_owner_only::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .open(self.sent_path(id))?;
+        }
+        Ok(())
+    }
+
+    /// The uploads that count against the limits: neither expired nor sent. Expired ones are
+    /// deleted on the way.
     fn live_inventory(
         &self,
         now: u64,
@@ -201,6 +238,11 @@ impl Uploads {
             if is_metadata_temp(&id) && entry.file_type()?.is_file() {
                 continue;
             }
+            // Broca names no ref with a leading dot. macOS leaves a .DS_Store in every folder
+            // the Finder has shown, which must not refuse every later upload.
+            if id.starts_with('.') {
+                continue;
+            }
             if !valid_id(&id) {
                 return Err(io::Error::other("invalid upload filename").into());
             }
@@ -215,12 +257,28 @@ impl Uploads {
             }
             if now >= meta.expires {
                 expired.push(id);
-            } else if self.data_path(&id).try_exists()? {
+            } else if self.data_path(&id).try_exists()? && !self.sent_path(&id).try_exists()? {
                 entries.push(meta);
             }
         }
         self.prune_expired(&expired)?;
         Ok(entries)
+    }
+
+    /// Deletes the uploads whose time is up. A new upload does the same before it takes room, but
+    /// without one, the last files a person attached would stay here unencrypted for good, even
+    /// after the chat they were for is deleted.
+    pub fn remove_expired(&self, now: u64) -> Result<(), UploadError> {
+        let _lock = match File::open(self.root.join("uploads.lock")) {
+            Ok(lock) => {
+                lock.lock()?;
+                lock
+            }
+            // Nothing was ever uploaded under a root without the lock.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        self.live_inventory(now, |path| fs::read(path)).map(|_| ())
     }
 
     fn prune_expired(&self, expired: &[String]) -> io::Result<()> {
@@ -231,6 +289,7 @@ impl Uploads {
         // name the expired uploads, so the next begin can finish removing them.
         for id in expired {
             remove_if_present(&self.data_path(id))?;
+            remove_if_present(&self.sent_path(id))?;
         }
         broca_records::move_fence::sync_dir(&self.root.join("objects"))?;
         for id in expired {
