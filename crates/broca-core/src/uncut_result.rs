@@ -306,14 +306,14 @@ impl UncutResult {
                 taken_out: false,
             };
         };
-        let subject = Subject::PostTool {
-            step_id: call.step_id.to_string(),
-            tool: call.tool.to_owned(),
-            tool_call_id: self.tool_call_id().0.clone(),
-            call_key: Some(call.call_key.to_owned()),
-            blocks: answer.whole.texts(),
-            is_error: self.is_error(),
-        };
+        let subject = Subject::post_tool(
+            call.step_id.to_string(),
+            call.tool,
+            self.tool_call_id().0.clone(),
+            answer.whole.texts(),
+            self.is_error(),
+        )
+        .with_call_key(call.call_key);
         let output = runtime
             .post_tool_chain(subject, Trace::default(), answer.gone)
             .await;

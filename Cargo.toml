@@ -93,17 +93,17 @@ cortexkit-doctor = "=0.6.0"
 cortexkit-doctor-conformance = "=0.6.0"
 cortexkit-log-manifest = "=0.3.4"
 cortexkit-role-harness = "=0.1.0"
-cortexkit-role-tool-provider = "=0.15.40"
+cortexkit-role-tool-provider = "=0.15.42"
 cortexkit-llm-tools = "=0.4.0"
-cortexkit-role-tool-provider-conformance = "=0.15.45"
+cortexkit-role-tool-provider-conformance = "=0.15.47"
 cortexkit-role-budget = "0.1.11"
-cortexkit-role-llm-runner = "0.10.69"
+cortexkit-role-llm-runner = "0.10.72"
 # Recorded v1 requests must keep the exact tag-rendering bytes of their original contract.
 cortexkit-role-llm-runner-v1 = { package = "cortexkit-role-llm-runner", version = "0.7.48" }
 cortexkit-bus-naming = "0.5.22"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-bus-nats = "=0.5.10"
-cortexkit-role-llm-runner-conformance = "=0.19.73"
+cortexkit-role-llm-runner-conformance = "=0.19.75"
 cortexkit-usage-steps = "=0.2.11"
 # Draft 2020-12 validation of structured-output values. Default features are off so the
 # validator has no HTTP or file retriever: a schema can never make broca fetch anything.
@@ -112,7 +112,7 @@ jsonschema = { version = "0.58.6", default-features = false }
 # host's, so a zone one machine accepts is accepted on every machine a session can move to.
 jiff = { version = "0.2.39", default-features = false, features = ["std", "tzdb-bundle-always"] }
 cortexkit-role-agent-data = "=0.5.2"
-cortexkit-role-step-transform-provider = "=0.5.2"
+cortexkit-role-step-transform-provider = "=0.6.0"
 cortexkit-role-compaction-provider = "=0.7.14"
 cortexkit-role-compaction = "0.5.6"
 cortexkit-tokens = "0.2.1"
