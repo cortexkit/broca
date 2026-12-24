@@ -1575,11 +1575,17 @@ fn move_settings_file(old: Option<&std::path::Path>) -> Result<std::path::PathBu
         }
         rewrite::Moved::InPlace {
             rewritten,
+            not_rewritten,
             stale_old,
-        } => match rewritten {
-            Some(done) => (done.notes, Some(done.saved), stale_old),
-            None => (Vec::new(), None, stale_old),
-        },
+        } => {
+            if let Some(error) = not_rewritten {
+                tracing::warn!(target: "config", file = %new.display(), %error, "broca.jsonc can't be read as settings; left as it is");
+            }
+            match rewritten {
+                Some(done) => (done.notes, Some(done.saved), stale_old),
+                None => (Vec::new(), None, stale_old),
+            }
+        }
     };
     for note in &notes {
         tracing::warn!(
