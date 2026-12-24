@@ -21,10 +21,13 @@
 # judgement about what changed; the script measures it, and cannot make it.
 #
 # Usage: scripts/stage-release.sh [--marker STRING] [--gone STRING] [--control STRING] [--keep-days N]
-#                                 [--features LIST]
+#                                 [--features LIST] [--build-here]
 # --features builds ck-broca with those Cargo features of broca-module-serve, such as
 # heap-profile for a profiling build. Such a build is for this machine only: deploy.sh accepts it
 # only with --no-publish, and the staged-artifact summary this script prints names the features.
+# On a Mac the programs are built on a macOS build server and only signed here: a release build
+# keeps many cores busy for minutes on a computer that people work on. --build-here builds them on
+# this computer after all, for a day on which the server can't be reached.
 set -euo pipefail
 
 KEEP_DAYS=2
@@ -32,6 +35,7 @@ MARKER=""
 CONTROL=""
 PROBE_ONLY=""
 FEATURES=""
+BUILD_HERE=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --keep-days) KEEP_DAYS=${2:?--keep-days needs a number}; shift 2 ;;
@@ -40,6 +44,7 @@ while [[ $# -gt 0 ]]; do
     --gone)      GONE=${2:?--gone needs a string}; shift 2 ;;
         --probe-only) PROBE_ONLY=${2:?--probe-only needs an artifact path}; shift 2 ;;
         --features)  FEATURES=${2:?--features needs a list}; shift 2 ;;
+        --build-here) BUILD_HERE=1; shift ;;
         *) echo "stage-release: unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -337,13 +342,6 @@ export CK_BUILD_LOCK_DIGEST
 echo "== provenance   rev  ${CK_BUILD_REV}"
 echo "                lock ${CK_BUILD_LOCK_DIGEST}"
 
-# Keep only the line tables needed to map sampled addresses to source locations. Cargo normally
-# strips release debug info, so retain it until dsymutil has copied it into a detached bundle.
-if [[ $(uname -s) == Darwin ]]; then
-    export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
-    export CARGO_PROFILE_RELEASE_STRIP=none
-fi
-
 # EXPLAIN A FAILED RELEASE BUILD by what Cargo printed, read from the build's own stderr
 # log. Only Cargo's own lock messages mean the committed lock disagrees with the manifests.
 # Any other failure (a compile error, or a compiler-wrapper or OS error such as sccache
@@ -387,14 +385,35 @@ if [[ -d $release_dir ]]; then
     fi
 fi
 
+build_release() {
+    if [[ $(uname -s) != Darwin ]]; then
+        python3 scripts/lib/cargo-watchdog.py --step "build signed release artifact" -- cargo build --release --locked -p broca-module-serve --bin ck-broca --bin broca-session ${FEATURES:+--features "$FEATURES"}
+        return
+    fi
+    local build=(scripts/build-mac-release.sh "$CK_BUILD_REV" "$CK_BUILD_LOCK_DIGEST" ${FEATURES:+--features "$FEATURES"})
+    if [[ -n $BUILD_HERE ]]; then
+        bash "${build[@]}"
+        return
+    fi
+    # The server sends back only files inside the checkout. `target` is one that git ignores.
+    local pack=target/mac-release.tar.xz
+    mkdir -p target "$release_dir"
+    # Nothing of an earlier build may be taken for this one.
+    rm -rf "$pack" "$release_dir/ck-broca" "$release_dir/ck-broca.dSYM" "$release_dir/broca-session"
+    "${CK_BIN:-$HOME/.local/bin/ck}" motor run --platform macos --timeout 7200 \
+        --return-path "$ROOT/$pack" --return-max-bytes 134217728 \
+        -- bash "${build[@]}" --pack "$pack" || return
+    tar -C "$release_dir" -xJf "$pack" || return
+    rm -f "$pack"
+}
+
 # The build's stderr goes to the terminal as it happens and to BUILD_LOG, so the failure can be
 # classified from what Cargo actually printed.
-# Leave per-crate progress enabled so long builds can refresh the watchdog.
 BUILD_LOG=$(mktemp "${TMPDIR:-/tmp}/broca-release-build.XXXXXX")
 build_status=0
 set +e
 {
-    python3 scripts/lib/cargo-watchdog.py --step "build signed release artifact" -- cargo build --release --locked -p broca-module-serve --bin ck-broca --bin broca-session ${FEATURES:+--features "$FEATURES"} 2>&1 1>&3 3>&- | tee "$BUILD_LOG" >&2
+    build_release 2>&1 1>&3 3>&- | tee "$BUILD_LOG" >&2
     build_status=${PIPESTATUS[0]}
 } 3>&1
 set -e
@@ -406,23 +425,17 @@ fi
 rm -f "$BUILD_LOG"
 # Cargo builds into CARGO_TARGET_DIR when it is set (for example while the usual build drive
 # is unavailable), so read the artifacts from the folder cargo actually wrote.
-BUILT=${CARGO_TARGET_DIR:-target}/release/ck-broca
+BUILT=$release_dir/ck-broca
 [[ -f $BUILT ]] || { echo "stage-release: $BUILT missing after build" >&2; exit 2; }
+if ! LC_ALL=C grep -aqF "$CK_BUILD_REV" "$BUILT"; then
+    echo "stage-release: REFUSING -- $BUILT doesn't name the commit $CK_BUILD_REV." >&2
+    exit 2
+fi
 broca_refuse_nonshipping_markers "$BUILT" stage-release
 
-# Save line tables before stripping the Mach-O. The symbol table stays in the executable for
-# function names; the detached bundle supplies the file and line information for sample/Instruments.
+# scripts/build-mac-release.sh saved the line tables in a detached dSYM and stripped the program.
 if [[ $(uname -s) == Darwin ]]; then
     BUILT_DSYM="$BUILT.dSYM"
-    rm -rf "$BUILT_DSYM"
-    if ! dsymutil "$BUILT" -o "$BUILT_DSYM"; then
-        echo "stage-release: REFUSING -- dsymutil could not produce $BUILT_DSYM." >&2
-        exit 2
-    fi
-    if ! strip -S "$BUILT"; then
-        echo "stage-release: REFUSING -- strip -S could not remove debug entries from $BUILT." >&2
-        exit 2
-    fi
     if ! broca_dsym_matches_binary "$BUILT" "$BUILT_DSYM"; then
         echo "stage-release: REFUSING -- dwarfdump --uuid does not report matching UUIDs for" >&2
         echo "  the stripped binary $BUILT and its dSYM $BUILT_DSYM." >&2
