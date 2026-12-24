@@ -2207,6 +2207,75 @@ mod windows_acl_tests {
         assert_private(&root.join("session-store-moves"));
         assert_private(&root.join("engram-catalog.json"));
     }
+
+    fn junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+    }
+
+    /// Somebody moved the data folder and left a junction in its place. The start uses the folder
+    /// it leads to: it takes the lock, makes its folders and opens its databases there, and the
+    /// access list of that folder decides whether that is allowed.
+    #[test]
+    fn windows_a_data_folder_behind_a_junction_starts() {
+        use broca_module_serve::{state_root::follow_link, state_root_lock};
+        let fixture = BroadParent::new("junction-root");
+        let moved = fixture.path.join("other-drive");
+        broca_owner_only::create_dir(&moved).unwrap();
+        let link = fixture.path.join("broca");
+        junction(&link, &moved);
+        create_state_directories(&link).expect_err("a junction itself is no private folder");
+
+        let root = follow_link(link.clone());
+        assert_eq!(root, moved);
+        let lock = state_root_lock::acquire(&root).unwrap();
+        create_state_directories(&root).unwrap();
+        write_engram_catalog(&root).unwrap();
+        for name in [
+            "leases",
+            "session-store",
+            "media-uploads",
+            "engram-catalog.json",
+        ] {
+            assert_private(&moved.join(name));
+        }
+        let database = root.join("system-one.db");
+        drop(broca_store::system_one::SystemOneStore::open(&database).unwrap());
+        broca_owner_only::test_support::broaden(&moved);
+        let refused = broca_store::system_one::SystemOneStore::open(&database);
+        assert!(refused.is_err(), "the target's access list counts");
+        broca_owner_only::test_support::reset_acl(&moved);
+        drop(lock);
+
+        // The folder above can be the moved one, before broca ever made its own in it.
+        assert_eq!(
+            follow_link(link.join("cortexkit").join("broca")),
+            moved.join("cortexkit").join("broca")
+        );
+        // An ordinary folder keeps the name it was given.
+        assert_eq!(follow_link(moved.join("leases")), moved.join("leases"));
+
+        // A junction whose drive isn't there must not start with an empty folder.
+        let nowhere = fixture.path.join("nowhere");
+        std::fs::create_dir(&nowhere).unwrap();
+        let dangling = fixture.path.join("dangling");
+        junction(&dangling, &nowhere);
+        std::fs::remove_dir(&nowhere).unwrap();
+        assert_eq!(follow_link(dangling.clone()), dangling);
+        assert!(state_root_lock::acquire(&dangling).is_err());
+        assert!(!nowhere.exists());
+        for link in [link, dangling] {
+            std::fs::remove_dir(link).unwrap();
+        }
+    }
 }
 
 #[cfg(test)]

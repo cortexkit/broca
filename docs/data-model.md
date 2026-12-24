@@ -96,6 +96,13 @@ broca creates its folders and files owner-only (`0700` directories, `0600` files
 `run-index.db` and its `-wal`/`-shm` sidecars to `0600` when it opens them. A reader must run as
 the same user.
 
+On Windows an access list for the user's account and SYSTEM stands in for those modes. The state
+root must therefore be on a drive that keeps access lists: on another one, such as an exFAT drive,
+broca refuses to start and says that the data folder must be on a drive formatted with NTFS, and
+`ck doctor` says so, too. The state root can be moved to another NTFS drive with a junction or a
+symbolic link in its place, as with a symlink on macOS and Linux. Broca then works in the folder the
+link leads to, whose access list counts (`crates/broca-module-serve/src/state_root.rs`).
+
 ---
 
 ## 2. Sessions

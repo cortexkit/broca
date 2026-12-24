@@ -78,21 +78,15 @@ impl PublicationDirs {
         store: &Path,
         folders: &[&str],
     ) -> io::Result<()> {
-        let root = state_root.canonicalize()?;
         let relative = store
             .strip_prefix(state_root)
             .map_err(|_| io::Error::other("class store is outside the state root"))?;
-        let requested = root.join(relative);
-        let store = match requested.canonicalize() {
-            Ok(path) if path.starts_with(&root) => path,
-            Ok(_) => {
-                return Err(io::Error::other(
-                    "class store resolves outside the state root",
-                ))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => requested,
-            Err(error) => return Err(error),
+        let resolve = || {
+            broca_owner_only::by_real_path(&|path| path.canonicalize(), |name| {
+                resolve_store(name, state_root, relative)
+            })
         };
+        let (root, store) = resolve()?;
         let key = (root.clone(), store.clone());
         if let Some(proof) = self.stores.get(&key) {
             if proof.valid()? {
@@ -104,7 +98,7 @@ impl PublicationDirs {
         for path in &shared {
             move_fence::durable_dir(&root, path)?;
         }
-        let store = store.canonicalize()?;
+        let (root, store) = resolve()?;
         let key = (root.clone(), store.clone());
         let mut paths: Vec<PathBuf> = store
             .ancestors()
@@ -129,6 +123,28 @@ impl PublicationDirs {
         }
         Ok(())
     }
+}
+
+/// The state root and the class store at `relative` in it, each named by `name`. A store that
+/// doesn't exist yet keeps the name it will be created under.
+fn resolve_store(
+    name: broca_owner_only::NamePath<'_>,
+    state_root: &Path,
+    relative: &Path,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let root = name(state_root)?;
+    let requested = root.join(relative);
+    let store = match name(&requested) {
+        Ok(path) if path.starts_with(&root) => path,
+        Ok(_) => {
+            return Err(io::Error::other(
+                "class store resolves outside the state root",
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => requested,
+        Err(error) => return Err(error),
+    };
+    Ok((root, store))
 }
 
 #[cfg(all(test, unix))]
