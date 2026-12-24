@@ -569,7 +569,11 @@ async fn seed_sent(rig: &Rig, key: &BindIdentity, now: u64) -> PartRef {
         }
         records.extend(message);
     }
-    records.extend([store_end("r1", ENDED_MS), store_billed("r1")]);
+    let mut end = store_end("r1", ENDED_MS);
+    if let Record::RunEnd(end) = &mut end {
+        end.reason = RunFinishReason::Interrupted;
+    }
+    records.extend([end, store_billed("r1")]);
     session.append(&records, true).await.unwrap();
     let sealed = session.seal_at_entry(4, &Carry::default(), ENDED_MS).await;
     sealed.unwrap().expect("three messages are sealed");
@@ -645,12 +649,14 @@ impl Sent {
             SendOutcome::Finished {
                 delivered: Some(delivered),
                 run_id,
-                ..
+                reason,
             } => {
                 assert_eq!(delivered.r#as, "step");
                 let mid = delivered.r#ref.unwrap();
-                // A message that stayed is answered with the run it is in.
+                // A message that stayed is answered with the run it is in and how that ended.
                 assert_eq!(run_id.0 == "r1", mid != "m4", "{run_id:?}");
+                let stayed = reason == RunFinishReason::Interrupted;
+                assert_eq!(stayed, mid != "m4", "{reason:?}");
                 mid
             }
             SendOutcome::SendIdReuse { differing } => format!("other {differing}"),

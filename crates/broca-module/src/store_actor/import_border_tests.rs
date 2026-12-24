@@ -463,7 +463,7 @@ async fn the_rules(newest: &str, last: u64) {
     let (commands, served) = serve_finding(session, &parts, stores);
     let version_two = install(&commands, &cut(2, &border.mid), None).await;
     assert!(version_two.get("invalid_params").is_some());
-    for sent in [OWN_TAGS, border.tag_checkpoint, whole + 1] {
+    for sent in [0, OWN_TAGS, border.tag_checkpoint, whole + 1] {
         assert_eq!(
             install(&commands, &at_border, Some(sent)).await,
             json!({"tag_checkpoint_mismatch": {"expected": whole, "sent": sent}})
