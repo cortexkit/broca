@@ -32,8 +32,13 @@ testing proves your change, in minutes, not hours:
   `scripts/linux-preflight.sh` or `scripts/prepush.sh`.
 - A failure that looks unrelated: rerun that one test by name on your base commit, never a suite.
 - A filtered run longer than about 15 minutes means the filter is too broad. Narrow it.
-- Run clippy once, before your last commit, on the crates you changed
-  (`cargo clippy --locked --all-targets -p <crate> -- -D warnings`).
+- Run clippy twice, before your last commit, on the crates you changed: once plain
+  (`cargo clippy --locked --all-targets -p <crate> -- -D warnings`) and once with the features
+  your tests need (`--features broca-module/test-clock,broca-module-serve/test-clock`). The plain
+  run is the one that finds a test helper that only clock tests use: it needs
+  `#[cfg(feature = "test-clock")]`, as those tests have.
+- Put a limit on every run whose code you broke on purpose (`timeout 300`): a break can make a
+  request try again for ever.
 - Keep the normal build directory. Never set a separate `CARGO_TARGET_DIR` for a run.
 - Update any pin, golden, manifest count or lockfile check your change covers.
 
