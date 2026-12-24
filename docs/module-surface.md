@@ -2151,7 +2151,9 @@ keep their existing behavior and omit this diagnostic.
   seconds, doubling to 60, for up to 10 minutes of time in which this computer has a network (see
   "Waiting without a network"; a queued send has no provider host yet, so only
   `models.cortexkit.io` and the answers of providers count). A computer's sleep doesn't count
-  either. After that the send ends with the refusal. Everything else is as in the wait for a saved
+  either. After that the send ends with the refusal. A vault that is reloading (the daemon refused
+  twice to forward the request to it) has 5 minutes from its first refusal instead, all of them
+  counted, with the last try at their end. Everything else is as in the wait for a saved
   reset above: the send stays `pending`, without `send_awaits`, one send of a session waits at a
   time, an interrupting send goes ahead at once, `session.retract` takes it back, nothing is
   recorded, and after a restart it asks anew. Every other refusal still ends the send at once: a
