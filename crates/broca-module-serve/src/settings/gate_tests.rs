@@ -345,7 +345,34 @@ async fn a_refused_declaration_is_made_again() {
         probe["detail"],
         "waiting for the daemon's settings: the daemon refused (config_gated)"
     );
-    let get = daemon.accept_declaration().await;
+    let (declare, _) = daemon.request("config.declare").await;
+    // A change that arrives before the daemon has answered this declaration sends no second one:
+    // the next frame is the answer to the probe that follows the change.
+    daemon
+        .send(
+            FrameType::Push,
+            0,
+            json!({"op": "config.changed", "generation": 1, "fields": []}),
+        )
+        .await;
+    daemon
+        .send(FrameType::Request, 8, json!({"op": "health.check"}))
+        .await;
+    let next = daemon.next().await;
+    assert_eq!(
+        (next.header.ty, next.header.corr),
+        (FrameType::Response, 8),
+        "{}",
+        String::from_utf8_lossy(&next.body)
+    );
+    daemon
+        .send(
+            FrameType::Response,
+            declare,
+            json!({"op": "config.declare"}),
+        )
+        .await;
+    let get = daemon.request("config.get").await.0;
     daemon
         .send(
             FrameType::Response,
