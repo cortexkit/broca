@@ -2187,6 +2187,35 @@ keep their existing behavior and omit this diagnostic.
   have caused itself, and a `transient` one that can't pass for this send: the session's scope has
   ended, or the plan change waiting to apply is damaged in the store. A send started directly is
   refused at once, as before.
+- **A queued send that waits for the credential vault, recorded and told:** this is built, but off
+  in this build, which behaves as the previous item says. Two switches turn it on
+  (`broca_protocol::vault_wait`): `VAULT_WAIT_RECORDED`, one release after the first build that
+  reads the record, and `VAULT_WAIT_SAID`, once the apps that read these answers are tested against
+  the recorded ones in `crates/broca-module-serve/tests/samples/broca-vault-wait-v1`. Then a send whose run a reloading vault refuses waits like this:
+  - The time of the first refusal is stored with the send (`SendWaiting`, see
+    [Session storage](session-store.md)) before anybody hears of the wait. Its end is five minutes
+    after that, always: a later refusal, a restart of broca or another wait in between doesn't move
+    it. If the time can't be stored, the send ends with the refusal.
+  - While it waits, `send_awaits` is `{party: "runner", reason: "credential_vault_unavailable",
+    since_ms, deadline_ms}` in the answer to `session.send`, also when the same send is repeated,
+    and in `session.send_status`. `session.head` lists no queued sends and doesn't change. A module
+    that sent it gets a send state notice when the wait begins and when it ends without a start.
+  - The run is asked for again after 2 seconds, doubling to 60, and for the last time ten seconds
+    before the end.
+  - When something else refuses the run, the wait for the vault is over: `send_awaits` goes, and the
+    send ends or waits by that refusal's own rule. If the vault refuses it again later, the same two
+    times are announced again, and past the end the send ends at once.
+  - At the end the send answers `not_delivered` with the reason `credential_vault_unavailable`, so
+    its sender can send the same words again. Its run ends `error` without a model step, with
+    `class` and `provider_code` `credential_vault_unavailable` and `cause: "module_reloading"`. The
+    send and its run end in one record. That happens on time, also while an interrupting send's run
+    is going or the vault hasn't answered the last try. The event stream announces such a run only
+    when no other run of the session is open.
+  - No run starts after the end. A run asked for in time is refused if its start would be written
+    later, and one whose start was written in time goes on, however long the disk takes to confirm
+    it. After a restart past the end, the send ends without a try.
+  - `session.retract`, an expiry of the send's own, a newer send with its dedupe key, an interrupting
+    send and a move to another harness come first, as for any queued send.
 - **The run's own account after a quota wall:** routing may offer an account that already
   refused the step, once it has seen the account open again. The step takes such an account
   once more. An account that refused the step twice, or that lost its sign-in during the step,

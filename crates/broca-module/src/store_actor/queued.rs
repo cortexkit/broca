@@ -325,7 +325,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             Ok(None) => {}
         }
-        Some(retry_of_queued(
+        Some(self.naming_vault_wait(retry_of_queued(
             &existing,
             start.request.clone(),
             start.message_marks.as_ref(),
@@ -334,7 +334,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             delivery,
             &self.parts,
             submission_id,
-        ))
+        )))
     }
 
     /// Writes the queued record of `start`, whose input its transforms left as `prepared` and

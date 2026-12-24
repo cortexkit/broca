@@ -1753,6 +1753,9 @@ impl ServeError {
                 SendEndReason::CatalogWithdrawn => {
                     Some(cortexkit_role_llm_runner::send::REASON_CATALOG_WITHDRAWN)
                 }
+                SendEndReason::CredentialVaultUnavailable => {
+                    Some(cortexkit_role_llm_runner::send::REASON_CREDENTIAL_VAULT_UNAVAILABLE)
+                }
             },
         }
     }
