@@ -92,7 +92,8 @@ impl Event {
             | Self::IdleDeadline
             | Self::Collect
             | Self::AccountLimit(_)
-            | Self::SpendLimit => None,
+            | Self::SpendLimit
+            | Self::SavedReset => None,
         }
     }
 }

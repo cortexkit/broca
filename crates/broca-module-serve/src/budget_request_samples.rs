@@ -1529,12 +1529,15 @@ impl AdmissionBudget {
         let (connection, exchanges, owner) =
             budget_socket_scripted(root, runs, state, refuse_steps.clone(), rosters.clone()).await;
         let listing = Arc::new(broca_module_serve::account_routing::ListingCache::default());
-        let client = Arc::new(Client::new(
-            connection,
-            BindIdentity::new(root, "broca", "budget"),
-            Arc::new(DaemonScopes(scopes)),
-            listing.clone(),
-        ));
+        let client = Arc::new(
+            Client::new(
+                connection,
+                BindIdentity::new(root, "broca", "budget"),
+                Arc::new(DaemonScopes(scopes)),
+                listing.clone(),
+            )
+            .patient(),
+        );
         Self {
             client,
             listing,

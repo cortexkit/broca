@@ -1,6 +1,7 @@
 use broca_protocol::request::SubmissionRequest;
-use broca_protocol::{Delivery, DeliveryOrder};
+use broca_protocol::{Delivery, DeliveryOrder, PauseReason};
 use broca_records::record::PlanManifest;
+use broca_session_loop::freeze::{keeps_run, person_pause};
 use broca_session_loop::writer::Writer as _;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::operations::{Resolution, Run};
@@ -11,6 +12,10 @@ use super::StoreActor;
 use crate::actor::{SendKey, SendOutcome, StringSender};
 use crate::executor::StoreRunMode;
 
+/// The longest wait for an account's limit that a move sits out. The runner contract sets it
+/// (llm-runner `harness_move.paused`).
+const LONGEST_WAIT_MS: u64 = 15 * 60 * 1000;
+
 #[cfg(test)]
 thread_local! {
     pub(super) static SEND_ID_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -20,6 +25,25 @@ thread_local! {
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(super) fn harness_frozen(&self) -> bool {
         self.session.operations().harness_freeze.is_some()
+    }
+
+    /// Whether the session is frozen and its unfinished run needs a person, so that nothing but a
+    /// cancel moves it before the freeze is lifted.
+    pub(super) fn freeze_keeps_run(&self) -> bool {
+        keeps_run(self.session.operations())
+    }
+
+    /// The pause the coordinator is told about, so that it can give the move up: `run` can't go on
+    /// without a person, or waits for an account's limit that is far away. A run that waits for
+    /// anything else goes on by itself, and the coordinator only has to ask again.
+    pub(super) fn pause_to_report(&self, run: &Run) -> Option<PauseReason> {
+        person_pause(run).or_else(|| {
+            let limit = run.account_limit_pause.as_ref();
+            let resumes_at = limit?.get("resume_not_before_ms")?.as_u64()?;
+            let far = resumes_at.saturating_sub((self.now_ms)()) > LONGEST_WAIT_MS;
+            run.paused
+                .filter(|reason| *reason == PauseReason::AccountLimit && far)
+        })
     }
 
     /// On a frozen session, check the send's authority, but not its receipt or the timing of
@@ -85,8 +109,9 @@ pub(super) fn recovery_stops_now(run: &Run) -> bool {
             && (run.paused.is_some() || super::held::has_saved_held_result(run)))
 }
 
-/// Frozen recovery may finish a durable cancel or natural end, or seal a running crash orphan.
-/// A raw pause takes precedence over resolution: a recorded resume without a step still parks.
+/// Recovery of a run that the freeze keeps may finish a durable cancel or natural end, or seal a
+/// running crash orphan. A raw pause takes precedence over resolution: a recorded resume without a
+/// step still parks.
 pub(super) fn recovery_mode(run: &Run) -> Option<StoreRunMode> {
     if recovery_stops_now(run) {
         return Some(StoreRunMode::Resume);

@@ -399,6 +399,61 @@ mod account_limit_pause_config_tests {
     }
 }
 
+/// Whether this module offers to move chats between harnesses: `harness_switch` in `broca.jsonc`,
+/// off when absent. It is read once at boot, because `role.describe` must say the same for as
+/// long as the module runs. The key goes away when every module offers it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HarnessSwitchConfig {
+    pub offered: bool,
+}
+
+impl HarnessSwitchConfig {
+    pub fn from_settings(settings: &crate::settings::Settings) -> Result<Self, String> {
+        match settings.get("harness_switch") {
+            None => Ok(Self::default()),
+            Some(serde_json::Value::Bool(offered)) => Ok(Self { offered: *offered }),
+            Some(_) => Err("harness_switch must be true or false".into()),
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        Self::from_settings(&crate::settings::Settings::parse(text)?)
+    }
+
+    /// What to offer when this module reads other modules' parts in `folders`.
+    pub fn switch(
+        self,
+        folders: &[broca_module::chat_parts::PartFolder],
+    ) -> Option<broca_module::sealed_history::offer::HarnessSwitch> {
+        use broca_module::sealed_history::offer::HarnessSwitch;
+        self.offered.then(|| HarnessSwitch::reading(folders))
+    }
+}
+
+#[cfg(test)]
+mod harness_switch_config_tests {
+    use super::HarnessSwitchConfig;
+
+    /// Chats are offered to move only where somebody wrote `true`. Anything that isn't a boolean
+    /// refuses the configuration instead of being read as a default.
+    #[test]
+    fn moving_chats_is_off_unless_the_setting_turns_it_on() {
+        for (text, offered) in [
+            ("{}", false),
+            (r#"{"harness_switch": false}"#, false),
+            (r#"{"harness_switch": true}"#, true),
+        ] {
+            let config = HarnessSwitchConfig::parse(text).unwrap();
+            assert_eq!(config.offered, offered, "{text}");
+            assert_eq!(config.switch(&[]).is_some(), offered, "{text}");
+        }
+        for value in ["null", "1", r#""on""#, "{}", "[]"] {
+            let refused = HarnessSwitchConfig::parse(&format!(r#"{{"harness_switch": {value}}}"#));
+            assert!(refused.unwrap_err().contains("harness_switch"), "{value}");
+        }
+    }
+}
+
 /// Where a head's file-source import may read from: `import.roots` in `broca.jsonc`, each an
 /// absolute folder. Absent, broca's own import folder under its state root is the only root,
 /// the folder Thalamus's `session.export` writes to. A source is read only under a root,

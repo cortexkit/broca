@@ -289,6 +289,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let workers_ai_base_url = provider_overrides
         .base_url(broca_module_serve::system_one::workers_ai::PROVIDER_ID)
         .map(str::to_owned);
+    let part_folders = broca_module_serve::part_folders::part_folders();
+    let harness_switch = broca_module_serve::config::HarnessSwitchConfig::from_settings(&settings)
+        .map_err(ServeIoError)?
+        .switch(&part_folders);
     let stop_signal = shutdown_signal()?;
     // Refuse unsupported markers before the stall log or any durable store is opened.
     state_format::prepare(&state_root).map_err(ServeIoError)?;
@@ -814,7 +818,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             }),
         run_events: Some(store_run_events.clone()),
         send_states: Some(store_run_events.clone()),
-        part_folders: broca_module_serve::part_folders::part_folders(),
+        part_folders,
     };
     if let Err(error) = store_slot.open_without_key(&store_setup).await {
         // Plain sessions stay unserved until the key loads, which opens the runtime again.
@@ -850,6 +854,9 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     }
     let registry = LineageRegistry::new_with_run_index(Arc::new(opener_builder), store_reader);
     registry.set_session_address_inventory(run_index.as_ref().unwrap().clone());
+    if let Some(switch) = harness_switch {
+        registry.offer_harness_switch(switch);
+    }
     let registry = Arc::new(registry);
     // `session.restore_from_backup` repairs sessions kept in the session store after their files
     // came back from a backup, holding each one it writes as a move does.
@@ -898,7 +905,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let system_one = {
         let store = Arc::new(
             broca_store::SystemOneStore::open(state_root.join("system-one.db"))
-                .map_err(|e| ServeIoError(format!("open System One batch store: {e}")))?,
+                .map_err(|e| ServeIoError(format!("open System One batch store: {e}")))?
+                .with_feature_floor(state_root.join(broca_records::FEATURE_FLOOR_FILENAME)),
         );
         startup.finished("classifier_store_open");
         let config = broca_module_serve::system_one::Config::default();
@@ -1010,7 +1018,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     ));
     let grants_store = Arc::new(
         broca_store::grants::GrantsStore::open(state_root.join("grants.db"))
-            .map_err(|error| ServeIoError(format!("open grants store: {error}")))?,
+            .map_err(|error| ServeIoError(format!("open grants store: {error}")))?
+            .with_feature_floor(state_root.join(broca_records::FEATURE_FLOOR_FILENAME)),
     );
     startup.finished("llm_tools_store_open");
     let revoke_drain = Arc::new(broca_module_serve::grant_revokes::InitialDrain::default());
@@ -1117,6 +1126,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         stop: bus_stop,
     }
     .spawn();
+    // The packages of chats that come here from other runners.
+    registry.read_packages_through(Arc::new(broca_module_serve::package_routes::PackageRoutes(
+        plan_conn.clone(),
+    )));
     // Fetch-plan admission uses a consumer connection of its own, keeping its short-lived fetch
     // routes apart from the long-lived routes the model's tool calls are dispatched on.
     registry.set_plan_admitter(Arc::new(
@@ -1291,6 +1304,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             // The ambiguity ran in the reassuring direction, which is why it had to go: a
             // decorative handler and a working one were indistinguishable from outside forever.
             log_signal_shutdown(sealed, in_flight_at_signal, &report);
+            catalog_trust.close_after(&registry).await;
             // Stop the sweep supervisor so it cannot start another deletion. Interrupted
             // blocking deletions are recoverable from their durable tombstones on next boot;
             // joining this supervisor is not a blocking-pool drain.
@@ -1316,6 +1330,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             // Wait for final actor log syncs and lease release before dropping the runtime.
             let sealed = registry.stop_and_seal().await;
             let report = registry.shutdown_report().expect("stop records its outcome");
+            catalog_trust.close_after(&registry).await;
             // Stop the sweep supervisor; incomplete deletions recover from durable tombstones.
             if let Some(sweep) = retention_sweep {
                 let _ = sweep.await;

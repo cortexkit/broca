@@ -8,12 +8,20 @@ use broca_wire::tag_map::TagMapParams;
 use super::tag_map_tests::closed;
 use super::*;
 use crate::serve::{ServeError, ServeHandler, SessionReadRequest};
+use crate::store_read::reply_model::tests::Served;
 
+mod calls;
 mod chat;
 mod cuts;
+mod head;
+mod joined_sends;
+mod left_out;
+mod moved_in;
 mod named;
 mod opened;
 mod recorded;
+mod references;
+mod reply_model;
 #[allow(dead_code, unused_imports)]
 #[path = "../../../../broca-session-store/examples/sealed-archive/sample/mod.rs"]
 mod sample;
@@ -23,7 +31,10 @@ mod unreadable;
 use chat::{chat, read_one, Chat};
 
 /// Runs `test` on a stack that holds the futures of a whole chat's runs in a test build.
-fn on_a_large_stack<F: Future<Output = ()>>(name: &str, test: impl FnOnce() -> F + Send + 'static) {
+pub(in crate::store_actor) fn on_a_large_stack<F: Future<Output = ()>>(
+    name: &str,
+    test: impl FnOnce() -> F + Send + 'static,
+) {
     let thread = std::thread::Builder::new()
         .stack_size(32 << 20)
         .name(name.into());
@@ -150,10 +161,10 @@ fn same(what: &str, one: &BTreeMap<u64, Value>, other: &BTreeMap<u64, Value>) {
 /// What the archive's rules change in a message that moved there: it has another id, a call names
 /// the runner that made it, a note that rode on a result keeps only its sender and text, an entry
 /// doesn't say when its message was finished, and one that only answers calls is a person's. What a
-/// reply cites isn't in the row at all, the model that made it only beside a signature, and how a
-/// call ended and how long its output is only in the result itself. The digests of entries are
-/// those of what is left.
-fn as_moved(alone: &mut Alone) {
+/// reply cites isn't in the row at all, and how a call ended and how long its output is only in the
+/// result itself. Which model wrote a reply is there if reads said it (`says_model`) when the chat
+/// moved. The digests of entries are those of what is left.
+fn as_moved(alone: &mut Alone, says_model: bool) {
     fn name(value: &mut Value) {
         match value {
             Value::Object(members) => {
@@ -182,7 +193,10 @@ fn as_moved(alone: &mut Alone) {
         .chain(alone.map.values_mut().flatten())
         .for_each(name);
     for row in alone.display.values_mut() {
-        without(row, &["output_refs", "model"]);
+        without(row, &["output_refs"]);
+        if !says_model {
+            without(row, &["model"]);
+        }
         for part in row["row"]["parts"].as_array_mut().unwrap() {
             if part.get("call_key").is_some() {
                 part["call_carrier"] = json!("broca");
@@ -193,8 +207,10 @@ fn as_moved(alone: &mut Alone) {
     for row in rows.into_iter().flat_map(|kept| kept.values_mut()) {
         without(row, &["outcome", "output_bytes"]);
     }
-    for row in alone.read.values_mut().chain(alone.raw.values_mut()) {
-        row["message"].as_object_mut().unwrap().remove("origin");
+    if !says_model {
+        for row in alone.read.values_mut().chain(alone.raw.values_mut()) {
+            row["message"].as_object_mut().unwrap().remove("origin");
+        }
     }
     for entry in alone.entries.values_mut() {
         entry.as_object_mut().unwrap().remove("completed_at");
@@ -237,29 +253,51 @@ fn without(value: &mut Value, names: &[&str]) {
 /// the message never left.
 #[test]
 fn a_message_reads_as_in_a_chat_that_never_moved() {
-    on_a_large_stack("a_message_reads_as_in_a_chat_that_never_moved", || async {
-        let chat = chat(vec![]).await;
-        for part in [0, 1] {
-            let (mut before, mut now) = (Alone::default(), Alone::default());
-            for ordinal in chat.held(part) {
-                before.ask(&chat.side, &chat.old, ordinal).await;
-                now.ask(&chat.side, &chat.side.key, ordinal).await;
+    for says_model in [false, true] {
+        reads_as_never_moved(says_model);
+    }
+}
+
+/// `says_model` says whether reads say which model wrote a reply, while the chat moves and after.
+fn reads_as_never_moved(says_model: bool) {
+    on_a_large_stack(
+        "a_message_reads_as_in_a_chat_that_never_moved",
+        move || async move {
+            let _served = Served::set(says_model);
+            let chat = chat(vec![]).await;
+            for part in [0, 1] {
+                let (mut before, mut now) = (Alone::default(), Alone::default());
+                for ordinal in chat.held(part) {
+                    before.ask(&chat.side, &chat.old, ordinal).await;
+                    now.ask(&chat.side, &chat.side.key, ordinal).await;
+                }
+                if part == 1 {
+                    as_moved(&mut before, says_model);
+                    let entries = now.entries.values_mut();
+                    entries.for_each(|entry| without(entry, &["digest"]));
+                }
+                without_namespaces(&mut before);
+                without_namespaces(&mut now);
+                assert_eq!(before.read.len(), chat.held(part).count());
+                let wrote = json!({"provider": "stub", "model": "m"});
+                for (ordinal, row) in &now.read {
+                    let is_reply = row["role"] == "assistant";
+                    let expected = (says_model && is_reply).then_some(&wrote);
+                    assert_eq!(row.get("reply_model"), expected, "message {ordinal}");
+                    assert!(now.raw[ordinal].get("reply_model").is_none());
+                    // The rows in part 0 are this module's own, and those always name the model.
+                    let shown = (is_reply && (says_model || part == 0)).then(|| json!("stub/m"));
+                    let row = &now.display[ordinal]["row"];
+                    assert_eq!(row.get("model").cloned(), shown, "message {ordinal}");
+                }
+                same("session.read", &before.read, &now.read);
+                same("session.history", &before.raw, &now.raw);
+                same("session.history display", &before.display, &now.display);
+                same("session.entries", &before.entries, &now.entries);
+                assert_eq!(before.map, now.map);
             }
-            if part == 1 {
-                as_moved(&mut before);
-                let entries = now.entries.values_mut();
-                entries.for_each(|entry| without(entry, &["digest"]));
-            }
-            without_namespaces(&mut before);
-            without_namespaces(&mut now);
-            assert_eq!(before.read.len(), chat.held(part).count());
-            same("session.read", &before.read, &now.read);
-            same("session.history", &before.raw, &now.raw);
-            same("session.history display", &before.display, &now.display);
-            same("session.entries", &before.entries, &now.entries);
-            assert_eq!(before.map, now.map);
-        }
-    });
+        },
+    );
 }
 
 /// Pages of every size, in both directions, hold each message of the chat once and as it is read
@@ -430,7 +468,7 @@ fn a_session_without_messages_shows_the_last_part() {
         for parts in [1, 3] {
             let parts = chat.parts[..parts].to_vec();
             let last = parts.last().unwrap().part.through.ordinal;
-            let key = chat::continuing(&chat.side, &parts, &format!("empty-{last}")).await;
+            let key = chat::started(&mut chat, &parts, &format!("empty-{last}")).await;
             let mut request = SessionReadRequest::new(key.clone(), None, Some(3));
             request.include_sealed = true;
             let page = chat.side.registry.read(request).await.unwrap();
@@ -450,6 +488,44 @@ fn a_session_without_messages_shows_the_last_part() {
             let read: Vec<u64> = by_number(&page, "messages").iter().map(|at| at.0).collect();
             assert_eq!(read, [last - 1, last]);
             assert!(page.get("newer").is_none());
+
+            // A compaction provider reads the same messages, and the head names the last of them.
+            let mut newest = None;
+            for limit in [1, 4, 100] {
+                let (mut read, mut after) = (BTreeMap::new(), Some(0));
+                while let Some(from) = after {
+                    let select = json!({"by": "after", "after_ordinal": from, "limit": limit});
+                    let page = entries(&chat.side, &key, select).await.unwrap();
+                    read.extend(by_number(&page, "entries"));
+                    after = page["next_after"].as_u64();
+                    newest = Some(page["head"]["newest"].clone());
+                }
+                let mut all = BTreeMap::new();
+                let mut after = Some(0);
+                while let Some(from) = after.filter(|from| *from < last) {
+                    let select = json!({"by": "after", "after_ordinal": from});
+                    let page = entries(&chat.side, &chat.side.key, select).await.unwrap();
+                    all.extend(by_number(&page, "entries"));
+                    after = page["next_after"].as_u64();
+                }
+                all.retain(|ordinal, _| *ordinal <= last);
+                same("session.entries", &all, &read);
+            }
+            let newest = newest.unwrap();
+            assert_eq!(newest["ordinal"], last);
+            assert_eq!(newest["mid"], parts.last().unwrap().part.through.mid);
+            for (select, found) in [
+                (json!({"by": "after", "after_ordinal": last}), json!([])),
+                (
+                    json!({"by": "mids", "mids": ["nobody has this"]}),
+                    json!([]),
+                ),
+            ] {
+                let page = entries(&chat.side, &key, select).await.unwrap();
+                assert_eq!(page["entries"], found);
+                assert_eq!(page["head"]["newest"], newest);
+                assert!(page.get("next_after").is_none(), "{page}");
+            }
         }
         chat.side.key = chat.old.clone();
     });

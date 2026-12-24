@@ -17,7 +17,7 @@ use crate::directory::{DirectoryError, PageMemo};
 use crate::head::{self, Head, HeadError, Residence};
 use crate::idindex::{self, IdKind, IndexError, IndexPages, IndexRoot};
 use crate::keys::{DataKey, UnwrapError};
-use crate::record::{ImportedIdMap, Record};
+use crate::record::{EntryFacts, ImportedIdMap, Record};
 use crate::segment::SegmentError;
 use crate::session::import::{id_map_name, is_broca_id_form};
 use crate::session::media::{object_name, read_object, record_objects};
@@ -261,22 +261,41 @@ impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
         direction: PageDirection,
         limit: usize,
     ) -> Result<Vec<StoredEntry>, SessionError> {
-        let (first, through) = (self.part.first, self.part.through.ordinal);
         let (from, limit) = match direction {
-            PageDirection::Forward => (from.max(first), limit),
-            PageDirection::Backward if from < first => return Ok(Vec::new()),
-            PageDirection::Backward => {
-                let last = from.min(through);
-                let held = last - first + 1;
-                let read = u64::try_from(limit).unwrap_or(u64::MAX).min(held);
-                (last + 1 - read, limit.min(read as usize))
-            }
+            PageDirection::Forward => (from.max(self.part.first), limit),
+            PageDirection::Backward => match self.back_from(from, limit) {
+                Some((first, last)) => (first, (last - first + 1) as usize),
+                None => return Ok(Vec::new()),
+            },
         };
         let range = self.range();
         let mut memo = self.take_pages();
         let (read, _) = range.scan(from, limit, &mut memo).await?;
         self.keep_pages(memo);
         self.whole_turns(&range, read).await
+    }
+
+    /// The first and the last of the part's messages, at most `limit`, that end with message
+    /// `from`. `None` when there is none.
+    fn back_from(&self, from: u64, limit: usize) -> Option<(u64, u64)> {
+        let last = from.min(self.part.through.ordinal);
+        let held = (last + 1).checked_sub(self.part.first)?;
+        let read = u64::try_from(limit).unwrap_or(u64::MAX).min(held);
+        (read > 0).then_some((last + 1 - read, last))
+    }
+
+    pub(super) async fn facts_back(
+        &self,
+        from: u64,
+        limit: usize,
+    ) -> Result<Vec<Arc<EntryFacts>>, SessionError> {
+        let Some((first, last)) = self.back_from(from, limit) else {
+            return Ok(Vec::new());
+        };
+        let mut memo = self.take_pages();
+        let facts = self.range().facts(first, last, &mut memo).await?;
+        self.keep_pages(memo);
+        Ok(facts)
     }
 
     /// `read` with each call joined to its results, as a session serves them, except that the
@@ -350,9 +369,16 @@ impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
         &self,
         mid: &str,
     ) -> Result<Option<StoredEntry>, SessionError> {
-        // Where the id says its message is, as `Session::find_message` reads it.
-        let candidate = if !is_broca_id_form(mid) {
+        // Where the import's map or the id itself says its message is, as `Session::find_message`
+        // reads it.
+        let form = is_broca_id_form(mid);
+        let imported = if !form || self.place.head.takes_imported_displays() {
             self.imported_ordinal(mid).await?
+        } else {
+            None
+        };
+        let candidate = if imported.is_some() || !form {
+            imported
         } else if let Some(seq) = minted_seq(mid) {
             let mut lookup = FactsLookup::with_pages(self.take_pages());
             let ordinal = self.range().facts_ordinal(seq, mid, &mut lookup).await?;

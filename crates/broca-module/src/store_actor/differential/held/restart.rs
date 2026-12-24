@@ -119,16 +119,6 @@ async fn seed_queued_delivery(side: &Side, delivery: Option<broca_protocol::Deli
     }
 }
 
-async fn resume_command(side: &Side) {
-    let actor = side.registry.actor_for(&side.key).await.unwrap();
-    let (reply, answer) = tokio::sync::oneshot::channel();
-    assert!(actor
-        .send(crate::actor::LineageCmd::ResumeRestart { reply })
-        .await
-        .is_ok());
-    answer.await.unwrap().unwrap();
-}
-
 async fn ended_without_reading(side: &Side, run: &str) {
     broca_test_support::wait_until("background restart continuation ends", || async {
         // The terminal can be durable just before the actor consumes the task's completion.
@@ -331,63 +321,44 @@ async fn an_old_restart_pause_ends_interrupted_and_the_next_send_starts() {
     assert!(original.registry.stop_and_seal().await);
 }
 
+/// A restart pause that is too old to continue ends under a freeze as it does without one, and the
+/// send accepted behind it runs.
 #[tokio::test]
-async fn harness_freeze_parks_an_old_restart_pause_until_thaw_then_expires_it() {
-    use super::harness_freeze::{freeze, seed, thaw};
+async fn harness_freeze_expires_an_old_restart_pause_and_runs_the_next_send() {
+    use super::harness_freeze::{freeze, seed};
 
     let original = paused_for(true, 2 * 60 * 60 * 1000).await;
     let frozen = original.restarted().await;
     seed_queued_send(&frozen).await;
     seed(&frozen, &[freeze()]).await;
-    let before = story(&frozen).await;
     let before_steps = steer_accounting(&frozen).await.0;
     frozen.registry.enable_restart_resumes();
     let sweep = frozen.registry.recover_store_crash_orphans().await.unwrap();
     assert!(sweep.failed.is_empty(), "{sweep:?}");
-    resume_command(&frozen).await;
-    assert_eq!(frozen.status().await["state"], "paused");
+    ended_without_reading(&frozen, "r2").await;
     assert_eq!(
-        story(&frozen).await,
-        before,
-        "no new resume, run end, or queue drain"
-    );
-    assert_eq!(frozen.pending().await, ["sub-r2"]);
-    assert!(frozen.executor.provider.inner.calls().is_empty());
-    assert!(frozen.registry.stop_and_seal().await);
-
-    let thawed = frozen.restarted().await;
-    seed(&thawed, &[thaw()]).await;
-    thawed.registry.enable_restart_resumes();
-    resume_command(&thawed).await;
-    ended_without_reading(&thawed, "r2").await;
-    assert_eq!(
-        thawed.status().await["error"]["provider_code"],
+        frozen.status().await["error"]["provider_code"],
         "restart_resume_expired"
     );
     assert_eq!(
-        thawed.executor.provider.inner.calls().len(),
+        frozen.executor.provider.inner.calls().len(),
         1,
-        "only the drained send runs"
+        "only the send behind it runs"
     );
-    let after = story(&thawed).await;
     assert_eq!(
-        steer_accounting(&thawed).await.0,
+        steer_accounting(&frozen).await.0,
         before_steps,
         "expiry does not start a step for the paused run"
     );
-    assert_eq!(
-        after
-            .iter()
-            .filter(|item| item.as_str() == "end Interrupted Some(\"restart_resume_expired\")")
-            .count(),
-        1
-    );
-    assert!(thawed.registry.stop_and_seal().await);
+    assert!(frozen.pending().await.is_empty());
+    assert!(frozen.registry.stop_and_seal().await);
     assert!(original.registry.stop_and_seal().await);
 }
 
+/// Until the module's dependencies are back, a run stopped by a restart waits, frozen or not. A
+/// cancel ends it at once, and the send accepted behind it runs.
 #[tokio::test]
-async fn harness_freeze_interrupt_cannot_end_restart_pause_but_explicit_cancel_can() {
+async fn harness_freeze_lets_a_cancel_end_a_restart_pause() {
     use super::harness_freeze::{freeze, seed, thaw};
     use broca_session_store::record::Record;
 
@@ -405,7 +376,7 @@ async fn harness_freeze_interrupt_cannot_end_restart_pause_but_explicit_cancel_c
     for frozen in [true, false] {
         let side = original.restarted().await;
         let mut records = vec![pending_steer.clone()];
-        seed_queued_delivery(&side, frozen.then_some(broca_protocol::Delivery::Interrupt)).await;
+        seed_queued_send(&side).await;
         if frozen {
             records.push(freeze());
         }

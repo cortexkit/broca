@@ -1,6 +1,7 @@
 use super::{
-    open, seal, stored_cipher, Head, HeadError, MoveResidence, OpenLog, Residence, SessionTriple,
-    WrappedKey, HEAD_CONTEXT, HEAD_FORMAT, PLAIN_PAD, SEALED_IMPORT_FEATURE,
+    open, seal, stored_cipher, Head, HeadError, MoveResidence, OpenLog, Residence, SessionStart,
+    SessionTriple, WrappedKey, HEAD_CONTEXT, HEAD_FORMAT, PLAIN_PAD, SEALED_IMPORT_FEATURE,
+    SEALED_IMPORT_FEATURE_V2,
 };
 use crate::codec::{ByteBuf, DecodeErrorKind, Message as _};
 use crate::keys::{random_id, wrap, Cipher, DataKey, DeploymentKey};
@@ -10,6 +11,7 @@ cipher_tests!(
     a_flipped_byte_anywhere_refuses_the_head,
     sealed_import_head_refuses_start_without_the_feature,
     sealed_import_head_refuses_the_feature_without_start,
+    a_head_takes_the_second_version_of_the_feature_only_beside_the_first,
 );
 
 /// A head in mode `cipher` and the key it is sealed with: an encrypted head wraps a new data key
@@ -93,6 +95,28 @@ fn sealed_import_head_refuses_the_feature_without_start(cipher: Cipher) {
         Err(HeadError::Decode(error))
             if error.kind == DecodeErrorKind::BadValue("the feature sealed-import/v1 without start")
     ));
+}
+
+/// Such a head wasn't written by a session store either, with or without a start.
+fn a_head_takes_the_second_version_of_the_feature_only_beside_the_first(cipher: Cipher) {
+    let deployment = DeploymentKey::new(1, &[9; 32]);
+    let start = SessionStart {
+        first_ordinal: 901,
+        tag_before: 40,
+    };
+    for start in [None, Some(start)] {
+        let (mut head, key) = head(&deployment, cipher);
+        head.start = start;
+        head.features.push(SEALED_IMPORT_FEATURE_V2.into());
+        let reason = "the feature sealed-import/v2 without sealed-import/v1";
+        assert!(matches!(
+            open(&seal(&head, &key), &deployment),
+            Err(HeadError::Decode(error)) if error.kind == DecodeErrorKind::BadValue(reason)
+        ));
+        head.features.push(SEALED_IMPORT_FEATURE.into());
+        let opened = open(&seal(&head, &key), &deployment);
+        assert_eq!(opened.is_ok(), start.is_some());
+    }
 }
 
 #[test]

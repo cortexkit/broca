@@ -288,6 +288,7 @@ async fn closed_authorization_matches_legacy_and_import_ownership() {
                 imported_messages: 1,
                 dropped_system_messages: 0,
                 sealed_move: None,
+                move_id: None,
             },
         )
         .await

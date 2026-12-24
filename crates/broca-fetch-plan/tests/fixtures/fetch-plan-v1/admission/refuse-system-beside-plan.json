@@ -141,7 +141,7 @@
     },
     "writes": "nothing"
   },
-  "settled": "BROCA, room #881",
+  "settled": "the runner contract",
   "runner_declaration": {
     "hooks": false,
     "compaction": false

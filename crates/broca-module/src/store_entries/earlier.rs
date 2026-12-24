@@ -223,7 +223,7 @@ async fn after(
 }
 
 /// Up to `count` entries of `rows` from message `from`, as `session.entries` serves them in full.
-pub(super) async fn entries_of(
+pub(crate) async fn entries_of(
     rows: &PartRows,
     from: u64,
     count: usize,

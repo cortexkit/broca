@@ -14,12 +14,7 @@ use super::super::release;
 const ANSWER: &str = "saved answer for the held call";
 
 async fn parked() -> Side {
-    let source = Side::new(
-        true,
-        Cipher::None,
-        vec![crate::store_actor::tests::read_step("m1")],
-    )
-    .await;
+    let source = Side::for_person(vec![crate::store_actor::tests::read_step("m1")]).await;
     source.send().await;
     source.idle().await;
     source
@@ -422,7 +417,7 @@ async fn saved_held_cancellation_sweep_withdraws_only_the_unsaved_sibling() {
     use crate::held_withdrawals::HeldWithdrawals;
     use crate::late_results_store::LateResultsStore;
 
-    let source = Side::new(true, Cipher::None, vec![release::two_reads("m1")]).await;
+    let source = Side::for_person(vec![release::two_reads("m1")]).await;
     source.send().await;
     source.idle().await;
     let side = source.restarted().await;
@@ -572,7 +567,7 @@ impl HeldReleaseTransport for ReleaseProbe {
 
 #[tokio::test]
 async fn saved_held_sibling_settles_without_releasing_it_or_hiding_the_unsaved_sibling() {
-    let source = Side::new(true, Cipher::None, vec![release::two_reads("m1")]).await;
+    let source = Side::for_person(vec![release::two_reads("m1")]).await;
     assert!(matches!(
         release::send(
             &source,
@@ -752,7 +747,7 @@ fn hooked_reads_plan() -> SendPlan {
 
 #[tokio::test]
 async fn saved_held_partial_progress_retries_the_remaining_answer_on_the_same_actor() {
-    let source = Side::new(true, Cipher::None, vec![release::two_reads("m1")]).await;
+    let source = Side::for_person(vec![release::two_reads("m1")]).await;
     assert!(source
         .executor
         .hooks
@@ -831,7 +826,7 @@ async fn saved_held_partial_progress_retries_the_remaining_answer_on_the_same_ac
 async fn saved_held_fidelity_matches_ordinary_result_cut_media_order_and_hooks() {
     use broca_protocol::content::{ResultCut, ToolOutputPart};
 
-    let source = Side::new(true, Cipher::None, vec![release::two_reads("m1")]).await;
+    let source = Side::for_person(vec![release::two_reads("m1")]).await;
     assert!(source
         .executor
         .hooks

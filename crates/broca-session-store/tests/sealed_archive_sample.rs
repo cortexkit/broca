@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use broca_records::floor::FEATURE_FLOOR_FILENAME;
 use broca_session_store::backend::{LocalBackend, SessionAddr};
 use broca_session_store::head::SessionTriple;
 use broca_session_store::imported_display::Member;
@@ -63,13 +64,13 @@ fn files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 #[test]
 fn a_written_sample_checks_out_and_checking_writes_nothing() {
     let folder = Folder::new("round");
-    sample::write(&folder.0).unwrap();
+    sample::write(&folder.0, None).unwrap();
     let before = files(&folder.0);
     let said = sample::check(&folder.0).unwrap();
-    assert_eq!(said, "2 archives with 22 messages are as the manifest says");
+    assert_eq!(said, "4 archives with 28 messages are as the manifest says");
     assert_eq!(files(&folder.0), before);
     // A second sample would mix with the first.
-    assert!(sample::write(&folder.0).is_err());
+    assert!(sample::write(&folder.0, None).is_err());
     assert_eq!(files(&folder.0), before);
 }
 
@@ -77,11 +78,14 @@ fn a_written_sample_checks_out_and_checking_writes_nothing() {
 #[test]
 fn the_sample_holds_every_form_an_archive_can_have() {
     let folder = Folder::new("forms");
-    sample::write(&folder.0).unwrap();
+    sample::write(&folder.0, None).unwrap();
     let manifest = folder.manifest();
     let archives = manifest["archives"].as_array().unwrap();
     let encrypted: Vec<_> = archives.iter().map(|a| a["encrypted"].as_bool()).collect();
-    assert_eq!(encrypted, [Some(false), Some(true)]);
+    assert_eq!(
+        encrypted,
+        [Some(false), Some(true), Some(false), Some(false)]
+    );
     for (archive, highest) in archives.iter().zip([70, 62]) {
         let part = &archive["part"];
         assert_eq!(
@@ -91,18 +95,11 @@ fn the_sample_holds_every_form_an_archive_can_have() {
         assert_eq!(part["through"]["tag_checkpoint"], highest);
 
         let rows = archive["rows"].as_array().unwrap();
-        let mut used = BTreeSet::new();
-        for row in rows {
-            let display = &row["entry_facts"]["imported_display"];
-            used.extend(
-                display
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .map(|(name, _)| name.as_str()),
-            );
-        }
-        let all: BTreeSet<&str> = Member::ALL.iter().map(|member| member.as_str()).collect();
+        let used: BTreeSet<&str> = rows.iter().flat_map(members).collect();
+        // Those that need a later version of the format, and so archives of their own.
+        let later = [Member::LeftOut, Member::JoinedSends, Member::LiveId];
+        let all = Member::ALL.iter().filter(|member| !later.contains(member));
+        let all: BTreeSet<&str> = all.map(|member| member.as_str()).collect();
         assert_eq!(used, all);
         let has = |wanted: &dyn Fn(&Value) -> bool| rows.iter().any(wanted);
         let blocks = |row: &Value, kind: &str| {
@@ -124,13 +121,107 @@ fn the_sample_holds_every_form_an_archive_can_have() {
             .collect();
         assert!(reasons.len() >= 3, "{reasons:?}");
     }
+    let rows = archives[2]["rows"].as_array().unwrap().iter();
+    let left_out: Vec<_> = rows
+        .map(|row| row["entry_facts"]["imported_display"]["left_out"].clone())
+        .collect();
+    assert_eq!(left_out, [Value::Null, json!([0, 4]), json!([2])]);
+    let rows = archives[3]["rows"].as_array().unwrap();
+    let live_id = &rows[1]["entry_facts"]["imported_display"]["live_id"];
+    assert_eq!(live_id, "live-902");
+    let rows = rows.iter();
+    let sends = rows.map(|row| {
+        let sends = &row["entry_facts"]["imported_display"]["joined_sends"];
+        let sends = sends.as_array().into_iter().flatten();
+        let words = sends.map(|send| {
+            let at = |name: &str| send[name].as_u64().unwrap() as usize;
+            let text = row["blocks"][at("part")]["text"].as_str().unwrap();
+            text[at("start")..at("end")].to_owned()
+        });
+        words.collect::<Vec<_>>()
+    });
+    let sends: Vec<_> = sends.collect();
+    assert_eq!(sends[0], ["Größer, bitte.", "And the lamp?", "It's late."]);
+    assert!(sends[1].is_empty());
+    assert_eq!(sends[2], ["Is it on?", "Never mind."]);
+}
+
+/// The names of the members that a row's display facts have.
+fn members(row: &Value) -> impl Iterator<Item = &str> {
+    let display = row["entry_facts"]["imported_display"].as_object();
+    let members = display.into_iter().flatten();
+    members.map(|(name, _)| name.as_str())
+}
+
+/// Only the archives that need the later version of the format name it, so an older build goes on
+/// reading the others.
+#[test]
+fn only_the_archives_with_later_members_need_the_second_version() {
+    let folder = Folder::new("features");
+    sample::write(&folder.0, None).unwrap();
+    let named = |store: &str| {
+        let list = folder.0.join(store).join(FEATURE_FLOOR_FILENAME);
+        std::fs::read_to_string(list).unwrap()
+    };
+    assert_eq!(named("plain"), "sealed-import/v1\n");
+    assert_eq!(named("encrypted"), "sealed-import/v1\n");
+    assert_eq!(named("left-out"), "sealed-import/v1\nsealed-import/v2\n");
+    assert_eq!(
+        named("joined-sends"),
+        "sealed-import/v1\nsealed-import/v2\n"
+    );
+}
+
+/// The process that reads an archive has nothing of it but the files.
+#[test]
+fn another_process_finds_what_was_written() {
+    const FOLDER: &str = "SEALED_ARCHIVE_SAMPLE_FOLDER";
+    if let Some(folder) = std::env::var_os(FOLDER) {
+        println!("{}", sample::check(Path::new(&folder)).unwrap());
+        return;
+    }
+    let folder = Folder::new("process");
+    sample::write(&folder.0, None).unwrap();
+    let mut reader = std::process::Command::new(std::env::current_exe().unwrap());
+    reader.args(["another_process_finds_what_was_written", "--exact"]);
+    let read = reader.arg("--nocapture").env(FOLDER, &folder.0).output();
+    let read = read.unwrap();
+    let said = String::from_utf8_lossy(&read.stdout);
+    assert!(read.status.success(), "{read:?}");
+    assert!(said.contains("4 archives with 28 messages are as the manifest says"));
+}
+
+/// The recorded archives are what an earlier build wrote and other programs test their readers with.
+/// Each holds the same messages as the one of its name that this build writes.
+#[test]
+fn the_recorded_archives_are_still_read() {
+    for (recorded, archive) in [
+        ("left-out-blocks", "left-out"),
+        ("joined-sends", "joined-sends"),
+    ] {
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/samples");
+        let recorded = samples.join(recorded);
+        let before = files(&recorded);
+        let said = sample::check(&recorded).unwrap();
+        assert_eq!(said, "1 archives with 3 messages are as the manifest says");
+        assert_eq!(files(&recorded), before);
+
+        let folder = Folder::new(&format!("recorded-{archive}"));
+        sample::write(&folder.0, Some(archive)).unwrap();
+        let manifest = std::fs::read_to_string(recorded.join("manifest.json")).unwrap();
+        let manifest: Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(
+            manifest["archives"][0]["rows"],
+            folder.manifest()["archives"][0]["rows"]
+        );
+    }
 }
 
 /// Nothing is left in the open log, and the owner's own view reads the same rows.
 #[test]
 fn a_view_of_each_archive_finds_every_row_sealed() {
     let folder = Folder::new("view");
-    sample::write(&folder.0).unwrap();
+    sample::write(&folder.0, None).unwrap();
     for archive in folder.manifest()["archives"].as_array().unwrap() {
         let of = |name: &str| archive["triple"][name].as_str().unwrap().to_owned();
         let triple = SessionTriple {
@@ -229,7 +320,7 @@ fn the_check_names_the_first_difference() {
         ),
     ];
     let folder = Folder::new("differences");
-    sample::write(&folder.0).unwrap();
+    sample::write(&folder.0, None).unwrap();
     let manifest = folder.manifest();
     for (change, said) in changes {
         for at in 0..2 {

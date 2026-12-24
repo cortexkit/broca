@@ -33,7 +33,7 @@ pub(super) type MediumPlace = (u64, usize, Option<usize>);
 
 /// An open part, and what reads found in it that finding again would cost.
 pub(crate) struct OpenPart {
-    pub(super) part: SealedPart<LocalBackend>,
+    pub(crate) part: SealedPart<LocalBackend>,
     /// The root that holds the part, when this module's own store does. Another module's runs and
     /// their setup are nowhere in its files.
     pub(super) class: Option<StorageClass>,
@@ -225,6 +225,12 @@ impl Opened {
     #[cfg(all(test, feature = "test-clock"))]
     pub(crate) fn opens(&self) -> usize {
         locked(&self.0).opens
+    }
+
+    /// Closes every part that no question holds.
+    #[cfg(all(test, feature = "test-clock"))]
+    pub(crate) fn forget(&self) {
+        locked(&self.0).kept.clear();
     }
 
     #[cfg(all(test, feature = "test-clock"))]

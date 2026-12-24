@@ -270,12 +270,13 @@ async fn ask_routing(live: &LiveLoopExecutor, req: &broca_core::RunRequest) {
         retry_after_s: None,
         observed_at_ms: 1,
         attempt_seq: 2,
-        refused_accounts: &[],
+        refusals: &[],
         renderer_version: config.renderer_version,
         render_config: &config.frozen_render_config,
         run_config: &config,
         routed_limits: false,
         reask: false,
+        waited: 0,
         head_turn: false,
     };
     let _ = AccountMoves::new(live, req, None, None).offer(&wall).await;

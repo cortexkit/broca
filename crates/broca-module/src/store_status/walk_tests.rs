@@ -77,8 +77,10 @@ async fn answers(
         live,
         Default::default(),
         None,
-        None,
-        settled.map(|kept| (&kept.walks, ADDR)),
+        crate::store_head::Kept {
+            walks: settled.map(|kept| (&kept.walks, ADDR)),
+            ..Default::default()
+        },
     )
     .await
     .map(|head| head.reply);

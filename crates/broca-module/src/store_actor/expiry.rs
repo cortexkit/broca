@@ -189,6 +189,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.retention_clock = Some(clock);
         self
     }
+
+    /// Serves the session by a test's clock, for tests of the crates that build on this one.
+    #[cfg(feature = "test-clock")]
+    pub fn with_test_clock(self, clock: broca_core::clock::Clock) -> Self {
+        self.with_retention_clock(clock)
+    }
 }
 
 /// Deletes the session `key`, whose actor closed because its retention deadline came, and says

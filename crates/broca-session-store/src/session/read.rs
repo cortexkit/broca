@@ -783,6 +783,14 @@ impl<B: SessionBackend> Session<B> {
         mid: &str,
         lookup: &mut FactsLookup,
     ) -> Result<Option<u64>, SessionError> {
+        // A chat that ran here before and came back keeps the ids another session of this store
+        // minted. They point at nothing here, but the import's map names them.
+        if self.head.takes_imported_displays() && super::is_broca_id_form(mid) {
+            let imported = self.imported_ordinal(mid).await?;
+            if imported.is_some() {
+                return Ok(imported);
+            }
+        }
         if mid.starts_with('g') {
             let Some(seq) = minted_seq(mid) else {
                 return self.imported_ordinal(mid).await;

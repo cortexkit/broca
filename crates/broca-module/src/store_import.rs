@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use broca_protocol::content::Role;
 use broca_protocol::{BindIdentity, BindPrincipal, SessionScope};
+use broca_session_store::fold::operations::HarnessExport;
 use broca_session_store::record::{
     CallFacts, EntryFacts, ImportReceipt, ImportedMove, Input, Notice, Placement, Record,
     ResultAppend, RunEnd, RunStart, StepUsage, TurnFacts,
@@ -407,8 +408,22 @@ impl From<omp::Refusal> for ImportRefusal {
 #[derive(Clone)]
 pub enum StoreCommand {
     Import(Box<ImportCommand>),
+    /// `harness_move.import`: the messages of a chat that ran in another session.
+    MoveIn(Box<crate::move_in::MoveInCommand>),
     InstallView(Box<InstallViewCommand>),
     ApplyView(Box<ApplyViewCommand>),
+    RecordExport(Box<RecordExportCommand>),
+    /// Marks the package of this id released, if the session still names it.
+    ReleasePackage(String),
+}
+
+/// Records that the frozen session's messages were exported.
+#[derive(Clone)]
+pub struct RecordExportCommand {
+    /// The move that has to have frozen the session.
+    pub move_id: String,
+    pub package_id: String,
+    pub receipt: broca_session_store::record::HarnessPackage,
 }
 
 /// `session.import` with a file source, as the serve layer hands it over.
@@ -445,10 +460,16 @@ pub struct ApplyViewCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreOutcome {
     Imported(FileImportReply),
+    MovedIn(cortexkit_role_llm_runner::sealed::ImportReply),
     ViewInstalled(InstallViewReply),
     /// `session.apply_view`'s answer, as the route returns it: the view accepted, or refused
     /// with the provider rules' refusal.
     ViewApplied(String),
+    /// The export that the request's key names: the one just recorded, or an earlier one.
+    Exported(Box<HarnessExport>),
+    /// The export wasn't recorded: the session isn't frozen by the move, or a run isn't done.
+    NotFrozen,
+    PackageReleased,
     Refused(ImportRefusal),
     /// An import refused by the scope reservation of the session it would create: a scope other
     /// than the one whose stamped bind reserved the session's address. Answered with the same
@@ -1015,7 +1036,17 @@ pub(crate) fn seed_with_source_map(
         broca_protocol::DeliveryMode::Steer,
     );
     let mut records = vec![Record::RunStart(Box::new(seed_start(
-        &run_id, &digest, floor, at,
+        &run_id,
+        &digest,
+        floor,
+        &SeedRun {
+            import_id: &at.params.import_id,
+            source_ref: &at.params.origin.source_ref,
+            retention: at.params.retention,
+            principal: at.principal,
+            scope: at.scope,
+            now_ms: at.now_ms,
+        },
     )?))];
     let mut media = Vec::new();
     let mut ids = Vec::new();
@@ -1202,6 +1233,7 @@ pub(crate) fn seed_with_source_map(
         imported_messages: history.messages.len() as u64,
         dropped_system_messages: history.dropped_system_messages as u64,
         sealed_move: None,
+        move_id: None,
     };
     Ok(Seed {
         records,
@@ -1274,16 +1306,28 @@ fn notice_of(message: &HeadMessage, owner: Option<&str>) -> Option<Notice> {
     })
 }
 
+/// Whose import a seeded run is, and of what.
+pub(crate) struct SeedRun<'a> {
+    /// The import's idempotency key.
+    pub import_id: &'a str,
+    /// The session the history came from, as its source names it.
+    pub source_ref: &'a str,
+    pub retention: Option<u64>,
+    pub principal: &'a BindPrincipal,
+    pub scope: Option<&'a SessionScope>,
+    pub now_ms: u64,
+}
+
 /// The seeded run's start. It records the import's key and payload digest, so a retry is
 /// recognised; the route's principal and scope, which make the importer the session's owner;
 /// where the history came from; and the run settings recorded on its seed
 /// (`broca_core::import`): the placeholder model `import/import`, the digest that marks the
 /// run as an import's, no tags rendered, and part numbers counting on from `floor`.
-fn seed_start(
+pub(crate) fn seed_start(
     run_id: &str,
     digest: &str,
     floor: u64,
-    at: &SeedFacts<'_>,
+    at: &SeedRun<'_>,
 ) -> Result<RunStart, ImportRefusal> {
     let json = |value: serde_json::Result<serde_json::Value>| {
         value.map_err(|error| ImportRefusal::new("import_source_unmapped", error.to_string()))
@@ -1291,7 +1335,7 @@ fn seed_start(
     let origin = json(serde_json::to_value(
         broca_records::record::RunOrigin::SeededFrom {
             origin_kind: broca_records::record::SeedOriginKind::Import,
-            source_ref: at.params.origin.source_ref.clone(),
+            source_ref: at.source_ref.to_owned(),
             origin_device_pseudonym: None,
             base_seq: None,
         },
@@ -1321,12 +1365,12 @@ fn seed_start(
         setup: Vec::new(),
         renderer_version: 0,
         submission_id: None,
-        send_id: Some(at.params.import_id.clone()),
+        send_id: Some(at.import_id.to_owned()),
         request_identity_digest: Some(digest.to_owned()),
         ts_ms: Some(at.now_ms),
         written_at_ms: Some(at.now_ms),
         session_class: None,
-        retention_secs: at.params.retention,
+        retention_secs: at.retention,
         title: None,
         context_limit: None,
         service_tier: None,

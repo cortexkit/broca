@@ -12,8 +12,8 @@ const CATCH_UP: Duration = Duration::from_millis(500);
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Work that keeps this session open past its idle deadline: a run, a saved late result
-    /// that can resume its run, an owed sign-in probe, a warm, a view whose check reads sealed history, an account-limit timer, or a
-    /// subscriber.
+    /// that can resume its run, an owed sign-in probe, a warm, a view whose check reads sealed history, an account-limit timer, a queued
+    /// send waiting for a saved reset, or a subscriber.
     /// A subscriber holds the actor until the stream can be parked without losing any controls.
     pub(super) fn idle_holds(&mut self) -> Vec<&'static str> {
         let mut holds = Vec::new();
@@ -35,11 +35,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if self.warm.is_some() {
             holds.push("manual_warm");
         }
+        if self.saved_reset_wait.is_some() {
+            holds.push("saved_reset_wait");
+        }
         if self.summary_build.is_some() {
             holds.push("compaction_view");
         }
-        // A timer armed before a freeze resumes nothing when it comes due.
-        if !self.harness_frozen() {
+        // A timer armed before a freeze that keeps its run resumes nothing when it comes due.
+        if !self.freeze_keeps_run() {
             if self.account_limit_timer.is_some() {
                 holds.push("account_limit_pause");
             }

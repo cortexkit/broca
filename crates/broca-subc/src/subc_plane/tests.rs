@@ -3417,8 +3417,11 @@ async fn a_non_compaction_hook_providers_tool_and_hook_routes_share_one_identity
         conn.route_open_role_within(
             "dual",
             &ctx.bind,
-            "step-transform-provider",
-            "v2",
+            crate::connection::ServedRole {
+                name: "step-transform-provider",
+                version: "v2",
+                surface: crate::connection::RoleSurface::Tools,
+            },
             None,
             crate::RouteOpenRetry::default_patience(),
         )

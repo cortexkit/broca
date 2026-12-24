@@ -347,6 +347,7 @@ pub fn apply(
             if matches!(record, Record::RunEnd(_)) {
                 drop_finished_repetition(conversation, operations);
             }
+            crate::placement::raise_tag_high(conversation, operations, record);
             Ok(())
         }
     }
@@ -469,6 +470,9 @@ pub struct Session<B: SessionBackend> {
     imported: import::IdMapCache,
     /// The import an archive session prepared last (see `import`).
     checked_import: Option<import::Checked>,
+    /// Whether this is the staged replacement of a session in which a chat goes on, whose import
+    /// is held to other rules than a sealed part's (see `import::archive`).
+    goes_on: bool,
     /// The enrollment's decisions, once read or written (see `enrollment`).
     enrollment: enrollment::OverlayCache,
     /// What the session keeps of its sealed history while it's open (see `entry_by_mid` and
@@ -799,6 +803,7 @@ impl<B: SessionBackend> Session<B> {
             window: OpenLogIndex::from_checkpoint(None, next_seq),
             imported: Default::default(),
             checked_import: None,
+            goes_on: false,
             enrollment: Default::default(),
             sealed_entries: Default::default(),
             observer: None,
@@ -1050,6 +1055,7 @@ impl<B: SessionBackend> Session<B> {
             window,
             imported: Default::default(),
             checked_import: None,
+            goes_on: false,
             enrollment: Default::default(),
             sealed_entries: Default::default(),
             observer: None,
@@ -1197,9 +1203,7 @@ impl<B: SessionBackend> Session<B> {
             store_features::reject_imported_displays(records)?;
             self.check_archive_append(records)?;
         } else {
-            // The head already needs the feature; a store copied to another state root can lack
-            // it there.
-            self.require_record_feature(SEALED_IMPORT_FEATURE).await?;
+            self.require_import_features(false).await?;
         }
         self.fence_routing_admission_records(records).await?;
         if records
@@ -1253,6 +1257,10 @@ impl<B: SessionBackend> Session<B> {
             .any(|record| matches!(record, Record::HarnessFrozen(_)))
         {
             self.require_record_feature(broca_records::floor::HARNESS_FREEZE_FEATURE)
+                .await?;
+        }
+        if records.iter().any(store_features::record_names_a_package) {
+            self.require_record_feature(broca_records::floor::HARNESS_EXPORT_FEATURE)
                 .await?;
         }
         let timing = crate::metrics::Phase::Append

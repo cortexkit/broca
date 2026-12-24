@@ -154,21 +154,7 @@ impl<'a> Earlier<'a> {
 
     /// Opens `named`, or takes it as it is open already.
     pub(crate) async fn open(&self, named: &EarlierPart) -> Result<PartRows, ServeError> {
-        let opened = Arc::clone(&self.store.chat_parts.opened);
-        // Boxed, because the future of an opening is large and every read would hold it.
-        let open = Box::pin(open(self.store, named));
-        match opened.get(named, open).await {
-            Ok(open) => Ok(PartRows::new(open, through(named), is_closed(named))),
-            Err(error) => {
-                tracing::warn!(
-                    store = %named.store,
-                    through = named.part.through.ordinal,
-                    reason = error.reason(),
-                    "an earlier part of a chat can't be read"
-                );
-                Err(unreadable(&through(named), error))
-            }
-        }
+        open_rows(self.store, named).await
     }
 
     /// The setup parts that `rows`' runs name, for a part this module wrote.
@@ -216,12 +202,52 @@ macro_rules! ask_parts {
 }
 pub(crate) use ask_parts;
 
+/// The rows of the part `named`. A refusal is logged.
+pub(crate) async fn open_rows(
+    store: &StoreRuntime,
+    named: &EarlierPart,
+) -> Result<PartRows, ServeError> {
+    match opened(store, named).await {
+        Ok(open) => Ok(rows_of(open, named)),
+        Err(error) => {
+            tracing::warn!(
+                store = %named.store,
+                through = named.part.through.ordinal,
+                reason = error.reason(),
+                "an earlier part of a chat can't be read"
+            );
+            Err(unreadable(&through(named), error))
+        }
+    }
+}
+
+/// The rows of `named`, which is open as `open`.
+pub(crate) fn rows_of(open: Arc<opened::OpenPart>, named: &EarlierPart) -> PartRows {
+    PartRows::new(open, through(named), is_closed(named))
+}
+
 /// Whether another module wrote the part, so that a page of it is a page of closed rows.
-fn is_closed(named: &EarlierPart) -> bool {
+pub(crate) fn is_closed(named: &EarlierPart) -> bool {
     named.store != OWN_STORE
 }
 
-async fn open(store: &StoreRuntime, named: &EarlierPart) -> Result<opened::OpenPart, PartError> {
+/// Opens the part `named`, or takes it as it is open already. It stays open for a while, so that
+/// the next question about the chat needn't open it again.
+pub(crate) async fn opened(
+    store: &StoreRuntime,
+    named: &EarlierPart,
+) -> Result<Arc<opened::OpenPart>, PartError> {
+    let kept = Arc::clone(&store.chat_parts.opened);
+    // Boxed, because the future of an opening is large and every read would hold it.
+    let open = Box::pin(open(store, named));
+    kept.get(named, open).await
+}
+
+/// Opens `named` as its files are now.
+pub(crate) async fn open(
+    store: &StoreRuntime,
+    named: &EarlierPart,
+) -> Result<opened::OpenPart, PartError> {
     let deployment = store.deployment();
     if is_closed(named) {
         let folder = store

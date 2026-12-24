@@ -1,31 +1,36 @@
-//! Which places can start a run, a model step or a tool call, and that each is closed while the
-//! chat is frozen for a move to another harness.
+//! Which places can start a run, a model step or a tool call, and what each does while the chat is
+//! frozen for a move to another harness.
 //!
-//! Input accepted before the freeze is the person's and still runs: the running turn goes on to
-//! its end, and the sends queued before the freeze run after it. Everything else waits, is
-//! refused or is dropped. Test names are below `store_actor` unless another crate is named.
+//! The freeze has two phases, before and after its first `idle` answer. Before it, input accepted
+//! earlier still runs to its end: the running turn, a turn that waits for a restart, an account or
+//! a tool, and the sends queued behind them. Only a run that needs a person stays where it is until
+//! the freeze is lifted (`broca_session_loop::freeze`). After it, nothing starts. No record marks
+//! that point. `idle` is answered only when the records hold no unfinished run and no queued send
+//! that starts one, and a frozen session takes neither, so every place below finds nothing to
+//! start, in this process or the next. Test names are below `store_actor` unless another crate is
+//! named.
 //!
-//! | Place | While frozen | Shown by |
-//! | --- | --- | --- |
-//! | A new send: idle, queued, steering, interrupting, ordered, from a module the plan names | refused before anything is looked up, staged or written | `differential::ordered::harness_freeze::*refuses*`, `*preserves*` |
-//! | The caller's retry of a paused run's own send | refused; the pause stands | `differential::held::sign_in::harness_freeze` |
-//! | A late result's notice | waits for a turn that runs anyway; its list that starts one is refused | `*admits_genuine_late_notice*`, `held_runtime::notice_commit_tests` (broca-module-serve) |
-//! | A late result's deposit | saved without a step | `differential::held::intake::harness_freeze` |
-//! | `resume_held`: a wake for a held call, or one owed when a run's task parks | refused | `*refuses_a_wake_for_a_held_call*`, `*freeze_wins_the_held_handoff*` |
-//! | A result saved while frozen | resumes its run only after the thaw | `differential::held::harness_freeze::saved` |
-//! | The run loop, given such a run to resume | refuses, or ends it for a cancel | `saved_held_results` (broca-session-loop) |
-//! | The timer of an account limit | doesn't start; one already armed resumes nothing | `*skips_a_due_account_wake*`, `*clears_a_due_sign_in_timer*` |
-//! | The timer of a spending limit | the same, and asks the owner nothing | `spend_limit_writer_tests::harness_freeze` |
-//! | The timed recheck of a sign-in and the probe at open | the same, and routing is not asked | `sign_in_schedule_tests::harness_freeze` |
-//! | The end of a sign-in pause after 14 days | the pause stands, however old | `*keeps_a_sign_in_pause_past_its_limit*` |
-//! | A restart pause, at open and by the start-up sweep | stands, also one older than an hour | `differential::held::restart` |
-//! | A crash orphan | sealed without a model; the pause that leaves stands | `differential::restart_cut::harness_freeze` |
-//! | An interrupt queued behind a pause | waits; only a cancel ends the pause | `*waiting_interrupt_runs_only_after_thaw*`, `*keeps_a_new_pause_from_an_interrupt*`, `*interrupt_cannot_end_restart_pause*` |
-//! | The queue, at open and after a run's end | sends accepted before the freeze run; expired ones end | `*drains_startable_orders*` |
-//! | The idle cache warm: its timer, its command, and the start-up sweep | ends; nothing is armed | `differential::keep_warm::resumed::idle::harness_freeze`, `*sweep_arms_no_warm*` |
-//! | `session.warm` | refused; nothing sent or written | `differential::keep_warm::resumed::idle::harness_freeze` |
-//! | A compaction view, a changed plan, `on_next_view` | written, for the next run to apply | `*takes_a_view_and_a_flush*` |
-//! | `session.adopt` | written; starts nothing | [`an_adoption_is_recorded_and_starts_nothing`] |
+//! | Place | Before `idle` | After `idle` | Shown by |
+//! | --- | --- | --- | --- |
+//! | A new send: idle, queued, steering, interrupting, ordered, from a module the plan names | refused before anything is looked up, staged or written | the same | `differential::ordered::harness_freeze::*refuses*`, `*preserves*` |
+//! | The caller's retry of a paused run's own send | refused; the pause stands | no paused run | `differential::held::sign_in::harness_freeze` |
+//! | A late result's notice | rides on a turn that runs anyway; its list that starts one is refused | stored; waits for the next turn after the freeze | `*admits_genuine_late_notice*`, `held_runtime::notice_commit_tests::*after_the_idle_answer*` (broca-module-serve) |
+//! | A late result for a call held by its tool: its deposit, `resume_held`, one owed when a run's task parks | the run takes it and goes on | no held call; a replay is settled | `*tools_late_result_finishes*` |
+//! | A late result for a batch that waits for a person | saved without a step; its run resumes after the thaw | no held call | `*waits_for_a_person_and_a_tool*`, `differential::held::intake::harness_freeze`, `differential::held::harness_freeze::saved`, `*refuses_a_wake*`, `*freeze_wins_the_held_handoff*` |
+//! | The run loop, given a run that the freeze keeps | refuses, or ends it for a cancel | no such run | `saved_held_results` (broca-session-loop) |
+//! | A person's steer that asks a provider to hand its call back | asked, unless the batch waits for a person | no held call | `*asks_for_a_call_held_for_a_person*` |
+//! | The timer of an account limit | resumes the run; named to the coordinator while it is more than 15 minutes away | no timer | `differential::account_limit_pause::harness_freeze` |
+//! | The timer of a spending limit | doesn't start; one already armed resumes nothing and asks the owner nothing | no timer | `spend_limit_writer_tests::harness_freeze` |
+//! | The timed recheck of a sign-in and the probe at open | the same, and routing is not asked | no timer | `sign_in_schedule_tests::harness_freeze` |
+//! | The end of a sign-in pause after 14 days | the pause stands, however old | no pause | `*keeps_a_sign_in_pause_past_its_limit*` |
+//! | A restart pause, at open and by the start-up sweep | goes on, or ends when it is older than an hour | no pause | `differential::held::restart` |
+//! | A crash orphan | sealed without a model; the restart pause that leaves goes on | no unfinished run | `differential::restart_cut::harness_freeze` |
+//! | An interrupt queued behind a pause | ends a pause that needs no person, and runs; otherwise waits | none queued | `*waiting_interrupt_end*`, `*keeps_a_new_pause_from_an_interrupt*` |
+//! | The queue, at open and after a run's end | sends accepted before the freeze run, also one that waits for a saved reset; expired ones end | only sends that wait for a turn; expired ones end | `*drains_startable_orders*` |
+//! | The idle cache warm: its timer, its command, and the start-up sweep | ends; nothing is armed | the same | `differential::keep_warm::resumed::idle::harness_freeze`, `*sweep_arms_no_warm*` |
+//! | `session.warm` | refused; nothing sent or written | the same | `differential::keep_warm::resumed::idle::harness_freeze` |
+//! | A compaction view, a changed plan, `on_next_view` | written, for the next run to apply | the same | `*takes_a_view_and_a_flush*` |
+//! | `session.adopt` | written; starts nothing | the same | [`an_adoption_is_recorded_and_starts_nothing`] |
 //!
 //! Not in the table, because they only serve a turn that was accepted before the freeze: its
 //! waits for the network and for an account, the warms of its tool waits, and the request to a

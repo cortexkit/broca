@@ -140,15 +140,32 @@ pub(crate) fn marks_after(
 /// Folds `record`, which `conversation` has just folded, into the highest part number an archive
 /// session has given (see `SessionFacts::archive`). Every other session keeps the mark as its
 /// enrollment and its reverts set it.
+///
+/// A chat can have given numbers to messages that are gone, above those of every message it
+/// brings along. The start of its import names the highest one ever given, as the checkpoint its
+/// run counts parts on from, and no message may get one of them again.
 pub(crate) fn raise_tag_high(
     conversation: &Conversation,
     operations: &mut Operations,
     record: &Record,
 ) {
-    if let (true, Record::EntryFacts(facts)) = (conversation.session.archive, record) {
-        let shown = highest_shown(conversation, facts);
-        operations.tag_high_water = operations.tag_high_water.max(shown);
+    if !conversation.session.archive {
+        return;
     }
+    let given = match record {
+        Record::EntryFacts(facts) => highest_shown(conversation, facts),
+        Record::RunStart(start) if start.imported_ids.is_some() => start
+            .run_choices
+            .as_ref()
+            .and_then(|choices| {
+                choices
+                    .pointer("/config/computed_tags/checkpoint")?
+                    .as_u64()
+            })
+            .unwrap_or(0),
+        _ => return,
+    };
+    operations.tag_high_water = operations.tag_high_water.max(given);
 }
 
 /// The highest part number any message of the window shows, in either numbering.

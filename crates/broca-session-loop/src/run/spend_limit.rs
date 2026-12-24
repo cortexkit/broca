@@ -615,6 +615,8 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
             }) {
                 return Err(LoopError::Unsupported("spend-limit continuation did not name the held step's attempt"));
             }
+            // The wall's own refusal is added with the question.
+            records.retain(|(seq, _)| *seq < wall_attempt_seq);
             let mut refused =
                 crate::account_move::refused_in_step(&records, &admission.run_id, step);
             match crate::account_move::prepare_quota(
@@ -625,6 +627,7 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                 step,
                 &wall,
                 &mut refused,
+                None,
             )
             .await?
             {

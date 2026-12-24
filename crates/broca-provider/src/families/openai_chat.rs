@@ -582,8 +582,10 @@ fn convert_assistant<'a>(
     let mut reasoning = TextRun::default();
     let mut opencode_go_reasoning = false;
     let mut tool_calls: Vec<Node<'a>> = Vec::new();
+    let reasoning_is_only_shown = m.reasoning_is_only_shown();
     for b in &m.content {
         match b {
+            ContentBlock::Reasoning { .. } if reasoning_is_only_shown => {}
             ContentBlock::Text { text: t } | ContentBlock::TextWithState { text: t, .. } => {
                 text.push(Cow::Borrowed(t))
             }

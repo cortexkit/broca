@@ -339,6 +339,10 @@ fn walk(value: &mut Value) {
                     *member = json!(unshown(key, number));
                     continue;
                 }
+                // A chat that no view cuts starts at 1, wherever its session does.
+                if key == "first_ordinal" && member.as_u64() == Some(1) {
+                    continue;
+                }
                 let by = match key.as_str() {
                     // `entry` is a number only in a move list, whose rows name what they became.
                     "ordinal" | "entry" | "first_kept_ordinal" | "first_ordinal"

@@ -365,7 +365,7 @@ pub fn row(
         Role::Tool => "tool",
     };
     let mut row = DisplayRow::new(role, parts);
-    if let Some(origin) = &message.origin {
+    if let Some(origin) = message.made_by() {
         row = row.with_model(format!("{}/{}", origin.provider_module_id, origin.model_id));
     }
     row

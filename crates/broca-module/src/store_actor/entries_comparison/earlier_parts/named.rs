@@ -50,7 +50,35 @@ pub async fn tag_read(
     Ok(serde_json::to_value(answer.unwrap()).unwrap())
 }
 
-fn code(refused: &ServeError) -> &str {
+/// What the reply at message `ordinal` cites: the record of each reference, and the text of the
+/// output it opens.
+pub async fn cited(side: &Side, key: &BindIdentity, ordinal: u64) -> Vec<(Value, Option<String>)> {
+    let request = json!({
+        "form": "display", "from_ordinal": ordinal, "limit": 1, "include_sealed": true,
+    });
+    let page = history(side, key, request).await;
+    let set = &page["messages"][0]["row"]["output_refs"]["set_id"];
+    let request = serde_json::from_value(json!({"set_id": set})).unwrap();
+    let listed = side.registry.output_refs(key, &request).await;
+    let listed = serde_json::to_value(listed.unwrap().unwrap()).unwrap();
+    let mut found = Vec::new();
+    for record in listed["records"].as_array().unwrap() {
+        let request = json!({"ref_id": record["ref_id"], "offset": 0, "length": 1000});
+        let request = serde_json::from_value(request).unwrap();
+        let output = side.registry.output_ref_read(key, &request).await;
+        let output = output.unwrap().ok().map(|output| {
+            use base64::Engine as _;
+            let output = serde_json::to_value(output).unwrap();
+            let data = output["data"].as_str().unwrap();
+            let data = base64::engine::general_purpose::STANDARD.decode(data);
+            String::from_utf8(data.unwrap()).unwrap()
+        });
+        found.push((record.clone(), output));
+    }
+    found
+}
+
+pub fn code(refused: &ServeError) -> &str {
     match refused {
         ServeError::TagReadRefused { code, .. } => code,
         other => panic!("{other:?}"),
@@ -237,22 +265,10 @@ fn an_output_that_a_reply_cites_is_found_in_every_part() {
             let chat = chat(vec![text_step("b4", cites)]).await;
             let (side, key) = (&chat.side, &chat.side.key);
             later_run(side, "s3", "compare them").await;
-            let page = history(side, key, json!({"form": "display", "limit": 1})).await;
-            let set = &page["messages"][0]["row"]["output_refs"]["set_id"];
-            let request = serde_json::from_value(json!({"set_id": set})).unwrap();
-            let listed = side.registry.output_refs(key, &request).await;
-            let listed = serde_json::to_value(listed.unwrap().unwrap()).unwrap();
             let mut read = Vec::new();
-            for record in listed["records"].as_array().unwrap() {
-                assert_eq!(record["state"], "resolved", "{listed}");
-                let request = json!({"ref_id": record["ref_id"], "offset": 0, "length": 1000});
-                let request = serde_json::from_value(request).unwrap();
-                let output = side.registry.output_ref_read(key, &request).await;
-                let output = serde_json::to_value(output.unwrap().unwrap()).unwrap();
-                use base64::Engine as _;
-                let data = output["data"].as_str().unwrap();
-                let data = base64::engine::general_purpose::STANDARD.decode(data);
-                read.push(String::from_utf8(data.unwrap()).unwrap());
+            for (record, output) in cited(side, key, chat.first() + 7).await {
+                assert_eq!(record["state"], "resolved", "{record}");
+                read.push(output.unwrap());
             }
             assert_eq!(read, ["file contents", "file contents", "the second file"]);
         },

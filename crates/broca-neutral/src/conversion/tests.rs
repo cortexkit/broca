@@ -1,10 +1,13 @@
 //! What a page holds is what comes back, and what can't come back is refused by name.
 
+mod beside_the_message;
 mod generated;
+mod joined_sends;
 mod left_out;
 mod own_rows;
 mod package;
 mod received;
+mod reply_model;
 mod samples;
 mod sessions;
 mod signed;
@@ -27,6 +30,7 @@ use crate::{convert, Medium, Options, Results, Unstored};
 fn row(ordinal: u64, base: u64, role: Role, parts: Vec<Part>) -> NeutralMessage {
     NeutralMessage {
         entry: Entry::new(ordinal, format!("m{ordinal}-x"), role, 500 + ordinal, parts),
+        left_out: BTreeSet::new(),
         tag_base: Some(base),
         facts: Map::new(),
         results: Vec::new(),
@@ -53,6 +57,7 @@ fn assert_reads_closed(rows: &[Row], messages: &[NeutralMessage]) {
     assert_eq!(read.len(), messages.len());
     for (read, message) in read.into_iter().zip(messages) {
         assert_eq!(read.entry, message.entry);
+        assert_eq!(read.left_out, message.left_out);
         assert_eq!(
             (read.facts, read.listed),
             (message.facts.clone(), message.listed)

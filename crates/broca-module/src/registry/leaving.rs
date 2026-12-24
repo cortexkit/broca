@@ -7,7 +7,7 @@
 //! of its part.
 
 use broca_core::SessionOwnershipV1;
-use broca_protocol::{BindPrincipal, SendScope};
+use broca_protocol::{BindPrincipal, SendScope, SessionScope};
 use broca_records::move_fence::left::{self, Left, LeftSession};
 use broca_session_store::backend::SessionAddr;
 use broca_session_store::codec::hex;
@@ -16,6 +16,7 @@ use cortexkit_role_llm_runner::errors;
 use cortexkit_role_llm_runner::sealed::{LeaveRequest, ReleasePartRequest};
 use cortexkit_role_llm_runner::session_retention::{ReleaseExpect, ReleaseState};
 
+use super::exporting::PackageError;
 use super::{CutLockMode, LineageKey, LineageRegistry, OpenError};
 use crate::actor::ReleaseOutcome;
 use crate::harness_move::MoveRefusal;
@@ -23,8 +24,8 @@ use crate::serve::ServeError;
 use crate::store_open::StoreRuntime;
 
 /// The longest ids a request may carry, in characters.
-const MAX_MOVE_ID: usize = 128;
-const MAX_REQUEST_KEY: usize = 256;
+pub(super) const MAX_MOVE_ID: usize = 128;
+pub(super) const MAX_REQUEST_KEY: usize = 256;
 
 /// How often a leave starts again after opening the session to settle what it still owed.
 const LEAVE_TRIES: usize = 3;
@@ -43,6 +44,10 @@ pub enum SealedHistoryError {
     NotPermitted,
     /// The part's session wasn't left, or a session here still names the part.
     PartInUse,
+    /// An export, a page or a package's release was refused.
+    Package(PackageError),
+    /// A chat wasn't taken in, for a reason that has its own code.
+    Import(Box<crate::store_import::ImportRefusal>),
     /// Something is in the way that passes; the same request may succeed later.
     Transient(String),
     /// A freeze or an abort was refused.
@@ -56,6 +61,8 @@ impl SealedHistoryError {
             Self::NotFrozen => errors::SESSION_NOT_FROZEN,
             Self::NotPermitted => errors::HARNESS_MOVE_NOT_PERMITTED,
             Self::PartInUse => errors::SEALED_PART_IN_USE,
+            Self::Package(error) => error.code(),
+            Self::Import(refusal) => refusal.code,
             Self::Transient(_) => errors::TRANSIENT,
             Self::Move(refusal) => refusal.code(),
         }
@@ -68,6 +75,8 @@ impl SealedHistoryError {
             Self::NotPermitted => "only the session's owner may do this".into(),
             Self::PartInUse => "a session still needs the messages of this part".into(),
             Self::Move(refusal) => refusal.message(),
+            Self::Package(error) => error.message(),
+            Self::Import(refusal) => refusal.message.clone(),
         }
     }
 
@@ -78,6 +87,8 @@ impl SealedHistoryError {
                 field: Some(field), ..
             } => Some(serde_json::json!({ "field": field })),
             Self::Move(refusal) => refusal.detail(),
+            Self::Package(error) => error.detail(),
+            Self::Import(refusal) => refusal.detail.clone(),
             _ => None,
         }
     }
@@ -87,6 +98,12 @@ impl SealedHistoryError {
             field: Some(field.into()),
             message: message.into(),
         }
+    }
+}
+
+impl From<PackageError> for SealedHistoryError {
+    fn from(error: PackageError) -> Self {
+        Self::Package(error)
     }
 }
 
@@ -115,8 +132,20 @@ pub(crate) fn may_move(
     principal: Option<&BindPrincipal>,
     scope: &SendScope,
 ) -> bool {
-    let sender_route = matches!(scope, SendScope::Stamped(bind)
-        if bind.scope.flow_id.is_some() || bind.scope.run_id.is_some());
+    let scope = match scope {
+        SendScope::Stamped(bind) => Some(&bind.scope),
+        _ => None,
+    };
+    may_move_in(ownership, principal, scope)
+}
+
+/// [`may_move`] for a caller whose route has the session scope `scope`, if any.
+pub(crate) fn may_move_in(
+    ownership: &SessionOwnershipV1,
+    principal: Option<&BindPrincipal>,
+    scope: Option<&SessionScope>,
+) -> bool {
+    let sender_route = scope.is_some_and(|scope| scope.flow_id.is_some() || scope.run_id.is_some());
     owns(ownership, principal) && !sender_route
 }
 
@@ -259,6 +288,7 @@ impl LineageRegistry {
         left::write_left(runtime.state_root(), &addr.0, &mark)
             .map_err(|error| not_written(&addr, &error))?;
         self.end_parked_subscribers(key);
+        self.handle().drop_packages(key);
         self.handle().stop_idle_warm(key, "left");
         self.inner.opener.retire_session_transport(key);
         tracing::info!(target: "lifecycle", session = %addr.0, own_part,
@@ -318,7 +348,7 @@ impl LineageRegistry {
             .map_err(|error| crate::store_reads::open_error(error).into())
     }
 
-    fn now_ms(&self) -> u64 {
+    pub(super) fn now_ms(&self) -> u64 {
         self.inner
             .retention
             .get()
@@ -392,7 +422,8 @@ impl LineageRegistry {
         if *expect == crate::store_head::revision(&view) {
             return Ok(None);
         }
-        let head = runtime.head_of(key, &view).await?;
+        let mut head = runtime.head_of(key, &view).await?;
+        head.read_cut(runtime, &broca_core::session_addr(key)).await;
         Ok(Some(Box::new(
             self.handle()
                 .finish_head(runtime, key, head, principal, scope)

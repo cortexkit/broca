@@ -60,7 +60,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
                 .into());
             }
-            return Ok(adopt::reply(earlier));
+            return Ok(self.adoption_reply(earlier));
         }
         adopt::check_output_refs(&request, output_refs)?;
         cortexkit_role_llm_runner::attribution::check_plan(&request.plan, &[] as &[&str])
@@ -127,10 +127,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             at_ms: Some(at_ms),
             request_plan_digest: Some(request_plan_digest),
         });
-        let reply = adopt::reply(&receipt);
+        let reply = self.adoption_reply(&receipt);
         self.append_own(Record::SessionAdopted(receipt))
             .await
             .map_err(|error| adopt_transient(&self.key, "commit its adoption", error))?;
         Ok(reply)
+    }
+
+    /// The answer to the adoption `receipt` records, with the chat's newest message. The receipt
+    /// holds the session's own, because one that opens a session says that it has none. The chat
+    /// then ended with its earlier parts.
+    fn adoption_reply(&self, receipt: &SessionAdopted) -> AdoptReply {
+        let mut reply = adopt::reply(receipt);
+        let border = || self.session.border().map(|border| border.ordinal);
+        reply.last_ordinal = reply.last_ordinal.or_else(border);
+        reply
     }
 }

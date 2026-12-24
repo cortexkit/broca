@@ -215,6 +215,13 @@ fn facts(dice: &mut Dice, message: &mut NeutralMessage, odd: bool) {
     if odd {
         maybe("later_member", json!(1));
     }
+    // An entry that a runner wrote itself has no model.
+    let by_model =
+        message.entry.role == Role::Assistant && !message.facts.contains_key("runner_entry");
+    if by_model && dice.one_in(3) {
+        let model = json!({"provider": "example-provider", "model": "vendor/model"});
+        message.facts.insert("reply_model".into(), model);
+    }
     let mut calls = Vec::new();
     let mut times = Vec::new();
     for part in &message.entry.parts {

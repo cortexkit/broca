@@ -98,8 +98,10 @@ render config) and a `Retraction` whose `ended` says why and when its send ended
 longer trusted, and one that skipped `ended` would report the send as retracted. Before publishing
 either, the store raises the name in the state root and the authenticated session head. New runs
 freeze the id of the list their settings were read from; a run whose list has none raises nothing.
-This build does not write `ended`. It also saves the trust id with the model catalog
-(`catalog/fusiform-lkg.json`), and raises the name in the state root before the first such copy.
+This build does not write `ended`. It also keeps the trust id with the model catalog
+(`catalog/fusiform-lkg.json`), with the prices of a System One batch (`system-one.db`) and with a
+call held for consent (`grants.db`), and raises the name in the state root before the first such
+write. If it can't raise the name, that write is refused.
 `record-fields/v15` is reserved. The operational fold keeps the run of the latest undelivered send
 in the ordinary optional field `undelivered`, so `session.head` and `session.read` still name that
 run after a seal.
@@ -109,9 +111,46 @@ A session frozen for a move to another harness takes `record-fields/v17`: the le
 saved while its call can't go on), and the fields that carry the freeze and the saved result into
 a sealed checkpoint. An older build would admit messages or resume a paused run. This build writes
 all three records, and raises `record-fields/v17` in the state root and in the session head before
-the first freeze and the first saved result. The operations that freeze and thaw a session
-(`harness_move.freeze` and `harness_move.abort`) are answered as unknown methods while
-`broca_module::sealed_history::SERVED` is false, so no session is frozen before it is switched on.
+the first freeze and the first saved result. A session is only ever frozen by
+`harness_move.freeze`, which is an unknown method unless the `harness_switch` setting is on
+(`broca_module::sealed_history::offer`). `record-fields/v17` stays in the session's head from the
+first freeze on, and that is how broca knows, with the setting off, that a move may still have to be ended there.
+
+A frozen session whose messages were exported for another runner takes `record-fields/v18`: the
+ledger record `HarnessExported` (kind 114), and the receipts a checkpoint carries with the freeze
+(`HarnessFreeze.exports`, the newest 32). A record with a receipt says what an export answered: its
+request key, its reader, whether sealed messages stay behind, the messages it covers, and the
+package's length, digest, totals and time.
+A record without one says that the package was released. A thaw drops all of them. The package's
+bytes are never stored: each page is cut from a package made again from the frozen session and
+compared with the receipt's digest. The store raises the name in the state root and the session
+head before the first such record. Only the export operations write one, and they are served only
+while the `harness_switch` setting is on.
+
+A message that came from another runner can carry display facts that no other stored field holds
+(`EntryFacts::imported_display`). An import with such rows names `sealed-import/v1` in the state root
+and the session head before its first byte. Three of the facts are newer, and an import with one of
+them names `sealed-import/v2` as well: `left_out` (blocks that were shown beside a reply but were
+never part of it), `joined_sends` (which bytes of a message are whose words, where a host wrote
+several sends into one) and `live_id` (the id under which a message was streamed before its host
+named it). A build that doesn't know the name refuses the session.
+
+This build reads `sealed-import/v2` and can also write it, in the same release. Only a chat that
+moves here from another harness brings such a message, and broca takes one in only while the
+`harness_switch` setting is on. The setting is off by default, so it is what holds the writer back:
+wherever it is off, this release is only a reader. Turn it on for real chats only once the release
+after this one runs on every computer. After a move that brought such a message, going back to a
+release that doesn't know the name is refused, as for any other name on the floor.
+
+What a freeze does to work that the session had accepted before it is worked out from these records
+and the run's own, never from a further mark. An unfinished run goes on by itself, also after a
+restart, unless it needs a person: a sign-in, a spending limit, or an open tool call whose
+`ToolHeld` names a reason that is a person's wait (`consent`, `login_handoff`, `login_capture`; the
+tool-provider contract's `is_person_wait`). Such a run stays where it is, and `HarnessHeldResult`
+keeps a late result for it until the thaw. A late result for any other held call is taken as
+without a freeze and leaves no such record. The session is idle once the log holds no unfinished
+run and no queued send that starts one. A frozen session takes neither, so nothing starts after
+that, and a process that opens it later finds the same.
 
 The floor names a build raises regardless of which records a session holds are
 `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a subset of the names it knows.
@@ -257,6 +296,12 @@ in the store that holds them, and its own messages start at the number after the
   can't be read the folder isn't created, and no part is released. Sessions whose files came back
   into a root that has the folder are added to it by `session.restore_from_backup`, before it
   repairs anything.
+- **A move that is given up.** The import's receipt keeps the id of the move that brought the
+  messages (`ImportReceipt.move_id`, optional; older builds skip it). `harness_move.abort` for that
+  move releases the new session: one `Retention` record, from which on it takes no message, and
+  then its deletion. A process that ends in between finds the release at its next start and deletes
+  the session, or does so when the abort is repeated. With the head gone, its name no longer holds
+  a part. Once a message was sent to the new session, the abort is refused `harness_move_started`.
 - **What isn't carried yet.** A session with earlier parts, or one that was left, is refused
   `sealed_history_not_carried` by moves to another computer, archives and restores, because the
   copy would lose the older messages.

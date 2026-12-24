@@ -115,13 +115,20 @@ pub const LOGICAL_SERVICE_TIER_FEATURE: &str = "record-fields/v15";
 /// run's error (`Retraction.ended`). A reader that drops the id can continue a run whose list is no
 /// longer trusted, and one that skips the end reports the send as retracted.
 ///
-/// The saved model list raises the name too, in the state root's floor, before its copy first
-/// holds a trust id: a reader that drops that id can use a list that is no longer trusted.
+/// Three more files raise the name, in the state root's floor, before they first hold a trust id:
+/// the saved model list, `system-one.db` (the prices a batch froze) and `grants.db` (those of a
+/// call held for the person's consent). A reader that drops the id can use a list, or prices from
+/// a list, that is no longer trusted.
 pub const CATALOG_TRUST_FEATURE: &str = "record-fields/v16";
 
 /// A session may be frozen for a move to another harness. Older readers cannot honor the
 /// freeze, whether it is in the ledger or carried by a checkpoint.
 pub const HARNESS_FREEZE_FEATURE: &str = "record-fields/v17";
+
+/// A session frozen for a move to another harness may name the packages its messages were
+/// exported in. An older reader can't decode the record, nor the freeze of a checkpoint that
+/// carries them.
+pub const HARNESS_EXPORT_FEATURE: &str = "record-fields/v18";
 
 /// State roots that may hold an archive: a session made from another runner's messages. It can
 /// start at a later message than the first, answer a call on the row that made it, and carry
@@ -129,6 +136,19 @@ pub const HARNESS_FREEZE_FEATURE: &str = "record-fields/v17";
 /// and misread the rest. The store adds this name to the state root's floor before it writes an
 /// archive's first byte.
 pub const SEALED_IMPORT_FEATURE: &str = "sealed-import/v1";
+
+/// State roots that may hold an import with one of three marks that a build which knows only the
+/// first version doesn't read:
+/// - blocks of a reply that were never part of it, but thinking that its runner showed beside it.
+///   Such a build would take them for the message's own.
+/// - the list of the sends that a host wrote into one message. Such a build would show all of them
+///   as the first sender's.
+/// - the id under which a message was streamed before its host named it. Such a build refuses a mark
+///   that it doesn't know.
+///
+/// The store adds this name, always together with [`SEALED_IMPORT_FEATURE`], before the first byte
+/// of an import with such a message, so an archive without one stays readable for older builds.
+pub const SEALED_IMPORT_FEATURE_V2: &str = "sealed-import/v2";
 
 /// Feature names this build accepts from session logs, store cuts and session moves. A name
 /// added here also goes to the end of [`FORMAT_FEATURES`].
@@ -150,7 +170,9 @@ pub const KNOWN_FEATURES: &[&str] = &[
     LOGICAL_SERVICE_TIER_FEATURE,
     CATALOG_TRUST_FEATURE,
     HARNESS_FREEZE_FEATURE,
+    HARNESS_EXPORT_FEATURE,
     SEALED_IMPORT_FEATURE,
+    SEALED_IMPORT_FEATURE_V2,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];
@@ -201,6 +223,8 @@ pub const FORMAT_FEATURES: &[&str] = &[
     CATALOG_TRUST_FEATURE,
     SEALED_IMPORT_FEATURE,
     HARNESS_FREEZE_FEATURE,
+    HARNESS_EXPORT_FEATURE,
+    SEALED_IMPORT_FEATURE_V2,
 ];
 
 /// The `sessions` format number this build reads, which `release-manifest.json` declares.

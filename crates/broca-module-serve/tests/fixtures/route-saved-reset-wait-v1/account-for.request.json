@@ -1,0 +1,1 @@
+{"method":"route.account_for","params":{"admission_id":"sample-turn","candidates":{"accounts":[{"account_id":"first","credential_id":"oauth:anthropic:first"}],"view_digest":"runner-vault"},"conversation_key":"sample-turn","model":"claude-haiku-5-5","provider":"anthropic"}}

@@ -15,7 +15,7 @@ fn abort(name: &str, key: &str) -> MoveRequest {
     })
 }
 
-/// The same move is answered the same under any key, another move is refused, and a restart
+/// While no new view arrives, the same move is answered the same under any key. Another move is refused, and a restart
 /// changes neither.
 #[tokio::test]
 async fn one_move_holds_the_chat_before_and_after_a_restart() {
@@ -145,6 +145,41 @@ async fn names_have_the_contracts_lengths() {
     drop(chat.close().await);
 }
 
+/// Leaves the mark of a move to another computer, which keeps every actor of the chat closed.
+fn held_by_another_move(module: &Module) -> std::path::PathBuf {
+    let fence = module
+        .dir
+        .join("session-store-moves/fences")
+        .join(broca_core::session_addr(&module.key))
+        .with_extension("moving");
+    std::fs::create_dir_all(fence.parent().unwrap()).unwrap();
+    let held = serde_json::json!({"cutId": "cut-1", "endOffset": 0, "lineage_id": "lineage"});
+    std::fs::write(&fence, serde_json::to_vec(&held).unwrap()).unwrap();
+    fence
+}
+
+/// Nobody can lift the freeze of a chat that a move to another computer holds. The coordinator
+/// hears so: told that the move is aborted, it would leave the chat frozen for good.
+#[tokio::test]
+async fn an_abort_never_claims_to_have_lifted_a_freeze_it_cant_reach() {
+    let (module, _) = two_turns().await;
+    let chat = Serving::open(&module, Vec::new()).await;
+    freeze(&chat.commands, plain("one")).await;
+    drop(chat.close().await);
+
+    let fence = held_by_another_move(&module);
+    let lift = || {
+        let request = abort("one", "abort-one");
+        module
+            .registry
+            .route_harness_move(&module.key, coordinator(), request)
+    };
+    assert_eq!(lift().await, Err(MoveRefusal::Conflict));
+    std::fs::remove_file(&fence).unwrap();
+    assert_eq!(frozen_for(&module).await.as_deref(), Some("move-one"));
+    assert_eq!(lift().await, Ok(MoveAnswer::Aborted));
+}
+
 /// A move to another computer and a move to another harness exclude each other. A frozen chat is
 /// busy for the first, and the second is refused while the first holds the chat. The refusal is
 /// the owner's: another caller learns nothing.
@@ -167,14 +202,7 @@ async fn a_move_to_another_computer_excludes_a_freeze() {
     try_abort(&chat.commands, "one").await.unwrap();
     drop(chat.close().await);
 
-    let fence = module
-        .dir
-        .join("session-store-moves/fences")
-        .join(broca_core::session_addr(&module.key))
-        .with_extension("moving");
-    std::fs::create_dir_all(fence.parent().unwrap()).unwrap();
-    let held = serde_json::json!({"cutId": "cut-1", "endOffset": 0, "lineage_id": "lineage"});
-    std::fs::write(&fence, serde_json::to_vec(&held).unwrap()).unwrap();
+    let fence = held_by_another_move(&module);
     let ask = |caller, request| {
         module
             .registry

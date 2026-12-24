@@ -209,6 +209,7 @@ pub struct StoreActor<B: SessionBackend> {
     restart_waiters: Vec<oneshot::Sender<Result<RestartRecovery, String>>>,
     account_limit_timer: Option<account_limit_pause::TimedPause>,
     spend_limit_timer: Option<spend_limit_pause::Timer>,
+    saved_reset_wait: Option<saved_reset_wait::SavedResetWait>,
     #[cfg(all(test, feature = "test-clock"))]
     spend_boundary_fault: std::sync::atomic::AtomicBool,
     #[cfg(all(test, feature = "test-clock"))]
@@ -333,6 +334,12 @@ pub struct StoreActor<B: SessionBackend> {
     /// A `session.release` this actor recorded, waiting to learn whether the actor deletes the
     /// session at once (`deleted`) or not (`pending`).
     release_waiter: Option<oneshot::Sender<crate::actor::ReleaseOutcome>>,
+    /// The messages that came with the chat, read when the first send had to be compared with them
+    /// (see `sent_before`).
+    came_with_chat: Option<sent_before::CameWithChat>,
+    /// The messages that were sent to the chat's last earlier session here, read by the first send
+    /// that may repeat one of them.
+    sent_to_earlier: Option<Arc<sent_before::SentToEarlier>>,
     /// Where a test stops an import as a crash would.
     #[cfg(test)]
     import_cut: Option<crate::store_import_stage::ImportCut>,
@@ -514,6 +521,7 @@ enum Event {
     Collect,
     AccountLimit(account_limit_pause::TimedPause),
     SpendLimit,
+    SavedReset,
 }
 
 /// The next record of a warm the active run's keep-warm sent, or never when it keeps none.
@@ -622,6 +630,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             restart_waiters: Vec::new(),
             account_limit_timer: None,
             spend_limit_timer: None,
+            saved_reset_wait: None,
             #[cfg(all(test, feature = "test-clock"))]
             spend_boundary_fault: Default::default(),
             #[cfg(all(test, feature = "test-clock"))]
@@ -676,6 +685,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             class_placement: None,
             import_staging: None,
             import_batch: broca_session_store::session::MAX_BATCH_RECORDS,
+            came_with_chat: None,
+            sent_to_earlier: None,
             head_scoped: false,
             release_waiter: None,
             #[cfg(test)]
@@ -845,7 +856,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let stop_reason = match &exit {
             Exit::Idle | Exit::Parked(_) | Exit::WriteFailed(_) => None,
             Exit::Expired(_) => Some("expired"),
-            Exit::Cut(_) => Some("released_or_moving"),
+            Exit::Cut(_) => Some(crate::registry::RELEASED_OR_MOVING),
             Exit::Closed => Some("released"),
             Exit::Stop => Some("shutdown"),
         };
@@ -1067,6 +1078,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             let spend_deadline = self.spend_deadline();
             let spend_due = spend_deadline.is_some_and(|deadline| deadline <= (self.now_ms)());
+            let saved_reset_deadline = self.saved_reset_deadline();
             let wait_for_saved_readiness = self.saved_held_ready();
             let built = media_built(&mut self.media_build);
             let summarized = apply_view::summary_built(&mut self.summary_build);
@@ -1137,6 +1149,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     _ = expiry::wait(account_deadline, &clock) => {
                         Event::AccountLimit(timed_pause.expect("an account-limit timer is armed"))
                     },
+                    _ = expiry::wait(saved_reset_deadline, &clock) => Event::SavedReset,
                     _ = tokio::time::sleep(std::time::Duration::from_millis(250)), if spend_waiting_for_startup => continue,
                     // Only once no command is waiting: the session is idle.
                     () = std::future::ready(()), if collect_due => Event::Collect,
@@ -1185,6 +1198,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     }
                 }
                 Event::SpendLimit => self.wake_spend_limit().await,
+                Event::SavedReset => self.wake_saved_reset().await,
                 Event::Command(None) => return Exit::Closed,
                 Event::Command(Some(command)) => {
                     idle_deadline = idle_after(tokio::time::Instant::now());
@@ -1269,6 +1283,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
             }
             self.release_held_after_steer().await;
+            self.settle_saved_reset_wait().await;
             self.retry_views(commands).await;
             if worked {
                 idle_since = tokio::time::Instant::now();
@@ -1331,7 +1346,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 | Event::IdleDeadline
                 | Event::Collect
                 | Event::AccountLimit(_)
-                | Event::SpendLimit => {
+                | Event::SpendLimit
+                | Event::SavedReset => {
                     unreachable!("no command is read here, and no idle deadline is waited on")
                 }
             }
@@ -1422,6 +1438,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         let _ = reply.send(outcome);
                         return false;
                     }
+                }
+                if let Some(outcome) = self.sent_before(&request, delivery).await {
+                    let _ = reply.send(outcome);
+                    return false;
                 }
                 let run_id = match self.send_run_id(assigned.as_ref(), &key, phases).await {
                     Ok(run_id) => run_id,
@@ -3683,10 +3703,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 StoreRunError::Admission(error) => error.clone(),
                 StoreRunError::Loop(error) => broca_core::RunError::Config(format!("{error:?}")),
             };
-            if let Err(error) = self
-                .end_refused_drain(submission, &active.run_id, error)
-                .await
-            {
+            let settled = if self.waits_for_saved_reset(submission, &error) {
+                Ok(())
+            } else {
+                self.end_refused_drain(submission, &active.run_id, error)
+                    .await
+            };
+            if let Err(error) = settled {
                 // The send stays queued, and the queue behind it waits: the failed append left
                 // the writer poisoned, so a drain now would start a queued send whose start can't
                 // be written either, and end up here again, in a loop. The rest of the run's end
@@ -3704,7 +3727,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 drain = false;
             } else if let Some(reply) = active.admitting {
                 // A send whose sender waited on the run it drained into was queued first: it
-                // remains answered `pending`, now ended with the refusal.
+                // remains answered `pending`, waiting for a saved reset or ended with the refusal.
                 let _ = reply.send(SendOutcome::Pending {
                     submission_id: submission.clone(),
                     send_awaits: None,
@@ -4013,6 +4036,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     .await
             }
         };
+        if self.saved_reset_holds(&first) {
+            return;
+        }
         // An interrupt is first in the queue (`Operations::queue` keeps interrupts ahead of every
         // plain send), so it drains first.
         let own_admission = waiting.as_ref().is_some_and(|(id, _)| id.0 == first);
@@ -4676,158 +4702,6 @@ fn unserved_request(kind: RunKind, _retention: bool, ran: bool) -> Option<&'stat
     }
 }
 
-/// Answers a command that raced the session's close: the caller re-routes through the registry
-/// and reaches the reopened session.
-fn reopen(command: LineageCmd) {
-    const CLOSING: &str = "session actor is closing";
-    match command {
-        LineageCmd::RepairRetention { reply } => {
-            let _ = reply.send(Err(CLOSING.into()));
-        }
-        LineageCmd::ResumeRestart { reply } => {
-            let _ = reply.send(Err(CLOSING.into()));
-        }
-        // The registry can route another resume to a fresh actor.
-        LineageCmd::ResumeHeld { reply } => drop(reply),
-        LineageCmd::AcceptHeldResult { reply, .. } => drop(reply),
-        LineageCmd::HarnessMove { reply, .. } => {
-            let _ = reply.send(None);
-        }
-        LineageCmd::Send { reply, .. } => {
-            let _ = reply.send(SendOutcome::Reopen);
-        }
-        LineageCmd::Import { reply, .. } => {
-            let _ = reply.send(crate::actor::ImportOutcome::Reopen);
-        }
-        LineageCmd::Store { reply, .. } => {
-            let _ = reply.send(crate::store_import::StoreOutcome::Reopen);
-        }
-        LineageCmd::StoreRead { reply, .. } => {
-            let _ = reply.send(crate::store_reads::StoreReadOutcome::Reopen);
-        }
-        LineageCmd::Cancel { reply, .. } | LineageCmd::CancelFrom { reply, .. } => {
-            let _ = reply.send(CancelOutcome::Reopen);
-        }
-        LineageCmd::Retract { reply, .. } => {
-            let _ = reply.send(RetractOutcome::Reopen);
-        }
-        LineageCmd::SessionAdopt { reply, .. } => drop(reply),
-        LineageCmd::SessionRefresh { reply, .. } => {
-            let _ = reply.send(crate::actor::SessionRefreshOutcome::Reopen);
-        }
-        LineageCmd::SessionRefreshPolicy { reply, .. } => {
-            let _ = reply.send(crate::actor::SessionRefreshPolicyOutcome::Reopen);
-        }
-        LineageCmd::SessionFlushPrefix { reply, .. } => {
-            let _ = reply.send(crate::actor::SessionFlushPrefixOutcome::Reopen);
-        }
-        LineageCmd::Release { reply, .. } => {
-            let _ = reply.send(crate::actor::ReleaseOutcome::Reopen);
-        }
-        LineageCmd::Status { reply } => {
-            let _ = reply.send(LineageStatus::Closing);
-        }
-        LineageCmd::RunState { reply, .. } => {
-            let _ = reply.send(Err(CLOSING.into()));
-        }
-        // A closing actor's session is about to go; the report counts it as unanswered.
-        LineageCmd::MemoryReport { reply } => {
-            let _ = reply.send(crate::memory_report::MemoryAnswer::Closing);
-        }
-        LineageCmd::Subscribe { reply, .. } => {
-            let _ = reply.send(crate::actor::SubscribeOutcome::Reopen);
-        }
-        LineageCmd::Warm { reply, .. } => {
-            let _ = reply.send(crate::actor::WarmOutcome::Reopen);
-        }
-        LineageCmd::CutLock { reply, .. } => drop(reply),
-        LineageCmd::CompactionChanged { .. }
-        | LineageCmd::ApplyCompaction { .. }
-        | LineageCmd::CompactionV2 { .. } => {}
-        #[cfg(test)]
-        LineageCmd::PanicInActor => {}
-    }
-}
-
-/// Answers a command this actor doesn't serve yet with its refusal, writing nothing.
-fn refuse(command: LineageCmd) {
-    match command {
-        LineageCmd::CutLock { reply, .. } => {
-            let (release, _) = oneshot::channel();
-            let _ = reply.send(crate::actor::CutLockReply {
-                busy: Some(unserved("moving or folding a session")),
-                busy_run_id: None,
-                release,
-                retired: None,
-            });
-        }
-        LineageCmd::RepairRetention { reply } => {
-            let _ = reply.send(Err(unserved("retention repair")));
-        }
-        LineageCmd::Store { reply, .. } => {
-            let _ = reply.send(crate::store_import::StoreOutcome::Reopen);
-        }
-        LineageCmd::StoreRead { reply, .. } => {
-            let _ = reply.send(crate::store_reads::StoreReadOutcome::Reopen);
-        }
-        LineageCmd::ResumeRestart { reply } => {
-            let _ = reply.send(Err("restart recovery is unavailable on this actor".into()));
-        }
-        LineageCmd::ResumeHeld { reply } => {
-            let _ = reply.send(Err(unserved("a late tool result")));
-        }
-        LineageCmd::AcceptHeldResult { reply, .. } => {
-            let _ = reply.send(Err(unserved("a late tool result")));
-        }
-        LineageCmd::Import { reply, .. } => {
-            let _ = reply.send(crate::actor::ImportOutcome::Error(
-                broca_core::ImportError::Log(unserved("an import")),
-            ));
-        }
-        LineageCmd::RunState { reply, .. } => {
-            let _ = reply.send(Err(unserved("run.status")));
-        }
-        // Served by `handle`; never refused here.
-        LineageCmd::MemoryReport { reply } => {
-            let _ = reply.send(crate::memory_report::MemoryAnswer::Closing);
-        }
-        LineageCmd::Subscribe { reply, .. } => {
-            let _ = reply.send(crate::actor::SubscribeOutcome::Error(unserved("subscribe")));
-        }
-        LineageCmd::Warm { reply, .. } => {
-            let _ = reply.send(crate::actor::WarmOutcome::Error(unserved("session.warm")));
-        }
-        LineageCmd::CompactionChanged { reply } => {
-            let _ = reply.send(Err(unserved("a compaction change")));
-        }
-        LineageCmd::ApplyCompaction { reply, .. } => {
-            let _ = reply.send(Err(unserved("applying a compaction view")));
-        }
-        LineageCmd::CompactionV2 { method, reply, .. } => {
-            let _ = reply.send(Err(
-                broca_core::compaction_v2::protocol::wire::Refusal::new(
-                    "unsupported",
-                    unserved(&method),
-                    None,
-                ),
-            ));
-        }
-        #[cfg(test)]
-        LineageCmd::PanicInActor => {}
-        LineageCmd::Send { .. }
-        | LineageCmd::Status { .. }
-        | LineageCmd::Cancel { .. }
-        | LineageCmd::CancelFrom { .. }
-        | LineageCmd::Retract { .. }
-        | LineageCmd::SessionAdopt { .. }
-        | LineageCmd::SessionRefresh { .. }
-        | LineageCmd::SessionRefreshPolicy { .. }
-        | LineageCmd::SessionFlushPrefix { .. }
-        | LineageCmd::HarnessMove { .. }
-        | LineageCmd::Release { .. } => unreachable!("served by the actor"),
-    }
-}
-
 mod account_limit_pause;
 mod admission;
 mod apply_view;
@@ -4838,6 +4712,7 @@ mod builders;
 mod cache_policy;
 mod collect;
 mod expiry;
+mod harness_export;
 mod harness_freeze;
 mod harness_move;
 mod held;
@@ -4848,6 +4723,7 @@ mod inline_import;
 mod keep_warm;
 mod memory;
 mod mid_run_apply;
+mod move_in;
 mod moved_here;
 mod ordered;
 mod park;
@@ -4863,8 +4739,10 @@ pub(crate) mod restart_shapes;
 mod retention;
 mod retries;
 mod run_start;
+mod saved_reset_wait;
 mod scopes;
 mod send_preview;
+mod sent_before;
 mod service_tier;
 mod shutdown;
 #[cfg(test)]
@@ -4872,6 +4750,8 @@ pub(crate) use shutdown::withdraw_stopped_display;
 mod spend_limit_pause;
 mod steer;
 mod timing;
+mod unserved;
+use unserved::{refuse, reopen};
 mod warm;
 mod writer_requests;
 pub(crate) use warm::run_config as warm_run_config;
@@ -4909,6 +4789,8 @@ mod media_wait_tests;
 #[cfg(test)]
 mod memory_tests;
 #[cfg(test)]
+pub(crate) mod move_in_tests;
+#[cfg(test)]
 mod moved_here_tests;
 #[cfg(test)]
 mod new_heads_tests;
@@ -4927,6 +4809,8 @@ mod reads;
 mod reads_tests;
 #[cfg(test)]
 mod run_events_tests;
+#[cfg(all(test, feature = "test-clock"))]
+mod saved_reset_wait_tests;
 #[cfg(test)]
 mod send_disabled_tools_tests;
 #[cfg(test)]

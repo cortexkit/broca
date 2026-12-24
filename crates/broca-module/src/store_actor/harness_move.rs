@@ -1,23 +1,28 @@
 //! Freezing the chat so that it can move to another harness, and lifting the freeze.
 //!
 //! The first freeze writes one record. From then on the chat takes no new message
-//! (see `harness_freeze`), and what it accepted before runs to its end. The coordinator repeats
-//! the request until the answer says `idle`. Every answer is worked out from the session as it
-//! stands, so a repeated request, a restart in between and a second coordinator task all get the
-//! same truth.
+//! (see `harness_freeze`), and what it accepted before runs to its end, except for a run that needs
+//! a person (`broca_session_loop::freeze`). The coordinator repeats the request until the answer
+//! says `idle`. Every answer is worked out from the session as it stands, so a repeated request, a
+//! restart in between and a second coordinator task all get the same truth. That includes `idle`
+//! itself: it says that no unfinished run and no queued message that starts one is left. Both are
+//! in the session's records, and a frozen session takes neither, so nothing starts afterwards.
 //!
 //! An idle answer to a request for sealed history also names the chat's closed parts. For that the
 //! actor first does what the next step's boundary would do: it applies the view the compaction
 //! provider handed over last, and seals the history before that view's cut. The closed parts end
 //! where that ordinary seal ends; a freeze never picks another place.
+//!
+//! The parts it named stay the answer to the request key that froze the chat, whatever view
+//! arrives later. A coordinator that had the chat summarized under the freeze asks for the same
+//! move with another key, and that request is a step's boundary of its own.
 
 use broca_session_loop::{compaction, Writer as _};
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::record::{HarnessFrozen, HarnessThawed, Record};
-use broca_session_store::session::{NoPartRef, PartRef};
+use broca_session_store::session::NoPartRef;
 use cortexkit_role_llm_runner::sealed::{
-    check_parts, FreezeAnswer, FreezeRequest, FreezeSealedAnswer, FreezeThrough,
-    PartRef as PartName, SealedPart, SealedThrough,
+    check_parts, FreezeAnswer, FreezeRequest, FreezeSealedAnswer, FreezeThrough, SealedPart,
 };
 
 use super::StoreActor;
@@ -25,8 +30,10 @@ use crate::harness_move::{
     check_caller, check_names, AbortRequest, MoveAnswer, MoveCaller, MoveOutcome, MoveRefusal,
     MoveRequest,
 };
+use crate::move_package::{part_ref, view_cuts};
 use crate::store_open::{left, PART_STORE};
 
+mod arrived;
 mod fits;
 
 fn unavailable(what: &str, error: impl std::fmt::Debug) -> MoveRefusal {
@@ -52,11 +59,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             (Ok(()), MoveRequest::Freeze(request)) => {
                 self.freeze_for_move(request).await.map(MoveAnswer::Freeze)
             }
-            (Ok(()), MoveRequest::Abort(request)) => self.thaw(request).await.map(|lifted| {
-                thawed = lifted;
-                MoveAnswer::Aborted
-            }),
+            (Ok(()), MoveRequest::Abort(request)) => {
+                let move_id = request.move_id.clone();
+                match self.thaw(request).await {
+                    Ok(true) => {
+                        thawed = true;
+                        Ok(MoveAnswer::Aborted)
+                    }
+                    Ok(false) => self.drop_arrived(&move_id, &caller).await,
+                    Err(refusal) => Err(refusal),
+                }
+            }
         };
+        if let (true, Some(registry)) = (thawed, &self.registry) {
+            // The packages made under the freeze can't be read any more.
+            registry.drop_packages(&self.key);
+        }
         let _ = reply.send(Some(answer));
         if thawed {
             self.go_on_after_thaw().await;
@@ -93,7 +111,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 self.append_own(record)
                     .await
                     .map_err(|error| unavailable("the freeze could not be saved", error))?;
-                // Each clears its timer now that the session is frozen.
+                // Each clears its timer if the freeze stops what it was armed for: a sign-in's
+                // recheck, a spending limit's, the idle cache's warm-up.
                 self.arm_account_limit().await;
                 self.arm_spend_limit(false).await;
                 self.arm_idle_warm().await;
@@ -143,8 +162,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return Ok(answer);
         }
         if let Some(run) = self.unfinished_run() {
-            // A run without a pause was cut off, and the next open ends it.
-            answer.paused = run.paused.map(|reason| reason.as_str().to_owned());
+            let reported = self.pause_to_report(run);
+            answer.paused = reported.map(|reason| reason.as_str().to_owned());
             return Ok(answer);
         }
         // An idle chat can be left at once, so both ask the same: does this process still do
@@ -157,7 +176,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return Ok(answer);
         }
         if let Some(sealed) = &request.sealed {
-            self.settle_history().await?;
+            self.settle_history(&request.request_key).await?;
             if let Some(parts) = self.closed_parts().await? {
                 let fits = self.last_request_fits(sealed.input_limit).await?;
                 answer.sealed = Some(FreezeSealedAnswer::new(parts, fits));
@@ -202,8 +221,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Ok((queued.count() + steers) as u64)
     }
 
-    /// Applies the view the provider handed over last, and seals the history before its cut.
-    async fn settle_history(&mut self) -> Result<(), MoveRefusal> {
+    /// Applies the view the provider handed over last, and seals the history before its cut, if the
+    /// request with `request_key` may.
+    async fn settle_history(&mut self, request_key: &str) -> Result<(), MoveRefusal> {
         let state = std::sync::Arc::clone(&self.compaction_session);
         let key = self.key.clone();
         let parts = self.parts.clone();
@@ -222,7 +242,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 "the newest compaction view no longer fits; the chat moves under the applied one"
             );
         }
-        if !compaction::cut_waits(&self.session, &state) || !self.may_seal().await? {
+        if !compaction::cut_waits(&self.session, &state) || !self.may_seal(request_key).await? {
             return Ok(());
         }
         let now = (self.now_ms)();
@@ -238,11 +258,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         sealed.map_err(|error| unavailable("the chat's closed messages could not be sealed", error))
     }
 
-    /// Whether the freeze may still seal: only once after the later of the freeze and the last
-    /// turn's end, so that the parts it named don't change when a view arrives afterwards. A seal
-    /// moves every ledger record out of the open log, so either record there means that none ran
-    /// since.
-    async fn may_seal(&self) -> Result<bool, MoveRefusal> {
+    /// Whether the freeze request with `request_key` may still seal.
+    ///
+    /// The key that froze the chat seals only once after the later of the freeze and the last
+    /// turn's end: whoever repeats it asks for the parts it was told, which mustn't change when a
+    /// view arrives afterwards. A seal moves every ledger record out of the open log, so either
+    /// record there means that none ran since. A chat that had nothing to seal then still seals its
+    /// first cut under that key: an applied cut without a border couldn't be named at all.
+    ///
+    /// Any other key always may. Its coordinator let the chat be summarized under the freeze and
+    /// wants the parts to end at the new view's cut. Such a key isn't recorded, so repeated after
+    /// yet another view it names a later end again.
+    async fn may_seal(&self, request_key: &str) -> Result<bool, MoveRefusal> {
+        let freeze = self.session.operations().harness_freeze.as_ref();
+        if freeze.is_some_and(|freeze| freeze.request_key() != request_key) {
+            return Ok(true);
+        }
         let last_run = self
             .session
             .operations()
@@ -262,25 +293,34 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// The chat's closed parts in order: the earlier ones the session was started with, then its
-    /// own sealed history. `None` when it has neither. A session without earlier parts holds the
-    /// whole chat, so when its own history can't be named the answer is `None` as well, and the
-    /// coordinator moves every message. With earlier parts that would lose the older messages, so
-    /// it is refused.
+    /// own sealed history. Empty when it has neither, because nothing was cut away yet.
+    ///
+    /// `None` when there are closed messages that can't be named, or a cut that nothing could be
+    /// sealed before. A session without earlier parts holds the whole chat, so the coordinator can
+    /// still move every message. With earlier parts that would lose the older messages, so it is
+    /// refused.
     async fn closed_parts(&self) -> Result<Option<Vec<SealedPart>>, MoveRefusal> {
         let earlier = self.session.earlier();
         let mut parts: Vec<SealedPart> = earlier
             .iter()
-            .map(|earlier| named(&earlier.store, &earlier.part))
+            .map(|earlier| part_ref(&earlier.store, &earlier.part))
             .collect();
         let unnamed = match self.session.sealed_part().await {
             Ok(own) => {
-                parts.extend(own.map(|own| named(PART_STORE, &own)));
+                parts.extend(own.map(|own| part_ref(PART_STORE, &own)));
                 if parts.is_empty() {
-                    return Ok(None);
-                }
-                match check_parts(&parts) {
-                    Ok(()) => return Ok(Some(parts)),
-                    Err(_) => "incomplete",
+                    match view_cuts(&self.session).await {
+                        Ok(false) => return Ok(Some(parts)),
+                        Ok(true) => "cut_not_sealed",
+                        Err(error) => {
+                            return Err(unavailable("the applied view could not be read", error))
+                        }
+                    }
+                } else {
+                    match check_parts(&parts) {
+                        Ok(()) => return Ok(Some(parts)),
+                        Err(_) => "incomplete",
+                    }
                 }
             }
             Err(NoPartRef::Session(error)) => {
@@ -384,18 +424,4 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.arm_account_limit().await;
         self.arm_idle_warm().await;
     }
-}
-
-fn named(store: &str, part: &PartRef) -> SealedPart {
-    SealedPart::new(
-        PartName::new(store, part.locator.clone(), part.incarnation.clone()),
-        part.position.clone(),
-        part.first,
-        part.tag_before,
-        SealedThrough::new(
-            part.through.ordinal,
-            part.through.mid.clone(),
-            part.through.tag_checkpoint,
-        ),
-    )
 }

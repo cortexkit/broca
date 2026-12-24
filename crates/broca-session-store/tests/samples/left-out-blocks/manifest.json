@@ -1,0 +1,248 @@
+{
+  "archives": [
+    {
+      "address": "0f1e2d3c4b5a6978",
+      "deployment_key": {
+        "id": 5,
+        "secret": "0505050505050505050505050505050505050505050505050505050505050505"
+      },
+      "encrypted": false,
+      "part": {
+        "first": 901,
+        "incarnation": "a58dfe3b72d1d6f520f3b6286bd9e236",
+        "locator": "p1.0f1e2d3c4b5a6978.7229379a03437de6f565905df3907860257c9db93bbfeb3d8a208128afd179da",
+        "position": "s1.9",
+        "tag_before": 40,
+        "through": {
+          "mid": "sample/903",
+          "ordinal": 903,
+          "tag_checkpoint": 47
+        }
+      },
+      "rows": [
+        {
+          "blocks": [
+            {
+              "text": "Which lamp is on?",
+              "type": "text"
+            }
+          ],
+          "entry_facts": {
+            "clean_reply": false,
+            "client_message_id": "client-901",
+            "created_at_ms": 1700000000001,
+            "delivery_mode": null,
+            "delivery_tool_call_id": null,
+            "generated_under": null,
+            "imported_display": {
+              "part_keys": [
+                "0"
+              ]
+            },
+            "kept_notice": null,
+            "legacy_view_seq": null,
+            "marks": null,
+            "mid": "sample/901",
+            "named_speaker": null,
+            "native": false,
+            "no_display_facts": null,
+            "notice": null,
+            "notices": [],
+            "ordinal": 901,
+            "reasoning_summaries": [],
+            "render_tags": false,
+            "rich_ui": null,
+            "run_id": null,
+            "runner_tag_base": null,
+            "send_id": null,
+            "sender": "sample-sender",
+            "tag_base": 40,
+            "usage": null,
+            "written_at_ms": 1700000000000
+          },
+          "media": [],
+          "mid": "sample/901",
+          "ordinal": 901,
+          "origin": null,
+          "role": "user",
+          "turn_facts": null
+        },
+        {
+          "blocks": [
+            {
+              "text": "I can look.",
+              "type": "reasoning"
+            },
+            {
+              "text": "Let me look.",
+              "type": "text"
+            },
+            {
+              "input": {
+                "of": "look"
+              },
+              "tool_call_id": "look",
+              "tool_name": "look",
+              "type": "tool_call"
+            },
+            {
+              "is_error": false,
+              "output": {
+                "kind": "text",
+                "text": "the left one"
+              },
+              "tool_call_id": "look",
+              "type": "tool_result"
+            },
+            {
+              "text": "So it is the left one.",
+              "type": "reasoning"
+            },
+            {
+              "text": "The left one.",
+              "type": "text"
+            }
+          ],
+          "entry_facts": {
+            "clean_reply": false,
+            "client_message_id": "client-902",
+            "created_at_ms": 1700000001001,
+            "delivery_mode": null,
+            "delivery_tool_call_id": null,
+            "generated_under": null,
+            "imported_display": {
+              "left_out": [
+                0,
+                4
+              ],
+              "part_keys": [
+                "0",
+                "1",
+                "2",
+                "3",
+                "4",
+                "5"
+              ]
+            },
+            "kept_notice": null,
+            "legacy_view_seq": null,
+            "marks": null,
+            "mid": "sample/902",
+            "named_speaker": null,
+            "native": false,
+            "no_display_facts": null,
+            "notice": null,
+            "notices": [],
+            "ordinal": 902,
+            "reasoning_summaries": [],
+            "render_tags": false,
+            "rich_ui": null,
+            "run_id": null,
+            "runner_tag_base": null,
+            "send_id": null,
+            "sender": "sample-sender",
+            "tag_base": 41,
+            "usage": null,
+            "written_at_ms": 1700000001000
+          },
+          "media": [],
+          "mid": "sample/902",
+          "ordinal": 902,
+          "origin": {
+            "model_id": "sample-model",
+            "provider_module_id": "sample-provider"
+          },
+          "role": "assistant",
+          "turn_facts": {
+            "calls": [
+              {
+                "call_key": "look/1",
+                "carrier": "sample-runner",
+                "dispatched_at_ms": null,
+                "dispatched_to": null,
+                "finished_at_ms": null,
+                "schema_pin": null,
+                "tool_call_id": "look",
+                "unanswered": null
+              }
+            ],
+            "ordinal": 902
+          }
+        },
+        {
+          "blocks": [
+            {
+              "text": "This is in the message.",
+              "type": "reasoning"
+            },
+            {
+              "text": "Anything else?",
+              "type": "text"
+            },
+            {
+              "text": "And this isn't.",
+              "type": "reasoning"
+            }
+          ],
+          "entry_facts": {
+            "clean_reply": false,
+            "client_message_id": "client-903",
+            "created_at_ms": 1700000002001,
+            "delivery_mode": null,
+            "delivery_tool_call_id": null,
+            "generated_under": null,
+            "imported_display": {
+              "left_out": [
+                2
+              ],
+              "omitted": [
+                0
+              ],
+              "part_numbers": [
+                null,
+                47,
+                null
+              ]
+            },
+            "kept_notice": null,
+            "legacy_view_seq": null,
+            "marks": null,
+            "mid": "sample/903",
+            "named_speaker": null,
+            "native": false,
+            "no_display_facts": null,
+            "notice": null,
+            "notices": [],
+            "ordinal": 903,
+            "reasoning_summaries": [],
+            "render_tags": false,
+            "rich_ui": null,
+            "run_id": null,
+            "runner_tag_base": null,
+            "send_id": null,
+            "sender": "sample-sender",
+            "tag_base": 44,
+            "usage": null,
+            "written_at_ms": 1700000002000
+          },
+          "media": [],
+          "mid": "sample/903",
+          "ordinal": 903,
+          "origin": {
+            "model_id": "sample-model",
+            "provider_module_id": "sample-provider"
+          },
+          "role": "assistant",
+          "turn_facts": null
+        }
+      ],
+      "store": "left-out",
+      "triple": {
+        "harness": "sample",
+        "project_root": "/sample/project",
+        "session": "sample-left-out"
+      }
+    }
+  ],
+  "format": "sealed-archive-sample/1"
+}

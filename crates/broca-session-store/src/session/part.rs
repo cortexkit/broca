@@ -36,7 +36,7 @@ use crate::fold::operations::Enrollment;
 use crate::head;
 use crate::idindex::IdKind;
 use crate::keys::{Cipher, DeploymentKey};
-use crate::record::Record;
+use crate::record::{EntryFacts, Record};
 
 mod backend;
 mod last;
@@ -306,6 +306,16 @@ impl<B: SessionBackend> SealedPart<B> {
         read!(self, reader => reader.entry_by_mid(mid))
     }
 
+    /// The facts of up to `limit` messages that end with message `from`, oldest first, without the
+    /// messages: what they say isn't even decoded. Reads the blocks that hold them.
+    pub async fn facts_back(
+        &self,
+        from: u64,
+        limit: usize,
+    ) -> Result<Vec<Arc<EntryFacts>>, PartError> {
+        read!(self, reader => reader.facts_back(from, limit))
+    }
+
     /// The block with part number `number`, in the numbering `session.entries` serves, or `None`
     /// when it isn't in the part. A binary search: it reads one block for each halving of the
     /// part's blocks.
@@ -381,8 +391,9 @@ impl<B: SessionBackend> SealedPart<B> {
     }
 
     /// The records of the part's session that `id` names, with their seqs, as
-    /// [`Session::find_id`] finds them in a session. Only sealed ones, and the messages they
-    /// belong to can lie after the part: ask for the message to tell. Reads a few index pages and
+    /// [`Session::find_id`] finds them in a session. Only sealed ones. The messages they belong to
+    /// can lie after the part, or an undo dropped them, which leaves these records: ask for the
+    /// message to tell. Reads a few index pages and
     /// one block for each record.
     pub async fn records_by_id(
         &self,

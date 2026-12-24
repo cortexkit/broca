@@ -360,17 +360,27 @@ async fn read_stretch<W: Writer>(
             let last = next_held.map_or(through, |ordinal| ordinal - 1);
             (first, last.min(first + SEALED_BATCH - 1))
         };
-        let read = writer.entries_between(first, last).await?;
-        if !read.iter().map(|stored| stored.ordinal).eq(first..=last) {
-            return Err(LoopError::Parts(format!(
-                "sealed history no longer holds messages {first} to {last}, which a compaction \
-                 view brings back"
-            )));
-        }
-        keep(writer, kept, read).await?;
+        keep(writer, kept, every_entry(writer, first, last).await?).await?;
         next = last + 1;
     }
     Ok(())
+}
+
+/// The sealed messages from `first` to `last`. A read that lacks one of them is an error, so no
+/// request is ever made without it.
+async fn every_entry<W: Writer>(
+    writer: &W,
+    first: u64,
+    last: u64,
+) -> Result<Vec<StoredEntry>, LoopError> {
+    let read = writer.entries_between(first, last).await?;
+    if !read.iter().map(|stored| stored.ordinal).eq(first..=last) {
+        return Err(LoopError::Parts(format!(
+            "sealed history no longer holds messages {first} to {last}, which a compaction view \
+             brings back"
+        )));
+    }
+    Ok(read)
 }
 
 /// Projects `read` and keeps it. An imported tool turn's results can span several rows; the
@@ -640,21 +650,21 @@ async fn counters_before<W: Writer>(
         let mut start = first.ordinal;
         while start > session_first {
             let from = start.saturating_sub(SEALED_BATCH).max(session_first);
-            let read = writer.entries_between(from, start - 1).await?;
+            let read = every_entry(writer, from, start - 1).await?;
             let own = read
                 .iter()
                 .rev()
                 .take_while(|stored| run_of(&stored.state) == Some(run))
                 .count() as u64;
             start -= own;
-            if own < read.len() as u64 || read.is_empty() {
+            if own < read.len() as u64 {
                 break;
             }
         }
         let rules = rules_of(kept, run);
         while start < first.ordinal {
             let through = (start + SEALED_BATCH).min(first.ordinal) - 1;
-            for stored in writer.entries_between(start, through).await? {
+            for stored in every_entry(writer, start, through).await? {
                 if counting.is_none()
                     && starts_counting(&stored.message, &stored.state, after_input)
                 {

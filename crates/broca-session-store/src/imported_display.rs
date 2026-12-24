@@ -5,18 +5,21 @@
 //! say is stated here and nowhere else: a member this file doesn't know is refused at every depth,
 //! so nothing is stored that a reader would later leave out without a word. The nested objects are
 //! those of the runner contract (`RunAttribution`, `RunnerEntry`, `HostPart`, `HostFrame`,
-//! `PartOrder`, `ModelFallback`); their rules are written out here because the contract's own
+//! `PartOrder`, `ModelFallback`, `JoinedSend`); their rules are written out here because the contract's own
 //! types skip members they don't know when they decode.
 //!
 //! [`check`] takes the caller's text rather than a parsed value: a parsed JSON object has already
 //! lost a member that was written twice.
 //!
-//! One rule needs the messages before this one and is left to the writer: how `part_numbers`
-//! continue the numbering that `EntryFacts::tag_base` stands for.
+//! Two rules need more than the value and its message. [`check_own_send`] compares the list of
+//! joined sends with the message's other facts. How `part_numbers` continue the numbering that
+//! `EntryFacts::tag_base` stands for depends on the messages before this one, and is left to the
+//! writer.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::ops::Range;
 
 use broca_protocol::content::{ContentBlock, Message, Role};
 use broca_protocol::json::Json;
@@ -24,7 +27,7 @@ use broca_protocol::tags::compaction::{numbered_parts_of, NumberingKind};
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
-use crate::record::{RideNotice, TurnFacts, Unanswered};
+use crate::record::{EntryFacts, RideNotice, TurnFacts, Unanswered};
 
 /// The most bytes a stored `imported_display` takes, measured on its canonical text.
 pub const MAX_BYTES: usize = 1 << 20;
@@ -68,10 +71,16 @@ members! {
     Run => "run",
     /// The source's runner wrote the message itself.
     RunnerEntry => "runner_entry",
+    /// The id under which the source streamed the message before its host named it. Shown, never
+    /// looked up in place of the message's id.
+    LiveId => "live_id",
     /// `false`: the source never listed the message to a person.
     Listed => "listed",
     /// The blocks the source's host left out of its model requests.
     Omitted => "omitted",
+    /// The blocks that never belonged to the message: thinking that its runner only showed beside
+    /// the reply. An omitted block, in contrast, does belong to it.
+    LeftOut => "left_out",
     /// Each block's part number, or null for a block without one.
     PartNumbers => "part_numbers",
     /// `true`: the message's part numbers can't be established.
@@ -80,6 +89,9 @@ members! {
     HostParts => "host_parts",
     /// The host's fixed text around a person's words in a text block.
     HostFrames => "host_frames",
+    /// The sends that the source's host wrote into this one message: which bytes of its texts are
+    /// whose words.
+    JoinedSends => "joined_sends",
     /// The order each block was announced in while the reply was live.
     PartOrders => "part_orders",
     /// The model that answered in place of the requested one.
@@ -131,6 +143,8 @@ pub enum Problem {
     BadValue,
     /// The array holds nothing, or only nulls that say nothing, which says the same as leaving the member out.
     Empty,
+    /// The array holds one item where only several say anything.
+    TooFew,
     /// The array holds more than [`MAX_ITEMS`] items.
     TooMany,
     /// The array doesn't have one item for each block it must cover.
@@ -143,6 +157,8 @@ pub enum Problem {
     Repeated,
     /// The items aren't in ascending order.
     NotAscending,
+    /// Two items name the same bytes of a text.
+    Overlap,
     /// The member isn't allowed on a message of this role.
     WrongRole,
     /// The value contradicts another member, or the call's `TurnFacts`.
@@ -170,12 +186,14 @@ impl fmt::Display for ImportedDisplayError {
             Problem::MissingMember => ": a required member is absent",
             Problem::BadValue => ": a value the member doesn't take",
             Problem::Empty => ": an empty list",
+            Problem::TooFew => ": fewer than two items",
             Problem::TooMany => ": more than 65,535 items",
             Problem::WrongLength => ": not one item for each block",
             Problem::NoSuchBlock => ": the message has no such block",
             Problem::WrongBlock => ": the block is of another kind",
             Problem::Repeated => ": a block is named twice",
             Problem::NotAscending => ": not in ascending order",
+            Problem::Overlap => ": two ranges overlap",
             Problem::WrongRole => ": not allowed on a message of this role",
             Problem::Contradiction => ": contradicts another stored fact",
         })
@@ -228,6 +246,100 @@ fn whole(problem: Problem) -> ImportedDisplayError {
         block: None,
         problem,
     }
+}
+
+/// Whether `display`, a checked value, has a member that a build which knows only the first version
+/// of an archive's format (`SEALED_IMPORT_FEATURE`) can't read.
+pub(crate) fn needs_second_version(display: &Json) -> bool {
+    [Member::LeftOut, Member::JoinedSends, Member::LiveId]
+        .into_iter()
+        .any(|member| get(display, member).is_some())
+}
+
+/// The value of `member` in `display`, a checked value. Most rows don't have the rarer members' names
+/// anywhere, and then the value isn't parsed.
+pub fn get(display: &Json, member: Member) -> Option<Value> {
+    let name = member.as_str();
+    if !display.text().contains(name) {
+        return None;
+    }
+    display.parse().get(name).cloned()
+}
+
+/// Checks that a message with a list of joined sends names one of them itself, in its own sender,
+/// ids and marks. A reader that doesn't know the list shows the whole message as that send, so it
+/// must be one that exists.
+pub fn check_own_send(facts: &EntryFacts) -> Checked {
+    let display = facts.imported_display.as_deref();
+    let Some(Value::Array(items)) = display.and_then(|value| get(value, Member::JoinedSends))
+    else {
+        return Ok(());
+    };
+    let mark = |name: &str| {
+        facts
+            .marks
+            .as_ref()
+            .and_then(|marks| marks.get(name))
+            .cloned()
+    };
+    let own = [
+        ("sender", facts.sender.as_deref().map(Value::from)),
+        ("send_id", facts.send_id.as_deref().map(Value::from)),
+        (
+            "client_message_id",
+            facts.client_message_id.as_deref().map(Value::from),
+        ),
+        ("notice", mark("notice").filter(|mark| *mark == true)),
+        ("speaks_for", mark("speaks_for")),
+    ];
+    let is_own = |item: &Value| {
+        own.iter()
+            .all(|(name, own)| item.get(*name) == own.as_ref())
+    };
+    if items.iter().any(is_own) {
+        Ok(())
+    } else {
+        At::new(Member::JoinedSends).refuse(Problem::Contradiction)
+    }
+}
+
+/// One of the sends that a host wrote into one stored message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinedSend {
+    /// The block whose text holds the send's words, and their bytes in it.
+    pub block: usize,
+    pub words: Range<usize>,
+    pub sender: String,
+    /// The id that the sender's app gave the message.
+    pub client_message_id: Option<String>,
+}
+
+impl JoinedSend {
+    /// The send's words in `message`, the one that holds it.
+    pub fn words_in<'m>(&self, message: &'m Message) -> Option<&'m str> {
+        text_of(message.content.get(self.block)?)?.get(self.words.clone())
+    }
+}
+
+/// The sends that the message of `facts` holds, in the order of their words. Empty for a message
+/// that is one send or none.
+pub fn joined_sends(facts: &EntryFacts) -> Vec<JoinedSend> {
+    let display = facts.imported_display.as_deref();
+    let Some(Value::Array(items)) = display.and_then(|value| get(value, Member::JoinedSends))
+    else {
+        return Vec::new();
+    };
+    let words = |item: &Value, name: &str| item[name].as_str().map(str::to_owned);
+    let sends = items.iter().map(|item| {
+        Some(JoinedSend {
+            block: position(&item["part"])? as usize,
+            words: offset(&item["start"])?..offset(&item["end"])?,
+            sender: words(item, "sender")?,
+            client_message_id: words(item, "client_message_id"),
+        })
+    });
+    // The values were checked before they were stored.
+    sends.flatten().collect()
 }
 
 /// The place in the value that is being checked.
@@ -364,6 +476,9 @@ impl Row<'_> {
                 at.required(entry, "code", code)?;
                 Ok(())
             }
+            Member::LiveId => is(value.as_str().is_some_and(|id| {
+                (1..=128).contains(&id.len()) && id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            })),
             Member::Omitted => {
                 let mut seen = HashSet::new();
                 for item in at.list(value)? {
@@ -375,9 +490,11 @@ impl Row<'_> {
                 }
                 Ok(())
             }
+            Member::LeftOut => self.left_out(at, value),
             Member::PartNumbers => self.part_numbers(at, value),
             Member::HostParts => self.host_parts(at, value),
             Member::HostFrames => self.host_frames(at, value),
+            Member::JoinedSends => self.joined_sends(at, value),
             Member::PartOrders => self.part_orders(at, value),
             Member::ModelFallback => self.model_fallback(at, value),
             Member::NoticeModes => {
@@ -458,20 +575,45 @@ impl Row<'_> {
         Ok(())
     }
 
+    /// The blocks that `omitted` names.
+    fn omitted(&self) -> HashSet<u64> {
+        let omitted = self.members.get(Member::Omitted.as_str());
+        let blocks = omitted.and_then(Value::as_array).into_iter().flatten();
+        blocks.filter_map(Value::as_u64).collect()
+    }
+
+    /// Such a block is only words to show: a signature, a part number or the mark of an omitted
+    /// block would say that it is a part of the message all the same.
+    fn left_out(&self, at: At, value: &Value) -> Checked {
+        self.only_roles(at, &[Role::Assistant])?;
+        let omitted = self.omitted();
+        let numbers = self.members.get(Member::PartNumbers.as_str());
+        let mut last = None;
+        for item in at.list(value)? {
+            let block = self.block(at, position(item).ok_or(at.error(Problem::BadValue))?)?;
+            let at = at.block(block);
+            ascending(at, &mut last, block)?;
+            let ContentBlock::Reasoning {
+                signature: None, ..
+            } = &self.blocks[block]
+            else {
+                return at.refuse(Problem::WrongBlock);
+            };
+            let number = numbers.and_then(|numbers| numbers.get(block));
+            if number.is_some_and(|number| !number.is_null()) || omitted.contains(&(block as u64)) {
+                return at.refuse(Problem::Contradiction);
+            }
+        }
+        Ok(())
+    }
+
     fn part_numbers(&self, at: At, value: &Value) -> Checked {
         let numbers = at.array(value)?;
         if numbers.len() != self.blocks.len() {
             return at.refuse(Problem::WrongLength);
         }
         let unknown = self.members.contains_key(Member::NumbersUnknown.as_str());
-        let omitted: HashSet<u64> = self
-            .members
-            .get(Member::Omitted.as_str())
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_u64)
-            .collect();
+        let omitted = self.omitted();
         let mut last = 0;
         for (block, number) in numbers.iter().enumerate() {
             let at = at.block(block);
@@ -523,18 +665,83 @@ impl Row<'_> {
             at.required(item, "code", code)?;
             let head = at.required(item, "head_bytes", position)? as usize;
             let tail = at.required(item, "tail_bytes", position)? as usize;
-            let (ContentBlock::Text { text } | ContentBlock::TextWithState { text, .. }) =
-                &self.blocks[block]
-            else {
-                return at.refuse(Problem::WrongBlock);
-            };
+            let text = text_of(&self.blocks[block]).ok_or(at.error(Problem::WrongBlock))?;
             // A reader cuts both off the text to show only the person's words.
             let framed = text.len().checked_sub(tail);
-            if framed
-                .and_then(|end| text.as_str().get(head..end))
-                .is_none()
-            {
+            if framed.and_then(|end| text.get(head..end)).is_none() {
                 return at.refuse(Problem::Contradiction);
+            }
+        }
+        Ok(())
+    }
+
+    /// A reader draws each item as a message of its own, so a wrong range would show one sender's
+    /// words as another's.
+    fn joined_sends(&self, at: At, value: &Value) -> Checked {
+        self.only_roles(at, &[Role::User])?;
+        let items = at.list(value)?;
+        if items.len() < 2 {
+            return at.refuse(Problem::TooFew);
+        }
+        let mut names = vec!["part", "start", "end", "sender", "send_id"];
+        names.extend(["client_message_id", "speaks_for", "notice"]);
+        let mut ranges: Vec<(usize, Range<usize>)> = Vec::with_capacity(items.len());
+        for item in items {
+            let item = at.object(item, &names)?;
+            let block = self.block(at, at.required(item, "part", position)?)?;
+            let at = at.block(block);
+            let text = text_of(&self.blocks[block]).ok_or(at.error(Problem::WrongBlock))?;
+            let start = at.required(item, "start", offset)?;
+            let end = at.required(item, "end", offset)?;
+            if start >= end {
+                return at.field("end").refuse(Problem::BadValue);
+            }
+            if text.get(start..end).is_none() {
+                return at.refuse(Problem::Contradiction);
+            }
+            if let Some((before, words)) = ranges.last() {
+                if (block, start) < (*before, words.start) {
+                    return at.refuse(Problem::NotAscending);
+                }
+                if block == *before && start < words.end {
+                    return at.refuse(Problem::Overlap);
+                }
+            }
+            ranges.push((block, start..end));
+            at.required(item, "sender", nonempty)?;
+            at.optional(item, "send_id", nonempty)?;
+            at.optional(item, "client_message_id", |value| {
+                nonempty(value).filter(|id| {
+                    id.len() <= 64
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                })
+            })?;
+            at.optional(item, "notice", |value| {
+                (value == &Value::Bool(true)).then_some(())
+            })?;
+            if let Some(speaker) = item.get("speaks_for") {
+                let at = at.field("speaks_for");
+                let speaker = at.object(speaker, &["agent_id", "name"])?;
+                at.required(speaker, "agent_id", |value| printable(value, 128))?;
+                at.optional(speaker, "name", |value| printable(value, 64))?;
+            }
+        }
+        // The words inside a frame are one person's message, whole.
+        let frames = self.members.get(Member::HostFrames.as_str());
+        for frame in frames.and_then(Value::as_array).into_iter().flatten() {
+            let named = [&frame["part"], &frame["head_bytes"], &frame["tail_bytes"]].map(offset);
+            let [Some(part), Some(head), Some(tail)] = named else {
+                continue;
+            };
+            let Some(text) = self.blocks.get(part).and_then(text_of) else {
+                continue;
+            };
+            let words = head..text.len().saturating_sub(tail);
+            let mut of_part = ranges.iter().filter(|(block, _)| *block == part);
+            if of_part.next().map(|(_, range)| range) != Some(&words) || of_part.next().is_some() {
+                return at.block(part).refuse(Problem::Contradiction);
             }
         }
         Ok(())
@@ -693,6 +900,24 @@ fn ascending(at: At, last: &mut Option<usize>, value: usize) -> Checked {
 /// A u32, as positions, byte counts and orders are written.
 fn position(value: &Value) -> Option<u32> {
     u32::try_from(value.as_u64()?).ok()
+}
+
+/// A place in a text, or its length.
+fn offset(value: &Value) -> Option<usize> {
+    usize::try_from(value.as_u64()?).ok()
+}
+
+fn text_of(block: &ContentBlock) -> Option<&str> {
+    match block {
+        ContentBlock::Text { text } | ContentBlock::TextWithState { text, .. } => Some(text),
+        _ => None,
+    }
+}
+
+/// 1 to `most` bytes of printable ASCII, as an agent's id and name are.
+fn printable(value: &Value, most: usize) -> Option<&str> {
+    nonempty(value)
+        .filter(|text| text.len() <= most && text.bytes().all(|b| (0x20..=0x7e).contains(&b)))
 }
 
 fn nonempty(value: &Value) -> Option<&str> {

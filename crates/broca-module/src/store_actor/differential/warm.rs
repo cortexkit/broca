@@ -401,21 +401,21 @@ async fn reboot_an_automatic_session(sent_at_ms: u64, class: Option<&str>) -> Re
     reboot_with(sent_at_ms, class, None).await
 }
 
-/// As [`reboot_an_automatic_session`], with `last` written after the module stopped.
-async fn reboot_with(
+/// A session of class `class` that keeps its cache warm by itself, run to its end on a module
+/// serving `dir`. Its last request reached the provider at `sent_at_ms`.
+async fn an_automatic_session(
+    dir: &std::path::Path,
+    sent: &Arc<Mutex<Vec<Vec<u8>>>>,
     sent_at_ms: u64,
     class: Option<&str>,
-    last: Option<broca_session_store::record::Record>,
-) -> Reboot {
-    let dir = scratch();
+) -> (LineageRegistry, BindIdentity) {
     let config = warmable();
-    let sent = Arc::default();
     let registry = registry_at(
-        &dir,
+        dir,
         true,
         Some(&config),
         vec![attempted_step("a1", "hello", sent_at_ms)],
-        &sent,
+        sent,
         Cipher::None,
     )
     .await;
@@ -452,6 +452,19 @@ async fn reboot_with(
         }
     })
     .await;
+    (registry, key)
+}
+
+/// As [`reboot_an_automatic_session`], with `last` written after the module stopped.
+async fn reboot_with(
+    sent_at_ms: u64,
+    class: Option<&str>,
+    last: Option<broca_session_store::record::Record>,
+) -> Reboot {
+    let dir = scratch();
+    let config = warmable();
+    let sent = Arc::default();
+    let (registry, key) = an_automatic_session(&dir, &sent, sent_at_ms, class).await;
     assert!(registry.stop_and_seal().await);
     let reboot = registry_at(&dir, true, Some(&config), Vec::new(), &sent, Cipher::None).await;
     assert!(reboot.slot_state(&key).is_none());
@@ -475,19 +488,10 @@ async fn reboot_with(
     let warm = reboot.handle().has_idle_warm(&key);
     let opened = reboot.slot_state(&key).is_some();
     let due_ms = reboot.handle().idle_warm_due_ms(&key);
-    // A real run is the one stop that leaves the session free to arm again. A status read of a
-    // closed session answers from the store, so the actor is opened as the sweep used to.
+    // Stopped as a real run stops it, which leaves the session free to arm again. A status read of
+    // a closed session answers from the store, so the actor is opened as the sweep used to.
     reboot.handle().stop_idle_warm(&key, "real_run");
-    let actor = reboot
-        .actor_for_mode(&key, None, None, true, None)
-        .await
-        .unwrap();
-    let (reply, response) = tokio::sync::oneshot::channel();
-    assert!(actor
-        .send(crate::actor::LineageCmd::Status { reply })
-        .await
-        .is_ok());
-    response.await.unwrap();
+    open_actor(&reboot, &key).await;
     let actor_due_ms = reboot.handle().idle_warm_due_ms(&key);
     assert!(reboot.stop_and_seal().await);
     std::fs::remove_dir_all(dir).unwrap();
@@ -498,6 +502,47 @@ async fn reboot_with(
         due_ms,
         actor_due_ms,
     }
+}
+
+/// Opens the session's actor, and returns once it serves commands.
+async fn open_actor(registry: &LineageRegistry, key: &BindIdentity) {
+    let actor = registry
+        .actor_for_mode(key, None, None, true, None)
+        .await
+        .unwrap();
+    let (reply, response) = tokio::sync::oneshot::channel();
+    assert!(actor
+        .send(crate::actor::LineageCmd::Status { reply })
+        .await
+        .is_ok());
+    response.await.unwrap();
+}
+
+/// A move to another computer takes a chat and is called off before it publishes anything. The
+/// chat's next open gives it the warm-up back that the move stopped, due when it was before.
+#[tokio::test]
+async fn an_aborted_move_to_another_computer_gives_the_stopped_warm_back() {
+    let (dir, sent) = (scratch(), Arc::default());
+    let now = crate::actor::epoch_ms();
+    let (registry, key) = an_automatic_session(&dir, &sent, now, Some("head")).await;
+    let due = registry.handle().idle_warm_due_ms(&key);
+    assert!(due.is_some(), "a warm is due");
+    let taken = registry
+        .lock_move_sessions_with_mode(
+            std::slice::from_ref(&key),
+            false,
+            crate::registry::CutLockMode::Mutate,
+        )
+        .await
+        .unwrap();
+    assert!(taken.holds_tenure(&key), "the actor closed for the move");
+    assert!(!registry.handle().has_idle_warm(&key));
+
+    drop(taken);
+    open_actor(&registry, &key).await;
+    assert_eq!(registry.handle().idle_warm_due_ms(&key), due);
+    assert!(registry.stop_and_seal().await);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Warming follows the session's cache policy, not its class: a session with no class whose
@@ -590,7 +635,7 @@ async fn harness_freeze_waits_for_a_warm_that_is_being_sent() {
         let answer = side.registry.route_harness_move(&side.key, caller, request);
         match answer.await.unwrap() {
             MoveAnswer::Freeze(answer) => answer,
-            MoveAnswer::Aborted => panic!("a freeze is answered as one"),
+            _ => panic!("a freeze is answered as one"),
         }
     };
     let during = async {

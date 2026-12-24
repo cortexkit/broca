@@ -430,7 +430,7 @@ session.head {} → { incarnation, history_version, first_ordinal?, last_ordinal
                        fallback?: { requested, answered, since_ms, until, until_ms?, category?, remaining_replies? },
                        title?, model?: { provider, model, variant? }, usage?,
                        sender?: { modes, interrupt, owner?: true }, last_run_rich_ui? }
-session.warm { lineage_id? }
+session.warm { lineage_id? } (owner only)
     → { request_body_sha256, warm_body_sha256, cache_read_tokens?, cache_write_tokens?,
         input_tokens?, ttl_ms, expires_at_ms, expiry_basis: "estimated" } (§4a)
 run.result { run_id } → { run_id, state, usage, reason?, error?, final_message?: { ordinal, mid, text } }
@@ -482,6 +482,8 @@ Imported or adopted messages without one omit `model` (unknown); the projection
 never guesses or copies the session's current model. Messages written by a run keep theirs.
 Display rows alone expose the output-reference descriptors from §9.13: the reply
 set on `row.output_refs`, and each opted-in call's set on its tool-call part.
+A reply's row has none of them while a reference in it leads into an earlier part of the chat that
+can't be read; `session.output_refs` then refuses that reply's set as `sealed_part_unreadable`.
 Default `session.read`, `run.status`, stored messages and subscribe bytes are unchanged.
 
 Read-entry `written_at` is an optional Unix-millisecond time in the **entry envelope**, never
@@ -496,6 +498,9 @@ never zero.
 model. `cut` identifies the entry just before it, using that entry's compaction digest and
 Unix-millisecond creation time. Without a marker for the applied view, a nonempty chat reports
 `first_ordinal: 1` and omits `cut`. Ordinary reads still start at 1 on compacted chats.
+After a move, `cut` can name the last message of the chat's earlier parts. While that part can't be
+read, the head reports no cut, and the next request tries again. The head in a release's
+`revision_changed` refusal names such a cut only if a head has read that message before.
 
 `session.head.model` is the latest recorded next-send selection. Broca declares the
 `head_selection` capability group in `role.describe`; it lets an admitted creating plan or
@@ -1067,6 +1072,8 @@ what it cost.
   session's last request, rebuilt from its records and rendered from the frozen config; it is sent
   only if it renders to the digest its step recorded, else refused `warm_prefix_unavailable`. A
   running run is never a refusal.
+- **Who may ask.** Only the session's owner, because a warm is a paid request on the session's
+  account. Anybody else is refused `scope_owner_mismatch`, whatever state the session is in.
 - **Refusals**, each decided before anything is sent and with a pinned golden body under
   `crates/broca-wire/tests/golden/warm_refusal.*.json` (`code` equals `detail.kind`):
   `lineage_changed`, `run_paused`, `account_walled` (the latest attempt hit
@@ -1347,7 +1354,9 @@ and optional persona text remain invalid. Optional tool fetches have a five-seco
 inside the shared admission deadline. An unavailable, invalid or stale optional provider
 is absent, not a launch refusal; its paired text is absent too. Broca removes that provider's
 whole composition entry and fetches surviving system text again against the admitted
-composition. When no optional tool provider is absent, tools and text are fetched in the
+composition. A provider with a tool item gets the same `params` and `preset` in that second
+request, because it writes its text for the tools it is asked for; it has to answer the planned
+tools again, and the tools of its first answer are the ones frozen. When no optional tool provider is absent, tools and text are fetched in the
 original single parallel round. The frozen baseline uses
 the admitted digest and one absence entry per removed item (`kind: "tool"` or
 `"system_text"`, a flat `reason`, and `provider_code` for provider refusals). Later sends
@@ -1846,6 +1855,9 @@ directory revives the session; nothing about it was destroyed.
 The exact `broca-unscoped-v1` storage namespace is exempt: it is never a filesystem
 directory, even if a directory with that name exists in the process's working directory.
 Legacy directory-root sessions retain the guard.
+A scoped session is also accepted when the folder its scope names (`workdir`) exists: a session
+keeps its `project_root` when it moves to another computer, where that path means nothing. The
+refusal then names `workdir`.
 
 **This is deliberate.** Writes create durable state under a key derived from the bind
 triple, and appending new state beneath a root that is gone (or running tools there) is
@@ -2029,6 +2041,27 @@ keep their existing behavior and omit this diagnostic.
   pool, an account hold, or a quota-related `no_route` or `pin_unavailable`), the run error
   reports routing's wait as `error.retry_after_secs` when available, not as `error.resets_at_ms`.
   Routing's recheck time does not tell callers when the provider's usage window refills.
+- **Waiting while a saved reset is used:** when every account a request may use has reached the
+  provider's limit, routing can have one of the person's saved resets used, and meanwhile
+  answers with `detail.waiting_for: saved_reset` and a time to ask again. Broca waits for it in
+  two places. A send in the queue whose run is refused with `no_route`,
+  `detail.reason: concurrency_full` and that member stays queued: its sender hears `pending`,
+  `session.send_status` keeps saying `pending`, and its run is asked for again under the same
+  run id. The session stays open and takes every command. Later sends queue behind it, an
+  interrupting send goes ahead at once, `session.retract` takes it back, and `run.cancel`
+  answers `not_active`, as for any queued send. A step at a quota wall waits in place when the
+  continuation's `hold` or its `concurrency_full` refusal carries the member; `run.status` stays
+  `active` with `step.phase: retrying`, and a cancel or a shutdown ends the wait at once. Broca
+  asks again at the time routing names, no sooner than 1 second and no later than 15 seconds
+  from the answer. An answer 90 seconds after the first one, any other value of `waiting_for`
+  and an answer without a time have the effect described above. Nothing about the wait is
+  recorded: after a restart a queued send asks again by itself, and an interrupted step is sent
+  again. A send started directly, whose caller waits for the answer, is refused at once with
+  `resets_at_ms`.
+- **The run's own account after a quota wall:** routing may offer an account that already
+  refused the step, once it has seen the account open again. The step takes such an account
+  once more. An account that refused the step twice, or that lost its sign-in during the step,
+  is not taken, also after a restart.
 - **Run ids survive restart:** run-keyed ops find a run through the session store's id index,
   and a resumed run keeps its original `run_id`.
 - **Busy-vs-stale:** `session.send` on a live-active lineage returns `session_busy{run_id,
@@ -2225,6 +2258,12 @@ the pin encodes the tool name, schema digest and semantics version frozen at dis
 Both read envelopes and display rows
 use the same stored strings, not a current tool catalog. A prepared call declined before
 dispatch keeps its key but has no dispatch schema pin.
+`reply_model: {provider, model}` on an assistant entry names the model that wrote it, as recorded
+with it; `REPLY_MODEL_SERVED` keeps it off until every reader of a move package knows it.
+`joined_sends: [{part, start, end, sender, …}]` on a user entry says that another runner's host wrote
+several sends into this one message, and which bytes of its texts are whose words. The entry and its
+display-history row carry it, for messages that came with a chat and for closed ones. Broca never
+joins sends itself, so no other message has it, and raw history leaves it out.
 
 For sessions held by `broca-session-store`, an assistant reply routed to the refusal fallback
 carries `model_fallback: {requested, answered, by, cause, category?}` on a `session.read` entry
@@ -3123,6 +3162,28 @@ such as empty text and tool results, where `part` is only a position. Older list
 members even for served parts. List access alone is enough to get these values before a plan
 admits `session.entries`.
 
+A chat that moves to another harness is frozen first, with `harness_move.freeze` on its session.
+Broca answers this operation as an unknown method until it is switched on
+(`broca_module::sealed_history::SERVED`). From the first freeze the session refuses new messages
+with `session_moving`. What it accepted before still finishes, and the coordinator asks again until
+the answer says `idle: true`:
+
+- A run that waits for a restart, for an account's limit, or for a tool's late result goes on by
+  itself. The answer is `idle: false` without `paused`.
+- A run that needs a person stays where it is until `harness_move.abort` lifts the freeze: a
+  sign-in, a spending limit, or a held call whose provider gave `consent`, `login_handoff` or
+  `login_capture` as its reason. The answer names it in `paused` as `auth_required`, `spend_limit`
+  or `tool_held`. `awaits.party` stays `runner` for every held call. One call for a person keeps
+  its whole batch. What arrives meanwhile starts nothing and isn't lost: late results are saved,
+  and after the abort the run takes them.
+- A run whose account limit is known to last more than 15 minutes from now is named as well, as
+  `account_limit`. It keeps its timer, so it goes on at that time if the freeze still stands.
+- After `idle: true` nothing runs in the session until the freeze is lifted, in this process or a
+  later one. The late result of a call that was handed back is queued as a notice, counted in
+  `queued`, and taken by the next turn after an abort.
+- The cache is not kept warm while the chat is frozen, apart from the tool waits of a run that is
+  going.
+
 `session.install_view {view, tag_checkpoint?}` accepts the checkpoint only when it equals the
 highest imported part number, counting from `tag_floor`. Otherwise it refuses
 `tag_checkpoint_mismatch` with `detail: {expected, sent}` and does not install the view. A repeat
@@ -3174,6 +3235,85 @@ are exact for a source newest, or both `unminted:` markers for an added newest. 
 line reports the count and reason. The wrapper prevents this partial rehearsal list from
 being mistaken for a real import reply, and contains no message content. `--tag-floor` requires
 `--moves-out`; seeding also validates that imported part numbers fit above that floor.
+
+### Moving a chat between harnesses without copying its closed history
+
+With the `harness_switch` setting on ([settings](settings.md#harness_switch)), broca serves the
+`harness_move` and `sealed_history` groups of the `llm-runner/v1` role (sections 9.29 and 9.31 of the role's
+contract, `CONTRACT.md` of the `cortexkit-role-llm-runner` crate).
+`role.describe` then lists both groups and their nine operations, with the members
+
+```json
+{"harness_move": {"format": "harness-move/v1", "exports": ["broca"], "imports": ["broca"]},
+ "sealed_history": {"store": "broca", "reads": ["broca", "thalamus-harness"]}}
+```
+
+With the setting off, the answer has none of this and the operations are unknown methods, except
+where one ends a move that began while the setting was on (below). The manifest never names them,
+because it is sent before broca has its settings.
+
+The module that owns a chat moves it. It freezes the chat's session, exports the messages in use
+for the runner that takes them, and has that runner import them. The closed messages stay where
+they were written, as *sealed parts* that the new session names. After the new session has started,
+the old one is left, for good.
+
+| Operation | On the route of | Answers | Refusals of its own |
+| --- | --- | --- | --- |
+| `harness_move.freeze {move_id, request_key, sealed?}` | the old session | `{idle, queued, paused?, through?, sealed?}`; ask again until `idle` | `harness_move_conflict`, `harness_move_key_reused`, `sealed_history_required`, `sealed_history_unavailable {reason}`, `session_left` |
+| `harness_move.export {move_id, through_mid, reader, request_key, sealed?}` | the old session | `{package_id, format, bytes, sha256, entries, media}` | `harness_move_not_frozen`, `harness_move_source_advanced {newest_mid}`, `harness_move_unsupported {harness}`, `harness_move_key_reused`, `sealed_history_required`, `sealed_history_unavailable {reason}`, `session_left` |
+| `harness_move.package_page {package_id, offset, limit}` | any session | `{package_id, offset, data_base64, sha256, next_offset}` | `harness_move_package_gone` |
+| `harness_move.media_page {package_id, media_ref, offset, limit}` | any session | the same, with `media_ref` | `harness_move_package_gone` |
+| `harness_move.import {package, move_id, to, model, session_name?, request_key, sealed?}` | the new session | `{session_id_new, session_ref_new, list?}` | `harness_move_package_invalid {reason, line?}`, `harness_move_source_unavailable`, `harness_move_package_gone`, `harness_move_numbering_differs {source_entry}`, `harness_move_unsupported {harness}`, `harness_move_key_reused`, `message_id_repeated {mid}`, `sealed_part_unreadable {through, reason}`, `session_exists`, `session_left` |
+| `harness_move.abort {move_id, request_key}` | the old or the new session | `{}` | `harness_move_started`, `harness_move_conflict`, `harness_move_key_reused`, `session_left` |
+| `harness_move.release_package {package_id}` | any session | `{}` | |
+| `sealed_history.leave {move_id, request_key}` | the old session | `{}` | `session_not_frozen` |
+| `sealed_history.release_part {part, request_key}` | any session | `{released}` | `sealed_part_in_use` |
+
+Each of them also answers `invalid_params {field}` for a request it can't read, and `transient`
+when the same request may succeed later.
+
+**Who may ask.** Only the module that owns the session, on a route of its own and not on one of a
+flow or a run. A page is also read by the module that the export named as `reader`. Everyone else
+is refused `harness_move_not_permitted`, before anything about the chat is said: not whether it is
+frozen, was left, or came from elsewhere. broca checks this itself for each operation, from the
+principal and the scope that the daemon stamped on the route.
+
+**What the operations rely on.**
+
+- While a chat is frozen, `session.send` is refused `session_moving` and reads are answered. What
+  the chat had accepted before runs to its end.
+- An export stores only a receipt. Each page is cut from a package made again from the frozen
+  session, so the same bytes come after a restart. A package can be read for 24 hours, and until
+  the freeze is lifted, a later freeze seals more messages, the session is left or the package is
+  released.
+- A freeze with `sealed` seals the messages before the cut of the applied view. The same move may
+  ask again under a new `request_key`, for example after the chat was summarized: broca then
+  applies the newer view and answers the later end of the sealed messages. The first key keeps its
+  answer.
+- A chat that never closed a message answers an empty list of parts. Its package holds every
+  message, and it needs no part afterwards. When a view cuts but nothing before its cut can be
+  sealed, `idle` comes without `sealed`, and the export is refused `sealed_history_unavailable
+  {reason: "cut_not_sealed"}`.
+- An import reads the package of another runner on a route to that runner's `llm-runner/v1` role,
+  and a package of broca itself directly. It publishes the new session whole or not at all.
+- A message that reached the chat before it moved isn't run again. A `session.send` with the
+  `client_message_id` and the sender of a message that came along, or of one of the newest 4,096
+  sealed messages of broca's last session of the chat, is answered as delivered with that
+  message's id. For sealed messages this holds for seven days before and after the import. The
+  same ids with another text are refused `send_id_reuse {field: "client_message_id"}`.
+- `harness_move.abort` in the old session lifts the freeze. In the new session it deletes what the
+  same move brought there, as long as no message was sent to it; after that it is refused
+  `harness_move_started`. For any other move it changes nothing and answers `{}`.
+- Every request can be repeated after a lost answer or a restart, and gets the answer it would have
+  had.
+
+**With the setting off,** broca still answers what ends a move: `harness_move.abort` for a session
+that a move has ever frozen or that a move has brought to broca, `sealed_history.leave` for a
+session that a move has ever frozen, and `sealed_history.release_part` for a part whose session was
+left. These aren't declared then, and a caller who may not use them gets `unknown_method`, like
+everyone for every other chat. A package that is being read when the setting is turned off can't be
+read further, so its move has to be aborted. Reads across a chat's parts, the refusals of a frozen
+or left session, and the keeping of parts don't depend on the setting.
 
 ### Restoring the new storage from a backup
 

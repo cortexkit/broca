@@ -154,6 +154,63 @@ fn a_thought_keeps_its_signature_for_the_same_model_only() {
     }
 }
 
+/// The next request needs the model that made the signature, so what else names a model gives way.
+/// Without a signature, the reply's recorded model counts, and not the maker of a dropped one.
+#[test]
+fn a_kept_signature_decides_which_model_a_reply_names() {
+    let mut reply = row(
+        1,
+        0,
+        Role::Assistant,
+        vec![thought("0", Some("look it up"), Some(10))],
+    );
+    reply.signatures = vec![signed("0", "model", "x")];
+    let recorded = json!({"provider": "example-provider", "model": "another"});
+    let maker = json!({"provider": "provider", "model": "model"});
+    for told in [None, Some(&recorded)] {
+        let mut reply = reply.clone();
+        if let Some(told) = told {
+            set(&mut reply, json!({ "reply_model": told }));
+        }
+        let kept = page(vec![reply.clone()], keep(SignatureForm::Anthropic));
+        assert_eq!(
+            kept.rows[0].message.origin,
+            Some(ModelHandle::new("provider", "model"))
+        );
+        let read = crate::restore(&kept.rows).unwrap();
+        assert_eq!(read[0].facts["reply_model"], maker);
+
+        let dropped = page(vec![reply], Signatures::Drop);
+        let read = crate::restore(&dropped.rows).unwrap();
+        assert_eq!(read[0].facts.get("reply_model"), told);
+    }
+}
+
+/// Normalizing gives a signed reply the fact that its signature says. A row takes the signature's
+/// model all the same if the fact names another one: a request sends the thinking back only to the
+/// model in the origin, and any other model's provider refuses it.
+#[test]
+fn a_row_names_the_signatures_model_beside_another_fact() {
+    let mut reply = row(
+        1,
+        0,
+        Role::Assistant,
+        vec![thought("0", Some("look it up"), Some(10))],
+    );
+    reply.signatures = vec![signed("0", "model", "x")];
+    let form = keep(SignatureForm::Anthropic);
+    let mut reply = crate::normalize(reply, &form).unwrap();
+    set(
+        &mut reply,
+        json!({"reply_model": {"provider": "example-provider", "model": "another"}}),
+    );
+    let page = [reply];
+    let mut answers = Answers::of(&page).unwrap();
+    let stored = encode_row(&page, 0, &mut answers, &form, true).unwrap();
+    let origin = Some(ModelHandle::new("provider", "model"));
+    assert_eq!(stored.message.origin, origin);
+}
+
 #[test]
 fn gemini_signs_thoughts_calls_and_texts() {
     let mut reply = row(

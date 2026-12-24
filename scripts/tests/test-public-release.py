@@ -210,6 +210,16 @@ class Workflow(unittest.TestCase):
         self.assertLess(max(packaging), check)
         self.assertLess(check, upload)
 
+    def test_every_platform_checks_that_the_finished_program_names_its_commit(self):
+        steps = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']['steps']
+        check, = [i for i, step in enumerate(steps) if 'check-commit' in step.get('run', '')]
+        self.assertEqual(set(steps[check]), {'name', 'run'})
+        self.assertEqual(steps[check]['run'], 'python scripts/release/release.py check-commit '
+                         '"dist/ck-broca-$PLATFORM.zip" "$(git rev-parse HEAD)"')
+        upload, = [i for i, step in enumerate(steps)
+                   if step.get('uses', '').startswith('actions/upload-artifact@')]
+        self.assertLess(check, upload)
+
     def test_linux_uses_pinned_zigbuild_before_checking_glibc(self):
         build = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']
         linux = {row['platform']: row for row in build['strategy']['matrix']['include']
@@ -839,6 +849,19 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
                 if status:
                     self.assertIn(f'ck-broca in {path} contains {marker}', run.stderr)
 
+    def test_a_program_that_does_not_name_its_commit_is_refused(self):
+        path, commit = 'ck-broca-windows-x64.zip', 'c' * 40
+        for contents, notices, named, status in (
+                (f'binary {commit}', 'notices', commit, 0),
+                ('binary', commit, commit, 2),
+                (f'binary {commit}', 'notices', 'd' * 40, 2),
+                (f'binary {commit}', 'notices', commit[:12], 2)):
+            with self.subTest(contents=contents, named=named):
+                self.write_archive(self.root / path, [('ck-broca.exe', contents), (NOTICES, notices)])
+                run = subprocess.run([sys.executable, 'scripts/release/release.py', 'check-commit', path, named],
+                                     cwd=self.root, env=self.env, text=True, capture_output=True, timeout=20)
+                self.assertEqual(run.returncode, status, run.stdout + run.stderr)
+
     def test_a_windows_cargo_home_is_found_with_either_separator_and_any_case(self):
         path = 'ck-broca-windows-x64.zip'
         self.write_archive(self.root / path, [
@@ -1135,6 +1158,14 @@ print(json.dumps({'id': 'fixture', 'status': os.getenv('NOTARY_RESULT', 'Accepte
 assert args == ['--print', 'sysroot']
 print(os.environ.get('SYSROOT', '/fixture/toolchain'))
 ''')
+        self.stub('git', '''
+if args == ['rev-parse', 'HEAD']:
+    print('c' * 40)
+elif args == ['show', 'HEAD:Cargo.lock']:
+    print('fixture lock')
+else:
+    sys.exit(f'unexpected git call: {args}')
+''')
         # Git Bash's converter: `/d/a/broca` becomes `D:\a\broca`, a Windows name stays as it is.
         self.stub('cygpath', r'''
 assert args[0] == '-w' and len(args) == 2
@@ -1144,6 +1175,19 @@ if path.startswith('/'):
     path = drive.upper() + ':\\' + rest.replace('/', '\\')
 print(path)
 ''')
+
+    def test_the_build_is_told_its_commit_and_lock_file(self):
+        self.stub_toolchain()
+        self.stub('cargo', '''
+stamp = {name: value for name, value in os.environ.items() if name.startswith('CK_BUILD_')}
+with open(os.environ['CALLS'], 'a') as log:
+    log.write(json.dumps(['cargo-stamp', stamp]) + '\\n')
+''')
+        run = self.run_step('build-binaries', TARGET=TARGETS['linux-x64'], CK_BUILD_REV='another')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(self.events('cargo-stamp')[-1], {
+            'CK_BUILD_STAMPED': '1', 'CK_BUILD_REV': 'c' * 40,
+            'CK_BUILD_LOCK_DIGEST': hashlib.sha256(b'fixture lock\n').hexdigest()})
 
     def build_flags(self, platform, before):
         """Return the flag variables that every Cargo call of the build saw."""

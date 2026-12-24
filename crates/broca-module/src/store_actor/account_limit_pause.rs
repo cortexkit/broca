@@ -192,7 +192,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 
     pub(super) async fn arm_account_limit(&mut self) {
         self.account_limit_timer = None;
-        if self.harness_frozen() || self.run.is_some() {
+        if self.freeze_keeps_run() || self.run.is_some() {
             return;
         }
         match self.current_account_limit().await {
@@ -219,7 +219,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     pub(super) async fn wake_account_limit(&mut self, expected: TimedPause) -> Result<(), String> {
-        if self.harness_frozen() {
+        if self.freeze_keeps_run() {
             self.account_limit_timer = None;
             return Ok(());
         }

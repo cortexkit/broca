@@ -12,7 +12,7 @@ use super::*;
 
 /// What `session.apply_view` answers for a view that cuts through `mid`: `accepted`, or the
 /// refusal.
-async fn cut(side: &Side, version: u64, mid: &str) -> Value {
+pub(super) async fn cut(side: &Side, version: u64, mid: &str) -> Value {
     let through = mid.to_owned();
     let view = View::seal(version, vec![Edit::new(version, EditOp::Cut { through })]);
     let params = json!({ "view": view });

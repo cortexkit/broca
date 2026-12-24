@@ -55,6 +55,14 @@ for flag in "${rust_flags[@]}"; do
 done
 export "$variable=$flags"
 
+# The programs say which commit they were built from; `ck provenance` shows it to a person who
+# reports a problem. The lock file is read from Git, because a Windows checkout may change its
+# line ends.
+CK_BUILD_REV=$(git rev-parse HEAD)
+if command -v sha256sum > /dev/null; then sha256=(sha256sum); else sha256=(shasum -a 256); fi
+CK_BUILD_LOCK_DIGEST=$(git show HEAD:Cargo.lock | "${sha256[@]}" | cut -d' ' -f1)
+export CK_BUILD_STAMPED=1 CK_BUILD_REV CK_BUILD_LOCK_DIGEST
+
 cargo check --locked -p broca-module-serve --bin ck-broca --target "$TARGET"
 cargo check --locked -p broca-module-serve --bin broca-session --target "$TARGET"
 build=(build --target "$TARGET")

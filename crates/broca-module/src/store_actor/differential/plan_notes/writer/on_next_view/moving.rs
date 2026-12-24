@@ -12,11 +12,15 @@ use cortexkit_role_llm_runner::sealed::{
     FreezeAnswer, FreezeDestination, FreezeRequest, FreezeSealedRequest, SealedPart,
 };
 
+mod again;
 mod crashes;
 mod earlier;
 mod fits;
 mod keys;
 mod leaving;
+// Its test needs the large stack that only tests with a test clock have.
+#[cfg(feature = "test-clock")]
+mod source_name;
 mod waiting;
 
 type Sender = mpsc::Sender<LineageCmd>;
@@ -65,7 +69,7 @@ async fn try_freeze(
 ) -> Result<FreezeAnswer, MoveRefusal> {
     match ask_as(commands, coordinator(), MoveRequest::Freeze(request)).await? {
         MoveAnswer::Freeze(answer) => Ok(answer),
-        MoveAnswer::Aborted => panic!("a freeze is answered as one"),
+        _ => panic!("a freeze is answered as one"),
     }
 }
 
@@ -182,7 +186,7 @@ fn count(records: &[Record], wanted: impl Fn(&Record) -> bool) -> usize {
     records.iter().filter(|record| wanted(record)).count()
 }
 
-/// A chat that was never cut has no closed messages, so the answer names no parts and the whole
+/// A chat that was never cut has no closed messages: the list of its parts is empty, and the whole
 /// chat moves. Only the first request writes.
 #[tokio::test]
 async fn a_chat_without_a_cut_names_no_parts() {
@@ -191,7 +195,7 @@ async fn a_chat_without_a_cut_names_no_parts() {
     let chat = Serving::open(&module, Vec::new()).await;
     let answer = freeze(&chat.commands, sealed("one", Some(u64::MAX))).await;
     assert_eq!((answer.queued, &answer.paused), (0, &None));
-    assert!(answer.sealed.is_none() && answer.sealing.is_none());
+    assert!(answer.sealed.as_ref().unwrap().parts.is_empty() && answer.sealing.is_none());
     assert_eq!(answer.through.as_ref().unwrap().source_entry, 4);
     assert_eq!(
         freeze(&chat.commands, sealed("one", Some(u64::MAX))).await,
@@ -253,10 +257,10 @@ async fn a_freeze_that_asks_for_no_parts_applies_and_seals_nothing() {
     assert_eq!(session.conversation.window_start(), 1);
 }
 
-/// The view that comes after the parts were named is applied as well, but its cut isn't sealed,
-/// though it would close another turn: the coordinator already has the border.
+/// The first move was called off, and the provider cut further before the second one. Nobody spoke
+/// in between, so only the second freeze is newer than the last seal. It seals the new cut.
 #[tokio::test]
-async fn a_freeze_seals_once() {
+async fn a_second_move_without_a_new_turn_still_closes_a_later_cut() {
     let (module, view) = two_turns().await;
     let chat = Serving::open(&module, vec![confirmed(text_step("a3", "done"))]).await;
     waiting::send(
@@ -271,16 +275,94 @@ async fn a_freeze_seals_once() {
     drop(session);
     let chat = Serving::open(&module, Vec::new()).await;
     accept_view(&chat.commands, &view).await;
-    let answer = freeze(&chat.commands, sealed("one", None)).await;
-    assert_eq!(parts(&answer)[0].through.ordinal, 2);
+    let first = freeze(&chat.commands, sealed("one", None)).await;
+    assert_eq!(parts(&first)[0].through.ordinal, 2);
+    try_abort(&chat.commands, "one").await.unwrap();
     accept_view(&chat.commands, &later).await;
-    let again = freeze(&chat.commands, sealed("one", None)).await;
-    assert_eq!(parts(&again), parts(&answer));
-    let session = chat.close().await;
-    let applied = session.operations.view_applied.as_ref().unwrap();
-    assert_eq!(applied.view.version, 2);
-    drop(session);
-    assert_eq!(seals(&all_records(&module).await).len(), 1);
+    let second = freeze(&chat.commands, sealed("two", None)).await;
+    let [part] = parts(&second) else {
+        panic!("the chat has one closed part: {second:?}")
+    };
+    assert_eq!(part.through.ordinal, 4);
+    holds_what_it_names(&module, part).await;
+    drop(chat.close().await);
+}
+
+/// The freeze came during a turn, and the turn sealed a cut of its own between two of its steps.
+/// Only the turn's end is newer than that seal, and it is enough for the freeze to seal the cut
+/// that came after the turn.
+#[tokio::test]
+async fn a_cut_after_the_turn_that_outlived_the_freeze_is_still_closed() {
+    let (module, view) = two_turns().await;
+    let later = cut_after(&module.load().await, 4, 2).await;
+    let gate = Arc::new(Notify::new());
+    let hold = Arc::new(crate::store_actor::tests::Hold::default());
+    let mut executor = claude(vec![
+        confirmed(read_step("a3")),
+        confirmed(read_step("a4")),
+        confirmed(text_step("a5", "done")),
+    ]);
+    executor.provider.gate = Some(Arc::clone(&gate));
+    executor.provider.hold = Some(Arc::clone(&hold));
+    let chat = Serving::on(&module, executor).await;
+    mid_run_preview::start_run_keyed(
+        &chat.commands,
+        Some(200_000),
+        3,
+        crate::actor::SendKey::Minted,
+    )
+    .await;
+    guarded(hold.reached.notified()).await;
+    accept_view(&chat.commands, &view).await;
+    let running = try_freeze(&chat.commands, sealed("one", None)).await;
+    assert_eq!(running, Ok(FreezeAnswer::new(false, 0)));
+    for _ in 0..2 {
+        gate.notify_one();
+        guarded(hold.reached.notified()).await;
+    }
+    gate.notify_one();
+    drop(chat.close().await);
+    let records = all_records(&module).await;
+    let [sealed_in_turn] = seals(&records)[..] else {
+        panic!("the turn sealed its own cut")
+    };
+    let frozen = position(&records, |record| {
+        matches!(record, Record::HarnessFrozen(_))
+    });
+    assert!(frozen < sealed_in_turn);
+
+    let chat = Serving::open(&module, Vec::new()).await;
+    accept_view(&chat.commands, &later).await;
+    let answer = freeze(&chat.commands, sealed("one", None)).await;
+    let [part] = parts(&answer) else {
+        panic!("the chat has one closed part: {answer:?}")
+    };
+    assert_eq!(part.through.ordinal, 4);
+    holds_what_it_names(&module, part).await;
+    drop(chat.close().await);
+}
+
+/// The newest view names a message the chat doesn't have. The chat is told so, rather than that
+/// the view applies, and it keeps every message.
+#[tokio::test]
+async fn a_view_that_no_longer_fits_is_reported_and_leaves_the_chat_whole() {
+    let (module, _) = two_turns().await;
+    let mut session = module.load().await;
+    let through = "not-in-this-chat".into();
+    let view = View::seal(1, vec![Edit::new(1, EditOp::Cut { through })]);
+    let accepted =
+        broca_session_loop::compaction::view_record(None, &ReceivedView::from(view), None);
+    session.append(&[accepted.unwrap()], true).await.unwrap();
+    let mut actor = with_executor(&module, session, Arc::new(claude(Vec::new())));
+    let fits = broca_session_loop::compaction::apply_between_runs(
+        &mut actor.session,
+        &actor.parts,
+        &module.key,
+        &actor.compaction_session,
+    );
+    assert!(!fits.await.unwrap());
+    assert!(actor.session.operations.view_applied.is_none());
+    assert_eq!(actor.session.conversation.window_start(), 1);
 }
 
 /// The chat was cut and sealed by its last run, so the freeze has nothing left to seal and

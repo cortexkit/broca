@@ -34,6 +34,7 @@ fn message(ordinal: u64, role: NeutralRole, parts: Vec<Part>, facts: Value) -> N
         results: Vec::new(),
         results_inline: true,
         result_forms: Vec::new(),
+        left_out: Default::default(),
         media: Vec::new(),
         signatures: Vec::new(),
         listed: true,
@@ -206,6 +207,7 @@ async fn goes_on(page: &Converted) -> Session<MemoryBackend> {
         imported_messages: page.rows.len() as u64,
         dropped_system_messages: 0,
         sealed_move: None,
+        move_id: None,
     };
     let prepared = session
         .prepare_import(&records, media, ids.collect(), &receipt, None)

@@ -36,6 +36,7 @@ use cortexkit_role_llm_runner::usage::SessionUsage;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
+mod cut_in_part;
 mod fallback;
 
 /// Where a head's `input` comes from. Only the serving module can quote the catalog, so the
@@ -108,6 +109,9 @@ pub struct StoreHead {
     senders: Vec<PlanSender>,
     clock: crate::store_awaits::HeadClock,
     round: Option<Arc<fallback::Round>>,
+    /// Set while the reply leaves out the model's cut, because it goes through a message in an
+    /// earlier part of the chat that wasn't read yet.
+    cut_in_part: Option<cut_in_part::CutInPart>,
 }
 
 /// The delivery modes a head's sender grants are drawn from: every mode the serve layer offers.
@@ -211,10 +215,11 @@ pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
         .flatten();
     let (first_ordinal, cut) = match model_cut {
         Some((first, cut)) => (Some(first), Some(cut)),
-        // A recorded session has an ordinal origin even before its first message.
+        // Without a cut the chat starts at 1, also where earlier parts hold its first messages. A
+        // recorded session has this origin even before its first message.
         None => {
-            let recorded = updated_at.is_some() || served.last_ordinal().is_some();
-            (recorded.then_some(served.first), None)
+            let recorded = updated_at.is_some() || served.newest_in_chat().is_some();
+            (recorded.then_some(1), None)
         }
     };
     broca_wire::HeadResponse {
@@ -225,7 +230,7 @@ pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
         model,
         service_tier,
         usage: usage.filter(|usage| usage.consistent()),
-        last_ordinal: served.last_ordinal(),
+        last_ordinal: served.newest_in_chat(),
         first_ordinal,
         cut,
         last_run_state: state.last_run_id.map(|run_id| broca_wire::LastRunState {
@@ -259,7 +264,7 @@ pub(crate) fn revision<B: SessionBackend>(
         broca_session_store::codec::hex(&head.incarnation.0),
         version,
     );
-    match crate::chat_border::Served::of(session).last_ordinal() {
+    match crate::chat_border::Served::of(session).newest_in_chat() {
         Some(ordinal) => expect.with_last_ordinal(ordinal),
         None => expect,
     }
@@ -273,7 +278,22 @@ pub async fn build<B: SessionBackend>(
     parts: &dyn Parts,
     live: bool,
 ) -> Result<StoreHead, StoreHeadError> {
-    build_with_retry(session, parts, live, Default::default(), None, None, None).await
+    build_with_retry(
+        session,
+        parts,
+        live,
+        Default::default(),
+        None,
+        Kept::default(),
+    )
+    .await
+}
+
+/// What a head is built with beside its session, where the caller has it.
+#[derive(Default)]
+pub(crate) struct Kept<'a> {
+    pub heads: Option<&'a KeptHeads>,
+    pub walks: Option<(&'a crate::store_status::KeptWalks, &'a str)>,
 }
 
 pub(crate) async fn build_with_retry<B: SessionBackend>(
@@ -282,8 +302,7 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
     live: bool,
     labels: crate::store_awaits::Labels,
     retry: Option<&cortexkit_role_llm_runner::awaits::RunAwaits>,
-    heads: Option<&KeptHeads>,
-    walks: Option<(&crate::store_status::KeptWalks, &str)>,
+    kept: Kept<'_>,
 ) -> Result<StoreHead, StoreHeadError> {
     let operations = &session.operations;
     let page = Box::pin(crate::store_read::read_page(session, None, Some(1)))
@@ -313,7 +332,7 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
                 parts,
                 &run.run_id,
                 live,
-                walks,
+                kept.walks,
             ))
             .await,
         ),
@@ -394,10 +413,16 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         }
     }
     let served = crate::chat_border::Served::of(session);
+    let cut = Box::pin(model_cut(session, served, kept.heads)).await?;
+    let (model_cut, cut_in_part) = match cut {
+        Some(ModelCut::Own(first, cut)) => (Some((first, cut)), None),
+        Some(ModelCut::InPart(at)) => (None, Some(at)),
+        None => (None, None),
+    };
     let mut reply = head_reply(HeadFacts {
         lineage_state: state,
         served,
-        model_cut: Box::pin(model_cut(session, served, heads)).await?,
+        model_cut,
         interrupt_reason,
         selection,
         run_model: latest_model,
@@ -497,6 +522,7 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         senders,
         clock,
         round,
+        cut_in_part,
     })
 }
 
@@ -518,15 +544,21 @@ fn last_run_reply_method(
         .and_then(|plan| plan.reply_method())
 }
 
-/// The first number kept for the model and the entry before it, when the applied view cuts the
-/// session's own messages. A cut right before the session's first message goes through one that
-/// an earlier part of the chat holds, which isn't read here, so it reads as no cut: the number
-/// kept from is the session's first either way.
+/// The model's cut.
+enum ModelCut {
+    /// The first number kept for the model and the session's own message before it.
+    Own(u64, HeadCut),
+    /// The model keeps every message of the session, so the cut goes through the last message of
+    /// the chat's earlier parts.
+    InPart(cut_in_part::CutInPart),
+}
+
+/// Where the applied view cuts the chat, or `None` when it doesn't.
 async fn model_cut<B: SessionBackend>(
     session: &Session<B>,
     served: crate::chat_border::Served,
     heads: Option<&KeptHeads>,
-) -> Result<Option<(u64, HeadCut)>, StoreHeadError> {
+) -> Result<Option<ModelCut>, StoreHeadError> {
     let Some((marker, applied)) = session
         .conversation
         .marker
@@ -538,7 +570,7 @@ async fn model_cut<B: SessionBackend>(
     // Applying a view and writing its marker are separate writes. An older marker does not
     // describe the new view, which may have no cut at all.
     let first = marker.first_kept_ordinal;
-    let after_a_message = served.first + 1..=served.newest.saturating_add(1);
+    let after_a_message = served.first.max(2)..=served.newest.saturating_add(1);
     if marker.view_version != applied.view.version || !after_a_message.contains(&first) {
         return Ok(None);
     }
@@ -548,6 +580,10 @@ async fn model_cut<B: SessionBackend>(
         view_version: marker.view_version,
         first,
     };
+    if first == served.first {
+        let part = session.earlier().last().cloned().map(Box::new);
+        return Ok(part.map(|part| ModelCut::InPart(cut_in_part::CutInPart { key, part })));
+    }
     let read = || async {
         let ordinal = first - 1;
         let damaged = |reason: String| {
@@ -570,7 +606,7 @@ async fn model_cut<B: SessionBackend>(
             .clone(),
         None => read().await?,
     };
-    Ok(Some((first, cut)))
+    Ok(Some(ModelCut::Own(first, cut)))
 }
 
 /// Serves `session.head` for the session `key`, kept in the session store: the head built from a
@@ -629,18 +665,22 @@ pub(crate) async fn serve_head(
             built
         }
     };
+    let mut built = built;
+    built.read_cut(store, &broca_core::session_addr(key)).await;
     Ok(finish_head(registry, store, key, built, principal, scope).await)
 }
 
-/// Adds the same caller and runtime fields to an ordinary head or a release refusal's head.
+/// Adds the same caller and runtime fields to an ordinary head or a release refusal's head. An
+/// actor calls it too, so nothing here reads another session's files.
 pub(crate) async fn finish_head(
     registry: &crate::registry::LineageRegistry,
     store: &crate::store_open::StoreRuntime,
     key: &BindIdentity,
-    built: StoreHead,
+    mut built: StoreHead,
     principal: Option<&BindPrincipal>,
     scope: &SendScope,
 ) -> broca_wire::HeadResponse {
+    built.known_cut(store.heads(), &broca_core::session_addr(key));
     let sender = built.sender(principal, scope);
     let fallback = built.round.as_ref().and_then(|round| {
         let now_ms = registry
@@ -846,6 +886,9 @@ impl KeptHeads {
             if let Some((_, head)) = &entry.closed {
                 add("head", std::mem::size_of_val(head.as_ref()));
                 add("reply", serde_heap_bytes(&head.reply));
+                if let Some(at) = &head.cut_in_part {
+                    add("cut", at.part.heap_bytes());
+                }
                 add("ownership", serde_heap_bytes(&head.ownership));
                 add("senders", serde_heap_bytes(&head.senders));
                 add("wait_clock", head.clock.heap_bytes());

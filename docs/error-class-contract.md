@@ -74,7 +74,10 @@ frozen cache TTL (explicit 5 minutes or 1 hour, otherwise 5 minutes), and `cap =
 refresh the cache; a refused attempt cannot refresh it. Without an accepted attempt on that
 account there is no same-account pause. When that wait is declined, routing may move a run at a
 quota wall or, on `no_route` with `reason: concurrency_full` and a future routing reset, trigger
-a separate wait once per step, capped at 30 minutes. Otherwise the run ends with the transient
+a separate wait once per step, capped at 30 minutes. While routing has a saved reset used
+(`detail.waiting_for: saved_reset` with a time), neither a run at a quota wall nor a queued send
+ends with that answer: broca asks again for up to 90 seconds, and only an answer after that is
+handled as the hold or refusal it also is. Otherwise the run ends with the transient
 `account_limit_exhausted` error. Routing's reason and reset, when given for that wait, are
 `error.account_continue.reason` and `.until_ms`, not the spent account's own reset or retry
 hint. Committed pauses replay their recorded wake, never re-decide these bounds.

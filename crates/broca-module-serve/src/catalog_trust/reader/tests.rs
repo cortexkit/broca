@@ -1,6 +1,7 @@
 use super::*;
 
 mod decisions;
+mod process_open;
 
 use std::future::{ready, Future};
 use std::io::Write as _;
@@ -74,11 +75,14 @@ fn reader(
     clock: &Clock,
     source: impl Observe + 'static,
 ) -> Arc<CatalogTrustReader> {
-    let loaded = disk.load();
     let clock = clock.clone();
-    let reader = CatalogTrustReader::new(Arc::new(disk), loaded, move || clock.now());
-    reader.install_source(source);
-    reader
+    CatalogTrustReader::already_marked(disk, move || clock.now(), source)
+}
+
+/// End the process as an ordinary clean shutdown does. Dropping a reader instead stands for a
+/// crash: it writes nothing.
+async fn stop(reader: Arc<CatalogTrustReader>) {
+    assert!(reader.close().await, "the shutdown was not clean");
 }
 
 fn fixed(root: &Path, clock: &Clock, observation: TrustObservation) -> Arc<CatalogTrustReader> {
@@ -120,11 +124,12 @@ async fn saved(reader: &CatalogTrustReader) {
     .unwrap();
 }
 
+fn on_disk(root: &Path) -> SavedTrust {
+    DiskStore::new(root.to_owned()).load().unwrap()
+}
+
 fn held_on_disk(root: &Path) -> bool {
-    DiskStore::new(root.to_owned())
-        .load()
-        .unwrap()
-        .remembered_withdrawal
+    on_disk(root).remembered_withdrawal
 }
 
 async fn wait_for_staged_files_to_be_removed(root: &Path) {
@@ -210,7 +215,7 @@ async fn expired_first_result_cannot_permit_or_save() {
     assert_eq!(result.decision, TrustDecision::Unreadable);
     assert!(!r.is_current(&result));
     assert_eq!(r.state.lock().unwrap().save_revision, 0);
-    assert!(!disk_root.join(store::FILE).exists());
+    assert!(!on_disk(&disk_root).ever_observed);
 }
 
 #[tokio::test]
@@ -251,10 +256,10 @@ async fn refusal_fences_an_older_inflight_read_and_later_verified_read_clears_th
     release.notify_one();
     wait_for("older read to complete", finished.notified(), String::new).await;
     assert_eq!(first.await.decision, TrustDecision::Withdrawn);
-    drop(r);
+    stop(r).await;
     let legacy = fixed(&disk_root, &clock, TrustObservation::Legacy);
     assert_eq!(legacy.check().await.decision, TrustDecision::Withdrawn);
-    drop(legacy);
+    stop(legacy).await;
     let b = record(CatalogTrustState::Verified, ID_B);
     let verified = fixed(&disk_root, &clock, TrustObservation::Record(b.clone()));
     assert_eq!(verified.check().await.decision, TrustDecision::Verified(b));
@@ -285,7 +290,7 @@ async fn withdrawal_from_file_and_status_is_durable_before_the_check_returns() {
         assert!(held_on_disk(&disk_root));
         let original = DiskStore::new(disk_root.clone()).load().unwrap();
         assert!(original.ever_observed);
-        drop(r);
+        stop(r).await;
         drop(lock);
         let _lock = crate::state_root_lock::acquire(&disk_root).unwrap();
         let clock = Clock::new();
@@ -300,7 +305,7 @@ async fn withdrawal_from_file_and_status_is_durable_before_the_check_returns() {
         clock.advance(1_000);
         assert_eq!(r.check().await.decision, TrustDecision::Pending);
         saved(&r).await;
-        drop(r);
+        stop(r).await;
         let downgraded = fixed(&disk_root, &clock, TrustObservation::Legacy);
         assert_eq!(downgraded.check().await.decision, TrustDecision::Withdrawn);
         assert!(held_on_disk(&disk_root));
@@ -308,13 +313,13 @@ async fn withdrawal_from_file_and_status_is_durable_before_the_check_returns() {
 }
 
 #[tokio::test]
-async fn missing_store_allows_legacy_but_unreadable_store_requires_verified() {
+async fn missing_store_allows_legacy_but_unreadable_store_needs_a_verified_saved_list() {
     let clock = Clock::new();
     let missing = root("trust-missing-store");
     let no_answer = fixed(&missing, &clock, TrustObservation::NoAnswer);
     assert_eq!(no_answer.check().await.decision, TrustDecision::Unreadable);
-    assert!(!missing.join(store::FILE).exists());
-    drop(no_answer);
+    assert!(!on_disk(&missing).verification_required);
+    stop(no_answer).await;
     let legacy = fixed(&missing, &clock, TrustObservation::Legacy);
     assert_eq!(legacy.check().await.decision, TrustDecision::Legacy);
     saved(&legacy).await;
@@ -331,6 +336,7 @@ async fn missing_store_allows_legacy_but_unreadable_store_requires_verified() {
     ] {
         let disk_root = root(&format!("trust-{name}-store"));
         let path = disk_root.join(store::FILE);
+        let open = |observation| fixed(&disk_root, &clock, observation);
         broca_owner_only::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -338,64 +344,49 @@ async fn missing_store_allows_legacy_but_unreadable_store_requires_verified() {
             .unwrap()
             .write_all(&bytes)
             .unwrap();
-        let (r, next) = scripted(
-            DiskStore::new(disk_root.clone()),
-            &clock,
-            TrustObservation::Legacy,
-        );
-        assert_eq!(
-            r.check().await.decision,
-            TrustDecision::Unreadable,
-            "{name}"
-        );
-        *next.lock().unwrap() = TrustObservation::NoAnswer;
-        clock.advance(1_000);
-        assert_eq!(
-            r.check().await.decision,
-            TrustDecision::Unreadable,
-            "{name}"
-        );
-        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        // The first of these starts finds the unreadable store and replaces it with one that
+        // carries the marker. Every start after it reads that valid store.
+        for _ in 0..2 {
+            for observation in [TrustObservation::Legacy, TrustObservation::NoAnswer] {
+                let r = open(observation.clone());
+                assert!(on_disk(&disk_root).verification_required);
+                assert_eq!(
+                    r.check().await.decision,
+                    TrustDecision::Unreadable,
+                    "{name}, {observation:?}"
+                );
+                stop(r).await;
+            }
+        }
+
         let b = record(CatalogTrustState::Verified, ID_B);
-        *next.lock().unwrap() = TrustObservation::Record(b.clone());
-        clock.advance(1_000);
+        let r = open(TrustObservation::Record(b.clone()));
         assert_eq!(r.check().await.decision, TrustDecision::Verified(b.clone()));
         saved(&r).await;
-        assert_eq!(
-            DiskStore::new(disk_root.clone()).load().unwrap().last_trust,
-            LastTrust::Record(b)
-        );
-        drop(r);
-        let legacy = fixed(&disk_root, &clock, TrustObservation::Legacy);
-        assert_eq!(
-            legacy.check().await.decision,
-            TrustDecision::Legacy,
-            "{name}"
-        );
+        stop(r).await;
+        // A verified record alone is not enough without a list that it permits.
+        let r = open(TrustObservation::Legacy);
+        assert_eq!(r.check().await.decision, TrustDecision::Unreadable);
+        stop(r).await;
+
+        let r = open(TrustObservation::Record(b.clone()));
+        r.follow_saved_list(|| Some(Some(ID_B.into())));
+        assert_eq!(r.check().await.decision, TrustDecision::Verified(b));
+        saved(&r).await;
+        stop(r).await;
+        let r = open(TrustObservation::Legacy);
+        assert_eq!(r.check().await.decision, TrustDecision::Legacy, "{name}");
     }
 }
 
 #[tokio::test]
-async fn reader_leaves_no_open_marker_and_restart_preserves_lawful_legacy_confirmation() {
+async fn an_unusable_status_leaves_the_saved_confirmation_and_a_record_ends_it() {
     let clock = Clock::new();
-    let disk_root = root("trust-reader-no-marker");
+    let disk_root = root("trust-confirmation-lasts");
     let r = fixed(&disk_root, &clock, TrustObservation::Legacy);
     assert_eq!(r.check().await.decision, TrustDecision::Legacy);
     saved(&r).await;
-    // Drop without any shutdown write, as when the process exits without recording a clean stop.
-    drop(r);
-    let stored: Value =
-        serde_json::from_slice(&std::fs::read(disk_root.join(store::FILE)).unwrap()).unwrap();
-    assert_eq!(
-        stored,
-        serde_json::json!({
-            "format": "broca-catalog-trust-state/v1",
-            "last_trust": "unobserved",
-            "legacy_confirmed": true,
-            "ever_observed": false,
-            "remembered_withdrawal": false,
-        })
-    );
+    stop(r).await;
     let (r, next) = scripted(
         DiskStore::new(disk_root.clone()),
         &clock,
@@ -413,7 +404,7 @@ async fn reader_leaves_no_open_marker_and_restart_preserves_lawful_legacy_confir
     clock.advance(1_000);
     assert_eq!(r.check().await.decision, TrustDecision::Pending);
     saved(&r).await;
-    drop(r);
+    stop(r).await;
     let offline = fixed(&disk_root, &clock, TrustObservation::NoAnswer);
     assert_eq!(offline.check().await.decision, TrustDecision::Unreadable);
 }
@@ -464,7 +455,7 @@ async fn delayed_verified_write_cannot_replace_a_newer_saved_withdrawal() {
     assert!(held_on_disk(&disk_root));
     release_a.send(()).unwrap();
     wait_for_staged_files_to_be_removed(&disk_root).await;
-    drop(r);
+    stop(r).await;
     let legacy = fixed(&disk_root, &clock, TrustObservation::Legacy);
     assert_eq!(legacy.check().await.decision, TrustDecision::Withdrawn);
     assert!(held_on_disk(&disk_root));
@@ -601,7 +592,7 @@ async fn failed_withdrawal_keeps_its_hold_and_retry_when_pending_or_legacy_is_ob
     let persisted = DiskStore::new(disk_root.clone()).load().unwrap();
     assert!(persisted.remembered_withdrawal);
     assert_eq!(persisted.last_trust, LastTrust::WithdrawalRefusal);
-    drop(r);
+    stop(r).await;
     let legacy = fixed(&disk_root, &clock, TrustObservation::Legacy);
     assert_eq!(legacy.check().await.decision, TrustDecision::Withdrawn);
 }
@@ -616,7 +607,7 @@ async fn failed_verified_b_preserves_the_saved_withdrawal_until_a_retry_lands() 
         TrustObservation::Record(record(CatalogTrustState::Withdrawn, ID_A)),
     );
     assert_eq!(withdrawal.check().await.decision, TrustDecision::Withdrawn);
-    drop(withdrawal);
+    stop(withdrawal).await;
     let b = record(CatalogTrustState::Verified, ID_B);
     let mut disk = DiskStore::new(disk_root.clone());
     let failed = Arc::new(AtomicUsize::new(0));
@@ -645,10 +636,11 @@ async fn failed_verified_b_preserves_the_saved_withdrawal_until_a_retry_lands() 
     r.changed.send_replace(());
     assert_eq!(check.await.decision, TrustDecision::Withdrawn);
     assert!(held_on_disk(&disk_root));
+    // This process can't record a clean stop, because its writes still fail.
     drop(r);
     let restarted = fixed(&disk_root, &clock, TrustObservation::Legacy);
     assert_eq!(restarted.check().await.decision, TrustDecision::Withdrawn);
-    drop(restarted);
+    stop(restarted).await;
 
     let mut disk = DiskStore::new(disk_root.clone());
     disk.before_publish = Box::new(move |_| {
@@ -664,8 +656,9 @@ async fn failed_verified_b_preserves_the_saved_withdrawal_until_a_retry_lands() 
             ID_B,
         )))
     });
+    r.follow_saved_list(|| Some(Some(ID_B.into())));
     assert_eq!(r.check().await.decision, TrustDecision::Verified(b.clone()));
-    drop(r);
+    stop(r).await;
     let persisted = DiskStore::new(disk_root.clone()).load().unwrap();
     assert_eq!(persisted.last_trust, LastTrust::Record(b));
     assert!(!persisted.remembered_withdrawal);
@@ -685,7 +678,7 @@ async fn pending_after_an_unsaved_verified_record_keeps_the_saved_withdrawal() {
         TrustObservation::Record(record(CatalogTrustState::Withdrawn, ID_A)),
     );
     assert_eq!(withdrawal.check().await.decision, TrustDecision::Withdrawn);
-    drop(withdrawal);
+    stop(withdrawal).await;
 
     let mut disk = DiskStore::new(disk_root.clone());
     let (stall_b, b_staged, release_b) = stall();

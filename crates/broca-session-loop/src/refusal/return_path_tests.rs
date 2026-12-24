@@ -163,6 +163,71 @@ fn fallback_thinking_after_own_thinking_in_a_turn_is_left_out() {
     assert_eq!(prompt[..3], before[..3]);
 }
 
+/// The conversation and prompt of [`conversation`], with the content of message `hidden` released
+/// from memory: a compaction view hid the message before, and now the prompt sends it again.
+fn hidden_before(records: Vec<Record>, hidden: u64) -> (Conversation, Vec<Message>) {
+    let count = records.iter().filter(|record| places(record)).count() as u64;
+    let (_, prompt) = conversation(records.clone(), count);
+    let mut folded = Conversation::new(false);
+    for (seq, record) in records.iter().enumerate() {
+        folded.apply_at(Some(seq as u64 + 1), record).unwrap();
+    }
+    for ordinal in 1..=count {
+        folded.apply(&facts(ordinal)).unwrap();
+    }
+    assert!(folded.release(hidden, &[0, 1, 2, 3]));
+    assert!(folded.window_message(hidden).unwrap().is_released());
+    (folded, prompt)
+}
+
+fn places(record: &Record) -> bool {
+    matches!(
+        record,
+        Record::Input(_) | Record::Assistant(_) | Record::ToolReply(_)
+    )
+}
+
+/// The target's thinking is still known by its place after its message left memory, and is left
+/// out of the request that sends the message again. Other thinking at that place stays.
+#[test]
+fn fallback_thinking_of_a_message_hidden_before_is_left_out_too() {
+    let mut records = round_after_own_thinking(vec![0]);
+    records.push(user("next"));
+    let (folded, sent) = hidden_before(records, 4);
+    let mut prompt = sent.clone();
+    let removed = strip(&folded, &[], &mut prompt);
+    assert_eq!(
+        removed,
+        [RemovedReasoning {
+            mid: "m4".into(),
+            part: 0,
+        }]
+    );
+    assert_eq!(prompt[3].content, [text("done")]);
+    let mut other = sent;
+    other[3].content[0] = thinking("other");
+    assert!(strip(&folded, &[], &mut other).is_empty());
+}
+
+/// So is the run's own thinking in an answer that the target continued.
+#[test]
+fn a_continued_answer_hidden_before_still_holds_the_own_models_thinking() {
+    let answer = |own| vec![own, text("first"), thinking("fallback"), text("rest")];
+    let source = ModelHandle::new("anthropic", "claude-opus-5");
+    for (first, holds) in [(thinking("own"), true), (text("plain"), false)] {
+        let records = vec![
+            user("explain"),
+            assistant(1, answer(first), vec![2]),
+            user("next"),
+        ];
+        let (folded, prompt) = hidden_before(records, 2);
+        assert_eq!(
+            latest_has_source_reasoning(&folded, &prompt, &source),
+            holds
+        );
+    }
+}
+
 /// A user message starts a new turn, so the target's thinking leading it stays.
 #[test]
 fn fallback_thinking_leading_its_own_turn_stays() {

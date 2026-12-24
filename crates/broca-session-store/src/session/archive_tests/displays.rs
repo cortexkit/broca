@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use broca_protocol::content::{Message, Role};
+use broca_protocol::content::{ContentBlock, Message, Role};
 use broca_protocol::ids::ToolCallId;
 use broca_protocol::json::Json;
 use futures::executor::block_on;
@@ -19,7 +19,8 @@ use crate::record::{
     CallFacts, EntryFacts, Placement, Record, RideNotice, Stream, TurnFacts, Unanswered,
 };
 use crate::session::{
-    AppendSource, Carry, Recovery, Session, SessionError, StoredLedger, GRACE_MS,
+    AppendSource, Carry, Cold, Recovery, RevertRefusal, Reverted, Session, SessionError,
+    StoredLedger, GRACE_MS,
 };
 
 cipher_tests!(
@@ -27,6 +28,8 @@ cipher_tests!(
     a_log_with_displays_is_replayed_and_recovered,
     a_display_is_checked_with_its_own_rows_facts,
     only_a_prepared_import_of_an_archive_stores_a_display,
+    a_chat_that_goes_on_seals_the_displays_it_came_with,
+    a_chat_that_goes_on_is_reverted_after_the_rows_it_came_with,
     the_seal_checks_stored_displays_again,
 );
 
@@ -67,7 +70,8 @@ fn notice() -> RideNotice {
 }
 
 /// Four rows whose display facts use every member between them: a person's row with a picture,
-/// a reply with a call answered on the row and one cut off, the runner's own row, and a row
+/// a reply with a call answered on the row and one cut off, with thinking that was only shown beside
+/// it, the runner's own row, and a row
 /// whose numbers are unknown. Returns the import and each row's display facts, as written.
 fn displayed(label: &str, first: u64) -> (Import, Vec<Value>) {
     let mut import = import(label, first);
@@ -81,6 +85,10 @@ fn displayed(label: &str, first: u64) -> (Import, Vec<Value>) {
                 call("answered"),
                 result("answered", "7"),
                 call("lost"),
+                ContentBlock::Reasoning {
+                    text: "Where is it?".into(),
+                    signature: None,
+                },
             ],
         ),
         Message::new(Role::User, vec![text("stopped"), text("by the runner")]),
@@ -96,12 +104,14 @@ fn displayed(label: &str, first: u64) -> (Import, Vec<Value>) {
         }),
         json!({
             "run": {"run_id": "source-run", "episode": "2", "final": true},
+            "live_id": "live-2",
             "model_fallback": {"requested": "acme/one", "answered": "acme/two",
                 "by": "provider", "cause": "round", "category": "busy"},
             "part_orders": [{"part": "0", "order": 0}, {"part": "1", "order": 4},
-                {"part": "3", "order": 9}],
+                {"part": "3", "order": 9}, {"part": "4", "order": 10}],
             "host_parts": [{"part": "0", "host_code": "server_fallback"}],
             "omitted": [3, 0],
+            "left_out": [4],
             "notice_modes": [null, "turn_system"],
             "tools": [
                 {"part": 1, "name": "lookup", "provider_executed": true},
@@ -109,7 +119,12 @@ fn displayed(label: &str, first: u64) -> (Import, Vec<Value>) {
                 {"part": 3, "indeterminate": true, "unanswered": "gone_quiet"},
             ],
         }),
-        json!({"runner_entry": {"code": "host_stopped"}, "listed": false}),
+        json!({
+            "runner_entry": {"code": "host_stopped"},
+            "listed": false,
+            "joined_sends": [{"part": 0, "start": 0, "end": 7, "sender": "someone"},
+                {"part": 1, "start": 3, "end": 13, "sender": "somebody else"}],
+        }),
         json!({"numbers_unknown": true}),
     ];
     let mut rows = 0;
@@ -122,6 +137,9 @@ fn displayed(label: &str, first: u64) -> (Import, Vec<Value>) {
                 Record::EntryFacts(facts) => {
                     let facts = Arc::make_mut(facts);
                     facts.imported_display = json(displays[rows].clone());
+                    if rows == 2 {
+                        facts.sender = Some("someone".into());
+                    }
                     if rows == 1 {
                         facts.notices = vec![notice(), notice()];
                         turn = Some(Record::TurnFacts(Arc::new(TurnFacts {
@@ -437,15 +455,128 @@ fn only_a_prepared_import_of_an_archive_stores_a_display(cipher: Cipher) {
         prepare_refuses(&mut session, &one).await;
         session.head = whole;
         write(&mut session, &one, ids(&[&one])).await.unwrap();
+    });
+}
 
-        // The rows are stored now. Only the seal that checks them may move them.
-        let before = snapshot(&backend).await;
-        let carry = Carry::default();
-        unsupported(session.seal(None, 1).await);
-        unsupported(session.seal_at_entry(903, &carry, 1).await);
-        unsupported(session.cold(u64::MAX, 0, &carry).await);
-        assert_eq!(snapshot(&backend).await, before);
-        session.seal_import_end(1).await.unwrap();
+/// The replacement of an empty session in which a chat goes on with the rows of `one`, naming a
+/// part before them when it has `earlier` messages.
+async fn goes_on<'a>(
+    backend: &'a MemoryBackend,
+    cipher: Cipher,
+    one: &Import,
+    earlier: bool,
+) -> Archive<'a> {
+    use crate::head::{EarlierPart, SessionBeginning};
+    use crate::session::{PartRef, PartThrough};
+    let live = MemoryBackend::default();
+    let session = Session::create(&live, addr(), triple(), &deployment(cipher), false)
+        .await
+        .unwrap();
+    let part = EarlierPart {
+        store: "other".into(),
+        part: PartRef {
+            locator: "p1.a.b".into(),
+            incarnation: "c".into(),
+            position: "s1.1".into(),
+            first: 1,
+            tag_before: 0,
+            through: PartThrough {
+                ordinal: START.first_ordinal - 1,
+                mid: "before".into(),
+                tag_checkpoint: START.tag_before,
+            },
+        },
+    };
+    let beginning = SessionBeginning {
+        start: START,
+        earlier: earlier.then_some(part).into_iter().collect(),
+    };
+    let staged = session.stage_replacement(backend, 7, Some(beginning)).await;
+    let mut staged = staged.unwrap();
+    write(&mut staged, one, ids(&[one])).await.unwrap();
+    staged.close().await.unwrap();
+    load(backend, cipher).await.unwrap()
+}
+
+/// A chat that came from another runner seals its messages like any other, at a cut and when it
+/// goes cold, and every reader still gets their display facts as they came.
+fn a_chat_that_goes_on_seals_the_displays_it_came_with(cipher: Cipher) {
+    block_on(async {
+        let (one, displays) = displayed("one", 901);
+        let rows: &[(&Import, &[Value])] = &[(&one, &displays)];
+        for earlier in [true, false] {
+            let backend = MemoryBackend::default();
+            let mut session = goes_on(&backend, cipher, &one, earlier).await;
+            let sealed = session.seal_at_entry(903, &Carry::default(), 1).await;
+            assert!(sealed.unwrap().is_some());
+            assert_eq!(session.conversation.window_start(), 903);
+            reads(&session, cipher, rows).await;
+            session.close().await.unwrap();
+
+            // The rows after the cut are still in the open log, with their facts.
+            let mut session = load(&backend, cipher).await.unwrap();
+            reads(&session, cipher, rows).await;
+            let cold = session.cold(u64::MAX, 1, &Carry::default()).await.unwrap();
+            assert!(matches!(cold, Cold::Applied { .. }), "{cold:?}");
+            reads(&session, cipher, rows).await;
+            session.close().await.unwrap();
+            reads(&load(&backend, cipher).await.unwrap(), cipher, rows).await;
+        }
+    });
+}
+
+/// An undo names a message of the chat's own runs. One that names a row the chat came with is
+/// refused as such, also before anything ran, and one that is carried out keeps those rows.
+fn a_chat_that_goes_on_is_reverted_after_the_rows_it_came_with(cipher: Cipher) {
+    fn asks(run: &str, ordinal: u64, mid: String) -> Vec<Record> {
+        let Record::RunStart(mut begun) = start(run) else {
+            unreachable!("`start` builds a run's start");
+        };
+        begun.seeded = None;
+        begun.send_id = Some(format!("send-{run}"));
+        let mut asked = input(vec![text(run)]);
+        if let Record::Input(asked) = &mut asked {
+            asked.run_id = run.into();
+        }
+        let facts = super::facts(ordinal, mid, START.tag_before + 1_000, None);
+        vec![Record::RunStart(begun), asked, facts]
+    }
+    block_on(async {
+        let (one, displays) = displayed("one", 901);
+        for earlier in [true, false] {
+            let backend = MemoryBackend::default();
+            let mut session = goes_on(&backend, cipher, &one, earlier).await;
+            let high = Some(START.tag_before + 1_000);
+            let resend = asks("again", 0, String::new());
+            let refused = session.revert(&one.ids[2].0, resend, high, 1).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(SessionError::RevertRefused(RevertRefusal::NotRunInput))
+                ),
+                "{refused:?}"
+            );
+
+            let mid = session.message_id(2);
+            let mut own = asks("own", 905, mid.clone());
+            own.push(end("own"));
+            session.append(&own, true).await.unwrap();
+            let resend = asks("again", 0, String::new());
+            let reverted = session.revert(&mid, resend, high, 1).await;
+            assert!(
+                matches!(reverted, Ok(Reverted::Applied { ordinal: 905, .. })),
+                "{reverted:?}"
+            );
+            session.close().await.unwrap();
+            let session = load(&backend, cipher).await.unwrap();
+            let entries = session.entries(0, 100).await.unwrap();
+            assert_eq!(entries.len(), 5);
+            for (entry, display) in entries.iter().zip(&displays) {
+                let facts = entry.state.facts.as_ref().unwrap();
+                let stored = facts.imported_display.as_ref().unwrap();
+                assert_eq!(**stored, Json::from_value(display));
+            }
+        }
     });
 }
 

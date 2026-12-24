@@ -471,10 +471,13 @@ pub trait SessionInventoryReadiness: Send + Sync {
 }
 
 mod adopt;
+pub mod exporting;
 mod harness_move;
 mod idle_warm;
+pub(crate) use idle_warm::{HARNESS_FROZEN, RELEASED_OR_MOVING};
 pub mod leaving;
 pub(crate) mod media_head;
+mod moving_in;
 mod parked;
 mod run_event_fetch;
 pub mod store_move;
@@ -1208,7 +1211,7 @@ impl LineageRegistry {
         for key in sorted {
             guard.gates.push(self.cut_gate(&key).lock_owned().await);
             if matches!(mode, CutLockMode::Mutate) {
-                self.handle().stop_idle_warm(&key, "released_or_moving");
+                self.handle().stop_idle_warm(&key, RELEASED_OR_MOVING);
             }
             let handle = {
                 let slots = self.inner.slots.lock().unwrap();
@@ -1370,6 +1373,8 @@ impl LineageRegistry {
                 retention: std::sync::OnceLock::new(),
                 late_results: std::sync::OnceLock::new(),
                 forks: std::sync::OnceLock::new(),
+                package_sources: moving_in::Sources::default(),
+                harness_switch: std::sync::OnceLock::new(),
                 owners: Mutex::new(HashMap::new()),
                 restore_fences: Default::default(),
                 store_restorer: std::sync::OnceLock::new(),
@@ -1392,6 +1397,7 @@ impl LineageRegistry {
                 shutdown_report: Mutex::new(None),
                 restart_resume_generation: watch::channel(0).0,
                 cache: crate::cache::CacheTable::default(),
+                packages: Default::default(),
             }),
         }
     }
@@ -2289,7 +2295,7 @@ impl LineageRegistry {
     ) -> Result<crate::store_import::StoreOutcome, OpenError> {
         use crate::actor::LineageCmd;
         use crate::store_import::{StoreCommand, StoreOutcome};
-        let creates = matches!(command, StoreCommand::Import(_));
+        let creates = matches!(command, StoreCommand::Import(_) | StoreCommand::MoveIn(_));
         // An import that asks for retention creates its session in the ephemeral store, as a
         // send that does.
         let retention = match &command {
@@ -3793,6 +3799,11 @@ struct Inner {
         std::sync::OnceLock<std::sync::Weak<crate::late_results_puller::LateResultsIntake>>,
     /// Serves the fork operations of the heads kept in the session store, made on the first one.
     forks: std::sync::OnceLock<Arc<crate::fork_answer::ForkManager>>,
+    /// Where the packages of chats that move here are read.
+    package_sources: moving_in::Sources,
+    /// What this module declares about moving chats between harnesses, once its settings say that
+    /// it offers it.
+    harness_switch: std::sync::OnceLock<crate::sealed_history::offer::HarnessSwitch>,
     /// Who owns each session whose ownership was read lately, for the reader census, which
     /// must not read storage itself. Bounded: emptied when it reaches [`OWNERS_CACHED`].
     owners: Mutex<HashMap<LineageKey, OwnerFacts>>,
@@ -3821,6 +3832,8 @@ struct Inner {
     /// Every session's prompt-cache facts. Kept here rather than in the actor so they outlive
     /// the actor's idle close: a caller warms a session minutes after its last round.
     cache: crate::cache::CacheTable,
+    /// The packages of frozen sessions that another runner is reading.
+    packages: Arc<crate::move_package::Packages>,
 }
 
 #[cfg(test)]

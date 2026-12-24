@@ -139,28 +139,29 @@ async fn closed_chat_refuses_a_send() {
             json!({"run_id": "no-such-run"}),
             "unknown_run",
         ),
-        // Not released yet, so answered as any method this build doesn't know.
+        // This module doesn't offer to move chats. It still answers what ends the move that the
+        // chat was left by, for its owner, and this request names another one.
         (
             7,
             cortexkit_role_llm_runner::ops::SEALED_HISTORY_LEAVE,
             json!({"move_id":"m", "request_key":"k"}),
-            "unknown_method",
+            "session_not_frozen",
         ),
         (
             8,
+            cortexkit_role_llm_runner::ops::HARNESS_MOVE_ABORT,
+            json!({"move_id":"m", "request_key":"k"}),
+            "session_left",
+        ),
+        (
+            9,
             cortexkit_role_llm_runner::ops::SEALED_HISTORY_RELEASE_PART,
             json!({}),
             "unknown_method",
         ),
         (
-            9,
-            cortexkit_role_llm_runner::ops::HARNESS_MOVE_FREEZE,
-            json!({"move_id":"m", "request_key":"k"}),
-            "unknown_method",
-        ),
-        (
             10,
-            cortexkit_role_llm_runner::ops::HARNESS_MOVE_ABORT,
+            cortexkit_role_llm_runner::ops::HARNESS_MOVE_FREEZE,
             json!({"move_id":"m", "request_key":"k"}),
             "unknown_method",
         ),

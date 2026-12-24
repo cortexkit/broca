@@ -1,5 +1,5 @@
 {
-  "design": "D 4.5 'One deadline covers all fetches'; D 10.6 Refusals",
+  "design": "'One deadline covers all fetches'; Refusals",
   "plan": "plans/broca-worker-unknown-provider.json",
   "composition": "compositions/broca-worker-unknown-provider.json",
   "fetches": [
@@ -18,7 +18,7 @@
     "class": "transient",
     "writes": "nothing"
   },
-  "settled": "BROCA, room #881",
+  "settled": "the runner contract",
   "runner_declaration": {
     "hooks": false,
     "compaction": false

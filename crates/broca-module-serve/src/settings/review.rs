@@ -50,6 +50,7 @@ const READERS: &[Reader] = &[
         ["context_management"],
         crate::context_management::ContextManagementConfig
     ),
+    reader!(["harness_switch"], crate::config::HarnessSwitchConfig),
     reader!(["import"], crate::config::ImportConfig),
     reader!(["private_content_providers"], crate::config::LlmToolsConfig),
     reader!(

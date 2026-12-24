@@ -38,6 +38,7 @@ mod plan_selection;
 mod refused_admission;
 mod routed_limits;
 mod saved_admission;
+mod saved_reset;
 mod selected_service_tier;
 use selected_service_tier::frozen_abstract_routing_tier;
 mod session_transport;
@@ -1446,9 +1447,10 @@ struct AccountMoves<'a> {
     clock: Option<&'a broca_core::Clock>,
     /// The media renderer the run's provider was given, which the new provider needs too.
     media: Option<Arc<broca_module::store_media::LazyRenderer>>,
-    /// The end of each wall's budget, by the refused attempt's seq: a second question at the
-    /// same wall shares the first one's budget.
-    deadlines: std::sync::Mutex<HashMap<u64, tokio::time::Instant>>,
+    /// The end of each question's budget, by the refused attempt's seq and how often the step
+    /// waited for a saved reset there. A question repeated because its offer lapsed shares the
+    /// first one's budget; one asked after a wait has its own.
+    deadlines: std::sync::Mutex<HashMap<(u64, u32), tokio::time::Instant>>,
     /// The credentials of moves prepared but not yet durable, and of the newest durable one.
     prepared: std::sync::Mutex<Vec<MovedCredential>>,
     adopted: std::sync::Mutex<Option<MovedCredential>>,
@@ -1531,7 +1533,7 @@ impl<'a> AccountMoves<'a> {
             .deadlines
             .lock()
             .unwrap()
-            .entry(wall.attempt_seq)
+            .entry((wall.attempt_seq, wall.waited))
             .or_insert_with(|| tokio::time::Instant::now() + CONTINUE_BUDGET);
         let routing = routing.for_session(
             &self.executor.plane,
@@ -1571,6 +1573,7 @@ impl<'a> AccountMoves<'a> {
         match answer {
             ContinueAnswer::Offer(offer) => Ok(offer),
             ContinueAnswer::Hold(hold) => {
+                let ask_again = saved_reset::hold_asks_again_at(&hold);
                 let spend_limit = if hold.routing_code == SPEND_LIMIT_REACHED {
                     match serde_json::from_value(hold.detail) {
                         Ok(detail) => Some(detail),
@@ -1594,12 +1597,13 @@ impl<'a> AccountMoves<'a> {
                     limit_window = wall.limit_window,
                     "routing held the run's account-continuation request"
                 );
-                Err(Answer::Hold(broca_protocol::error::AccountContinueAnswer {
+                let answer = broca_protocol::error::AccountContinueAnswer {
                     routing_code: hold.routing_code,
                     until_ms: hold.until_ms,
                     reason: None,
                     spend_limit,
-                }))
+                };
+                Err(saved_reset::hold(answer, ask_again))
             }
             ContinueAnswer::Refuse(refusal) => {
                 tracing::warn!(
@@ -1612,7 +1616,7 @@ impl<'a> AccountMoves<'a> {
                     limit_window = wall.limit_window,
                     "routing refused the run's account-continuation request"
                 );
-                Err(Answer::Stay(Some(continuation_refusal::answer(refusal))))
+                Err(saved_reset::refusal(refusal))
             }
             other => {
                 tracing::warn!(
@@ -1709,7 +1713,7 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
             Answer::Ignored
         };
         // The loop checks the reservation just before it writes the move, and asks again
-        // once if it lapsed; an account that refused this step is never offered usefully.
+        // once if it lapsed.
         let method = wall
             .selection
             .auth_method
@@ -1723,12 +1727,8 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
         else {
             return refuse("the run's credential names no auth method");
         };
-        if wall
-            .refused_accounts
-            .iter()
-            .any(|account| routed_account_matches(method, account, &offer.account))
-        {
-            return refuse("the offered account already refused this step");
+        if wall.excludes(|account| routed_account_matches(method, account, &offer.account)) {
+            return refuse("the step can't go back to the offered account, which refused it");
         }
         let Some(vault) = self.executor.vault.as_ref() else {
             return refuse("the offered credential's vault metadata is unavailable");
@@ -1851,11 +1851,9 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
             _ => return refuse("its credential isn't usable for the offered account"),
         };
         if selection.account_ref.as_deref().is_some_and(|served| {
-            wall.refused_accounts
-                .iter()
-                .any(|account| routed_account_matches(method, account, served))
+            wall.excludes(|account| routed_account_matches(method, account, served))
         }) {
-            return refuse("the served account already refused this step");
+            return refuse("the step can't go back to the served account, which refused it");
         }
         let provider = admitted.resolved.provider;
         provider.set_chatgpt_https_policy(broca_module_serve::transport_config::default_policy());
@@ -1912,6 +1910,9 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
     }
     fn probe_only(&self) -> bool {
         self.probe_only
+    }
+    fn clock(&self) -> Option<&broca_core::Clock> {
+        self.clock
     }
     fn spend_budget(&self) -> Option<&broca_session_loop::spend_limit::RunBudget> {
         self.spend_budget
@@ -4592,11 +4593,22 @@ impl RunExecutor for LiveLoopExecutor {
         .map_err(|error| error.to_string())
     }
 
+    fn runner_module(&self) -> &str {
+        &self.runner_module
+    }
+
     async fn move_setup(
         &self,
         request: &broca_wire::head_import::SealMoveList,
     ) -> Result<broca_module::store_import::MoveSetup, String> {
         self.resolve_move_setup(request).await
+    }
+
+    async fn signature_form(
+        &self,
+        model: &broca_protocol::request::ModelHandle,
+    ) -> Result<Option<broca_module::move_in::SignatureForm>, String> {
+        self.resolve_signature_form(model)
     }
 
     async fn check_creating_plan_selection(

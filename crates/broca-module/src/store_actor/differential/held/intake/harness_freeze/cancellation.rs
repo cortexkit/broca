@@ -193,7 +193,7 @@ async fn deposit_before_now_keeps_ordinary_cancel_close_out_and_settles_the_feed
 async fn step_boundary_cancel_settles_the_feed_while_a_live_waiter_is_open() {
     use super::interleavings::{live_held_key, live_sibling};
 
-    let side = Side::new(true, Cipher::None, vec![release::two_reads("m1")]).await;
+    let side = Side::for_person(vec![release::two_reads("m1")]).await;
     let sibling = live_sibling(&side);
     side.send().await;
     sibling
@@ -291,7 +291,7 @@ async fn a_frozen_cancel_without_its_end_holds_the_feed_until_a_start_or_the_tha
 async fn a_frozen_cancel_of_an_unpaused_run_is_ended_by_the_open_that_intake_asks_for() {
     use super::interleavings::{live_held_key, live_sibling};
 
-    let live = Side::new(true, Cipher::None, vec![release::two_reads("m1")]).await;
+    let live = Side::for_person(vec![release::two_reads("m1")]).await;
     let sibling = live_sibling(&live);
     live.send().await;
     sibling

@@ -1,0 +1,42 @@
+{
+  "providers": [
+    {
+      "provider": "prefrontal-core",
+      "tools": []
+    },
+    {
+      "provider": "presetless-provider",
+      "tools": []
+    }
+  ],
+  "compaction": {
+    "provider": "presetless-provider"
+  },
+  "step_transform_items": [
+    {
+      "provider": "presetless-provider",
+      "params": {},
+      "subscriptions": [
+        {
+          "hook": "pre_user",
+          "ops": [
+            "append"
+          ],
+          "on_unavailable": "refuse",
+          "budget_ms": 1000
+        },
+        {
+          "hook": "post_tool",
+          "tools": [
+            "read"
+          ],
+          "ops": [
+            "append"
+          ],
+          "on_unavailable": "refuse",
+          "budget_ms": 1000
+        }
+      ]
+    }
+  ]
+}

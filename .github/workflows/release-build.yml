@@ -171,6 +171,10 @@ jobs:
         run: >-
           python scripts/release/release.py check-paths
           "dist/ck-broca-$PLATFORM.zip" "dist/broca-session-$PLATFORM.zip"
+      - name: Check that the finished ck-broca names its commit
+        run: >-
+          python scripts/release/release.py check-commit
+          "dist/ck-broca-$PLATFORM.zip" "$(git rev-parse HEAD)"
       - name: Check ck-broca third-party notices in the finished ZIP
         uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         with:
