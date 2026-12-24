@@ -156,8 +156,8 @@ fn session() -> broca_protocol::BindIdentity {
 impl Computer {
     async fn new(label: &str) -> Self {
         let root = fresh_vault_root(label);
-        broca_owner_only::create_dir(&root.join("state")).unwrap();
-        broca_owner_only::create_dir(&root.join("trust")).unwrap();
+        broca_owner_only::create_dir(root.join("state")).unwrap();
+        broca_owner_only::create_dir(root.join("trust")).unwrap();
         let vault = CapturingVaultDaemon::start(&root).await;
         Self { root, vault }
     }
@@ -245,14 +245,19 @@ impl Broca {
 
     /// The run's status once it has ended.
     async fn ended(&self, run: &str) -> Value {
+        self.status_in(run, &["completed", "error"]).await
+    }
+
+    /// The run's status once it is in one of `states`.
+    async fn status_in(&self, run: &str, states: &[&str]) -> Value {
         let session = &session();
-        broca_test_support::wait_until("the run ends", || async {
+        broca_test_support::wait_until("the run ends or pauses", || async {
             let status = self.registry.run_status(session, RunId(run.into()));
             // Refused for a moment while a restarted run is being taken up again.
             let status = status.await.map_err(|error| error.to_string())?;
             let status = serde_json::to_value(status).unwrap();
             match status["state"].as_str() {
-                Some("completed" | "error") => Ok(status),
+                Some(state) if states.contains(&state) => Ok(status),
                 _ => Err(status.to_string()),
             }
         })
@@ -571,6 +576,90 @@ async fn messages_waiting_for_a_step_that_may_not_start_reach_the_next_run_once(
         broca.ended("r3").await;
         broca.stop().await;
     }
+}
+
+/// The run is asked to stop at the next step boundary, and its list is withdrawn before it gets
+/// there. It ends cancelled, as its caller asked, and names no error.
+#[tokio::test]
+async fn a_run_cancelled_for_the_boundary_where_its_list_is_gone_ends_cancelled() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::a_run_cancelled_for_the_boundary_where_its_list_is_gone_ends_cancelled",
+    ) {
+        return;
+    }
+    let _list = install_catalog(list(Some(A), 1111));
+    let computer = Computer::new("ending-cancelled").await;
+    let mut model = Model::start().await;
+    let broca = computer.start(&model.url, verified(A)).await;
+    broca.start_run("r1", "hello").await;
+    let answer = model.next().await.calling_a_tool().await;
+    let boundary = broca_records::record::RunCancelAt::StepBoundary;
+    let (registry, run) = (&broca.registry, RunId("r1".into()));
+    let cancel = registry.route_cancel_at(&session(), run, boundary).await;
+    let cancel = cancel.unwrap();
+    assert!(
+        matches!(cancel, broca_module::session_cmd::CancelOutcome::Ack),
+        "{cancel:?}"
+    );
+    turn(&broca.trust, Some(withdrawn()));
+    answer.finish().await;
+
+    let states = ["cancelled", "completed", "error"];
+    let status = broca.status_in("r1", &states).await;
+    assert_eq!(status["state"], "cancelled", "{status}");
+    assert!(status.get("error").is_none(), "{status}");
+    assert_one_answers_usage(&status);
+    assert_eq!(journal(&broca.records().await, "r1").steps_started, 1);
+    model.assert_no_request();
+    broca.stop().await;
+}
+
+/// The runner drains for a restart while an answer is still coming in, and the list is withdrawn
+/// too. A steer waits for a next step, so the run would go on. It pauses for the restart at that
+/// boundary, and ends for its list only after it, with the steer reported as undelivered.
+#[tokio::test]
+async fn a_draining_runner_leaves_a_run_whose_list_is_gone_to_the_restart() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::a_draining_runner_leaves_a_run_whose_list_is_gone_to_the_restart",
+    ) {
+        return;
+    }
+    let _list = install_catalog(list(Some(A), 1111));
+    let computer = Computer::new("ending-drained").await;
+    let mut model = Model::start().await;
+    let broca = computer.start(&model.url, verified(A)).await;
+    broca.start_run("r1", "hello").await;
+    let answer = model.next().await.answering().await;
+    let steer = broca.send("steer", "steered", broca_protocol::Delivery::Steer, None);
+    let steer = steer.await;
+    assert!(matches!(steer, SendOutcome::Active { .. }), "{steer:?}");
+    broca.registry.begin_accepting_drain(u64::MAX);
+    turn(&broca.trust, Some(withdrawn()));
+    answer.finish().await;
+    let states = ["paused", "completed", "error"];
+    let status = broca.status_in("r1", &states).await;
+    assert_eq!(status["state"], "paused", "{status}");
+    let paused = broca.records().await;
+    assert!(
+        paused
+            .iter()
+            .any(|record| matches!(record, Record::Pause(pause)
+            if pause.reason == broca_protocol::PauseReason::Restart)),
+        "{status}"
+    );
+    assert!(journal(&paused, "r1").ended_at_ms.is_none());
+    broca.stop().await;
+
+    let broca = computer.start(&model.url, withdrawn()).await;
+    broca.registry.actor_for(&session()).await.unwrap();
+    let answers = broca.answers("r1").await;
+    let seen = journal(&broca.records().await, "r1");
+    assert_ended_with(&answers, &sampled(None), seen.ended_at_ms.unwrap());
+    let status = &answers["status"];
+    assert_eq!(status["undelivered_steers"], json!(["steer"]), "{status}");
+    assert_eq!((seen.steps_started, seen.steps_ended), (1, 1));
+    model.assert_no_request();
+    broca.stop().await;
 }
 
 /// A run has answered one step when its computer goes down in the second one. When it is back, an
