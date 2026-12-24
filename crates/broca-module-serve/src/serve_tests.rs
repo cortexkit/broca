@@ -1816,6 +1816,15 @@ impl ServeHandler for GatedStatusHandler {
         Ok(())
     }
 
+    async fn authorize_session_owner(
+        &self,
+        session: &BrocaBindIdentity,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        _scope: &broca_protocol::SendScope,
+    ) -> Result<(), ServeError> {
+        self.authorize_session(session, principal).await
+    }
+
     async fn send(&self, _req: SendRequest) -> Result<SendResponse, ServeError> {
         unimplemented!()
     }
@@ -4383,7 +4392,9 @@ async fn a_cancelled_write_that_started_finishes_and_answers_normally() {
     bind_test_route(&mut daemon, "writing").await;
     // The write's authorization holds it after it took its turn.
     test_request(&mut daemon, OP_WARM, 3).await;
-    handler.entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(30), handler.entered.notified())
+        .await
+        .expect("the write asks for its authorization");
     write_frame(&mut daemon, &cancel_frame(1, 3)).await.unwrap();
     write_frame(
         &mut daemon,
