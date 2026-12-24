@@ -22,11 +22,22 @@ pub(super) struct LateHooks {
 }
 
 impl LateHooks {
+    fn runtime(&self) -> Option<HookRuntime<'_>> {
+        let (plan, plane) = self.hooks.as_ref()?;
+        Some(HookRuntime {
+            plan,
+            plane,
+            bind: &self.bind,
+            scope: self.scope.as_ref(),
+            cancel: None,
+            stop: None,
+        })
+    }
+
     /// Whether the chat's plan has a post-tool hook for the call's tool.
     pub(super) fn subscribed(&self) -> bool {
-        self.hooks
-            .as_ref()
-            .is_some_and(|(plan, _)| plan.post_tool(&self.tool))
+        self.runtime()
+            .is_some_and(|runtime| runtime.asks_post_tool(&self.tool))
     }
 
     /// `result` through the hooks and the cut. An error when the actor closes meanwhile: the
@@ -43,14 +54,7 @@ impl LateHooks {
         }
         // A late result's media were never captured for this chat, so none of them may be named.
         result.enforce_provenance(&[]);
-        let runtime = self.hooks.as_ref().map(|(plan, plane)| HookRuntime {
-            plan,
-            plane,
-            bind: &self.bind,
-            scope: self.scope.as_ref(),
-            cancel: None,
-            stop: None,
-        });
+        let runtime = self.runtime();
         tokio::select! {
             biased;
             () = self.seal.cancelled() => Err("session actor is closing".into()),
@@ -60,40 +64,35 @@ impl LateHooks {
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
-    /// The hooks of the call dispatched under `call_key`, by the plan the chat's latest run has.
+    /// The hooks of the call dispatched under `call_key`: those the chat's latest run has, called
+    /// under the plan that was in force at the call's step.
     pub(super) async fn late_hooks(&self, call_key: &str) -> Result<LateHooks, String> {
+        use broca_session_loop::plan;
         let intent = Writer::tool_intent(&self.session, call_key)
             .await
             .map_err(|error| format!("the call's intent: {error:?}"))?
             .ok_or("the chat has no intent for the call")?;
-        let manifest =
-            broca_session_loop::plan::applied_manifest(self.session.operations(), &self.parts)?;
-        let plane = self.executor.hook_plane();
-        let plan = broca_core::fresh_start::admitted_hook_plan(manifest.as_ref(), plane.is_some())
-            .map_err(|error| format!("the plan's hooks: {error:?}"))?;
         // A dispatched batch's id ends in the number of its step.
         let step_id = intent
             .batch_id
             .rsplit_once("-b")
             .and_then(|(_, step)| step.parse().ok())
             .unwrap_or_default();
+        let operations = self.session.operations();
         // The chat may have another plan by now, but the hooks of one step all name the same one.
-        let plan = match plan {
-            Some(plan) => {
-                let of_step = broca_session_loop::plan::step_manifest(
-                    &self.session,
-                    &self.parts,
-                    &intent.run_id,
-                    step_id,
-                )
-                .await?;
-                Some(match of_step {
-                    Some(manifest) => plan.in_force(&manifest),
-                    None => plan,
-                })
-            }
-            None => None,
-        };
+        let applied =
+            match plan::step_manifest(&self.session, &self.parts, &intent.run_id, step_id).await? {
+                Some(manifest) => Some(manifest),
+                None => plan::applied_manifest(operations, &self.parts)?,
+            };
+        let hooks = plan::latest_hooks_manifest(operations, &self.parts)?;
+        let plane = self.session_hook_plane()?;
+        let plan = broca_core::fresh_start::admitted_hook_plan(
+            hooks.as_ref(),
+            applied.as_ref(),
+            plane.is_some(),
+        )
+        .map_err(|error| format!("the plan's hooks: {error:?}"))?;
         Ok(LateHooks {
             bind: self.key.clone(),
             scope: self.ownership()?.scope,

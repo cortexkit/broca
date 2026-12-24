@@ -299,7 +299,7 @@ impl UncutResult {
     ) -> SettledResult {
         let answer = &*self.0;
         let subscribed =
-            hooks.filter(|runtime| self.is_for_hooks() && runtime.plan.post_tool(call.tool));
+            hooks.filter(|runtime| self.is_for_hooks() && runtime.asks_post_tool(call.tool));
         let Some(runtime) = subscribed else {
             return SettledResult {
                 result: answer.stored().clone(),

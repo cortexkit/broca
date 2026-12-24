@@ -116,6 +116,52 @@ pub async fn step_manifest<W: crate::writer::Writer>(
         .map_err(|error| format!("the call's run start: {error:?}"))
 }
 
+/// The member of a run start's choices that names the plan its hooks come from, when that isn't the
+/// run's own. A program that doesn't know it takes the hooks of the plan in force.
+pub(crate) const HOOKS_MANIFEST: &str = "hooks_manifest";
+
+/// The plan `start` names for its hooks; `None` when they come from the run's own.
+pub fn hooks_manifest(
+    start: &broca_session_store::record::RunStart,
+    parts: &dyn Parts,
+) -> Result<Option<Arc<broca_records::record::PlanManifest>>, String> {
+    let kept = (start.run_choices.as_ref()).and_then(|choices| choices.get(HOOKS_MANIFEST));
+    kept.map(|kept| crate::queue::kept_manifest(kept, parts))
+        .transpose()
+        .map_err(|error| format!("the plan of the run's hooks: {error}"))
+}
+
+/// The plan that the hooks of the chat's latest run come from.
+pub fn latest_hooks_manifest(
+    operations: &Operations,
+    parts: &dyn Parts,
+) -> Result<Option<Arc<broca_records::record::PlanManifest>>, String> {
+    let start = operations.run.as_ref().and_then(|run| run.start.as_ref());
+    let Some(start) = start else {
+        return applied_manifest(operations, parts);
+    };
+    if let Some(hooks) = hooks_manifest(start, parts)? {
+        return Ok(Some(hooks));
+    }
+    crate::run::frozen_manifest(start, parts)
+        .map_err(|error| format!("the latest run's start: {error:?}"))
+}
+
+/// The newest plan of the session when it isn't `applied`, so that a new run or a new message takes
+/// its hooks from there.
+pub fn newer_hooks_manifest(
+    operations: &Operations,
+    parts: &dyn Parts,
+    applied: Option<&broca_records::record::PlanManifest>,
+) -> Result<Option<Arc<broca_records::record::PlanManifest>>, String> {
+    let accepted = sender_manifest(operations, parts)?;
+    Ok(accepted.filter(|accepted| {
+        applied.is_none_or(|applied| {
+            accepted.plan != applied.plan || accepted.declarations != applied.declarations
+        })
+    }))
+}
+
 /// Whether any plan change was ever applied to the session.
 fn plan_changed(operations: &Operations) -> bool {
     operations

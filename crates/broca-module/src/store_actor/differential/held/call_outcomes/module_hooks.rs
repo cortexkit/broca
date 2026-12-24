@@ -13,6 +13,7 @@ use super::hooks_first::{late_entry, Masked};
 use super::*;
 use crate::late_results_puller::{HeldDelivery, HeldDeliveryOutcome, NoticeOutcome, YieldedCall};
 
+mod accepted;
 mod steps;
 
 type Reply = dyn Fn(&str, &HookCall) -> Option<HookAnswer> + Send + Sync;
@@ -73,6 +74,14 @@ impl Modules {
         });
         let answer = (self.reply.lock().unwrap())(provider, &call);
         Ok(answer.unwrap_or(HookAnswer::Pass))
+    }
+
+    /// The module and the hook of each call since the last time this was asked.
+    fn who(&self) -> Vec<(String, &'static str)> {
+        let asked = self.take().into_iter();
+        asked
+            .map(|asked| (asked.module.clone(), asked.hook()))
+            .collect()
     }
 
     /// The hook calls since the last time this was asked.
@@ -189,7 +198,18 @@ impl Chat {
         steps: Vec<Vec<NormalizedEvent>>,
         modules: Arc<Modules>,
     ) -> Self {
-        let script = Script::new(answers, &[]);
+        Self::gated(answers, &[], for_person, steps, modules).await
+    }
+
+    /// [`Self::new`], where each of the calls `gated` answers once the test lets it.
+    async fn gated(
+        answers: &[(&'static str, Answer)],
+        gated: &[&'static str],
+        for_person: &[&'static str],
+        steps: Vec<Vec<NormalizedEvent>>,
+        modules: Arc<Modules>,
+    ) -> Self {
+        let script = Script::new(answers, gated);
         assert!(script.modules.set(modules.clone()).is_ok());
         let side = Side::scripted(Cipher::None, script, steps).await;
         *side.executor.tools.6.lock().unwrap() = for_person.to_vec();

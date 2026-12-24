@@ -1288,6 +1288,11 @@ run after an applied compaction view, model switch, or prefix flush). A new run 
 rebuild. A flush is a durable rebuild boundary; with nothing pending it does not change request
 bytes or promise a provider cache miss.
 
+A refreshed plan's hooks don't wait with the rest (`hooks_at_acceptance`). From its acceptance on,
+`step_transform_items` and `user_grants` decide the hooks of every new message and every new run,
+under any policy, and a run that is going on loses at once what the new plan takes away. See
+[Step-transform routes](step-transform-routes.md#which-plans-hooks-count).
+
 Both surfaces also support `on_next_view`. A pending change under this rung can apply when the
 request renders a newer compaction view than the view recorded before acceptance, or when the
 request otherwise loses its cached history prefix. A refused or deferred view does not count.

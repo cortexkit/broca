@@ -281,7 +281,8 @@ pub(super) fn hook_refused(
     }
 }
 
-/// The run's hook plan, from its frozen manifest. A plan that declares hooks without a plane to
+/// The run's hooks, from the plan it started with or, when a newer one was accepted by then, from
+/// that one. A plan that declares hooks without a plane to
 /// call them refuses the run; one whose hooks ask a person to approve a
 /// call isn't supported yet.
 pub(super) fn hook_plan<P, T>(
@@ -289,6 +290,7 @@ pub(super) fn hook_plan<P, T>(
     seams: &Seams<'_, P, T>,
 ) -> Result<Option<broca_core::hooks::HookPlan>, LoopError> {
     let Some(plan) = broca_core::fresh_start::admitted_hook_plan(
+        admission.hooks_manifest.as_ref(),
         admission.manifest.as_ref(),
         seams.hook_plane.is_some(),
     )
@@ -317,19 +319,6 @@ pub(super) fn hook_runtime<'a, P, T>(
         scope: admission.send.scope.as_ref(),
         cancel: Some(&seams.cancel),
         stop: Some(&seams.stop),
-    })
-}
-
-/// The run's hooks once a changed plan came into force inside the run: `next` is the run from the
-/// step that applied it.
-pub(super) fn in_force(
-    hooks: Option<broca_core::hooks::HookPlan>,
-    next: &Admission,
-) -> Option<broca_core::hooks::HookPlan> {
-    let hooks = hooks?;
-    Some(match &next.manifest {
-        Some(manifest) => hooks.in_force(manifest),
-        None => hooks,
     })
 }
 
