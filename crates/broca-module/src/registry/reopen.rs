@@ -19,6 +19,10 @@ impl RegistryHandle {
     /// another failed write closes and comes here again. A session that is gone, or that a move
     /// or the module's stop holds, is left alone: whoever holds it decides what becomes of it.
     pub(crate) fn reopen_after_failed_write(&self, key: &LineageKey) {
+        #[cfg(test)]
+        self.inner
+            .reopens
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let inner = std::sync::Arc::downgrade(&self.inner);
         let stopping = self.stopping_signal();
         let key = key.clone();
@@ -50,4 +54,13 @@ impl LineageRegistry {
     pub(crate) fn reopen_soon_for_test(&self) {
         let _ = self.inner.reopen_after.set(Duration::from_millis(50));
     }
+
+    /// How many times a closed session was scheduled to be opened again.
+    pub(crate) fn reopens_for_test(&self) -> usize {
+        self.inner.reopens.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
+
+#[cfg(test)]
+#[path = "reopen_tests.rs"]
+mod tests;

@@ -20,8 +20,28 @@ impl Backoff<'_> {
         delay: Duration,
         next_attempt: u32,
     ) -> Option<Duration> {
-        let started = self.clock.mark();
+        let wait = Wait::new(self.seal, run_id, error, delay, next_attempt);
+        self.wait_as(wait, delay).await
+    }
+
+    /// [`Self::wait`] for a request that couldn't be sent at all. The status names the network,
+    /// since no provider said anything that could be quoted.
+    pub(super) async fn wait_for_network(
+        &self,
+        run_id: Option<&str>,
+        error: &ProviderError,
+        delay: Duration,
+        next_attempt: u32,
+    ) -> Option<Duration> {
         let mut wait = Wait::new(self.seal, run_id, error, delay, next_attempt);
+        if let Some(wait) = &mut wait {
+            wait.wait.message = Some(broca_protocol::provider::network_wait_message());
+        }
+        self.wait_as(wait, delay).await
+    }
+
+    async fn wait_as(&self, mut wait: Option<Wait>, delay: Duration) -> Option<Duration> {
+        let started = self.clock.mark();
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => return None,
@@ -270,6 +290,46 @@ mod tests {
             2
         )
         .is_none());
+    }
+
+    /// While a request can't be sent, the step's status says that it waits for the network, and an
+    /// ordinary retry whose failure can't be quoted still says nothing.
+    #[tokio::test]
+    async fn run_awaits_transport_names_the_network_it_waits_for() {
+        let progress = progress(true);
+        let seal = seal(&progress);
+        let (tx, mut rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let clock = RetryClock {
+            virtual_waits: Some(Arc::default()),
+            ..RetryClock::default()
+        };
+        let backoff = Backoff {
+            seal: &seal,
+            cancel: &cancel,
+            tx: &tx,
+            clock: &clock,
+        };
+        let error = transport_error("connection refused");
+        let delay = Duration::from_secs(2);
+        backoff.wait_for_network(Some("r1"), &error, delay, 2).await;
+        backoff.wait(Some("r1"), &error, delay, 3).await;
+        let mut messages = Vec::new();
+        while let Ok(NormalizedEvent::Display(DisplayEvent::RunStatus { awaits, .. })) =
+            rx.try_recv()
+        {
+            let awaits = awaits.map(serde_json::to_value).transpose().unwrap();
+            messages.extend(awaits.map(|awaits| awaits.get("message").cloned()));
+        }
+        assert_eq!(
+            messages,
+            [
+                Some(serde_json::json!({
+                    "text": "Waiting for the network.", "from": "runner"
+                })),
+                None
+            ]
+        );
     }
 
     #[tokio::test]

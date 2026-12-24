@@ -7,11 +7,12 @@ use broca_session_loop::restart_timing::RestartTiming;
 
 /// How long after a run paused for a restart broca still continues it by itself.
 ///
-/// A restart takes seconds to minutes. A pause older than this was left by a long outage, or
-/// by a build that could not resume it, and whoever sent the run has stopped waiting for it:
-/// continuing would spend model calls on an answer nobody reads. Such a run ends Interrupted,
-/// which is what happened to it, and its caller decides whether to send again.
-const RESTART_RESUME_WINDOW_MS: u64 = 60 * 60 * 1000;
+/// A computer that is off at night, over a weekend or for a holiday restarts broca hours or days
+/// after it paused its runs, and every chat goes on by itself then, as a run that a crash cut
+/// does. The limit is the one a sign-in is waited for: a run older than that ends Interrupted,
+/// and its caller decides whether to send again.
+const RESTART_RESUME_WINDOW_MS: u64 = broca_session_loop::run::SIGN_IN_WAIT_LIMIT_MS;
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// The wait before a continuation that was refused for the moment is tried again: it doubles from
 /// the first to the longest. The pause's age still ends the tries at [`RESTART_RESUME_WINDOW_MS`].
@@ -252,9 +253,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             if restart_pause_expired(paused_at_ms, now_ms) {
                 let message = match paused_at_ms {
                     Some(at) => format!(
-                        "the run paused for a restart {} s ago; a pause is continued for {} s",
-                        now_ms.saturating_sub(at) / 1000,
-                        RESTART_RESUME_WINDOW_MS / 1000
+                        "the run paused for a restart {} days ago; a pause is continued for {} days",
+                        now_ms.saturating_sub(at) / DAY_MS,
+                        RESTART_RESUME_WINDOW_MS / DAY_MS
                     ),
                     None => "the run's restart pause records no time, so its age is unknown".into(),
                 };

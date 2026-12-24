@@ -5,8 +5,9 @@
 (`broca-stall-watchdog`) samples about once per second. No tracing calls or
 application locks are on its observation/output path; JSON goes through `write_all`
 on that independent file handle. Filesystem stalls can still stall that witness;
-write failures increment the `stall_watchdog.output_errors` health gauge. It does
-not rotate or prune these small diagnostic files.
+write failures increment the `stall_watchdog.output_errors` health gauge. Each
+start removes the files older than 14 days and the empty ones before it opens its own, so at most
+the running process's file is empty.
 
 A 250 ms Tokio heartbeat stamps a monotonic clock and increments its counter.
 Heartbeat age over 5 s, reader phase age over 5 s (excluding idle/awaiting frame),

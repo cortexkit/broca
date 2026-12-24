@@ -3,7 +3,8 @@ use std::borrow::Cow;
 use broca_protocol::{ErrorClass, ProviderError};
 
 use super::{
-    before_expiry, collect_error_body_traced, AttemptTrace, StepDeadlines,
+    before_expiry, certificate, collect_error_body_traced, network_retry, AttemptFailure,
+    AttemptOutcome, AttemptTrace, ContentGaps, PreparedHttpRequest, StepDeadlines,
     MAX_HTTP_ERROR_BODY_READ_BYTES,
 };
 use crate::workers_ai;
@@ -65,6 +66,31 @@ pub(super) fn redact_endpoint_error(error: &mut ProviderError, account_id: Optio
             *text = redacted;
         }
     }
+}
+
+/// The failure of a request that got no response headers. One whose connection never opened was
+/// not sent: `trace` forgets the send it was stamped with.
+pub(super) fn of_send(
+    error: reqwest::Error,
+    request: &PreparedHttpRequest,
+    account_path: bool,
+    trace: &mut AttemptTrace,
+) -> AttemptFailure {
+    if !error.is_connect() {
+        let error = without_endpoint(error, account_path);
+        return AttemptFailure::transport(
+            transport_error(&error.to_string()),
+            AttemptOutcome::NoStatus,
+        );
+    }
+    if trace.attempt_hook.is_some() {
+        trace.sent_at_ms = None;
+        trace.sent_at = None;
+        trace.content_gaps = ContentGaps::default();
+    }
+    let error = certificate::refused(&error, network_retry::provider_name(request))
+        .unwrap_or_else(|| transport_error(&without_endpoint(error, account_path).to_string()));
+    AttemptFailure::transport(error, AttemptOutcome::ConnectFailed)
 }
 
 pub(super) fn without_endpoint(error: reqwest::Error, account_path: bool) -> reqwest::Error {

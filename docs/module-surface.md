@@ -2983,10 +2983,9 @@ that can't serve the sign-in yet: the run then stays paused and is tried again a
 the wait doubling to at most 60 s, until its pause is older than the window below. An unreadable session is only logged at WARN: no
 bytes or metadata are changed, and other sessions still resume.
 
-A restart pause is continued only within one hour of the
-time it records. A restart takes seconds to minutes, so an older pause was left by a long
-outage and its caller has stopped waiting. Such a run, or one whose pause records no time,
-is not continued: when its session is next opened (at startup for every session with an
+A restart pause is continued within 14 days of the time it records, as long as a sign-in is
+waited for, so a chat goes on by itself after a night, a weekend or a holiday with the computer
+off. An older run, or one whose pause records no time, is not continued: when its session is next opened (at startup for every session with an
 unfinished run) the run is sealed `Interrupted` with `restart_resume_expired`, no provider
 request is sent for it, and the session's queue drains. The caller decides whether to send
 again. A paused run with a cancel pending still ends `Cancelled`.

@@ -15,6 +15,7 @@
 //! skips the session when another owner holds the lease.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -56,6 +57,10 @@ pub struct StoreCollectSweep {
     /// The last session the previous pass read, by class and address; the next pass starts
     /// after it. `None` starts from the first.
     cursor: Mutex<Option<(usize, String)>>,
+    /// Whether the next pass takes its place from the clock: the first pass after a start does
+    /// when there are more sessions than a pass reads. On a computer that is never on for long, a
+    /// first pass that always began at the first session would never reach the later ones.
+    from_clock: AtomicBool,
 }
 
 /// What one pass did.
@@ -101,6 +106,7 @@ impl StoreCollectSweep {
             heads_per_pass: HEADS_PER_PASS,
             collects_per_pass: COLLECTS_PER_PASS,
             cursor: Mutex::new(None),
+            from_clock: AtomicBool::new(true),
         }
     }
 
@@ -127,6 +133,7 @@ impl StoreCollectSweep {
     pub(crate) fn with_bounds(mut self, heads: usize, collects: usize) -> Self {
         self.heads_per_pass = heads;
         self.collects_per_pass = collects;
+        self.from_clock = AtomicBool::new(false);
         self
     }
 
@@ -187,12 +194,21 @@ impl StoreCollectSweep {
         let now_ms = (self.now_ms)();
         let sessions = self.sessions(&mut pass);
         let mut cursor = self.cursor.lock().unwrap();
+        let from_clock = self.from_clock.swap(false, Ordering::Relaxed);
         let start = cursor.as_ref().map_or(0, |after| {
             sessions
                 .partition_point(|(class, addr)| (class.index(), &addr.0) <= (after.0, &after.1))
         });
         // Past the last session, the sweep starts again from the first.
         let start = if start >= sessions.len() { 0 } else { start };
+        let start = if from_clock && sessions.len() > self.heads_per_pass {
+            // Each interval of the clock has the next pass's worth of sessions, whether broca ran
+            // in between or not.
+            let interval = (now_ms / SWEEP_INTERVAL_MS) as usize;
+            interval.wrapping_mul(self.heads_per_pass) % sessions.len()
+        } else {
+            start
+        };
         let mut last = None;
         for (index, (class, addr)) in sessions.iter().enumerate().skip(start) {
             if stopping.is_cancelled()

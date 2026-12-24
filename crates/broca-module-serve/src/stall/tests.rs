@@ -324,3 +324,39 @@ async fn repeats_are_limited_and_recovery_is_emitted_once() {
     assert_eq!(recoveries, 1, "recovery must be emitted once: {kept:?}");
     assert_eq!(kept.last().unwrap()["kind"], "recovery", "{kept:?}");
 }
+
+/// A start removes the stall files older than two weeks and the empty ones, and nothing else in the
+/// log folder.
+#[test]
+fn a_start_removes_old_and_empty_stall_files() {
+    let logs =
+        broca_test_support::scratch_root().join(format!("stall-old-files-{}", std::process::id()));
+    std::fs::create_dir_all(&logs).unwrap();
+    for (name, text) in [
+        ("stall-2026-12-09.jsonl", "old"),
+        ("stall-2026-12-10.jsonl", "two weeks old"),
+        ("stall-2026-12-23.jsonl", ""),
+        ("stall-2026-12-24.jsonl", "today"),
+        ("stall-notes.jsonl", ""),
+        ("broca.2026-12-01.log", ""),
+    ] {
+        std::fs::write(logs.join(name), text).unwrap();
+    }
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+    remove_old(&logs, today).unwrap();
+    let mut left: Vec<_> = std::fs::read_dir(&logs)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "broca.2026-12-01.log",
+            "stall-2026-12-10.jsonl",
+            "stall-2026-12-24.jsonl",
+            "stall-notes.jsonl"
+        ]
+    );
+    std::fs::remove_dir_all(logs).unwrap();
+}
