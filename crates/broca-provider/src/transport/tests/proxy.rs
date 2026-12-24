@@ -247,6 +247,19 @@ async fn a_change_of_the_settings_counts_for_the_next_connection() {
     assert_eq!(connections.load(Ordering::SeqCst), 2);
 }
 
+/// [`failing_step`] whose connections are refused by a port where nobody listens. Windows tries such
+/// a connection again for about two seconds, and a step of thirty minutes makes more than thirty.
+/// So only the first one and those of the last minute are real; the test refuses the others.
+async fn step_refused_by_nobody(provider: &mut LiveProvider<RetryTestFamily>) -> Ended {
+    let refused_here = Arc::clone(&provider.client.fail_connects);
+    failing_step_with(provider, move |attempt, waited| {
+        // No wait is longer than a minute, so the step's last attempt is in its last minute.
+        let real = attempt == 0 || waited >= THIRTY_MINUTES - Duration::from_secs(60);
+        refused_here.store(usize::from(!real), Ordering::SeqCst);
+    })
+    .await
+}
+
 /// Everything a step said and logged, checked for the proxy's name and password.
 struct Ended {
     error: ProviderError,
@@ -254,9 +267,53 @@ struct Ended {
     waited: Duration,
 }
 
+/// Calls `run` before each attempt of a step, with the attempt's number from zero and how long the
+/// step has waited until then: the transport asks for a token that is valid now each time.
+struct BeforeEachAttempt<F> {
+    attempt: AtomicUsize,
+    waits: Arc<Mutex<Vec<Duration>>>,
+    run: F,
+}
+
+impl<F: Fn(usize, Duration) + Send + Sync> crate::transport::CredentialRefresher
+    for BeforeEachAttempt<F>
+{
+    fn refresh_rejected(
+        &self,
+        _: u16,
+    ) -> crate::credential_refresh::RefreshFuture<'_, crate::credential_refresh::RefreshedCredential>
+    {
+        unreachable!("no request reaches the provider")
+    }
+
+    fn refresh_expiring(
+        &self,
+    ) -> crate::credential_refresh::ExpiringRefreshFuture<
+        '_,
+        crate::credential_refresh::RefreshedCredential,
+    > {
+        let waited = self.waits.lock().unwrap().iter().sum();
+        (self.run)(self.attempt.fetch_add(1, Ordering::SeqCst), waited);
+        Box::pin(async { crate::credential_refresh::ExpiringRefresh::Unavailable })
+    }
+}
+
 /// Runs one step that can't connect, on virtual time for its waits.
 async fn failing_step(provider: &mut LiveProvider<RetryTestFamily>) -> Ended {
+    failing_step_with(provider, |_, _| ()).await
+}
+
+/// [`failing_step`] that calls `before` as [`BeforeEachAttempt`] says.
+async fn failing_step_with(
+    provider: &mut LiveProvider<RetryTestFamily>,
+    before: impl Fn(usize, Duration) + Send + Sync + 'static,
+) -> Ended {
     let waits = use_virtual_retry_waits(provider);
+    provider.refresher = Some(Arc::new(BeforeEachAttempt {
+        attempt: AtomicUsize::new(0),
+        waits: Arc::clone(&waits),
+        run: before,
+    }));
     provider.retry_clock.virtual_wait_overhead = Some(Duration::ZERO);
     // This process runs nothing else, so every line of it is this step's.
     let logs = broca_test_support::LogCapture::observe(|_| true);
@@ -294,38 +351,35 @@ fn assert_error(ended: &Ended, class: ErrorClass, code: &str, port: u16, rest: &
 }
 
 async fn a_proxy_that_does_not_answer_is_an_outage() {
+    // Every attempt meets this one, so it also shows that naming the proxy costs no time.
     let closes = TestProxy::start(0, |_| Answer::Close).await;
-    let nobody = ClosedPort::new();
-    for port in [nobody.port(), closes.port] {
-        set_proxy(port);
-        let mut provider = retry_test_provider_at(PROVIDER.into());
-        let ended = failing_step(&mut provider).await;
-        let rest = format!("doesn't answer. {CHECK}");
-        assert_error(
-            &ended,
-            ErrorClass::Transient,
-            "proxy_unreachable",
-            port,
-            &rest,
-        );
-        assert_eq!(ended.waited, THIRTY_MINUTES);
-        assert!(ended.attempts > super::super::MAX_ATTEMPTS);
-    }
-    assert!(!closes.heads().is_empty());
+    set_proxy(closes.port);
+    let ended = failing_step(&mut retry_test_provider_at(PROVIDER.into())).await;
+    assert_unreachable(&ended, closes.port);
+    assert_eq!(closes.heads().len(), ended.attempts);
 
-    // Without a tunnel the only connection is the one to the proxy.
-    let port = nobody.port();
-    set_proxy(port);
-    let mut provider = retry_test_provider_at("http://provider.example".into());
-    let ended = failing_step(&mut provider).await;
+    // The second one is asked without a tunnel: its only connection is the one to the proxy.
+    let nobody = ClosedPort::new();
+    set_proxy(nobody.port());
+    for provider in [PROVIDER, "http://provider.example"] {
+        let mut provider = retry_test_provider_at(provider.into());
+        let ended = step_refused_by_nobody(&mut provider).await;
+        assert_unreachable(&ended, nobody.port());
+    }
+}
+
+/// The step ended after thirty minutes and names the proxy at `port`.
+fn assert_unreachable(ended: &Ended, port: u16) {
     let rest = format!("doesn't answer. {CHECK}");
     assert_error(
-        &ended,
+        ended,
         ErrorClass::Transient,
         "proxy_unreachable",
         port,
         &rest,
     );
+    assert_eq!(ended.waited, THIRTY_MINUTES);
+    assert!(ended.attempts > super::super::MAX_ATTEMPTS);
 }
 
 /// On the paused clock, which jumps to the end of a connection's 30 seconds because nothing else
@@ -410,23 +464,24 @@ async fn a_new_cause_within_a_step_starts_the_two_minutes_afresh() {
         (SIGN_IN, SIGN_IN, true, "proxy_wants_sign_in", WANTS_SIGN_IN),
     ] {
         let other = TestProxy::start(0, move |_| then).await;
-        let next = other.port;
         let asked = AtomicUsize::new(0);
         let proxy = TestProxy::start(0, move |_| {
-            let asked = asked.fetch_add(1, Ordering::SeqCst) + 1;
-            if other_proxy && asked == BEFORE {
-                set_proxy(next);
-            }
-            if asked > BEFORE {
-                then
-            } else {
+            if asked.fetch_add(1, Ordering::SeqCst) < BEFORE {
                 first
+            } else {
+                then
             }
         })
         .await;
         set_proxy(proxy.port);
         let mut provider = retry_test_provider_at(PROVIDER.into());
-        let ended = failing_step(&mut provider).await;
+        let next = other.port;
+        let ended = failing_step_with(&mut provider, move |attempt, _| {
+            if other_proxy && attempt == BEFORE {
+                set_proxy(next);
+            }
+        })
+        .await;
         let port = if other_proxy { other.port } else { proxy.port };
         assert_error(&ended, ErrorClass::Permanent, code, port, rest);
         if other_proxy {
@@ -458,8 +513,8 @@ impl Dial for OnlyTheCommonHost {
 /// A laptop at home that still has the company's proxy set: it has a network, so the step ends
 /// after thirty minutes, and the error names the proxy.
 async fn a_proxy_of_another_network_is_named_after_thirty_minutes() {
-    let nobody = ClosedPort::new();
-    let port = nobody.port();
+    let closes = TestProxy::start(0, |_| Answer::Close).await;
+    let port = closes.port;
     set_proxy(port);
     let mut provider = retry_test_provider_at(PROVIDER.into());
     let asked = Arc::new(Mutex::new(Vec::new()));
