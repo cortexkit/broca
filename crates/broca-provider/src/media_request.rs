@@ -997,12 +997,12 @@ pub fn render_prepared_with_provenance(
 }
 
 /// The images whose long side breaks a rule that holds only above a number of items, when leaving
-/// out just those meets every such rule; empty otherwise (compaction contract RD7).
+/// out just those meets every such rule; empty otherwise (compaction contract RD7, step 1).
 ///
-/// Leaving out the oldest until the number is met would leave out one more at each step that adds
-/// an image, and each time the provider would lose its cached prompt from that image on. The large
-/// ones stay the same from step to step. When they are more than a quarter of the number, as in a
-/// chat full of screenshots, the oldest go after all: the model would see too few images.
+/// One large screenshot then doesn't push out old images, and the choice stays the same from step
+/// to step, so the provider keeps its cached prompt. When the large ones are more than a quarter of
+/// the number, as in a chat full of screenshots, the oldest go after all ([`oldest_in_steps`]):
+/// the model would see too few images.
 fn few_over_the_long_edge(limits: &MediaLimits, bundle: &PreparedBundle) -> Vec<usize> {
     let usage = Usage::of(bundle.media.iter().map(|item| &item.reference), None);
     let items = usage.images + usage.documents;
@@ -1020,6 +1020,60 @@ fn few_over_the_long_edge(limits: &MediaLimits, bundle: &PreparedBundle) -> Vec<
         chosen.extend(large);
     }
     chosen.into_iter().collect()
+}
+
+/// The oldest items that may go, as many as the request is over its limits, rounded up to a multiple
+/// of a quarter of each limit (compaction contract RD7, step 2).
+///
+/// Every request chooses anew from the whole chat. Without the steps, each image that is added would
+/// push out one more, and the provider would lose its cached prompt from there on each time.
+fn oldest_in_steps(
+    over: &[MediaOver],
+    limits: &MediaLimits,
+    usage: &Usage,
+    bundle: &PreparedBundle,
+) -> Vec<usize> {
+    let in_steps = |over: u64, limit: u64| over.next_multiple_of((limit / 4).max(1));
+    let kinds = limits
+        .count
+        .as_ref()
+        .and_then(|count| count.kinds.as_deref());
+    let sided = |usage: &Usage| usage.images + usage.documents;
+    // What still has to go for each kind of limit.
+    let (mut counted, mut items, mut bytes) = (0, 0, 0);
+    for broken in over {
+        let excess = broken.actual.zip(broken.value);
+        match (broken.limit, excess) {
+            (MediaLimit::Count, Some((actual, max))) => counted = in_steps(actual - max, max),
+            (MediaLimit::RequestBytes, Some((actual, cap))) => {
+                bytes = in_steps(actual - cap, cap);
+            }
+            (MediaLimit::LongEdgeAbove, _) => {
+                let rules = limits.long_edge_above.iter().flatten();
+                items = rules
+                    .filter(|rule| sided(usage) > rule.above && usage.long_edge > rule.px)
+                    .map(|rule| in_steps(sided(usage) - rule.above, rule.above))
+                    .max()
+                    .unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
+    let mut chosen = Vec::new();
+    for (index, item) in bundle.media.iter().enumerate() {
+        if counted == 0 && items == 0 && bytes == 0 {
+            break;
+        }
+        if item.protected {
+            continue;
+        }
+        let one = Usage::of([&item.reference], None);
+        counted = counted.saturating_sub(one.count(kinds));
+        items = items.saturating_sub(sided(&one));
+        bytes = bytes.saturating_sub(item.encoded_bytes());
+        chosen.push(index);
+    }
+    chosen
 }
 
 fn fit_to_statement(
@@ -1092,10 +1146,18 @@ fn fit_to_statement(
             }
             return Ok(());
         }
-        let only_long_edge = matches!(&over[..], [one] if one.limit == MediaLimit::LongEdgeAbove);
-        if marked == 0 && only_long_edge && !local_cap && !retry_bound && !body_blocked {
+        if marked == 0 {
+            let only_long_edge =
+                matches!(&over[..], [one] if one.limit == MediaLimit::LongEdgeAbove);
+            let mut chosen = Vec::new();
+            if only_long_edge && !local_cap && !retry_bound && !body_blocked {
+                chosen = few_over_the_long_edge(&limits, bundle);
+            }
+            if chosen.is_empty() {
+                chosen = oldest_in_steps(&over, &limits, &usage, bundle);
+            }
             // From the last, because marking one takes it out of `media`.
-            for index in few_over_the_long_edge(&limits, bundle).into_iter().rev() {
+            for index in chosen.into_iter().rev() {
                 bundle.mark(index, MediaMarkerReason::RequestCap);
                 marked += 1;
             }
@@ -1103,6 +1165,8 @@ fn fit_to_statement(
                 continue;
             }
         }
+        // What the steps don't cover: the limits of a refusal, of other kinds of media, and the
+        // bytes of the notes themselves.
         let Some(oldest) = bundle.media.iter().position(|item| !item.protected) else {
             // These are request-wide limits. The per-item checks ran before fitting, and an
             // aggregate excess with nothing left to mark belongs to the provider to judge.

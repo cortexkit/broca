@@ -3706,13 +3706,18 @@ With that declaration, the request renderer does not use broca's age-out budget.
 checks per-item eligibility and the stated request-wide limits. Known count and side breaks can
 join an earlier ride; the request-byte check uses the complete encoded body after rendering.
 A `media_over_limit` ride names the broken limits in `media_over`. The answer applies to the
-same step. If the answer is `nothing` or fitting is still needed, broca replaces the oldest
-unprotected items with its stable `reason=request_cap` note. When the only broken rule is a
-side length that holds above a number of images, the images over it go first, all at once, if
-they are at most a quarter of that number and all answered: they stay the same from step to step,
-so the cached prompt survives. Unanswered user media are never
-replaced. A new attachment over its own per-item limit fails `media_too_large`; an item that
-cannot be sent at all does not cause a ride. If the remaining request is still oversized and
+same step. If the answer is `nothing` or fitting is still needed, broca replaces items with its
+stable `reason=request_cap` note. It chooses anew for each request from the whole chat, in an order
+that keeps the choice the same from step to step, so the cached prompt survives:
+
+1. When the only broken rule is a side length that holds above a number of images, the images over
+   it go, all at once, if they are at most a quarter of that number and all answered.
+2. Otherwise the oldest go, as many as the request is over the limit, rounded up to a multiple of a
+   quarter of the limit. At a limit of 100 images, the 101st makes the oldest 25 go, and the next
+   change comes with the 126th. Bytes go in the same steps.
+
+Unanswered user media are never replaced. A new attachment over its own per-item limit fails
+`media_too_large`; an item that cannot be sent at all does not cause a ride. If the remaining request is still oversized and
 no more media can be marked, the model provider decides whether it fits.
 
 A positively identified upstream media refusal on the negotiated path gives compaction a chance
