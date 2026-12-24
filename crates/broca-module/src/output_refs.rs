@@ -499,7 +499,8 @@ async fn writing_request<H: ServeHandler + ?Sized>(
                     // message itself, but the request needn't have shown it.
                     let read = messages.entry(at).await?;
                     let imported = read.is_some_and(|entry| {
-                        entry.run.is_none() && entry.message.part_tags().is_none()
+                        entry.run.as_ref().is_none_or(|run| run.elsewhere)
+                            && entry.message.part_tags().is_none()
                     });
                     if imported {
                         let session = messages.session;
