@@ -208,20 +208,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// doesn't name is refused.
     pub(super) fn string_sender(
         &self,
-        request: &SubmissionRequest,
+        principal: Option<&BindPrincipal>,
+        scope: &broca_protocol::SendScope,
         delivery: broca_protocol::Delivery,
     ) -> Result<StringSender, SendOutcome> {
-        let Some(BindPrincipal::Reserved { module_id }) = &request.principal else {
+        let Some(BindPrincipal::Reserved { module_id }) = principal else {
             return Ok(StringSender::Owner);
         };
         let ownership = self.sender_ownership()?;
-        if broca_core::scope_admission::decide_owner_access(
-            &ownership,
-            request.principal.as_ref(),
-            &request.scope,
-        )
-        .is_ok()
-        {
+        if broca_core::scope_admission::decide_owner_access(&ownership, principal, scope).is_ok() {
             return Ok(StringSender::Owner);
         }
         let PlanSenders { senders, refreshed } = self.plan_senders()?;

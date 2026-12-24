@@ -39,6 +39,7 @@ pub(super) fn reopen(command: LineageCmd) {
             let _ = reply.send(RetractOutcome::Reopen);
         }
         LineageCmd::SessionAdopt { reply, .. } => drop(reply),
+        LineageCmd::Promote { reply, .. } => drop(reply),
         LineageCmd::SessionRefresh { reply, .. } => {
             let _ = reply.send(crate::actor::SessionRefreshOutcome::Reopen);
         }
@@ -146,6 +147,7 @@ pub(super) fn refuse(command: LineageCmd) {
         | LineageCmd::Cancel { .. }
         | LineageCmd::CancelFrom { .. }
         | LineageCmd::Retract { .. }
+        | LineageCmd::Promote { .. }
         | LineageCmd::SessionAdopt { .. }
         | LineageCmd::SessionRefresh { .. }
         | LineageCmd::SessionRefreshPolicy { .. }

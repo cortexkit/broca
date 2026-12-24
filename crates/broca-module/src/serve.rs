@@ -2323,6 +2323,11 @@ pub trait ServeHandler: Send + Sync {
         submission_id: broca_protocol::SubmissionId,
     ) -> Result<RetractResponse, ServeError>;
 
+    /// `session.promote`: see [`crate::promote`].
+    async fn promote(&self, _: &LineageKey, _: crate::promote::Ask) -> crate::promote::Answer {
+        Err(crate::promote::PromoteError::Unsupported)
+    }
+
     /// `session.subscribe` — attach a control-stream subscriber; deliveries arrive on
     /// `sink`. Returns once attached (the attach barrier was taken).
     async fn subscribe(
@@ -3934,6 +3939,10 @@ impl ServeHandler for crate::LineageRegistry {
             // This string combines log reads and writes; the original cause is unavailable.
             RetractOutcome::Error(e) => Err(ServeError::Open(e, None)),
         }
+    }
+
+    async fn promote(&self, key: &LineageKey, ask: crate::promote::Ask) -> crate::promote::Answer {
+        crate::promote::route(self, key, ask).await
     }
 
     async fn subscribe(

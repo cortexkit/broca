@@ -178,6 +178,12 @@ pub enum LineageCmd {
         submission_id: broca_protocol::SubmissionId,
         reply: oneshot::Sender<RetractOutcome>,
     },
+    /// Move a queued send into the running turn. A closing actor drops the reply, and the caller asks
+    /// the next one.
+    Promote {
+        ask: Box<crate::promote::Ask>,
+        reply: oneshot::Sender<crate::promote::Answer>,
+    },
     /// Accept a mid-session plan change, durable before its reply. The manifest was fetched
     /// by the serve layer with the same admission code as a first send. Applies at the run
     /// start selected by its policy, or at an eligible later step for `notes_until_rebuild`

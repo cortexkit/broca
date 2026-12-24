@@ -257,3 +257,68 @@ async fn a_retracted_photo_send_answers_alike_and_its_bytes_stay_readable(cipher
     reads_back(&store, &image).await;
     survives_a_restart(&store, &image).await;
 }
+
+/// A photo that waits in the queue joins the running run when it is promoted, once, and its copy
+/// points at the bytes its queued record stored.
+#[tokio::test]
+async fn a_promoted_photo_joins_the_running_run_with_its_bytes() {
+    use crate::promote::{ask_actor, Ask};
+    use cortexkit_role_llm_runner::promote::{PromoteReply, PromoteRequest};
+    let steps = vec![
+        super::super::tests::read_step("a1"),
+        super::super::tests::text_step("a2", "seen"),
+    ];
+    let store = side_gated(steps, true, Cipher::None).await;
+    let mut first = request("first");
+    first.principal = Some(super::core());
+    first.scope = broca_protocol::SendScope::Unstamped;
+    let sent = store.send("r1", first).await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    let image = bytes_of(PNG);
+    let id = store.uploaded(&image).await;
+    let mut sent = photo("look", &[&id]);
+    sent.scope = broca_protocol::SendScope::Unstamped;
+    let key = crate::actor::SendKey::SendId("k2".into());
+    sent = store.caller.shape("r2", &key, sent);
+    let ask = Ask {
+        principal: sent.principal.clone(),
+        scope: sent.scope.clone(),
+        request: PromoteRequest::new("k2", "a"),
+    };
+    let queued = store
+        .registry
+        .route_submission_with_order(
+            &store.key,
+            broca_protocol::RunId("r2".into()),
+            sent,
+            crate::executor::RunKind::FreshOrResume,
+            key,
+            false,
+            broca_protocol::Delivery::Queue,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(queued, SendOutcome::Pending { .. }), "{queued:?}");
+    let answer = ask_actor(&store.registry, &store.key, ask).await.unwrap();
+    assert_eq!(answer, PromoteReply::Promoted);
+    store.release_to_idle().await;
+    let history = history_media(&store).await;
+    let held = history
+        .iter()
+        .position(|(_, media)| media == &[digest(&image)])
+        .unwrap_or_else(|| panic!("the photo joined: {history:?}"));
+    assert_eq!(
+        held,
+        history.len() - 2,
+        "right before the run's last answer: {history:?}"
+    );
+    assert_eq!(media_objects(&store), 1, "its copy points at the object");
+    survives_a_restart(&store, &image).await;
+}
