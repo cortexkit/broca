@@ -210,6 +210,7 @@ pub struct StoreActor<B: SessionBackend> {
     /// When a restart pause whose continuation was refused for the moment is tried again.
     restart_retry: restart::Retry,
     account_limit_timer: Option<account_limit_pause::TimedPause>,
+    account_limit_retry: Option<account_limit_pause::WakeRetry>,
     spend_limit_timer: Option<spend_limit_pause::Timer>,
     saved_reset_wait: Option<saved_reset_wait::SavedResetWait>,
     #[cfg(all(test, feature = "test-clock"))]
@@ -634,6 +635,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             restart_waiters: Vec::new(),
             restart_retry: restart::Retry::default(),
             account_limit_timer: None,
+            account_limit_retry: None,
             spend_limit_timer: None,
             saved_reset_wait: None,
             #[cfg(all(test, feature = "test-clock"))]
@@ -1106,7 +1108,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         && !registry.is_accepting_drain()
                 })
             });
-            let account_deadline = timed_pause.as_ref().map(|pause| pause.resume_not_before_ms);
+            let account_deadline = timed_pause.as_ref().map(|pause| {
+                let retry = self.account_limit_retry.as_ref();
+                pause
+                    .resume_not_before_ms
+                    .max(retry.map_or(0, |retry| retry.not_before_ms))
+            });
             let spend_waiting_for_startup = self.spend_limit_timer.is_some()
                 && self
                     .registry
@@ -3662,11 +3669,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         // The vault or the network can still be missing right after a start. That says nothing
         // about whether the run can continue.
-        let restart_refused_for_now = matches!(&result,
+        let refused_for_now = matches!(&result,
             Err(StoreRunError::Admission(error))
                 if error.admission_error_class() == broca_protocol::ErrorClass::Transient);
+        if !active.account_limit_resume || !refused_for_now {
+            self.account_limit_retry = None;
+        }
         if active.account_limit_resume && !pause_owes_end {
-            if let Err(error) = &result {
+            if refused_for_now && self.retry_account_limit(&active.run_id) {
+                restart::warn_resume_failed("the account-limit wake was refused for the moment");
+            } else if let Err(error) = &result {
                 // A refused admission keeps its own class, as for any other paused run; a
                 // failure inside the loop is permanent.
                 let class = match error {
@@ -3833,7 +3845,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     })
                     .map_err(|error| format!("read restart admission records: {error:?}"));
                 match recorded {
-                    Ok(false) if restart_refused_for_now => {
+                    Ok(false) if refused_for_now => {
                         self.restart_retry.later();
                         restart::warn_resume_failed(restart_error.as_deref().unwrap_or_default());
                         Ok(())
