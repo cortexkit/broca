@@ -216,6 +216,10 @@ fn is_local(url: &reqwest::Url) -> bool {
     }
 }
 
+#[cfg(feature = "test-clock")]
+#[path = "scripted_network.rs"]
+mod scripted;
+
 #[cfg(test)]
 #[path = "network_tests.rs"]
 pub(super) mod tests;
