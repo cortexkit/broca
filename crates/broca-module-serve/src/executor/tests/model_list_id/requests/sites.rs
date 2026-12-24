@@ -1032,12 +1032,12 @@ async fn no_site_sends_a_request_once_its_list_may_not_be_used() {
 }
 
 /// How code gets to send past the provider client's own check, or to open a connection itself.
-const RAW_SENDS: [&str; 7] = [
+const RAW_SENDS: [&str; 6] = [
     ".for_host(",
     ".for_model_host(",
     ".without_response_decoding(",
-    "connect_async(",
-    "connect_async_with_config(",
+    // Also `connect_async_with_config` and `connect_async_tls_with_config`.
+    "connect_async",
     "client_async",
     "reqwest::Client::",
 ];
