@@ -55,9 +55,20 @@ pub(super) async fn authorize_route_request<H: ServeHandler>(
             .authorize_session_send(session, bind.principal.as_ref())
             .await
     } else if broca_module::reader_admission::governs(method) {
-        handler
+        let admission = handler
             .authorize_session_read(session, &read_access(bind, method, params))
-            .await
+            .await;
+        if matches!(admission, Err(ServeError::ReadAccessRefused))
+            && matches!(
+                method,
+                cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REFS
+                    | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REF_READ
+            )
+            && carries_session_scope(handler, session, bind).await
+        {
+            return Ok(());
+        }
+        admission
     } else if method == OP_RUN_RESULT {
         handler
             .authorize_run_result(session, bind.principal.as_ref())
@@ -99,4 +110,21 @@ pub(super) async fn authorize_route_request<H: ServeHandler>(
             .authorize_session(session, bind.principal.as_ref())
             .await
     }
+}
+
+/// Whether the route was opened under the scope the session belongs to. The daemon opens such a
+/// route only for the scope's owner and the modules the owner lets work under it: a tool that
+/// was given a reference to another tool's output opens it this way, without being a reader of
+/// the chat.
+async fn carries_session_scope<H: ServeHandler>(
+    handler: &H,
+    session: &BrocaBindIdentity,
+    bind: &BindObservation,
+) -> bool {
+    let broca_protocol::SendScope::Stamped(stamp) = &bind.scope else {
+        return false;
+    };
+    handler.frozen_scope(session).await.is_some_and(|frozen| {
+        frozen.owner == stamp.scope.owner && frozen.scope_ref == stamp.scope.scope_ref
+    })
 }

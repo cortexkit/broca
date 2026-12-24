@@ -22,7 +22,8 @@ pub struct ReadAccess {
     pub send: Option<(Option<RunId>, String)>,
 }
 
-/// The operations governed by the plan's reader list. Both send-status methods use the same
+/// The operations governed by the plan's reader list, or, without one, by the session's ordinary
+/// read rule. Both send-status methods use the same
 /// owner-or-named-sender rule, limited to the sender's own sends and its named predecessor's.
 pub fn governs(op: &str) -> bool {
     matches!(
@@ -36,6 +37,16 @@ pub fn governs(op: &str) -> bool {
             | "session.subscribe"
             | "session.send_status"
             | "send.status"
+    ) || opens_content(op)
+}
+
+/// The operations that open what a transcript refers to: its attachments and the tool outputs
+/// its replies quote. Whoever may read the transcript may open them, and nobody else.
+pub fn opens_content(op: &str) -> bool {
+    use cortexkit_role_llm_runner::ops;
+    matches!(
+        op,
+        ops::SESSION_MEDIA_READ | ops::SESSION_OUTPUT_REFS | ops::SESSION_OUTPUT_REF_READ
     )
 }
 
@@ -369,13 +380,19 @@ pub fn decide(
     let facts = ReadAdmission::new(current.is_ok())
         .with_local_operator(direct)
         .with_own_send(own_send);
+    // The contract decides only the transcript's reads by name; opening content is one of them.
+    let op = if opens_content(&access.op) {
+        cortexkit_role_llm_runner::ops::SESSION_READ
+    } else {
+        &access.op
+    };
     // The contract compares ids exactly; a renamed module's two ids compare as one.
     let allowed = app_readers::admit(
         &effective,
         Some(&accepted),
         broca_protocol::canonical_module(caller),
         broca_protocol::canonical_module(owner),
-        &access.op,
+        op,
         facts,
     )
     .map_err(|field| ServeError::InvalidParams {

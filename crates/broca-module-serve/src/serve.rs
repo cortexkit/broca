@@ -1496,7 +1496,6 @@ where
                     epoch,
                     corr,
                     vault_auditor,
-                    handler.clone(),
                     session,
                     bind,
                 )
@@ -2516,10 +2515,11 @@ async fn spawn_memory_report_request<H: ServeHandler + 'static>(
     Ok(())
 }
 
-/// Dispatch `vault.audit` without acquiring an actor lease or touching the bound session.
+/// Dispatch `vault.audit` without acquiring an actor lease or touching the bound session. Only the
+/// operator's own connection is answered, as for `memory.report`.
 /// The configured `VaultAuditor` performs the vault call; this decodes params and writes the answer.
 #[allow(clippy::too_many_arguments)]
-async fn spawn_vault_audit_request<H: ServeHandler + 'static>(
+async fn spawn_vault_audit_request(
     req: RouteRequest,
     terminal: Arc<RequestTerminal>,
     writer: &EgressSender<Frame>,
@@ -2531,27 +2531,36 @@ async fn spawn_vault_audit_request<H: ServeHandler + 'static>(
     epoch: u32,
     corr: u64,
     vault_auditor: Option<Arc<dyn crate::vault_audit::VaultAuditor>>,
-    handler: Arc<H>,
     session: BrocaBindIdentity,
     bind: BindObservation,
 ) -> Result<(), ServeIoError> {
     let request_slots = request_slots.clone();
     let writer = writer.clone();
     let conn_cancel = conn_cancel.clone();
-    request_tasks.spawn(reply_on_panic(writer.clone(), (ver, channel, epoch, corr), terminal, async move {
-        log_served_request(OP_VAULT_AUDIT, &session, caller_module(&bind), "reply", async {
+    request_tasks.spawn(reply_on_panic(
+        writer.clone(),
+        (ver, channel, epoch, corr),
+        terminal,
+        async move {
+            log_served_request(OP_VAULT_AUDIT, &session, caller_module(&bind), "reply", async {
         let _permit = request_slots
             .acquire_owned()
             .await
             .map_err(|_| ServeIoError("request concurrency limiter closed".into()))?;
-        let authorization = tokio::select! {
-            _ = conn_cancel.cancelled() => return Ok(()),
-            result = authorize_route_request(handler.as_ref(), &session, &bind, &req.method, &req.params) => result,
-        };
-        if let Err(error) = authorization {
-            return send_serve_error(&writer, ver, channel, epoch, corr, &error).await;
-        }
         count_management_operation(OP_VAULT_AUDIT);
+        // The listing names the person's sign-ins and accounts, whichever module asks.
+        if !matches!(bind.principal, Some(broca_protocol::BindPrincipal::Direct)) {
+            return send_error(
+                &writer,
+                ver,
+                channel,
+                epoch,
+                corr,
+                "operator_required",
+                "vault.audit is for the operator only",
+            )
+            .await;
+        }
         let request = async move {
             tokio::select! {
                 _ = conn_cancel.cancelled() => Ok(()),
@@ -2586,7 +2595,8 @@ async fn spawn_vault_audit_request<H: ServeHandler + 'static>(
         };
         request.await
         }).await
-    }));
+        },
+    ));
     Ok(())
 }
 

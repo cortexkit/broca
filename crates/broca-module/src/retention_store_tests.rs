@@ -1641,6 +1641,40 @@ async fn a_pass_between_full_passes_deletes_only_sessions_whose_kept_deadline_ca
     assert!(!rig.holds(&unlisted));
 }
 
+/// The file a person attached is staged unencrypted beside the sessions, and is deleted once its
+/// time is up, without waiting for somebody to attach another.
+#[tokio::test]
+async fn retention_pass_removes_expired_uploads() {
+    use cortexkit_role_llm_runner::attachments::UploadBeginRequest;
+    use sha2::{Digest, Sha256};
+    let rig = Rig::new("upload-expiry", Duration::from_secs(600)).await;
+    // A root nothing was uploaded under has nothing to remove.
+    rig.registry.sweep_once(0).await.unwrap();
+    broca_core::media_uploads::create_upload_directories(&rig.root).unwrap();
+    let uploads = broca_core::media_uploads::Uploads::at(&rig.root);
+    let session = broca_protocol::BindIdentity::new("", "runner", "uploads");
+    let now = broca_core::clock::epoch_millis().unwrap() / 1000;
+    let bytes = b"a private photo";
+    let upload = |at: u64| {
+        let request = UploadBeginRequest::new(
+            "image/png",
+            bytes.len() as u64,
+            format!("{:x}", Sha256::digest(bytes)),
+        );
+        let id = uploads.begin(&session, &request, at).unwrap().upload_id;
+        uploads.append(&session, &id, 0, bytes, at).unwrap();
+        uploads.commit(&session, &id, at).unwrap();
+        ["objects", "refs"].map(|folder| rig.root.join("media-uploads").join(folder).join(&id))
+    };
+    // Begun first: beginning an upload removes the expired ones itself.
+    let fresh = upload(now);
+    let old = upload(now - 2 * 60 * 60);
+    assert!(old.iter().chain(&fresh).all(|path| path.exists()));
+    rig.registry.sweep_once(0).await.unwrap();
+    assert!(old.iter().all(|path| !path.exists()), "{old:?}");
+    assert!(fresh.iter().all(|path| path.exists()), "{fresh:?}");
+}
+
 #[tokio::test]
 async fn retention_pass_expires_old_request_dumps() {
     let rig = Rig::new("request-dump-expiry", Duration::from_secs(600)).await;

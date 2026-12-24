@@ -515,7 +515,7 @@ async fn vault_audit_is_answered_by_the_daemon_auditor_without_opening_a_session
             module_id: "broca".into(),
         },
         identity: SubcBindIdentity::new("runner", "audit"),
-        principal: None,
+        principal: Some(subc_protocol::Principal::Direct),
         consumer_capabilities: None,
         admission_facts: None,
         scope: None,
@@ -555,6 +555,42 @@ async fn vault_audit_is_answered_by_the_daemon_auditor_without_opening_a_session
     .await;
     let refused = read_one(&mut creader).await;
     assert_eq!(refused.header.ty, FrameType::Error);
+    assert_eq!(auditor.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // The listing names the person's accounts: no module gets it, and none starts a listing.
+    for (channel, principal) in [
+        (
+            8,
+            Some(subc_protocol::Principal::Reserved {
+                module_id: "astrocyte".into(),
+            }),
+        ),
+        (9, None),
+    ] {
+        let bind = ModuleControlRequest::RouteBind {
+            route_channel: channel,
+            epoch: 2,
+            target: RouteTarget::ManagementSurface {
+                module_id: "broca".into(),
+            },
+            identity: SubcBindIdentity::new("runner", "audit"),
+            principal,
+            consumer_capabilities: None,
+            admission_facts: None,
+            scope: None,
+            role_versions: None,
+            call_mode: None,
+        };
+        let corr = u64::from(channel) * 10;
+        write_req(&mut cwriter, 0, corr, serde_json::to_value(bind).unwrap()).await;
+        assert_eq!(read_one(&mut creader).await.header.ty, FrameType::Response);
+        let audit = serde_json::json!({"method": "vault.audit"});
+        write_req_epoch(&mut cwriter, channel, 2, corr + 1, audit).await;
+        let refused = read_one(&mut creader).await;
+        assert_eq!(refused.header.ty, FrameType::Error);
+        let body: serde_json::Value = serde_json::from_slice(&refused.body).unwrap();
+        assert_eq!(body["code"], "operator_required", "{body}");
+    }
     assert_eq!(auditor.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     drop(cwriter);
@@ -723,7 +759,7 @@ async fn retired_usage_export_is_unknown_and_terminal_facts_remain() {
             module_id: "broca".into(),
         },
         identity: SubcBindIdentity::new(session.harness.clone(), session.session.clone()),
-        principal: None,
+        principal: Some(subc_protocol::Principal::Direct),
         consumer_capabilities: None,
         admission_facts: None,
         scope: None,
