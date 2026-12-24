@@ -24,7 +24,7 @@ use crate::signatures::{of_block, seal_block, seal_of};
 use crate::{
     ConvertError, MediumBytes, NeutralMessage, PartSignature, ResultForm, ResultPlace, Signatures,
 };
-pub use facts::{add_imported_facts, is_minted, reply_model};
+pub use facts::{add_imported_facts, add_served_facts, is_minted, reply_model};
 use marks::Marks;
 
 /// One stored row: a message with the records beside it.

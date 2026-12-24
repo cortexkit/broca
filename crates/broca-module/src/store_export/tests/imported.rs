@@ -16,6 +16,10 @@ use cortexkit_role_compaction::part::{
     Attachment, AttachmentItem, FileMedia, OutputFormat, Part, ToolPart,
 };
 use cortexkit_role_compaction::read::Entry;
+use cortexkit_role_llm_runner::attribution::host_frames::{
+    CLAUDE_CODE_MID_TURN as FRAME, CLAUDE_CODE_MID_TURN_HEAD as HEAD,
+    CLAUDE_CODE_MID_TURN_TAIL as TAIL,
+};
 
 use super::*;
 
@@ -67,14 +71,14 @@ fn chat() -> Vec<NeutralMessage> {
         1,
         NeutralRole::User,
         vec![
-            text("0", "<go>read it</go>"),
+            text("0", &format!("{HEAD}read it{TAIL}")),
             Part::new("1", PartBody::File(report)),
         ],
         json!({
             "sender": "prefrontal-core", "send_id": "s-1", "client_message_id": "c-1",
             "run": run, "created_at": 400,
-            "host_frames": [{"part": 0, "code": "queued_message", "head_bytes": 4,
-                "tail_bytes": 5}],
+            "host_frames": [{"part": 0, "code": FRAME, "head_bytes": HEAD.len(),
+                "tail_bytes": TAIL.len()}],
         }),
     );
     words.media = vec![bytes];
@@ -141,7 +145,9 @@ fn chat() -> Vec<NeutralMessage> {
         5,
         NeutralRole::System,
         vec![text("0", "be brief")],
-        json!({"sender": "prefrontal-core", "delivered_as": {"mode": "turn_system"}}),
+        // Every message of a package comes with the keys of its parts.
+        json!({"sender": "prefrontal-core", "delivered_as": {"mode": "turn_system"},
+            "part_keys": ["0"]}),
     );
     // What went out with a result says so by the call's key.
     let steer = message(
@@ -149,7 +155,7 @@ fn chat() -> Vec<NeutralMessage> {
         NeutralRole::User,
         vec![text("0", "one more thing")],
         json!({"sender": "example-module", "delivered_as": {"mode": "tool_result",
-            "call_key": "k-1", "call_carrier": "their-runner"}}),
+            "call_key": "k-1", "call_carrier": "their-runner"}, "part_keys": ["0"]}),
     );
     vec![words, reply, unlisted, unknown, rule, steer]
 }

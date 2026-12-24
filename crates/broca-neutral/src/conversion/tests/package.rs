@@ -15,6 +15,7 @@ use cortexkit_role_llm_runner::harness_move::{
 use super::generated::{chat, with_forms, Dice};
 use super::left_out::leaving_out;
 use super::*;
+use crate::normalize::normalize_for;
 use crate::package::{from_package, to_package};
 use crate::{
     restore, restore_source, Fetch, ResultCut, ResultForm, ResultItem, Signature, SignatureForm,
@@ -254,7 +255,9 @@ fn a_generated_chat_travels_and_is_stored() {
             let kept = place.parts.iter().filter(|part| part.block.is_some());
             assert_eq!(source.entry.parts.len(), kept.count());
             if page.left_out.iter().all(|left| left.source != place.source) {
-                assert_eq!(*source, normalize(arrived.clone()).unwrap());
+                let expected =
+                    normalize_for(arrived.clone(), &Signatures::Drop, Unstored::LeaveOut);
+                assert_eq!(*source, expected.unwrap());
                 formed += source.result_forms.len();
             }
         }

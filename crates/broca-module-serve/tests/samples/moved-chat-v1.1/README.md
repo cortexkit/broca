@@ -1,4 +1,4 @@
-# A chat that moves between runners (v1)
+# A chat that moves between runners (v1.1)
 
 What an app is asked and answered when it opens one chat after every step of its life. The chat
 comes from another runner, moves from one session of Model Runner to another, goes to another
@@ -6,6 +6,19 @@ runner and comes back, with a turn everywhere. The replies are those of the real
 real `ck-subc` daemon. The other runner is a stand-in, the first messages are a recorded sample
 chat of the kind `claude-code`, and the models are scripted. All names, texts and files are
 synthetic.
+
+**What changed since v1.** A message that Model Runner wrote keeps everything that stands beside it
+when its chat moves. In v1, messages 24 and 25 lost `run`, `part_orders` and `completed_at` between
+the steps 02 and 03, and messages 26 and 27 between 05 and 07. Without them an app couldn't tell
+which messages belong to one turn, and the parts of a reply got other names. Now a message is the
+same on every page and display row that has it, except for two things:
+
+- A reply that came along has no `output_refs` on its display row. What it refers to is known only in
+  the session that ran it, and absent means that nobody can tell now.
+- A reply that came along has no `model` on its display row and no `origin` in its message. A move
+  carries the model only once reads say it (`reply_model`), which this build doesn't do yet.
+
+The chat, its steps and the requests are those of v1. The ids differ, as in every new recording.
 
 The folders are the steps, in order. A reader can play them one after the other as one chat, whose
 session has another name after every move.
