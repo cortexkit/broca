@@ -214,9 +214,6 @@ impl StoreRuntime {
             if stopping.is_cancelled() {
                 break;
             }
-            if !part_names::is_address(&addr.0) {
-                continue;
-            }
             let earlier = match backend.read_stored_head(&addr) {
                 Ok(None) => continue,
                 Ok(Some((stored, _))) => {
