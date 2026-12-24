@@ -277,6 +277,62 @@ async fn same_when_closed<B: SessionBackend>(session: &Session<B>, open: &BTreeM
     });
 }
 
+/// Checks that a chat which came in with the entries `came` and is still open leaves with them again:
+/// each message carries on what it brought beside it, for the reader after the next one.
+fn carried_on(came: &[Entry], leaves: &[Entry]) {
+    let leaves: BTreeMap<_, _> = leaves
+        .iter()
+        .map(|entry| (&entry.source_mid, entry))
+        .collect();
+    for came in came {
+        // A message with nothing in it that can be stored has no row.
+        let Some(leaves) = leaves.get(&came.source_mid) else {
+            assert!(came.parts.iter().all(|part| !matches!(part, Part::Text(_))));
+            continue;
+        };
+        let whole = came.parts.len() == leaves.parts.len();
+        let own_row = |part: &Part| matches!(part, Part::Tool(tool) if tool.result_entry.is_some());
+        let split = leaves.parts.iter().any(own_row) && !came.parts.iter().any(own_row);
+        let [mut came, mut leaves] = [came, leaves].map(|entry| json!(entry.facts));
+        if split {
+            // The results got a row of their own, which is the run's last one now.
+            for facts in [&mut came, &mut leaves] {
+                without(facts, &["final"]);
+            }
+        }
+        for name in [
+            "run",
+            "completed_at",
+            "created_at",
+            "part_orders",
+            "delivered_as",
+            "rich_ui",
+            "reply_method",
+            "reply_model",
+            "model_fallback",
+            "runner_entry",
+            "host_frames",
+            "joined_sends",
+            "notices",
+        ] {
+            // The parts are named anew when one was left out, and the notices go with the results
+            // that get a row of their own.
+            let anew = match name {
+                "part_orders" => !whole,
+                "notices" => !whole || split,
+                _ => false,
+            };
+            if came[name].is_null() || anew {
+                continue;
+            }
+            assert!(!leaves[name].is_null(), "{name} is gone: {came}");
+            if name != "notices" {
+                assert_eq!(leaves[name], came[name], "{name}");
+            }
+        }
+    }
+}
+
 /// Moves the whole chat of `session` into a new session. From there it goes to another runner,
 /// which has a turn with it and hands it back into a third. Every message is read as before after
 /// each move, and once its row is sealed.
@@ -307,16 +363,18 @@ pub(super) async fn stay_the_same<B: SessionBackend>(
 
     same_when_closed(&here.session, &after).await;
 
-    let mut out = entries_of(&here.session).await;
-    let last = out.last().unwrap().source_entry;
+    let mut out_again = entries_of(&here.session).await;
+    carried_on(&out, &out_again);
+    let last = out_again.last().unwrap().source_entry;
     for (n, role) in [(1, "user"), (2, "assistant")] {
         let entry = json!({
             "source_entry": last + n, "source_mid": format!("elsewhere-{n}"), "role": role,
             "parts": [{"kind": "text", "id": "0", "text": "elsewhere"}], "at_ms": 5_000 + n,
         });
-        out.push(serde_json::from_value(entry).unwrap());
+        out_again.push(serde_json::from_value(entry).unwrap());
     }
-    let mut back = super::moved(&out, media, false, form, model).await;
+    let mut back = super::moved(&out_again, media, false, form, model).await;
+    carried_on(&out_again, &entries_of(&back.session).await);
     let again = said(&back.session, &nothing).await;
     same("after coming back", &after, &again, |_, _, _| {});
 
@@ -340,6 +398,7 @@ fn from_another_runner(picture: &[u8]) -> Vec<Entry> {
     let entries = json!([
         {"role": "user", "parts": [{"kind": "text", "id": "0", "text": "One.\n\nTwo."}],
             "facts": {"written_at": 1, "created_at": 1, "sender": "example-app",
+                "delivered_as": {"mode": "idle_start"},
                 "client_message_id": "app-1", "joined_sends": [
                     {"part": 0, "start": 0, "end": 4, "sender": "example-app",
                         "client_message_id": "app-1"},
@@ -365,6 +424,8 @@ fn from_another_runner(picture: &[u8]) -> Vec<Entry> {
                 {"kind": "text", "id": "2", "text": "I looked."}],
             "facts": {"written_at": 3, "completed_at": 4,
                 "run": {"run_id": "their-run", "episode": "their-run", "final": true},
+                "part_orders": [{"part": "0", "order": 0}, {"part": "1", "order": 1},
+                    {"part": "2", "order": 2}],
                 "host_parts": [{"part": "2", "host_code": "server_fallback"}],
                 "notices": [{"part": 0, "call_key": "k-1", "call_carrier": "their-runner",
                     "send_id": "s-2", "sender": "example-module", "text": "a reminder",
@@ -577,9 +638,19 @@ fn own_runs(
 async fn a_moved_chat_reads_as_it_did() {
     let picture = [b"\x89PNG\r\n\x1a\n".as_slice(), &[0; 40]].concat();
     let media = BTreeMap::from([(hex(&picture), picture.clone())]);
-    let packed = Packed::of(&from_another_runner(&picture), &media, header(false));
+    let theirs = from_another_runner(&picture);
+    let packed = Packed::of(&theirs, &media, header(false));
     let form = Some(SignatureForm::OpenAiResponses);
     let (mut actor, _) = taken_in(packed, form).await;
+    // Nothing has run here yet, and the chat could go straight back. Their pages are the measure.
+    carried_on(&theirs, &entries_of(&actor.session).await);
+    let taken = said(&actor.session, &MemoryParts::default()).await;
+    let first = &taken[&1]["read"];
+    assert_eq!(first["delivered_as"], json!({"mode": "idle_start"}));
+    let reply = &taken[&3]["read"];
+    assert_eq!(reply["run"]["run_id"], "their-run");
+    assert_eq!(reply["completed_at"], 4);
+    assert_eq!(reply["part_orders"][2], json!({"part": "m2#2", "order": 2}));
 
     let mut parts = MemoryParts::default();
     let config = broca_provider::families::anthropic_apikey_frozen_config("claude-opus-5-5");
