@@ -6,6 +6,10 @@
 //! `ck doctor` tells what was lost for as long as it is there. Damage that only a later step of
 //! the start meets ends that start. [`note_failed_start`] then has the next start check every
 //! database before it opens them.
+//!
+//! That check reads a whole database, which takes minutes for one of several gigabytes, longer
+//! than the daemon waits for a start. So it runs only after an error that speaks of damage, and
+//! one that the daemon cut short isn't begun again by itself.
 
 use std::cell::Cell;
 use std::ffi::OsString;
@@ -33,6 +37,8 @@ const CHECK_NEXT: &str = "check-databases";
 pub struct StartDatabases {
     /// What is left of the shared wait. Only time spent on a locked database is taken from it.
     left: Cell<Duration>,
+    /// [`is_damaged`], which a test replaces to see when a check runs.
+    check: Box<dyn Fn(&Path) -> bool + Send>,
 }
 
 impl StartDatabases {
@@ -40,24 +46,24 @@ impl StartDatabases {
     pub fn begin(wait: Duration) -> Self {
         Self {
             left: Cell::new(wait),
+            check: Box::new(is_damaged),
         }
     }
 
-    /// Checks every database in `root` when the last start failed over them, and sets damaged
+    /// Checks every database in `root` when the last start failed over damage, and sets damaged
     /// ones aside. Call it before the first of them is opened.
     pub fn check_after_failed_start(&self, root: &Path) {
-        let note = root.join(CHECK_NEXT);
-        if !note.is_file() {
+        // The note goes first: when the daemon ends this process during a long check, the next
+        // start must not begin the same check again. Nor may one whose note can't be removed.
+        if std::fs::remove_file(root.join(CHECK_NEXT)).is_err() {
             return;
         }
         for name in REPLACED {
             let path = root.join(name);
-            if path.is_file() && is_damaged(&path) {
+            if path.is_file() && (self.check)(&path) {
                 set_aside(&path);
             }
         }
-        // Left there, it only costs the next start this check.
-        let _ = std::fs::remove_file(note);
     }
 
     /// Opens the database at `path` with `open`. While another program holds it locked and the
@@ -69,7 +75,7 @@ impl StartDatabases {
         mut open: impl FnMut(&Path) -> Result<T, E>,
     ) -> Result<T, E> {
         match self.open_waiting(path, &mut open) {
-            Err(error) if !is_locked(&error) && is_damaged(path) && set_aside(path) => {
+            Err(error) if speaks_of_damage(&error) && (self.check)(path) && set_aside(path) => {
                 self.open_waiting(path, open)
             }
             result => result,
@@ -128,8 +134,26 @@ fn is_locked(error: &impl std::fmt::Display) -> bool {
     error.to_string().contains("is locked")
 }
 
-/// Leaves the note that has the next start check the databases in `root`.
-pub fn note_failed_start(root: &Path) {
+/// Whether `error` carries SQLite's words for a damaged file, or rusqlite's for the same codes.
+/// The stores pass them on unchanged. Whole phrases, because an error can also name a folder or a
+/// setting.
+fn speaks_of_damage(error: &impl std::fmt::Display) -> bool {
+    let error = error.to_string();
+    [
+        "disk image is malformed",
+        "malformed database schema",
+        "is not a database",
+    ]
+    .iter()
+    .any(|words| error.contains(words))
+}
+
+/// Has the next start check the databases in `root`, when `error`, which ended this one, speaks of
+/// damage.
+pub fn note_failed_start(root: &Path, error: &impl std::fmt::Display) {
+    if !speaks_of_damage(error) {
+        return;
+    }
     let _ = broca_owner_only::OpenOptions::new()
         .write(true)
         .create(true)
@@ -141,6 +165,9 @@ pub fn note_failed_start(root: &Path) {
 /// breaks a rule of its table, which `quick_check` reports too: the file itself is whole.
 fn is_damaged(path: &Path) -> bool {
     use rusqlite::{ErrorCode, OpenFlags};
+    let bytes = std::fs::metadata(path).map_or(0, |found| found.len());
+    tracing::warn!(target: "store", path = %path.display(), bytes,
+        "the start checks a whole database for damage, which takes minutes for a large one");
     let checked = broca_store::open_sqlite_writer(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -349,7 +376,14 @@ mod tests {
         let databases = StartDatabases::begin(LOCK_WAIT);
         databases.check_after_failed_start(&root);
         assert!(set_aside_files(&root, "grants.db").is_empty());
-        note_failed_start(&root);
+        // The step that meets the damage fails with SQLite's own words, and those write the note.
+        let error = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT sum(length(body)) FROM fixture", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect_err("the damaged pages are read");
+        note_failed_start(&root, &format!("recover held deadlines: {error}"));
         databases.check_after_failed_start(&root);
         assert_eq!(set_aside_files(&root, "grants.db").len(), 1);
         assert!(!path.exists());
@@ -365,7 +399,7 @@ mod tests {
         for (name, open) in STORES {
             open(&root.join(name)).unwrap();
         }
-        note_failed_start(&root);
+        note_failed_start(&root, &"database disk image is malformed");
         let databases = StartDatabases::begin(Duration::ZERO);
         databases.check_after_failed_start(&root);
         let path = root.join("grants.db");
@@ -385,6 +419,87 @@ mod tests {
             assert!(set_aside_files(&root, name).is_empty(), "{name}");
         }
         assert!(folder.is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A daemon that ends the process during a check, played here by a panic, leaves no note, so
+    /// the next start doesn't begin the check again.
+    #[test]
+    fn a_check_that_never_comes_back_is_not_begun_again() {
+        let root = root("killed");
+        std::fs::write(root.join("run-index.db"), b"large").unwrap();
+        note_failed_start(&root, &"database disk image is malformed");
+        let checks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut databases = StartDatabases::begin(Duration::ZERO);
+        databases.check = Box::new({
+            let checks = checks.clone();
+            move |_| {
+                checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                panic!("the daemon ends the process here")
+            }
+        });
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            databases.check_after_failed_start(&root);
+        }))
+        .expect_err("the check was reached");
+        assert!(!root.join(CHECK_NEXT).exists());
+        databases.check_after_failed_start(&root);
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Only an error that speaks of damage costs a check, now or at the next start. Each of these
+    /// others would cost minutes with a large database, and a folder's name proves nothing.
+    #[test]
+    fn an_error_that_is_not_about_damage_costs_no_check() {
+        let root = root("no-check");
+        let path = root.join("run-index.db");
+        std::fs::write(&path, b"large").unwrap();
+        let checks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut databases = StartDatabases::begin(Duration::ZERO);
+        databases.check = Box::new({
+            let checks = checks.clone();
+            move |_| {
+                checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                false
+            }
+        });
+        for error in [
+            "sqlite: database or disk is full",
+            "sqlite: disk I/O error",
+            "sqlite: database is locked",
+            "private database /data/malformed/corrupt/run-index.db: Permission denied (os error 13)",
+            "serve io error: vault consumer connect: Connection refused (os error 111)",
+        ] {
+            databases
+                .open(&path, |_| Err::<(), _>(error))
+                .unwrap_err();
+            note_failed_start(&root, &error);
+            assert!(!root.join(CHECK_NEXT).exists(), "{error}");
+            databases.check_after_failed_start(&root);
+            assert_eq!(
+                checks.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{error}"
+            );
+        }
+        // SQLite's own words for damage, and rusqlite's for one that comes without them.
+        for (seen, error) in [
+            "sqlite: database disk image is malformed",
+            "sqlite: malformed database schema (grants)",
+            "sqlite: file is not a database",
+            "Error code 26: File opened that is not a database file",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            databases.open(&path, |_| Err::<(), _>(error)).unwrap_err();
+            assert_eq!(
+                checks.load(std::sync::atomic::Ordering::SeqCst),
+                seen as u32 + 1,
+                "{error}"
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
