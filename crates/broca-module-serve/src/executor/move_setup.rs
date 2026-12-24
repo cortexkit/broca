@@ -41,6 +41,7 @@ impl LiveLoopExecutor {
         &self,
         request: &SealMoveList,
     ) -> Result<MoveSetup, String> {
+        self.list_is_proven().await?;
         let model = ModelHandle::new(&request.model.provider, &request.model.model);
         let variant = request.model.variant.as_deref();
         let media_limits = self.provider_declares_media_limits(&request.reader).await;

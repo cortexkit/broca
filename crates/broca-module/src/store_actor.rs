@@ -1401,7 +1401,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     async fn dispatch_with_preview(
         &mut self,
         command: LineageCmd,
-        mailbox: Option<&mut Commands>,
+        mut mailbox: Option<&mut Commands>,
         phases: &mut send_preview::SendPhases,
     ) -> bool {
         if let LineageCmd::Send {
@@ -2166,6 +2166,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             let _ = reply.send(refusal);
                             return false;
                         }
+                    }
+                }
+                if self.needs_send_list(&run_id, steering, order.as_ref()) {
+                    let mailbox = mailbox.as_deref_mut();
+                    if let Err(outcome) = self
+                        .check_send_list(&run_id, &mut reply, mailbox, phases)
+                        .await
+                    {
+                        phases.details.branch = Some("model_list_refusal");
+                        let _ = reply.send(outcome);
+                        return false;
                     }
                 }
                 let start = Start {
@@ -4805,6 +4816,7 @@ mod retention;
 mod retries;
 mod run_start;
 mod scopes;
+mod send_list;
 mod send_preview;
 mod sent_before;
 mod service_tier;

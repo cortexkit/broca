@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+mod sends;
+
 /// The model. It hands each request to the test, which answers it.
 struct Model {
     url: String,
@@ -167,24 +169,32 @@ impl Computer {
     }
 
     async fn start(&self, url: &str, record: CatalogTrust) -> Broca {
+        self.start_with(url, record, |executor, _| executor).await
+    }
+
+    async fn start_with(
+        &self,
+        url: &str,
+        record: CatalogTrust,
+        configure: impl FnOnce(LiveLoopExecutor, &Arc<TestTrust>) -> LiveLoopExecutor,
+    ) -> Broca {
         let trust = Arc::new(TestTrust::open(&self.root.join("trust"), record));
         let routing = Arc::new(RoutingClient::new(
             Arc::new(RefreshingRouting::default()),
             Default::default(),
         ));
-        let executor: Arc<dyn RunExecutor> = Arc::new(
-            executor_with_vault_addressing(
-                &self.root,
-                &self.vault,
-                Duration::from_secs(2),
-                listed_credentials([]),
-                supervised_broca_identity(),
-            )
-            .await
-            .with_provider_overrides(runtime_overrides(url))
-            .with_routing(routing)
-            .with_catalog_trust(trust.reader.clone()),
-        );
+        let executor = executor_with_vault_addressing(
+            &self.root,
+            &self.vault,
+            Duration::from_secs(2),
+            listed_credentials([]),
+            supervised_broca_identity(),
+        )
+        .await
+        .with_provider_overrides(runtime_overrides(url))
+        .with_routing(routing)
+        .with_catalog_trust(trust.reader.clone());
+        let executor: Arc<dyn RunExecutor> = Arc::new(configure(executor, &trust));
         let state = self.state();
         let key = broca_session_store::keys::DeploymentKey::new(1, &[7; 32]);
         let runtime = StoreRuntime::open(&state, key, executor.clone(), Duration::from_secs(600));

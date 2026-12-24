@@ -469,18 +469,34 @@ where
                 }
             }
             use broca_module::executor::CreatingPlanSelectionError;
-            let plan_selection =
-                match send_plan::creating_plan_selection(&**handler, session, &req.params).await {
-                    Ok(selection) => selection,
-                    Err(CreatingPlanSelectionError::Invalid(problem)) => {
-                        let body = send_plan::invalid_plan_selection(problem);
-                        return send_error_body(writer, ver, channel, epoch, corr, body).await;
-                    }
-                    Err(CreatingPlanSelectionError::CredentialsUnavailable) => {
-                        let error = ServeError::CredentialsUnavailable;
-                        return send_serve_error(writer, ver, channel, epoch, corr, &error).await;
-                    }
-                };
+            let plan_selection = match send_plan::creating_plan_selection(
+                &**handler,
+                session,
+                &req.params,
+                bind.principal.as_ref(),
+                &bind.scope,
+            )
+            .await
+            {
+                Ok(Ok(selection)) => selection,
+                Ok(Err(CreatingPlanSelectionError::Invalid(problem))) => {
+                    let body = send_plan::invalid_plan_selection(problem);
+                    return send_error_body(writer, ver, channel, epoch, corr, body).await;
+                }
+                Ok(Err(CreatingPlanSelectionError::CredentialsUnavailable)) => {
+                    let error = ServeError::CredentialsUnavailable;
+                    return send_serve_error(writer, ver, channel, epoch, corr, &error).await;
+                }
+                Err(error) => {
+                    log_refused_send(
+                        &session.session,
+                        params.send_id.as_deref(),
+                        params.legacy_delivery().as_str(),
+                        &error,
+                    );
+                    return send_serve_error(writer, ver, channel, epoch, corr, &error).await;
+                }
+            };
             if params.model.is_none() {
                 if let Some(selection) = &plan_selection {
                     params.model = Some(crate::wire::ModelParams {

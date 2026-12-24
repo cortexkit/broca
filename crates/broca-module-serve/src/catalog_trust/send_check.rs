@@ -39,22 +39,35 @@ impl CatalogTrustReader {
         })
     }
 
-    /// What a check permits for `data` at this moment. A permission that expires, or that a newer
-    /// observation overtakes, before this can return it is checked again, all within one wait.
+    /// What a check permits for `data` at this moment.
     async fn data_use_now(self: &Arc<Self>, data: CatalogData<'_>) -> DataUse {
         let deadline = self.now() + SAVE_BUDGET;
+        self.judge_by(deadline, |decision| decision.data_use(data))
+            .await
+            .1
+    }
+
+    /// The decision of a check, and what `data_use` makes of it at this moment. A permission that
+    /// expires, or that a newer observation overtakes, before this can return it is checked
+    /// again, all before `deadline`.
+    pub(super) async fn judge_by(
+        self: &Arc<Self>,
+        deadline: Instant,
+        mut data_use: impl FnMut(&TrustDecision) -> DataUse,
+    ) -> (TrustDecision, DataUse) {
         loop {
             let check = self.check_by(deadline).await;
             #[cfg(any(test, feature = "test-clock"))]
             if let Some(on_answer) = self.on_answer.lock().unwrap().as_mut() {
                 on_answer(self);
             }
-            let data_use = check.decision.data_use(data);
+            let data_use = data_use(&check.decision);
             if data_use != DataUse::Current || self.is_current(&check) {
-                return data_use;
+                return (check.decision, data_use);
             }
             if self.now() >= deadline {
-                return DataUse::Blocked(Some(causes::TRUST_RECORD_UNREADABLE));
+                let unreadable = DataUse::Blocked(Some(causes::TRUST_RECORD_UNREADABLE));
+                return (TrustDecision::Unreadable, unreadable);
             }
         }
     }

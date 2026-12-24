@@ -3,11 +3,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use broca_catalog::CatalogSnapshot;
 use broca_core::provider::BeforeAttempt;
 use broca_core::run::RunControl;
-use broca_module_serve::catalog_trust::FrozenListId;
+use broca_module_serve::catalog_trust::{CatalogTrustReader, FrozenListId, SendList};
 use broca_protocol::error::ProviderError;
 use broca_protocol::PauseReason;
+use broca_provider::ProviderHttpClient;
 use broca_session_loop::parts::Parts;
 use broca_session_loop::run::ModelCallReady;
 use broca_session_loop::shared::ActorWriter;
@@ -70,6 +72,45 @@ pub(super) fn refused(error: ProviderError) -> Arc<dyn ModelCallReady> {
 }
 
 impl LiveLoopExecutor {
+    /// Stop every request to a provider whose model list `reader` no longer permits.
+    pub fn with_catalog_trust(mut self, reader: Arc<CatalogTrustReader>) -> Self {
+        self.catalog_trust = Some(reader);
+        self
+    }
+
+    /// Admit new sends only under a model list that `list` permits.
+    pub fn with_send_list(mut self, list: Arc<SendList>) -> Self {
+        self.send_list = Some(list);
+        self
+    }
+
+    /// The client for the requests of a run whose settings come from `list`.
+    pub(super) fn run_client(&self, list: FrozenListId) -> ProviderHttpClient {
+        let client = self.provider_client.clone();
+        match &self.catalog_trust {
+            Some(reader) => client.with_send_check(reader.request_check(list)),
+            None => client,
+        }
+    }
+
+    /// Refuses a question about the model list that no run asks, such as which image sizes a
+    /// model takes, until a check has permitted the list. One that was only read from disk at the
+    /// start is as good as none.
+    pub(super) async fn list_is_proven(&self) -> Result<(), String> {
+        match &self.send_list {
+            Some(list) if !list.is_proven().await => {
+                Err("the saved model list may not be used yet".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The installed model list for such a question.
+    pub(super) async fn proven_list(&self) -> Result<CatalogSnapshot, String> {
+        self.list_is_proven().await?;
+        broca_catalog::catalog().map_err(|error| error.to_string())
+    }
+
     /// `media`, and the check of the model list the run's settings were frozen from, whose trust
     /// id is `list`.
     pub(super) fn listed_run(

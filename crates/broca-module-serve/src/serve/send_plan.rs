@@ -1,21 +1,30 @@
 //! Validate and fetch a send's plan before opening the session actor.
 
 use broca_module::executor::CreatingPlanSelection;
-use broca_module::serve::{PlanState, ServeHandler};
+use broca_module::serve::{PlanState, ServeError, ServeHandler};
+use broca_protocol::{BindPrincipal, SendScope};
 use cortexkit_role_llm_runner::head_selection::PlanModelProblem;
 use subc_protocol::ErrorBody;
 
+/// The outer error refuses the send before its plan's model is looked at: that model comes from the
+/// model list, which must be one the send may use.
 pub(super) async fn creating_plan_selection<H: ServeHandler + ?Sized>(
     handler: &H,
     session: &broca_module::LineageKey,
     params: &serde_json::Value,
-) -> CreatingPlanSelection {
+    principal: Option<&BindPrincipal>,
+    scope: &SendScope,
+) -> Result<CreatingPlanSelection, ServeError> {
     if let Some(plan) = params.get("plan").filter(|plan| !plan.is_null()) {
         if matches!(handler.plan_state(session).await, PlanState::NotAdmitted) {
-            return handler.check_creating_plan_selection(plan).await;
+            let send_id = params.get("send_id").and_then(serde_json::Value::as_str);
+            handler
+                .check_creating_send_list(session, send_id, principal, scope)
+                .await?;
+            return Ok(handler.check_creating_plan_selection(plan).await);
         }
     }
-    Ok(None)
+    Ok(Ok(None))
 }
 
 pub(super) fn invalid_plan_selection(problem: PlanModelProblem) -> ErrorBody {
@@ -230,3 +239,6 @@ pub(super) async fn admit_send_plan<H: ServeHandler + ?Sized>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

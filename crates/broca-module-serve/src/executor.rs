@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use broca_catalog::live::{AuthMode, CachePolicy};
 use broca_core::{AllowAll, OutputEvent, RunError, RunSummary};
 use broca_module::executor::{CreatingPlanSelection, RunExecutor, RunKind};
-use broca_module_serve::catalog_trust::{CatalogTrustReader, FrozenListId};
+use broca_module_serve::catalog_trust::{CatalogTrustReader, FrozenListId, SendList};
 use broca_protocol::caller::{PauseReason, RunFinishReason};
 use broca_protocol::error::{ErrorClass, ProviderError};
 use broca_protocol::{AuthRequest, BindIdentity};
@@ -2262,6 +2262,8 @@ pub struct LiveLoopExecutor {
     provider_client: ProviderHttpClient,
     /// Asked right before each request to a provider. `None` sends without asking.
     catalog_trust: Option<Arc<CatalogTrustReader>>,
+    /// Asked before a new send reads the model list. `None` admits sends without asking.
+    send_list: Option<Arc<SendList>>,
     /// The same clock the retention sweep uses for time-dependent decisions.
     clock: broca_core::clock::Clock,
     /// An optional provider base_url override (the aimock / openai-compatible path).
@@ -2337,6 +2339,7 @@ impl LiveLoopExecutor {
             provider_held_lifecycle: None,
             provider_client: build_provider_http_client(),
             catalog_trust: None,
+            send_list: None,
             clock: broca_core::clock::Clock::default(),
             provider_base_url,
             provider_overrides: Default::default(),
@@ -2377,21 +2380,6 @@ impl LiveLoopExecutor {
     ) -> Self {
         self.anthropic_fallbacks = config;
         self
-    }
-
-    /// Stop every request to a provider whose model list `reader` no longer permits.
-    pub fn with_catalog_trust(mut self, reader: Arc<CatalogTrustReader>) -> Self {
-        self.catalog_trust = Some(reader);
-        self
-    }
-
-    /// The client for the requests of a run whose settings come from `list`.
-    fn run_client(&self, list: FrozenListId) -> ProviderHttpClient {
-        let client = self.provider_client.clone();
-        match &self.catalog_trust {
-            Some(reader) => client.with_send_check(reader.request_check(list)),
-            None => client,
-        }
     }
 
     pub fn with_max_same_account_wait(mut self, setting: broca_core::SameAccountWait) -> Self {
@@ -4562,6 +4550,9 @@ include!("fork_executor.rs");
 
 #[async_trait]
 impl RunExecutor for LiveLoopExecutor {
+    fn send_list_check(&self) -> Option<Arc<dyn broca_module::executor::SendListCheck>> {
+        self.send_list.clone().map(|list| list as _)
+    }
     fn spend_budget(&self) -> Option<Arc<dyn broca_session_loop::spend_limit::BudgetOwner>> {
         self.spend_budget.clone()
     }
@@ -4612,6 +4603,7 @@ impl RunExecutor for LiveLoopExecutor {
         &self,
         model: &cortexkit_role_llm_runner::head_selection::PlanModel,
     ) -> Result<Option<u64>, String> {
+        self.list_is_proven().await?;
         let method = self.default_compaction_auth_method(&model.provider, &model.model)?;
         broca_catalog::live::episode_context_limit(
             &format!("{}/{}", model.provider, model.model),
@@ -4637,6 +4629,7 @@ impl RunExecutor for LiveLoopExecutor {
         &self,
         model: &broca_protocol::request::ModelHandle,
     ) -> Result<Option<broca_module::move_in::SignatureForm>, String> {
+        self.list_is_proven().await?;
         self.resolve_signature_form(model)
     }
 
@@ -4658,7 +4651,8 @@ impl RunExecutor for LiveLoopExecutor {
             Some(vault) => latest_listing(Arc::clone(vault)).await,
             None => None,
         };
-        self.validate_plan_selection(plan, listing.as_deref())
+        let catalog = self.proven_list().await.ok();
+        self.validate_plan_selection(plan, catalog.as_ref(), listing.as_deref())
     }
 
     fn check_service_tier(
@@ -4703,8 +4697,7 @@ impl RunExecutor for LiveLoopExecutor {
         &self,
         request: &broca_protocol::request::SubmissionRequest,
     ) -> Result<Option<Box<broca_provider::media_profile::MediaProfile>>, RunError> {
-        let catalog =
-            broca_catalog::catalog().map_err(|error| RunError::Transient(error.to_string()))?;
+        let catalog = self.proven_list().await.map_err(RunError::Transient)?;
         // Borrow the model's media facts, not the catalog provider's sign-in policy.
         let account_provider = request.model.provider_module_id.as_str();
         let model_id = request.model.model_id.as_str();

@@ -295,6 +295,11 @@ enum Entry {
 /// executor) so the admission concurrency is deterministically testable.
 #[async_trait]
 pub trait LineageOpener: Send + Sync {
+    /// See [`crate::executor::RunExecutor::send_list_check`].
+    fn send_list_check(&self) -> Option<Arc<dyn crate::executor::SendListCheck>> {
+        None
+    }
+
     async fn check_creating_plan_selection(
         &self,
         plan: &serde_json::Value,
@@ -988,6 +993,30 @@ impl LineageRegistry {
         .map_err(|error| error.to_string())?
     }
 
+    /// Refuses the first send of a session whose address an owner's scoped bind reserved for
+    /// somebody else. A reservation that cannot be read refuses the send as transient, never as
+    /// "not reserved", which would let anyone start the session. broca's own sends pass.
+    pub(crate) async fn check_first_send_scope(
+        &self,
+        key: &LineageKey,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        scope: &broca_protocol::SendScope,
+    ) -> Result<(), crate::serve::ServeError> {
+        use crate::serve::ServeError;
+        if *scope == broca_protocol::SendScope::Internal {
+            return Ok(());
+        }
+        let ownership = broca_core::SessionOwnershipV1 {
+            reservation: self
+                .scope_reservation(key)
+                .await
+                .map_err(ServeError::Transient)?,
+            ..Default::default()
+        };
+        broca_core::scope_admission::check_scope_reservation(&ownership, principal, scope)
+            .map_err(ServeError::ScopeRefused)
+    }
+
     /// `ownership` with [`broca_core::SessionOwnershipV1::reservation`] filled in from the
     /// inventory while the session has no episode. A session with episodes is returned as it
     /// is, without a read: its history decides who owns it.
@@ -1008,6 +1037,10 @@ impl LineageRegistry {
     ) -> Result<Option<Box<broca_provider::media_profile::MediaProfile>>, broca_core::RunError>
     {
         self.inner.opener.media_profile(request).await
+    }
+
+    pub(crate) fn send_list_check(&self) -> Option<Arc<dyn crate::executor::SendListCheck>> {
+        self.inner.opener.send_list_check()
     }
 
     pub(crate) async fn check_creating_plan_selection(

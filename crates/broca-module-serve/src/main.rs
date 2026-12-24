@@ -512,7 +512,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     catalog_trust.attach_status(catalog_conn.clone(), catalog_identity.clone());
     // Overrides the catalog does not serve are named once, against a loaded catalog: now when
     // a last-known-good copy is loaded, otherwise after the first successful refresh.
-    let catalog_poller = provider_overrides.report_unserved(
+    let catalog_poller = Arc::new(provider_overrides.report_unserved(
         &catalog_cache,
         CatalogPoller::new(
             catalog_conn,
@@ -521,8 +521,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             Some(catalog_trust.clone()),
         ),
         broca_module_serve::provider_overrides::warn_unserved_provider_override,
-    );
-    let _catalog_poll = spawn_catalog_poll(Arc::new(catalog_poller));
+    ));
+    let _catalog_poll = spawn_catalog_poll(catalog_poller.clone());
     startup.finished("catalog_snapshot_and_consumer");
 
     // The retired method file is only checked for presence, never opened.
@@ -569,7 +569,11 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     executor_impl =
         executor_impl.with_max_same_account_wait(account_limit_pause.max_same_account_wait);
     if broca_module_serve::catalog_trust::ENFORCED {
-        executor_impl = executor_impl.with_catalog_trust(catalog_trust.clone());
+        use broca_module_serve::catalog_trust::SendList;
+        let send_list = SendList::new(catalog_trust.clone(), catalog_poller);
+        executor_impl = executor_impl
+            .with_catalog_trust(catalog_trust.clone())
+            .with_send_list(send_list);
     }
     // One log of each sign-in's vault charge-basis answer, shared by the listing cache and
     // System One's own vault client so neither repeats a line the other already wrote.

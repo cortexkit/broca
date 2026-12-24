@@ -1943,6 +1943,18 @@ impl std::error::Error for ServeError {}
 /// real outcome or a typed `ServeError`.
 #[async_trait]
 pub trait ServeHandler: Send + Sync {
+    /// Whether a send to a session without a run may be admitted under the model list held now,
+    /// asked before [`Self::check_creating_plan_selection`] reads that list.
+    async fn check_creating_send_list(
+        &self,
+        _session: &LineageKey,
+        _send_id: Option<&str>,
+        _principal: Option<&broca_protocol::BindPrincipal>,
+        _scope: &broca_protocol::SendScope,
+    ) -> Result<(), ServeError> {
+        Ok(())
+    }
+
     async fn check_creating_plan_selection(
         &self,
         plan: &serde_json::Value,
@@ -2878,6 +2890,16 @@ impl crate::LineageRegistry {
 
 #[async_trait]
 impl ServeHandler for crate::LineageRegistry {
+    async fn check_creating_send_list(
+        &self,
+        session: &LineageKey,
+        send_id: Option<&str>,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        scope: &broca_protocol::SendScope,
+    ) -> Result<(), ServeError> {
+        crate::send_list::check_before_plan(self, session, send_id, principal, scope).await
+    }
+
     fn cached_session_owner(
         &self,
         session: &LineageKey,
@@ -3303,24 +3325,15 @@ impl ServeHandler for crate::LineageRegistry {
         if req.request.scope != broca_protocol::SendScope::Internal
             && self.store_holding(&req.session)?.is_none()
         {
-            // A reservation that cannot be read refuses the send as transient, never as "not
-            // reserved", which would let anyone start the session.
-            let reservation = self
-                .scope_reservation(&req.session)
-                .await
-                .map_err(ServeError::Transient)?;
-            let ownership = broca_core::SessionOwnershipV1 {
-                reservation,
-                ..Default::default()
-            };
-            broca_core::scope_admission::check_scope_reservation(
-                &ownership,
+            self.check_first_send_scope(
+                &req.session,
                 req.request.principal.as_ref(),
                 &req.request.scope,
             )
-            .map_err(ServeError::ScopeRefused)?;
+            .await?;
         }
         if !req.request.content.is_empty() && !self.session_written(&req.session)? {
+            crate::send_list::check_before_creating(self, &req.session).await?;
             let mut request = (*req.request).clone();
             crate::person_media::stage(self.upload_store().as_ref(), &req.session, &mut request)
                 .map_err(media_preflight_error)?;
@@ -3405,6 +3418,7 @@ impl ServeHandler for crate::LineageRegistry {
                 }
             }
         }
+        crate::send_list::check_before_creating(self, &req.session).await?;
         let uploads = crate::uploads::NamedUploads::of(self, &req);
         let outcome = self
             .route_submission_with_order(
