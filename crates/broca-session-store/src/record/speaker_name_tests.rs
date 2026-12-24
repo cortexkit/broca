@@ -60,6 +60,7 @@ fn entry_facts(marks: serde_json::Value) -> EntryFacts {
         rich_ui: None,
         reply_method: None,
         imported_display: None,
+        changed_by: Vec::new(),
         runner_tag_base: None,
         legacy_view_seq: None,
         notices: vec![RideNotice {
@@ -216,6 +217,8 @@ fn marked_fold_entries() -> (
             message_marks: Some(marks),
             waits_for_run: None,
             promoted_into: None,
+            first_refused_ms: None,
+            waits_for_vault: None,
             expires_at_ms: None,
         },
     )

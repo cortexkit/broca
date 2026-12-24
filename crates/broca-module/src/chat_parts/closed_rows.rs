@@ -278,6 +278,8 @@ struct Facts {
     runner_entry: Option<display::RunnerEntry>,
     #[serde(default)]
     file_names: Vec<read::FileName>,
+    #[serde(default)]
+    changed_by: Vec<String>,
 }
 
 /// Makes `response`, a page built from the stored rows that `closed` reads, a page of closed
@@ -419,6 +421,7 @@ fn set(message: &mut SessionReadMessage, facts: Facts, request: &crate::store_re
     // The stored form has no other place for these two, so every page of closed rows has them.
     message.completed_at = facts.completed_at;
     message.file_names = facts.file_names;
+    message.changed_by = facts.changed_by;
     if request.include_rich_ui {
         message.rich_ui = facts.rich_ui;
     }

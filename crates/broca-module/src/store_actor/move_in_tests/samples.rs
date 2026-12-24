@@ -93,7 +93,7 @@ async fn every_recorded_package_is_taken_in_and_goes_out_again() {
 }
 
 /// What `session.read` and `session.entries` say about the stored chat's messages.
-async fn shown(backend: &'static MemoryBackend) -> [Value; 2] {
+pub(super) async fn shown(backend: &'static MemoryBackend) -> [Value; 2] {
     use crate::store_reads::{execute, PageRequest, ReadContext, StoreReadReply, StoreReadRequest};
     let session = Session::view(backend, SessionAddr(ADDR.into()), &triple(), &deployment())
         .await

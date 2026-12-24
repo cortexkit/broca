@@ -178,6 +178,30 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } = start;
         // The executor resolves the send's credential selection; only the result is frozen.
         let auth = request.auth.take();
+        // A plan whose hooks a refresh changed governs the runs that start after it was accepted,
+        // also while the rest of it still waits.
+        let hooks = self.session_hook_plane().and_then(|plane| {
+            let newer = match (mode, &manifest) {
+                (StoreRunMode::Fresh, Some(manifest)) => {
+                    broca_session_loop::plan::newer_hooks_manifest(
+                        self.session.operations(),
+                        &self.parts,
+                        Some(manifest),
+                    )?
+                }
+                _ => None,
+            };
+            Ok((plane, newer))
+        });
+        let (hook_plane, hooks_manifest) = match hooks {
+            Ok(hooks) => hooks,
+            Err(error) => {
+                let error = format!("the plan of the run's hooks could not be read: {error}");
+                self.refuse_run_preparation(&run_id, drained.as_ref(), reply, error)
+                    .await;
+                return;
+            }
+        };
         let run_cache = match mode {
             StoreRunMode::Fresh => {
                 match self.run_cache(request.cache.as_ref(), manifest.as_deref()) {
@@ -313,7 +337,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .as_ref()
                 .map(|registry| registry.accepting_drain_signal()),
             step_progress: Some(Arc::clone(&step)),
-            hook_plane: self.executor.hook_plane(),
+            hook_plane,
             provider_held_lifecycle: self.executor.provider_held_lifecycle(),
             compaction_plane: self.executor.compaction_plane(),
             compaction_session: Some(Arc::clone(&self.compaction_session)),
@@ -329,6 +353,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 manifest.as_deref(),
             ),
             manifest,
+            hooks_manifest,
             tools_were_omitted: prepared.tools_were_omitted,
             send_disabled_tools: prepared.send_disabled_tools,
             input_hooks: prepared.hooks,
@@ -433,6 +458,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             timing.finish("executor_dispatch", started);
             executor.execute_on_store(job, out).await
         }));
+        let submission = drained.map(|drained| drained.submission);
+        let start_by = submission
+            .as_ref()
+            .and_then(|submission| self.vault_start_limit(submission));
         self.run = Some(ActiveRun {
             restart_from_seq: self.restart_admitting.then(|| self.session.next_seq()),
             cancelling_pause,
@@ -446,7 +475,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             admitting: reply,
             started: resume,
             history_reconcile: prepared.history_reconcile,
-            submission: drained.map(|drained| drained.submission),
+            submission,
+            start_by,
             done,
             step,
             tool_media,

@@ -25,6 +25,7 @@ mod activity;
 mod durability;
 mod held_calls;
 mod hooks_first;
+mod module_hooks;
 mod older_records;
 mod one_barrier;
 mod one_end;
@@ -83,6 +84,8 @@ pub(crate) struct Script {
     unavailable: bool,
     /// What the script answers for a tool's result, as the hook provider of a plan that asks one.
     post_tool: hooks_first::PostTool,
+    /// The hook providers of a plan of [`module_hooks`], which then answer every hook call.
+    modules: std::sync::OnceLock<Arc<module_hooks::Modules>>,
 }
 
 impl Script {
@@ -275,12 +278,15 @@ impl ApprovalPolicy for Script {
 impl broca_core::HookPlane for Script {
     async fn hook(
         &self,
-        _: &str,
+        provider: &str,
         _: &BindIdentity,
         _: Option<&broca_protocol::SessionScope>,
         call: broca_core::hooks::HookCall,
     ) -> Result<broca_core::hooks::HookAnswer, broca_core::HookUnavailable> {
         use broca_core::hooks::{HookAnswer, Subject};
+        if let Some(modules) = self.modules.get() {
+            return modules.answer(provider, call).await;
+        }
         if let Subject::PostTool { blocks, .. } = call.subject {
             return Ok(self.post_tool.answer(blocks).await);
         }

@@ -406,6 +406,7 @@ pub(super) fn facts(ordinal: u64, mid: String, tag_base: u64, native: bool) -> R
         rich_ui: None,
         reply_method: None,
         imported_display: None,
+        changed_by: Vec::new(),
         runner_tag_base: None,
         legacy_view_seq: None,
         ordinal,

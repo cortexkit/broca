@@ -68,6 +68,7 @@ pub mod tool_name_alias;
 pub mod tool_repetition;
 pub mod tool_turn;
 pub mod usage;
+pub mod vault_wait;
 pub mod wire_node;
 
 #[cfg(test)]
@@ -152,22 +153,6 @@ pub fn tool_routes_served() -> bool {
 #[cfg(all(debug_assertions, feature = "test-tool-routes"))]
 pub fn serve_tool_routes_for_test() {
     TEST_TOOL_ROUTES.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether this build serves `session.promote` (llm-runner `send_promote`), which moves a queued send
-/// into the running turn. Everything about the operation follows it: the answer, `role.describe`, the
-/// manifest and the client command. It is off for one release, the first that reads the record the
-/// operation writes, so that a rollback from the build that serves it finds a reader.
-pub const SEND_PROMOTE_SERVED: bool = false;
-
-/// Whether `session.promote` is served. Debug conformance rigs can ask for it with
-/// `BROCA_TEST_SEND_PROMOTE=1` before a release serves it.
-pub fn send_promote_served() -> bool {
-    #[cfg(all(debug_assertions, feature = "test-send-promote"))]
-    if std::env::var_os("BROCA_TEST_SEND_PROMOTE").is_some_and(|v| v == "1") {
-        return true;
-    }
-    SEND_PROMOTE_SERVED
 }
 
 /// `fork_idle_s`: how long a fork lives after its prepare or its last answered ask.

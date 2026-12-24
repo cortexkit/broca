@@ -696,6 +696,7 @@ fn facts(ordinal: u64) -> Record {
         rich_ui: None,
         reply_method: None,
         imported_display: None,
+        changed_by: Vec::new(),
         runner_tag_base: Some(ordinal),
         legacy_view_seq: None,
         ordinal,

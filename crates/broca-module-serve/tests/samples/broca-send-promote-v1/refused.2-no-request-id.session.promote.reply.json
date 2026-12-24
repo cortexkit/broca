@@ -1,0 +1,1 @@
+{"code":"invalid_params","message":"session.promote takes a send_id, and a request_id of 1 to 128 printable ASCII characters","detail":{"field":"request_id"}}

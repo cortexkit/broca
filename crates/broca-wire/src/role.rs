@@ -416,7 +416,7 @@ pub fn broca_role_describe_with_writers(
     hook_writer: bool,
 ) -> RoleDescribeResponse {
     use cortexkit_role_llm_runner::describe::{steer_receipt, Major};
-    let ops = [
+    let mut ops = [
         OP_ROLE_DESCRIBE,
         OP_SESSION_BASELINE,
         "session.read",
@@ -439,6 +439,7 @@ pub fn broca_role_describe_with_writers(
         cortexkit_role_llm_runner::ops::SESSION_SEND_STATUS,
         OP_SEND_STATUS,
         OP_SESSION_SEND_STATUS,
+        cortexkit_role_llm_runner::ops::SESSION_PROMOTE,
     ]
     .map(String::from)
     .to_vec();
@@ -467,6 +468,10 @@ pub fn broca_role_describe_with_writers(
         cortexkit_role_llm_runner::capabilities::ADMISSION_REPORTS,
         cortexkit_role_llm_runner::capabilities::RUN_CANCEL,
         cortexkit_role_llm_runner::capabilities::RUN_CANCEL_BY_INTERRUPT,
+        // A run stopped while the model is still answering drops that unfinished reply and
+        // tells the model nothing of the stop, so a reader may show words it saw live and
+        // say the model doesn't have them (llm-runner §6.2, `stopped_reply`).
+        cortexkit_role_llm_runner::capabilities::STOPPED_REPLY,
         cortexkit_role_llm_runner::capabilities::RETRACT,
         cortexkit_role_llm_runner::capabilities::RETRACT_OWN_SEND,
         "dispatch_attribution",
@@ -475,6 +480,7 @@ pub fn broca_role_describe_with_writers(
         cortexkit_role_llm_runner::capabilities::BLOCK_ORDER,
         cortexkit_role_llm_runner::capabilities::CALL_OUTCOMES,
         "steer",
+        cortexkit_role_llm_runner::capabilities::SEND_PROMOTE,
         "queue",
         "interrupt",
         cortexkit_role_llm_runner::capabilities::INTERRUPT_REASON,
@@ -533,18 +539,6 @@ pub fn broca_role_describe_with_writers(
     ]
     .map(String::from)
     .to_vec();
-    let mut ops = ops;
-    if broca_protocol::send_promote_served() {
-        let at = capabilities
-            .iter()
-            .position(|name| name == cortexkit_role_llm_runner::capabilities::STEER)
-            .unwrap();
-        capabilities.insert(
-            at + 1,
-            cortexkit_role_llm_runner::capabilities::SEND_PROMOTE.into(),
-        );
-        ops.push(cortexkit_role_llm_runner::ops::SESSION_PROMOTE.into());
-    }
     if broca_protocol::REPLY_METHOD_SERVED {
         let at = capabilities
             .iter()
@@ -622,6 +616,11 @@ pub fn broca_role_describe_with_writers(
     }
     if hook_writer {
         capabilities.push(cortexkit_role_llm_runner::capabilities::ORDERED_HOOK_PHASES.into());
+        // Every hook call names the plan in force at its step.
+        capabilities.push(cortexkit_role_llm_runner::capabilities::HOOK_PLAN_ID.into());
+        // A refreshed plan says which hooks there are from its acceptance on, and a run that is
+        // going on loses at once what it takes away.
+        capabilities.push(cortexkit_role_llm_runner::capabilities::HOOKS_AT_ACCEPTANCE.into());
     }
     if retention_writer {
         capabilities.push(cortexkit_role_llm_runner::capabilities::RETENTION.into());
@@ -1772,7 +1771,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "4fecfe7a544cbe70c4b15628a236672e87eae163834c6bec1afb7f47c13113da",
+            "976d8d46713961390a3005f4815da53fed22773e42418c34322c46e016295ff6",
         );
     }
 
@@ -1853,7 +1852,8 @@ mod pinned_reply_bytes {
     #[test]
     fn ordered_hook_phases_follow_only_the_installed_hook_writer() {
         use cortexkit_role_llm_runner::{
-            capabilities::ORDERED_HOOK_PHASES, describe::check_describe,
+            capabilities::{HOOKS_AT_ACCEPTANCE, HOOK_PLAN_ID, ORDERED_HOOK_PHASES},
+            describe::check_describe,
         };
         for compaction in [false, true] {
             for retention in [false, true] {
@@ -1864,10 +1864,9 @@ mod pinned_reply_bytes {
                     .unwrap();
                     check_describe(&encoded).unwrap_or_else(|error| panic!("{error:?}"));
                     let caps = encoded["capabilities"].as_array().unwrap();
-                    assert_eq!(
-                        caps.contains(&serde_json::json!(ORDERED_HOOK_PHASES)),
-                        hooks
-                    );
+                    for group in [ORDERED_HOOK_PHASES, HOOK_PLAN_ID, HOOKS_AT_ACCEPTANCE] {
+                        assert_eq!(caps.contains(&serde_json::json!(group)), hooks, "{group}");
+                    }
                     // The hook call sites follow the same writer: all four, or the member is
                     // absent so a plan composer sends this runner no step items.
                     if hooks {
@@ -1977,7 +1976,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "3a8ffba8333f2a28fc1e9d3819c884d444b39bb140693746f63c46ecbe651c6c";
+        "f03e0e440848d338defb15a7d4711d1ca3426b64cdc8df498c4a0d6c0eb575a1";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

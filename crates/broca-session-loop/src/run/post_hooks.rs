@@ -5,13 +5,14 @@ mod tests;
 
 pub(super) async fn post_assistant(
     runtime: &broca_core::hooks::HookRuntime<'_>,
+    run_id: &str,
     step_id: u64,
     message: &mut broca_protocol::content::AssistantMessage,
 ) -> Option<Value> {
     use broca_protocol::content::ContentBlock;
     let original = serde_json::to_value(&*message).expect("an answer serializes");
     let subject = broca_core::hooks::Subject::PostAssistant {
-        step_id: step_id.to_string(),
+        step_id: broca_core::hooks::step_name(run_id, step_id),
         blocks: message
             .content
             .iter()
@@ -43,6 +44,7 @@ pub(super) async fn post_assistant(
 /// was required and unavailable, withhold the result.
 pub(super) async fn post_tool(
     hooks: Option<&broca_core::hooks::HookRuntime<'_>>,
+    run_id: &str,
     step_id: u64,
     call: &ToolCall,
     call_key: &str,
@@ -52,6 +54,7 @@ pub(super) async fn post_tool(
         .settle(
             hooks,
             broca_core::PostToolCall {
+                run_id,
                 step_id,
                 tool: &call.tool_name,
                 call_key,

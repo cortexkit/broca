@@ -702,6 +702,7 @@ pub fn session_read_response(
                 joined_sends: Vec::new(),
                 runner_entry: None,
                 file_names: Vec::new(),
+                changed_by: message.changed_by,
                 message: message.message,
                 run: message.run,
                 tool_calls: Vec::new(),
@@ -1753,6 +1754,9 @@ impl ServeError {
                 SendEndReason::CatalogWithdrawn => {
                     Some(cortexkit_role_llm_runner::send::REASON_CATALOG_WITHDRAWN)
                 }
+                SendEndReason::CredentialVaultUnavailable => {
+                    Some(cortexkit_role_llm_runner::send::REASON_CREDENTIAL_VAULT_UNAVAILABLE)
+                }
             },
         }
     }
@@ -2298,7 +2302,7 @@ pub trait ServeHandler: Send + Sync {
 
     /// `session.promote`: see [`crate::promote`].
     async fn promote(&self, _: &LineageKey, _: crate::promote::Ask) -> crate::promote::Answer {
-        Err(crate::promote::PromoteError::Unsupported)
+        Err(ServeError::UnknownSend.into())
     }
 
     /// `session.subscribe` — attach a control-stream subscriber; deliveries arrive on

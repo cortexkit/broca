@@ -13,8 +13,8 @@ use broca_records::floor::{
     RECORD_FIELDS_FEATURE_V4 as V4, RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6,
     RECORD_FIELDS_FEATURE_V7 as V7, ROUTED_CONTEXT_WINDOW_FEATURE as V11,
     ROUTING_ADMISSION_FEATURE as V13, SEALED_IMPORT_FEATURE, SEND_PROMOTED_FEATURE as V20,
-    SESSION_ADOPTED_FEATURE as V14, STOPPED_STEP_USAGE_FEATURE as V9, TOOL_REMOVALS_FEATURE as V12,
-    TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
+    SEND_WAITING_FEATURE as V21, SESSION_ADOPTED_FEATURE as V14, STOPPED_STEP_USAGE_FEATURE as V9,
+    TOOL_REMOVALS_FEATURE as V12, TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
 };
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -117,6 +117,8 @@ const MESSAGES: &[MessageCoverage] = &[
         (7, "named_speaker", V1),
         (11, "kept_notice", V1),
         (12, "promoted_into", V20),
+        (13, "first_refused_ms", V21),
+        (14, "waits_for_vault", V21),
     ]),
     message::<Operations>(&[
         (27, "source_lineage", V1),
@@ -204,6 +206,7 @@ const KINDS: &[FloorRow] = &[
     (113, "HarnessHeldResult", V17),
     (114, "HarnessExported", V18),
     (115, "SendPromoted", V20),
+    (116, "SendWaiting", V21),
 ];
 
 // The existing tool-routes floor covers the routed plan variant, not the record kinds or setup
@@ -386,6 +389,13 @@ fn send_promoted_floor_is_not_raised_on_open() {
     assert_eq!(V20, "record-fields/v20");
     check_floor(V20);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V20));
+}
+
+#[test]
+fn send_waiting_floor_is_not_raised_on_open() {
+    assert_eq!(V21, "record-fields/v21");
+    check_floor(V21);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V21));
 }
 
 #[test]

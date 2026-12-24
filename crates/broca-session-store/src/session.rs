@@ -96,6 +96,9 @@ pub enum SessionError {
     /// The session belongs to an actor that has stopped, so a run writing through it can't
     /// append or read anything more. Nothing of the request was appended.
     OwnerGone,
+    /// The records start the run of a queued send that may no longer start: its sender was told
+    /// that it ends by then. Nothing was appended.
+    StartedTooLate,
     /// The session names an import's id map that is missing or doesn't read: damage, never an
     /// id the session doesn't hold.
     ImportedIdsDamaged(String),
@@ -1275,6 +1278,11 @@ impl<B: SessionBackend> Session<B> {
         // back a send that the running turn owes.
         if records.iter().any(store_features::record_promotes) {
             self.require_record_feature(broca_records::floor::SEND_PROMOTED_FEATURE)
+                .await?;
+        }
+        // A build that can't read it would let the send wait another five minutes.
+        if records.iter().any(store_features::record_has_send_wait) {
+            self.require_record_feature(broca_records::floor::SEND_WAITING_FEATURE)
                 .await?;
         }
         let timing = crate::metrics::Phase::Append
