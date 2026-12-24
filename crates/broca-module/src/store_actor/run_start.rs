@@ -433,6 +433,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             timing.finish("executor_dispatch", started);
             executor.execute_on_store(job, out).await
         }));
+        let submission = drained.map(|drained| drained.submission);
+        let start_by = submission
+            .as_ref()
+            .and_then(|submission| self.vault_start_limit(submission));
         self.run = Some(ActiveRun {
             restart_from_seq: self.restart_admitting.then(|| self.session.next_seq()),
             cancelling_pause,
@@ -446,7 +450,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             admitting: reply,
             started: resume,
             history_reconcile: prepared.history_reconcile,
-            submission: drained.map(|drained| drained.submission),
+            submission,
+            start_by,
             done,
             step,
             tool_media,

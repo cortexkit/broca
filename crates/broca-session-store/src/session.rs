@@ -96,6 +96,9 @@ pub enum SessionError {
     /// The session belongs to an actor that has stopped, so a run writing through it can't
     /// append or read anything more. Nothing of the request was appended.
     OwnerGone,
+    /// The records start the run of a queued send that may no longer start: its sender was told
+    /// that it ends by then. Nothing was appended.
+    StartedTooLate,
     /// The session names an import's id map that is missing or doesn't read: damage, never an
     /// id the session doesn't hold.
     ImportedIdsDamaged(String),

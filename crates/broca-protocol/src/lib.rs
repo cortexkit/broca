@@ -68,6 +68,7 @@ pub mod tool_name_alias;
 pub mod tool_repetition;
 pub mod tool_turn;
 pub mod usage;
+pub mod vault_wait;
 pub mod wire_node;
 
 #[cfg(test)]

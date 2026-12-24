@@ -3312,11 +3312,15 @@ impl Reader<'_> {
         };
         Ok(Some(match fate {
             QueuedSendFate::Pending => SendOutcome::Pending {
+                send_awaits: crate::store_actor::vault_wait::send_awaits(
+                    lookup.source.operations(),
+                    &submission_id.0,
+                    queued
+                        .as_ref()
+                        .and_then(broca_session_loop::queue::send_awaits),
+                )
+                .map(Box::new),
                 submission_id,
-                send_awaits: queued
-                    .as_ref()
-                    .and_then(broca_session_loop::queue::send_awaits)
-                    .map(Box::new),
             },
             QueuedSendFate::Ended(reason) => SendOutcome::SendEnded {
                 submission_id,

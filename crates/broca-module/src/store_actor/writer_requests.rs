@@ -66,6 +66,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             restart_continued: self
                 .restart_admitting
                 .then_some(&mut self.restart_continued),
+            start_by: active.start_by.and_then(|latest_ms| {
+                Some(crate::store_media::StartBy {
+                    submission: &active.submission.as_ref()?.0,
+                    latest_ms,
+                    now_ms: self.now_ms.as_ref(),
+                })
+            }),
         };
         let mut writer = broca_session_loop::durable::Durable {
             writer: &mut appends,

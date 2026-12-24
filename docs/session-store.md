@@ -163,7 +163,9 @@ message waits five minutes from there, and a restart of broca doesn't give it fi
 goes with its send, when that starts or ends. An older build would begin a new wait after a restart
 and could start a message whose sender was already told that it never ran. The store raises the
 name in the state root and the session head before the first such record, and before a checkpoint
-that carries one. This build reads the record and writes none.
+that carries one. Whether a build writes the record is one switch (`VAULT_WAIT_RECORDED` in
+`broca_protocol::vault_wait`), and it is off in this build: one that only reads the record has to be
+out for one release first.
 
 A message that didn't start within those five minutes ends as one whose model list was withdrawn
 does: one `Retraction` holds its run's error and why it ended undelivered (`ended`, with the reason

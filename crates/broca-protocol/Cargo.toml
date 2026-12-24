@@ -35,4 +35,5 @@ tokio = { workspace = true, features = ["test-util"] }
 test-attachments = []
 test-tool-routes = []
 test-send-promote = []
+test-vault-wait = []
 
