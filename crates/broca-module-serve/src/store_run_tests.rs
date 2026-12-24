@@ -90,11 +90,6 @@ async fn serve_store_run_spending(
     auth: Option<broca_protocol::AuthRequest>,
     spend_budget: Option<Arc<broca_session_loop::spend_limit::RunBudget>>,
 ) -> broca_module::executor::StoreRunEnd {
-    // The production actor fences fresh logical renders before handing the executor a job.
-    // This driver stands in for that actor; resume keeps the session's existing requirement.
-    if mode == broca_module::executor::StoreRunMode::Fresh && req.service_tier.is_none() {
-        session.require_logical_service_tier().await.unwrap();
-    }
     // The session's image index, handed to the run as its actor hands it over once built.
     let backend: &'static broca_session_store::backend::MemoryBackend = session.backend();
     let mut index = broca_module::store_media::SessionIndex::new(&*session, Some(backend));
@@ -105,6 +100,40 @@ async fn serve_store_run_spending(
     );
     let (media_sent, media) = tokio::sync::oneshot::channel();
     let _ = media_sent.send(index.for_run());
+    serve_store_run_with_media(
+        executor,
+        session,
+        parts,
+        req,
+        mode,
+        control,
+        auth,
+        spend_budget,
+        media,
+    )
+    .await
+}
+
+/// [`serve_store_run_spending`] whose requests wait for `media` before they are rendered.
+#[allow(clippy::too_many_arguments)]
+async fn serve_store_run_with_media(
+    executor: &LiveLoopExecutor,
+    session: &mut broca_session_store::session::Session<
+        &'static broca_session_store::backend::MemoryBackend,
+    >,
+    parts: &broca_session_loop::parts::SharedParts,
+    req: broca_core::RunRequest,
+    mode: broca_module::executor::StoreRunMode,
+    control: broca_core::run::RunControl,
+    auth: Option<broca_protocol::AuthRequest>,
+    spend_budget: Option<Arc<broca_session_loop::spend_limit::RunBudget>>,
+    media: broca_module::store_media::StoreRunMediaWait,
+) -> broca_module::executor::StoreRunEnd {
+    // The production actor fences fresh logical renders before handing the executor a job.
+    // This driver stands in for that actor; resume keeps the session's existing requirement.
+    if mode == broca_module::executor::StoreRunMode::Fresh && req.service_tier.is_none() {
+        session.require_logical_service_tier().await.unwrap();
+    }
     let (writer, mut link) = broca_session_loop::shared::ActorWriter::new(session, None);
     let job = broca_module::executor::StoreRunJob {
         spend_budget,

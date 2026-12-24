@@ -65,3 +65,6 @@ pub(super) async fn refused_sign_in_end<W: Writer, P, T>(
         .await
         .map(Some)
 }
+
+#[cfg(test)]
+mod tests;
