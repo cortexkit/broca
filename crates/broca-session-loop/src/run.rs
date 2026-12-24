@@ -2860,7 +2860,7 @@ where
                     let retry = match *failure {
                         MediaFailure::BeforeSend(over) => {
                             if matches!(opts.media_fit, broca_protocol::media_limits::Fit::Check) {
-                                media_step.exceeded(over, fallback);
+                                media_step.exceeded(&seams.bind.session, over, fallback);
                                 true
                             } else {
                                 false

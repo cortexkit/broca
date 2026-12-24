@@ -996,6 +996,39 @@ pub fn render_prepared_with_provenance(
     }
 }
 
+/// The images whose long side breaks a rule that holds only above a number of items, when leaving
+/// out just those meets it; empty otherwise.
+///
+/// Leaving out the oldest until the number is met would leave out one more at each step that adds
+/// an image, and each time the provider would lose its cached prompt from that image on. The large
+/// ones stay the same from step to step. When they are more than a quarter of the number, as in a
+/// chat full of screenshots, the oldest go after all: the model would see too few images.
+fn few_over_the_long_edge(limits: &MediaLimits, bundle: &PreparedBundle) -> Vec<usize> {
+    let usage = Usage::of(bundle.media.iter().map(|item| &item.reference), None);
+    let Some(rule) = limits
+        .long_edge_above
+        .iter()
+        .flatten()
+        .filter(|rule| usage.images + usage.documents > rule.above)
+        .min_by_key(|rule| rule.px)
+    else {
+        return Vec::new();
+    };
+    let large: Vec<usize> = (bundle.media.iter().enumerate())
+        .filter(|(_, item)| {
+            let one = Usage::of([&item.reference], None);
+            one.long_edge > rule.px
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let all_may_go = large.iter().all(|&index| !bundle.media[index].protected);
+    if all_may_go && large.len() as u64 <= rule.above / 4 {
+        large
+    } else {
+        Vec::new()
+    }
+}
+
 fn fit_to_statement(
     profile: &MediaProfile,
     fit: &Fit,
@@ -1005,6 +1038,13 @@ fn fit_to_statement(
     bundle.check_responses_audio_limit(profile)?;
     let stated = profile.stated_limits();
     let mut marked = 0u32;
+    if !matches!(fit, Fit::Check) {
+        // From the last, because marking one takes it out of `media`.
+        for index in few_over_the_long_edge(&stated, bundle).into_iter().rev() {
+            bundle.mark(index, MediaMarkerReason::RequestCap);
+            marked += 1;
+        }
+    }
     loop {
         let body = render(bundle);
         let usage = Usage::of(

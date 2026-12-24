@@ -1225,6 +1225,97 @@ fn other_png(png: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A request of `sides.len()` images, the last of them protected, fitted to a limit of 2,000 pixels
+/// above 20 images. Returns which images are still shown.
+fn shown_after_a_long_edge_fit(sides: &[u32]) -> Vec<usize> {
+    let fixture = Fixture::new();
+    let mut profile = profile();
+    profile.dimension_limits = vec![DimensionLimit {
+        above_count: 20,
+        max_side_px: 2_000,
+        counts_documents: false,
+    }];
+    let images = sides.iter().map(|&side| MediaRef {
+        width: Some(side),
+        ..fixture.media.clone()
+    });
+    let mut bundle = PreparedBundle {
+        prompt: vec![Message::new(
+            Role::User,
+            images.clone().map(ContentBlock::Media).collect(),
+        )],
+        media: images
+            .enumerate()
+            .map(|(block, reference)| PreparedMedia {
+                id: Occurrence {
+                    capture: MediaId {
+                        record: 1,
+                        message: 0,
+                        block,
+                        part: None,
+                    },
+                    repetition: 0,
+                },
+                location: MediaLocation {
+                    message: 0,
+                    block,
+                    part: None,
+                },
+                reference,
+                carrier: MediaCarrier::Native,
+                protected: block + 1 == sides.len(),
+                tool: false,
+                base64: String::new(),
+            })
+            .collect(),
+    };
+    fit_to_statement(&profile, &Fit::LastResort, &mut bundle, |_| Vec::new()).unwrap();
+    bundle
+        .media
+        .iter()
+        .map(|item| item.location.block)
+        .collect()
+}
+
+/// Leaving out the oldest instead would leave out one more with every image that is added, and the
+/// provider would lose its cached prompt from there on each time.
+#[test]
+fn a_few_images_over_the_long_edge_go_first_and_stay_the_same_ones() {
+    let mut sides = vec![1_024; 21];
+    (sides[3], sides[8]) = (4_096, 2_500);
+    for added in 0..3 {
+        let expected: Vec<usize> = (0..21 + added).filter(|at| ![3, 8].contains(at)).collect();
+        assert_eq!(shown_after_a_long_edge_fit(&sides), expected);
+        sides.push(1_024);
+    }
+    sides.truncate(20);
+    assert_eq!(
+        shown_after_a_long_edge_fit(&sides),
+        (0..20).collect::<Vec<_>>(),
+        "20 images may have any size"
+    );
+}
+
+#[test]
+fn the_oldest_go_when_many_images_or_a_protected_one_are_over_the_long_edge() {
+    let mut sides = vec![1_024; 22];
+    sides[5..11].fill(3_000);
+    let oldest_two_left_out: Vec<usize> = (2..22).collect();
+    assert_eq!(
+        shown_after_a_long_edge_fit(&sides),
+        oldest_two_left_out,
+        "six large images are more than a quarter of 20"
+    );
+
+    let mut sides = vec![1_024; 22];
+    (sides[5], sides[21]) = (3_000, 3_000);
+    assert_eq!(
+        shown_after_a_long_edge_fit(&sides),
+        oldest_two_left_out,
+        "the last image isn't answered yet, so the limit holds without the other one too"
+    );
+}
+
 /// A view's image counts toward the request's limits like the session's own media, and is never
 /// protected: a request over its limits drops it instead of being refused.
 #[test]
