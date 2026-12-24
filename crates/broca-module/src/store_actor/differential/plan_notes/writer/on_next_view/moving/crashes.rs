@@ -285,3 +285,44 @@ async fn a_crash_at_any_write_of_an_abort_leaves_the_chat_frozen_or_free() {
         }
     }
 }
+
+/// The process dies at any write of the freeze that a coordinator repeats with another key once
+/// the chat was summarized. The chat stays frozen, the first key names the parts that are there,
+/// and the other key asked again ends at the later view's cut.
+#[tokio::test]
+async fn a_crash_while_the_border_moves_leaves_the_old_or_the_new_one() {
+    let mut borders = [0; 2];
+    for writes in 0.. {
+        assert!(writes < 200, "the freeze never finishes");
+        let (module, view, later) = again::three_turns().await;
+        let chat = Serving::open(&module, Vec::new()).await;
+        accept_view(&chat.commands, &view).await;
+        let first = freeze(&chat.commands, sealed("one", None)).await;
+        assert_eq!(parts(&first)[0].through.ordinal, 2);
+        accept_view(&chat.commands, &later).await;
+        drop(chat.close().await);
+
+        let request = MoveRequest::Freeze(again::again("two"));
+        let died = dies_after(&module, writes, request).await;
+        let chat = Serving::open(&module, Vec::new()).await;
+        let known = freeze(&chat.commands, sealed("one", None)).await;
+        match parts(&known) {
+            [part] if part.through.ordinal == 2 => borders[0] += 1,
+            [part] if part.through.ordinal == 4 => borders[1] += 1,
+            other => panic!("{writes} writes: {other:?}"),
+        }
+        let moved = freeze(&chat.commands, again::again("two")).await;
+        let [part] = parts(&moved) else {
+            panic!("{writes} writes: {moved:?}")
+        };
+        assert_eq!(part.through.ordinal, 4, "{writes} writes");
+        holds_what_it_names(&module, part).await;
+        assert_eq!(freeze(&chat.commands, again::again("two")).await, moved);
+        drop(chat.close().await);
+        if !died {
+            break;
+        }
+    }
+    // The seal is the freeze's last write, so the last process died with nothing else done.
+    assert!(borders[0] > 3 && borders[1] == 1, "{borders:?}");
+}

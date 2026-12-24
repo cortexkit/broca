@@ -232,6 +232,57 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
         Ok((out, next))
     }
 
+    /// The facts of the messages `first` through `last` before the window, oldest first. No other
+    /// record is decoded, so what the messages say isn't. Reads the blocks that hold them.
+    pub(in crate::session) async fn facts(
+        &self,
+        first: u64,
+        last: u64,
+        memo: &mut PageMemo,
+    ) -> Result<Vec<Arc<EntryFacts>>, SessionError> {
+        let key = self.place.key.frame_key();
+        let pages = self.pages(&key);
+        let first = first.max(self.place.head.first_ordinal());
+        let last = last.min(self.window.saturating_sub(1));
+        let mut found = Vec::new();
+        let mut next = first;
+        while next <= last {
+            let damaged = || SessionError::Fold(format!("no sealed segment places message {next}"));
+            let segment = pages
+                .find_ordinal_in(self.place.head.transcript_dir.as_ref(), next, memo)
+                .await
+                .map_err(SessionError::Directory)?
+                .ok_or_else(damaged)?;
+            let layout = self.present_layout(&segment, &key).await?;
+            let blocks = &layout.index.blocks;
+            let mut position = layout.block_for_ordinal(next).unwrap_or(0);
+            while blocks
+                .get(position)
+                .is_some_and(|block| block.first_ordinal.is_none_or(|first| first <= last))
+            {
+                let batch =
+                    BlockBatch::read(&self.place, &segment.object, &layout, position, last + 1)
+                        .await?;
+                for position in position..batch.end {
+                    let select = |kind| kind == EntryFacts::KIND;
+                    let records =
+                        batch.selected(&layout, position, &key, &segment.object, select)?;
+                    for (seq, record) in records {
+                        if let Record::EntryFacts(facts) = record {
+                            if segment.keeps(seq) && (first..=last).contains(&facts.ordinal) {
+                                found.push(facts);
+                            }
+                        }
+                    }
+                }
+                position = batch.end;
+            }
+            let end = segment.last_ordinal.filter(|end| *end >= next);
+            next = end.ok_or_else(damaged)? + 1;
+        }
+        Ok(found)
+    }
+
     pub(in crate::session) async fn facts_ordinal(
         &self,
         seq: u64,

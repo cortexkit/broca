@@ -116,7 +116,7 @@ impl Rig {
     }
 
     fn key(&self, name: &str) -> BindIdentity {
-        BindIdentity::new(self.root.join("project"), "runner", name)
+        BindIdentity::new(self.root.join("project"), "broca", name)
     }
 
     fn ephemeral(&self) -> PathBuf {

@@ -27,13 +27,13 @@ pub(super) const HARNESSES: [&str; 4] = ["opencode2", "pi", "claude-code", "anti
 /// A provider accepts what its model signed only from that model.
 #[tokio::test]
 async fn a_signature_stays_only_for_the_model_that_made_it() {
-    let signed = async |model: Option<&str>| {
+    let signed = async |model: Option<&str>, form: Option<SignatureForm>| {
         let packed = Arc::new(sample("claude-code", json!({"tag_floor": 7})));
         let made_by = &packed.header["source"]["model"];
         let name = |member: &str| made_by[member].as_str().unwrap().to_owned();
         let other = model.map(str::to_owned);
         let model = ModelHandle::new(name("provider"), other.unwrap_or_else(|| name("model")));
-        let mut actor = empty(Some(SignatureForm::Anthropic)).await;
+        let mut actor = empty(form).await;
         let command = command(&packed, packed.request_for(&model), Told::default());
         let outcome = asked(&mut actor, command).await;
         assert!(matches!(outcome, StoreOutcome::MovedIn(_)), "{outcome:?}");
@@ -50,8 +50,11 @@ async fn a_signature_stays_only_for_the_model_that_made_it() {
         });
         signed.count()
     };
-    assert!(signed(None).await > 0);
-    assert_eq!(signed(Some("another")).await, 0);
+    let form = Some(SignatureForm::Anthropic);
+    assert!(signed(None, form).await > 0);
+    assert_eq!(signed(Some("another"), form).await, 0);
+    // The requests that the chat goes on with have no place for a signature.
+    assert_eq!(signed(None, None).await, 0);
 }
 
 /// No new message gets a number that the chat gave before, also to a message that is gone.

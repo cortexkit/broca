@@ -57,6 +57,17 @@ crate::message! {
         8 req media: u64,
         9 req media_bytes: u64,
         10 req created_at_ms: u64,
+        /// `Some(true)` when the export was asked to leave the sealed messages where they are, also
+        /// if the chat has none. A receipt from before this was recorded has none, and then `after`
+        /// alone says it: a chat without sealed messages could only be exported as a whole.
+        11 opt sealed: bool,
+    }
+}
+
+impl HarnessPackage {
+    /// Whether the export was asked to leave the sealed messages where they are.
+    pub fn leaves_sealed(&self) -> bool {
+        self.sealed.unwrap_or(self.after > 0)
     }
 }
 

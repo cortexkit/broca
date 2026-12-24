@@ -23,6 +23,8 @@ mod exporting;
 mod kills;
 #[path = "leaving/moving_in.rs"]
 mod moving_in;
+#[path = "leaving/nothing_sealed.rs"]
+mod nothing_sealed;
 #[path = "leaving/parts.rs"]
 mod parts;
 #[path = "leaving/refusals.rs"]

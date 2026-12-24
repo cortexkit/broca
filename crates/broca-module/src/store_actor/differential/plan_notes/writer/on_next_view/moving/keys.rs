@@ -15,7 +15,7 @@ fn abort(name: &str, key: &str) -> MoveRequest {
     })
 }
 
-/// The same move is answered the same under any key, another move is refused, and a restart
+/// While no new view arrives, the same move is answered the same under any key. Another move is refused, and a restart
 /// changes neither.
 #[tokio::test]
 async fn one_move_holds_the_chat_before_and_after_a_restart() {

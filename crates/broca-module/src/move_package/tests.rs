@@ -13,16 +13,18 @@ use broca_session_store::record::HarnessPackage;
 use broca_session_store::session::Carry;
 use broca_session_store::synthetic::{write_long, Long, Shape};
 use serde::Serialize;
+use serde_json::Value;
 
 use super::kept::Held;
 use super::*;
 use crate::store_export::tests::unread;
 
+/// `sealed` empty orders the whole chat.
 fn order(sealed: Vec<SealedPart>) -> Order {
     Order {
         package_id: "0123456789abcdef.1".into(),
         runner_module: "this-runner".into(),
-        sealed,
+        sealed: (!sealed.is_empty()).then_some(sealed),
         created_at_ms: 7,
     }
 }
@@ -309,8 +311,10 @@ fn held(package_id: &str, bytes: usize) -> Held {
             media: 0,
             media_bytes: 0,
             created_at_ms: 0,
+            sealed: None,
         },
         package: Arc::new(package),
+        made_from: MadeFrom::default(),
         seen_at: None,
     }
 }

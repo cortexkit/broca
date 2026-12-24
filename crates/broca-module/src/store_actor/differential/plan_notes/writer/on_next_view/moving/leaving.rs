@@ -105,11 +105,11 @@ async fn export(module: &Module, answer: FreezeAnswer, view: Option<&View>) {
     let owner = core();
     let mut request = ExportRequest::new(
         "move-one".into(),
-        answer.through.unwrap().mid,
+        answer.through.as_ref().unwrap().mid.clone(),
         "other-runner".into(),
         "export-one".into(),
     );
-    request.sealed = answer.sealed.is_some();
+    request.sealed = true;
     let scope = broca_protocol::SendScope::Unstamped;
     let registry = &module.registry;
     let exported = registry.export_session(&module.key, Some(&owner), &scope, &request);
@@ -119,14 +119,7 @@ async fn export(module: &Module, answer: FreezeAnswer, view: Option<&View>) {
     assert_eq!(page.next_offset, None);
     let (header, entries) = crate::move_package::tests::decoded(&page.bytes);
     assert_eq!(entries.len() as u64, exported.entries);
-    let Some(sealed) = answer.sealed else {
-        assert_eq!(
-            (header.get("sealed"), header.get("compaction")),
-            (None, None)
-        );
-        return;
-    };
-    assert_eq!(header["sealed"]["parts"], serde_json::json!(sealed.parts));
+    assert_eq!(header["sealed"]["parts"], serde_json::json!(parts(&answer)));
     let mut compaction = serde_json::json!({"provider": "z-compactor", "preset": "default"});
     if let Some(view) = view {
         compaction["view"] = serde_json::to_value(view).unwrap();
@@ -189,7 +182,8 @@ async fn an_idle_answer_an_export_and_a_leave_agree_in_every_state() {
         })
         .await;
         let applied = matches!(state, State::ViewWaiting | State::CutUnderAView);
-        assert_eq!(answer.sealed.is_some(), applied, "{state:?}");
+        assert_eq!(!parts(&answer).is_empty(), applied, "{state:?}");
+        assert!(answer.sealed.is_some(), "{state:?}");
         export(&module, answer, applied.then_some(&view)).await;
         assert_eq!(leave(&module).await, Ok(()), "{state:?}");
         let again = MoveRequest::Freeze(sealed("one", Some(1)));

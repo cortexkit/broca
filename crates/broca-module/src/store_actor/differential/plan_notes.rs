@@ -97,7 +97,7 @@ async fn open_module(
     form: Arc<Form>,
 ) -> Module {
     let registry = open_registry(&dir, executor, form, "leases").await;
-    let key = BindIdentity::new(dir.join("project"), "store-actor", "s1");
+    let key = BindIdentity::new(dir.join("project"), "broca", "s1");
     Module {
         dir,
         registry,
