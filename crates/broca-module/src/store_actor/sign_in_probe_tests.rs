@@ -35,10 +35,10 @@ impl RunExecutor for CountAdmissions {
     }
 }
 
-struct ProbeFixture {
-    actor: StoreActor<&'static MemoryBackend>,
+pub(super) struct ProbeFixture {
+    pub(super) actor: StoreActor<&'static MemoryBackend>,
     runner: Arc<CountAdmissions>,
-    registry: crate::registry::LineageRegistry,
+    pub(super) registry: crate::registry::LineageRegistry,
     backend: &'static MemoryBackend,
 }
 
@@ -50,7 +50,7 @@ async fn paused_probe(label: &str) -> ProbeFixture {
 /// that hasn't opened yet.
 /// A session whose run paused for sign-in, on an account routing chose when `routed`, and
 /// started `started_ms_ago` before the wall clock the recovery sweep reads.
-async fn paused_on(label: &str, routed: bool, started_ms_ago: u64) -> ProbeFixture {
+pub(super) async fn paused_on(label: &str, routed: bool, started_ms_ago: u64) -> ProbeFixture {
     paused_on_with_key(label, routed, started_ms_ago, SendKey::Minted).await
 }
 

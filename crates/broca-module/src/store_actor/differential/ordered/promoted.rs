@@ -574,3 +574,45 @@ async fn a_send_can_be_promoted_again_in_a_later_run() {
     assert_eq!(joined, ["ahead"]);
     assert_eq!(times(&pair, "words of the owner").await, (1, 1));
 }
+
+/// The owner under a later epoch of its scope can't move a send into a run that started under an
+/// earlier one, whose tool routes belong to that epoch: it is refused as its steer is, and nothing
+/// is written. The run's own epoch can, and once the run has ended the later one is answered too.
+#[tokio::test]
+async fn a_later_epoch_moves_nothing_into_an_earlier_epochs_run() {
+    let (planes, reached, release) = tool_gated();
+    let pair = Pair::with_planes(reading(), false, planes, Cipher::None).await;
+    started(&pair, scoped("first"), plan()).await;
+    reached.notified().await;
+    let waits = scoped("words of the owner");
+    is_pending(pair.send("mine", waits, None, None, Some("mine")).await);
+    let ask_under = |later: u64, request_id: &'static str| {
+        let mut scope = scoped("").scope;
+        let broca_protocol::SendScope::Stamped(stamp) = &mut scope else {
+            unreachable!()
+        };
+        stamp.scope.scope_epoch += later;
+        let ask = Ask {
+            principal: Some(core()),
+            scope,
+            request: PromoteRequest::new("mine", request_id),
+        };
+        let (reply, answer) = oneshot::channel();
+        let ask = Box::new(ask);
+        pair.commands
+            .send(LineageCmd::Promote { ask, reply })
+            .unwrap();
+        async move { answer.await.unwrap() }
+    };
+    let before = stored(&pair).await;
+    assert_eq!(
+        code_of(ask_under(1, "a").await),
+        errors::SCOPE_OWNER_MISMATCH
+    );
+    assert_eq!(stored(&pair).await, before);
+    assert_eq!(ask_under(0, "b").await.unwrap(), PromoteReply::Promoted);
+    release.notify_one();
+    pair.idle().await;
+    assert_eq!(ask_under(1, "c").await.unwrap(), PromoteReply::Delivered);
+    assert_eq!(times(&pair, "words of the owner").await, (1, 1));
+}
