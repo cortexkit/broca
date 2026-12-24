@@ -185,25 +185,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .filter(|message| message.role != broca_protocol::content::Role::System)
             .cloned()
             .collect();
-        let manifest = match self.frozen_manifest() {
-            Ok(manifest) => manifest,
-            Err(error) => {
-                warn_refusal(
-                    &self.key,
-                    Some(&paused.0),
-                    "read the paused run's plan for a steer",
-                    error,
-                );
-                return SendOutcome::Error(
-                    "broca could not read this run's plan. Retrying won't help.".into(),
-                );
-            }
-        };
         let prepared = match self
             .transform_input(
                 input,
                 Delivery::Steer,
-                manifest.as_deref(),
+                None,
                 None,
                 self.retention_timestamp()
                     .or_else(broca_core::clock::epoch_millis),

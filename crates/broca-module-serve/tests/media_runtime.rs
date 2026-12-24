@@ -87,6 +87,7 @@ impl ToolPlane for ImageTool {
             let mapped =
                 broca_subc::content_v1::map_content_v1_result(&call.tool_call_id, &reply).unwrap();
             let call = broca_core::PostToolCall {
+                run_id: "run",
                 step_id: 1,
                 tool: &call.tool_name,
                 call_key: "",

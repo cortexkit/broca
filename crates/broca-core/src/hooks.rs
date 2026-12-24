@@ -4,6 +4,7 @@
 use async_trait::async_trait;
 use broca_protocol::{content::ResultCut, BindIdentity};
 use broca_records::{record::HookOp, record::Hooks, record::OpaqueJson, record::PlanManifest};
+use cortexkit_role_llm_runner::session_change::hooks_in_force;
 pub use cortexkit_role_step_transform_provider::{
     answer::HookAnswer,
     hook::{HookCall, Subject},
@@ -23,6 +24,9 @@ use tokio_util::sync::CancellationToken;
 
 pub use broca_protocol::STEP_TRANSFORM_HOOK_CAP;
 
+mod accepted;
+pub use accepted::{AcceptedPlan, SessionHooks};
+
 /// Transport failure, timeout, or an undecodable answer. It is not a provider denial.
 #[derive(Debug, Clone)]
 pub struct HookUnavailable;
@@ -39,6 +43,12 @@ pub trait HookPlane: Send + Sync {
         scope: Option<&broca_protocol::SessionScope>,
         call: HookCall,
     ) -> Result<HookAnswer, HookUnavailable>;
+
+    /// The newest plan the session accepted, read right before each hook call: what it doesn't have
+    /// any more isn't asked. `None` where nothing else than the calls' own plan was accepted.
+    fn accepted_plan(&self) -> Option<Arc<Map<String, Value>>> {
+        None
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -54,13 +64,30 @@ pub(crate) struct HookItem {
 
 #[derive(Clone)]
 pub struct HookPlan {
+    /// The plan the hooks come from.
+    plan: Map<String, Value>,
     reduction_owner: Option<String>,
     items: Vec<HookItem>,
     declarations: Vec<Declaration>,
     grants: Vec<UserGrant>,
+    /// The identity of the plan in force, which every hook call names.
+    plan_id: String,
     /// Result-operation permissions are retained in the frozen catalog JSON. The model's
     /// Tool schema intentionally contains only the renderer-facing catalog fields.
     result_ops: std::collections::HashMap<String, Vec<Op>>,
+}
+
+fn plan_object(manifest: &PlanManifest) -> Result<Map<String, Value>, String> {
+    match serde_json::from_str(manifest.plan.as_json_text()).map_err(|e| e.to_string())? {
+        Value::Object(plan) => Ok(plan),
+        _ => Err("frozen plan is not an object".into()),
+    }
+}
+
+/// How hook calls name step `step` of the run `run_id`. The step's number alone repeats in every
+/// run, and a provider joins the hooks of one tool call by this name and the call's id.
+pub fn step_name(run_id: &str, step: u64) -> String {
+    format!("{run_id}:step-{step}")
 }
 
 pub fn has_transforms(plan: &OpaqueJson) -> bool {
@@ -76,9 +103,17 @@ pub fn has_transforms(plan: &OpaqueJson) -> bool {
 
 impl HookPlan {
     pub fn from_manifest(manifest: &PlanManifest) -> Result<Self, String> {
-        let plan: Value =
-            serde_json::from_str(manifest.plan.as_json_text()).map_err(|e| e.to_string())?;
-        let object = plan.as_object().ok_or("frozen plan is not an object")?;
+        Self::of(manifest, manifest)
+    }
+
+    /// The hooks and the user's grants of the plan `hooks`, called under `applied`, the plan whose
+    /// tools and system text the model has. The two differ while a newer plan is accepted but still
+    /// waits: what a person allows or takes back mustn't wait until the prompt is built anew.
+    /// `applied` says who compacts the chat, what a tool's catalog allows on its results, and which
+    /// plan the calls name.
+    pub fn of(hooks: &PlanManifest, applied: &PlanManifest) -> Result<Self, String> {
+        let object = plan_object(hooks)?;
+        let manifest = hooks;
         let items: Vec<HookItem> = serde_json::from_value(
             object
                 .get("step_transform_items")
@@ -117,7 +152,8 @@ impl HookPlan {
             }
             declarations.push(declaration);
         }
-        let grants = plan_user_grants(object).map_err(|e| e.to_string())?;
+        let grants = plan_user_grants(&object).map_err(|e| e.to_string())?;
+        let manifest = applied;
         let mut result_ops = std::collections::HashMap::new();
         let tool_owners: std::collections::HashMap<_, _> = manifest
             .tools
@@ -155,7 +191,7 @@ impl HookPlan {
             }
         }
         Ok(Self {
-            reduction_owner: object
+            reduction_owner: plan_object(applied)?
                 .get("compaction_item")
                 .and_then(|item| item.get("provider"))
                 .and_then(Value::as_str)
@@ -163,41 +199,75 @@ impl HookPlan {
             items,
             declarations,
             grants,
+            plan_id: manifest.plan_identity.clone(),
             result_ops,
+            plan: object,
         })
     }
+
+    /// The subscriptions that count for `subject`, in the order in which they're asked: those of
+    /// this plan that `accepted` has, too. The provider, the hook, its phase and a filter that
+    /// covers the tool must be in both; everything else is this plan's.
     fn matching<'a>(
         &'a self,
         subject: &Subject,
-    ) -> Vec<(&'a HookItem, &'a Subscription, &'a Declaration)> {
+        accepted: Option<&Map<String, Value>>,
+    ) -> Vec<Matching<'a>> {
         let providers: Vec<&str> = self
             .items
             .iter()
             .map(|item| item.provider.as_str())
             .collect();
-        hook_order(&providers, &subject.hook(), subject.tool(), &self.grants)
-            .into_iter()
-            .flat_map(|index| {
-                let item = &self.items[index];
-                item.subscriptions
-                    .iter()
-                    .filter(move |sub| {
-                        sub.hook == subject.hook()
-                            && sub.phase == subject.phase()
-                            && sub.tools.as_ref().is_none_or(|tools| {
-                                subject
-                                    .tool()
-                                    .is_some_and(|tool| tools.iter().any(|t| t == tool))
-                            })
-                    })
-                    .map(move |sub| (item, sub, &self.declarations[index]))
-            })
-            .collect()
+        let hook = subject.hook();
+        let phase = subject.phase();
+        let in_force = hooks_in_force(&self.plan, accepted.unwrap_or(&self.plan)).asked(
+            hook.as_str(),
+            phase.as_ref().map(Phase::as_str),
+            subject.tool(),
+        );
+        let mut matching = Vec::new();
+        for item in hook_order(&providers, &hook, subject.tool(), &self.grants) {
+            let covering = self.items[item]
+                .subscriptions
+                .iter()
+                .enumerate()
+                .filter(|(_, sub)| {
+                    sub.hook == hook
+                        && sub.phase == phase
+                        && sub.tools.as_ref().is_none_or(|tools| {
+                            subject
+                                .tool()
+                                .is_some_and(|tool| tools.iter().any(|t| t == tool))
+                        })
+                });
+            // Both lists have an item's covering subscriptions in the plan's order, and `accepted`
+            // keeps all of them or none.
+            let left = in_force.iter().filter(|left| left.item_index == item);
+            for ((position, sub), left) in covering.zip(left) {
+                matching.push(Matching {
+                    at: (item, position),
+                    item: &self.items[item],
+                    sub,
+                    declaration: &self.declarations[item],
+                    ops: (sub.ops.iter())
+                        .filter(|op| left.ops.contains(&op.as_str()))
+                        .cloned()
+                        .collect(),
+                });
+            }
+        }
+        matching
     }
-    pub fn post_tool(&self, tool: &str) -> bool {
-        !self
-            .matching(&Subject::post_tool("", tool, "", Vec::new(), false))
-            .is_empty()
+
+    /// The user's grants that both this plan and `accepted` have.
+    fn grants_in_force(&self, accepted: Option<&Map<String, Value>>) -> Vec<UserGrant> {
+        match accepted {
+            None => self.grants.clone(),
+            // Both plans' grants were read when they were admitted.
+            Some(accepted) => {
+                plan_user_grants(&hooks_in_force(&self.plan, accepted).grants()).unwrap_or_default()
+            }
+        }
     }
 
     pub fn approves(&self) -> bool {
@@ -207,6 +277,17 @@ impl HookPlan {
                 .any(|sub| sub.phase == Some(Phase::Approve))
         })
     }
+}
+
+/// One subscription to ask.
+struct Matching<'a> {
+    /// The item's and the subscription's places in the plan.
+    at: (usize, usize),
+    item: &'a HookItem,
+    sub: &'a Subscription,
+    declaration: &'a Declaration,
+    /// What the provider may answer with.
+    ops: Vec<Op>,
 }
 
 #[derive(Clone, Default)]
@@ -419,9 +500,9 @@ pub struct ChainOutput {
     pub tool_texts: Option<ToolTexts>,
 }
 impl ChainOutput {
-    fn fallback(&self, remaining: &[(&HookItem, &Subscription, &Declaration)]) -> Self {
+    fn fallback(&self, remaining: &[Matching<'_>]) -> Self {
         let mut output = self.clone();
-        for (item, sub, _) in remaining {
+        for Matching { item, sub, .. } in remaining {
             if sub.on_unavailable == OnUnavailable::Refuse {
                 output.refusal = Some((item.provider.clone(), "unavailable".into(), true));
                 break;
@@ -447,6 +528,13 @@ async fn cancelled(token: Option<&CancellationToken>) {
     }
 }
 impl HookRuntime<'_> {
+    /// Whether a hook is to be asked about a result of `tool` now.
+    pub fn asks_post_tool(&self, tool: &str) -> bool {
+        let subject = Subject::post_tool("", tool, "", Vec::new(), false);
+        let accepted = self.plane.accepted_plan();
+        !self.plan.matching(&subject, accepted.as_deref()).is_empty()
+    }
+
     /// Run one ordered chain. `observe` receives a whole-chain fallback before the
     /// first call and after each accepted answer; false loses hand-over and parks the run.
     /// Cancelled input-hook outputs must be discarded by the send handler or batch gate.
@@ -478,7 +566,9 @@ impl HookRuntime<'_> {
         tool_texts: Option<ToolTexts>,
         mut observe: impl FnMut(&ChainOutput) -> bool,
     ) -> ChainOutput {
-        let matching = self.plan.matching(&subject);
+        let matching = self
+            .plan
+            .matching(&subject, self.plane.accepted_plan().as_deref());
         let mut output = ChainOutput {
             subject,
             operations: Vec::new(),
@@ -491,7 +581,21 @@ impl HookRuntime<'_> {
         if !observe(&output.fallback(&matching)) {
             std::future::pending::<()>().await;
         }
-        for (index, (item, sub, declaration)) in matching.iter().enumerate() {
+        for (index, planned) in matching.iter().enumerate() {
+            // A refresh can be accepted while an earlier hook answers.
+            let accepted = self.plane.accepted_plan();
+            let left = self.plan.matching(&output.subject, accepted.as_deref());
+            let Some(now) = left.into_iter().find(|left| left.at == planned.at) else {
+                continue;
+            };
+            let grants = self.plan.grants_in_force(accepted.as_deref());
+            let Matching {
+                item,
+                sub,
+                declaration,
+                ops,
+                ..
+            } = now;
             // A result whose additions alone are over the bound can't be sent to a further hook,
             // which is then unavailable for it.
             let fits = match (&mut output.tool_texts, &mut output.subject) {
@@ -502,6 +606,7 @@ impl HookRuntime<'_> {
             // texts. The hook contract gets an optional member `cut` for it. `HookCall` of the
             // hook library in use here doesn't have that member yet; it is to be set on `call`.
             let call = HookCall::new(output.subject.clone())
+                .with_plan_id(&self.plan.plan_id)
                 .with_item(item.preset.clone(), item.params.clone());
             let answer = tokio::select! {
                 biased;
@@ -533,12 +638,12 @@ impl HookRuntime<'_> {
                         sub,
                         &item.provider,
                         self.plan.reduction_owner.as_deref(),
-                        &self.plan.grants,
+                        &grants,
                     )
                     .is_ok()
                     && check_answer(
                         &output.subject,
-                        &sub.ops,
+                        &ops,
                         output
                             .subject
                             .tool()
@@ -548,13 +653,8 @@ impl HookRuntime<'_> {
                         answer,
                     )
                     .is_ok()
-                    && check_post_tool_grant(
-                        &output.subject,
-                        &item.provider,
-                        &self.plan.grants,
-                        answer,
-                    )
-                    .is_ok()
+                    && check_post_tool_grant(&output.subject, &item.provider, &grants, answer)
+                        .is_ok()
             });
             match answer {
                 None if sub.on_unavailable == OnUnavailable::Refuse

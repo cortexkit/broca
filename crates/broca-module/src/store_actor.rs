@@ -303,6 +303,8 @@ pub struct StoreActor<B: SessionBackend> {
     step_message_ids: Option<broca_session_loop::entries::MessageIds>,
     step_attempt_requests: Option<broca_session_loop::writer::AttemptRequests>,
     request_shapes: broca_core::request_shape::RequestShapes,
+    /// The newest plan the session accepted, which the running run's hook calls go by as well.
+    accepted_plan: Arc<broca_core::hooks::AcceptedPlan>,
     /// Whether a run this actor admits declares `mid_run_apply`. A session gains the
     /// declaration only at a run start, so a run already going never gains it mid-run. Always
     /// on in production; a test turns it off to build a session from before the declaration.
@@ -691,6 +693,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             step_message_ids: None,
             step_attempt_requests: None,
             request_shapes,
+            accepted_plan: Default::default(),
             admit_mid_run_apply: true,
             ordered_starts: Default::default(),
             created: None,
@@ -3275,7 +3278,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// `input`, a send delivered as `delivery` and accepted at `at_ms`, through the `pre_user`
-    /// transforms `manifest`'s plan declares (`crate::actor::pre_user`). They run under `scope`,
+    /// transforms (`crate::actor::pre_user`) of the newest plan the session accepted, called under
+    /// the plan in force: `starting`, the plan of the run that the send starts, or else the
+    /// session's. They run under `scope`,
     /// the scope a session's first send freezes, else under the one the session froze. They give
     /// up when the module stops or the sender waiting on `reply` stops waiting. A running run
     /// goes on writing while they run: a slow transform holds up only the send it transforms.
@@ -3283,7 +3288,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         input: Vec<broca_protocol::Message>,
         delivery: broca_protocol::Delivery,
-        manifest: Option<&broca_records::record::PlanManifest>,
+        starting: Option<&broca_records::record::PlanManifest>,
         scope: Option<&broca_protocol::SessionScope>,
         at_ms: Option<u64>,
         (reply, mailbox, phases): (
@@ -3301,7 +3306,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             refused: None,
         };
         let run_id = self.joining_run_id().map(|run_id| RunId(run_id.to_owned()));
-        let Some((plan, plane)) = pre_user::input_transforms(manifest, self.executor.hook_plane())
+        let plans = self.message_plans(starting).map_err(|error| {
+            let run_id = run_id.as_ref().map(|run| run.0.as_str());
+            warn_refusal(
+                &self.key,
+                run_id,
+                "read the session's plan for the input transforms",
+                error,
+            );
+            SendOutcome::Error(
+                "broca could not read this session's plan. Retrying won't help.".into(),
+            )
+        })?;
+        let Some((plan, plane)) = pre_user::input_transforms(plans, self.executor.hook_plane())
             .map_err(|outcome| {
                 warn_refusal(&self.key, run_id.as_ref().map(|run| run.0.as_str()), "load input transforms", outcome);
                 SendOutcome::Error("broca could not use the input hooks in this session's plan. Retrying won't help.".into())
@@ -4430,6 +4447,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         match self.append_own(record).await {
             Ok(()) => {
+                // What the new plan takes from a module counts at the running run's next hook call.
+                if let Err(error) = self.accepted_plan.set(Some(&manifest)) {
+                    return SessionRefreshOutcome::Error(error);
+                }
                 if manifest
                     .plan
                     .as_json_text()
@@ -4806,6 +4827,7 @@ mod harness_freeze;
 mod harness_move;
 mod held;
 mod held_release;
+mod hook_plans;
 mod idle_warm;
 mod import;
 mod inline_import;

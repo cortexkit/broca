@@ -30,20 +30,27 @@ impl PreparedInput {
 /// A plan's `pre_user` transforms and the hook plane that calls them.
 pub(crate) type InputTransforms = (HookPlan, Arc<dyn broca_core::HookPlane>);
 
-/// The `pre_user` transforms a session's plan declares, with the hook plane that calls them.
-/// `None` when the plan declares no step transforms, so the input goes on as sent and nothing
+/// The plans that a message goes by: its hooks come from `hooks`, the newest one the session
+/// accepted, and everything else from `applied`, the one in force ([`HookPlan::of`]).
+pub(crate) struct MessagePlans {
+    pub hooks: Arc<broca_records::record::PlanManifest>,
+    pub applied: Arc<broca_records::record::PlanManifest>,
+}
+
+/// The `pre_user` transforms `plans` declare, with the hook plane that calls them.
+/// `None` when they declare no step transforms, so the input goes on as sent and nothing
 /// is recorded about it. A plan whose transforms can't be read, or that has no plane to call
 /// them, is refused.
 pub(crate) fn input_transforms(
-    manifest: Option<&broca_records::record::PlanManifest>,
+    plans: Option<MessagePlans>,
     plane: Option<Arc<dyn broca_core::HookPlane>>,
 ) -> Result<Option<InputTransforms>, SendOutcome> {
-    let Some(manifest) =
-        manifest.filter(|manifest| broca_core::hooks::has_transforms(&manifest.plan))
+    let Some(MessagePlans { hooks, applied }) =
+        plans.filter(|plans| broca_core::hooks::has_transforms(&plans.hooks.plan))
     else {
         return Ok(None);
     };
-    let plan = HookPlan::from_manifest(manifest).map_err(SendOutcome::Error)?;
+    let plan = HookPlan::of(&hooks, &applied).map_err(SendOutcome::Error)?;
     let plane = plane.ok_or_else(|| {
         SendOutcome::Error("plan.step_transform_items requires an installed hook plane".into())
     })?;

@@ -350,7 +350,7 @@ async fn post_assistant_routes_text_only_and_publishes_final_values() {
     )
     .await;
     state.answer_with(|call| {
-        if call["step_id"] == "1" {
+        if call["step_id"].as_str().unwrap().ends_with(":step-1") {
             append("-appended")
         } else {
             answer(HookAnswer::Pass)
@@ -1456,7 +1456,7 @@ async fn two_step_empty_message_ids_keep_reset_on_the_display_lane() {
     .await;
     let _diagnostics = rig.failure_diagnostics();
     state.answer_with(|c| {
-        if c["step_id"] == "1" {
+        if c["step_id"].as_str().unwrap().ends_with(":step-1") {
             append("-post")
         } else {
             answer(HookAnswer::Pass)

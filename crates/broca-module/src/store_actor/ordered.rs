@@ -864,7 +864,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .transform_input(
                 request.input.clone(),
                 broca_protocol::Delivery::Queue,
-                manifest.as_deref(),
+                // Only the session's first send brings the plan in force.
+                (manifest.as_deref()).filter(|_| self.session.operations().owner.needs_admission()),
                 None,
                 broca_core::clock::epoch_millis(),
                 (reply, mailbox, phases),

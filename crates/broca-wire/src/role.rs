@@ -616,6 +616,11 @@ pub fn broca_role_describe_with_writers(
     }
     if hook_writer {
         capabilities.push(cortexkit_role_llm_runner::capabilities::ORDERED_HOOK_PHASES.into());
+        // Every hook call names the plan in force at its step.
+        capabilities.push(cortexkit_role_llm_runner::capabilities::HOOK_PLAN_ID.into());
+        // A refreshed plan says which hooks there are from its acceptance on, and a run that is
+        // going on loses at once what it takes away.
+        capabilities.push(cortexkit_role_llm_runner::capabilities::HOOKS_AT_ACCEPTANCE.into());
     }
     if retention_writer {
         capabilities.push(cortexkit_role_llm_runner::capabilities::RETENTION.into());
@@ -1847,7 +1852,8 @@ mod pinned_reply_bytes {
     #[test]
     fn ordered_hook_phases_follow_only_the_installed_hook_writer() {
         use cortexkit_role_llm_runner::{
-            capabilities::ORDERED_HOOK_PHASES, describe::check_describe,
+            capabilities::{HOOKS_AT_ACCEPTANCE, HOOK_PLAN_ID, ORDERED_HOOK_PHASES},
+            describe::check_describe,
         };
         for compaction in [false, true] {
             for retention in [false, true] {
@@ -1858,10 +1864,9 @@ mod pinned_reply_bytes {
                     .unwrap();
                     check_describe(&encoded).unwrap_or_else(|error| panic!("{error:?}"));
                     let caps = encoded["capabilities"].as_array().unwrap();
-                    assert_eq!(
-                        caps.contains(&serde_json::json!(ORDERED_HOOK_PHASES)),
-                        hooks
-                    );
+                    for group in [ORDERED_HOOK_PHASES, HOOK_PLAN_ID, HOOKS_AT_ACCEPTANCE] {
+                        assert_eq!(caps.contains(&serde_json::json!(group)), hooks, "{group}");
+                    }
                     // The hook call sites follow the same writer: all four, or the member is
                     // absent so a plan composer sends this runner no step items.
                     if hooks {
@@ -1971,7 +1976,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "41ec4ec752240d380e79bab525ebd7c5ef080f73c2248060231d4c954920e861";
+        "f03e0e440848d338defb15a7d4711d1ca3426b64cdc8df498c4a0d6c0eb575a1";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

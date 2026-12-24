@@ -159,16 +159,7 @@ pub(super) async fn take_deposited<W: Writer, P, T>(
         media_capture: writer.media(),
     };
     let hook_plan = hook_plan(admission, seams)?;
-    let hooks = hook_plan
-        .as_ref()
-        .map(|plan| broca_core::hooks::HookRuntime {
-            plan,
-            plane: seams.hook_plane.as_ref().expect("checked with the plan"),
-            bind: &seams.bind,
-            scope: admission.send.scope.as_ref(),
-            cancel: Some(&seams.cancel),
-            stop: Some(&seams.stop),
-        });
+    let hooks = hook_runtime(hook_plan.as_ref(), admission, seams);
     let planned = planned_calls(writer);
     let routed_plan = admission
         .manifest
@@ -204,8 +195,15 @@ pub(super) async fn take_deposited<W: Writer, P, T>(
             .and_then(|intent| intent.tool_route.as_ref())
             .and_then(|route| serde_json::from_value(route.parse()).ok());
         let answered = dispatch::target_answered(&result);
-        let mut resolved =
-            post_tool(hooks.as_ref(), batch.step_id, call, &held.call_key, result).await;
+        let mut resolved = post_tool(
+            hooks.as_ref(),
+            &admission.run_id,
+            batch.step_id,
+            call,
+            &held.call_key,
+            result,
+        )
+        .await;
         if let Some(fact) = fact.filter(|_| answered) {
             dispatch::append_route_part(&mut resolved.result, &fact);
         }
