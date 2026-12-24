@@ -6,10 +6,13 @@ them. Start with `CONTRIBUTING.md` and the public contracts under `docs/`.
 ## Build and test on the build servers
 
 - Run every build, test and lint on the Linux build server: `runon: "linux,4c,12gb"`, with
-  `CARGO_INCREMENTAL=0`. Never run cargo on this machine, except `cargo fmt`: one worker's local
-  build takes about 30 GB of its disk.
+  `CARGO_INCREMENTAL=0`. Never run cargo on this machine: one worker's local build takes about
+  30 GB of its disk. Format only the files you changed, with `rustfmt --edition 2021 <files>`.
 - Always state the memory; a job that names none gets 2 GiB per vCPU, which is too little here. 4
   vCPUs usually start sooner than 8. Put the lint and the tests of one crate into one job.
+- A small request starts sooner: at most 8 vCPUs, 12 GB, a timeout of one hour and no `net` also fit
+  the overflow machines. The crates in `Cargo.lock` are there without `net`. Don't cancel a
+  waiting job to send it again: it loses its place in the line.
 - Windows-only behaviour runs on `runon: "windows"`. `cfg(windows)` code is checked on Linux with
   clippy and `--target x86_64-pc-windows-gnu`.
 - A remote job sees your checkout as it is, but no ignored file and nothing under `.cortexkit/`. It
@@ -42,7 +45,7 @@ testing proves your change, in minutes, not hours:
 - Keep the normal build directory. Never set a separate `CARGO_TARGET_DIR` for a run.
 - Update any pin, golden, manifest count or lockfile check your change covers.
 
-Commit with a plain `git commit` on your own branch, after `cargo fmt --all`,
+Commit with a plain `git commit` on your own branch, after formatting the files you changed,
 `bash scripts/check-file-sizes.sh` and the filtered tests above. Don't run
 `scripts/linux-quickcheck-attest.sh` or `scripts/gated-commit.sh`: the head runs the complete check
 once, on the tree your work is merged into, and nothing reaches master without it.

@@ -102,6 +102,7 @@ pub(crate) fn command_kind(command: &LineageCmd) -> &'static str {
         ResumeRestart { .. } => "ResumeRestart",
         ResumeHeld { .. } => "ResumeHeld",
         AcceptHeldResult { .. } => "AcceptHeldResult",
+        SettleLateResult { .. } => "SettleLateResult",
         HarnessMove { .. } => "HarnessMove",
         Send { .. } => "Send",
         Import { .. } => "Import",

@@ -289,9 +289,9 @@ impl Live {
                 "--",
             ],
         );
-        std::fs::create_dir_all(config.join("cortexkit/broca")).unwrap();
+        std::fs::create_dir_all(config.join("cortexkit")).unwrap();
         std::fs::write(
-            config.join("cortexkit/broca/broca.jsonc"),
+            config.join("cortexkit/broca.jsonc"),
             "{\n  // no deployment-key vault here: sessions are stored plain\n  \"session_storage\": {\"encryption\": \"off\"},\n}\n",
         )
         .unwrap();

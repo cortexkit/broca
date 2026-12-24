@@ -1,0 +1,546 @@
+//! Every way a tool's answer takes into the chat, with a hook that masks a key lying across the
+//! byte at which the model's text is cut: no way may keep or show a piece of the key.
+
+use std::sync::atomic::AtomicBool;
+
+use broca_core::hooks::HookAnswer;
+use broca_core::tool_plane::LateResultRegistration;
+use broca_core::UncutResult;
+use broca_records::record::{
+    FetchOutcome, FrozenDeclaration, FrozenProviderDeclarations, OpaqueJson, ProviderFetch,
+};
+use cortexkit_role_tool_provider::late_results::{kinds, LateEntry};
+
+use super::super::harness_freeze::{freeze_live, thaw_parked};
+use super::*;
+use crate::held_slots::{HeldIntake, HeldIntakeDecision, LateNotice, LateSettlement, SlotDelivery};
+use crate::late_results_puller::{HeldDelivery, HeldDeliveryOutcome, NoticeOutcome, YieldedCall};
+
+const KEY: &str = "sk-live-0123456789-tail-of-the-key";
+/// The pieces a cut could leave of [`KEY`].
+const PIECES: [&str; 2] = ["sk-live", "tail-of-the-key"];
+const MASK: &str = "[hidden]";
+const LIMIT: usize = 51_200;
+
+/// A text of 60,000 bytes with [`KEY`] across byte 51,200.
+fn long_text() -> &'static str {
+    let start = "x".repeat(LIMIT - 10) + KEY;
+    let rest = "y".repeat(60_000 - start.len());
+    Box::leak((start + &rest).into_boxed_str())
+}
+
+/// How [`Script`] answers when a plan asks it about results.
+#[derive(Default)]
+pub(crate) struct PostTool {
+    /// The texts it was asked about.
+    seen: Mutex<Vec<Vec<String>>>,
+    /// The operations it answers with instead of masking the key.
+    ops: Mutex<Option<Value>>,
+    /// While set, it is asked and never answers.
+    stuck: AtomicBool,
+    asked: Notify,
+}
+
+impl PostTool {
+    pub(super) async fn answer(&self, blocks: Vec<String>) -> HookAnswer {
+        self.seen.lock().unwrap().push(blocks.clone());
+        self.asked.notify_one();
+        if self.stuck.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        let ops = self.ops.lock().unwrap().clone().unwrap_or_else(|| {
+            let hidden = blocks.iter().enumerate().map(|(at, text)| {
+                json!({"op": "replace", "block": at, "value": text.replace(KEY, MASK)})
+            });
+            hidden.collect()
+        });
+        HookAnswer::Ops {
+            ops: serde_json::from_value(ops).unwrap(),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+/// A plan whose hook provider is asked about every result of `read` and may replace it.
+fn masked_plan() -> SendPlan {
+    let subscriptions = json!([{"hook": "post_tool", "tools": ["read"],
+        "ops": ["append", "replace"], "on_unavailable": "refuse", "budget_ms": 30_000}]);
+    let mut plan = super::super::super::refresh::plan("do work", &["read"], None, None);
+    plan["senders"] = json!([{"module": "tools", "idle_start": true}]);
+    plan["step_transform_items"] = json!([
+        {"provider": "hooks", "preset": "default", "params": {}, "subscriptions": subscriptions}
+    ]);
+    plan["user_grants"] = json!([
+        {"module": "hooks", "hook": "post_tool", "tools": ["read"], "ops": ["replace"]}
+    ]);
+    let mut manifest = super::super::super::refresh::manifest(&plan, "first");
+    manifest.fetches.push(ProviderFetch {
+        provider: "fixture".into(),
+        outcome: FetchOutcome::Answered {
+            catalog_digest: "catalog".into(),
+            tools: manifest.tools.clone(),
+            text: None,
+            result_ops: Some(
+                [("read".into(), vec!["append".into(), "replace".into()])]
+                    .into_iter()
+                    .collect(),
+            ),
+            reply: None,
+            declarations_frozen: Some(Box::new(FrozenProviderDeclarations::default())),
+            reference_slots: None,
+        },
+    });
+    manifest.declarations = vec![FrozenDeclaration {
+        provider: "hooks".into(),
+        answer: OpaqueJson::from_json_text(json!({"subscriptions": subscriptions}).to_string())
+            .unwrap(),
+    }];
+    SendPlan {
+        identity: "first".into(),
+        manifest: Some(Arc::new(manifest)),
+        model_check: None,
+    }
+}
+
+/// Delivers late entries as the module does, with the registry deciding, and keeps the notices.
+struct Resumer {
+    registry: LineageRegistry,
+    notices: Mutex<Vec<LateNotice>>,
+}
+
+#[async_trait]
+impl HeldRunResumer for Resumer {
+    async fn resume_for_late_result(&self, session: &BindIdentity) -> Result<(), String> {
+        self.registry.resume_for_late_result(session).await
+    }
+
+    async fn accept_late_result(&self, entry: HeldIntake) -> Result<HeldIntakeDecision, String> {
+        self.registry.accept_late_result(entry).await
+    }
+
+    async fn settle_late_result(
+        &self,
+        session: &BindIdentity,
+        call_key: &str,
+        result: UncutResult,
+    ) -> Result<LateSettlement, String> {
+        HeldRunResumer::settle_late_result(&self.registry, session, call_key, result).await
+    }
+
+    async fn deliver_late_notice(
+        &self,
+        _: &BindIdentity,
+        notice: LateNotice,
+    ) -> Result<NoticeOutcome, String> {
+        self.notices.lock().unwrap().push(notice);
+        Ok(NoticeOutcome::Delivered)
+    }
+}
+
+/// A side whose tools give `answers`, all asked for in one step, with [`masked_plan`].
+struct Masked {
+    side: Side,
+    resumer: Arc<Resumer>,
+    delivery: SlotDelivery,
+}
+
+impl Masked {
+    async fn new(answers: &[(&'static str, Answer)], for_person: &[&'static str]) -> Self {
+        let calls: Vec<_> = answers.iter().map(|(id, _)| (*id, "read")).collect();
+        let side = Side::scripted(
+            Cipher::None,
+            Script::new(answers, &[]),
+            vec![calls_step(&calls), text_step("last", "done")],
+        )
+        .await;
+        *side.executor.tools.6.lock().unwrap() = for_person.to_vec();
+        Self::over(side)
+    }
+
+    fn over(side: Side) -> Self {
+        let resumer = Arc::new(Resumer {
+            registry: side.registry.clone(),
+            notices: Mutex::default(),
+        });
+        let late = |id: &ToolCallId, _: &LateEntry| {
+            Some(UncutResult::from(ToolResult {
+                tool_call_id: id.clone(),
+                output: ToolOutput::Text {
+                    text: long_text().into(),
+                },
+                cut: None,
+                provider_error_code: None,
+                refused: false,
+                is_error: false,
+            }))
+        };
+        let delivery =
+            SlotDelivery::new(side.executor.slots.clone(), resumer.clone(), Arc::new(late));
+        Self {
+            side,
+            resumer,
+            delivery,
+        }
+    }
+
+    /// The chat as another process finds it when this one ends now.
+    async fn restarted(&self) -> Self {
+        let steps = vec![text_step("last", "done")];
+        Self::over(self.side.restarted_with_steps(steps).await)
+    }
+
+    async fn send(&self) {
+        let mut request = planned_request(json!([{"type": "step_count", "n": 9}]));
+        request.principal = Some(owner());
+        let sent = self
+            .side
+            .registry
+            .route_submission_with_order(
+                &self.side.key,
+                RunId("r1".into()),
+                request,
+                RunKind::FreshOrResume,
+                SendKey::Minted,
+                false,
+                broca_protocol::Delivery::Queue,
+                Some(masked_plan()),
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    }
+
+    fn hook(&self) -> &PostTool {
+        &self.side.script().post_tool
+    }
+
+    async fn asked(&self) {
+        broca_test_support::wait_for("the hook is asked", self.hook().asked.notified(), || {
+            "no result reached the hook".into()
+        })
+        .await;
+    }
+
+    fn registration(&self, id: &str) -> LateResultRegistration {
+        let call_key = self.side.script().sent_key(id);
+        LateResultRegistration {
+            lineage: call_key.rsplit_once(':').unwrap().0.into(),
+            call_key,
+            module: "tools".into(),
+            bind: self.side.key.clone(),
+            scope: None,
+            routed: false,
+        }
+    }
+
+    /// The provider's late answer to the call `id`, a [`long_text`].
+    async fn answers_late(&self, id: &str) -> Result<HeldDeliveryOutcome, String> {
+        let registration = self.registration(id);
+        let entry = late_entry(&registration.call_key);
+        self.delivery
+            .deliver_outcome(&registration, &ToolCallId(id.into()), &entry)
+            .await
+    }
+
+    async fn completed(&self) {
+        broca_test_support::wait_until("the run completes", || async {
+            let status = self.side.status().await;
+            match status["state"] == "completed" {
+                true => Ok(()),
+                false => Err(status.to_string()),
+            }
+        })
+        .await;
+    }
+
+    /// Everything of the chat that anyone can get at, as text: its files, its records, its reads,
+    /// its live events and the requests to the model.
+    async fn everything(&self) -> String {
+        let mut all = String::new();
+        read_files(&self.side.dir, &mut all);
+        for record in self.side.records().await {
+            all.push_str(&format!("{record:?}\n"));
+            if let Record::HarnessHeldResult(saved) = &record {
+                all.push_str(&serde_json::to_string(&saved.result).unwrap());
+            }
+        }
+        let read = self
+            .side
+            .registry
+            .read(opted_request(
+                &self.side.key,
+                (None, None),
+                (true, true, true),
+            ))
+            .await
+            .unwrap();
+        all.push_str(&serde_json::to_string(&read).unwrap());
+        all.push_str(&self.side.display(Value::Null).await.to_string());
+        // What `session.entries` serves, without the grant that its caller needs.
+        let runtime = self.side.registry.store_runtime().unwrap();
+        let view = runtime.current_view(&self.side.key).await.unwrap().unwrap();
+        let entries = crate::store_entries::all_entries(&view).await.unwrap();
+        all.push_str(&serde_json::to_string(&entries).unwrap());
+        let mut live = Live::of(&self.side).await;
+        live.settled().await;
+        all.push_str(&format!("{:?}", live.units));
+        for call in self.side.executor.provider.inner.calls() {
+            all.push_str(&serde_json::to_string(&call.prompt).unwrap());
+        }
+        for notice in self.resumer.notices.lock().unwrap().iter() {
+            all.push_str(&notice.text);
+        }
+        all
+    }
+
+    async fn keeps_no_piece(&self, when: &str) -> String {
+        let all = self.everything().await;
+        for piece in PIECES {
+            assert!(!all.contains(piece), "{when}: found {piece:?}");
+        }
+        all
+    }
+}
+
+fn read_files(folder: &std::path::Path, all: &mut String) {
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            read_files(&path, all);
+        } else {
+            all.push_str(&String::from_utf8_lossy(&std::fs::read(path).unwrap()));
+        }
+    }
+}
+
+fn late_entry(call_key: &str) -> LateEntry {
+    LateEntry::new(
+        kinds::RESULT,
+        "reserved:broca",
+        "ref",
+        1,
+        "reserved:broca",
+        call_key,
+        "event-1",
+        1,
+    )
+}
+
+/// An answer, a refusal, the interim content of a call that is handed back, the late result of a
+/// held call that is saved while the chat is frozen and taken after the thaw, and the final result
+/// of the call that was handed back.
+#[tokio::test]
+async fn no_path_of_a_result_keeps_a_piece_of_a_key_that_a_hook_takes_out() {
+    let long = long_text();
+    let masked = Masked::new(
+        &[
+            ("answered", Answer::Text(long)),
+            ("refused", Answer::Refused(long)),
+            ("yielded", Answer::Yielded(long)),
+            ("held", Answer::Held),
+        ],
+        &["held"],
+    )
+    .await;
+    masked.send().await;
+    masked.side.idle().await;
+    assert_eq!(masked.hook().count(), 3);
+    let all = masked
+        .keeps_no_piece("the batch waits for its held call")
+        .await;
+    assert!(all.contains(MASK), "the hook's text is what the chat keeps");
+
+    // Saved while the chat is frozen: through the hook and the cut before it is written.
+    let actor = masked
+        .side
+        .registry
+        .actor_for(&masked.side.key)
+        .await
+        .unwrap();
+    freeze_live(&actor).await;
+    assert!(matches!(
+        masked.answers_late("held").await,
+        Ok(HeldDeliveryOutcome::Saved)
+    ));
+    assert_eq!(masked.hook().count(), 4);
+    let records = masked.side.records().await;
+    let saved = records
+        .iter()
+        .find_map(|record| match record {
+            Record::HarnessHeldResult(saved) => Some(saved),
+            _ => None,
+        })
+        .expect("the late result is saved");
+    let hooked = saved.hooked.as_ref().expect("the record names its hooks");
+    assert_eq!(hooked.reason, None);
+    assert!(hooked.hooks.is_some());
+    let cut = saved.result.cut.expect("the saved result is cut");
+    assert_eq!(cut.bytes_omitted, 60_000 - KEY.len() + MASK.len() - LIMIT);
+    masked.keeps_no_piece("the chat is frozen").await;
+
+    // After the thaw the saved result settles its call as it is, without asking the hook again.
+    let saved = saved.result.clone();
+    masked.side.registry.enable_restart_resumes();
+    thaw_parked(&masked.side, &actor).await;
+    masked.completed().await;
+    assert_eq!(masked.hook().count(), 4);
+    let outcomes = masked.side.outcomes().await;
+    let held = outcomes
+        .iter()
+        .find(|outcome| outcome.tool_call_id.0 == "held")
+        .unwrap();
+    assert!(held.hooks.is_some(), "the outcome keeps the hooks' trace");
+    let replies: Vec<ToolResult> = masked
+        .side
+        .records()
+        .await
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::ToolReply(reply) => Some(reply.result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replies.len(), 4);
+    for reply in &replies {
+        assert_eq!(reply.cut, Some(cut), "{}", reply.tool_call_id.0);
+        assert!(reply.output.model_text().contains(MASK));
+    }
+    assert_eq!(
+        replies.iter().find(|reply| reply.tool_call_id.0 == "held"),
+        Some(&saved)
+    );
+
+    // The final result of the call that was handed back reaches the chat in a notice.
+    let registration = masked.registration("yielded");
+    let call = YieldedCall {
+        tool_call_id: ToolCallId("yielded".into()),
+        tool_name: "read".into(),
+    };
+    let noticed = masked
+        .delivery
+        .notice(&registration, &call, &late_entry(&registration.call_key))
+        .await;
+    assert!(matches!(noticed, Ok(NoticeOutcome::Delivered)));
+    assert_eq!(masked.hook().count(), 5);
+    let notice = masked.resumer.notices.lock().unwrap()[0].text.clone();
+    assert!(notice.contains(MASK), "{}", &notice[..200]);
+    assert!(notice.contains("[The runner cut this result:"));
+    masked.keeps_no_piece("the run is over").await;
+
+    // Every hook call had the whole text.
+    for blocks in masked.hook().seen.lock().unwrap().iter() {
+        assert_eq!(blocks, &[long]);
+    }
+    assert!(masked.side.registry.stop_and_seal().await);
+}
+
+/// The process ends between a late answer and the hook's: nothing of the answer is on disk, and
+/// the provider's next delivery of it goes through the hook again.
+#[tokio::test]
+async fn a_late_result_whose_hook_never_answered_is_asked_about_again_after_a_restart() {
+    let masked = Masked::new(&[("held", Answer::Held)], &[]).await;
+    masked.send().await;
+    masked.side.idle().await;
+    masked.hook().stuck.store(true, Ordering::SeqCst);
+    let resumed = {
+        let delivery = masked.answers_late("held");
+        tokio::pin!(delivery);
+        tokio::select! {
+            outcome = &mut delivery => panic!("the hook has not answered: {:?}", outcome.is_ok()),
+            () = masked.asked() => {}
+        }
+        masked.keeps_no_piece("the hook is asked").await;
+        masked.restarted().await
+    };
+    masked.hook().stuck.store(false, Ordering::SeqCst);
+    resumed.keeps_no_piece("after the restart").await;
+    assert!(resumed.side.outcomes().await.is_empty());
+    assert!(matches!(
+        resumed.answers_late("held").await,
+        Ok(HeldDeliveryOutcome::Delivered)
+    ));
+    resumed.completed().await;
+    assert_eq!(resumed.hook().count(), 2);
+    let all = resumed.keeps_no_piece("the run is over").await;
+    assert!(all.contains(MASK));
+    assert!(resumed.side.registry.stop_and_seal().await);
+}
+
+/// The process ends between an ordinary answer and the hook's. The provider has no copy to deliver,
+/// so the call ends without a known outcome, and it is never sent again.
+#[tokio::test]
+async fn an_answer_whose_hook_never_answered_ends_unknown_after_a_restart() {
+    let masked = Masked::new(&[("answered", Answer::Text(long_text()))], &[]).await;
+    masked.hook().stuck.store(true, Ordering::SeqCst);
+    masked.send().await;
+    masked.asked().await;
+    masked.keeps_no_piece("the hook is asked").await;
+    let resumed = masked.restarted().await;
+    masked.hook().stuck.store(false, Ordering::SeqCst);
+    resumed.side.registry.enable_restart_resumes();
+    let sweep = resumed
+        .side
+        .registry
+        .recover_store_crash_orphans()
+        .await
+        .unwrap();
+    assert!(sweep.failed.is_empty(), "{sweep:?}");
+    let outcome = broca_test_support::wait_until("the call has an outcome", || async {
+        match resumed.side.outcomes().await.first() {
+            Some(outcome) => Ok(outcome.outcome),
+            None => Err(resumed.side.status().await.to_string()),
+        }
+    })
+    .await;
+    assert_eq!(outcome, broca_session_store::record::CallOutcome::Unknown);
+    resumed.side.idle().await;
+    assert_eq!(resumed.hook().count(), 1);
+    // `sent_key` refuses a call that was sent twice.
+    resumed.side.script().sent_key("answered");
+    resumed.keeps_no_piece("the run is over").await;
+    assert!(resumed.side.registry.stop_and_seal().await);
+}
+
+/// A picture between two texts stays where it is when a hook adds to the first and replaces the
+/// second, and the model gets it.
+#[tokio::test]
+async fn the_model_gets_a_picture_whose_neighbouring_texts_a_hook_changed() {
+    let masked = Masked::new(&[("shot", Answer::Around("one", "two"))], &[]).await;
+    *masked.hook().ops.lock().unwrap() = Some(json!([
+        {"op": "append", "block": 0, "text": " more"},
+        {"op": "replace", "block": 1, "value": "other"},
+    ]));
+    masked.send().await;
+    masked.completed().await;
+    assert_eq!(*masked.hook().seen.lock().unwrap(), [["one", "two"]]);
+    let calls = masked.side.executor.provider.inner.calls();
+    let parts = calls[1]
+        .prompt
+        .iter()
+        .flat_map(|message| &message.content)
+        .find_map(|block| match block {
+            ContentBlock::ToolResult(result) => match &result.output {
+                ToolOutput::Parts { parts } => Some(parts.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the request has the result in parts");
+    let text = |text: &str| ToolOutputPart::Text { text: text.into() };
+    assert_eq!(parts.len(), 3);
+    assert_eq!((&parts[0], &parts[2]), (&text("one more"), &text("other")));
+    let ToolOutputPart::Media { media } = &parts[1] else {
+        panic!("the picture is gone: {:?}", parts[1]);
+    };
+    assert_eq!(media.byte_size, IMAGE.len() as u64);
+    assert!(masked.side.registry.stop_and_seal().await);
+}

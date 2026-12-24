@@ -110,6 +110,14 @@ pub enum LineageCmd {
         entry: Box<crate::held_slots::HeldIntake>,
         reply: oneshot::Sender<Result<crate::held_slots::HeldIntakeDecision, String>>,
     },
+    /// The final result of a call that was handed back, through its post-tool hooks and the cut,
+    /// for the notice that brings it into the chat.
+    #[doc(hidden)]
+    SettleLateResult {
+        call_key: String,
+        result: broca_core::UncutResult,
+        reply: oneshot::Sender<Result<broca_protocol::ToolResult, String>>,
+    },
     /// Freeze the session for a move to another harness, or lift such a freeze.
     HarnessMove {
         caller: crate::harness_move::MoveCaller,

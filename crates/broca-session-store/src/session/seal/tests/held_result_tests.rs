@@ -121,6 +121,7 @@ fn saved(batch: &str, call: &str, key: &str, event: &str) -> HarnessHeldResult {
             provider_error_code: None,
             refused: false,
         },
+        hooked: None,
     }
 }
 

@@ -18,10 +18,10 @@
 
 use async_trait::async_trait;
 use broca_protocol::{BindIdentity, RunId, SessionScope};
-use broca_protocol::{ToolCall, ToolCallId, ToolResult};
+use broca_protocol::{ToolCall, ToolCallId};
 pub use broca_records::record::DispatchSchemaPin;
 
-use crate::capability::ToolManifest;
+use crate::{capability::ToolManifest, uncut_result::UncutResult};
 
 use broca_protocol::BatchId;
 
@@ -113,7 +113,7 @@ pub trait ProviderHeldLifecycle: Send + Sync {
     /// A deposited result still owned by the waiting slot. Recovery uses this only after
     /// continuation admission is refused, so recording the provider's answer needs no model
     /// credentials or renderer. The slot retains it until `terminal_synced`.
-    fn deposited_result(&self, _ctx: &BatchCtx, _reply: &ProviderHeldReply) -> Option<ToolResult> {
+    fn deposited_result(&self, _ctx: &BatchCtx, _reply: &ProviderHeldReply) -> Option<UncutResult> {
         None
     }
 
@@ -277,7 +277,8 @@ pub fn permanent_refusal_output(
 /// whether a side effect could have occurred, so a plane failure is NOT a single
 /// opaque error — it is classified by whether the request LEFT the process:
 ///  - `Completed`  — a definite assembled result (the tool ran; `is_error` may be
-///    set by the tool itself).
+///    set by the tool itself). Like every result here, it has yet to go through its
+///    post-tool hooks and the cut to the model's limits ([`UncutResult`]).
 ///  - `NotSent`    — the request never left the process (connect failed / route
 ///    gone / refused before send). SAFE: no side effect occurred → the loop makes a
 ///    normal `is_error` result the model can retry.
@@ -287,14 +288,14 @@ pub fn permanent_refusal_output(
 ///    before trying again. The runner never retries this call.
 #[derive(Debug, Clone)]
 pub enum DispatchResult {
-    Completed(ToolResult),
+    Completed(UncutResult),
     /// The provider received the call and refused it with a refusal whose code and detail the
     /// call's outcome records, so the control lane can name it: today only
     /// `tool_major_changed`, the provider now serving a different major of the tool. `result`
     /// is the error result the model sees; `detail` is [`refusal_detail`]. Like any refusal of
     /// a received call, it is never re-sent.
     Refused {
-        result: ToolResult,
+        result: UncutResult,
         code: String,
         detail: serde_json::Value,
     },
@@ -323,7 +324,7 @@ pub enum DispatchResult {
     /// from now on. The work goes on at `carrier`, the call's provider, whose later terminal for
     /// the call reaches the session as a notice.
     Yielded {
-        result: ToolResult,
+        result: UncutResult,
         carrier: String,
     },
 }
@@ -339,6 +340,27 @@ pub fn refusal_detail(provider: &str, detail: Option<&serde_json::Value>) -> ser
         recorded.insert("refusal".into(), detail.clone());
     }
     serde_json::Value::Object(recorded)
+}
+
+/// [`refusal_detail`] of a refusal whose text a hook replaced or withheld. The provider's own detail
+/// may repeat what the hook took out, so only the call's `tool` and well-formed pins of it stay.
+pub fn refusal_pins(detail: &serde_json::Value, tool: &str) -> serde_json::Value {
+    use cortexkit_role_tool_provider::{call::VersionedSchemaPin, catalog::is_schema_digest};
+    let mut kept = detail.clone();
+    if let Some(refusal) = kept.get_mut("refusal") {
+        match refusal.as_object_mut() {
+            Some(members) => members.retain(|name, value| match (name.as_str(), value.as_str()) {
+                ("tool", Some(named)) => named == tool,
+                ("expected" | "current", Some(pin)) => {
+                    is_schema_digest(pin)
+                        || VersionedSchemaPin::parse(pin).is_ok_and(|pin| pin.tool() == tool)
+                }
+                _ => false,
+            }),
+            None => *refusal = serde_json::json!({}),
+        }
+    }
+    kept
 }
 
 /// Run signals carried to an approved adapter's final physical-send boundary.
@@ -957,6 +979,28 @@ pub enum ApprovalExecution {
 #[cfg(test)]
 mod release_baseline_tests {
     use super::*;
+
+    #[test]
+    fn only_the_tool_and_its_pins_stay_of_a_refusal_that_a_hook_changed() {
+        let digest = "a".repeat(64);
+        let pin = format!("tp1:read:{digest}:1");
+        let pins = serde_json::json!({"tool": "read", "expected": pin, "current": digest});
+        let mut sent = pins.clone();
+        sent["message"] = "sk-live".into();
+        let mut detail = super::refusal_detail("aft", Some(&sent));
+        detail["routed_target"] = true.into();
+        let mut kept = super::refusal_detail("aft", Some(&pins));
+        kept["routed_target"] = true.into();
+        assert_eq!(super::refusal_pins(&detail, "read"), kept);
+
+        // None of these is what its name says, so each may be the provider's own words.
+        let words = serde_json::json!({"tool": "sk", "expected": "sk", "current": {"a": "sk"}});
+        for sent in [words, "sk".into()] {
+            let detail = super::refusal_detail("aft", Some(&sent));
+            let kept = super::refusal_detail("aft", Some(&serde_json::json!({})));
+            assert_eq!(super::refusal_pins(&detail, "read"), kept);
+        }
+    }
 
     /// A steer admitted after the step started, while the call was still being prepared or its
     /// route reopened, was not delivered at that step. The hold that call later becomes must

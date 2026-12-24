@@ -137,7 +137,6 @@ mod warm_body;
 use warm_body::read_warm_body_legacy;
 mod tool_name_restore;
 use tool_name_restore::ToolNameRestoringNormalizer;
-#[path = "transport/certificate.rs"]
 mod certificate;
 #[path = "transport/completion.rs"]
 mod completion;

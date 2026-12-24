@@ -28,10 +28,7 @@ pub use crate::repetition::{
 };
 pub use crate::stop_conditions::{limiting_stop_satisfied, stop_satisfied};
 pub use crate::structured_output::{counted_submit, joined_text};
-pub use crate::tool_results::{
-    post_tool_text, pre_tool_refusal, pre_tool_subject, route_drained_result,
-    transformed_tool_result,
-};
+pub use crate::tool_results::{pre_tool_refusal, pre_tool_subject, route_drained_result};
 
 use std::collections::HashSet;
 

@@ -265,6 +265,7 @@ async fn module_restart_between_dispatches_is_one_transparent_retry() {
     let outcome = plane.dispatch(&ctx, &call).await;
     match outcome {
         DispatchResult::Completed(result) => {
+            let result = crate::multi_module_spine::stored(result);
             assert!(!result.is_error, "the retried call completed clean");
             assert!(
                 matches!(&result.output, broca_protocol::content::ToolOutput::Text { text } if text == "SURVIVED-RESTART"),

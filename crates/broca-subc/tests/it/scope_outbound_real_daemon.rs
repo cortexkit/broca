@@ -518,7 +518,7 @@ async fn project_identity_tool_routes_take_project_only_from_scope() {
             .await
             .unwrap();
         match plane.dispatch(&context, &read).await {
-            DispatchResult::Completed(result) => assert!(!result.is_error, "{result:?}"),
+            DispatchResult::Completed(result) => assert!(!result.is_error(), "{result:?}"),
             other => panic!("tool call did not complete: {other:?}"),
         }
         let attaches: Vec<_> = events(&rig.provider_events)
@@ -635,7 +635,7 @@ async fn broca_carries_the_frozen_scope_and_resolves_each_close_by_the_scopes_cu
             .await
             .expect("a scoped batch starts");
         match plane.dispatch(&ctx, &read).await {
-            DispatchResult::Completed(result) => assert!(!result.is_error, "{result:?}"),
+            DispatchResult::Completed(result) => assert!(!result.is_error(), "{result:?}"),
             other => panic!("the scoped call completes: {other:?}"),
         }
     }
@@ -726,7 +726,7 @@ async fn broca_carries_the_frozen_scope_and_resolves_each_close_by_the_scopes_cu
                 // Same epoch, same agent: sent once more, on a fresh route whose stamp is the
                 // current one, with delegation turned off.
                 assert!(
-                    matches!(&unsent, DispatchResult::Completed(result) if !result.is_error),
+                    matches!(&unsent, DispatchResult::Completed(result) if !result.is_error()),
                     "a narrowing re-sends the unsent call: {unsent:?}"
                 );
                 wait_until("the provider receiving the re-sent call", || {
@@ -870,7 +870,7 @@ async fn the_first_call_after_a_scope_reopens_opens_a_fresh_route_under_the_new_
         .expect("the epoch-1 batch starts");
     assert!(matches!(
         plane.dispatch(&first, &read).await,
-        DispatchResult::Completed(result) if !result.is_error
+        DispatchResult::Completed(result) if !result.is_error()
     ));
     plane.batch_finished(&first).await.unwrap();
     assert!(
@@ -901,7 +901,7 @@ async fn the_first_call_after_a_scope_reopens_opens_a_fresh_route_under_the_new_
         .await
         .expect("the epoch-2 batch starts");
     match plane.dispatch(&next, &read).await {
-        DispatchResult::Completed(result) => assert!(!result.is_error, "{result:?}"),
+        DispatchResult::Completed(result) => assert!(!result.is_error(), "{result:?}"),
         other => panic!("the epoch-2 call completes: {other:?}"),
     }
     let stamps = rig.binds_for("reopened");

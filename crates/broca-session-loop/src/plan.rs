@@ -71,6 +71,21 @@ fn accepted(operations: &Operations) -> Option<&ManifestRef> {
     operations.plan.as_ref()?.accepted.as_ref()
 }
 
+/// The manifest in force for the session's latest run, with every change applied to it since.
+pub fn applied_manifest(
+    operations: &Operations,
+    parts: &dyn Parts,
+) -> Result<Option<Arc<broca_records::record::PlanManifest>>, String> {
+    if let Some(plan) = &operations.plan {
+        return plan
+            .current
+            .as_ref()
+            .map(|manifest| stored(manifest, parts))
+            .transpose();
+    }
+    first_manifest(operations, parts)
+}
+
 /// The session's initial applied plan, whether established by adoption or a run start.
 pub fn first_manifest(
     operations: &Operations,

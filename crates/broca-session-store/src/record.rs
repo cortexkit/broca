@@ -43,6 +43,7 @@ pub(crate) use harness_move::validate_held_result;
 pub(crate) use harness_move::{validate_exported, validate_move_keys};
 pub use harness_move::{
     HarnessExported, HarnessFrozen, HarnessHeldResult, HarnessPackage, HarnessThawed,
+    HookedHeldResult,
 };
 use tool_removals::{moved_subject, validate_refresh_applied};
 pub(crate) use tool_removals::{validate_plan_notes, validate_removals};

@@ -28,6 +28,7 @@ async fn unavailable_capture_replaces_the_image_with_a_notice() {
         let DispatchResult::Completed(result) = plane.dispatch(&ctx, &call).await else {
             panic!("tool must complete")
         };
+        let result = crate::content_v1::stored(result);
         let expected = if is_error {
             r#"{"tool_call_id":"release-call","output":{"kind":"error","message":"beforeafter\n[image/png not shown to the model: this runner does not pass tool images to models yet]"},"is_error":true}"#
         } else {

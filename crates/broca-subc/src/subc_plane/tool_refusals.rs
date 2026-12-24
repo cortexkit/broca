@@ -1,5 +1,5 @@
 use broca_core::tool_plane::{refusal_detail, DispatchResult};
-use broca_protocol::content::ToolResult;
+use broca_core::UncutResult;
 use cortexkit_role_tool_provider::call::VersionedSchemaPin;
 use cortexkit_role_tool_provider::catalog::is_schema_digest;
 use cortexkit_role_tool_provider::errors::{TOOL_MAJOR_CHANGED, TOOL_SCHEMA_CHANGED};
@@ -13,7 +13,7 @@ pub(super) fn terminal(
     routed: bool,
     tool: &str,
     sent_pin: Option<&str>,
-    result: ToolResult,
+    result: UncutResult,
 ) -> DispatchResult {
     let detail = msg.provider_detail();
     match msg.code() {

@@ -2852,7 +2852,8 @@ and the registered session's own records, never from a projection: an entry for 
 call
 is mapped with the same `content/v1` mapper a synchronous reply uses (`not_started` and
 `expired` become error results whose text is pinned by golden), deposited in the call's slot,
-and the session's actor resumes a paused run into its original batch, which writes the result
+and the session's actor resumes a paused run into its original batch, which asks the tool's
+`post_tool` hooks, cuts what they return to the model's limits, writes the result
 as the call's result at the call's position and syncs it. Only then is the entry acked,
 through exactly the cursor the provider returned. An entry whose call already has its terminal
 (including an inline answer), whose dispatching run has ended, whose kind is unknown, or which
@@ -3282,7 +3283,7 @@ the answer says `idle: true`:
   `login_capture` as its reason. The answer names it in `paused` as `auth_required`, `spend_limit`
   or `tool_held`. `awaits.party` stays `runner` for every held call. One call for a person keeps
   its whole batch. What arrives meanwhile starts nothing and isn't lost: late results are saved,
-  and after the abort the run takes them.
+  as their `post_tool` hooks and the cut left them, and after the abort the run takes them.
 - A run whose account limit is known to last more than 15 minutes from now is named as well, as
   `account_limit`. It keeps its timer, so it goes on at that time if the freeze still stands.
 - After `idle: true` nothing runs in the session until the freeze is lifted, in this process or a
@@ -3628,7 +3629,8 @@ the tool and expected pin against what it sent and copies the refusal's expected
 values verbatim, whether bare schema digests or full pins. The refusal code is the signal, even
 if the digests are equal. Routed-target refusals, missing or malformed schema evidence,
 `tool_semantics_changed` refusals, and successful calls do not emit this event. The call's error
-result still reaches the model, subject to the usual post-tool hooks. The runner neither retries
+result still reaches the model, subject to the usual post-tool hooks and then the cut to the model's
+limits (see [Step-transform routes](step-transform-routes.md#tool-results)). The runner neither retries
 the call nor fetches a catalog in response to the refusal.
 
 Broca sends a top-level `step: {message_id, index, earlier, done}` on a model
@@ -3706,10 +3708,19 @@ With that declaration, the request renderer does not use broca's age-out budget.
 checks per-item eligibility and the stated request-wide limits. Known count and side breaks can
 join an earlier ride; the request-byte check uses the complete encoded body after rendering.
 A `media_over_limit` ride names the broken limits in `media_over`. The answer applies to the
-same step. If the answer is `nothing` or fitting is still needed, broca replaces the oldest
-unprotected items with its stable `reason=request_cap` note. Unanswered user media are never
-replaced. A new attachment over its own per-item limit fails `media_too_large`; an item that
-cannot be sent at all does not cause a ride. If the remaining request is still oversized and
+same step. If the answer is `nothing` or fitting is still needed, broca replaces items with its
+stable `reason=request_cap` note. It chooses anew for each request from the whole chat, in an order
+that keeps the choice the same from step to step, so the cached prompt survives:
+
+1. Some providers take large images only up to a number of images in a request, for example none
+   over 3,000 pixels once there are more than 20. When that is the only broken limit, the images over
+   the side length go, all at once, if they are at most a quarter of the number and all answered.
+2. Otherwise the oldest go, as many as the request is over the limit, rounded up to a multiple of a
+   quarter of the limit. At a limit of 100 images, the 101st makes the oldest 25 go, and the next
+   change comes with the 126th. Bytes go in the same steps.
+
+Unanswered user media are never replaced. A new attachment over its own per-item limit fails
+`media_too_large`; an item that cannot be sent at all does not cause a ride. If the remaining request is still oversized and
 no more media can be marked, the model provider decides whether it fits.
 
 A positively identified upstream media refusal on the negotiated path gives compaction a chance

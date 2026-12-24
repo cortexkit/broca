@@ -128,6 +128,7 @@ async fn seed(source: &Source, thawed: bool) -> Start {
             call_key: held.call_key.clone(),
             event_id: "late-event".into(),
             result: saved_payload(),
+            hooked: None,
         })),
     ];
     if thawed {

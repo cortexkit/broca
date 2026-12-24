@@ -1337,6 +1337,11 @@ mod records {
                         call_key: gen(g),
                         event_id: gen(g),
                         result,
+                        hooked: bool::gen(g).then(|| HookedHeldResult {
+                            reason: gen(g),
+                            hooks: gen(g),
+                            unanswered: gen(g),
+                        }),
                     }
                     .into(),
                 )

@@ -24,6 +24,7 @@ use broca_core::tool_plane::{
     BatchCtx, DispatchKey, DispatchRegistration, DispatchResult, ProviderHeldLifecycle,
     ProviderHeldRecorder, ProviderHeldReply, ToolPlane,
 };
+use broca_core::UncutResult;
 use broca_protocol::approval::ApprovalResponse;
 use broca_protocol::caller::{PauseReason, RunFinishReason};
 use broca_protocol::content::{AssistantMessage, Message, Role, ToolCall, ToolOutput, ToolResult};
@@ -43,10 +44,10 @@ use broca_records::record::{ComputedTagRules, FrozenProviderDeclarations, NoDisp
 use broca_session_store::codec::{Digest, Message as _};
 use broca_session_store::fold::operations::{CallState, Operations, Resolution};
 use broca_session_store::record::{
-    Assistant, BatchEnd, BatchStart, CallOutcome, CancelPoint, CeilingDecided, Delivery, Input,
-    Notice, PartKind, PartRef, Pause, Placement, Record, Redo, ResultAppend, Resumed, RunEnd,
-    RunStart, SendEnded, SetupStub, StepEnd, StepStart, ToolHeld, ToolIntent, ToolOutcome,
-    ToolReply,
+    Assistant, BatchEnd, BatchStart, CallOutcome, CancelPoint, CeilingDecided, Delivery,
+    HarnessHeldResult, Input, Notice, PartKind, PartRef, Pause, Placement, Record, Redo,
+    ResultAppend, Resumed, RunEnd, RunStart, SendEnded, SetupStub, StepEnd, StepStart, ToolHeld,
+    ToolIntent, ToolOutcome, ToolReply,
 };
 use broca_session_store::session::SessionError;
 use futures::channel::oneshot;
@@ -110,7 +111,7 @@ pub mod plan_notes;
 use plan_notes::{removed_tools, with_plan_system};
 pub mod persistent;
 mod resolved;
-use resolved::{resolve, Resolved};
+use resolved::{resolve, Resolved, Unanswered};
 mod stopped_usage;
 mod stops;
 pub(crate) mod waiting_cut;
@@ -2859,7 +2860,7 @@ where
                     let retry = match *failure {
                         MediaFailure::BeforeSend(over) => {
                             if matches!(opts.media_fit, broca_protocol::media_limits::Fit::Check) {
-                                media_step.exceeded(over, fallback);
+                                media_step.exceeded(&seams.bind.session, over, fallback);
                                 true
                             } else {
                                 false
@@ -4932,14 +4933,18 @@ async fn withdraw<P, T>(seams: &Seams<'_, P, T>, closed: &[ProviderHeldReply]) {
 fn checked(ctx: &BatchCtx, mut answer: DispatchResult) -> DispatchResult {
     if let DispatchResult::Completed(result) | DispatchResult::Yielded { result, .. } = &mut answer
     {
-        let captured = ctx
-            .media_capture
-            .as_ref()
-            .map(|capture| capture.captured_for(&ctx.batch_id, &result.tool_call_id))
-            .unwrap_or_default();
-        broca_core::tool_media::enforce_provenance(result, &captured);
+        checked_result(ctx, result);
     }
     answer
+}
+
+fn checked_result(ctx: &BatchCtx, result: &mut UncutResult) {
+    let captured = ctx
+        .media_capture
+        .as_ref()
+        .map(|capture| capture.captured_for(&ctx.batch_id, result.tool_call_id()))
+        .unwrap_or_default();
+    result.enforce_provenance(&captured);
 }
 
 /// A model answer's text through the post-assistant hooks: each accepted edit is applied to the
