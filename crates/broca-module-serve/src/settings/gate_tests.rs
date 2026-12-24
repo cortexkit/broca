@@ -240,6 +240,52 @@ async fn broca_waits_for_approved_settings_and_asks_again_on_a_change() {
     );
 }
 
+/// The daemon refuses the declaration while its own settings store is being recovered, and it
+/// answers no request for the view on a connection that has declared nothing. So the next probe
+/// declares again, and broca starts without a restart.
+#[tokio::test]
+async fn a_refused_declaration_is_made_again() {
+    let _policy = crate::transport_config::MANAGED_TEST_LOCK.lock().await;
+    let (mut daemon, mut read, mut write) = connected();
+    let broca = tokio::spawn(async move {
+        wait_for_settings(
+            &mut read,
+            &mut write,
+            subc_protocol::PROTOCOL_VERSION,
+            "/config/broca.jsonc",
+        )
+        .await
+    });
+    let (declare, _) = daemon.request("config.declare").await;
+    daemon
+        .send(
+            FrameType::Error,
+            declare,
+            json!({"code": "config_gated", "message": "configuration store is in recovery"}),
+        )
+        .await;
+    daemon
+        .send(FrameType::Request, 7, json!({"op": "health.check"}))
+        .await;
+    let probe: Value = serde_json::from_slice(&daemon.next().await.body).unwrap();
+    assert_eq!(
+        probe["detail"],
+        "waiting for the daemon's settings: the daemon refused (config_gated)"
+    );
+    let get = daemon.accept_declaration().await;
+    daemon
+        .send(
+            FrameType::Response,
+            get,
+            get_reply(Some(view(1, 1, json!({}), ConfigStatus::Active)), None),
+        )
+        .await;
+    assert!(matches!(
+        broca.await.unwrap().unwrap(),
+        GateStart::Settings(..)
+    ));
+}
+
 /// A view broca could not build from is refused with a NACK that names the key, never the
 /// value, and broca keeps waiting for a better one.
 #[tokio::test]
