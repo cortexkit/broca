@@ -102,6 +102,7 @@ async fn refused_calls_from_sealed_history_get_no_warning() {
     let mut chats = Chat::pair(&config).await;
     let mut sent = Vec::new();
     for chat in &mut chats {
+        chat.offers_read = true;
         // Messages 1 to 18: the input, eight refused calls with their results, and the end.
         let mut steps: Steps = (0..8)
             .map(|at| {
@@ -128,7 +129,7 @@ async fn refused_calls_from_sealed_history_get_no_warning() {
     assert_eq!(chats[0].window_start(), 19);
     same_request("cut at 5", &config, &sent[0], &sent[1], &[], None);
     let body = body(&config, &sent[0]);
-    assert_eq!(body.matches("not this path").count(), 6);
+    assert_eq!(body.matches("not this path").count(), 6, "{body}");
     assert!(!body.contains("Tool repetition guidance"), "{body}");
 }
 

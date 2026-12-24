@@ -131,17 +131,18 @@ async fn held_calls_that_never_started_are_marked_and_get_no_guidance() {
     let mut live = Live::of(&side).await;
     side.send_planned(false).await;
     let text = |id: &str| format!("This call never ran: its provider settled it as {id}.");
+    let mut last = String::new();
     for id in ids {
+        // The status names a held call by its key only, and each call has its own.
         let key = broca_test_support::wait_until("the provider holds the call", || async {
             let status = side.status().await;
-            match &status["held_calls"][0] {
-                held if held["tool_call_id"] == id => {
-                    Ok(held["call_key"].as_str().unwrap().to_owned())
-                }
+            match status["held_calls"][0]["call_key"].as_str() {
+                Some(key) if key != last => Ok(key.to_owned()),
                 _ => Err(status.to_string()),
             }
         })
         .await;
+        last.clone_from(&key);
         side.idle().await;
         let synced = side.executor.slots.deposit(
             &side.key,
