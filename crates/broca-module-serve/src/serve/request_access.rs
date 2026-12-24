@@ -89,6 +89,11 @@ pub(super) async fn authorize_route_request<H: ServeHandler>(
         handler
             .authorize_session_cancel(session, bind.principal.as_ref(), &bind.scope, at)
             .await
+    } else if method == OP_WARM {
+        // A refresh sends a paid request on the session's account.
+        handler
+            .authorize_session_owner(session, bind.principal.as_ref(), &bind.scope)
+            .await
     } else {
         handler
             .authorize_session(session, bind.principal.as_ref())
