@@ -439,6 +439,11 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         Arc::clone(&feed_conn),
         broca_module::late_results_puller::LateResultsIntake::feed_identity(&state_root),
     ));
+    let databases = broca_module_serve::start_databases::StartDatabases::begin(
+        broca_module_serve::start_databases::LOCK_WAIT,
+    );
+    // This store takes a database it can't open for damaged, and makes it again.
+    databases.wait_for_lock(&state_root.join(broca_module_serve::held_runtime::LATE_RESULTS_DB));
     let held_runtime = broca_module_serve::held_runtime::HeldRuntime::build(
         &state_root,
         feed_conn
@@ -462,7 +467,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let scope_describer = Arc::new(broca_subc::ModuleScopeDescriber::new());
     plane.set_scope_describer(scope_describer.clone());
     startup.finished("late_results_io_install");
-    let index = Arc::new(state_format::open_run_index(&state_root).map_err(ServeIoError)?);
+    let index =
+        Arc::new(state_format::open_run_index(&state_root, &databases).map_err(ServeIoError)?);
     let run_index = Some(index);
     startup.finished("run_index");
     // Load the last-known-good before any admission is possible. The fetch leg gets its own
@@ -899,7 +905,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     ));
     let system_one = {
         let store = Arc::new(
-            broca_store::SystemOneStore::open(state_root.join("system-one.db"))
+            databases
+                .open(&state_root.join("system-one.db"), |path| {
+                    broca_store::SystemOneStore::open(path)
+                })
                 .map_err(|e| ServeIoError(format!("open System One batch store: {e}")))?
                 .with_feature_floor(state_root.join(broca_records::FEATURE_FLOOR_FILENAME)),
         );
@@ -1012,7 +1021,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         )),
     ));
     let grants_store = Arc::new(
-        broca_store::grants::GrantsStore::open(state_root.join("grants.db"))
+        databases
+            .open(&state_root.join("grants.db"), |path| {
+                broca_store::grants::GrantsStore::open(path)
+            })
             .map_err(|error| ServeIoError(format!("open grants store: {error}")))?
             .with_feature_floor(state_root.join(broca_records::FEATURE_FLOOR_FILENAME)),
     );
