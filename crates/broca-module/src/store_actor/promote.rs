@@ -1,9 +1,10 @@
 //! Moving a queued send into the running turn (`session.promote`).
 //!
 //! One record moves the send into the active run, which takes it at its next step boundary as a
-//! steer. If the run ends before one, the next drain of the queue starts the send's own turn. The run builds each boundary's batch
-//! from this session's queue while the actor writes nothing, so a boundary either comes before the
-//! decision here, which then finds the send delivered, or after it, and takes the send.
+//! steer. If the run ends before one, the next drain of the queue starts the send's own turn. The run
+//! builds each boundary's batch from this session's queue while the actor writes nothing, so a
+//! boundary either comes before the decision here, which then finds the send delivered, or after it,
+//! and takes the send.
 
 use broca_protocol::{BindPrincipal, Delivery, MessageMarks, PauseReason};
 use broca_session_store::idindex::{promote_request_key, IdKind};
@@ -108,7 +109,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if let Some(active) = self.run.as_mut() {
             active.link.note_own(seq, &records);
         }
-        // One that this run was to take already has asked before.
+        // The calls are asked once: not again for a send that this run was to take already.
         let run_id = self.unfinished_run().map(|run| run.run_id.as_str());
         if let Some(pending) =
             promoted.filter(|pending| !run_id.is_some_and(|run_id| pending.joins_run(run_id)))
