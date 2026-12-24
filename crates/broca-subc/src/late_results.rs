@@ -944,9 +944,9 @@ mod tests {
             ));
             prompt.push(Message::new(
                 Role::Tool,
-                vec![ContentBlock::ToolResult(
+                vec![ContentBlock::ToolResult(stored(
                     late_entry_tool_result(&id, &entry).unwrap(),
-                )],
+                ))],
             ));
         }
         let guided = |mut prompt: Vec<Message>| {
@@ -1034,7 +1034,7 @@ mod tests {
             settled(kinds::NOT_STARTED).with_reason("a_reason_from_later"),
             settled(kinds::NOT_STARTED),
         ] {
-            assert!(late_entry_tool_result(&id, &entry).unwrap().refused);
+            assert!(stored(late_entry_tool_result(&id, &entry).unwrap()).refused);
         }
         for entry in [
             settled(kinds::EXPIRED),
@@ -1047,7 +1047,7 @@ mod tests {
                 "errorCode": "permission_denied"
             })),
         ] {
-            assert!(!late_entry_tool_result(&id, &entry).unwrap().refused);
+            assert!(!stored(late_entry_tool_result(&id, &entry).unwrap()).refused);
         }
         // A late body that is itself held again never reaches the model as interim content.
         let rehold = render(&settled(kinds::RESULT).with_result(json!({
