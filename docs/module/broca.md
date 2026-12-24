@@ -178,6 +178,14 @@ New sessions are encrypted by default. Each encrypted session has its own key, p
 storage key kept in the vault. You can turn encryption off for new sessions with
 [`/session_storage/encryption`](#/session_storage/encryption).
 
+A tool can answer with more text than a model takes in. The Model Runner then cuts the answer and
+writes the whole text into a file, so that the model can read on, if a tool of the chat can open
+such files. The files are in `cortexkit/tool-outputs/broca` in the same base folder as the data
+folder, also when `BROCA_STATE_ROOT` moves the data folder. **They are not encrypted**, because
+another program has to read them; only your account can open them. Each one is deleted after seven
+days, or earlier when its chat is deleted or all of them together take more than 200 MB. A chat
+that moves to another computer doesn't take them along, and a chat that keeps nothing has none.
+
 Session usage records store token counts and billing details, not prices. One-off model calls
 also record their computed spend.
 

@@ -195,7 +195,7 @@ pub(crate) fn stored(result: broca_core::UncutResult) -> broca_protocol::content
         tool: "tool",
         call_key: "key",
     };
-    futures::executor::block_on(result.settle(None, call)).result
+    futures::executor::block_on(result.settle(None, None, call)).result
 }
 
 fn completed(result: DispatchResult) -> ToolResult {

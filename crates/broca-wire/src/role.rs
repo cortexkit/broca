@@ -407,6 +407,13 @@ pub const RETENTION_MAX_DAYS: u32 = 3650;
 /// would otherwise leave its session forever.
 pub const MAX_UNRELEASED_HOLD_MS: u64 = 86_400_000;
 
+/// Whether `role.describe` names the group `hook_structured`. Model Runner serves it: a `post_tool`
+/// hook that reads a tool's structured data gets the data and may replace it, and a plan with such a
+/// hook is taken. Naming the group waits for the runner contract's test kit, which refuses a declared
+/// group whose cases a runner doesn't run, and whose cases expect the runner to store the data. Model
+/// Runner stores none of it.
+const HOOK_STRUCTURED_DECLARED: bool = false;
+
 /// Discovery follows all installed writers through one capability calculation. Decoding
 /// compaction, retention or hook records alone does not promise to execute those writers.
 pub fn broca_role_describe_with_writers(
@@ -452,6 +459,8 @@ pub fn broca_role_describe_with_writers(
         cortexkit_role_llm_runner::capabilities::MESSAGE_MARKS,
         cortexkit_role_llm_runner::capabilities::CALL_IDENTITY,
         cortexkit_role_llm_runner::capabilities::OUTPUT_REFS,
+        // The whole text of a cut result goes into a file, when a tool of the plan can open it.
+        cortexkit_role_llm_runner::capabilities::SAVED_OUTPUT,
         "run_ops",
         cortexkit_role_llm_runner::capabilities::RUN_STATUS,
         cortexkit_role_llm_runner::capabilities::STEP_LIVENESS,
@@ -622,6 +631,9 @@ pub fn broca_role_describe_with_writers(
     }
     if hook_writer {
         capabilities.push(cortexkit_role_llm_runner::capabilities::ORDERED_HOOK_PHASES.into());
+        if HOOK_STRUCTURED_DECLARED {
+            capabilities.push(cortexkit_role_llm_runner::capabilities::HOOK_STRUCTURED.into());
+        }
     }
     if retention_writer {
         capabilities.push(cortexkit_role_llm_runner::capabilities::RETENTION.into());
@@ -1977,7 +1989,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "3a8ffba8333f2a28fc1e9d3819c884d444b39bb140693746f63c46ecbe651c6c";
+        "9a09cd517464e7452884bca72b0735b9b17a4779381c8df283752096148b99b2";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

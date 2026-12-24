@@ -85,7 +85,7 @@ use close_out::{
     open_batch_close_out, run_end, stale_sign_in_end, synced_closed, turn_positions,
 };
 mod call_plan;
-use call_plan::{hook_plan, plan_calls, CallPlan};
+use call_plan::{hook_plan, hook_runtime, plan_calls, CallPlan};
 mod dispatch;
 mod dispatch_records;
 mod fallback_send;
@@ -97,7 +97,7 @@ mod mid_run;
 mod offline_pause;
 mod post_hooks;
 pub use mid_run::{defers_reply_method_start, tests_mid_run_refresh};
-use post_hooks::{post_assistant, post_tool};
+use post_hooks::{output_saver, post_assistant, post_tool};
 mod model_step;
 pub(crate) use dispatch::Known;
 use dispatch::{dispatch_all, entry_guard, known_calls, tool_open_guard, DispatchPlan, Dispatched};
@@ -1186,7 +1186,7 @@ async fn close_interrupted<W: Writer, P, T>(
 /// first ([`take_deposited`]). Each call still held then gets its close result, durable with
 /// the batch's and the run's end; its slot is released and its provider asked to withdraw it.
 /// Closing a held obligation needs neither a renderer nor model admission.
-async fn close_held_cancelled<W: Writer, P, T>(
+async fn close_held_cancelled<W: Writer, P, T: ToolPlane>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,
     admission: &Admission,
@@ -1956,16 +1956,7 @@ where
         .defer_media_tags(frozen_render_tags(admission));
     let mut structured = structured_of(admission);
     let hook_plan = hook_plan(admission, seams)?;
-    let hooks = hook_plan
-        .as_ref()
-        .map(|plan| broca_core::hooks::HookRuntime {
-            plan,
-            plane: seams.hook_plane.as_ref().expect("checked with the plan"),
-            bind: &seams.bind,
-            scope: admission.send.scope.as_ref(),
-            cancel: Some(&seams.cancel),
-            stop: Some(&seams.stop),
-        });
+    let hooks = hook_runtime(hook_plan.as_ref(), admission, seams);
     let stop_when = admission.stop_when.clone();
     // A crash after every call of a batch had its result but before the batch closed: it
     // closes now.
@@ -4603,6 +4594,7 @@ where
         run_id,
         sequential,
         hooks,
+        saver: output_saver(writer, seams, manifest).await,
         step_id,
         changes,
     };

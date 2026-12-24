@@ -50,18 +50,16 @@ pub(super) fn map(
         }
     };
     let whole = mapped(selected.whole);
-    let over = selected.cut.map(|(stored, cut)| {
-        let mut kept = stored.clone();
-        kept.as_array_mut().and_then(Vec::pop);
-        let (kept, mut stored) = (mapped(kept), mapped(stored));
+    let cut = selected.cut.map(|(stored, cut)| {
+        let mut stored = mapped(stored);
         stored.result.cut = Some(cut);
-        (kept, stored)
+        stored
     });
     let mut versions = Versions {
-        over,
+        cut,
         ..Versions::within_limits(whole)
     };
-    if failed && versions.over.is_some() {
+    if failed && versions.cut.is_some() {
         let code = raw.get("errorCode").and_then(Value::as_str);
         for version in versions.each() {
             version.result.provider_error_code = code.map(str::to_owned);

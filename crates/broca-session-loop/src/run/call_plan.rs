@@ -293,6 +293,22 @@ pub(super) fn hook_plan<P, T>(
     Ok(Some(plan))
 }
 
+/// Calls the hooks of `plan`, which [`hook_plan`] gave for this run.
+pub(super) fn hook_runtime<'a, P, T>(
+    plan: Option<&'a broca_core::hooks::HookPlan>,
+    admission: &'a Admission,
+    seams: &'a Seams<'_, P, T>,
+) -> Option<broca_core::hooks::HookRuntime<'a>> {
+    plan.map(|plan| broca_core::hooks::HookRuntime {
+        plan,
+        plane: seams.hook_plane.as_ref().expect("checked with the plan"),
+        bind: &seams.bind,
+        scope: admission.send.scope.as_ref(),
+        cancel: Some(&seams.cancel),
+        stop: Some(&seams.stop),
+    })
+}
+
 /// The checks that come before the approval policy. `None` means the call reaches the policy. A
 /// call a resume already knows is sent as it was, without asking the policy again.
 pub(super) fn gate_call(

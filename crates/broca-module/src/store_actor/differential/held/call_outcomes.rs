@@ -143,6 +143,24 @@ impl Script {
         }
     }
 
+    /// `answer` with the data that the script's provider sends beside every text.
+    pub(super) fn with_data(&self, answer: DispatchResult) -> DispatchResult {
+        let data = self.post_tool.data();
+        match answer {
+            DispatchResult::Completed(result) => DispatchResult::Completed(result.with_data(data)),
+            DispatchResult::Yielded { result, carrier } => DispatchResult::Yielded {
+                result: result.with_data(data),
+                carrier,
+            },
+            other => other,
+        }
+    }
+
+    /// Where the whole text of cut results goes, for a test that saves it.
+    pub(super) fn output_folder(&self) -> Option<broca_core::saved_output::OutputFolder> {
+        self.post_tool.output_folder()
+    }
+
     pub(super) fn note_dispatch(&self, call: &ToolCall, key: Option<&str>) {
         self.dispatched
             .lock()
@@ -281,8 +299,11 @@ impl broca_core::HookPlane for Script {
         call: broca_core::hooks::HookCall,
     ) -> Result<broca_core::hooks::HookAnswer, broca_core::HookUnavailable> {
         use broca_core::hooks::{HookAnswer, Subject};
-        if let Subject::PostTool { blocks, .. } = call.subject {
-            return Ok(self.post_tool.answer(blocks).await);
+        if let Subject::PostTool {
+            blocks, structured, ..
+        } = call.subject
+        {
+            return Ok(self.post_tool.answer(blocks, structured).await);
         }
         let Subject::PreTool { tool, .. } = &call.subject else {
             return Ok(HookAnswer::Pass);

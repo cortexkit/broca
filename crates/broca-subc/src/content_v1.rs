@@ -129,8 +129,8 @@ pub fn map_content_v1_result(
 pub(crate) struct Versions {
     /// All of the answer, which within the limits is all there is.
     pub whole: Mapped,
-    /// For an answer over the limits: what fits, without the cut's note and with it.
-    pub over: Option<(Mapped, Mapped)>,
+    /// For an answer over the limits: what fits, with the cut's note and counts.
+    pub cut: Option<Mapped>,
     /// The runner wrote the result, because the provider's answer can't be used.
     pub by_runner: bool,
 }
@@ -139,7 +139,7 @@ impl Versions {
     pub fn within_limits(whole: impl Into<Mapped>) -> Self {
         Self {
             whole: whole.into(),
-            over: None,
+            cut: None,
             by_runner: false,
         }
     }
@@ -153,23 +153,18 @@ impl Versions {
 
     /// What the chat keeps when no hook changes the answer.
     pub fn stored(&self) -> &ToolResult {
-        &self
-            .over
-            .as_ref()
-            .map_or(&self.whole, |(_, stored)| stored)
-            .result
+        &self.cut.as_ref().unwrap_or(&self.whole).result
     }
 
     pub fn each(&mut self) -> impl Iterator<Item = &mut Mapped> {
-        let over = self.over.iter_mut();
-        std::iter::once(&mut self.whole).chain(over.flat_map(|(kept, stored)| [kept, stored]))
+        std::iter::once(&mut self.whole).chain(&mut self.cut)
     }
 }
 
 impl From<Versions> for UncutResult {
     fn from(versions: Versions) -> Self {
-        match versions.over {
-            Some((kept, stored)) => UncutResult::over_limits(versions.whole, kept, stored.result),
+        match versions.cut {
+            Some(stored) => UncutResult::over_limits(versions.whole, stored.result),
             None if versions.by_runner => UncutResult::by_runner(versions.whole.result),
             None => UncutResult::within_limits(versions.whole),
         }
@@ -203,13 +198,11 @@ pub(crate) fn map_content_v1_intake(
         let whole = crate::subc_plane::map_legacy_call_tool_result(id, &raw);
         return Ok((Versions::within_limits(whole), vec![raw]));
     };
-    let mut kept = stored.clone();
-    kept.content.pop();
     // Unknown parts count as canonical JSON and stay whole when they fit. Make them text only
     // after measuring and cutting, so media capture won't mistake their data for a known
     // attachment type. The whole answer gets them as text too: a hook has to see everything that
     // may stay after the cut.
-    for part in [&mut whole, &mut kept, &mut stored]
+    for part in [&mut whole, &mut stored]
         .into_iter()
         .flat_map(|reply| &mut reply.content)
     {
@@ -219,18 +212,17 @@ pub(crate) fn map_content_v1_intake(
             );
         }
     }
-    let raws = vec![raw_of(&whole), raw_of(&kept), raw_of(&stored)];
+    let raws = vec![raw_of(&whole), raw_of(&stored)];
     let mapped = |parts: &[ContentPart], cut: Option<ResultCut>| ToolResult {
         provider_error_code: reply.error_code.clone(),
         ..joined_result(id, parts, reply.is_error == Some(true), cut)
     };
+    // Joined as one text, the note is put after the parts that stay by `joined_result`.
+    let kept = &stored.content[..stored.content.len() - 1];
     Ok((
         Versions {
             whole: mapped(&whole.content, None).into(),
-            over: Some((
-                mapped(&kept.content, None).into(),
-                mapped(&kept.content, Some(cut)).into(),
-            )),
+            cut: Some(mapped(kept, Some(cut)).into()),
             by_runner: false,
         },
         raws,
@@ -322,7 +314,6 @@ pub(crate) fn refusal_over_limits(
     };
     Some(UncutResult::over_limits(
         refusal(message, None),
-        refusal(&message[..message.len() - cut.bytes_omitted], None),
         refusal(&stored, Some(cut)),
     ))
 }
@@ -335,7 +326,7 @@ pub(crate) fn stored(result: UncutResult) -> ToolResult {
         tool: "tool",
         call_key: "key",
     };
-    futures::executor::block_on(result.settle(None, call)).result
+    futures::executor::block_on(result.settle(None, None, call)).result
 }
 
 #[cfg(test)]

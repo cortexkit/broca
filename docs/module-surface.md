@@ -2786,6 +2786,12 @@ media-capture handle. The frozen model's media profile decides which captures re
 request; unsupported kinds remain text markers. Role discovery and management routes do not
 negotiate tool results.
 
+The group `saved_output`: when a result is over the model's limits and the chat's plan offers a
+tool that opens such files (`output.read/v1`), the whole text goes into a file, and the note at the
+end of the stored result names it. A result's `structuredContent` goes only to the `post_tool`
+hooks that read it. Broca neither stores nor serves it. Both are described in
+[Step-transform routes](step-transform-routes.md#tool-results).
+
 ### Model-based media input
 
 Media input follows the frozen model's catalog input modalities for every session class,

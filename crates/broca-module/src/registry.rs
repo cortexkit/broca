@@ -3678,6 +3678,9 @@ impl LineageRegistry {
         } else {
             now_ms
         };
+        if full {
+            service.clean_outputs(now_ms).await;
+        }
         let mut deleted = 0;
         if let Some(runtime) = self.store_runtime() {
             let found = if full {

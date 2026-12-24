@@ -4746,6 +4746,14 @@ impl RunExecutor for LiveLoopExecutor {
             .map(|hooks| hooks.clone() as Arc<dyn broca_core::HookPlane>)
     }
 
+    async fn output_saver(
+        &self,
+        bind: &BindIdentity,
+        manifest: &broca_core::ToolManifest,
+    ) -> Option<broca_core::saved_output::OutputSaver> {
+        broca_core::ToolPlane::output_saver(&*self.plane, bind, manifest).await
+    }
+
     fn compaction_plane(&self) -> Option<Arc<dyn broca_core::compaction::CompactionPlane>> {
         self.compaction_plane
             .as_ref()

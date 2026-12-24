@@ -65,8 +65,8 @@ What a hook gets, and what broca does with its answer:
 - `blocks` is at most 1,048,576 bytes as compact JSON (`HOOK_BLOCKS_MAX_BYTES`), before each hook
   of a chain. When it's more, broca first cuts the result's own text to that. What is left out here
   isn't kept, also when the hook changes nothing, and the counts of the final cut and its note
-  include it. When what hooks added is over the bound by itself, the next
-  hook isn't asked and counts as unavailable.
+  include it. The call's `cut` says how many lines and bytes are missing at the end. When what
+  hooks added is over the bound by itself, the next hook isn't asked and counts as unavailable.
 - Text from `prepend` and `append` doesn't count toward the model's limits and is never cut away. It
   stands before or after what is left of its own part. Text from `replace` counts and can be cut.
   The cut's note is the last part.
@@ -77,6 +77,56 @@ What a hook gets, and what broca does with its answer:
 
 The tool's own provider may keep the full output, for example in a file it names. A hook doesn't
 change that copy.
+
+### Structured data
+
+Many tools send data for programs (`structuredContent`) beside the text for the model. Broca gives
+it to hooks and to nothing else: no record, page, event, log or model request ever holds any of it,
+with or without hooks. A hook gets it because a module that looks for something, such as a key,
+would otherwise judge half of the answer.
+
+- A subscription with `reads_structured` gets the data as `structured`, as the hooks before it left
+  it. Every other subscription gets neither the data nor a word about it.
+- Text and data share the bound of 1,048,576 bytes. The text comes first. Data that doesn't fit
+  beside it is left out whole, the call says `structured_omitted: true`, and no later hook gets it.
+- `replace_structured` with a `value` changes the data for the next hook, and without one takes it
+  away. It needs the operation and `reads_structured` in the plan and the same `user_grants` entry
+  as `replace`. A value that isn't an object, or an answer to a call without data, makes the whole
+  answer invalid, and the hook counts as unavailable.
+- When a hook that doesn't read the data replaces text, the data goes: what was wrong with the text
+  may stand in the data as well. A hook that is unavailable under `pass` leaves the data as it is.
+- It is the same for the late result of a held call, for one that is saved while the chat is frozen,
+  and for what a handed-back call says first and last.
+
+Calls that a code program makes don't pass here: the program's own module runs them and asks the
+hooks.
+
+`role.describe` doesn't list the group `hook_structured` yet, although plans with such hooks are
+taken. The test kit of the runner contract expects a runner that lists it to store the data.
+
+### The saved output
+
+When the final cut leaves out text of a result, broca writes the whole text into a file and names
+the file in the cut's note (llm-runner 11.3.1, group `saved_output`). A tool of the chat can then
+read on, instead of making the call again.
+
+- **When.** Only if the chat's plan offers a tool with the tag `output.read/v1` whose provider runs
+  on this computer, and never for a chat with `retention_policy.keep: "none"`. When a hook didn't
+  see the whole text, because of the bound above, there is no file either.
+- **What.** The text as the last hook left it, never what a hook took out and never structured data.
+- **Where.** `<data home>/cortexkit/tool-outputs/broca/<session folder>/<file>`. The names are
+  digests of the harness and session of the reading tool's route, and of the call's key. For AFT the
+  route can carry the chat's own harness; for most other tools it carries `runner`.
+- **Before the result.** The file is written first, and the result is stored after it. If broca
+  stops in between, the file is replaced when the call's answer comes again, or it goes with the
+  chat, and after seven days at the latest. A file that can't be written, as on a full disk, is one
+  line in the log, and the result goes on with the note that names no file.
+- **How long.** Seven days, or less when all files together are over 200,000,000 bytes: then the
+  oldest go first. Broca looks after each file it writes, at its start and about once an hour. A
+  chat's files go when the chat is deleted or expires. A chat that moves to another computer leaves
+  them behind, and they go after the seven days.
+- **Readable.** Chats are encrypted by default and these files aren't, because another program has
+  to read them. Only the person's own account can open them.
 
 When broca restarts between a tool's answer and the hook's, nothing of the answer is on disk. The
 provider of a held or handed-back call still has its entry in `late_results`, so the entry is pulled

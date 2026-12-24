@@ -395,6 +395,8 @@ mod session_class;
 mod signed_floor;
 #[path = "llm_runner_conformance/step_events.rs"]
 mod step_events;
+#[path = "llm_runner_conformance/step_hooks.rs"]
+mod step_hooks;
 #[path = "llm_runner_conformance/tool_outcomes.rs"]
 mod tool_outcomes;
 #[path = "llm_runner_conformance/tool_result_cut.rs"]
@@ -560,6 +562,8 @@ struct Shared {
     structured_output_support: Mutex<HashMap<String, Option<bool>>>,
     /// The scripted provider's held calls and its `late_results` feed (see `held_late_results`).
     held_feed: Mutex<held_late_results::FeedState>,
+    /// The scripted hook providers and the sessions whose plans have them.
+    step_hooks: Mutex<step_hooks::State>,
 }
 
 /// One held call's two edges: the tool provider has received it, and the suite has released it.
@@ -2468,6 +2472,7 @@ impl BrocaSubject {
             sleep(Duration::from_millis(25)).await;
         }
         let tools = self.start_tool_provider(&connection_file).await?;
+        step_hooks::serve_installed(&self.shared, &connection_file).await?;
         let route_target = if broca_protocol::TOOL_ROUTES_SERVED
             || cfg!(all(debug_assertions, feature = "test-clock"))
         {
@@ -3351,7 +3356,9 @@ impl BrocaSubject {
             );
             return fields;
         }
-        if (session.contains("tool_result_too_large") || tool_result_cut::cut_session(session))
+        if (session.contains("tool_result_too_large")
+            || tool_result_cut::cut_session(session)
+            || step_hooks::needs_plan(&self.shared, session))
             && !self.shared.plan_sessions.lock().unwrap().contains(session)
         {
             return self
@@ -3966,6 +3973,12 @@ impl LlmRunnerSubject for BrocaSubject {
         let mut capabilities: BTreeSet<_> = [
             Capability::TranscriptReads,
             Capability::ToolResultCut,
+            // role.describe declares saved_output.
+            Capability::SavedOutput,
+            // Off: Capability::ToolResultHooksFirst and Capability::HookStructured. Their cases
+            // expect the runner to keep the data that a tool sends beside its text, and Model
+            // Runner keeps none, because nothing of it reads such data. They can go on once the
+            // kit lets an adapter say so; the hooks they need are installed already.
             Capability::Serves,
             Capability::HostHistory,
             Capability::HistoryDisplay,
@@ -4388,6 +4401,7 @@ impl LlmRunnerSubject for BrocaSubject {
                 fields.insert("session_class".into(), json!("head"));
             }
             plan.as_object_mut().unwrap().extend(members.clone());
+            step_hooks::extend_plan(&self.shared, session, &mut plan);
             fields.insert("plan".into(), plan);
         }
         place_cache_once(&mut fields, first, true);
@@ -5015,6 +5029,54 @@ impl LlmRunnerSubject for BrocaSubject {
     fn model_reports_tool_result_status(&self) -> bool {
         // The scripted Chat endpoint receives text and a call ID, not an error flag.
         false
+    }
+
+    async fn install_post_tool_hooks(
+        &self,
+        session: &str,
+        hooks: &[cortexkit_role_llm_runner_conformance::ScriptedPostToolHook],
+    ) -> Result<bool, HarnessError> {
+        step_hooks::install_post_tool(&self.shared, session, hooks).await
+    }
+
+    async fn install_step_hooks(
+        &self,
+        session: &str,
+        providers: &[cortexkit_role_llm_runner_conformance::ScriptedHookProvider],
+    ) -> Result<bool, HarnessError> {
+        step_hooks::install_any(&self.shared, session, providers).await
+    }
+
+    async fn offer_output_read(&self, session: &str) -> Result<bool, HarnessError> {
+        step_hooks::offer_output_read(&self.shared, session);
+        Ok(true)
+    }
+
+    async fn saved_output_place(
+        &self,
+        handle: &Live,
+        session: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::SavedOutputPlace>, HarnessError> {
+        Ok(Some(step_hooks::saved_output_place(handle, session)))
+    }
+
+    async fn stored_tool_result(
+        &self,
+        handle: &Live,
+        session: &str,
+        tool_call_id: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::StoredToolResult>, HarnessError> {
+        let records = self.records(handle, session).await;
+        Ok(step_hooks::stored_result(&records, tool_call_id))
+    }
+
+    async fn post_tool_durable_state(
+        &self,
+        handle: &Live,
+        session: &str,
+    ) -> Result<Option<Vec<u8>>, HarnessError> {
+        let records = self.records(handle, session).await;
+        Ok(Some(format!("{records:?}").into_bytes()))
     }
 
     fn stored_tool_result_is_error(&self, message: &Value, id: &str) -> Option<bool> {
@@ -5952,6 +6014,7 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         .chain(include_str!("golden/llm_runner_01033.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01040.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01053.applicability.txt").lines())
+        .chain(include_str!("golden/llm_runner_saved_output.applicability.txt").lines())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
             let (name, reason) = row.split_once(": ").unwrap_or((row, ""));

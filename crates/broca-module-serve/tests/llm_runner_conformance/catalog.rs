@@ -23,6 +23,9 @@ pub(super) fn catalog(request: &Value) -> Value {
     if routed.is_some() && !tool_free {
         tools[0]["remote"] = json!(true);
     }
+    if let Some(reader) = step_hooks::output_reader(composition) {
+        tools.as_array_mut().unwrap().push(reader);
+    }
     let mut answer = json!({"generation":"1","catalog_digest":"conformance", "composition_digest":digest,"tools":tools});
     // Most planned cases put their script marker in the catalog text. Plan-note cases instead
     // identify their script by model so they can replace the text without relying on that marker.
