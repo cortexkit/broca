@@ -13,7 +13,13 @@ const UNKNOWN_ISSUER: &str = "the security certificate it was shown comes from a
 
 /// Serves TLS with [`CERTIFICATE`] on its own thread for as long as the tests run, and answers
 /// whatever gets through the handshake with an empty 200. Returns its address.
-fn untrusted_server() -> String {
+pub(in crate::transport) fn untrusted_server() -> String {
+    untrusted_server_dropping(None)
+}
+
+/// [`untrusted_server`] that closes its `dropped`th connection, counted from zero, before the
+/// handshake: a connection that fails without any certificate.
+fn untrusted_server_dropping(dropped: Option<usize>) -> String {
     crate::tls::install_crypto_provider();
     let der = |text| {
         base64::engine::general_purpose::STANDARD
@@ -31,8 +37,11 @@ fn untrusted_server() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
-        for stream in listener.incoming() {
+        for (nth, stream) in listener.incoming().enumerate() {
             let Ok(mut stream) = stream else { return };
+            if dropped == Some(nth) {
+                continue;
+            }
             let mut tls = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
             let mut tls = rustls::Stream::new(&mut tls, &mut stream);
             // A client that refuses the certificate ends the handshake, so nothing is answered.
@@ -121,6 +130,52 @@ async fn the_two_minutes_count_from_the_first_refused_certificate() {
     assert_eq!(
         waits[6..].iter().sum::<Duration>(),
         Duration::from_secs(120)
+    );
+}
+
+/// The login page's connection fails once without showing a certificate, then its certificate is
+/// refused again: the two minutes start afresh after the other failure.
+#[tokio::test]
+async fn another_failure_starts_the_two_minutes_afresh() {
+    let url = untrusted_server_dropping(Some(3));
+    let mut provider = provider_at(&url, WireFamilyId::OpenAiChat);
+    let waits = use_virtual_retry_waits(&mut provider);
+    provider.retry_clock.virtual_wait_overhead = Some(Duration::ZERO);
+    let (error, _) = step(&provider).await;
+    assert_eq!(error.provider_code.as_deref(), Some("tls_untrusted"));
+    let waits = waits.lock().unwrap();
+    // Three refused certificates, the closed connection, then only refused certificates.
+    assert_eq!(
+        waits[4..].iter().sum::<Duration>(),
+        Duration::from_secs(120),
+        "{waits:?}"
+    );
+}
+
+/// The HTTP/1.1 client that takes over for one attempt and the shared client know the same
+/// hosts, whichever of them learned about one.
+#[test]
+fn the_http1_client_shares_what_is_known_of_a_host() {
+    let shared = build_provider_http_client();
+    let escape = shared.http1_escape();
+    let url = "https://api.example.com/v1";
+    escape.certificates.answered(url);
+    assert_eq!(shared.certificates.window(url), None);
+    shared.certificates.gave_up(url);
+    assert_eq!(escape.certificates.window(url), Some(Duration::ZERO));
+}
+
+/// A provider's socket and its HTTPS requests are the same host, with the port written out or
+/// not. Another port is another host.
+#[test]
+fn a_socket_and_https_are_the_same_host() {
+    let known = super::super::certificate::HostCertificates::default();
+    known.answered("wss://chatgpt.com/backend-api/codex/responses");
+    assert_eq!(known.window("https://chatgpt.com/other"), None);
+    assert_eq!(known.window("https://chatgpt.com:443/other"), None);
+    assert_eq!(
+        known.window("https://chatgpt.com:8443/other"),
+        Some(Duration::from_secs(120))
     );
 }
 

@@ -5505,7 +5505,7 @@ async fn codex_cancel_during_a_long_server_wait_stops_before_resend() {
 }
 
 #[path = "tests/certificate.rs"]
-mod certificate;
+pub(super) mod certificate;
 #[path = "tests/network_retry.rs"]
 mod network_retry;
 

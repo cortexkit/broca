@@ -1459,6 +1459,28 @@ fn the_timer_deletes_once_a_minute_and_ends_calls_on_time() {
     assert_eq!(taken(), [old.batch_id]);
 }
 
+/// The clock was a year ahead when the timer last deleted, and is then set right: the next pass
+/// deletes again, rather than only when the clock reaches that year.
+#[test]
+fn a_clock_set_back_does_not_put_the_next_deletion_off() {
+    const YEAR_MS: i64 = 365 * 24 * 60 * 60 * 1000;
+    let store = Arc::new(GrantsStore::open_in_memory().unwrap());
+    let ended = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = ended.clone();
+    let listener: Arc<broca_store::grants::HeldCallTerminal> =
+        Arc::new(move |batch_id: &str, _| seen.lock().unwrap().push(batch_id.to_owned()));
+    store.on_held_call_terminal(&listener);
+    let held = HeldCalls::new(store.clone(), "start".into());
+    let now = 1000 + broca_store::grants::RETENTION_MS;
+    let mut swept = None;
+    held.pass(now + YEAR_MS, &mut swept).unwrap();
+
+    let old = insert(&store, "p1", "old", 1000);
+    held.pass(now, &mut swept).unwrap();
+    // It is past its retention, so what is reported of it is its deletion.
+    assert_eq!(*ended.lock().unwrap(), [old.batch_id]);
+}
+
 /// A call whose card filing never resolved still has its ten-minute deadline: the timer ends
 /// it `not_started` / `pending` and delivers that as a late result.
 #[test]
