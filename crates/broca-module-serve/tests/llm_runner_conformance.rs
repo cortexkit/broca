@@ -2187,8 +2187,8 @@ struct BrocaSubject {
     /// switch also adds `tool_routes` to `role.describe`, so a check of the released describe
     /// bytes turns it off.
     test_tool_routes: bool,
-    /// The cases of a queued send moved into the running turn: see [`send_promote`].
-    send_promote: bool,
+    /// Runs only the cases of a queued send moved into the running turn: see [`send_promote`].
+    only_send_promote: bool,
     reserved_reader: bool,
     quick_session_direct: bool,
     #[cfg(feature = "test-clock")]
@@ -2218,7 +2218,7 @@ impl BrocaSubject {
             backup_classes: None,
             process_kills_disabled: false,
             test_tool_routes: true,
-            send_promote: false,
+            only_send_promote: false,
             reserved_reader: false,
             quick_session_direct: false,
             #[cfg(feature = "test-clock")]
@@ -2407,10 +2407,8 @@ impl BrocaSubject {
             config["modules"]["broca"]["env"]["BROCA_TEST_TOOL_ROUTES"] = json!("1");
         }
         #[cfg(all(debug_assertions, feature = "test-clock"))]
-        if self.send_promote {
-            let env = &mut config["modules"]["broca"]["env"];
-            env["BROCA_TEST_SEND_PROMOTE"] = json!("1");
-            env["BROCA_TEST_HELD_QUEUES"] = json!(self.held_queues());
+        {
+            config["modules"]["broca"]["env"]["BROCA_TEST_HELD_QUEUES"] = json!(self.held_queues());
         }
         #[cfg(unix)]
         if let Some(upgrade) = upgrade {
@@ -4081,11 +4079,13 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::MediaRefs,
             Capability::ToolMediaRefs,
         ]);
-        if self.send_promote {
+        if self.only_send_promote {
             // Only what these cases need, so that the suite skips the others.
             return send_promote::CAPABILITIES.iter().copied().collect();
         }
-        if broca_protocol::SEND_PROMOTE_SERVED {
+        // Two of the cases need an idle session whose queue is held, which only a debug build with
+        // the test clock can do.
+        if cfg!(all(debug_assertions, feature = "test-clock")) {
             capabilities.insert(Capability::SendPromote);
         }
         capabilities
@@ -5952,6 +5952,7 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         .chain(include_str!("golden/llm_runner_01033.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01040.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01053.applicability.txt").lines())
+        .chain(send_promote::pins())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
             let (name, reason) = row.split_once(": ").unwrap_or((row, ""));
@@ -6156,7 +6157,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 175);
+    assert_eq!(cases.len(), 175 + send_promote::pins().count());
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
         for outcome in [
@@ -7795,7 +7796,7 @@ mod held_call_tests {
             backup_classes: None,
             process_kills_disabled: true,
             test_tool_routes: false,
-            send_promote: false,
+            only_send_promote: false,
             reserved_reader: false,
             quick_session_direct: false,
             #[cfg(feature = "test-clock")]

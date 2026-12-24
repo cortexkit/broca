@@ -148,9 +148,8 @@ was active. A request that comes again is answered from it. Only the outcome `pr
 session: the send keeps its place in the queue and is delivered at that run's next step. If the run
 ends first, the send waits like any other and starts a turn of its own. An older build would hold
 the send back until the turn ends, and would decide a repeated request again. The store raises the
-name in the state root and the session head before the first such record. A build that only reads it
-has to be out for one release before any build writes it; until then the operation is answered
-`unsupported`.
+name in the state root and the session head before the first such record. Builds from 0.4.284 on read
+it, and builds from 0.4.285 on write it.
 
 A session with a queued message that waits, or once waited, for the credential vault to come back
 from a restart takes `record-fields/v21`: the ledger record `SendWaiting` (kind 116) and the fields

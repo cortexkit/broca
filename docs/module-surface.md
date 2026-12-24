@@ -467,7 +467,7 @@ session.retract { session, submission_id }
 session.promote { send_id, request_id }
     → { outcome: "promoted" | "delivered" | "not_queued" }
     | { outcome: "not_promoted", reason: "no_active_run" } (§11)
-    Not served yet: this build answers `unsupported` and declares no `send_promote`.
+    Declared as `send_promote`. Another member, or a malformed one, refuses invalid_params naming it.
 
 run.cancel { run_id, at?: "now" | "step_boundary" } → "ack" | "not_active" (§13)
 run.status { run_id | session }
@@ -1961,9 +1961,8 @@ permission. The latest accepted refresh supplies the sender policy immediately.
   prompt becomes its own episode.
 
 **Sending a waiting message into the running turn.** `session.promote {send_id, request_id}` moves a
-message that waits for the end of the running turn into that turn (llm-runner `send_promote`). This
-build doesn't serve it yet: it answers `unsupported`, and only reads what a later build records.
-When it is served, it works like this:
+message that waits for the end of the running turn into that turn (llm-runner `send_promote`). On the
+command line it is `broca-session promote --send-id <id> --request-id <id>`.
 
 - Whoever may send with `delivery: "steer"` under the session's current plan may ask, for a message
   of their own. The right is checked every time, also when a request is repeated; without it the
@@ -1972,8 +1971,9 @@ When it is served, it works like this:
   the turn's service tier, with the text its `pre_user` hooks left when it was accepted. Waiting tool
   calls are asked to hand back as they are for a steer of the same sender. If the turn ends before
   another step, the message waits like any other queued one: it starts a turn of its own from its old
-  place, with its own settings, and a new request can move it into a later turn. It is never dropped: an expiry it was sent with no longer counts. A newer message with
-  its dedupe key still replaces it, and `session.retract` still withdraws it.
+  place, with its own settings, and a new request can move it into a later turn. It is never dropped:
+  an expiry it was sent with no longer counts. A newer message with its dedupe key still replaces
+  it, and `session.retract` still withdraws it.
 - `delivered`: it had already started a turn or joined one.
 - `not_promoted` with `no_active_run`: no turn is active that a steer could join, so it keeps waiting
   as before. A turn paused for a restart or for a held tool call counts as active, one that waits for
@@ -1985,7 +1985,7 @@ before it is given, and a repeat gets the same answer, also after a restart. The
 for another message is refused `request_id_reuse`. The message's own states and receipts don't
 change. A chat that is frozen for a move to another harness refuses `session_moving`. While the
 module shuts down for a restart the request is accepted, and the turn takes the message when it goes
-on.
+on. Recorded examples are in `crates/broca-module-serve/tests/samples/broca-send-promote-v1/`.
 
 Broca declares `retract_own_send` with `retract`. On a session with a recorded owner,
 `session.retract {submission_id}` also admits the submission's recorded daemon-attested

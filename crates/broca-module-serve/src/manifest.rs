@@ -502,13 +502,11 @@ pub(crate) fn management_operations() -> Vec<ManagementOperation> {
         kind: ManagementOperationKind::Query,
         description: Some("Read bounded media bytes referenced by the bound session.".into()),
     });
-    if broca_protocol::send_promote_served() {
-        operations.push(ManagementOperation {
-            name: cortexkit_role_llm_runner::ops::SESSION_PROMOTE.into(),
-            kind: ManagementOperationKind::Mutate,
-            description: Some("Move the caller's queued send into the running turn.".into()),
-        });
-    }
+    operations.push(ManagementOperation {
+        name: cortexkit_role_llm_runner::ops::SESSION_PROMOTE.into(),
+        kind: ManagementOperationKind::Mutate,
+        description: Some("Move the caller's queued send into the running turn.".into()),
+    });
     operations
 }
 
