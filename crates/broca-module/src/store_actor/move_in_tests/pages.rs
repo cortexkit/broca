@@ -219,7 +219,8 @@ fn same(when: &str, before: &BTreeMap<u64, Said>, after: &BTreeMap<u64, Said>, f
 
 /// Another runner can seal rows that this module wrote, and then hands the chat back. Its rows have
 /// a reader of their own. `open` is what a page says of the rows of `session` while they are open,
-/// and that reader says the same of them.
+/// and that reader says the same of them, on the page and in the display row. The other comparisons
+/// can't tell when an open row never says something, since it is missing before and after a move.
 async fn same_when_closed<B: SessionBackend>(session: &Session<B>, open: &BTreeMap<u64, Said>) {
     let entries = session.entries(1, open.len()).await.unwrap();
     let rows = entries.iter().map(|entry| broca_neutral::ClosedRow {
@@ -253,13 +254,14 @@ async fn same_when_closed<B: SessionBackend>(session: &Session<B>, open: &BTreeM
             )
             .unwrap();
             request.from_ordinal = Some(message.ordinal + 1);
-            let said = Said::from([("read", json!(message))]);
+            let row = crate::history::display_row(&message, true, None);
+            let said = Said::from([("read", json!(message)), ("display", json!(row))]);
             closed.insert(message.ordinal, said);
         }
     }
     let open = open.iter().map(|(ordinal, said)| {
-        let read = said["read"].clone();
-        (*ordinal, Said::from([("read", read)]))
+        let said = ["read", "display"].map(|place| (place, said[place].clone()));
+        (*ordinal, Said::from(said))
     });
     same("closed", &open.collect(), &closed, |open, closed, _| {
         // A call that ended without an answer, and without a word for why, was interrupted. The page
@@ -268,10 +270,14 @@ async fn same_when_closed<B: SessionBackend>(session: &Session<B>, open: &BTreeM
             .into_iter()
             .flat_map(|said| said.values_mut())
         {
-            let times = said.get_mut("tool_times").and_then(Value::as_array_mut);
-            for time in times.into_iter().flatten() {
-                let time = time.as_object_mut().unwrap();
-                time.retain(|_, said| *said != "interrupted");
+            for calls in ["tool_times", "parts"] {
+                let calls = said.get_mut(calls).and_then(Value::as_array_mut);
+                for call in calls.into_iter().flatten() {
+                    let call = call.as_object_mut().unwrap();
+                    if call.get("unanswered") == Some(&json!("interrupted")) {
+                        call.remove("unanswered");
+                    }
+                }
             }
         }
     });

@@ -334,6 +334,37 @@ async fn an_export_starts_at_the_sessions_first_number() {
     }
 }
 
+/// A message whose display facts are withheld says nothing beside itself, also when its row came
+/// along with a chat and has them. The rows around it say theirs.
+#[tokio::test]
+async fn a_withheld_row_that_came_along_says_nothing() {
+    let mut page = from_one(chat());
+    Arc::make_mut(&mut page.rows[1].facts).no_display_facts = Some(true);
+    let session = goes_on(&page).await;
+    let key = broca_protocol::BindIdentity::new("/project", "store", "s1");
+    let mut request = crate::serve::SessionReadRequest::new(key, Some(1), None);
+    request.include_display_facts = true;
+    request.include_rich_ui = true;
+    let parts = MemoryParts::default();
+    let read = crate::store_read::serve_view(&session, &parts, &request).await;
+    let read = json!(read.unwrap().messages);
+    for name in [
+        "run",
+        "completed_at",
+        "part_orders",
+        "host_parts",
+        "model_fallback",
+        "runner_entry",
+        "tool_times",
+    ] {
+        assert_eq!(read[1].get(name), None, "{name}");
+    }
+    assert_eq!(read[0]["run"]["run_id"], "their-run");
+    assert!(read[0]["host_frames"].is_array());
+    // The results of its calls came along too, in a row of their own.
+    assert_eq!(read[2]["run"]["run_id"], "their-run");
+}
+
 /// What a read gave stays, and nothing is added to a row that has no such facts.
 #[test]
 fn a_fact_that_was_served_stays() {
