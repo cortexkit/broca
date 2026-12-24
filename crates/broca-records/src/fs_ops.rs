@@ -201,7 +201,7 @@ impl FsOps for RealFs {
         broca_owner_only::create_dir_all(path)
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        std::fs::rename(from, to)
+        broca_owner_only::rename(from, to)
     }
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         std::fs::remove_file(path)
