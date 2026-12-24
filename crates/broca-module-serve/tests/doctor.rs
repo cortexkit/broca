@@ -94,6 +94,8 @@ fn full_check_leaves_both_homes_byte_for_byte_unchanged_with_live_wal_stores() {
         .unwrap();
     assert!(state.join("run-index.db-wal").exists());
     assert!(state.join("run-index.db-shm").exists());
+    // A running broca holds its lock on the folder.
+    let lock = broca_module_serve::state_root_lock::acquire(&state).unwrap();
     let before = snapshot_pair(fixture.data(), fixture.config()).unwrap();
     let output = runner::check(
         env!("CARGO_BIN_EXE_ck-broca"),
@@ -107,6 +109,22 @@ fn full_check_leaves_both_homes_byte_for_byte_unchanged_with_live_wal_stores() {
         .any(|finding| finding.id().as_str() == "store.in_use"));
     let after = snapshot_pair(fixture.data(), fixture.config()).unwrap();
     assert_eq!(before, after);
+    // Once broca has stopped, the store is checked on a copy, and still nothing here changes.
+    drop(lock);
+    let output = runner::check(
+        env!("CARGO_BIN_EXE_ck-broca"),
+        Mode::Full,
+        &fixture.options(),
+    )
+    .unwrap();
+    assert!(output
+        .findings()
+        .iter()
+        .all(|finding| !finding.id().as_str().starts_with("store.")));
+    assert_eq!(
+        before,
+        snapshot_pair(fixture.data(), fixture.config()).unwrap()
+    );
     drop(connection);
 }
 

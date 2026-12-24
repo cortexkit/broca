@@ -211,6 +211,19 @@ impl RetentionService {
         (self.acquire)(key)
     }
 
+    /// Whether a pass at `now_ms` may delete by the clock (see [`clock`]). A clock that jumped far
+    /// ahead is logged once, when a pass first meets it.
+    pub(crate) fn clock_believed(&self, now_ms: u64) -> bool {
+        let root =
+            broca_records::session_storage::StorageClass::Ephemeral.store_root(&self.state_root);
+        let verdict = clock::judge(&root, now_ms, || store::newest_kept_ms(&root));
+        if verdict == (clock::Verdict::Ahead { new: true }) {
+            tracing::warn!(target: "retention",
+                "the computer's clock is more than 30 days past the last retention pass; nothing is deleted until it is right or has run on for a day");
+        }
+        verdict == clock::Verdict::Believed
+    }
+
     /// How many sessions' records couldn't be read to decide their expiry.
     pub fn unreadable_sessions(&self) -> usize {
         self.unreadable.lock().unwrap().len()
@@ -224,6 +237,8 @@ impl RetentionService {
     }
 }
 
+#[path = "retention_clock.rs"]
+mod clock;
 #[path = "retention_dumps.rs"]
 mod dumps;
 #[path = "retention_policy.rs"]

@@ -282,6 +282,50 @@ pub fn health() -> serde_json::Value {
         .map_or(serde_json::Value::Null, |slot| health_of(&slot))
 }
 
+/// How long the vault may be connected without any key loading before health says so. A key
+/// normally loads within seconds of the vault's registration.
+const NO_KEY_GRACE: Duration = Duration::from_secs(120);
+
+/// What a person reads while no key loads. The sentence has to end with its `ck` command: the
+/// daemon drops one with words after the command.
+pub(crate) const NO_KEY: &str = "Model Runner has no key to store new chats with, so they can't \
+                                 start. To set it up again, run `ck setup`.";
+
+/// Since when the vault has been connected while new chats had no key.
+#[derive(Default)]
+pub(crate) struct KeyMissing(std::sync::Mutex<Option<tokio::time::Instant>>);
+
+impl KeyMissing {
+    /// Whether to report the missing key at `now`. `missing` is false once a key loads, and while
+    /// the vault itself is away, which health reports in its own words.
+    pub(crate) fn observe(&self, missing: bool, now: tokio::time::Instant) -> bool {
+        let mut since = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !missing {
+            *since = None;
+            return false;
+        }
+        now.duration_since(*since.get_or_insert(now)) >= NO_KEY_GRACE
+    }
+}
+
+/// Whether `slot` can't start a new chat for want of a key. Plain chats need none.
+fn needs_key(slot: &StoreSlot) -> bool {
+    slot.new_sessions() != broca_session_store::keys::Cipher::None && !slot.key_loaded()
+}
+
+/// Whether health reports that the published slot has no key, given whether the vault is
+/// connected.
+pub(crate) fn key_missing(vault_connected: bool) -> bool {
+    static MISSING: KeyMissing = KeyMissing(std::sync::Mutex::new(None));
+    let slot = PUBLISHED
+        .get()
+        .and_then(|published| published.read().ok()?.clone());
+    MISSING.observe(
+        vault_connected && slot.is_some_and(|slot| needs_key(&slot)),
+        tokio::time::Instant::now(),
+    )
+}
+
 /// Deployment-key state and process-lifetime storage/run-loop timings and seal statistics.
 pub fn health_of(slot: &StoreSlot) -> serde_json::Value {
     let (key_id, loaded) = slot.write_key_state();
@@ -349,6 +393,31 @@ mod tests {
         ] {
             assert_eq!(decode_key(&malformed), Err(KeyUnavailable::Malformed));
         }
+    }
+
+    /// Two minutes with a connected vault and no key are reported. A key, or a vault that goes
+    /// away, ends the report and starts the two minutes over.
+    #[test]
+    fn a_missing_key_is_reported_after_two_minutes_until_one_loads() {
+        let missing = KeyMissing::default();
+        let start = tokio::time::Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert!(!missing.observe(true, at(0)));
+        assert!(!missing.observe(true, at(119)));
+        assert!(missing.observe(true, at(120)));
+        assert!(!missing.observe(false, at(130)));
+        assert!(!missing.observe(true, at(140)));
+        assert!(!missing.observe(true, at(259)));
+        assert!(missing.observe(true, at(260)));
+
+        use broca_session_store::keys::Cipher;
+        let root = std::path::Path::new("/unused");
+        assert!(needs_key(&StoreSlot::awaiting_key(root, None)));
+        assert!(!needs_key(
+            &StoreSlot::awaiting_key(root, None).creating(Cipher::None)
+        ));
+        // The daemon drops a longer summary, and one with words after its `ck` command.
+        assert!(NO_KEY.chars().count() <= 200 && NO_KEY.ends_with("`ck setup`."));
     }
 
     #[test]

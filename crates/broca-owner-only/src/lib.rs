@@ -88,6 +88,42 @@ impl OpenOptions {
     }
 }
 
+/// How long [`rename`] waits on Windows for another program to let go of a file.
+#[cfg(windows)]
+const RENAME_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Renames `from` over `to`. Windows refuses that while another program has either file open
+/// without sharing deletion, as some virus scanners, search indexers and backup programs do for a
+/// moment after a file was written. So on Windows such a refusal is tried again for up to a
+/// second, on the calling thread; a lasting refusal is returned after that.
+pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        const ACCESS_DENIED: i32 = 5;
+        const SHARING_VIOLATION: i32 = 32;
+        let give_up = std::time::Instant::now() + RENAME_WAIT;
+        let mut pause = std::time::Duration::from_millis(5);
+        loop {
+            match std::fs::rename(&from, &to) {
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(ACCESS_DENIED | SHARING_VIOLATION)
+                    ) && std::time::Instant::now() < give_up =>
+                {
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(std::time::Duration::from_millis(100));
+                }
+                result => return result,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
+    }
+}
+
 pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
     create_directory(path.as_ref(), false)
 }
@@ -316,6 +352,38 @@ mod windows_tests {
             .is_err());
         reset_acl(&path);
         assert_eq!(std::fs::read(&path).unwrap(), b"unchanged");
+    }
+
+    /// Another program, such as a virus scanner, has the target open without sharing deletion.
+    /// The rename waits until it lets go, and gives the refusal back when it never does.
+    #[test]
+    fn windows_rename_waits_for_a_program_that_holds_the_target() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let fixture = BroadParent::new("held-rename");
+        let (from, to) = (fixture.path.join("new"), fixture.path.join("held"));
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&to, b"old").unwrap();
+        let hold = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&to)
+                .unwrap()
+        };
+        let held = hold();
+        std::fs::rename(&from, &to).expect_err("the held target refuses a plain rename");
+        rename(&from, &to).expect_err("a target held for good is still refused");
+        assert_eq!(std::fs::read(&from).unwrap(), b"new");
+        drop(held);
+        let held = hold();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        rename(&from, &to).expect("the rename waits for the holder to let go");
+        release.join().unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
     }
 
     #[test]

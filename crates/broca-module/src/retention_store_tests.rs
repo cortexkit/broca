@@ -294,6 +294,35 @@ fn seqs(records: Vec<Record>) -> Vec<(u64, Record)> {
         .collect()
 }
 
+/// A pass leaves every session alone while the clock is far past the last one, and the same pass
+/// deletes the expired session once the clock is believable.
+#[tokio::test]
+async fn a_pass_deletes_nothing_by_a_clock_that_jumped() {
+    let rig = Rig::new("clock-jumped", Duration::from_secs(60)).await;
+    let key = rig.key("expired");
+    let records = [
+        store_start("r1", Some(SECONDS), STARTED_MS),
+        store_end("r1", ENDED_MS),
+        store_billed("r1"),
+    ];
+    rig.seed(&key, &records, false).await;
+    // The last pass was in 1970, so the clock is decades ahead of it.
+    let saved = rig.ephemeral().join("retention-clock.json");
+    std::fs::write(&saved, format!(r#"{{"believed_ms":{ENDED_MS}}}"#)).unwrap();
+    let (mut since_full, mut startup) = (0, true);
+    rig.registry
+        .retention_pass(&rig.service, false, &mut since_full, &mut startup)
+        .await;
+    assert!(rig.holds(&key), "a clock that jumped deleted a session");
+    assert_eq!((since_full, startup), (0, true), "the pass was skipped");
+
+    std::fs::remove_file(&saved).unwrap();
+    rig.registry
+        .retention_pass(&rig.service, false, &mut since_full, &mut startup)
+        .await;
+    assert!(!rig.holds(&key), "a believed clock deletes the session");
+}
+
 /// A session's retention policy, last activity and deadline, as its run starts, queued sends,
 /// steers, ends and pauses decide them.
 #[test]

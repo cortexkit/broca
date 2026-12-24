@@ -1911,6 +1911,11 @@ async fn handle_control_request(
             if bus_connector.is_some_and(NatsConnector::bus_unreachable) {
                 details.push("bus_unreachable".into());
             }
+            let summary =
+                crate::store_key::key_missing(vault.state == VaultGauge::CONNECTED).then(|| {
+                    details.push(crate::store_key::NO_KEY.into());
+                    crate::store_key::NO_KEY.to_owned()
+                });
             let (status, detail) = health_status_and_detail(details, catalog_info);
             let (stale_epoch_drops, unmatched_terminal_drops) = broca_subc::FRAME_DROPS.counts();
             // EVERY FIGURE BELOW IS THIS PROCESS DESCRIBING ITSELF: in-memory counters and
@@ -2089,7 +2094,7 @@ async fn handle_control_request(
                 status,
                 detail,
                 metrics: Some(metrics),
-                summary: None,
+                summary,
             })
             .map_err(|e| ServeIoError(e.to_string()))?;
             let response = Frame::build_with_version(
