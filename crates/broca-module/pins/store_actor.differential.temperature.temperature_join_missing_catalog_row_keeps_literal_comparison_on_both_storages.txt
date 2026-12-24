@@ -133,69 +133,7 @@ SteerSettingsConflict {
     },
 ]
 == display facts, tools, rich ui (true, false, false), page (None, None)
-Object {
-    "lineage_state": Object {
-        "last_run_id": String("r1"),
-        "reason": String("completed"),
-        "state": String("completed"),
-        "usage": Object {
-            "input_tokens": Number(100),
-            "output_tokens": Number(20),
-        },
-    },
-    "messages": Array [
-        Object {
-            "created_at": Bool(true),
-            "message": Object {
-                "content": Array [
-                    Object {
-                        "text": String("first"),
-                        "type": String("text"),
-                    },
-                ],
-                "role": String("user"),
-            },
-            "ordinal": Number(1),
-            "part_keys": Array [
-                String("m0#0"),
-            ],
-            "role": String("user"),
-            "run": Object {
-                "episode": String("r1"),
-                "final": Bool(false),
-                "run_id": String("r1"),
-            },
-            "written_at": Bool(true),
-        },
-        Object {
-            "completed_at": Bool(true),
-            "message": Object {
-                "content": Array [
-                    Object {
-                        "text": String("hello"),
-                        "type": String("text"),
-                    },
-                ],
-                "origin": Object {
-                    "model_id": String("temperature-missing"),
-                    "provider_module_id": String("xai"),
-                },
-                "role": String("assistant"),
-            },
-            "ordinal": Number(2),
-            "part_keys": Array [
-                String("m1#0"),
-            ],
-            "role": String("assistant"),
-            "run": Object {
-                "episode": String("r1"),
-                "final": Bool(true),
-                "run_id": String("r1"),
-            },
-            "written_at": Bool(true),
-        },
-    ],
-}
+sha256:3cf30ebe4b23462c7c3693ef20fc0cdbcfdc5a02360bf20ff0979b58c1c0e739 (2058 bytes)
 == display facts, tools, rich ui (true, false, false), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -265,6 +203,10 @@ Object {
             "part_keys": Array [
                 String("m1#0"),
             ],
+            "reply_model": Object {
+                "model": String("temperature-missing"),
+                "provider": String("xai"),
+            },
             "role": String("assistant"),
             "run": Object {
                 "episode": String("r1"),
@@ -514,7 +456,7 @@ Object {
     ],
 }
 == display facts, tools, rich ui (true, true, true), page (None, None)
-sha256:0951192c5c6d5549222c9afe4d19bd89bd586ce2d529db107d522b11b4fb9996 (2179 bytes)
+sha256:eeaadb98715c7a44b69e522436b617c4c6ad62f52fccd0b8d59568a70464b681 (2329 bytes)
 == display facts, tools, rich ui (true, true, true), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -594,6 +536,10 @@ Object {
             "part_keys": Array [
                 String("m1#0"),
             ],
+            "reply_model": Object {
+                "model": String("temperature-missing"),
+                "provider": String("xai"),
+            },
             "role": String("assistant"),
             "run": Object {
                 "episode": String("r1"),

@@ -394,6 +394,9 @@ struct Vault {
     deployment_key: Mutex<Option<Vec<u8>>>,
     /// Once set, the Antigravity sign-in is served without its Google Cloud project.
     antigravity_without_project: std::sync::atomic::AtomicBool,
+    /// What modules keep in the vault, by name: its version, its value in base64, and whether it
+    /// is protected. One rig has at most one module that keeps something.
+    module_secrets: Mutex<std::collections::BTreeMap<String, (u64, Value, bool)>>,
 }
 
 /// The prefix of the session store's deployment-key records, which the daemon reads at boot.
@@ -431,6 +434,44 @@ impl Vault {
                         .is_some_and(|id| id.starts_with(DEPLOYMENT_KEY_RECORD))
             })
             .count()
+    }
+
+    /// The answer to one of the operations on what a module keeps for itself.
+    fn module_secret(&self, operation: &str, params: &Value) -> Value {
+        let refused = |code: &str| json!({ "error": { "class": "permanent", "code": code } });
+        let name = params["name"].as_str().unwrap_or_default();
+        let mut kept = self.module_secrets.lock().unwrap();
+        let version = kept.get(name).map_or(0, |(version, ..)| *version);
+        let expected = params["expected_version"].as_u64();
+        if expected.is_some_and(|expected| expected != version) {
+            return refused("module_secret_version_conflict");
+        }
+        match operation {
+            "put" => {
+                let protected = params["protected"].as_bool().unwrap_or(false);
+                let row = (version + 1, params["value"].clone(), protected);
+                kept.insert(name.to_owned(), row);
+                json!({ "name": name, "version": version + 1, "created": version == 0 })
+            }
+            "get" => match kept.get(name) {
+                Some((version, value, protected)) => json!({
+                    "name": name, "version": version, "value": value, "protected": protected,
+                }),
+                None => refused("not_found"),
+            },
+            "delete" => match kept.remove(name) {
+                Some(_) => json!({ "deleted": true }),
+                None => refused("not_found"),
+            },
+            "list" => {
+                let items = kept.iter().map(|(name, (version, _, protected))| {
+                    json!({ "name": name, "version": version, "protected": protected,
+                        "state": "active", "updated_at_ms": 1 })
+                });
+                json!({ "items": items.collect::<Vec<_>>() })
+            }
+            _ => refused("unknown_method"),
+        }
     }
 
     fn list_calls(&self) -> usize {
@@ -643,7 +684,10 @@ impl subc_client_rs::ModuleHandler for VaultModule {
                     reply
                 }
             }
-            _ => json!({}),
+            _ => match method.strip_prefix("module_secret.") {
+                Some(operation) => self.module_secret(operation, &params),
+                None => json!({}),
+            },
         };
         subc_client_rs::HandlerOutcome::Response(
             serde_json::to_vec(&json!({ "result": result })).unwrap(),
@@ -753,6 +797,9 @@ fn output_ceiling_sse() -> Vec<u8> {
 struct Upstream {
     #[cfg(feature = "test-clock")]
     head_fallback: Mutex<Option<head_fallback::ProviderFixture>>,
+    /// The model of a chat that moves between two runners. Both send it their requests.
+    #[cfg(feature = "test-clock")]
+    chat_model: Mutex<Option<harness_switch::ChatModel>>,
     responses: Mutex<Option<openai_platform_media::ResponsesFixture>>,
     /// Refuse this credential with a weekly quota wall; other credentials still complete.
     quota_wall_credential: Mutex<Option<String>>,
@@ -1005,18 +1052,22 @@ async fn serve_upstream(upstream: Arc<Upstream>) -> String {
                     return;
                 }
                 #[cfg(feature = "test-clock")]
-                let fallback_reply =
-                    upstream
-                        .head_fallback
-                        .lock()
-                        .unwrap()
-                        .as_mut()
-                        .map(|fixture| {
-                            let request =
-                                serde_json::from_slice(&request[header_end..header_end + length])
-                                    .unwrap();
-                            fixture.answer(&request)
-                        });
+                let fallback_reply = upstream
+                    .head_fallback
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .map(|fixture| {
+                        let request =
+                            serde_json::from_slice(&request[header_end..header_end + length])
+                                .unwrap();
+                        fixture.answer(&request)
+                    })
+                    .or_else(|| {
+                        let body = &request[header_end..header_end + length];
+                        let mut model = upstream.chat_model.lock().unwrap();
+                        model.as_mut().map(|model| model.answer(&head, body))
+                    });
                 #[cfg(not(feature = "test-clock"))]
                 let fallback_reply: Option<Vec<u8>> = None;
                 let responses_reply = upstream.responses.lock().unwrap().as_mut().map(|fixture| {
@@ -1397,6 +1448,7 @@ impl Rig {
             deployment_key_listed: false,
             deployment_key: Mutex::new(None),
             antigravity_without_project: Default::default(),
+            module_secrets: Default::default(),
         };
         configure(&routing, &mut vault, &upstream);
         let vault = Arc::new(vault);
@@ -1415,7 +1467,14 @@ impl Rig {
         let vault_task = register(
             &connection_file,
             VAULT,
-            &["credential.list_scoped", "credential.get_scoped"],
+            &[
+                "credential.list_scoped",
+                "credential.get_scoped",
+                "module_secret.put",
+                "module_secret.get",
+                "module_secret.delete",
+                "module_secret.list",
+            ],
             VaultModule(Arc::clone(&vault)),
         )
         .await;

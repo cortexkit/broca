@@ -89,6 +89,8 @@ impl Provider for Provides {
 #[derive(Default)]
 struct OnRelease(Mutex<Option<Box<dyn FnOnce() + std::marker::Send>>>);
 
+// `Waker::noop()` can't stand in for it: what the test needs is the drop below.
+#[allow(clippy::manual_noop_waker)]
 impl Wake for OnRelease {
     // The test polls the run again by itself.
     fn wake(self: Arc<Self>) {}

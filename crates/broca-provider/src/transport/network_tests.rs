@@ -43,7 +43,7 @@ const OWN: &str = "provider.example:443";
 const COMMON: &str = "models.cortexkit.io:443";
 
 fn network(dial: &Reaches) -> Network {
-    Network::new(dial.clone(), Matcher::builder().build())
+    Network::new(dial.clone(), no_proxy())
 }
 
 #[tokio::test(start_paused = true)]
@@ -112,21 +112,42 @@ async fn a_provider_that_answered_after_the_failure_proves_the_network() {
     assert!(dial.asked().is_empty());
 }
 
-/// Through a proxy a direct connection tells nothing, and a model server at home that isn't
-/// running is no outage.
+/// Where a proxy is set, the proxy is asked instead of the provider, which couldn't be reached
+/// directly anyway. The common host is asked directly all the same: it answers a laptop whose
+/// proxy is in another network.
+#[tokio::test(start_paused = true)]
+async fn the_proxy_is_asked_in_the_providers_place() {
+    for (reached, there) in [
+        (vec![], false),
+        (vec!["proxy.example"], true),
+        (vec!["models.cortexkit.io"], true),
+    ] {
+        let dial = Reaches::default();
+        dial.hosts.lock().unwrap().extend(reached);
+        let network = Network::new(dial.clone(), behind_a_proxy());
+        assert_eq!(network.is_there(PROVIDER, Instant::now()).await, there);
+        assert_eq!(dial.asked(), [COMMON, "proxy.example:3128"]);
+        // A host that is left out of the proxy is asked itself.
+        let dial = Reaches::default();
+        let network = Network::new(dial.clone(), behind_a_proxy());
+        let direct = "https://direct.example/v1";
+        assert!(!network.is_there(direct, Instant::now()).await);
+        assert_eq!(dial.asked(), ["direct.example:443", COMMON]);
+    }
+}
+
+/// `proxy.example` for every host but `direct.example`.
+fn behind_a_proxy() -> ProxyOf {
+    Box::new(|url| {
+        (url.host_str() != Some("direct.example")).then(|| ("proxy.example".to_owned(), 3128))
+    })
+}
+
+/// A model server at home that isn't running is no outage.
 #[test]
-fn a_proxied_or_local_request_is_never_asked_for() {
-    let direct = Network::new(Always(false), Matcher::builder().build());
-    let proxied = Network::new(
-        Always(false),
-        Matcher::builder()
-            .https("http://proxy.example:3128")
-            .no("direct.example")
-            .build(),
-    );
+fn a_local_request_is_never_asked_for() {
+    let direct = Network::new(Always(false), no_proxy());
     assert!(direct.can_tell(PROVIDER));
-    assert!(!proxied.can_tell(PROVIDER));
-    assert!(proxied.can_tell("https://direct.example/v1"));
     for local in [
         "http://localhost:11434/v1",
         "http://model.localhost/v1",
@@ -145,7 +166,8 @@ fn a_proxied_or_local_request_is_never_asked_for() {
     assert!(direct.can_tell("https://192.0.2.1"));
 }
 
-/// A send in the queue has no request of its own to ask for.
+/// A send in the queue has no request of its own to ask for. It asks as a request to the common
+/// host would, and so asks the proxy too where one is set.
 #[tokio::test(start_paused = true)]
 async fn without_a_request_only_the_common_host_is_asked() {
     let dial = Reaches::default();
@@ -160,12 +182,10 @@ async fn without_a_request_only_the_common_host_is_asked() {
     dial.hosts.lock().unwrap().push("models.cortexkit.io");
     tokio::time::sleep(Duration::from_secs(11)).await;
     assert!(check.is_there(Instant::now()).await);
-    let proxied = Network::new(
-        Always(false),
-        Matcher::builder().all("http://proxy.example:3128").build(),
-    );
-    client.network = Arc::new(proxied);
-    assert!(client.network_check().is_there(Instant::now()).await);
+    let dial = Reaches::default();
+    client.network = Arc::new(Network::new(dial.clone(), behind_a_proxy()));
+    assert!(!client.network_check().is_there(Instant::now()).await);
+    assert_eq!(dial.asked(), [COMMON, "proxy.example:3128"]);
 }
 
 /// The real dialler, against a listener here: it opens a connection, sends nothing and closes.
@@ -185,4 +205,11 @@ async fn the_dialler_sends_no_bytes() {
     drop(listener);
     assert!(!Tcp.connects("127.0.0.1", port).await);
     assert!(!Tcp.connects("not\0a name", port).await);
+}
+
+impl Network {
+    /// Asks with `dial`, about the proxy that is set for this process.
+    pub(in crate::transport) fn set_dial(&mut self, dial: impl Dial + 'static) {
+        self.dial = Box::new(dial);
+    }
 }

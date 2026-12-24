@@ -148,9 +148,11 @@ fn shown_numbers(
 
 /// Where a model was shown part number `number`: the message's number and the block. The library
 /// finds a call by its number, and the number stood before the call's result (see
-/// [`shown_numbers`]). For rows that no run of this module wrote.
+/// [`shown_numbers`]). For rows that no run of this module wrote, among `rows`, whose newest
+/// message is `newest`.
 pub(crate) async fn shown_at(
-    rows: &PartRows,
+    rows: &impl Rows,
+    newest: u64,
     number: u64,
 ) -> Result<Option<(u64, usize)>, SessionError> {
     let Some((ordinal, block)) = rows.by_number(number).await? else {
@@ -158,7 +160,7 @@ pub(crate) async fn shown_at(
     };
     let mut from = ordinal;
     let mut call = None;
-    while from <= rows.served().newest {
+    while from <= newest {
         let entries = rows
             .entries(from, PageDirection::Forward, TURN_ROWS)
             .await?;

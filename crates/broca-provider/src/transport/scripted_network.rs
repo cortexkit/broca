@@ -42,7 +42,7 @@ impl ProviderHttpClient {
                 .dns_resolver(Arc::clone(&names))
         };
         let mut client = Self::build(client, request_gzip::RequestGzipPolicy::from_env());
-        client.network = Arc::new(Network::new(outage(over), Matcher::builder().build()));
+        client.network = Arc::new(Network::new(outage(over), no_proxy()));
         client
     }
 }

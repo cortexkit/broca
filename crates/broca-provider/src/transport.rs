@@ -239,8 +239,8 @@ pub struct ProviderHttpClient {
     decoding: reqwest::Client,
     journaled: Arc<JournaledHttpClients>,
     request_gzip: request_gzip::RequestGzipPolicy,
-    /// What this process saw of each host's certificate, shared by every clone of the client.
-    certificates: Arc<certificate::HostCertificates>,
+    /// Which hosts answered or were given up on, shared by every clone of the client.
+    refusals: Arc<certificate::HostRefusals>,
     /// Whether this computer has a network at all, shared by every clone of the client.
     network: Arc<network::Network>,
     chatgpt_connections: ChatgptConnections,
@@ -297,7 +297,7 @@ impl ProviderHttpClient {
             }),
             request_gzip,
             chatgpt_connections: ChatgptConnections::default(),
-            certificates: Arc::default(),
+            refusals: Arc::default(),
             network: Arc::default(),
             cache_sessions: cache_runtime::Sessions::default(),
             #[cfg(feature = "test-harness")]
@@ -395,7 +395,7 @@ impl From<reqwest::Client> for ProviderHttpClient {
             }),
             request_gzip: request_gzip::RequestGzipPolicy::isolated(false),
             chatgpt_connections: ChatgptConnections::default(),
-            certificates: Arc::default(),
+            refusals: Arc::default(),
             network: Arc::default(),
             cache_sessions: cache_runtime::Sessions::default(),
             #[cfg(feature = "test-harness")]
@@ -826,6 +826,7 @@ fn provider_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .retry(reqwest::retry::never())
         .use_preconfigured_tls(crate::tls::http_client_config())
+        .proxy(crate::proxy::for_http_clients())
         .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
 }
@@ -1755,7 +1756,7 @@ async fn send_warm_legacy(
             .body(gzip.clone().unwrap_or_else(|| identity.clone()))
             .send()
             .await
-            .map_err(|error| failed(format!("warm request failed: {error}")))?;
+            .map_err(|error| failed(warm_body::unsent(&error)))?;
             let status = response.status();
             let header_map = response.headers().clone();
             if let Some(observer) = &client.warm_quota_observer {
@@ -1956,7 +1957,7 @@ async fn send_warm_journaled(
                 } else {
                     Outcome::NoStatus
                 };
-                failed(format!("warm request failed: {error}"))
+                failed(warm_body::unsent(&error))
             })?;
             let status = response.status();
             envelope.http_status = Some(status.as_u16());
@@ -3343,11 +3344,9 @@ where
                             return Err((error, retries_used));
                         }
                         if reason == EndReason::ConnectionAttemptLimit {
-                            failure.error.class = ErrorClass::Transient;
-                            failure.error.provider_code = Some("connection_failed".into());
-                            failure.error.message = format!(
-                                "connection failed after {MAX_ATTEMPTS} failed attempts: {}",
-                                failure.error.message
+                            network_retry::name_connect_failure(
+                                &mut failure.error,
+                                &format!("connection failed after {MAX_ATTEMPTS} failed attempts"),
                             );
                         }
                         return Err((failure.error, retries_used));

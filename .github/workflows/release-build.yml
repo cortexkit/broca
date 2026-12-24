@@ -119,7 +119,8 @@ jobs:
           repository: https://github.com/cortexkit/broca
           program-name: broca-session
           output: target/notices/broca-session/THIRD-PARTY-NOTICES.md
-      - name: Sign, notarize and checksum macOS ZIPs
+      - name: Prepare macOS signing and notarization credentials
+        id: macos_credentials
         if: runner.os == 'macOS'
         env:
           DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64 }}
@@ -127,7 +128,48 @@ jobs:
           APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
-        run: bash scripts/release/macos-sign-notarize.sh "target/$TARGET/release" dist "$PLATFORM" "$VERSION" target/notices
+        run: bash scripts/release/macos-sign-notarize.sh prepare
+      - name: Sign, notarize and package Model Runner.app
+        id: macos_app
+        if: runner.os == 'macOS'
+        # Build and check must use the same bundle layout and permission text.
+        uses: &macos_module_app cortexkit/commons/.github/actions/macos-module-app@260ca168caea30dab40578c5e002dce05ab8092c
+        with:
+          module-id: broca
+          program: target/${{ matrix.target }}/release/ck-broca
+          version: ${{ inputs.version }}
+          notices: target/notices/ck-broca/THIRD-PARTY-NOTICES.md
+          output: dist
+          identity: ${{ steps.macos_credentials.outputs.identity }}
+          api-key-path: ${{ steps.macos_credentials.outputs.directory }}/notary.p8
+          api-key-id: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          api-issuer-id: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+      - name: Check Model Runner.app and its notices in the finished ZIP
+        if: runner.os == 'macOS'
+        uses: *macos_module_app
+        with:
+          mode: check
+          module-id: broca
+          archive: ${{ steps.macos_app.outputs.archive }}
+          version: ${{ inputs.version }}
+          notices: target/notices/ck-broca/THIRD-PARTY-NOTICES.md
+          team-id: 5R5846NBPW
+          notarized: 'true'
+      - name: Sign, notarize and package the standalone broca-session executable
+        if: runner.os == 'macOS'
+        env:
+          CREDENTIALS_DIR: ${{ steps.macos_credentials.outputs.directory }}
+          SIGNING_IDENTITY: ${{ steps.macos_credentials.outputs.identity }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+        run: >-
+          bash scripts/release/macos-sign-notarize.sh session "target/$TARGET/release" dist "$PLATFORM" "$VERSION"
+          target/notices/broca-session/THIRD-PARTY-NOTICES.md
+      - name: Remove macOS credentials and restore the keychain search list
+        if: always() && runner.os == 'macOS' && steps.macos_credentials.outputs.directory != ''
+        env:
+          CREDENTIALS_DIR: ${{ steps.macos_credentials.outputs.directory }}
+        run: bash scripts/release/macos-sign-notarize.sh cleanup
       - name: Smoke-test and package Linux and Windows binaries
         if: runner.os != 'macOS'
         run: |
@@ -178,7 +220,9 @@ jobs:
         run: >-
           python scripts/release/release.py check-commit
           "dist/ck-broca-$PLATFORM.zip" "$(git rev-parse HEAD)"
+      # On macOS, the app check compares the embedded notices with the generated file.
       - name: Check ck-broca third-party notices in the finished ZIP
+        if: runner.os != 'macOS'
         uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         with:
           mode: check

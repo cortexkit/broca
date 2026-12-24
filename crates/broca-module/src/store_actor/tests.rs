@@ -2010,15 +2010,16 @@ async fn refusals_answered_as_transient_match_it_for_queued_sends() {
     }
 
     let text = "vault credential lookup failed";
-    // An ordinary transient refusal leaves the send queued at first, so what it ends with is read
-    // from the mapping both share.
-    let (transient, _) =
-        crate::serve::admission_refusal::queued_admission_error(RunError::Transient(text.into()));
-    let lasting = refused(RunError::WaitingCantHelp(text.into())).await;
-    let reload = refused(RunError::VaultReloadRefused(text.into())).await;
-    assert_eq!(reload, lasting);
-    let (failure, status) = reload;
-    assert_eq!(failure["error"], serde_json::to_value(transient).unwrap());
+    let (failure, status) = refused(RunError::WaitingCantHelp(text.into())).await;
+    // These two leave the send queued at first, so what it ends with is read from the mapping that
+    // all three share.
+    for waits in [
+        RunError::Transient(text.into()),
+        RunError::VaultReloadRefused(text.into()),
+    ] {
+        let (error, _) = crate::serve::admission_refusal::queued_admission_error(waits);
+        assert_eq!(failure["error"], serde_json::to_value(error).unwrap());
+    }
     assert_eq!(
         failure,
         serde_json::json!({

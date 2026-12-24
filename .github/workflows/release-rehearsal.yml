@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Broca version to build (X.Y.Z)
+        description: Broca version (X.Y.Z). Apple receives the macOS builds for notarization; nothing is published.
         required: true
         type: string
 

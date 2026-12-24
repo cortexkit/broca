@@ -1337,6 +1337,9 @@ mod openai_decisions_tests;
 mod single_request_tests;
 
 #[cfg(test)]
+mod proxy_tests;
+
+#[cfg(test)]
 pub(crate) mod test_sign_in;
 
 #[cfg(test)]

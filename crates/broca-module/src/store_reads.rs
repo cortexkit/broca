@@ -127,6 +127,9 @@ pub enum StoreReadRequest {
     /// The compaction view the model step that wrote message `ordinal` (counting from 0) was
     /// rendered under, for output references (see `store_output_refs::writing_view`).
     WritingView { ordinal: u64 },
+    /// Whether the request that wrote message `reply` (counting from 0) showed part number `tag`
+    /// of an imported message, for output references (see `store_output_refs::request_showed`).
+    RequestShowed { reply: u64, tag: u64 },
     /// The plan manifest run `run_id` was admitted under, for output references (see
     /// `store_output_refs::run_manifest`).
     RunManifest(RunId),
@@ -223,6 +226,7 @@ impl StoreReadRequest {
             Self::Media { .. } => "session.media_read",
             Self::TagLocation(_)
             | Self::WritingView { .. }
+            | Self::RequestShowed { .. }
             | Self::OutputRefNamespace
             | Self::RunManifest(_) => "output_refs",
             Self::PlanChange { .. } | Self::PlanIdentities => "plan_change",
@@ -309,6 +313,7 @@ pub enum StoreReadReply {
     Media(Result<Option<StoredMedia>, ServeError>),
     TagLocation(Result<broca_core::TagLocation, ServeError>),
     WritingView(Result<Option<broca_core::compaction_provider::view::CompactionView>, ServeError>),
+    RequestShowed(Result<bool, ServeError>),
     RunManifest(Result<Option<Arc<broca_records::record::PlanManifest>>, ServeError>),
     OutputRefNamespace(String),
     PlanChange(Result<PlanChangeRead, String>),
@@ -629,6 +634,9 @@ async fn execute_with_actor<B: SessionBackend>(
         ),
         StoreReadRequest::WritingView { ordinal } => StoreReadReply::WritingView(
             crate::store_output_refs::writing_view(session, ctx.store, *ordinal).await,
+        ),
+        StoreReadRequest::RequestShowed { reply, tag } => StoreReadReply::RequestShowed(
+            crate::store_output_refs::request_showed(session, ctx.store, *reply, *tag).await,
         ),
         StoreReadRequest::RunManifest(run_id) => StoreReadReply::RunManifest(
             crate::store_output_refs::run_manifest(session, ctx.parts, ctx.store, &run_id.0).await,

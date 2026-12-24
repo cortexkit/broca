@@ -4879,6 +4879,8 @@ mod pauses_tests;
 #[cfg(test)]
 mod plan_view_tests;
 #[cfg(test)]
+mod promote_tests;
+#[cfg(test)]
 mod queued_sign_in_tests;
 #[cfg(test)]
 mod read_cost;

@@ -706,6 +706,41 @@ async fn commands_during_an_undecided_probe_meet_the_paused_run() {
     assert_eq!(executor.asks.load(Ordering::SeqCst), 2);
 }
 
+/// A run whose sign-in is only being probed is still paused, so a queued send isn't moved into it:
+/// the send stays queued, as a steer sent now would be refused.
+#[tokio::test]
+async fn an_undecided_probe_takes_no_promoted_send() {
+    use super::promote_tests::{ask, no_active_run, waiting};
+    let mut fixture = Fixture::new(
+        "promote-while-probing",
+        vec![RoutingReply::Refuse, RoutingReply::Hold(None)],
+    )
+    .await;
+    fixture.check().await;
+    fixture.actor.append_own(waiting()).await.unwrap();
+    fixture.executor.gate_asks.store(true, Ordering::SeqCst);
+    let (executor, commands, task) = reopened(fixture).await;
+    executor.ask_entered.notified().await;
+    assert_eq!(
+        tests::status(&commands).await,
+        crate::session_cmd::LineageStatus::Probing
+    );
+    let (reply, answer) = oneshot::channel();
+    let command = LineageCmd::Promote {
+        ask: Box::new(ask()),
+        reply,
+    };
+    commands.send(command).unwrap();
+    assert_eq!(answer.await.unwrap().unwrap(), no_active_run());
+    executor.ask_release.notify_one();
+    idle(&commands).await;
+    drop(commands);
+    let session = task.await.unwrap();
+    let queue = &session.operations().queue;
+    assert_eq!(queue.len(), 1);
+    assert!(!queue[0].was_promoted());
+}
+
 /// The caller's stop ends the paused run while its sign-in probe is still deciding, with `sends`
 /// already waiting for that decision. Returns their answers and the session once it is idle.
 async fn stopped_while_probing(

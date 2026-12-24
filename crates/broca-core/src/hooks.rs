@@ -175,7 +175,7 @@ impl HookPlan {
             .iter()
             .map(|item| item.provider.as_str())
             .collect();
-        hook_order(&providers)
+        hook_order(&providers, &subject.hook(), subject.tool(), &self.grants)
             .into_iter()
             .flat_map(|index| {
                 let item = &self.items[index];
@@ -196,14 +196,7 @@ impl HookPlan {
     }
     pub fn post_tool(&self, tool: &str) -> bool {
         !self
-            .matching(&Subject::PostTool {
-                step_id: String::new(),
-                tool: tool.into(),
-                tool_call_id: String::new(),
-                call_key: None,
-                blocks: Vec::new(),
-                is_error: false,
-            })
+            .matching(&Subject::post_tool("", tool, "", Vec::new(), false))
             .is_empty()
     }
 
@@ -536,8 +529,13 @@ impl HookRuntime<'_> {
             };
             let answer = answer.filter(|answer| {
                 declaration.bound(sub).is_ok()
-                    && check_reduction(sub, &item.provider, self.plan.reduction_owner.as_deref())
-                        .is_ok()
+                    && check_reduction(
+                        sub,
+                        &item.provider,
+                        self.plan.reduction_owner.as_deref(),
+                        &self.plan.grants,
+                    )
+                    .is_ok()
                     && check_answer(
                         &output.subject,
                         &sub.ops,

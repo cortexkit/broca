@@ -298,6 +298,7 @@ fn checking(id: &str) -> Arc<broca_fetch_plan::Plan> {
             facts: None,
         }],
         compaction_item: None,
+        user_grants: Vec::new(),
         step_items: Vec::new(),
         cache: None,
         composition: Default::default(),

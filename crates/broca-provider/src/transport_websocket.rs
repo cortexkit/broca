@@ -14,7 +14,10 @@ use std::collections::{hash_map::RandomState, HashSet};
 use std::hash::BuildHasher;
 use std::sync::{atomic::AtomicU16, Mutex, RwLock};
 use tokio::sync::oneshot;
-use tokio_tungstenite::{connect_async_tls_with_config, tungstenite::client::IntoClientRequest};
+use tokio_tungstenite::{
+    client_async_tls_with_config, connect_async_tls_with_config,
+    tungstenite::client::IntoClientRequest,
+};
 use tungstenite::{
     extensions::{compression::deflate::DeflateConfig, ExtensionsConfig},
     Message,
@@ -935,9 +938,29 @@ async fn connect(
     // the transport emits only its own payload-free diagnostics outside this scope.
     crate::tls::install_crypto_provider();
     let connector = tokio_tungstenite::Connector::Rustls(crate::tls::websocket_client_config());
-    let connected = connect_async_tls_with_config(upgrade, Some(config), false, Some(connector))
-        .with_subscriber(tracing::subscriber::NoSubscriber::default())
-        .await;
+    let connected = async {
+        if crate::proxy::for_url(&url).is_none() {
+            let (stream, response) =
+                connect_async_tls_with_config(upgrade, Some(config), false, Some(connector))
+                    .await?;
+            return Ok((Opened::Direct(stream), response));
+        }
+        let host = url.host_str().unwrap_or_default();
+        let port = url.port_or_known_default().unwrap_or_default();
+        // This looks the proxy up again, which gives the same answer unless the settings have just
+        // changed. The deadline is the one around the whole connect.
+        let stream = cortexkit_tls::proxy::ConnectOptions::new()
+            .deadline((connecting_at + CONNECT_TIMEOUT).into_std())
+            .proxy_tls(crate::tls::crypto_provider())
+            .connect(url.scheme(), host, port)
+            .await
+            .map_err(std::io::Error::other)?;
+        let (stream, response) =
+            client_async_tls_with_config(upgrade, stream, Some(config), Some(connector)).await?;
+        Ok::<_, tungstenite::Error>((Opened::Proxied(stream), response))
+    }
+    .with_subscriber(tracing::subscriber::NoSubscriber::default())
+    .await;
     if let Some(observer) = &request.quota_observer {
         let headers = match &connected {
             Ok((_, response)) => Some(response.headers()),
@@ -979,16 +1002,44 @@ async fn connect(
         last_completed_at: Mutex::new(None),
         attempt_active,
     });
-    spawn_pump(
-        stream,
-        commands,
-        messages,
-        shutdown,
-        (closed, close_code, frames),
-        activity,
-        request.quota_observer.clone(),
-    );
+    let diagnostics = (closed, close_code, frames);
+    let observer = request.quota_observer.clone();
+    match stream {
+        Opened::Direct(stream) => spawn_pump(
+            stream,
+            commands,
+            messages,
+            shutdown,
+            diagnostics,
+            activity,
+            observer,
+        ),
+        Opened::Proxied(stream) => spawn_pump(
+            stream,
+            commands,
+            messages,
+            shutdown,
+            diagnostics,
+            activity,
+            observer,
+        ),
+    };
     Ok((socket, turn_state))
+}
+
+/// An upgraded socket. A direct one keeps the library's own way to connect, which tries the next
+/// address of a host after a quarter of a second; through a proxy there is only one to try.
+enum Opened {
+    Direct(
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ),
+    Proxied(
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<cortexkit_tls::proxy::ProxyStream>,
+        >,
+    ),
 }
 
 #[cfg(test)]

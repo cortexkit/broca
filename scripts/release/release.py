@@ -4,9 +4,10 @@
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import sys
 import time
 import tomllib
@@ -18,12 +19,25 @@ import zipfile
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 FORMAT_NAME = re.compile(r"[a-z0-9._-]{1,64}")
 NOTICES = "THIRD-PARTY-NOTICES.md"
-# Each release ZIP and the one executable it ships beside its third-party notices.
+# Each release ZIP and the path of its executable inside it.
 ARCHIVES = {
     f"{binary}-{platform}.zip": binary + (".exe" if platform.startswith("windows-") else "")
     for binary in ("ck-broca", "broca-session")
     for platform in ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 }
+MACOS_APP_ARCHIVE = "ck-broca-darwin-arm64.zip"
+APP_CONTENTS = "Model Runner.app/Contents"
+ARCHIVES[MACOS_APP_ARCHIVE] = f"{APP_CONTENTS}/MacOS/ck-broca"
+# The signed and stapled bundle produced by the pinned macos-module-app action.
+APP_MEMBERS = {
+    ARCHIVES[MACOS_APP_ARCHIVE],
+    f"{APP_CONTENTS}/Info.plist",
+    f"{APP_CONTENTS}/Resources/{NOTICES}",
+    f"{APP_CONTENTS}/Resources/CortexKit.icns",
+    f"{APP_CONTENTS}/_CodeSignature/CodeResources",
+    f"{APP_CONTENTS}/CodeResources",
+}
+APP_DIRS = {f"{parent}/" for name in APP_MEMBERS for parent in PurePosixPath(name).parents if parent.parts}
 # The module's page for the public documentation site ships with every release, so the site
 # can show the page that matches the installed version.
 MODULE_PAGE_SOURCE = Path("docs/module/broca.md")
@@ -158,12 +172,25 @@ def check_sidecar(asset):
 
 
 def check_archive(archive):
-    """Require a ZIP holding only its program's executable and notices, both at the root."""
+    """Require the released app bundle on macOS, or the two root files of a plain program."""
     if archive.name not in ARCHIVES:
         raise ValueError(f"not a release archive: {archive.name}")
-    expected = sorted([ARCHIVES[archive.name], NOTICES])
+    is_app = archive.name == MACOS_APP_ARCHIVE
+    expected = sorted(APP_MEMBERS if is_app else {ARCHIVES[archive.name], NOTICES})
     with zipfile.ZipFile(archive) as bundle:
         entries = bundle.infolist()
+    if is_app:
+        # ditto can include directory entries; only parents of the expected files belong here.
+        seen = set()
+        for entry in entries:
+            name = entry.filename
+            kind = stat.S_IFMT(entry.external_attr >> 16)
+            if name in seen or kind not in (0, stat.S_IFDIR if entry.is_dir() else stat.S_IFREG):
+                raise ValueError(f"{archive.name} has a duplicate or non-regular entry: {name}")
+            if entry.is_dir() and (name not in APP_DIRS or entry.file_size):
+                raise ValueError(f"{archive.name} has an unexpected directory: {name}")
+            seen.add(name)
+        entries = [entry for entry in entries if not entry.is_dir()]
     names = sorted(entry.filename for entry in entries)
     if names != expected:
         raise ValueError(f"{archive.name} must contain exactly {expected}, found {names}")

@@ -194,6 +194,10 @@ Object {
             "part_keys": Array [
                 String("m1#0"),
             ],
+            "reply_model": Object {
+                "model": String("m"),
+                "provider": String("stub"),
+            },
             "role": String("assistant"),
             "run": Object {
                 "episode": String("r1"),
@@ -273,6 +277,10 @@ Object {
             "part_keys": Array [
                 String("m1#0"),
             ],
+            "reply_model": Object {
+                "model": String("m"),
+                "provider": String("stub"),
+            },
             "role": String("assistant"),
             "run": Object {
                 "episode": String("r1"),
@@ -568,71 +576,7 @@ Object {
     ],
 }
 == display facts, tools, rich ui (true, true, true), page (None, None)
-Object {
-    "lineage_state": Object {
-        "last_run_id": String("r1"),
-        "reason": String("completed"),
-        "state": String("completed"),
-        "usage": Object {
-            "input_tokens": Number(100),
-            "output_tokens": Number(20),
-        },
-    },
-    "messages": Array [
-        Object {
-            "created_at": Bool(true),
-            "message": Object {
-                "content": Array [
-                    Object {
-                        "text": String("first"),
-                        "type": String("text"),
-                    },
-                ],
-                "role": String("user"),
-            },
-            "ordinal": Number(1),
-            "part_keys": Array [
-                String("m0#0"),
-            ],
-            "role": String("user"),
-            "run": Object {
-                "episode": String("r1"),
-                "final": Bool(false),
-                "run_id": String("r1"),
-            },
-            "written_at": Bool(true),
-        },
-        Object {
-            "completed_at": Bool(true),
-            "message": Object {
-                "content": Array [
-                    Object {
-                        "text": String("hello"),
-                        "type": String("text"),
-                    },
-                ],
-                "origin": Object {
-                    "model_id": String("m"),
-                    "provider_module_id": String("stub"),
-                },
-                "role": String("assistant"),
-            },
-            "ordinal": Number(2),
-            "part_keys": Array [
-                String("m1#0"),
-            ],
-            "role": String("assistant"),
-            "run": Object {
-                "episode": String("r1"),
-                "final": Bool(true),
-                "run_id": String("r1"),
-            },
-            "written_at": Bool(true),
-        },
-    ],
-    "tools": Array [],
-    "tools_run_id": String("r1"),
-}
+sha256:c3f8580546c47e319ea70ef9171e1fab2df23a9913640ed7920537a1fa74fce1 (2081 bytes)
 == display facts, tools, rich ui (true, true, true), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -704,6 +648,10 @@ Object {
             "part_keys": Array [
                 String("m1#0"),
             ],
+            "reply_model": Object {
+                "model": String("m"),
+                "provider": String("stub"),
+            },
             "role": String("assistant"),
             "run": Object {
                 "episode": String("r1"),

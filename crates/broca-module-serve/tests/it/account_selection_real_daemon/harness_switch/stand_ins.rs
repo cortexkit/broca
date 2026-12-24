@@ -70,16 +70,30 @@ pub(super) fn files_in(entries: &[Value]) -> Vec<(String, String)> {
 
 /// A plan whose compaction is [`COMPACTOR`]'s.
 pub(super) fn plan() -> Value {
-    let composition = json!({"providers": [{"provider": COMPACTOR, "tools": []}],
+    plan_with(&[])
+}
+
+/// [`plan`] with the one tool of each of `providers`, as `(module, tool)`.
+pub(super) fn plan_with(providers: &[(&str, &str)]) -> Value {
+    let tools_of = |(module, tool): &(&str, &str)| {
+        json!({"provider": module,
+            "tools": [{"name": tool, "capabilities": [format!("{module}:{tool}/v1")]}]})
+    };
+    let mut named = vec![json!({"provider": COMPACTOR, "tools": []})];
+    named.extend(providers.iter().map(tools_of));
+    let composition = json!({"providers": named,
         "compaction": {"provider": COMPACTOR}, "step_transform_items": []});
     let digest = cortexkit_role_tool_provider::catalog::composition_digest(&composition);
-    json!({"tool_items": [], "system_text_items": [], "step_transform_items": [],
+    let item =
+        |(module, _): &(&str, &str)| json!({"provider": module, "preset": "chat", "params": {}});
+    let items: Vec<_> = providers.iter().map(item).collect();
+    json!({"tool_items": items, "system_text_items": [], "step_transform_items": [],
         "compaction_item": {"provider": COMPACTOR, "preset": "head", "params": {}},
         "composition_digest": digest.unwrap(), "composition": composition})
 }
 
 /// Registers `handler` as the module `manifest` describes.
-async fn register(
+pub(super) async fn register(
     connection_file: &Path,
     manifest: ModuleManifest,
     handler: impl ModuleHandler + 'static,
@@ -319,6 +333,13 @@ impl Compactor {
                 emits_push: false,
                 sub_supervises: false,
             }])
+            .capabilities(Some(CapabilityDeclarations {
+                provides: ["compaction-provider/v2", "compaction-sealed-history/v1"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                requires: Vec::new(),
+                must_never_reach: Vec::new(),
+            }))
             .build();
         register(connection_file, manifest, Self).await
     }

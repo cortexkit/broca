@@ -976,7 +976,7 @@
   ]
 ]
 == a message, read
-sha256:dcfcfb72d5fc5c2fff8df540af6e08a5c9b99618630d75d5a510339c61522db2 (2095 bytes)
+sha256:2ef79f400489a02e711d2bdffd9eeb8247cda56ae0247b17b668e576b13e8616 (2160 bytes)
 == its digests
 [
   "581651ce9ce557aa20b5db4b6d62ddaa3a9bf9de2b353162562e77cbeee80342",
@@ -1199,6 +1199,10 @@ sha256:dcfcfb72d5fc5c2fff8df540af6e08a5c9b99618630d75d5a510339c61522db2 (2095 by
   "part_keys": [
     "m4#0"
   ],
+  "reply_model": {
+    "model": "m",
+    "provider": "stub"
+  },
   "role": "assistant",
   "run": {
     "episode": "r1",

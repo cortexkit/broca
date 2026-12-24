@@ -106,6 +106,12 @@ receipt. A process restart loses every receipt, including for resumed runs. Ther
 socket warmup or cut-response continuation. Recorded profile absence remains legacy on resume;
 the renderer ABI does not change.
 
+The socket takes the proxy that is set on the computer, as HTTPS requests do (see "A proxy between
+the runner and the provider" in [module-surface.md](module-surface.md)). It asks the proxy for a
+tunnel within the 15 seconds the whole connect has, and TLS and the upgrade run inside it. A proxy
+that opens no tunnel is a failed connection like the others below, and the HTTPS request that
+follows goes through the same proxy.
+
 A failed connection/upgrade (including timeout, and an HTTP refusal other than a 401, a 429 or
 a refusal carrying `Retry-After`) falls back to HTTPS **before any
 response.create was sent**, within that same model attempt. The fallback is not an extra
@@ -146,13 +152,16 @@ written. The step retries for up to 30 minutes from the first such failure, with
 backoff capped at 60 seconds. Time in which the computer has no network at all doesn't count, and
 no attempt is made in it (see "Waiting without a network" in
 [module-surface.md](module-surface.md)). The retries do not spend the ordinary send or waiting budgets.
-If the cutoff arrives without a connection, the step ends with transient `connection_failed`;
+If the cutoff arrives without a connection, the step ends with transient `connection_failed`, or
+`proxy_unreachable` when the computer's proxy was the reason;
 no new attempt starts at or after the cutoff. A connection that fails on the provider's
 certificate waits as long only for a host that answered earlier in the same process, where a
 login page may have come between. For a host that never answered, the step waits two minutes, and
 once a step has given up on the host's certificate, later steps end at once until it answers.
 Such a step ends permanent, with `tls_untrusted` (an issuer neither the built-in list nor
-this computer's list trusts), `tls_expired` (outside its dates) or `tls_wrong_host`. While a step
+this computer's list trusts), `tls_expired` (outside its dates) or `tls_wrong_host`. A proxy that
+refuses the connection (`proxy_refused`) is treated in the same way. One that wants a sign-in
+(`proxy_wants_sign_in`) gets the two minutes also for a host that answered earlier. While a step
 waits for a connection, its `awaits.message` is the runner's "Waiting for the network." A failed WebSocket upgrade followed by an HTTPS
 connect failure qualifies, since the upgrade carries no model input. A failed request that may
 have written its body or sent its WebSocket request frame does not qualify.

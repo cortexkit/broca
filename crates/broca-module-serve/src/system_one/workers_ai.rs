@@ -293,11 +293,11 @@ impl WorkersAi {
                 self.attempt_timeout.as_millis()
             )))),
             // reqwest's error text names the URL, which holds the account id: only the kind of
-            // failure is kept.
+            // failure is kept, or what this computer's proxy did.
             // A connect error comes from the connector, before any request byte is written.
             // A connect that timed out stays a transport failure, like every timeout.
             Ok(Err(error)) if error.is_connect() && !error.is_timeout() => Err(Box::new(
-                ProviderReply::Unconnected("the connection failed".to_owned()),
+                ProviderReply::Unconnected(broca_provider::proxy::why_unconnected(&error)),
             )),
             Ok(Err(error)) => Err(Box::new(ProviderReply::Transport(if error.is_timeout() {
                 "the request timed out".to_owned()

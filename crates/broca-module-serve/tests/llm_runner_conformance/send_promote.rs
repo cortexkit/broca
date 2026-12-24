@@ -97,5 +97,7 @@ async fn the_kits_promotion_cases_pass() {
     );
     // The last one asks a runner that doesn't declare the group.
     assert_eq!(of_promotion.len(), passed.len() + 1, "{of_promotion:#?}");
+    // Its services still have files open in the folder, which Windows then refuses to delete.
+    drop(subject);
     broca_test_support::remove_rig_dir(&scratch);
 }

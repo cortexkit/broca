@@ -24,7 +24,7 @@ Pending {
 == control stream
 sha256:8b8aef655af5294ce1b855f58a3f7354a1bc16d0530d0168df0964bc1e184c31 (5195 bytes)
 == display facts, tools, rich ui (true, false, false), page (None, None)
-sha256:081554dab9502f8b9e0bf562b8c00fe7e809cadab9d3e626b8954aad678151d9 (6226 bytes)
+sha256:39ae1583e96157e8b21d8a42c3f095660382e3b47bc476bc5142fe1befb5b8df (6492 bytes)
 == display facts, tools, rich ui (true, false, false), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -65,7 +65,7 @@ Object {
     "next_from_ordinal": Number(2),
 }
 == display facts, tools, rich ui (true, false, false), page (Some(2), Some(3))
-sha256:a23f732b71a6b4b5d3dc54d8d7d4cc18197c33974913bad9d1121a3e22adf4f1 (3812 bytes)
+sha256:759ce77b45d1698d191bf1427fff3b8a83056f12911693295e0fb6013c355a69 (3945 bytes)
 == display facts, tools, rich ui (false, true, false), page (None, None)
 sha256:65d5ea73b47b127ab6f8450c844801dff02e35fc7e8c6cd1ca08d89224871224 (5675 bytes)
 == display facts, tools, rich ui (false, true, false), page (Some(1), Some(1))
@@ -159,7 +159,7 @@ Object {
 == display facts, tools, rich ui (false, false, true), page (Some(2), Some(3))
 sha256:45439c0adeb08b576f67068380a09b219453a0ef32a3fe75dbce6e7faeff5b86 (3245 bytes)
 == display facts, tools, rich ui (true, true, true), page (None, None)
-sha256:b6f34ce6448241975ed546f1a66501da4dc83e4ff56703d7574409de5652580b (6497 bytes)
+sha256:6204e25810cc72b6fd821b097889bde7c2077ad071e8fee422c0c9bd5f8850cf (6763 bytes)
 == display facts, tools, rich ui (true, true, true), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -210,7 +210,7 @@ Object {
     "tools_run_id": String("i1"),
 }
 == display facts, tools, rich ui (true, true, true), page (Some(2), Some(3))
-sha256:272b85ca6023464ff4ae468fe4a1e1aa7d50a677930d78a339eac9d077371183 (4083 bytes)
+sha256:ad3c71fff1c7b947e9b53cecd9c92471489948c2806096d0dd097de5fc87a327 (4216 bytes)
 == the sends the session recorded
 [
     Object {

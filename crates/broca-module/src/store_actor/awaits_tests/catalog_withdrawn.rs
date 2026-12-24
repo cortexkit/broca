@@ -275,7 +275,8 @@ async fn a_due_turn_refused_for_its_model_list_reports_its_cause_everywhere() {
 /// session and its state root.
 #[tokio::test]
 async fn a_due_turn_refused_for_anything_else_keeps_its_record() {
-    let refusal = RunError::Transient("no model catalog".into());
+    // One that waiting can't help, because a due turn waits minutes for any other.
+    let refusal = RunError::WaitingCantHelp("no model catalog".into());
     let (rig, commands, served) = refuse_a_due_turn("no-catalog-due", refusal).await;
     let status = actor_read(&commands, StoreReadRequest::RunStatus(RunId("r1".into()))).await;
     assert!(status.get("awaits").is_none(), "{status}");

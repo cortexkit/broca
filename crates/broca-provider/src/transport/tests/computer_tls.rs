@@ -41,7 +41,7 @@ struct TlsServer {
     observed: Arc<Mutex<Vec<Observed>>>,
 }
 
-fn server_config(
+pub(super) fn server_config(
     cert_b64: &str,
     key_b64: &str,
     alpn: Vec<Vec<u8>>,
@@ -75,7 +75,7 @@ fn server_config(
     Arc::new(config)
 }
 
-fn read_head<S: Read>(stream: &mut S) -> Option<String> {
+pub(super) fn read_head<S: Read>(stream: &mut S) -> Option<String> {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while head.len() < 16 * 1024 {
@@ -529,24 +529,48 @@ fn run_in_child(case: &str, ssl_cert_file_contents: Option<&str>, nonexistent_fi
         )
         .expect("write test root PEM");
     }
+    run_child(
+        CHILD_TEST_NAME,
+        &[
+            (CHILD_CASE_ENV, std::ffi::OsStr::new(case)),
+            ("SSL_CERT_FILE", cert_path.as_os_str()),
+        ],
+    );
+    if !nonexistent_file {
+        let _ = std::fs::remove_file(&cert_path);
+    }
+}
+
+/// Runs the test `name` of this binary in a process of its own that has `variables` and none of
+/// this one's proxy settings. The variables' values name the case in a failure.
+pub(in crate::transport) fn run_child(name: &str, variables: &[(&str, &std::ffi::OsStr)]) {
+    let scratch = broca_test_support::scratch_root();
+    let case = variables[0].1.to_string_lossy();
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let unique = format!("{case}-{}", started.as_nanos());
     let stdout_path = scratch.join(format!("{unique}.stdout"));
     let stderr_path = scratch.join(format!("{unique}.stderr"));
     let stdout_file = File::create(&stdout_path).expect("create child stdout file");
     let stderr_file = File::create(&stderr_path).expect("create child stderr file");
 
     let mut command = Command::new(std::env::current_exe().expect("current test binary"));
+    for proxy in ["http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
+        command
+            .env_remove(proxy)
+            .env_remove(proxy.to_ascii_uppercase());
+    }
     command
         .arg("--exact")
-        .arg(CHILD_TEST_NAME)
+        .arg(name)
         .arg("--nocapture")
         .arg("--test-threads=1")
-        .env(CHILD_CASE_ENV, case)
-        .env("SSL_CERT_FILE", &cert_path)
         .env_remove("SSL_CERT_DIR")
-        .env("NO_PROXY", "localhost,127.0.0.1")
+        .envs(variables.iter().copied())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
-    let mut child = command.spawn().expect("spawn TLS test child process");
+    let mut child = command.spawn().expect("spawn the test's child process");
     let deadline = std::time::Instant::now() + broca_test_support::EVENT_HANG_GUARD;
     let mut timed_out = true;
     while std::time::Instant::now() < deadline {
@@ -564,11 +588,8 @@ fn run_in_child(case: &str, ssl_cert_file_contents: Option<&str>, nonexistent_fi
     let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
     let _ = std::fs::remove_file(&stdout_path);
     let _ = std::fs::remove_file(&stderr_path);
-    if !nonexistent_file {
-        let _ = std::fs::remove_file(&cert_path);
-    }
     assert!(
-        !timed_out && status.success(),
+        !timed_out && status.success() && stdout.contains("1 passed"),
         "child case {case} failed (timed_out={timed_out}, status={status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
