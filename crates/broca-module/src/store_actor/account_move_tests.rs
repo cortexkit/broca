@@ -29,7 +29,7 @@ use crate::actor::SendOutcome;
 use crate::executor::{RunExecutor, StoreRunEnd, StoreRunError, StoreRunJob, StoreRunMode};
 
 /// The selection routing gave the run for `account`.
-fn routed(account: &str) -> broca_records::record::AuthSelection {
+pub(super) fn routed(account: &str) -> broca_records::record::AuthSelection {
     serde_json::from_value(json!({
         "credential_id": format!("cred-{account}"),
         "account_ref": account,

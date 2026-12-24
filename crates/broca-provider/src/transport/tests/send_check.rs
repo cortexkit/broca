@@ -510,6 +510,94 @@ async fn a_held_back_uncompressed_resend_keeps_the_refused_steps_record() {
     }
 }
 
+/// How each attempt of a step goes, one answer at a time.
+#[derive(Clone, Copy, PartialEq)]
+enum Next {
+    /// Allowed, and the provider answers 503.
+    Busy,
+    /// Allowed, but no connection to the provider opens.
+    Unreachable,
+    Held,
+}
+
+struct Plan {
+    next: Mutex<std::collections::VecDeque<Next>>,
+    fail_connects: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl BeforeAttempt for Plan {
+    async fn check(&self) -> Result<(), ProviderError> {
+        match self.next.lock().unwrap().pop_front().unwrap() {
+            Next::Busy => Ok(()),
+            Next::Unreachable => {
+                self.fail_connects.store(1, Ordering::SeqCst);
+                Ok(())
+            }
+            Next::Held => Err(withdrawn()),
+        }
+    }
+}
+
+/// The retries reported at a refusal are the requests that were sent, minus one. An attempt that
+/// never connected sent none, and neither did the refused one, though both were counted when
+/// their retry was scheduled.
+#[tokio::test]
+async fn a_refusal_reports_one_retry_less_than_the_requests_sent() {
+    use Next::*;
+    for (plan, retries) in [
+        (&[Unreachable, Held][..], 0),
+        (&[Unreachable, Unreachable, Unreachable, Held], 0),
+        (&[Busy, Unreachable, Held], 0),
+        (&[Unreachable, Busy, Held], 0),
+        (&[Busy, Busy, Held], 1),
+        (&[Busy, Unreachable, Busy, Busy, Held], 2),
+    ] {
+        let sent = plan.iter().filter(|next| **next == Busy).count();
+        let server = ScriptedServer::start(
+            std::iter::repeat_with(|| answer(503, b"busy"))
+                .take(sent)
+                .collect(),
+        )
+        .await;
+        let mut provider = retry_test_provider(&server, 0);
+        use_virtual_retry_waits(&mut provider);
+        let check = Plan {
+            next: Mutex::new(plan.iter().copied().collect()),
+            fail_connects: provider.client.fail_connects.clone(),
+        };
+        provider.client = provider.client.clone().with_send_check(Arc::new(check));
+        let events = step(
+            &provider,
+            CallOptions::new(vec![]),
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(server.request_bodies().len(), sent);
+        assert_blocked(&events, retries);
+        assert_eq!(attempt_records(&events).len(), plan.len() - 1);
+    }
+}
+
+/// The held-back attempt had already sent its request once, with a gzip body the provider
+/// refused. That send counts as a request too.
+#[tokio::test]
+async fn a_held_back_uncompressed_resend_counts_the_refused_send() {
+    let server = ScriptedServer::start(vec![answer(503, b"busy"), NOT_ACCEPTED]).await;
+    let mut provider = compressing_provider(&server, YesFor::new(2, &server.order));
+    use_virtual_retry_waits(&mut provider);
+    let events = step(&provider, long_prompt(), None, CancellationToken::new()).await;
+    assert_eq!(server.request_bodies().len(), 2);
+    assert_blocked(&events, 1);
+    let records = attempt_records(&events);
+    let statuses: Vec<_> = records
+        .iter()
+        .map(|record| (record.attempt, record.http_status))
+        .collect();
+    assert_eq!(statuses, [(0, Some(503)), (1, Some(415))]);
+}
+
 /// The module stops right after a request was held back: before its attempt, after its
 /// reservation, or as an uncompressed resend. The stop finds nothing in flight. Were the attempt
 /// still open, the stop would wait its full time for a record that nobody hands over.

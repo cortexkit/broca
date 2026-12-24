@@ -4059,6 +4059,8 @@ struct Step {
     usage: Usage,
     usage_owned_by_cut: bool,
     finish_reason: FinishReason,
+    /// The retries made inside the step's provider calls. What the loop itself sends again under
+    /// another account, model or form isn't one of them, unless `client_fallback` sent it.
     retries_used: u32,
     served: Served,
     cuts: Vec<broca_protocol::provider::ToolArgsTrailingGarbage>,

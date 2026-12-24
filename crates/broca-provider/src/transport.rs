@@ -3040,14 +3040,7 @@ where
             AttemptStop::Ended(result) if trace.withheld => {
                 let error = result.expect_err("a withheld attempt fails").error;
                 return Err(trace
-                    .end_withheld(
-                        error,
-                        &request,
-                        request_digest,
-                        attempt_index,
-                        &step_seal,
-                        tx,
-                    )
+                    .end_withheld(error, &request, request_digest, &attempts, &step_seal, tx)
                     .await);
             }
             stop => stop,
@@ -3184,13 +3177,13 @@ where
         // Only after the record is queued to the run loop: an actor waiting on the seal then
         // proceeds knowing the record took the ordinary path and is not the seal's to write.
         step_seal.end_attempt();
+        attempts.note_attempt(trace.model_request_may_be_written);
         match result {
             Ok(completion) => return Ok((completion, attempts.retries_used())),
             Err(mut failure) => {
                 #[cfg(test)]
                 attempt_effect_hooks::at(attempt_effect_hooks::Boundary::FailedAttempt);
                 if let Some(failed_at) = unconnectable_at {
-                    let retries = attempts.retries_used();
                     match network
                         .wait(
                             &backoff,
@@ -3203,7 +3196,7 @@ where
                     {
                         Ok(true) => attempts.note_network_retry(),
                         Ok(false) => return Ok((Vec::new(), 0)),
-                        Err(error) => return Err((error, retries)),
+                        Err(error) => return Err((error, attempts.retries_used())),
                     }
                     use_escape_client = false;
                     continue;

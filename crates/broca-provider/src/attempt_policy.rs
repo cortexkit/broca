@@ -43,6 +43,8 @@ pub(crate) struct AttemptState {
     /// Zero-based index in the ordinary retry schedule.
     attempt_index: usize,
     network_retries: usize,
+    /// Attempts whose request may have reached the provider, unlike those that never connected.
+    requests_sent: u32,
     refreshes: usize,
     rejection_recovered: bool,
     decode_retries: usize,
@@ -66,6 +68,19 @@ impl AttemptState {
 
     pub(crate) fn attempt_index(&self) -> usize {
         self.attempt_index + self.network_retries
+    }
+
+    /// Count a finished attempt whose request may have been written.
+    pub(crate) fn note_attempt(&mut self, may_be_written: bool) {
+        self.requests_sent += u32::from(may_be_written);
+    }
+
+    /// The retries a step reports when a check holds its next request back: the requests sent
+    /// minus one. The retry just held back was already scheduled, so [`Self::retries_used`]
+    /// counts it. `earlier_send` says the held-back attempt had already sent its request once, with
+    /// a gzip body the provider refused.
+    pub(crate) fn retries_sent(&self, earlier_send: bool) -> u32 {
+        (self.requests_sent + u32::from(earlier_send)).saturating_sub(1)
     }
 
     /// Reserve the next ordinal without spending an ordinary attempt or wait.

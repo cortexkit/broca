@@ -79,45 +79,43 @@ impl AttemptTrace {
             || self.transport.as_deref() == Some("websocket") && !self.model_request_may_be_written
     }
 
-    /// End the step whose attempt was held back, and return its error with the retries sent. A
-    /// reservation made before the refusal is closed as never sent. The held-back request gets
-    /// no attempt record, but a compressed send the provider refused in the same attempt does.
+    /// End the step whose attempt was held back, and return its error with the retries sent. The
+    /// held-back request counts as neither a send nor a retry and gets no attempt record, but a
+    /// send with a gzip body that the provider refused earlier in the same attempt does. A reservation made before
+    /// the refusal is closed as never sent.
     pub(super) async fn end_withheld(
         mut self,
         error: ProviderError,
         request: &PreparedHttpRequest,
         digest: &RequestDigest,
-        attempt_index: usize,
+        attempts: &AttemptState,
         step_seal: &StepSeal<'_>,
         tx: &mpsc::Sender<NormalizedEvent>,
     ) -> (ProviderError, u32) {
         let closed = self
             .settle_send(digest, AttemptOutcome::Cancelled, None)
             .await;
-        let retries = match self.refused_send.take() {
-            None => attempt_index.saturating_sub(1),
-            Some(mut refused) => {
-                if refused.attempt_hook.is_none() {
-                    refused.cache_evidence = refused
-                        .cache_work
-                        .finish(
-                            request,
-                            &digest.sha256,
-                            refused.sent_at_ms,
-                            refused.served_account_ref.clone(),
-                        )
-                        .await;
-                }
-                let ordinal = attempt_index + step_seal.first_attempt as usize;
-                publish_attempt(
-                    tx,
-                    refused.into_attempt(ordinal, digest, AttemptOutcome::HttpError),
-                )
-                .await;
-                attempt_index
+        let retries = attempts.retries_sent(self.refused_send.is_some());
+        if let Some(mut refused) = self.refused_send.take() {
+            if refused.attempt_hook.is_none() {
+                refused.cache_evidence = refused
+                    .cache_work
+                    .finish(
+                        request,
+                        &digest.sha256,
+                        refused.sent_at_ms,
+                        refused.served_account_ref.clone(),
+                    )
+                    .await;
             }
-        };
+            let ordinal = self.attempt_ordinal as usize;
+            publish_attempt(
+                tx,
+                refused.into_attempt(ordinal, digest, AttemptOutcome::HttpError),
+            )
+            .await;
+        }
         step_seal.end_attempt();
-        (closed.err().unwrap_or(error), retries as u32)
+        (closed.err().unwrap_or(error), retries)
     }
 }
