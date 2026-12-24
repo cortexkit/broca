@@ -515,9 +515,8 @@ Commands a person is most likely to use:
 
 ## Troubleshooting
 
-`ck doctor` lists the Model Runner among the modules without checks of its own. Its generic
-checks still apply: whether the program is installed, and whether the module is running and
-healthy. For details, run:
+`ck doctor` checks the Model Runner's settings file, data folder, databases, disk space and model
+list, and says what to do about each problem it finds. For its state right now, run:
 
 ```sh
 ck health broca --verbose
@@ -526,6 +525,13 @@ ck health broca --verbose
 **It reports "degraded" right after it starts.** When the CortexKit service manages settings,
 the Model Runner waits for usable settings before it serves sessions. Until then, health says
 what it is waiting for, and session calls are asked to retry.
+
+**No chat works after I edited the settings file.** The file has a mistake, often a missing comma
+or quotation mark. `ck health broca` names the file, and the setting if only one is wrong. Chats
+go on as soon as the file is right; you don't have to restart anything.
+
+**It says that a damaged database was replaced.** Your chats aren't kept in those databases.
+`ck doctor` says what was lost, and the old file stays in the data folder until you delete it.
 
 **A settings change didn't take effect.** Most settings apply only the next time the Model
 Runner starts with the new settings. Health can list settings waiting for a restart, but not for

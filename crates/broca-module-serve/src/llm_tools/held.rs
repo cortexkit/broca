@@ -19,6 +19,8 @@ type Answer = Result<Box<RawValue>, Vec<u8>>;
 /// Each further failure doubles it, up to [`RETRY_MAX_MS`]; a refusal naming a longer
 /// `retry_after_ms` waits that long instead.
 pub const RETRY_FIRST_MS: i64 = 30_000;
+/// How often what is past its retention is deleted.
+const SWEEP_EVERY_MS: i64 = 60_000;
 pub const RETRY_MAX_MS: i64 = 30 * 60 * 1000;
 
 /// When an authorized call may be dispatched again. `due_at_ms` is `i64::MAX` while an attempt
@@ -244,11 +246,27 @@ impl HeldCalls {
     /// waiting on a filed card. Authorized calls deliberately have no deadline here: only their
     /// provider execution may settle them.
     pub fn expire_due(&self, now_ms: i64) -> Result<(), broca_store::grants::GrantsError> {
+        self.pass(now_ms, &mut None)
+    }
+
+    /// One pass of the timer at `now_ms`: ends the calls whose deadline came, deletes what is past
+    /// its retention, and dispatches the authorized calls that are due. The deletion reads every
+    /// consent card kept, and nothing waits for it, so it runs once a minute, counted from
+    /// `swept_ms`, the last pass that ran it.
+    pub fn pass(
+        &self,
+        now_ms: i64,
+        swept_ms: &mut Option<i64>,
+    ) -> Result<(), broca_store::grants::GrantsError> {
         for batch_id in self.store.due_waiting(now_ms)? {
             self.store
                 .expire_held(&batch_id, &not_started("pending"), now_ms)?;
         }
-        self.store.sweep(now_ms)?;
+        // A clock set back must not put the next deletion off by as much.
+        if swept_ms.is_none_or(|at| now_ms < at || now_ms >= at.saturating_add(SWEEP_EVERY_MS)) {
+            self.store.sweep(now_ms)?;
+            *swept_ms = Some(now_ms);
+        }
         let dispatch = self
             .dispatch
             .lock()
@@ -267,11 +285,12 @@ impl HeldCalls {
         let service = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            let mut swept_ms = None;
             loop {
                 tokio::select! {
                     _ = stop.cancelled() => return,
                     _ = interval.tick() => {
-                        if let Err(error) = service.expire_due(epoch_ms()) {
+                        if let Err(error) = service.pass(epoch_ms(), &mut swept_ms) {
                             log_held_deadline_sweep_failed(&error);
                         }
                     }

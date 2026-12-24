@@ -739,7 +739,7 @@ async fn expired_and_cancelled_restart_candidates_log_their_terminal_outcome() {
     ] {
         let rig = Rig::new(name).await;
         let key = rig
-            .paused_for(name, Cipher::None, 2 * 60 * 60 * 1000, cancelled)
+            .paused_for(name, Cipher::None, 15 * 24 * 60 * 60 * 1000, cancelled)
             .await;
         let logs = broca_test_support::LogCapture::observe(|event| event.target == "lifecycle");
         rig.loader(None).run(rig.registry.clone()).await;

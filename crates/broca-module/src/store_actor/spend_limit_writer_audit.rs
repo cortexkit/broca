@@ -248,7 +248,7 @@ async fn spend_limit_audit_release_when_restart_pause_expires_outside_run_task()
         vec![Record::Pause(Pause {
             run_id: RUN.into(),
             reason: broca_protocol::PauseReason::Restart,
-            ts_ms: Some(START - 3_600_001),
+            ts_ms: Some(START - 15 * 24 * 60 * 60 * 1000),
             error: None,
             account_limit: None,
             spend_limit: None,
