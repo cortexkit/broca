@@ -334,6 +334,26 @@ fn models_for_live_calls_are_left_out_of_the_served_list() {
     );
 }
 
+/// A provider id may start with a digit. `served_from` checks the whole list with the contract.
+#[test]
+fn a_provider_whose_id_starts_with_a_digit_is_served() {
+    let row = |npm: &str| {
+        json!({
+            "existence": "present",
+            "wire.npm": {"value": npm, "from": "test"},
+            "wire.api": {"value": "https://api.302.ai/v1", "from": "test"},
+        })
+    };
+    let serves = served_from(json!({
+        "302ai/kimi-k3": row("@ai-sdk/openai-compatible"),
+        "302ai/unsupported": row("other-sdk"),
+    }));
+    let entry = &serves.list_for(Some("broca")).unwrap()[0];
+    assert_eq!(entry.provider, "302ai");
+    assert_eq!(entry.models, ServesModels::All);
+    assert_eq!(entry.except.as_deref().unwrap(), ["unsupported"]);
+}
+
 #[tokio::test]
 async fn role_describe_serves_tracks_complete_catalog_and_gateway_snapshots() {
     let dir = tmpdir("describe-serves");
