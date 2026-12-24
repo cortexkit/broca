@@ -280,8 +280,31 @@ mod tests {
             .expect("the check lets the lock go");
     }
 
+    /// The folders this process copied databases into and that are still there.
+    fn copies() -> Vec<std::ffi::OsString> {
+        let prefix = format!("broca-doctor-{}-", std::process::id());
+        std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().starts_with(&prefix))
+            .collect()
+    }
+
+    /// A copy names the person's chats and folders, so none may outlive its check. Other tests in
+    /// this process may be in the middle of one, so this waits for those to end.
+    fn assert_no_copy_is_left() {
+        broca_test_support::wait_until_sync("the checked copies to be deleted", || {
+            let left = copies();
+            left.is_empty()
+                .then_some(())
+                .ok_or_else(|| format!("{left:?}"))
+        });
+    }
+
     /// The index of a stopped broca, with the files SQLite leaves beside it: whole, it brings no
-    /// finding, and damaged it is named. Neither check writes to the data folder.
+    /// finding, and damaged it is named. Neither check writes to the data folder or leaves its
+    /// copy behind.
     #[test]
     fn the_index_of_a_stopped_broca_is_checked_with_its_newest_changes() {
         let fixture = Fixture::new("store-stopped");
@@ -293,6 +316,7 @@ mod tests {
         for id in ["store.in_use", "store.corrupt", "store.not_checked"] {
             assert!(!has(&findings, id), "{id}");
         }
+        assert_no_copy_is_left();
 
         // Damage in the database itself, with an empty file of newest changes beside it.
         rusqlite::Connection::open(&path)
@@ -311,6 +335,7 @@ mod tests {
         assert!(!has(&findings, "store.in_use"));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(std::fs::read(sidecar(&path, "-wal")).unwrap(), b"");
+        assert_no_copy_is_left();
     }
 
     #[test]

@@ -55,8 +55,8 @@ const SYSTEM_ONE_RELEASE_WAIT: Duration = Duration::from_secs(5);
 /// sends read the session store before it lists every session's head.
 const LEASE_SWEEP_DELAY: Duration = Duration::from_secs(300);
 
-/// Set from the first database a start opens until the start serves. An error in between may be
-/// damage that no open noticed.
+/// Set from the first database a start opens until the start serves. An error in between may come
+/// from damage that no open noticed.
 static OPENING_DATABASES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
@@ -80,7 +80,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         tracing::error!(target: "lifecycle", %error, "ck-broca stops because of an error");
         if OPENING_DATABASES.load(std::sync::atomic::Ordering::Relaxed) {
             if let Ok(root) = broca_module_serve::state_root::resolve_state_root() {
-                broca_module_serve::start_databases::note_failed_start(&root);
+                broca_module_serve::start_databases::note_failed_start(&root, error);
             }
         }
     }

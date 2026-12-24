@@ -317,6 +317,14 @@ fn needs_key(slot: &StoreSlot) -> bool {
 /// connected.
 pub(crate) fn key_missing(vault_connected: bool) -> bool {
     static MISSING: KeyMissing = KeyMissing(std::sync::Mutex::new(None));
+    #[cfg(test)]
+    if let Some(missing) = TEST_SLOT.with_borrow(|test| {
+        let (slot, missing) = test.as_ref()?;
+        let now = tokio::time::Instant::now();
+        Some(missing.observe(vault_connected && needs_key(slot), now))
+    }) {
+        return missing;
+    }
     let slot = PUBLISHED
         .get()
         .and_then(|published| published.read().ok()?.clone());
@@ -324,6 +332,14 @@ pub(crate) fn key_missing(vault_connected: bool) -> bool {
         vault_connected && slot.is_some_and(|slot| needs_key(&slot)),
         tokio::time::Instant::now(),
     )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands in for the published slot on this thread, with a wait of its own, so that a test of
+    /// the health reply doesn't meet the slot and the probes of other tests in the process.
+    pub(crate) static TEST_SLOT: std::cell::RefCell<Option<(StoreSlot, KeyMissing)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Deployment-key state and process-lifetime storage/run-loop timings and seal statistics.
