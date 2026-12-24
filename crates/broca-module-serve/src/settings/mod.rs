@@ -6,18 +6,27 @@
 //! JSON text takes [`Settings::text`]: the document as plain JSON, which the readers' JSONC
 //! parsing accepts unchanged.
 //!
-//! The document is always in the shapes of broca's settings schema (`schema.json`). A file
-//! written in a shape broca accepted before is converted as it is read ([`convert`]), and the
-//! conversion's notes are logged at start.
+//! The document is always in the shapes of broca's settings schema (`schema.json`), read as
+//! written: a file written in an older shape is never converted or rewritten here.
 
 use serde_json::{Map, Value};
 
-pub mod convert;
 pub mod gate;
 pub mod review;
-pub mod rewrite;
 
-use crate::config_home::ConfigHome;
+/// The settings file the service reads for broca under managed settings:
+/// `<config home>/cortexkit/broca.jsonc`, with the config home resolved exactly as the service
+/// resolves it. `Err` when that home would be relative, which the service refuses.
+pub fn daemon_settings_file() -> Result<std::path::PathBuf, String> {
+    let home = std::path::PathBuf::from(cortexkit_store_types::resolve_config_home());
+    if !home.is_absolute() {
+        return Err(format!(
+            "the config home {} isn't an absolute path: set XDG_CONFIG_HOME or HOME",
+            home.display()
+        ));
+    }
+    Ok(home.join("cortexkit").join("broca.jsonc"))
+}
 
 /// The settings document and where it came from.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,8 +34,6 @@ pub struct Settings {
     root: Map<String, Value>,
     /// `root` as plain JSON.
     text: String,
-    /// What converting the document from older shapes changed, one line per key.
-    notes: Vec<String>,
     /// Where the document came from, named in refusals: a file path, or `broca.jsonc` for text
     /// handed in directly.
     source: String,
@@ -40,18 +47,20 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// `broca.jsonc` at its resolved path (`$BROCA_CONFIG_PATH`, else the shared config home).
-    /// An absent file, or a config home that can't be resolved, is an empty document, so every
-    /// section keeps its default. A file that can't be read or parsed refuses start.
+    /// `broca.jsonc` at the path broca reads it from: `$BROCA_CONFIG_PATH` when set and non-empty,
+    /// else [`daemon_settings_file()`] (the service's settings file). An absent file, or a config
+    /// home that can't be resolved, is an empty document, so every section keeps its default. A
+    /// file that can't be read or parsed refuses start.
     pub fn read_file() -> Result<Self, String> {
-        let path = match crate::config_home::config_file(
-            crate::cache_routing::CONFIG_PATH_ENV,
-            "broca.jsonc",
-        ) {
-            ConfigHome::Resolved { path, .. } => path,
-            ConfigHome::Unresolvable => return Ok(Self::default()),
-        };
-        Self::read(&path)
+        if let Some(explicit) = std::env::var_os(crate::cache_routing::CONFIG_PATH_ENV)
+            .filter(|value| !value.is_empty())
+        {
+            return Self::read(&std::path::PathBuf::from(explicit));
+        }
+        match daemon_settings_file() {
+            Ok(path) => Self::read(&path),
+            Err(_) => Ok(Self::default()),
+        }
     }
 
     /// The document in the file at `path`; an absent file is an empty document.
@@ -80,18 +89,14 @@ impl Settings {
         let text = crate::cache_routing::strip_trailing_commas(
             &crate::cache_routing::strip_jsonc_comments(text),
         );
-        let root = serde_json::from_str(&text)
+        // Read as written, never converted from an older shape: the service checks the same
+        // bytes against the schema (`review`), so a shape it refuses must refuse here too.
+        let root: Map<String, Value> = serde_json::from_str(&text)
             .map_err(|error| format!("parse broca config {source}: {error}"))?;
-        let converted =
-            convert::convert(&root).map_err(|error| format!("broca config {source}: {error}"))?;
         // A daemon without managed settings does not validate the file against the schema.
         // Refuse unknown root keys here too, before any section reader can ignore them.
         let declared = &schema_document()["properties"];
-        if let Some((key, value)) = converted
-            .document
-            .iter()
-            .find(|(key, _)| declared.get(*key).is_none())
-        {
+        if let Some((key, value)) = root.iter().find(|(key, _)| declared.get(*key).is_none()) {
             let members = value
                 .as_object()
                 .into_iter()
@@ -107,12 +112,10 @@ impl Settings {
                 "broca config {source}: unknown setting {key}{members}"
             ));
         }
-        let mut settings = Self::from_root(converted.document, source);
-        settings.notes = converted.notes;
-        Ok(settings)
+        Ok(Self::from_root(root, source))
     }
 
-    /// A view the daemon delivered, already in the schema's shapes: not converted. A view that
+    /// A view the daemon delivered, already in the schema's shapes: never converted. A view that
     /// isn't an object is read as the empty document; the schema never admits one.
     pub fn from_view(view: &Value, source: &str) -> Self {
         let root = view.as_object().cloned().unwrap_or_default();
@@ -121,17 +124,12 @@ impl Settings {
 
     fn from_root(root: Map<String, Value>, source: String) -> Self {
         let text = Value::Object(root.clone()).to_string();
-        Self {
-            root,
-            text,
-            notes: Vec::new(),
-            source,
-        }
+        Self { root, text, source }
     }
 
-    /// Whether the converted document satisfies the schema advertised to the daemon.
-    /// The doctor uses this to leave schema-detectable problems to the service's settings
-    /// finding, and diagnoses only the derived-config failures that schema cannot express.
+    /// Whether the document satisfies the schema advertised to the daemon. The doctor uses this
+    /// to leave schema-detectable problems to the service's settings finding, and diagnoses only
+    /// the derived-config failures that schema cannot express.
     pub fn accepted_by_declared_schema(&self) -> bool {
         let context = subc_config::ValidationContext::new("broca", None);
         schema()
@@ -143,18 +141,6 @@ impl Settings {
                 &context,
             )
             .is_ok()
-    }
-
-    /// Log what converting the document from older shapes changed, so its owner can update the
-    /// file.
-    pub fn log_conversion(&self) {
-        for note in &self.notes {
-            tracing::warn!(
-                target: "config",
-                note = %note,
-                "broca.jsonc in an older shape",
-            )
-        }
     }
 
     /// The document as plain JSON text.
@@ -198,10 +184,9 @@ impl Settings {
 }
 
 /// The schema broca declares to the daemon's managed settings ([`gate`]). Several keys have a
-/// new shape or meaning in it (`max_same_account_wait`, `cache.provider_ttl`,
-/// `context_management`, `import.roots`,
-/// `account_selection.routing_module`); broca rewrites a file in the older shapes once at start
-/// (`rewrite`), so the daemon only ever reads these.
+/// shape or meaning here that differs from older files (`max_same_account_wait`,
+/// `cache.provider_ttl`, `context_management`, `import.roots`, `account_selection.routing_module`);
+/// files are read as written in these shapes, never rewritten.
 const SCHEMA: &str = include_str!("schema.json");
 
 /// broca's settings schema, as `config.declare` proposes it to the daemon.
@@ -230,46 +215,49 @@ mod tests {
     use super::Settings;
 
     #[test]
-    fn retired_tool_result_cut_setting_does_not_refuse_startup() {
+    fn retired_tool_result_cut_setting_refuses_startup_by_name() {
         assert!(super::schema_document()["properties"]
             .get("tool_results")
             .is_none());
         for cut in [false, true] {
             let file =
                 format!(r#"{{"tool_results": {{"cut": {cut}}}, "chatgpt_force_https": true}}"#);
-            let settings =
-                Settings::parse(&file).expect("a file with the retired switch is still accepted");
-            assert_eq!(settings.keys().collect::<Vec<_>>(), ["chatgpt_force_https"]);
-            assert_eq!(
-                settings.notes,
-                ["removed tool_results: oversized tool results are always cut"]
-            );
-
-            let (rewritten, notes) = super::rewrite::rewritten_text(&file)
-                .expect("the file can be rewritten before daemon validation")
-                .expect("the rewrite removes the retired switch");
-            assert_eq!(notes, settings.notes);
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&rewritten).unwrap(),
-                serde_json::json!({"chatgpt_force_https": true})
-            );
+            let error = Settings::parse(&file).unwrap_err();
+            assert!(error.contains("unknown setting tool_results"), "{error}");
+            let refusal = super::review::review(
+                super::schema(),
+                &serde_json::json!({"tool_results": {"cut": cut}}),
+            )
+            .unwrap_err();
+            assert_eq!(refusal.path, "/tool_results");
         }
     }
 
     /// Editors on Windows can save the file with a byte order mark. It reads like the same file
-    /// without one, and a rewrite leaves the mark.
+    /// without one, and reading leaves the file's bytes alone.
     #[test]
     fn a_byte_order_mark_changes_nothing() {
-        let file = "\u{feff}{\n  // Mine.\n  \"tool_results\": {\"cut\": true},\n  \"chatgpt_force_https\": true\n}\n";
-        let settings = Settings::parse(file).unwrap();
-        assert_eq!(settings.keys().collect::<Vec<_>>(), ["chatgpt_force_https"]);
-        let (rewritten, _) = super::rewrite::rewritten_text(file).unwrap().unwrap();
-        assert!(
-            rewritten.starts_with("\u{feff}{\n  // Mine.\n"),
-            "{rewritten:?}"
+        let marked = "\u{feff}{\n  // Mine.\n  \"storage_sync\": {\"full_flush\": true},\n  \"chatgpt_force_https\": true,\n}\n";
+        let unmarked = marked.strip_prefix('\u{feff}').unwrap();
+        assert_eq!(
+            Settings::parse(marked).unwrap(),
+            Settings::parse(unmarked).unwrap()
         );
-        assert!(!rewritten.contains("tool_results"));
-        assert_eq!(super::rewrite::rewritten_text(&rewritten).unwrap(), None);
+
+        let dir = broca_test_support::scratch_root().join(format!(
+            "settings-bom-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("broca.jsonc");
+        std::fs::write(&path, marked.as_bytes()).unwrap();
+        assert_eq!(
+            Settings::read(&path).unwrap().text(),
+            Settings::parse(unmarked).unwrap().text()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), marked.as_bytes());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -301,25 +289,159 @@ mod tests {
         std::fs::write(dir.join("broken.jsonc"), "{ not json").unwrap();
         let refused = Settings::read(&dir.join("broken.jsonc")).unwrap_err();
         assert!(refused.contains("broken.jsonc"), "{refused}");
+        std::fs::write(dir.join("not-utf8.jsonc"), [0xff, 0xfe, 0x00]).unwrap();
+        let refused = Settings::read(&dir.join("not-utf8.jsonc")).unwrap_err();
+        assert!(refused.contains("not-utf8.jsonc"), "{refused}");
+        let refused = Settings::read(&dir).unwrap_err();
+        assert!(refused.contains(&dir.display().to_string()), "{refused}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A current settings file gives the same settings under the service's review and when read
+    /// directly as a file, comments and trailing commas included.
     #[test]
-    fn conversion_warnings_have_fixed_message_and_note_field() {
-        let settings = Settings::parse(r#"{"tool_results": {"cut": true}}"#).unwrap();
-        let capture = broca_test_support::LogCapture::new();
-        capture.in_scope(|| settings.log_conversion());
-        let events: Vec<_> = capture
-            .events()
-            .into_iter()
-            .filter(|event| event.target == "config")
-            .collect();
-        assert_eq!(events.len(), 1, "{events:?}");
-        assert_eq!(events[0].level, tracing::Level::WARN);
-        assert_eq!(events[0].message(), "broca.jsonc in an older shape");
+    fn a_current_settings_file_gives_the_same_settings_with_and_without_the_gate() {
+        let text = r#"{
+            // A current settings file, with comments and trailing commas.
+            "chatgpt_force_https": true,
+            "storage_sync": {"full_flush": true},
+            "max_same_account_wait": 30,
+            "anthropic_fallbacks": {"mode": "server"},
+            "session_storage": {"encryption": "off"},
+            "cache": {"provider_ttl": {
+                "anthropic": {"kind": "markers", "primary": "1h", "ephemeral": "5m"},
+            }},
+            "context_management": {"default": {"kind": "none"}},
+        }"#;
+        let direct = Settings::parse(text).unwrap();
         assert_eq!(
-            events[0].fields.get("note").map(String::as_str),
-            Some("removed tool_results: oversized tool results are always cut")
+            direct.get("max_same_account_wait"),
+            Some(&serde_json::json!(30))
         );
+
+        let snapshot = subc_protocol::config::ConfigLayerSnapshot::file(
+            "broca",
+            subc_protocol::config::ConfigLayer::User,
+            "/synthetic/broca.jsonc",
+            Some(text.as_bytes().to_vec()),
+        );
+        let reply = super::review::review_request(
+            super::schema(),
+            &subc_protocol::config::ConfigReviewRequest::new(1, vec![snapshot], None),
+        );
+        assert!(reply.refusals.is_empty(), "{reply:?}");
+
+        let json = crate::cache_routing::strip_trailing_commas(
+            &crate::cache_routing::strip_jsonc_comments(text),
+        );
+        let user = serde_json::from_str::<serde_json::Value>(&json).unwrap();
+        let reviewed = super::review::review(super::schema(), &user).unwrap();
+        let managed = Settings::from_view(&reviewed.effective, "managed settings");
+        // The daemon's view also carries schema defaults (such as empty `projects` maps), so
+        // equality holds for what broca builds from the settings: each section's reader output.
+        assert_eq!(
+            managed.get("chatgpt_force_https"),
+            direct.get("chatgpt_force_https")
+        );
+        assert_eq!(
+            crate::config::StorageSyncConfig::from_settings(&managed).unwrap(),
+            crate::config::StorageSyncConfig::from_settings(&direct).unwrap()
+        );
+        assert_eq!(
+            crate::config::SessionStorageConfig::from_settings(&managed).unwrap(),
+            crate::config::SessionStorageConfig::from_settings(&direct).unwrap()
+        );
+        assert_eq!(
+            crate::config::AnthropicFallbackConfig::from_settings(&managed).unwrap(),
+            crate::config::AnthropicFallbackConfig::from_settings(&direct).unwrap()
+        );
+        assert_eq!(
+            crate::config::AccountLimitPauseConfig::from_settings(&managed).unwrap(),
+            crate::config::AccountLimitPauseConfig::from_settings(&direct).unwrap()
+        );
+        assert_eq!(
+            crate::context_management::ContextManagementConfig::from_settings(&managed).unwrap(),
+            crate::context_management::ContextManagementConfig::from_settings(&direct).unwrap()
+        );
+        assert_eq!(
+            crate::CacheTtlTable::from_settings(&managed).unwrap(),
+            crate::CacheTtlTable::from_settings(&direct).unwrap()
+        );
+    }
+
+    /// Without the gate, an old-shape key or value refuses, naming the key and the shape
+    /// expected in its place, instead of being dropped or converted.
+    #[test]
+    fn old_shape_values_refuse_naming_the_key_and_what_is_expected() {
+        use crate::config::{AccountLimitPauseConfig, AnthropicFallbackConfig};
+
+        for (text, key) in [
+            (r#"{"tool_results":{"cut":true}}"#, "tool_results"),
+            (r#"{"media":{"enabled":true}}"#, "media"),
+            (r#"{"billing":{}}"#, "billing"),
+            (r#"{"charge_basis":{}}"#, "charge_basis"),
+            (r#"{"account_limit_pause":true}"#, "account_limit_pause"),
+            (r#"{"refusal_fallback":{}}"#, "refusal_fallback"),
+            (r#"{"vault":{}}"#, "vault"),
+        ] {
+            let error = Settings::parse(text).unwrap_err();
+            assert!(error.contains(key), "{text}: {error}");
+        }
+
+        for value in [
+            r#""max""#,
+            r#"{"kind":"minutes","minutes":30}"#,
+            r#"{"kind":"max"}"#,
+        ] {
+            let text = format!(r#"{{"max_same_account_wait":{value}}}"#);
+            let settings = Settings::parse(&text).unwrap();
+            let error = AccountLimitPauseConfig::from_settings(&settings).unwrap_err();
+            assert!(error.contains("max_same_account_wait"), "{error}");
+            assert!(error.contains("integer from 0 through 60"), "{error}");
+        }
+
+        for (text, key) in [
+            (
+                r#"{"anthropic_fallbacks":{"server_side":true}}"#,
+                "anthropic_fallbacks.server_side",
+            ),
+            (
+                r#"{"anthropic_fallbacks":{"refusal_resend":{"enabled":true}}}"#,
+                "anthropic_fallbacks.refusal_resend",
+            ),
+        ] {
+            let settings = Settings::parse(text).unwrap();
+            let error = AnthropicFallbackConfig::from_settings(&settings).unwrap_err();
+            assert!(error.contains(key), "{text}: {error}");
+            assert!(error.contains("anthropic_fallbacks.mode"), "{error}");
+        }
+
+        for row in [
+            r#"{"primary":"1h","ephemeral":"5m"}"#,
+            r#"{"retention":"24h"}"#,
+            "{}",
+        ] {
+            let text = format!(r#"{{"cache":{{"provider_ttl":{{"anthropic":{row}}}}}}}"#);
+            let settings = Settings::parse(&text).unwrap();
+            let error = crate::CacheTtlTable::from_settings(&settings).unwrap_err();
+            assert!(
+                error.contains("cache.provider_ttl.anthropic"),
+                "{text}: {error}"
+            );
+            assert!(error.contains("kind"), "{text}: {error}");
+        }
+
+        for value in [r#""none""#, r#"{"transform":"ck-mc"}"#] {
+            let text = format!(r#"{{"context_management":{{"default":{value}}}}}"#);
+            let settings = Settings::parse(&text).unwrap();
+            let error =
+                crate::context_management::ContextManagementConfig::from_settings(&settings)
+                    .unwrap_err();
+            assert!(
+                error.contains("context_management.default"),
+                "{text}: {error}"
+            );
+            assert!(error.contains("kind"), "{text}: {error}");
+        }
     }
 }

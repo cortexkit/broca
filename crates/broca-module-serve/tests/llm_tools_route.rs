@@ -895,29 +895,6 @@ async fn recorded_batch(key: &str) -> (String, broca_store::system_one::StoredBa
     (batch_id, recorded)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-/// The charge-basis table is retired: the vault's answer for the sign-in decides billing (the
-/// unit tests in `system_one::tool_billing_tests` cover that). A settings file that still holds
-/// the old key must start, and the key must no longer refuse a call.
-async fn a_retired_charge_basis_setting_starts_and_decides_nothing() {
-    let Some(rig) = Rig::start("subscription", true, Some(42_000_000), 0, false).await else {
-        return;
-    };
-    // Open a route first so broca is serving before it is killed and restarted.
-    let _serving = rig.open(true, false).await;
-    let path = rig.root.join("config/cortexkit/broca.jsonc");
-    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    config["charge_basis"] = json!({"typesafe:apikey":"subscription_included"});
-    std::fs::write(path, config.to_string()).unwrap();
-    kill_broca(&rig).await;
-    let restarted = rig.open(true, false).await;
-    restarted
-        .call(args(), Some("retired-basis"))
-        .await
-        .expect("the retired key no longer refuses the call");
-    assert_eq!(rig.calls(), 1);
-}
-
 struct FixedCatalog;
 impl broca_module_serve::system_one::BatchCatalog for FixedCatalog {
     fn row(&self, _: &str) -> Option<broca_catalog::ModelBatchRow> {

@@ -298,6 +298,109 @@ mod requests {
         assert_eq!(reply.refusals.len(), 1, "{reply:?}");
     }
 
+    /// Old-shape values the schema refuses are named by their JSON pointer in `config.review`,
+    /// and `review` keeps the schema's broken rule (`Type` says what type was expected).
+    #[test]
+    fn old_shape_values_are_refused_at_their_key_with_the_rule() {
+        for (text, path, rule, expected) in [
+            (
+                r#"{"max_same_account_wait":"max"}"#,
+                "/max_same_account_wait",
+                "Type",
+                "integer",
+            ),
+            (
+                r#"{"max_same_account_wait":{"kind":"minutes","minutes":30}}"#,
+                "/max_same_account_wait",
+                "Type",
+                "integer",
+            ),
+            (
+                r#"{"context_management":{"default":"none"}}"#,
+                "/context_management/default",
+                "Type",
+                "object",
+            ),
+            (
+                r#"{"anthropic_fallbacks":{"server_side":true}}"#,
+                "/anthropic_fallbacks/server_side",
+                "Undeclared",
+                "Undeclared",
+            ),
+            (
+                r#"{"anthropic_fallbacks":{"refusal_resend":{"enabled":true}}}"#,
+                "/anthropic_fallbacks/refusal_resend",
+                "Undeclared",
+                "Undeclared",
+            ),
+        ] {
+            let user: Value = serde_json::from_str(text).unwrap();
+            let refusal = super::super::review(&schema(), &user).unwrap_err();
+            assert_eq!(refusal.path, path, "{text}: {refusal:?}");
+            let debug = format!("{:?}", refusal.rule.as_deref());
+            assert!(
+                debug.contains(rule) && debug.contains(expected),
+                "{text}: expected {rule} with {expected}, got {debug}"
+            );
+
+            let reply = review_request(
+                &schema(),
+                &ConfigReviewRequest::new(1, vec![user_file(Some(text))], None),
+            );
+            assert_eq!(reply.refusals.len(), 1, "{text}: {reply:?}");
+            assert_eq!(reply.refusals[0].paths, [path], "{text}: {reply:?}");
+        }
+
+        // An untagged cache row is refused under its provider's `provider_ttl` key.
+        let cache_text =
+            r#"{"cache":{"provider_ttl":{"anthropic":{"primary":"1h","ephemeral":"5m"}}}}"#;
+        let cache_user: Value = serde_json::from_str(cache_text).unwrap();
+        let cache_refusal = super::super::review(&schema(), &cache_user).unwrap_err();
+        assert!(
+            cache_refusal.path.starts_with("/cache/provider_ttl"),
+            "{cache_refusal:?}"
+        );
+        assert!(cache_refusal.rule.is_some(), "{cache_refusal:?}");
+        let cache_reply = review_request(
+            &schema(),
+            &ConfigReviewRequest::new(1, vec![user_file(Some(cache_text))], None),
+        );
+        assert_eq!(cache_reply.refusals.len(), 1, "{cache_reply:?}");
+        assert!(
+            cache_reply.refusals[0].paths[0].starts_with("/cache/provider_ttl"),
+            "{cache_reply:?}"
+        );
+
+        for key in [
+            "tool_results",
+            "media",
+            "billing",
+            "charge_basis",
+            "account_limit_pause",
+            "wal_archive_idle_retention_days",
+        ] {
+            let text = format!(r#"{{"{key}":{{}}}}"#);
+            let user: Value = serde_json::from_str(&text).unwrap();
+            let refusal = super::super::review(&schema(), &user).unwrap_err();
+            assert_eq!(refusal.path, format!("/{key}"), "{text}: {refusal:?}");
+            assert_eq!(
+                refusal.rule.as_deref(),
+                Some(&subc_config::RefusalRule::Undeclared),
+                "{text}: {refusal:?}"
+            );
+            let reply = review_request(
+                &schema(),
+                &ConfigReviewRequest::new(1, vec![user_file(Some(&text))], None),
+            );
+            assert_eq!(reply.refusals.len(), 1, "{text}: {reply:?}");
+            assert_eq!(
+                reply.refusals[0].paths,
+                [format!("/{key}")],
+                "{text}: {reply:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_reader_refusal_names_its_key() {
         let request = ConfigReviewRequest::new(
