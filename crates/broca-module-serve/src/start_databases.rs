@@ -27,8 +27,8 @@ const LOCK_PAUSE: Duration = Duration::from_millis(100);
 pub const REPLACED: [&str; 3] = ["run-index.db", "system-one.db", "grants.db"];
 /// What follows a database's name in the name of its damaged file, before the time.
 const SET_ASIDE: &str = ".damaged-";
-/// The files SQLite keeps beside a database. Renamed with it, so that the kept file stays whole
-/// and the new database never meets the old one's.
+/// The files SQLite keeps beside a database. Renamed with it, because they can hold its newest
+/// changes, and SQLite deletes them when it finds them beside a new, empty database.
 const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 /// Says that the last start ended after it had begun to open its databases.
 const CHECK_NEXT: &str = "check-databases";
@@ -207,8 +207,9 @@ fn set_aside(path: &Path) -> bool {
         })
         .find(|aside| !aside.exists())
         .expect("an unused name");
-    // The database itself comes last. A start that ends in between finds it again, still damaged,
-    // while a new database beside the old one's journal would take over the journal's pages.
+    // The database itself comes last. A start that ends in between finds it again, still damaged.
+    // With the database gone first, the next start would make an empty one, and SQLite would
+    // delete the old files beside it.
     for suffix in SIDECARS {
         match broca_owner_only::rename(with(path, suffix), with(&aside, suffix)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -351,6 +352,113 @@ mod tests {
             }
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    const NEWEST: &str = "written-just-before-the-kill";
+
+    /// Makes run-index.db as a killed Model Runner leaves it: its last change is only in the
+    /// `-wal` file. Then the database file itself is damaged.
+    fn killed_and_damaged(root: &Path) -> PathBuf {
+        let path = root.join("run-index.db");
+        drop(broca_store::SqliteStore::open(&path).unwrap());
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            )
+            .unwrap();
+        connection
+            .execute_batch(&format!(
+                "PRAGMA wal_checkpoint(TRUNCATE);
+                 UPDATE export_meta SET source_instance_id='{NEWEST}';"
+            ))
+            .unwrap();
+        drop(connection);
+        assert!(!holds_newest(&path));
+        assert!(holds_newest(&beside(&path, "-wal")));
+        assert!(beside(&path, "-shm").exists());
+        let length = std::fs::metadata(&path).unwrap().len();
+        std::fs::write(&path, vec![0x5a; length as usize]).unwrap();
+        path
+    }
+
+    fn beside(path: &Path, suffix: &str) -> PathBuf {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        name.into()
+    }
+
+    fn holds_newest(path: &Path) -> bool {
+        std::fs::read(path).is_ok_and(|bytes| {
+            bytes
+                .windows(NEWEST.len())
+                .any(|found| found == NEWEST.as_bytes())
+        })
+    }
+
+    /// The database at `path` is whole and holds nothing of the damaged one.
+    fn assert_new_and_sound(path: &Path) {
+        let connection = rusqlite::Connection::open(path).unwrap();
+        let text =
+            |sql: &str| -> String { connection.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(text("PRAGMA quick_check"), "ok");
+        assert_ne!(text("SELECT source_instance_id FROM export_meta"), NEWEST);
+    }
+
+    /// SQLite's files go aside with the damaged database, byte for byte.
+    ///
+    /// Left where they are, they could not bring damaged pages back: SQLite doesn't replay an old
+    /// `-wal` beside an empty database, it deletes it. But with it the newest changes would be
+    /// gone from what is kept.
+    #[test]
+    fn the_files_beside_a_damaged_database_go_aside_with_it() {
+        let root = root("sidecars");
+        let path = killed_and_damaged(&root);
+        // SQLite uses this one in the mode of the other two databases.
+        std::fs::write(beside(&path, "-journal"), b"journal").unwrap();
+        let old = SIDECARS.map(|suffix| std::fs::read(beside(&path, suffix)).unwrap());
+        assert!(set_aside(&path));
+        let kept = set_aside_files(&root, "run-index.db");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        for (suffix, old) in SIDECARS.iter().zip(&old) {
+            assert!(!beside(&path, suffix).exists(), "{suffix} stayed");
+            let kept = std::fs::read(beside(&kept[0], suffix)).unwrap();
+            assert!(kept == *old, "{suffix} changed");
+        }
+        drop(broca_store::SqliteStore::open(&path).unwrap());
+        assert_new_and_sound(&path);
+
+        // What SQLite does with an old file that stayed behind.
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(beside(&path, suffix));
+        }
+        std::fs::write(beside(&path, "-wal"), &old[0]).unwrap();
+        drop(broca_store::SqliteStore::open(&path).unwrap());
+        assert!(!holds_newest(&beside(&path, "-wal")), "SQLite deletes it");
+        assert_new_and_sound(&path);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The same through a whole start: the new database is empty and sound, and the newest change
+    /// is among the kept files. The failed open may have moved it from the `-wal` file into the
+    /// damaged database.
+    #[test]
+    fn a_start_keeps_the_newest_changes_of_a_damaged_database() {
+        let root = root("newest");
+        let path = killed_and_damaged(&root);
+        drop(
+            StartDatabases::begin(Duration::ZERO)
+                .open(&path, |path| broca_store::SqliteStore::open(path))
+                .unwrap(),
+        );
+        assert_new_and_sound(&path);
+        let kept = set_aside_files(&root, "run-index.db");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(["", "-wal"]
+            .iter()
+            .any(|suffix| holds_newest(&beside(&kept[0], suffix))));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Damage deeper in the file doesn't stop the open, but a later step of the start. That start

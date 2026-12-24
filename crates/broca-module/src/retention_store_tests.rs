@@ -323,6 +323,46 @@ async fn a_pass_deletes_nothing_by_a_clock_that_jumped() {
     assert!(!rig.holds(&key), "a believed clock deletes the session");
 }
 
+/// The first pass after an update finds no time saved by an earlier one. If the clock is two years
+/// ahead just then, the kept deadlines the older version wrote are the only witness.
+#[tokio::test]
+async fn the_first_pass_after_an_update_deletes_nothing_by_a_clock_that_jumped() {
+    let rig = Rig::new("clock-first", Duration::from_secs(60)).await;
+    let key = rig.key("expired");
+    let records = [
+        store_start("r1", Some(SECONDS), STARTED_MS),
+        store_end("r1", ENDED_MS),
+        store_billed("r1"),
+    ];
+    rig.seed(&key, &records, false).await;
+    let saved = rig.ephemeral().join("retention-clock.json");
+    let kept = rig.ephemeral().join("retention-deadlines.json");
+    std::fs::write(&kept, br#"{"format":1,"sessions":{}}"#).unwrap();
+    let written = |ago: Duration| {
+        std::fs::File::options()
+            .write(true)
+            .open(&kept)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - ago)
+            .unwrap();
+    };
+    written(Duration::from_secs(2 * 365 * 24 * 60 * 60));
+    assert!(!saved.exists(), "nothing has saved a time yet");
+    let (mut since_full, mut startup) = (0, true);
+    rig.registry
+        .retention_pass(&rig.service, false, &mut since_full, &mut startup)
+        .await;
+    assert!(rig.holds(&key), "a clock that jumped deleted a session");
+
+    // With deadlines written an hour ago the same first pass deletes it.
+    written(Duration::from_secs(60 * 60));
+    std::fs::remove_file(&saved).unwrap();
+    rig.registry
+        .retention_pass(&rig.service, false, &mut since_full, &mut startup)
+        .await;
+    assert!(!rig.holds(&key), "a believed clock deletes the session");
+}
+
 /// A session's retention policy, last activity and deadline, as its run starts, queued sends,
 /// steers, ends and pauses decide them.
 #[test]
