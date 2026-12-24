@@ -207,6 +207,8 @@ pub struct StoreActor<B: SessionBackend> {
     /// The live run wrote its resume before the boot sweep could ask for its outcome.
     restart_continued: bool,
     restart_waiters: Vec<oneshot::Sender<Result<RestartRecovery, String>>>,
+    /// When a restart pause whose continuation was refused for the moment is tried again.
+    restart_retry: restart::Retry,
     account_limit_timer: Option<account_limit_pause::TimedPause>,
     spend_limit_timer: Option<spend_limit_pause::Timer>,
     saved_reset_wait: Option<saved_reset_wait::SavedResetWait>,
@@ -522,6 +524,8 @@ enum Event {
     AccountLimit(account_limit_pause::TimedPause),
     SpendLimit,
     SavedReset,
+    /// A restart pause refused for the moment is tried again.
+    RestartRetry,
 }
 
 /// The next record of a warm the active run's keep-warm sent, or never when it keeps none.
@@ -628,6 +632,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             restart_admitting: false,
             restart_continued: false,
             restart_waiters: Vec::new(),
+            restart_retry: restart::Retry::default(),
             account_limit_timer: None,
             spend_limit_timer: None,
             saved_reset_wait: None,
@@ -1083,6 +1088,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let spend_deadline = self.spend_deadline();
             let spend_due = spend_deadline.is_some_and(|deadline| deadline <= (self.now_ms)());
             let saved_reset_deadline = self.saved_reset_deadline();
+            let restart_retry_at = self.restart_retry.at();
             let wait_for_saved_readiness = self.saved_held_ready();
             let built = media_built(&mut self.media_build);
             let summarized = apply_view::summary_built(&mut self.summary_build);
@@ -1154,6 +1160,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         Event::AccountLimit(timed_pause.expect("an account-limit timer is armed"))
                     },
                     _ = expiry::wait(saved_reset_deadline, &clock) => Event::SavedReset,
+                    _ = async {
+                        match restart_retry_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => Event::RestartRetry,
                     _ = tokio::time::sleep(std::time::Duration::from_millis(250)), if spend_waiting_for_startup => continue,
                     // Only once no command is waiting: the session is idle.
                     () = std::future::ready(()), if collect_due => Event::Collect,
@@ -1203,6 +1215,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
                 Event::SpendLimit => self.wake_spend_limit().await,
                 Event::SavedReset => self.wake_saved_reset().await,
+                Event::RestartRetry => self.retry_restart_resume().await,
                 Event::Command(None) => return Exit::Closed,
                 Event::Command(Some(command)) => {
                     idle_deadline = idle_after(tokio::time::Instant::now());
@@ -1351,7 +1364,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 | Event::Collect
                 | Event::AccountLimit(_)
                 | Event::SpendLimit
-                | Event::SavedReset => {
+                | Event::SavedReset
+                | Event::RestartRetry => {
                     unreachable!("no command is read here, and no idle deadline is waited on")
                 }
             }
@@ -3646,6 +3660,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } else {
             None
         };
+        // The vault or the network can still be missing right after a start. That says nothing
+        // about whether the run can continue.
+        let restart_refused_for_now = matches!(&result,
+            Err(StoreRunError::Admission(error))
+                if error.admission_error_class() == broca_protocol::ErrorClass::Transient);
         if active.account_limit_resume && !pause_owes_end {
             if let Err(error) = &result {
                 // A refused admission keeps its own class, as for any other paused run; a
@@ -3814,6 +3833,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     })
                     .map_err(|error| format!("read restart admission records: {error:?}"));
                 match recorded {
+                    Ok(false) if restart_refused_for_now => {
+                        self.restart_retry.later();
+                        restart::warn_resume_failed(restart_error.as_deref().unwrap_or_default());
+                        Ok(())
+                    }
                     Ok(recorded) => {
                         self.end_restart_refused(
                             &active.run_id,

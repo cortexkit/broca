@@ -293,6 +293,36 @@ async fn background_candidates_resume_an_untouched_restart_paused_store_session(
     assert!(original.registry.stop_and_seal().await);
 }
 
+/// Right after a start the vault can't always serve a sign-in: it is still locked, or it can't
+/// renew an expired token before the network is up. The run waits for it and then continues, with
+/// the send queued behind it, rather than ending because it was asked too early.
+#[tokio::test]
+async fn a_restart_resume_refused_for_the_moment_is_tried_again() {
+    let original = paused(true).await;
+    let text = super::super::super::tests::text_step;
+    let side = original
+        .restarted_with_steps(vec![text("m2", "continued"), text("m3", "queued")])
+        .await;
+    seed_queued_send(&side).await;
+    side.executor.restart_unavailable.store(1, Ordering::SeqCst);
+    side.registry.handle().enable_restart_resumes_for_test();
+    resume_command(&side).await;
+    ended_without_reading(&side, "r2").await;
+    let story = story(&side).await;
+    assert!(
+        story.iter().any(|line| line.starts_with("resume r1")),
+        "{story:?}"
+    );
+    assert!(
+        !story.iter().any(|line| line.contains("Interrupted")),
+        "{story:?}"
+    );
+    // The continued run's model call and the queued send's.
+    assert_eq!(side.executor.provider.inner.calls().len(), 2);
+    assert!(side.registry.stop_and_seal().await);
+    assert!(original.registry.stop_and_seal().await);
+}
+
 /// A restart pause older than the continuation window is not continued in the session store:
 /// the run ends Interrupted without a model call, and the send queued behind it starts.
 #[tokio::test]

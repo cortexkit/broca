@@ -2969,7 +2969,9 @@ resolve, its recorded account must match the served account, tool routes must be
 available, and stamped scopes must pass synchronization and access checks. It
 continues the same run and send IDs, records a `Resumed` record, and reconstructs
 provider request bytes from the session's records. A readable session refused by admission is
-sealed `Interrupted` with the refusal reason. An unreadable session is only logged at WARN: no
+sealed `Interrupted` with the refusal reason, except when the refusal is transient, such as a vault
+that can't serve the sign-in yet: the run then stays paused and is tried again after 2 s, with
+the wait doubling to at most 60 s, until its pause is older than the window below. An unreadable session is only logged at WARN: no
 bytes or metadata are changed, and other sessions still resume.
 
 A restart pause is continued only within one hour of the
