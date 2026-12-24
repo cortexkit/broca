@@ -144,7 +144,7 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, (u64, std::time::SystemTime, Option<Ve
 }
 
 /// A second `ck-broca` on a root another process holds refuses before any boot work: it
-/// exits non-zero with one ERROR line naming the root, and the root is byte-for-byte as it
+/// exits non-zero, its log says why and that it stops, and the root is byte-for-byte as it
 /// was. The holder is this test process, through the same function `ck-broca` locks with,
 /// so nothing else writes to the root while it is compared.
 #[test]
@@ -176,8 +176,15 @@ fn a_second_broca_on_a_held_root_exits_at_once_and_writes_nothing() {
         "the refused process wrote to the state root"
     );
     let lines = machine.held_log_lines();
-    assert_eq!(lines.len(), 1, "exactly one log line reports it: {lines:?}");
-    assert!(lines[0].contains(" ERROR "), "{lines:?}");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[0].contains(" ERROR ") && lines[0].contains("could not lock state root"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].contains(" ERROR ") && lines[1].contains("ck-broca stops because of an error"),
+        "{lines:?}"
+    );
     drop(holder);
 }
 
