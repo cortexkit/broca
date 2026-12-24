@@ -163,6 +163,7 @@ async fn settle_with(
         stop: None,
     };
     let call = PostToolCall {
+        run_id: "run",
         step_id: 1,
         tool: "read",
         call_key: "lineage:1",

@@ -716,6 +716,7 @@ mod tests {
     /// What a call without a hook gets of `result`.
     fn settled(result: UncutResult) -> ToolResult {
         let call = broca_core::PostToolCall {
+            run_id: "run",
             step_id: 1,
             tool: "ask",
             call_key: "lin:4",

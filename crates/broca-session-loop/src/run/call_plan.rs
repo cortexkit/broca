@@ -101,7 +101,7 @@ pub(super) async fn plan_calls(
     manifest: &ToolManifest,
     approval: &dyn ApprovalPolicy,
     hooks: Option<&broca_core::hooks::HookRuntime<'_>>,
-    step_id: u64,
+    (run_id, step_id): (&str, u64),
     removed: &std::collections::BTreeMap<&str, bool>,
     // Ids whose first planned copy already has its result, so every copy of them planned here is
     // a repeat.
@@ -123,7 +123,7 @@ pub(super) async fn plan_calls(
         }
         let plan = match gate_call(call, first, known, refusal, manifest, removed) {
             Some(plan) => plan,
-            None => match gate_hooked(call, manifest, approval, hooks, step_id).await? {
+            None => match gate_hooked(call, manifest, approval, hooks, run_id, step_id).await? {
                 Some(plan) => plan,
                 // A stop or the caller's cancel cut a pre-tool hook short: no call of the
                 // batch is sent.
@@ -141,6 +141,7 @@ pub(super) async fn gate_hooked(
     manifest: &ToolManifest,
     approval: &dyn ApprovalPolicy,
     hooks: Option<&broca_core::hooks::HookRuntime<'_>>,
+    run_id: &str,
     step_id: u64,
 ) -> Result<Option<CallPlan>, LoopError> {
     use broca_core::hooks::{Subject, Trace};
@@ -168,7 +169,12 @@ pub(super) async fn gate_hooked(
     if let Some(runtime) = hooks {
         let output = runtime
             .chain(
-                broca_core::tool_results::pre_tool_subject(StepId(step_id), call, Phase::Mutate),
+                broca_core::tool_results::pre_tool_subject(
+                    run_id,
+                    StepId(step_id),
+                    call,
+                    Phase::Mutate,
+                ),
                 trace,
                 |_| true,
             )
@@ -218,7 +224,12 @@ pub(super) async fn gate_hooked(
     if let Some(runtime) = hooks {
         let output = runtime
             .chain(
-                broca_core::tool_results::pre_tool_subject(StepId(step_id), call, Phase::Validate),
+                broca_core::tool_results::pre_tool_subject(
+                    run_id,
+                    StepId(step_id),
+                    call,
+                    Phase::Validate,
+                ),
                 trace,
                 |_| true,
             )
@@ -270,7 +281,8 @@ pub(super) fn hook_refused(
     }
 }
 
-/// The run's hook plan, from its frozen manifest. A plan that declares hooks without a plane to
+/// The run's hooks, from the plan it started with or, when a newer one was accepted by then, from
+/// that one. A plan that declares hooks without a plane to
 /// call them refuses the run; one whose hooks ask a person to approve a
 /// call isn't supported yet.
 pub(super) fn hook_plan<P, T>(
@@ -278,6 +290,7 @@ pub(super) fn hook_plan<P, T>(
     seams: &Seams<'_, P, T>,
 ) -> Result<Option<broca_core::hooks::HookPlan>, LoopError> {
     let Some(plan) = broca_core::fresh_start::admitted_hook_plan(
+        admission.hooks_manifest.as_ref(),
         admission.manifest.as_ref(),
         seams.hook_plane.is_some(),
     )
@@ -293,14 +306,14 @@ pub(super) fn hook_plan<P, T>(
     Ok(Some(plan))
 }
 
-/// Calls the hooks of `plan`, which [`hook_plan`] gave for this run.
+/// What calling the run's hooks takes. `None` for a run whose plan has none.
 pub(super) fn hook_runtime<'a, P, T>(
     plan: Option<&'a broca_core::hooks::HookPlan>,
     admission: &'a Admission,
     seams: &'a Seams<'_, P, T>,
 ) -> Option<broca_core::hooks::HookRuntime<'a>> {
-    plan.map(|plan| broca_core::hooks::HookRuntime {
-        plan,
+    Some(broca_core::hooks::HookRuntime {
+        plan: plan?,
         plane: seams.hook_plane.as_ref().expect("checked with the plan"),
         bind: &seams.bind,
         scope: admission.send.scope.as_ref(),

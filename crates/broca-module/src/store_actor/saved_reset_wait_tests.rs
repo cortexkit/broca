@@ -28,6 +28,8 @@ pub(super) struct Routed {
     /// Every run asked for: which, and when.
     asked: Mutex<Vec<(String, u64)>>,
     pub(super) network: Arc<std::sync::atomic::AtomicBool>,
+    /// While set, every run asked for gets its answer only once this is notified.
+    pub(super) hold: Mutex<Option<Arc<Notify>>>,
 }
 
 /// Says whether there is a network as its test decides.
@@ -37,6 +39,13 @@ struct Switched(Arc<std::sync::atomic::AtomicBool>);
 impl broca_core::network::NetworkCheck for Switched {
     async fn is_there(&self, _: tokio::time::Instant) -> bool {
         self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Routed {
+    /// Refuses the next runs with `refusals` instead of what is left of the script.
+    pub(super) fn refuse(&self, refusals: Vec<Option<broca_core::RunError>>) {
+        *self.refusals.lock().unwrap() = refusals.into();
     }
 }
 
@@ -55,6 +64,10 @@ impl RunExecutor for Routed {
             .lock()
             .unwrap()
             .push((job.req.run_id.0.clone(), self.clock.now_ms()));
+        let hold = self.hold.lock().unwrap().clone();
+        if let Some(hold) = hold {
+            hold.notified().await;
+        }
         let refusal = self.refusals.lock().unwrap().pop_front().flatten();
         match refusal {
             Some(error) => StoreRunEnd {
@@ -143,6 +156,7 @@ impl Fixture {
             refusals: Mutex::new(refusals.into()),
             asked: Mutex::default(),
             network: Arc::new(true.into()),
+            hold: Mutex::default(),
         });
         let addr = SessionAddr(ADDR.into());
         let session = if reopen {
@@ -735,18 +749,18 @@ async fn a_drain_that_starts_nothing_puts_the_next_try_off() {
 }
 
 /// An actor driven command by command, for what only the actor itself shows.
-struct Direct<'a> {
-    executor: Arc<Routed>,
-    actor: &'a mut StoreActor<&'static MemoryBackend>,
+pub(super) struct Direct<'a> {
+    pub(super) executor: Arc<Routed>,
+    pub(super) actor: &'a mut StoreActor<&'static MemoryBackend>,
 }
 
 impl Direct<'_> {
-    fn asked(&self) -> Vec<String> {
+    pub(super) fn asked(&self) -> Vec<String> {
         let asked = self.executor.asked.lock().unwrap();
         asked.iter().map(|(run, _)| run.clone()).collect()
     }
 
-    async fn message(&mut self, run_id: &str, text: &str) {
+    pub(super) async fn message(&mut self, run_id: &str, text: &str) {
         let mut request = request(text);
         if self.actor.session.next_seq() > 1 && !self.asked().is_empty() {
             request.tools = None;

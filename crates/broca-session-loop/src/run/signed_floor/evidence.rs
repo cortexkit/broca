@@ -32,6 +32,7 @@ impl FloorEvidence {
             | SessionError::SessionMoved { .. }
             | SessionError::SessionArchived { .. }
             | SessionError::OwnerGone
+            | SessionError::StartedTooLate
             | SessionError::Poisoned
             | SessionError::ChangeOpen
             | SessionError::NeedsRecovery => Self::Transient(format!("{error:?}")),

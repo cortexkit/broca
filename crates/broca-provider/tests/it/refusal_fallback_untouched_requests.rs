@@ -4,6 +4,10 @@
 //! compared with the bytes pinned in `fixtures/refusal_fallback_untouched_requests.json`, which
 //! were written by the build before the mode existed, under every mode an episode can freeze.
 //!
+//! Those Claude subscription pins speak as Claude Code 2.1.302, so they also hold what a run
+//! admitted under that version has to keep sending. The same subscription requests under 2.1.358
+//! are pinned in `fixtures/claude_358_subscription_requests.json`.
+//!
 //! Set `BROCA_BLESS_REFUSAL_FALLBACK_PINS=1` to rewrite the pins; only do that on a build whose
 //! requests are known to be unchanged.
 
@@ -21,10 +25,14 @@ const PINS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/refusal_fallback_untouched_requests.json"
 );
+const PINS_358: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/claude_358_subscription_requests.json"
+);
 
-fn persona() -> ClaudeCodePersona {
+fn persona(version: &str) -> ClaudeCodePersona {
     ClaudeCodePersona {
-        version: broca_provider::claude_code_persona::CLAUDE_CODE_VERSION.to_string(),
+        version: version.into(),
         device_id: "0".repeat(64),
         account_uuid: Some("00000000-0000-4000-8000-000000000001".into()),
         session_id: "00000000-0000-4000-8000-000000000002".into(),
@@ -35,24 +43,32 @@ fn persona() -> ClaudeCodePersona {
 }
 
 /// A Claude subscription config, as admission freezes one for an OAuth episode.
-fn subscription(model: &str) -> FrozenRenderConfig {
+fn subscription(model: &str, version: &str) -> FrozenRenderConfig {
     let mut frozen = anthropic_frozen_config(model);
-    frozen.claude_code_persona = Some(persona());
+    frozen.claude_code_persona = Some(persona(version));
     frozen
 }
 
-fn cases() -> Vec<(&'static str, &'static dyn WireFamily, FrozenRenderConfig)> {
+type Case = (&'static str, &'static dyn WireFamily, FrozenRenderConfig);
+
+fn subscription_cases(version: &str) -> Vec<Case> {
     vec![
         (
             "claude-opus-4-8 subscription",
             &AnthropicMessages,
-            subscription("claude-opus-4-8"),
+            subscription("claude-opus-4-8", version),
         ),
         (
             "claude-sonnet-5-5 subscription",
             &AnthropicMessages,
-            subscription("claude-sonnet-5-5"),
+            subscription("claude-sonnet-5-5", version),
         ),
+    ]
+}
+
+fn cases() -> Vec<Case> {
+    let mut cases = subscription_cases("2.1.302");
+    let others: Vec<Case> = vec![
         (
             "claude-fable-5 api key",
             &AnthropicMessages,
@@ -73,7 +89,9 @@ fn cases() -> Vec<(&'static str, &'static dyn WireFamily, FrozenRenderConfig)> {
             &Gemini,
             gemini_frozen_config("gemini-3-pro"),
         ),
-    ]
+    ];
+    cases.extend(others);
+    cases
 }
 
 /// A two-turn conversation with signed thinking in the answer, then a new question.
@@ -140,6 +158,16 @@ fn request(family: &dyn WireFamily, frozen: &FrozenRenderConfig) -> Value {
 
 #[test]
 fn a_fallback_mode_leaves_requests_without_a_fallback_route_byte_identical() {
+    assert_pinned(PINS, cases());
+}
+
+#[test]
+fn a_fallback_mode_leaves_2_1_358_subscription_requests_byte_identical() {
+    assert_pinned(PINS_358, subscription_cases("2.1.358"));
+}
+
+/// Every case renders the request the file at `path` holds for it, under every fallback mode.
+fn assert_pinned(path: &str, cases: Vec<Case>) {
     let mut pinned = serde_json::Map::new();
     let modes = [
         None,
@@ -151,9 +179,9 @@ fn a_fallback_mode_leaves_requests_without_a_fallback_route_byte_identical() {
     let pins: Value = if bless {
         Value::Null
     } else {
-        serde_json::from_str(&std::fs::read_to_string(PINS).expect("the pinned requests")).unwrap()
+        serde_json::from_str(&std::fs::read_to_string(path).expect("the pinned requests")).unwrap()
     };
-    for (name, family, frozen) in cases() {
+    for (name, family, frozen) in cases {
         let legacy = request(family, &frozen);
         if bless {
             pinned.insert(name.into(), legacy.clone());
@@ -168,7 +196,7 @@ fn a_fallback_mode_leaves_requests_without_a_fallback_route_byte_identical() {
     }
     if bless {
         std::fs::write(
-            PINS,
+            path,
             serde_json::to_string_pretty(&Value::Object(pinned)).unwrap() + "\n",
         )
         .unwrap();

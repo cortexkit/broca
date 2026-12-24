@@ -119,6 +119,8 @@ pub fn manifest_parts(
 pub(super) struct Setup {
     pub(super) parts: Vec<PartRef>,
     pub(super) manifest_rest: Option<Value>,
+    /// The plan the run's hooks come from, when it isn't its own manifest.
+    pub(super) hooks_manifest: Option<Value>,
     pub(super) render_identity: Option<Value>,
 }
 
@@ -165,6 +167,10 @@ pub(super) fn store_setup(
         Some(manifest) => manifest_parts(manifest, parts, &mut setup)?,
         None => None,
     };
+    let hooks_manifest = (admission.hooks_manifest.as_ref())
+        .map(|manifest| crate::queue::receipt_manifest(manifest, parts))
+        .transpose()
+        .map_err(LoopError::Parts)?;
     let parts = &*parts;
     fn decoded<T>(parts: &dyn Parts, part: &PartRef) -> Result<Arc<T>, LoopError>
     where
@@ -206,6 +212,7 @@ pub(super) fn store_setup(
     Ok(Setup {
         parts: setup,
         manifest_rest,
+        hooks_manifest,
         render_identity,
     })
 }

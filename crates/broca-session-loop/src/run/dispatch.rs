@@ -864,8 +864,16 @@ async fn routed_result(
     result: UncutResult,
 ) -> Resolved {
     let answered = target_answered(&result);
-    let saver = plan.saver.as_ref();
-    let mut resolved = post_tool(plan.hooks, saver, plan.step_id, call, call_key, result).await;
+    let mut resolved = post_tool(
+        plan.hooks,
+        plan.saver.as_ref(),
+        plan.run_id,
+        plan.step_id,
+        call,
+        call_key,
+        result,
+    )
+    .await;
     if let Some(fact) = plan
         .route_facts
         .get(&call.tool_call_id)

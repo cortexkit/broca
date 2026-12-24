@@ -200,6 +200,7 @@ pub(super) async fn take_deposited<W: Writer, P, T: ToolPlane>(
         let mut resolved = post_tool(
             hooks.as_ref(),
             saver.as_ref(),
+            &admission.run_id,
             batch.step_id,
             call,
             &held.call_key,

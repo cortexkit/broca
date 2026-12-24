@@ -23,7 +23,32 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 /// The Claude Code client version this persona speaks as.
-pub const CLAUDE_CODE_VERSION: &str = "2.1.302";
+pub const CLAUDE_CODE_VERSION: &str = "2.1.358";
+
+/// The request format a persona's recorded version stands for. A run keeps the version it was
+/// admitted with, so every format a stored run may name stays here, unchanged: its headers and
+/// betas have to come out on a resume as they went out the first time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersonaFormat {
+    /// Claude Code 2.1.280: betas chosen by body shape, no request-class or prompt-id header, no
+    /// prompt ordinal in the billing block.
+    V2_1_280,
+    /// Claude Code 2.1.302.
+    V2_1_302,
+    /// [`CLAUDE_CODE_VERSION`], and any version no other format names.
+    Current,
+}
+
+impl PersonaFormat {
+    pub fn of(version: &str) -> Self {
+        match version {
+            "2.1.280" => Self::V2_1_280,
+            "2.1.302" => Self::V2_1_302,
+            _ => Self::Current,
+        }
+    }
+}
+
 /// The `cc_entrypoint` billing field.
 pub const CC_ENTRYPOINT: &str = "cli";
 /// The literal that begins the billing block's text.
@@ -132,6 +157,8 @@ const BASE_BETAS: [&str; 9] = [
     "cache-diagnosis-2026-04-07",
 ];
 const MID_CONVERSATION_SYSTEM_BETA: &str = "mid-conversation-system-2026-04-07";
+const CLAUDE_CODE_BETA: &str = "claude-code-20250219";
+const THINKING_TOKEN_COUNT_BETA: &str = "thinking-token-count-2026-05-13";
 const PER_TURN_CONTROL_BETA: &str = "per-turn-control-2026-07-01";
 const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
 const SERVER_SIDE_FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
@@ -364,9 +391,8 @@ pub fn sign_body(body: &str) -> String {
 }
 
 /// A request body's top-level members other than `messages`, as a JSON object: what
-/// [`select_betas`] and [`select_legacy_betas`] read. The transcript is skipped, not parsed, so
-/// choosing the betas for a request doesn't build a tree of its messages. A body this scanner
-/// can't read is parsed whole.
+/// [`select_betas`] reads. The transcript is skipped, not parsed, so choosing the betas for a
+/// request doesn't build a tree of its messages. A body this scanner can't read is parsed whole.
 pub fn body_without_messages(body: &[u8]) -> Value {
     let members = std::str::from_utf8(body).ok().and_then(top_level_members);
     let Some(members) = members else {
@@ -435,8 +461,7 @@ pub fn metadata_user_id(device_id: &str, account_uuid: Option<&str>, session_id:
     text
 }
 
-/// The `anthropic-beta` value for a final `body` sent to `model`, with the caller's own
-/// `host_betas` (each may itself be a comma-separated list) merged after the persona's.
+/// The `anthropic-beta` value of a 2.1.280 persona ([`PersonaFormat::V2_1_280`]).
 ///
 /// The base list is chosen by body shape (full-agent, structured output, otherwise base).
 /// `per-turn-control` follows `mid-conversation-system` on Opus 5.5 and Sonnet 5.5,
@@ -444,7 +469,7 @@ pub fn metadata_user_id(device_id: &str, account_uuid: Option<&str>, session_id:
 /// for `fallbacks: "default"`, `thinking-binding-controls` for an enforcing
 /// `thinking.block_binding`, and `mid-conversation-output-config` on Fable 5.1. Duplicates keep
 /// their first position.
-pub fn select_legacy_betas(body: &Value, model: &str, host_betas: &[&str]) -> String {
+fn select_2_1_280_betas(body: &Value, model: &str, host_betas: &[&str]) -> String {
     let is_object = |key: &str| body.get(key).is_some_and(Value::is_object);
     let full_agent = body
         .get("tools")
@@ -540,42 +565,76 @@ pub fn sends_per_turn_control(model: &str) -> bool {
     .any(|prefix| model.starts_with(prefix))
 }
 
-/// Main-request betas measured from interactive Claude Code 2.1.302 with default flags.
-/// These apply to main requests regardless of body shape; auxiliary title/quota requests
-/// have different lists. Advisor and fallback-credit betas require features broca does not use.
-pub fn select_betas(body: &Value, model: &str, host_betas: &[&str]) -> String {
-    let mut betas = vec![
-        "oauth-2025-04-20",
-        "interleaved-thinking-2025-05-14",
-        "thinking-token-count-2026-05-13",
+/// The `anthropic-beta` value for a final `body` sent to `model` in `format`, with the caller's
+/// own `host_betas` (each may itself be a comma-separated list) merged after the persona's.
+/// Duplicates keep their first position.
+pub fn select_betas(
+    format: PersonaFormat,
+    body: &Value,
+    model: &str,
+    host_betas: &[&str],
+) -> String {
+    match format {
+        PersonaFormat::V2_1_280 => select_2_1_280_betas(body, model, host_betas),
+        PersonaFormat::V2_1_302 => select_main_betas(false, body, model, host_betas),
+        PersonaFormat::Current => select_main_betas(true, body, model, host_betas),
+    }
+}
+
+/// Main-request betas of interactive Claude Code with default flags: 2.1.358's when `current`,
+/// otherwise 2.1.302's. They apply to main requests regardless of body shape; auxiliary
+/// title/quota requests, which broca doesn't send, have different lists. Advisor and
+/// fallback-credit betas require features broca does not use.
+///
+/// 2.1.358 adds `tool-provenance`, sends `thinking-token-count` right after it instead of right
+/// after `interleaved-thinking`, and sends `server-side-fallback` right after `effort` instead
+/// of last.
+fn select_main_betas(current: bool, body: &Value, model: &str, host_betas: &[&str]) -> String {
+    let mut betas = Vec::with_capacity(24);
+    let haiku = model.starts_with("claude-haiku-");
+    if !haiku {
+        betas.push(CLAUDE_CODE_BETA);
+    }
+    betas.extend(["oauth-2025-04-20", "interleaved-thinking-2025-05-14"]);
+    if !current {
+        betas.push(THINKING_TOKEN_COUNT_BETA);
+    }
+    betas.extend([
         "context-management-2025-06-27",
         "prompt-caching-scope-2026-01-05",
-    ];
-    if model.starts_with("claude-haiku-") {
-        betas.push("claude-code-20250219");
-    } else {
-        betas.insert(0, "claude-code-20250219");
+    ]);
+    if haiku {
+        betas.push(CLAUDE_CODE_BETA);
     }
     if sends_per_turn_control(model) {
         betas.push(PER_TURN_CONTROL_BETA);
     }
+    betas.push("mid-conversation-tool-changes-2026-07-01");
+    if current {
+        betas.extend(["tool-provenance-2026-10-26", THINKING_TOKEN_COUNT_BETA]);
+    }
     betas.extend([
-        "mid-conversation-tool-changes-2026-07-01",
         "advanced-tool-use-2025-11-20",
         "mid-conversation-system-clear-at-2026-08-21",
         "effort-2025-11-24",
+    ]);
+    let fallback = names_fallback_beta(body);
+    if current && fallback {
+        betas.push(SERVER_SIDE_FALLBACK_BETA);
+    }
+    betas.extend([
         THINKING_BINDING_BETA,
         THINKING_DISPLAY_UPDATES_BETA,
         "extended-cache-ttl-2025-04-11",
-        "cache-diagnosis-2026-04-07",
     ]);
     if body
         .pointer("/output_config/format/type")
         .and_then(Value::as_str)
         == Some("json_schema")
     {
-        betas.insert(betas.len() - 1, "structured-outputs-2025-12-15");
+        betas.push("structured-outputs-2025-12-15");
     }
+    betas.push("cache-diagnosis-2026-04-07");
     if body.get("speed").and_then(Value::as_str) == Some("fast") {
         betas.push(FAST_MODE_BETA);
     }
@@ -593,7 +652,7 @@ pub fn select_betas(body: &Value, model: &str, host_betas: &[&str]) -> String {
             }
         }
     }
-    if names_fallback_beta(body) && !betas.contains(&SERVER_SIDE_FALLBACK_BETA) {
+    if fallback && !betas.contains(&SERVER_SIDE_FALLBACK_BETA) {
         betas.push(SERVER_SIDE_FALLBACK_BETA);
     }
     betas.join(",")
@@ -855,14 +914,16 @@ mod beta_view_tests {
             let view = body_without_messages(&bytes);
             assert!(view.get("messages").is_none());
             for model in ["claude-opus-5-5", "claude-fable-5-1", "claude-haiku-5-5"] {
-                assert_eq!(
-                    select_betas(&view, model, &[]),
-                    select_betas(&body, model, &[])
-                );
-                assert_eq!(
-                    select_legacy_betas(&view, model, &[]),
-                    select_legacy_betas(&body, model, &[])
-                );
+                for format in [
+                    PersonaFormat::V2_1_280,
+                    PersonaFormat::V2_1_302,
+                    PersonaFormat::Current,
+                ] {
+                    assert_eq!(
+                        select_betas(format, &view, model, &[]),
+                        select_betas(format, &body, model, &[])
+                    );
+                }
             }
         }
     }

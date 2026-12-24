@@ -135,9 +135,9 @@ fn masked_plan(reads_data: bool) -> SendPlan {
 }
 
 /// Delivers late entries as the module does, with the registry deciding, and keeps the notices.
-struct Resumer {
+pub(super) struct Resumer {
     registry: LineageRegistry,
-    notices: Mutex<Vec<LateNotice>>,
+    pub(super) notices: Mutex<Vec<LateNotice>>,
 }
 
 #[async_trait]
@@ -170,10 +170,10 @@ impl HeldRunResumer for Resumer {
 }
 
 /// A side whose tools give `answers`, all asked for in one step, with [`masked_plan`].
-struct Masked {
-    side: Side,
-    resumer: Arc<Resumer>,
-    delivery: SlotDelivery,
+pub(super) struct Masked {
+    pub(super) side: Side,
+    pub(super) resumer: Arc<Resumer>,
+    pub(super) delivery: SlotDelivery,
     /// What the provider answers late, a [`long_text`] unless a test says otherwise.
     late: Arc<Mutex<ToolOutput>>,
 }
@@ -191,7 +191,7 @@ impl Masked {
         Self::over(side)
     }
 
-    fn over(side: Side) -> Self {
+    pub(super) fn over(side: Side) -> Self {
         let resumer = Arc::new(Resumer {
             registry: side.registry.clone(),
             notices: Mutex::default(),
@@ -226,7 +226,7 @@ impl Masked {
     }
 
     /// The chat as another process finds it when this one ends now.
-    async fn restarted(&self) -> Self {
+    pub(super) async fn restarted(&self) -> Self {
         let steps = vec![text_step("last", "done")];
         Self::over(self.side.restarted_with_steps(steps).await)
     }
@@ -274,7 +274,7 @@ impl Masked {
         .await;
     }
 
-    fn registration(&self, id: &str) -> LateResultRegistration {
+    pub(super) fn registration(&self, id: &str) -> LateResultRegistration {
         let call_key = self.side.script().sent_key(id);
         LateResultRegistration {
             lineage: call_key.rsplit_once(':').unwrap().0.into(),
@@ -287,7 +287,7 @@ impl Masked {
     }
 
     /// The provider's late answer to the call `id`.
-    async fn answers_late(&self, id: &str) -> Result<HeldDeliveryOutcome, String> {
+    pub(super) async fn answers_late(&self, id: &str) -> Result<HeldDeliveryOutcome, String> {
         let registration = self.registration(id);
         let entry = late_entry(&registration.call_key);
         self.delivery
@@ -296,7 +296,7 @@ impl Masked {
     }
 
     /// Freezes the chat, whose run waits for a held call.
-    async fn freeze(&self) -> crate::registry::ActorHandle {
+    pub(super) async fn freeze(&self) -> crate::registry::ActorHandle {
         let actor = self.side.registry.actor_for(&self.side.key).await.unwrap();
         freeze_live(&actor).await;
         actor
@@ -312,7 +312,7 @@ impl Masked {
         saved.collect()
     }
 
-    async fn completed(&self) {
+    pub(super) async fn completed(&self) {
         broca_test_support::wait_until("the run completes", || async {
             let status = self.side.status().await;
             match status["state"] == "completed" {
@@ -325,7 +325,7 @@ impl Masked {
 
     /// Everything of the chat that anyone can get at, as text: its files, its records, its reads,
     /// its live events and the requests to the model.
-    async fn everything(&self) -> String {
+    pub(super) async fn everything(&self) -> String {
         let mut all = String::new();
         read_files(&self.side.dir, &mut all);
         for record in self.side.records().await {
@@ -372,7 +372,7 @@ impl Masked {
     }
 }
 
-fn read_files(folder: &std::path::Path, all: &mut String) {
+pub(super) fn read_files(folder: &std::path::Path, all: &mut String) {
     /// Windows refuses to read a range that another handle has locked, as SQLite does with its
     /// `-shm` file while a database is open. The same file is read on the other systems.
     const ERROR_LOCK_VIOLATION: i32 = 33;
@@ -390,7 +390,7 @@ fn read_files(folder: &std::path::Path, all: &mut String) {
     }
 }
 
-fn late_entry(call_key: &str) -> LateEntry {
+pub(super) fn late_entry(call_key: &str) -> LateEntry {
     LateEntry::new(
         kinds::RESULT,
         "reserved:broca",

@@ -8,6 +8,22 @@ impl From<SessionError> for LoopError {
     }
 }
 
+/// Whether the run before a new one is the run start an import wrote, rather than a run's.
+fn previous_is_import(run: &broca_session_store::fold::operations::Run) -> Result<bool, LoopError> {
+    let Some(start) = run.start.as_ref() else {
+        return Ok(false);
+    };
+    let provider_options = start
+        .run_choices
+        .as_ref()
+        .and_then(|choices| choices.get("config"))
+        .and_then(|config| config.get("provider_options"));
+    Ok(broca_core::fresh_start::is_import_start(
+        &start.model,
+        provider_options.unwrap_or(&Value::Null),
+    ))
+}
+
 /// Runs `admission` to its end on the session behind `writer`.
 ///
 /// The loop is one large future, and it is boxed here, so a caller that awaits it in place keeps

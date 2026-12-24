@@ -2,7 +2,7 @@
 
 use super::super::media_render::crash_cuts::boundaries;
 use super::*;
-use crate::promote::{ask_actor, Ask};
+use crate::promote::{route, Ask};
 use cortexkit_role_llm_runner::promote::{PromoteReason, PromoteReply, PromoteRequest};
 
 const WORDS: &str = "the words that waited";
@@ -38,7 +38,7 @@ async fn promote(rig: &Rig, request_id: &str) -> PromoteReply {
         scope: Default::default(),
         request: PromoteRequest::new("k2", request_id),
     };
-    ask_actor(&rig.registry, &rig.key, ask).await.unwrap()
+    route(&rig.registry, &rig.key, ask).await.unwrap()
 }
 
 /// Waits until nothing runs or waits any more, and gives how often the words stand in the chat.

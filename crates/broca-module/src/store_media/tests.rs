@@ -175,6 +175,7 @@ impl Store {
             index: &mut self.index,
             parts: &self.parts,
             restart_continued: None,
+            start_by: None,
         }
     }
 

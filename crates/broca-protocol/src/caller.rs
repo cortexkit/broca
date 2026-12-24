@@ -168,6 +168,10 @@ pub enum ControlUnit {
 /// [`ProviderError`], while durable log records continue to use that raw type. On a caller read,
 /// an unfamiliar class stays available through `class_wire`; `as_inner` uses `permanent` only as
 /// a non-retrying compatibility fallback.
+///
+/// An error with the code `credential_vault_unavailable` is served with a class of the same name,
+/// as the runner contract has it. It is stored as `transient`, which says the same to every reader
+/// of the log: the same words can be sent again.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SharedProviderError {
     inner: Box<ProviderError>,
@@ -175,8 +179,16 @@ pub struct SharedProviderError {
     admission_detail: Option<Box<serde_json::Value>>,
 }
 
+/// The one code that is served as the error's class too.
+const CREDENTIAL_VAULT_UNAVAILABLE: &str =
+    cortexkit_role_llm_runner::errors::run_error_classes::CREDENTIAL_VAULT_UNAVAILABLE;
+
 impl SharedProviderError {
     fn from_stored(error: ProviderError, wire_class: Option<OpenErrorClass>) -> Self {
+        let wire_class = wire_class.or_else(|| {
+            (error.provider_code.as_deref() == Some(CREDENTIAL_VAULT_UNAVAILABLE))
+                .then(|| OpenErrorClass::from_wire(CREDENTIAL_VAULT_UNAVAILABLE.into()))
+        });
         let mut shared = Self {
             inner: Box::new(error),
             wire_class,
@@ -235,9 +247,11 @@ impl SharedProviderError {
         }
     }
 
-    /// Whether the producer sent a class outside this build's pinned shared vocabulary.
+    /// Whether the producer sent a class that this build doesn't know.
     pub fn has_unknown_class(&self) -> bool {
-        self.wire_class.is_some()
+        self.wire_class
+            .as_ref()
+            .is_some_and(|class| class.as_str() != CREDENTIAL_VAULT_UNAVAILABLE)
     }
 }
 
@@ -268,10 +282,12 @@ impl<'de> Deserialize<'de> for SharedProviderError {
         let Some(object) = value.as_object_mut() else {
             return Err(D::Error::custom("caller provider error must be an object"));
         };
-        object.insert(
-            "class".into(),
-            serde_json::Value::String("permanent".into()),
-        );
+        let fallback = if raw_class == CREDENTIAL_VAULT_UNAVAILABLE {
+            "transient"
+        } else {
+            "permanent"
+        };
+        object.insert("class".into(), fallback.into());
         let inner = serde_json::from_value(value).map_err(D::Error::custom)?;
         Ok(
             Self::from_stored(inner, Some(OpenErrorClass::from_wire(raw_class)))
@@ -836,6 +852,28 @@ mod tests {
             "future_class"
         );
         assert_eq!(error.provider_code.as_deref(), Some("provider_error"));
+    }
+
+    /// The contract gives a run that got no sign-in from a restarting vault a class of its own. It
+    /// is stored as a transient error, and read back from a reply as one that can be tried again.
+    #[test]
+    fn a_missing_vault_is_served_with_the_contracts_class_and_stays_retryable() {
+        let contract = &serde_json::json!({
+            "class": "credential_vault_unavailable",
+            "message": "no credential from the credential vault within 300 seconds",
+            "provider_code": "credential_vault_unavailable",
+            "cause": "module_reloading"
+        });
+        let mut stored = contract.clone();
+        stored["class"] = "transient".into();
+        let stored: ProviderError = serde_json::from_value(stored).unwrap();
+        let served = SharedProviderError::from(stored.clone());
+        assert_eq!(served.class_wire(), "credential_vault_unavailable");
+        assert!(!served.has_unknown_class());
+        assert_eq!(&serde_json::to_value(&served).unwrap(), contract);
+        let read: SharedProviderError = serde_json::from_value(contract.clone()).unwrap();
+        assert_eq!(read, served);
+        assert_eq!(ProviderError::from(read), stored);
     }
 
     #[test]

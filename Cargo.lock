@@ -1251,9 +1251,9 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "cortexkit-anthropic-policy"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb4b75df30f3f8123c05b7f4e82e253812d4adf14e5746ef6be7a9dc98ab26bb"
+checksum = "4aa8a4e9b0b18e2f01281a1e79b5f8e133dd51e0fe793ed33ac61c16d14a986a"
 dependencies = [
  "httpdate",
  "serde_json",
@@ -1754,9 +1754,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-tls"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "051ade93e0e86daa8024925aca726cf191cfc1b51889e5f94b7d2da3eea05828"
+checksum = "086701ef9d9603f858eaf49668b7a34c83025b6274795ed4159e8313f6ba31b7"
 dependencies = [
  "base64",
  "percent-encoding",

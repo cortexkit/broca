@@ -938,6 +938,15 @@ pub struct RunAppends<'a, B: SessionBackend> {
     /// The setup parts a run start's media limits are read from.
     pub parts: &'a dyn Parts,
     pub(crate) restart_continued: Option<&'a mut bool>,
+    pub(crate) start_by: Option<StartBy<'a>>,
+}
+
+/// The latest time at which the run of a queued send that waited for the credential vault may
+/// start. Its sender may send the words again after that.
+pub(crate) struct StartBy<'a> {
+    pub submission: &'a str,
+    pub latest_ms: u64,
+    pub now_ms: &'a (dyn Fn() -> u64 + Send + Sync),
 }
 
 impl<B: SessionBackend> RunAppends<'_, B> {
@@ -945,6 +954,25 @@ impl<B: SessionBackend> RunAppends<'_, B> {
     fn took<T>(&mut self, result: Result<T, SessionError>) -> Result<T, SessionError> {
         self.index.absorb(&mut *self.session, self.parts);
         result
+    }
+
+    /// Refuses `records` when they start a run whose time is over, or whose send has ended since the
+    /// run was asked for. Asked directly before the session takes them: what is let through here
+    /// has started, however long its sync takes.
+    fn refuse_late_start(&self, records: &[Record]) -> Result<(), SessionError> {
+        let Some(by) = &self.start_by else {
+            return Ok(());
+        };
+        let starts = records.iter().any(|record| {
+            matches!(record, Record::RunStart(start)
+                if start.submission_id.as_deref() == Some(by.submission))
+        });
+        let mut queue = self.session.operations.queue.iter();
+        let queued = queue.any(|pending| pending.submission_id == by.submission);
+        if starts && (!queued || (by.now_ms)() > by.latest_ms) {
+            return Err(SessionError::StartedTooLate);
+        }
+        Ok(())
     }
 }
 
@@ -1020,6 +1048,7 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
     }
 
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
+        self.refuse_late_start(records)?;
         let appended = self
             .tool_media
             .append_records(&mut *self.session, records, barrier)
@@ -1041,6 +1070,7 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         media: Vec<broca_session_store::session::NewInputMedia>,
         barrier: bool,
     ) -> Result<(u64, Vec<Record>), SessionError> {
+        self.refuse_late_start(records)?;
         let appended = self
             .session
             .append_input_media(records, media, barrier)

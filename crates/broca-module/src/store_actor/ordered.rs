@@ -803,7 +803,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     differing: "delivery",
                 });
             }
-            return Err(retry_of_queued(
+            return Err(self.naming_vault_wait(retry_of_queued(
                 &existing,
                 request,
                 message_marks.as_ref(),
@@ -812,7 +812,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 broca_protocol::Delivery::Queue,
                 &self.parts,
                 submission_id,
-            ));
+            )));
         }
         let _ = service_tier::requested_level(&request)?;
         let joins = joins_a_run(&order);
@@ -864,7 +864,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .transform_input(
                 request.input.clone(),
                 broca_protocol::Delivery::Queue,
-                manifest.as_deref(),
+                // Only the session's first send brings the plan in force.
+                (manifest.as_deref()).filter(|_| self.session.operations().owner.needs_admission()),
                 None,
                 broca_core::clock::epoch_millis(),
                 (reply, mailbox, phases),

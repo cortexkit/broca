@@ -111,6 +111,8 @@ impl Mapped {
 /// Which call a result answers, as its hooks are told.
 #[derive(Clone, Copy)]
 pub struct PostToolCall<'a> {
+    /// The run and the step that made the call, also when its result comes days later.
+    pub run_id: &'a str,
     pub step_id: u64,
     pub tool: &'a str,
     pub call_key: &'a str,
@@ -305,12 +307,12 @@ impl UncutResult {
     ) -> SettledResult {
         let answer = &self.0;
         let subscribed =
-            hooks.filter(|runtime| self.is_for_hooks() && runtime.plan.post_tool(call.tool));
+            hooks.filter(|runtime| self.is_for_hooks() && runtime.asks_post_tool(call.tool));
         let mut trace = None;
         let mut changed = None;
         if let Some(runtime) = subscribed {
             let subject = Subject::post_tool(
-                call.step_id.to_string(),
+                crate::hooks::step_name(call.run_id, call.step_id),
                 call.tool,
                 self.tool_call_id().0.clone(),
                 Vec::new(),

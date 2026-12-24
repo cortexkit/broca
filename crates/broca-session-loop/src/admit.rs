@@ -32,7 +32,11 @@ pub fn admission<P: Provider>(
     operations: &Operations,
     now_ms: Option<u64>,
 ) -> Result<Admission, RunError> {
-    fresh_start::admitted_hook_plan(control.manifest.as_ref(), control.hook_plane.is_some())?;
+    fresh_start::admitted_hook_plan(
+        control.hooks_manifest.as_ref(),
+        control.manifest.as_ref(),
+        control.hook_plane.is_some(),
+    )?;
     let request = fresh_start::request_config(req, provider)?;
     broca_core::compaction_v2::admission::check_context_limit(
         session_contract(operations, control.new_log_compaction_plan_version),
@@ -64,6 +68,7 @@ pub fn admission<P: Provider>(
         ts_ms: now_ms,
         written_at_ms: fresh_start::written_at_ms(req, || now_ms),
         manifest: control.manifest.clone(),
+        hooks_manifest: control.hooks_manifest.clone(),
         transport: Default::default(),
         // `run` decides it from the input and the session, by the shared rule.
         global_system: Arc::default(),

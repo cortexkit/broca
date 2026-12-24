@@ -83,5 +83,5 @@ subc-protocol.workspace = true
 
 [features]
 test-hooks = []
-test-clock = ["broca-core/test-clock", "broca-session-store/fs-override"]
+test-clock = ["broca-core/test-clock", "broca-protocol/test-vault-wait", "broca-session-store/fs-override"]
 test-attachments = ["broca-protocol/test-attachments"]

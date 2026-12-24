@@ -51,7 +51,7 @@ impl From<&ScriptedPostToolHook> for Provider {
         let planned = Subscription::new(
             declared.hook.clone(),
             declared.ops.clone(),
-            declared.on_unavailable.clone(),
+            declared.on_unavailable.clone().expect("the kit names it"),
             declared.budget_ms,
         )
         .with_tools(declared.tools.clone().unwrap_or_default());

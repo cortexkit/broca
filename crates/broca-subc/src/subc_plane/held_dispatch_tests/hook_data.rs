@@ -57,6 +57,7 @@ async fn request_about(result: UncutResult) -> serde_json::Value {
         stop: None,
     };
     let call = PostToolCall {
+        run_id: "run",
         step_id: 1,
         tool: "tool",
         call_key: "lineage:1",
@@ -224,6 +225,7 @@ async fn an_output_is_saved_for_the_route_of_the_tool_that_opens_it() {
             .await
             .expect("the plan has a tool that opens the file");
         let call = PostToolCall {
+            run_id: "run",
             step_id: 1,
             tool: "tool",
             call_key: "lineage:1",

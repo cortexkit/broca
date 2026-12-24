@@ -173,6 +173,8 @@ pub struct Admission {
     /// The session's frozen plan manifest, for a session admitted with a fetch plan: the tools
     /// its providers answered with, its system text and the hooks it declares.
     pub manifest: Option<std::sync::Arc<broca_records::record::PlanManifest>>,
+    /// The plan the run's hooks come from, when it isn't `manifest` (`RunControl::hooks_manifest`).
+    pub hooks_manifest: Option<std::sync::Arc<broca_records::record::PlanManifest>>,
     /// Transport-only differences from the plan, frozen on this run rather than in shared
     /// setup parts. A resume reads these without consulting the provider again.
     pub transport: std::collections::BTreeMap<String, FrozenProviderDeclarations>,
@@ -510,22 +512,6 @@ fn global_system<W: Writer>(
         previous.as_ref().map(|previous| previous.as_slice()),
     )
     .map_err(LoopError::Refused)
-}
-
-/// Whether the run before a new one is the run start an import wrote, rather than a run's.
-fn previous_is_import(run: &broca_session_store::fold::operations::Run) -> Result<bool, LoopError> {
-    let Some(start) = run.start.as_ref() else {
-        return Ok(false);
-    };
-    let provider_options = start
-        .run_choices
-        .as_ref()
-        .and_then(|choices| choices.get("config"))
-        .and_then(|config| config.get("provider_options"));
-    Ok(broca_core::fresh_start::is_import_start(
-        &start.model,
-        provider_options.unwrap_or(&Value::Null),
-    ))
 }
 
 /// Continues the session's latest run from its last durable record, after a crash or a
@@ -1539,6 +1525,7 @@ pub fn admission_of_start(
         context_limit: start.context_limit,
         routed_limits: start.has_routed_limits(),
         manifest,
+        hooks_manifest: crate::plan::hooks_manifest(start, parts).map_err(LoopError::Parts)?,
         transport: decode(
             start
                 .run_choices
@@ -1955,8 +1942,7 @@ where
         .provider
         .defer_media_tags(frozen_render_tags(admission));
     let mut structured = structured_of(admission);
-    let hook_plan = hook_plan(admission, seams)?;
-    let hooks = hook_runtime(hook_plan.as_ref(), admission, seams);
+    let mut run_hooks = hook_plan(admission, seams)?;
     let stop_when = admission.stop_when.clone();
     // A crash after every call of a batch had its result but before the batch closed: it
     // closes now.
@@ -2069,7 +2055,7 @@ where
             &unsent,
             &known,
             &manifest,
-            hooks.as_ref(),
+            hook_runtime(run_hooks.as_ref(), admission, seams).as_ref(),
             started,
             warming.as_ref(),
             changes.as_ref(),
@@ -2620,6 +2606,7 @@ where
                         compaction,
                     },
                 )?;
+                run_hooks = hook_plan(&next, seams)?;
                 changed_admission = Some(next);
                 deferred_reply_method_start = false;
             }
@@ -3279,13 +3266,16 @@ where
                 .await;
             }
         };
+        let hooks = hook_runtime(run_hooks.as_ref(), admission, seams);
         // The post-assistant hooks edit the answer's text before anything decides on it, so
         // the stop conditions, the record and the next request all see the edited answer.
         let mut step = step;
         // What streamed live, kept only when the answer can still change before it is stored.
         let streamed = (hooks.is_some() || finalizing).then(|| step.message.content.clone());
         let step_hooks = match hooks.as_ref() {
-            Some(runtime) => post_assistant(runtime, step_id, &mut step.message).await,
+            Some(runtime) => {
+                post_assistant(runtime, &admission.run_id, step_id, &mut step.message).await
+            }
             None => None,
         };
         // The finalize step's answer is the run's last: calls the model made anyway are dropped
@@ -3641,6 +3631,7 @@ async fn admit<W: Writer>(
     let Setup {
         parts: setup,
         manifest_rest,
+        hooks_manifest,
         render_identity,
     } = setup;
     let tool_names = admission
@@ -3710,6 +3701,9 @@ async fn admit<W: Writer>(
     choices.insert("config".into(), Value::Object(config));
     if !admission.transport.is_empty() {
         choices.insert("transport".into(), json!(admission.transport));
+    }
+    if let Some(hooks) = hooks_manifest {
+        choices.insert(crate::plan::HOOKS_MANIFEST.into(), hooks);
     }
     if let Some(rest) = manifest_rest {
         choices.insert("manifest".into(), rest);
@@ -4291,7 +4285,7 @@ where
         manifest,
         seams.approval,
         hooks,
-        step_id,
+        (run_id, step_id),
         &removed,
         &answered_first,
         clock_now_ms,

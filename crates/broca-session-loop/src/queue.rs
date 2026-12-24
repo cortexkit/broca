@@ -332,9 +332,16 @@ pub fn queued_manifest(
     send: &QueuedSend,
     parts: &dyn Parts,
 ) -> Result<Option<std::sync::Arc<broca_records::record::PlanManifest>>, String> {
-    let Some(kept) = receipt_field(send, "manifest") else {
-        return Ok(None);
-    };
+    receipt_field(send, "manifest")
+        .map(|kept| kept_manifest(&kept, parts))
+        .transpose()
+}
+
+/// The manifest that [`receipt_manifest`] stored as `kept`.
+pub(crate) fn kept_manifest(
+    kept: &Value,
+    parts: &dyn Parts,
+) -> Result<std::sync::Arc<broca_records::record::PlanManifest>, String> {
     let refs = kept
         .get("parts")
         .and_then(Value::as_array)
@@ -347,7 +354,6 @@ pub fn queued_manifest(
         rest: kept.get("rest").filter(|rest| !rest.is_null()).cloned(),
     };
     crate::run::stored_manifest(&manifest, parts)
-        .map(Some)
         .map_err(|error| format!("a queued send's manifest: {error:?}"))
 }
 

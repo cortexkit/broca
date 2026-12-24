@@ -37,6 +37,44 @@ contract requires a positive budget and does not set a maximum; this is the
 runner's own cap, not a contract maximum. Callers with an absolute deadline can
 use `SubcHookPlane::hook_with_deadline`.
 
+## What a call names
+
+A provider that keeps something from one hook to the next needs to know which step a call belongs
+to, and one that asks for the session's description needs to know which plan. So every hook call
+carries:
+
+- `plan_id`, the identity of the plan whose tools and system text the model has at that step. When a
+  changed plan comes into force inside a run, the calls name it from that step on. A changed plan
+  that still waits is never named. All calls of one step name the same plan.
+- `step_id` in `post_assistant`, `pre_tool` and `post_tool`: `<run id>:step-<n>`, counted from 1
+  (`broca_core::hooks::step_name`). It is unique in the session. `(step_id, tool_call_id)` names one
+  tool call in all its hooks, also after a restart and when the result comes later: from a held
+  call, for a chat that is frozen for a move, or from a call that was handed back.
+
+`role.describe` says so with the group `hook_plan_id`.
+
+## Which plan's hooks count
+
+A person who takes back what a module may do with a chat expects it to stop seeing the chat now, not
+when the prompt is built anew or when the run ends. So the hooks don't wait with the rest of a
+refreshed plan (`role.describe` group `hooks_at_acceptance`):
+
+- **A new message and a new run** take `step_transform_items` and `user_grants` from the newest plan
+  the session accepted, under every policy, also while the rest of that plan waits
+  (`broca_core::hooks::HookPlan::of`).
+- **A run that is going on** keeps the hooks it started with, less what the newest accepted plan
+  doesn't have: the same provider, hook and phase, with a filter that covers the tool, and only the
+  operations and grants that both plans name. Broca looks before each single hook call
+  (`HookPlane::accepted_plan`). A module that is taken away and allowed again is asked again; one
+  that is new in the plan waits for the next run, but gets the messages sent from then on.
+- **The applied plan** still says who compacts the chat, what a tool's catalog allows on its results,
+  and which `plan_id` the calls name.
+
+A run whose hooks come from another plan than its own names that plan in its start
+(`run_choices.hooks_manifest`), so it has the same hooks after a restart. Only the difference is
+written. An older broca doesn't know the member and takes the hooks of the plan in force. A late
+result goes by the hooks of the chat's latest run in the same way.
+
 ## Tool results
 
 A `post_tool` hook sees a tool's answer before broca cuts it to the model's limits (51,200 bytes
@@ -135,6 +173,14 @@ and is never sent again by itself.
 
 Broca doesn't pass on live output of a running call. If a host shows such output, it goes to the
 person only and passes no hook.
+
+When a person stops a run while the model is still answering (`run.cancel` with omitted `at` or
+`at: "now"`, or `delivery: "interrupt"`), the unfinished reply isn't kept and makes no
+`post_assistant` call. Its tool calls never start either, so it makes no `pre_tool` or `post_tool`
+call and leaves no hook trace or `hooks.original` of them. If the reply's tool batch had already
+started, broca keeps that reply with its calls and their results (llm-runner §6.2 `stopped_reply`):
+results that running tools return still go through `post_tool` and the cut before they are stored,
+while broca's own "tool not run" results for calls never dispatched pass no hook, as above.
 
 ## Declarations
 

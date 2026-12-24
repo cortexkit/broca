@@ -9,6 +9,14 @@ work with over time in the Alfonso app. In commands and file names the Model Run
 
 - **Runs your chats.** It keeps each chat's history, sends your messages to the model, runs the
   tools the model calls, and shows the reply while it is being written.
+- **Drops an answer you stop.** When you stop a reply while the model is still writing, or
+  interrupt it with a new message, the unfinished words, thinking and half-finished tool calls
+  aren't saved in the chat, and the model isn't told you stopped it — it only sees what you
+  write next. An app may still show the words you already saw appear, in grey and marked as
+  "the model doesn't have it": the Model Runner declares `stopped_reply` to say that what an
+  app saw live is never what the model keeps. A reply whose tool had already started stays
+  with that call and its result, because the model needs to know what ran. A reply cut off by
+  a crash or a lost connection is asked for again rather than dropped.
 - **Goes on after a restart.** After a crash or a restart it picks up each unfinished turn from its
   own log. It never runs a tool again just because it can't tell whether the tool already ran. It
   may ask the model again for a reply that was cut off; the provider may already have charged for
