@@ -23,6 +23,8 @@ struct SignedOutRouting {
     continue_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
     replay_b: std::sync::atomic::AtomicBool,
     admission_limits: std::sync::Mutex<Option<Value>>,
+    /// Answers to the next account selections, before the usual one.
+    admissions: std::sync::Mutex<VecDeque<broca_module_serve::account_routing::RoutingReply>>,
 }
 
 #[async_trait::async_trait]
@@ -61,12 +63,18 @@ impl broca_module_serve::account_routing::RoutingTransport for SignedOutRouting 
                 if self.pending.load(Ordering::SeqCst) {
                     std::future::pending::<()>().await;
                 }
+                // Routing's answer never is there at once, so a question whose time is up gets
+                // none.
+                tokio::task::yield_now().await;
                 return self
                     .replies
                     .lock()
                     .unwrap()
                     .pop_front()
                     .expect("one scripted continuation per ask");
+            }
+            if let Some(reply) = self.admissions.lock().unwrap().pop_front() {
+                return reply;
             }
             let (account, credential, decision) = if self.replay_b.load(Ordering::SeqCst) { (B, CRED_B, "decision-b") } else { (A, CRED_A, "decision-a") };
             let mut reply = json!({"result": {
@@ -270,6 +278,7 @@ impl SignedOutRig {
             continue_gate: Default::default(),
             replay_b: Default::default(),
             admission_limits: Default::default(),
+            admissions: Default::default(),
         });
         let listing = Arc::new(broca_module_serve::account_routing::ListingCache::default());
         let credentials: Vec<_> = [(CRED_A, A), (CRED_B, B)].into_iter().map(|(id, account)| json!({
@@ -813,6 +822,7 @@ async fn signed_out_actor_open_moves_a_preexisting_pause() {
         continue_gate: Default::default(),
         replay_b: Default::default(),
         admission_limits: Default::default(),
+            admissions: Default::default(),
     });
     let mut rig = rig;
     Arc::get_mut(&mut rig.executor).unwrap().routing = Some(Arc::new(
@@ -953,6 +963,7 @@ async fn signed_out_actor_open_survives_every_store_write_cut() {
             continue_gate: Default::default(),
             replay_b: Default::default(),
             admission_limits: Default::default(),
+            admissions: Default::default(),
         });
         Arc::get_mut(&mut rig.executor).unwrap().routing = Some(Arc::new(
             broca_module_serve::account_routing::RoutingClient::new(

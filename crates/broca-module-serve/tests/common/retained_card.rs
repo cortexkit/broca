@@ -22,6 +22,7 @@ pub(super) fn retain_card(store: &GrantsStore, key: &str, scope: ScopeIdentity, 
             request: "{}".into(),
             args_digest: "retained-card".into(),
             frozen_row: "{}".into(),
+            trust_id: None,
             dedup_key: key.into(),
             admitted_at_ms: now,
         })

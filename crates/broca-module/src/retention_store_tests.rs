@@ -91,7 +91,7 @@ impl Rig {
         // The runtime exports spend, as broca's does: only then does owed spend hold a session.
         let export = Arc::new(broca_store::SqliteStore::open_in_memory().unwrap());
         let runtime = Arc::new(
-            StoreRuntime::open(&root, deployment(), Arc::new(NoRuns), idle_ttl)
+            StoreRuntime::open(&root, deployment(), executor.clone(), idle_ttl)
                 .await
                 .unwrap()
                 .with_billing(crate::store_billing::StoreBilling {
@@ -116,7 +116,7 @@ impl Rig {
     }
 
     fn key(&self, name: &str) -> BindIdentity {
-        BindIdentity::new(self.root.join("project"), "runner", name)
+        BindIdentity::new(self.root.join("project"), "broca", name)
     }
 
     fn ephemeral(&self) -> PathBuf {

@@ -62,7 +62,7 @@
       }
     ]
   },
-  "settled": "Extensibility room, 2026-10-01 #912–#916; BROCA #915",
+  "settled": "the runner contract",
   "runner_declaration": {
     "hooks": true,
     "compaction": true

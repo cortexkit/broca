@@ -70,7 +70,7 @@ fn request(who: &str, key: &str, at: i64) -> HoldRequest {
     let params = json!({"batch_id":batch_id,"model":args["model"],"questions":args["questions"],"items":[args["item"].clone()],"max_cost_usd":args["max_cost_usd"]}).to_string();
     HoldRequest { project_id: None, batch_id, scope: scope(), batch_scope: BatchScope::Run { agent_id: "agent".into(), run_id: "run".into() },
         principal: format!("reserved:{who}"), call_key: key.into(), agent_id: "agent".into(), provider: "typesafe".into(), model: JEV.into(),
-        request: params, args_digest: hash(args), frozen_row: json!({"input_rate_nanos":42_000_000,"output_rate_nanos":0,"charge_basis":"metered_api"}).to_string(),
+        request: params, args_digest: hash(args), frozen_row: json!({"input_rate_nanos":42_000_000,"output_rate_nanos":0,"charge_basis":"metered_api"}).to_string(), trust_id: None,
         dedup_key: "one-card".into(), admitted_at_ms: at }
 }
 

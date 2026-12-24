@@ -1,7 +1,7 @@
 use super::*;
 use broca_session_store::backend::{LocalBackend, SessionAddr};
 use broca_session_store::head::SessionTriple;
-use broca_session_store::record::{HarnessFrozen, HarnessThawed};
+use broca_session_store::record::HarnessFrozen;
 use broca_session_store::session::Session;
 use serde_json::json;
 
@@ -54,8 +54,10 @@ async fn run_records(rig: &Rig) -> Vec<Record> {
         .collect()
 }
 
+/// A run that a restart stopped waits for the module's dependencies. A frozen chat answers reads
+/// meanwhile, and then the same run goes on to its end under the freeze, as without it.
 #[tokio::test]
-async fn harness_freeze_boot_keeps_reads_live_and_thaw_continues_the_same_run() {
+async fn harness_freeze_keeps_reads_live_and_boot_continues_the_same_run() {
     for frozen in [false, true] {
         let mut rig = Rig::start(&format!("harness-freeze-bootstrap-{frozen}")).await;
         rig.script.push(&[Step::Call("before-freeze")]);
@@ -81,23 +83,12 @@ async fn harness_freeze_boot_keeps_reads_live_and_thaw_continues_the_same_run() 
             )
             .await;
             let before = run_records(&rig).await;
-            boot(&rig).await;
             let status = call(&mut rig, "run.status", json!({"run_id":run})).await;
             assert_eq!(result(&status)["state"], "paused");
             let transcript = call(&mut rig, "session.read", json!({})).await;
             assert!(result(&transcript).to_string().contains("before freeze"));
             assert!(rig.script.rendered.lock().unwrap().is_empty());
             assert_eq!(run_records(&rig).await, before);
-            assert!(rig.registry().stop_and_seal().await);
-            rig = rig.restart().await;
-            seed(
-                &rig,
-                Record::HarnessThawed(HarnessThawed {
-                    move_id: "move-one".into(),
-                    request_key: "abort-one".into(),
-                }),
-            )
-            .await;
         }
         rig.script.push(&[Step::Text("continued after boot")]);
         boot(&rig).await;

@@ -17,8 +17,10 @@ use cortexkit_role_llm_runner::harness_move::{
 };
 
 use super::*;
+use crate::store_read::reply_model::tests::Served as ServedModel;
 
 mod costs;
+mod facts;
 mod imported;
 
 /// No file is read while messages are exported or converted, except a picture of unknown size.
@@ -60,8 +62,51 @@ pub(crate) async fn check<B: SessionBackend>(
         same_as_read(session, parts, &exported).await;
         same_as_entries(session, &exported).await;
         there_and_back(session, &exported).await;
+        crate::move_package::tests::check(session, parts, &exported).await;
+        crate::store_actor::move_in_tests::out_and_back(session, parts, &exported).await;
+        who_wrote_each_reply(session, parts, &exported).await;
     }
     Some(exported)
+}
+
+/// Exports `session` once more with the switch for `reply_model` the other way round than in this
+/// build. Nothing else differs from `exported`, and where the fact is served, it is there for each
+/// reply whose row names a model, and travels like the others.
+async fn who_wrote_each_reply<B: SessionBackend>(
+    session: &Session<B>,
+    parts: &dyn Parts,
+    exported: &[NeutralMessage],
+) {
+    let _other = ServedModel::set(!broca_protocol::REPLY_MODEL_SERVED);
+    let newest = Served::of(session).newest;
+    let other = neutral_messages(session, parts, 0, newest, &unread()).await;
+    let other = other.unwrap();
+    same_as_read(session, parts, &other).await;
+    there_and_back(session, &other).await;
+    let without = |messages: &[NeutralMessage]| {
+        let mut messages = messages.to_vec();
+        for message in &mut messages {
+            message.facts.remove("reply_model");
+        }
+        messages
+    };
+    assert_eq!(without(&other), without(exported));
+    let served = match broca_protocol::REPLY_MODEL_SERVED {
+        true => exported,
+        false => &other,
+    };
+    for message in served {
+        let row = session.entries(message.entry.ordinal, 1).await.unwrap();
+        let facts = row[0].state.facts.as_ref().unwrap();
+        let model = broca_neutral::reply_model(&row[0].message, facts);
+        let model = model.filter(|_| message.listed && facts.no_display_facts != Some(true));
+        assert_eq!(
+            message.facts.get("reply_model").cloned(),
+            model.map(|model| json!(model)),
+            "message {}",
+            message.entry.ordinal
+        );
+    }
 }
 
 /// The facts are the members of `session.read`, under the names of the entry's parts.
@@ -188,7 +233,7 @@ async fn same_as_entries<B: SessionBackend>(session: &Session<B>, exported: &[Ne
 }
 
 /// The signatures' model, and the kind of request that takes them back.
-async fn signed_by<B: SessionBackend>(
+pub(crate) async fn signed_by<B: SessionBackend>(
     session: &Session<B>,
     exported: &[NeutralMessage],
 ) -> Signatures {
@@ -503,5 +548,11 @@ fn arrives(
         }
     }
     facts.entry("tool_calls").or_insert_with(|| json!([]));
+    // A kept signature names the model that made it.
+    if let Some(signed) = message.signatures.first() {
+        let made_by = &signed.signature;
+        let model = json!({"provider": made_by.provider, "model": made_by.model});
+        facts.insert("reply_model".into(), model);
+    }
     message
 }

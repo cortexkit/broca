@@ -255,12 +255,10 @@ async fn what_arrives_around_the_leave_is_refused_or_answered_before_it() {
         rig.compaction(&key, "session.apply_view").await,
         "session_left"
     );
-    assert!(rig
-        .registry
-        .resume_held_run(&key)
-        .await
-        .unwrap_err()
-        .contains("session_moving"));
+    // The chat's run has ended, so a wake for a held call finds none and starts nothing.
+    let before = rig.session_files(&key);
+    rig.registry.resume_held_run(&key).await.unwrap();
+    assert_eq!(rig.session_files(&key), before);
     assert!(rig.registry.open_sessions().contains(&key));
     // The actor those opened holds the session while it is left.
     rig.leave(&key).await.unwrap();

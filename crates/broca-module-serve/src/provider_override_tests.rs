@@ -386,6 +386,51 @@ async fn move_setup_uses_catalog_context_and_default_output() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The family that a model's requests use decides how a chat's signatures go back in them. A family
+/// that knows none keeps none, and a model that nobody knows refuses.
+#[tokio::test]
+async fn signature_form_follows_the_family_of_the_models_requests() {
+    use broca_module::move_in::SignatureForm;
+    if !run_catalog_drift_child("signature_form_follows_the_family_of_the_models_requests") {
+        return;
+    }
+    let forms = [
+        ("anthropic", "@ai-sdk/anthropic", None, Some(SignatureForm::Anthropic)),
+        ("amazon-bedrock", "@ai-sdk/amazon-bedrock", None, Some(SignatureForm::Anthropic)),
+        ("google", "@ai-sdk/google", None, Some(SignatureForm::Gemini)),
+        ("openai", "@ai-sdk/openai", None, Some(SignatureForm::OpenAiResponses)),
+        ("openrouter", "@openrouter/ai-sdk-provider", Some("https://openrouter.ai/api/v1"),
+            Some(SignatureForm::OpenRouter)),
+        ("deepseek", "@ai-sdk/openai-compatible", Some("https://api.deepseek.com"), None),
+    ];
+    let mut providers = serde_json::Map::new();
+    for (provider, npm, api, _) in forms {
+        let mut entry = serde_json::json!({"npm": npm, "models": {"moves-on": {
+            "reasoning": true, "tool_call": true, "attachment": false,
+            "limit": {"context": 200000, "output": 8000}
+        }}});
+        if let Some(api) = api {
+            entry["api"] = api.into();
+        }
+        providers.insert(provider.into(), entry);
+    }
+    let json = serde_json::Value::Object(providers).to_string();
+    let catalog = broca_catalog::Catalog::from_json_str(&json, "{}").unwrap();
+    let cache = Arc::new(broca_catalog::CatalogCache::empty());
+    cache.install_parsed_for_test(&catalog, 0, broca_catalog::CatalogSource::Fusiform);
+    let _catalog = install_catalog(cache);
+    let dir = fresh_vault_root("signature-form");
+    let (executor, server) = stand_in_executor(&dir).await;
+    for (provider, _, _, form) in forms {
+        let model = broca_protocol::ModelHandle::new(provider, "moves-on");
+        assert_eq!(executor.signature_form(&model).await, Ok(form), "{provider}");
+    }
+    let nobody = broca_protocol::ModelHandle::new("anthropic", "nobody-knows-it");
+    assert!(executor.signature_form(&nobody).await.is_err());
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn drift_request(root: &std::path::Path) -> broca_core::RunRequest {
     broca_core::RunRequest { route_decision_id: None, account_route: None,
     input_written_at_ms: None, directives: None, session_class: None, retention: None, retention_policy: None, title: None, on_restart: None, keep_warm: None, send_id: None, request_identity_digest: None,

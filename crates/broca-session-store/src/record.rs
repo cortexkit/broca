@@ -40,8 +40,10 @@ mod outcome_display;
 mod tool_removals;
 use broca_protocol::session_change::ToolRemoval;
 pub(crate) use harness_move::validate_held_result;
-pub(crate) use harness_move::validate_move_keys;
-pub use harness_move::{HarnessFrozen, HarnessHeldResult, HarnessThawed};
+pub(crate) use harness_move::{validate_exported, validate_move_keys};
+pub use harness_move::{
+    HarnessExported, HarnessFrozen, HarnessHeldResult, HarnessPackage, HarnessThawed,
+};
 use tool_removals::{moved_subject, validate_refresh_applied};
 pub(crate) use tool_removals::{validate_plan_notes, validate_removals};
 
@@ -876,6 +878,11 @@ message! {
         /// objects so replay and first-send admission don't have to load it.
         #[serde(skip_serializing_if = "Option::is_none")]
         7 opt sealed_move: SealedMove,
+        /// The move that brought the messages in a package, by the id its coordinator gave it, so
+        /// that aborting the move finds the session it staged. Builds that don't know the field
+        /// skip it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        8 opt move_id: String,
     }
 }
 
@@ -2677,6 +2684,7 @@ records! {
         111 HarnessFrozen,
         112 HarnessThawed,
         113 HarnessHeldResult shared,
+        114 HarnessExported,
     }
 }
 

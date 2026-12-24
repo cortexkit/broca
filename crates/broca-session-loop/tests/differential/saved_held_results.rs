@@ -29,7 +29,12 @@ fn freeze_record() -> Record {
     })
 }
 
+/// A batch of two held calls. The second one, whose result the tests save, waits for a person.
 async fn parked_batch() -> (Scenario, Source) {
+    parked_on(json!({"job": 2, "approve": true})).await
+}
+
+async fn parked_on(second: serde_json::Value) -> (Scenario, Source) {
     let tools = vec![tool("hold", ExecutionMode::Parallel)];
     let scenario = Scenario {
         input: vec![user("hold both")],
@@ -41,7 +46,7 @@ async fn parked_batch() -> (Scenario, Source) {
                 "a1",
                 vec![
                     call("c1", "hold", json!({"job": 1})),
-                    call("c2", "hold", json!({"job": 2})),
+                    call("c2", "hold", second),
                 ],
                 FinishReason::ToolCalls,
             ),
@@ -503,4 +508,29 @@ async fn a_freeze_during_the_resume_leaves_the_saved_answer_for_the_next_thaw() 
         Some(CallOutcome::Completed)
     );
     result_of(&settled.records, "c2");
+}
+
+/// A saved result can outlast the call that kept its run: a person's call of the same batch has its
+/// outcome by then. A freeze doesn't keep the run any more, so it takes the saved result.
+#[tokio::test]
+async fn a_frozen_run_that_needs_no_person_takes_its_saved_result() {
+    let (scenario, source) = parked_on(json!({"job": 2})).await;
+    let start = seed(&source, false).await;
+    let plane = scenario.plane();
+    let settled = Box::pin(new_source_with_plane(
+        &scenario,
+        Some(start),
+        vec![],
+        &plane,
+    ))
+    .await;
+    assert_eq!(
+        resolution_of(&settled.records),
+        Resolution::ProviderHeld(vec![ToolCallId("c1".into())]),
+    );
+    assert_no_dispatch(&plane.log());
+    assert_eq!(
+        outcome_of(&settled.records, "c2"),
+        Some(CallOutcome::Completed)
+    );
 }

@@ -139,7 +139,7 @@ pub(super) struct Intake {
     intake: Arc<LateResultsIntake>,
     pub(super) feed: Arc<Feed>,
     pub(super) delivery: Arc<Delivery>,
-    store: Arc<LateResultsStore>,
+    pub(super) store: Arc<LateResultsStore>,
     key: String,
 }
 

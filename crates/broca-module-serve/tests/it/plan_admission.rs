@@ -758,17 +758,6 @@ const HEAD_TOOLS: [&str; 9] = [
     "computer_use",
 ];
 
-const WORKER_TOOLS: [&str; 8] = [
-    "bash",
-    "edit",
-    "read",
-    "ask",
-    "browser_use",
-    "computer_use",
-    "knowhow",
-    "sidekick",
-];
-
 /// On the first send with a plan, each provider is fetched once and its returned tools and joined
 /// system text are saved in the `RunStarted` record. The reply and `session.baseline` use the
 /// baseline from that record. A later send without a plan reuses the saved tools and manifest,
@@ -898,16 +887,23 @@ async fn a_worker_plan_forwards_its_vector_tool_list() {
     let started = rig.admissions().await;
     assert_eq!(started.len(), 1);
     let manifest = manifest_of(&started[0]);
+    let named: Vec<&str> = plan["composition"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|provider| provider["tools"].as_array().unwrap())
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(named.contains(&"sidekick"));
     let manifest_tools: Vec<&str> = manifest
         .tools
         .iter()
         .map(|tool| tool.name.as_str())
         .collect();
-    assert_eq!(manifest_tools, WORKER_TOOLS);
-    assert!(manifest_tools.contains(&"sidekick"));
+    assert_eq!(manifest_tools, named);
     let offered = rig.script.offered_tools.lock().unwrap().clone();
-    assert_eq!(offered[0], WORKER_TOOLS.map(String::from).to_vec());
-    assert_eq!(first["baseline"]["tool_names"], json!(WORKER_TOOLS));
+    assert_eq!(offered[0], named);
+    assert_eq!(first["baseline"]["tool_names"], json!(named));
     assert_eq!(
         manifest.plan_identity,
         broca_fetch_plan::plan_identity(&plan).unwrap()

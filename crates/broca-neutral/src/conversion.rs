@@ -6,7 +6,7 @@ mod content;
 mod facts;
 mod marks;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use broca_protocol::content::{ContentBlock, Message, Role as StoredRole, ToolResult};
@@ -24,7 +24,7 @@ use crate::signatures::{of_block, seal_block, seal_of};
 use crate::{
     ConvertError, MediumBytes, NeutralMessage, PartSignature, ResultForm, ResultPlace, Signatures,
 };
-pub use facts::{add_imported_facts, is_minted};
+pub use facts::{add_imported_facts, is_minted, reply_model};
 use marks::Marks;
 
 /// One stored row: a message with the records beside it.
@@ -49,8 +49,12 @@ pub struct ClosedRow<'a> {
 /// What a reader is served of a stored message.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClosedMessage {
-    /// The message as `session.entries` serves it in full.
+    /// The message with all its parts, as in [`NeutralMessage::entry`]. [`served_entry`] makes of it
+    /// what `session.entries` serves.
     pub entry: Entry,
+    /// The parts of `entry` that were never in the message, as in [`NeutralMessage::left_out`].
+    /// `session.read` shows them like any other.
+    pub left_out: BTreeSet<String>,
     /// What `session.read` serves beside it when every display fact is asked for. Empty for a
     /// message that isn't listed.
     pub facts: Map<String, Value>,
@@ -281,11 +285,16 @@ fn encode_row<'a>(
     }
     let mut message = Message::new(role, blocks);
     message.turn_system = goes_on && role == StoredRole::System;
-    // A request sends a signature back only if the message names the model that made it.
-    message.origin = source.signatures.first().map(|signed| {
-        let made_by = &signed.signature;
-        ModelHandle::new(made_by.provider.as_str(), made_by.model.as_str())
-    });
+    // A request sends a signature back only if the message names the model that made it. Without
+    // one, the origin only says which model wrote the reply.
+    message.origin = match source.signatures.first() {
+        Some(signed) => {
+            let made_by = &signed.signature;
+            Some(ModelHandle::new(&made_by.provider, &made_by.model))
+        }
+        None if role == StoredRole::Assistant => facts::written_by(source)?,
+        None => None,
+    };
     let turn = facts::encode_calls(source, &mut marks)?;
     let facts = facts::encode(messages, at, &message, turn.as_ref(), marks)?;
     Ok(Row {
@@ -308,6 +317,7 @@ pub(crate) fn decode_page(rows: &[Row]) -> Result<Vec<NeutralMessage>, ConvertEr
             .map(|file| file.medium(ordinal, rows));
         Ok(NeutralMessage {
             entry: read.message.entry,
+            left_out: read.message.left_out,
             tag_base: Some(rows[at].facts.tag_base),
             facts: read.message.facts,
             results: read.results,
@@ -329,6 +339,21 @@ pub(crate) fn decode_page(rows: &[Row]) -> Result<Vec<NeutralMessage>, ConvertEr
 pub fn read_closed(rows: &[ClosedRow<'_>]) -> Result<Vec<ClosedMessage>, ConvertError> {
     let messages = (0..rows.len()).map(|at| Ok(decode_row(rows, at)?.message));
     messages.collect()
+}
+
+/// `entry` as `session.entries` serves it: without the parts `left_out`, which were never in the
+/// message. The digest is that of the message as it was served before it was closed. The other
+/// parts keep their ids, because an id is a block's position in the row.
+pub fn served_entry(mut entry: Entry, left_out: &BTreeSet<String>) -> Entry {
+    if left_out.is_empty() {
+        return entry;
+    }
+    entry.parts.retain(|part| !left_out.contains(&part.id));
+    entry
+        .host_parts
+        .retain(|mark| !left_out.contains(&mark.part));
+    entry.digest = entry_digest(entry.role.clone(), entry.notice.as_ref(), &entry.parts);
+    entry
 }
 
 /// A decoded row.
@@ -450,6 +475,7 @@ fn decode_row(rows: &[ClosedRow<'_>], at: usize) -> Result<Decoded, ConvertError
     Ok(Decoded {
         message: ClosedMessage {
             entry,
+            left_out: marks.left_out(),
             facts: served,
             listed: marks.listed(),
         },
@@ -575,6 +601,8 @@ fn difference(source: &NeutralMessage, read: &NeutralMessage) -> String {
             }
         }
         "entry fields change when read back".into()
+    } else if source.left_out != read.left_out {
+        "which parts were never in the message changes when read back".into()
     } else if source.facts != read.facts {
         let path = source
             .facts

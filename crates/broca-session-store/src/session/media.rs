@@ -104,8 +104,12 @@ impl OpenLogIndex {
         match record {
             Record::EntryFacts(facts) => {
                 self.facts.insert(seq, facts.ordinal);
-                if let Some(announced) = super::read::minted_seq(&facts.mid) {
-                    self.facts.entry(announced).or_insert(facts.ordinal);
+                // An imported message can have an id that another session minted, whose number
+                // is that session's.
+                if facts.native || facts.run_id.is_some() {
+                    if let Some(announced) = super::read::minted_seq(&facts.mid) {
+                        self.facts.entry(announced).or_insert(facts.ordinal);
+                    }
                 }
             }
             Record::Attempt(attempt) => self.reports.note(seq, attempt),

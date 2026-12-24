@@ -684,6 +684,7 @@ pub fn session_read_response(
                 rich_ui: None,
                 reply_method: None,
                 model_fallback: None,
+                reply_model: None,
                 written_at: message.written_at,
                 delivered_as: message
                     .run
@@ -698,6 +699,7 @@ pub fn session_read_response(
                 part_orders: Vec::new(),
                 host_parts: Vec::new(),
                 host_frames: None,
+                joined_sends: Vec::new(),
                 runner_entry: None,
                 file_names: Vec::new(),
                 message: message.message,
@@ -2034,13 +2036,19 @@ pub trait ServeHandler: Send + Sync {
     async fn check_release_migration(&self, session: &LineageKey) -> Result<(), ServeError> {
         self.check_migration(session, true).await
     }
-    /// Answers `method` when it leaves a session or releases a part, or `None` when it doesn't,
-    /// or when this build doesn't serve those yet (`crate::sealed_history`).
+    /// The offer to move chats between harnesses, which `role.describe` declares, or `None`
+    /// while the module makes none.
+    fn harness_switch(&self) -> Option<&crate::sealed_history::offer::HarnessSwitch> {
+        None
+    }
+    /// Answers `method` when it belongs to a move of a chat between harnesses, or `None` when it
+    /// doesn't or isn't served here (`crate::sealed_history::answer`).
     async fn sealed_history(
         &self,
         _session: &LineageKey,
         _principal: Option<&broca_protocol::BindPrincipal>,
         _scope: &broca_protocol::SendScope,
+        _project: Option<crate::move_in::Project>,
         _method: &str,
         _params: &serde_json::Value,
     ) -> Option<Result<serde_json::Value, crate::registry::leaving::SealedHistoryError>> {
@@ -3045,14 +3053,16 @@ impl ServeHandler for crate::LineageRegistry {
         session: &LineageKey,
         principal: Option<&broca_protocol::BindPrincipal>,
         scope: &broca_protocol::SendScope,
+        project: Option<crate::move_in::Project>,
         method: &str,
         params: &serde_json::Value,
     ) -> Option<Result<serde_json::Value, crate::registry::leaving::SealedHistoryError>> {
-        use crate::sealed_history::{decode, run, SERVED};
-        Some(match decode(method, params, SERVED)? {
-            Ok(operation) => Box::pin(run(self, session, principal, scope, operation)).await,
-            Err(error) => Err(error),
-        })
+        let answer =
+            crate::sealed_history::answer(self, session, principal, scope, project, method, params);
+        Box::pin(answer).await
+    }
+    fn harness_switch(&self) -> Option<&crate::sealed_history::offer::HarnessSwitch> {
+        crate::LineageRegistry::harness_switch(self)
     }
     async fn check_release_migration(&self, session: &LineageKey) -> Result<(), ServeError> {
         match self.check_move(session, true) {

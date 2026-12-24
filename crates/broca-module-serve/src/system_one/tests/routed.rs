@@ -516,14 +516,54 @@ impl ClassifierProvider for Bound {
 struct FrozenCatalog {
     rows: Rows,
     forbidden: AtomicBool,
+    list: Mutex<ModelList>,
+    /// A list that replaces `list` after the next read of a row with its id.
+    next_list: Mutex<Option<ModelList>>,
 }
+
+/// What a replaced model list changes: its trust id, and the input rate of every row.
+#[derive(Clone, Copy)]
+struct ModelList {
+    trust_id: Option<&'static str>,
+    input_rate_nanos: i64,
+}
+
+/// The list without an id that a rig starts with, at the rate of [`row`].
+const UNMARKED_LIST: ModelList = ModelList {
+    trust_id: None,
+    input_rate_nanos: 42_000_000,
+};
+
+impl FrozenCatalog {
+    fn new(rows: HashMap<String, ModelBatchRow>) -> Self {
+        Self {
+            rows: Rows(rows),
+            forbidden: AtomicBool::new(false),
+            list: Mutex::new(UNMARKED_LIST),
+            next_list: Mutex::new(None),
+        }
+    }
+}
+
 impl BatchCatalog for FrozenCatalog {
     fn row(&self, model: &str) -> Option<ModelBatchRow> {
         assert!(
             !self.forbidden.load(Ordering::SeqCst),
             "stored batches must not look up catalog facts"
         );
-        self.rows.row(model)
+        let mut row = self.rows.row(model)?;
+        row.input_rate_nanos = Some(self.list.lock().unwrap().input_rate_nanos);
+        Some(row)
+    }
+
+    fn listed(&self, model: &str) -> Option<ListedRow> {
+        let row = self.row(model)?;
+        let mut list = self.list.lock().unwrap();
+        let trust_id = list.trust_id.map(str::to_owned);
+        if let Some(next) = self.next_list.lock().unwrap().take() {
+            *list = next;
+        }
+        Some(ListedRow { row, trust_id })
     }
 }
 struct RoutedRig {
@@ -556,10 +596,7 @@ fn routed_rig_with_store(store: Arc<SystemOneStore>, router: Arc<Router>) -> Rou
     let mut rows = catalog().0.clone();
     rows.get_mut(CLEF).unwrap().attachment = true;
     rows.insert(UNSERVED_DECISION.into(), row(Some("decision")));
-    let catalog = Arc::new(FrozenCatalog {
-        rows: Rows(rows),
-        forbidden: AtomicBool::new(false),
-    });
+    let catalog = Arc::new(FrozenCatalog::new(rows));
     let service = SystemOne::new(
         store.clone(),
         "routed-process",
@@ -2972,6 +3009,9 @@ mod refusals;
 
 #[path = "routed/tool.rs"]
 mod tool;
+
+#[path = "routed/trust_id.rs"]
+mod trust_id;
 
 async fn call(rig: &RoutedRig, params: &str) -> Result<Box<serde_json::value::RawValue>, Value> {
     rig.service

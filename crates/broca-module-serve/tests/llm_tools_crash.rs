@@ -100,6 +100,7 @@ async fn consent_request_cut_helper() {
         request: "validated".into(),
         args_digest: "digest".into(),
         frozen_row: "{}".into(),
+        trust_id: None,
         dedup_key: KEY.into(),
         admitted_at_ms: 1000,
     };

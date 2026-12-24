@@ -40,6 +40,7 @@ pub mod compaction;
 pub mod durable;
 pub mod enroll;
 pub mod entries;
+pub mod freeze;
 pub mod media;
 pub mod media_index;
 pub mod output;

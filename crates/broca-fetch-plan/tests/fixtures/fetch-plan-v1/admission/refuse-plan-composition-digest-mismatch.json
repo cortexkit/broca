@@ -1,5 +1,5 @@
 {
-  "design": "errata 'Stage-2 plan wire' (composition_digest rule); this README 'Plan'",
+  "design": "composition_digest rule; this README 'Plan'",
   "plan_inline": {
     "tool_items": [
       {
@@ -138,7 +138,7 @@
     },
     "writes": "nothing"
   },
-  "settled": "BROCA, room #881",
+  "settled": "the runner contract",
   "runner_declaration": {
     "hooks": false,
     "compaction": false

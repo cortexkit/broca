@@ -60,7 +60,12 @@ impl AttemptRequests {
 
 /// How many entries one [`Writer::entries_between`] call of a long read asks for. A read of this
 /// many sealed messages fetches its blocks from storage together.
+#[cfg(not(test))]
 pub const SEALED_BATCH: u64 = 1024;
+/// Few enough that the short chats of this crate's tests are read over several batches, whose
+/// borders fall anywhere in a tool turn.
+#[cfg(test)]
+pub const SEALED_BATCH: u64 = 5;
 
 /// Declared with native async methods, so whether a run's future is `Send` follows from the
 /// concrete writer: a run over [`crate::shared::ActorWriter`] can be spawned on a multi-threaded
@@ -181,7 +186,8 @@ pub trait Writer {
     /// Whether the session's owner started this run while the session wasn't frozen for a move
     /// to another harness. Such a run is a running turn: a freeze that lands before its first
     /// record does lets it finish, saved late results included. A writer whose owner decided
-    /// nothing of the kind says no, and a frozen session's saved results then stay where they are.
+    /// nothing of the kind says no, and the saved results of a run the freeze keeps
+    /// ([`crate::freeze::keeps_run`]) then stay where they are.
     fn started_unfrozen(&self) -> bool {
         false
     }

@@ -1,0 +1,95 @@
+{
+  "tool_items": [
+    {
+      "provider": "presetless-provider",
+      "params": {}
+    }
+  ],
+  "system_text_items": [
+    {
+      "provider": "prefrontal-core",
+      "preset": "worker",
+      "params": {
+        "role": "mason"
+      }
+    },
+    {
+      "provider": "presetless-provider",
+      "params": {}
+    }
+  ],
+  "compaction_item": {
+    "provider": "presetless-provider",
+    "params": {}
+  },
+  "step_transform_items": [
+    {
+      "provider": "presetless-provider",
+      "params": {},
+      "subscriptions": [
+        {
+          "hook": "pre_user",
+          "ops": [
+            "append"
+          ],
+          "on_unavailable": "refuse",
+          "budget_ms": 1000
+        },
+        {
+          "hook": "post_tool",
+          "tools": [
+            "read"
+          ],
+          "ops": [
+            "append"
+          ],
+          "on_unavailable": "refuse",
+          "budget_ms": 1000
+        }
+      ]
+    }
+  ],
+  "composition": {
+    "providers": [
+      {
+        "provider": "prefrontal-core",
+        "tools": []
+      },
+      {
+        "provider": "presetless-provider",
+        "tools": []
+      }
+    ],
+    "compaction": {
+      "provider": "presetless-provider"
+    },
+    "step_transform_items": [
+      {
+        "provider": "presetless-provider",
+        "params": {},
+        "subscriptions": [
+          {
+            "hook": "pre_user",
+            "ops": [
+              "append"
+            ],
+            "on_unavailable": "refuse",
+            "budget_ms": 1000
+          },
+          {
+            "hook": "post_tool",
+            "tools": [
+              "read"
+            ],
+            "ops": [
+              "append"
+            ],
+            "on_unavailable": "refuse",
+            "budget_ms": 1000
+          }
+        ]
+      }
+    ]
+  },
+  "composition_digest": "643cf48b3e2e2d8ceb33b3b35dbbe394f4ad8ce70ad5a9d2934b333206d84246"
+}

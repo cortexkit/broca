@@ -33,7 +33,8 @@ use super::tag_map_tests::{
     OWNER,
 };
 use super::tag_read_tests::{
-    mover, movers_run, plain_export, refusal_code, session_to_import, tag_read, the_call,
+    mover, movers_run, plain_export, published_exports, refusal_code, session_to_import, stored,
+    tag_read, the_call, Exported,
 };
 use super::*;
 use crate::serve::{ServeHandler, SessionReadRequest};
@@ -373,7 +374,7 @@ async fn a_chats_answers() -> Vec<(String, Value)> {
 /// A chat imported into the session: the import's reply and its repeat, before and after the view
 /// that comes with it cuts and seals the beginning, a run that shows imported numbers, and a
 /// revert of the run after it.
-async fn an_imported_chats_answers() -> Vec<(String, Value)> {
+async fn an_imported_chats_answers(export: Exported) -> Vec<(String, Value)> {
     use crate::store_import::{InstallViewCommand, StoreCommand, StoreOutcome};
     use broca_core::compaction_v2::protocol::view::{Edit, EditOp, View};
     let (side, import) = session_to_import(
@@ -382,7 +383,7 @@ async fn an_imported_chats_answers() -> Vec<(String, Value)> {
             text_step("b2", "Read it."),
             text_step("b3", "Third."),
         ],
-        plain_export(),
+        export,
     )
     .await;
     let mut answers = Answers::default();
@@ -405,8 +406,13 @@ async fn an_imported_chats_answers() -> Vec<(String, Value)> {
     let refused = format!("{:?}", serve(other).await);
     assert!(refused.contains("session_exists"), "{refused}");
 
-    let second = first.moves.rows.iter().filter(|row| row.entry.is_some());
-    let through = second.map(|row| row.mid.clone()).nth(1).unwrap();
+    // The cut goes before a person's message, so that it parts no call from its result.
+    let first = stored(&side).await.first_ordinal();
+    let entries = stored(&side).await.entries(first, 100).await.unwrap();
+    let asked = entries.iter().skip(2);
+    let mut asked = asked.filter(|entry| entry.message.role == broca_protocol::content::Role::User);
+    let before = (asked.next().unwrap().ordinal - first - 1) as usize;
+    let through = entries[before].state.facts.as_ref().unwrap().mid.clone();
     let view = View::seal(1, vec![Edit::new(1, EditOp::Cut { through })]);
     let installed = serve(StoreCommand::InstallView(Box::new(InstallViewCommand {
         tag_checkpoint: None,
@@ -476,7 +482,14 @@ fn every_read_answers_alike_wherever_the_chat_begins() {
 
 #[test]
 fn an_imported_chat_answers_alike_wherever_it_begins() {
-    on_a_large_stack(|| answers_alike(an_imported_chats_answers, 60));
+    on_a_large_stack(|| async {
+        answers_alike(|| an_imported_chats_answers(plain_export()), 60).await;
+        for (at, (name, _)) in published_exports().iter().enumerate() {
+            println!("{name}");
+            let export = || published_exports().swap_remove(at).1;
+            answers_alike(|| an_imported_chats_answers(export()), 60).await;
+        }
+    });
 }
 
 /// Runs `test` on a thread of its own: one future asks every operation, too large in a test build
@@ -497,7 +510,7 @@ fn on_a_large_stack<F: std::future::Future<Output = ()> + 'static>(test: fn() ->
 
 /// Holds every answer `chat` gathers at the later start against the one it gathers at message 1.
 /// It has to gather more than `least`.
-async fn answers_alike<F>(chat: fn() -> F, least: usize)
+async fn answers_alike<F>(chat: impl Fn() -> F, least: usize)
 where
     F: std::future::Future<Output = Vec<(String, Value)>>,
 {

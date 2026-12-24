@@ -112,6 +112,11 @@ pub trait RunExecutor: Send + Sync + 'static {
         Err("this runner can't resolve a model's context limit".into())
     }
 
+    /// The module id this runner is known by to the modules it hands a chat to.
+    fn runner_module(&self) -> &str {
+        "broca"
+    }
+
     /// Resolve the model facts that compaction Setup would send for a fresh default run,
     /// without admitting one or selecting a provider account.
     async fn move_setup(
@@ -119,6 +124,15 @@ pub trait RunExecutor: Send + Sync + 'static {
         _request: &broca_wire::head_import::SealMoveList,
     ) -> Result<crate::store_import::MoveSetup, String> {
         Err("this runner can't resolve compaction Setup for a harness move".into())
+    }
+
+    /// How a request for `model` sends its provider's signatures back, or `None` when none can
+    /// be. An error says that this runner has no such model.
+    async fn signature_form(
+        &self,
+        _model: &broca_protocol::ModelHandle,
+    ) -> Result<Option<broca_neutral::SignatureForm>, String> {
+        Ok(None)
     }
 
     /// Validate the abstract level before a send can enter the durable queue.

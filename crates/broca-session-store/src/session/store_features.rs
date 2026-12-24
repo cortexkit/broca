@@ -3,9 +3,8 @@
 use super::*;
 use broca_records::floor::{
     CATALOG_TRUST_FEATURE, CHAT_ARRIVAL_ORDER_FEATURE, LOGICAL_SERVICE_TIER_FEATURE,
-    PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V5, RECORD_FIELDS_FEATURE_V6,
-    RECORD_FIELDS_FEATURE_V7, ROUTED_CONTEXT_WINDOW_FEATURE, ROUTING_ADMISSION_FEATURE,
-    SEALED_IMPORT_FEATURE, STOPPED_STEP_USAGE_FEATURE, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
+    PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V7, ROUTING_ADMISSION_FEATURE,
+    SEALED_IMPORT_FEATURE_V2, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
 };
 
 pub(super) fn reject_imported_displays<'a>(
@@ -160,6 +159,10 @@ fn mark_required(head: &mut Head, required: &str) {
     }
 }
 
+pub(super) fn record_names_a_package(record: &Record) -> bool {
+    matches!(record, Record::HarnessExported(_))
+}
+
 impl<B: SessionBackend> Session<B> {
     pub(super) async fn fence_routing_admission_records(
         &mut self,
@@ -237,6 +240,23 @@ impl<B: SessionBackend> Session<B> {
             .await
     }
 
+    /// Fences an import into a session that starts after another one's messages. With
+    /// `second_version`, a row of it has a member that only that version of the format knows.
+    ///
+    /// The head needs the names since its first such import, but a store copied to another state
+    /// root can lack them there, so each import names them in the root again.
+    pub(super) async fn require_import_features(
+        &mut self,
+        second_version: bool,
+    ) -> Result<(), SessionError> {
+        self.require_record_feature(SEALED_IMPORT_FEATURE).await?;
+        if second_version || self.head.names(SEALED_IMPORT_FEATURE_V2) {
+            self.require_record_feature(SEALED_IMPORT_FEATURE_V2)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn require_record_feature(
         &mut self,
         required: &str,
@@ -276,51 +296,23 @@ impl<B: SessionBackend> Session<B> {
                 removals_required |= !delivery.moved_tools.is_empty();
             }
         }
-        if removals_required
-            || self
-                .head
-                .features
-                .iter()
-                .any(|feature| feature == TOOL_REMOVALS_FEATURE)
-        {
-            self.backend.require_features(&[TOOL_REMOVALS_FEATURE])?;
-            mark_required(&mut self.head, TOOL_REMOVALS_FEATURE);
+        let mut needed = Vec::new();
+        if removals_required {
+            needed.push(TOOL_REMOVALS_FEATURE);
         }
-        if state_has_routes(state)
-            || self
-                .head
-                .features
-                .iter()
-                .any(|feature| feature == TOOL_ROUTES_FEATURE)
-        {
-            self.backend.require_features(&[TOOL_ROUTES_FEATURE])?;
-            mark_required(&mut self.head, TOOL_ROUTES_FEATURE);
+        if state_has_routes(state) {
+            needed.push(TOOL_ROUTES_FEATURE);
         }
-        if state_has_catalog_trust(state)
-            || self
-                .head
-                .features
-                .iter()
-                .any(|feature| feature == CATALOG_TRUST_FEATURE)
-        {
-            self.backend.require_features(&[CATALOG_TRUST_FEATURE])?;
-            mark_required(&mut self.head, CATALOG_TRUST_FEATURE);
+        if state_has_catalog_trust(state) {
+            needed.push(CATALOG_TRUST_FEATURE);
         }
-        for required in [
-            RECORD_FIELDS_FEATURE_V5,
-            RECORD_FIELDS_FEATURE_V6,
-            RECORD_FIELDS_FEATURE_V7,
-            PERSISTENT_REASONING_FEATURE,
-            STOPPED_STEP_USAGE_FEATURE,
-            ROUTED_CONTEXT_WINDOW_FEATURE,
-            CHAT_ARRIVAL_ORDER_FEATURE,
-            ROUTING_ADMISSION_FEATURE,
-            LOGICAL_SERVICE_TIER_FEATURE,
-            SEALED_IMPORT_FEATURE,
-        ] {
-            if self.head.features.iter().any(|feature| feature == required) {
-                self.backend.require_features(&[required])?;
-            }
+        // The state root names every format that the head does. It usually has them all already,
+        // but the session can stand in another root than the one its records were written in.
+        let named = self.head.features.iter().map(String::as_str);
+        let all: Vec<&str> = named.chain(needed.iter().copied()).collect();
+        self.backend.require_features(&all)?;
+        for name in needed {
+            mark_required(&mut self.head, name);
         }
         Ok(())
     }
@@ -329,9 +321,57 @@ impl<B: SessionBackend> Session<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::MemoryBackend;
+    use crate::backend::{LocalBackend, MemoryBackend};
+    use crate::codec::hex;
     use crate::head::SessionTriple;
     use crate::keys::{Cipher, DeploymentKey};
+    use broca_records::floor::{read_floor, FEATURE_FLOOR_FILENAME, KNOWN_FEATURES};
+
+    /// A session's files can stand in another state root than the one that named its formats, as
+    /// after a restore by hand. The root names each of them again before the session is written
+    /// anew there: without that, an older build could be started over the root.
+    ///
+    /// Both versions of `sealed-import` are missing here because a head may name them only when the
+    /// session begins after another one's messages. The tests of archives check them with such a
+    /// session.
+    #[test]
+    fn a_seal_names_every_format_of_the_session_in_its_state_root_again() {
+        futures::executor::block_on(async {
+            let names = KNOWN_FEATURES.iter().copied();
+            let of_archives = [SEALED_IMPORT_FEATURE, SEALED_IMPORT_FEATURE_V2];
+            for name in names.filter(|name| !of_archives.contains(name)) {
+                let folder = format!("formats-{}", hex(&crate::keys::random_id().0));
+                let folder = broca_test_support::scratch_root().join(folder);
+                let (first, second) = (folder.join("first"), folder.join("second"));
+                std::fs::create_dir_all(&second).unwrap();
+                let addr = SessionAddr("5e55105e55105e55".into());
+                let triple = SessionTriple {
+                    project_root: "/synthetic".into(),
+                    harness: "floor".into(),
+                    session: "s1".into(),
+                };
+                let deployment = DeploymentKey::new(1, &[7; 32]).creating(Cipher::None);
+                let store = LocalBackend::new(&first);
+                let mut session =
+                    Session::create(&store, addr.clone(), triple.clone(), &deployment, false)
+                        .await
+                        .unwrap();
+                session.require_record_feature(name).await.unwrap();
+                session.close().await.unwrap();
+
+                let store = LocalBackend::for_state_root(&first, &second);
+                let mut session = Session::load(&store, addr, &triple, &deployment)
+                    .await
+                    .unwrap();
+                let floor = || read_floor(&second.join(FEATURE_FLOOR_FILENAME)).unwrap();
+                assert!(floor().is_empty(), "{name}");
+                session.seal(None, 100).await.unwrap();
+                assert!(floor().contains(name), "{name}: {:?}", floor());
+                session.close().await.unwrap();
+                std::fs::remove_dir_all(&folder).unwrap();
+            }
+        });
+    }
 
     /// The first persistent-reasoning record raises the session's floor before it is written,
     /// so a build that can't read it refuses the session; an ordinary record raises nothing.

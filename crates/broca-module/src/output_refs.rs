@@ -312,6 +312,18 @@ fn call_attribution<'a>(
         .nth(call_occurrence)
 }
 
+/// Whether `message` makes a tool call with the id `id`.
+fn makes_call(message: &Message, id: &str) -> bool {
+    let calls = |block: &ContentBlock| matches!(block, ContentBlock::ToolCall(call) if call.tool_call_id.0 == id);
+    message.content.iter().any(calls)
+}
+
+/// Whether part `index` of `message` answers a call that the message before it made.
+fn answers_the_message_before(message: &Message, index: usize) -> bool {
+    matches!(message.content.get(index), Some(ContentBlock::ToolResult(result))
+        if !makes_call(message, &result.tool_call_id.0))
+}
+
 /// The target part `index` of `entry` is, as the writing request numbered it. `call_entry` is
 /// the message before it, which holds a tool result's call.
 fn target_of(
@@ -325,8 +337,7 @@ fn target_of(
             let id = &result.tool_call_id.0;
             let occurrence = entry.message.content[..index].iter().filter(|block| matches!(block, ContentBlock::ToolResult(result) if result.tool_call_id.0 == *id)).count();
             // Some runners store a result beside its call.
-            let calls = |block: &ContentBlock| matches!(block, ContentBlock::ToolCall(call) if call.tool_call_id.0 == *id);
-            let call_entry = match entry.message.content.iter().any(calls) {
+            let call_entry = match makes_call(&entry.message, id) {
                 true => Some(entry),
                 false => call_entry,
             };
@@ -550,7 +561,13 @@ async fn writing_request<H: ServeHandler + ?Sized>(
         {
             continue;
         }
-        let call_entry = match at.checked_sub(1) {
+        let Some(entry) = messages.entry(at).await? else {
+            continue;
+        };
+        // The message before can be the last one of an earlier part of the chat, so it is read
+        // only for what it holds.
+        let answers = answers_the_message_before(&entry.message, index);
+        let call_entry = match at.checked_sub(1).filter(|_| answers) {
             Some(before) => messages.entry(before).await?.cloned(),
             None => None,
         };
@@ -621,6 +638,12 @@ pub async fn message_output_refs<H: ServeHandler + ?Sized>(
 /// Derive a display page's sets with one manifest read and a shared message cache. Page entries
 /// seed the cache, so references to another row and repeated targets do not reread that message.
 /// `history_version` is the version the page was read at, as reads serve it.
+///
+/// A message that needs an earlier part of the chat which can't be read now is left out, and its
+/// row says nothing of its references. The messages after such a part are served all the same, and
+/// a row without a set says something else than one whose set is empty. Nothing remembers it: the
+/// next page has the set as soon as the part can be read, and a question for the set itself is
+/// refused until then.
 pub async fn page_output_refs<H: ServeHandler + ?Sized>(
     handler: &H,
     session: &LineageKey,
@@ -647,14 +670,33 @@ pub async fn page_output_refs<H: ServeHandler + ?Sized>(
     };
     let mut manifests = BTreeMap::new();
     let mut sets = BTreeMap::new();
+    let mut unread = None;
     for entry in entries.iter().filter(|entry| has_sets(entry)) {
+        let number = entry.ordinal;
         let entry = native_entry(entry.clone());
-        let manifest = message_manifest(handler, session, &entry, &mut manifests).await?;
-        sets.insert(
-            entry.ordinal,
-            derive_message(&mut messages, &entry, manifest.as_deref())
-                .await?
-                .descriptors(),
+        let refs = async {
+            let manifest = message_manifest(handler, session, &entry, &mut manifests).await?;
+            derive_message(&mut messages, &entry, manifest.as_deref()).await
+        };
+        match refs.await {
+            Ok(refs) => {
+                sets.insert(entry.ordinal, refs.descriptors());
+            }
+            Err(ServeError::SealedPartUnreadable { through, reason })
+                if number > through.ordinal =>
+            {
+                unread.get_or_insert((through, reason));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if let Some((through, reason)) = unread {
+        tracing::warn!(
+            target: "broca.output_refs",
+            session_address = %broca_core::session_addr(session),
+            through = through.ordinal,
+            reason = reason.reason(),
+            "a history page leaves out output references into a part of the chat that can't be read"
         );
     }
     Ok(sets)

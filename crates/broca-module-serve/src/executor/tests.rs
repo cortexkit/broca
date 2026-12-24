@@ -83,6 +83,11 @@ mod signed_out {
     include!("../missing_sign_in_tests.rs");
     include!("../signed_out_audit_tests.rs");
     include!("../signed_out_reaudit_tests.rs");
+    #[cfg(feature = "test-clock")]
+    mod saved_reset {
+        use super::*;
+        include!("../saved_reset_tests.rs");
+    }
 }
 include!("../fork_executor_tests.rs");
 include!("../model_retired_run_tests.rs");
@@ -1752,5 +1757,50 @@ fn continuation_refusal_keeps_reason_but_only_concurrency_no_route_has_a_deadlin
         assert_eq!(answer.routing_code, code);
         assert_eq!(answer.reason.as_deref(), Some(reason));
         assert_eq!(answer.until_ms, deadline);
+    }
+}
+
+/// Only an answer that says it waits for a saved reset, and until when, asks the step to wait.
+#[test]
+fn only_an_answer_waiting_for_a_saved_reset_asks_again() {
+    use broca_session_loop::account_move::Answer;
+    use cortexkit_role_routing::account_continue::{ContinueHold, ContinueRefusal};
+    let held = |detail: serde_json::Value, until_ms: Option<u64>| {
+        let mut hold = ContinueHold::new("account_pool_exhausted", detail);
+        hold.until_ms = until_ms;
+        super::saved_reset::hold_asks_again_at(&hold)
+    };
+    let waiting = serde_json::json!({"waiting_for": "saved_reset"});
+    assert_eq!(held(waiting.clone(), Some(70_000)), Some(70_000));
+    assert_eq!(held(waiting, None), None);
+    assert_eq!(
+        held(serde_json::json!({"waiting_for": "a_place"}), Some(70_000)),
+        None
+    );
+    assert_eq!(held(serde_json::json!({}), Some(70_000)), None);
+
+    let refused = |code: &str, waiting_for: &str| {
+        super::saved_reset::refusal::<()>(ContinueRefusal::new(
+            code,
+            serde_json::json!({"reason": "concurrency_full", "reset_at_ms": 70_000,
+                "waiting_for": waiting_for}),
+        ))
+    };
+    let Answer::AskAgain {
+        at_ms,
+        answer,
+        refusal,
+    } = refused("no_route", "saved_reset")
+    else {
+        panic!("the refusal asks again");
+    };
+    assert_eq!((at_ms, refusal), (70_000, true));
+    assert!(answer.is_concurrency_refusal());
+    assert_eq!(answer.until_ms, Some(70_000));
+    for (code, waiting_for) in [("no_route", "a_place"), ("pin_unavailable", "saved_reset")] {
+        assert!(
+            matches!(refused(code, waiting_for), Answer::Stay(Some(_))),
+            "{code}"
+        );
     }
 }

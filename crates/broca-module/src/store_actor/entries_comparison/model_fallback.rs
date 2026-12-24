@@ -5,19 +5,22 @@ use crate::serve::{ServeHandler, SessionReadRequest};
 use broca_protocol::request::ModelHandle;
 
 async fn session(steps: Vec<Vec<NormalizedEvent>>) -> Side {
+    session_falling_back(steps, ModelHandle::new("stub", "claude-opus-4-8")).await
+}
+
+/// A session of these steps, whose refused ones are asked of `fallback` again.
+pub(super) async fn session_falling_back(
+    steps: Vec<Vec<NormalizedEvent>>,
+    fallback: ModelHandle,
+) -> Side {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = broca_test_support::scratch_root().join(format!(
         "model-fallback-{}-{}",
         std::process::id(),
         N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     ));
-    let provider = broca_core::provider::StubProvider::new(steps).with_refusal_fallback(
-        ModelHandle {
-            provider_module_id: "stub".into(),
-            model_id: "claude-opus-4-8".into(),
-        },
-        None,
-    );
+    let provider =
+        broca_core::provider::StubProvider::new(steps).with_refusal_fallback(fallback, None);
     let executor: Arc<dyn RunExecutor> = Arc::new(Loops {
         store: provider.clone(),
         compaction: None,
@@ -48,7 +51,7 @@ async fn session(steps: Vec<Vec<NormalizedEvent>>) -> Side {
     }
 }
 
-fn refused() -> Vec<NormalizedEvent> {
+pub(super) fn refused() -> Vec<NormalizedEvent> {
     let mut step = text_step("refused", "I cannot answer.");
     if let NormalizedEvent::Control(ProviderControl::Finished { finish_reason, .. }) =
         step.last_mut().unwrap()

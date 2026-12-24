@@ -1,5 +1,5 @@
 {
-  "design": "D 4.5 'The freeze covers the whole session'",
+  "design": "'The freeze covers the whole session'",
   "first_send": "sends/broca-head-first-send.json",
   "later_plan": "plans/broca-head-text-reordered.json",
   "expected": {
@@ -11,7 +11,7 @@
       "sent": "14531e80b0af6cc5340b03c5722a6499873cfe1fd31688ac39731c29986c8b92"
     }
   },
-  "settled": "BROCA, room #881",
+  "settled": "the runner contract",
   "runner_declaration": {
     "hooks": false,
     "compaction": false

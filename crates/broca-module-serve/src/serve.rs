@@ -365,6 +365,10 @@ pub fn process_launch_id() -> &'static str {
 
 /// Refuse an execute-class op whose bound project root no longer exists.
 ///
+/// A session stays filed under the folder it was created in, on every computer it moves to. So the
+/// folder its scope works in now, `stamped`, is as good as that one: after a move, the first is a
+/// path of the other computer.
+///
 /// Directory-keyed sessions retain the legacy admission guard for `session.send` and
 /// `session.import`: both create durable state under a folder-derived identity. The fixed
 /// unscoped namespace is not a folder and is exempt from the directory check.
@@ -384,21 +388,27 @@ pub fn process_launch_id() -> &'static str {
 /// The reported code deliberately matches the one the daemon uses when it refuses a bind for
 /// the same reason, so a caller that already handles it sees no change when the refusal moves
 /// from bind time to op time.
-async fn execute_class_root_refusal(session: &BrocaBindIdentity) -> Option<String> {
+async fn execute_class_root_refusal(
+    session: &BrocaBindIdentity,
+    stamped: Option<&crate::scope_workdir::StampedProject>,
+) -> Option<String> {
     // The unscoped namespace is a storage key, not a directory, so this guard does not apply.
     if session.project_root.as_os_str()
         == std::ffi::OsStr::new(broca_protocol::session::UNSCOPED_SESSION_ROOT)
     {
         return None;
     }
+    let current = stamped.and_then(|stamped| stamped.workdir.as_ref());
     // `tokio::fs` runs the stat on the blocking pool: a slow or network filesystem must not
     // stall the runtime worker that also carries other sessions' frames and streams.
-    if tokio::fs::metadata(&session.project_root).await.is_ok() {
-        return None;
+    for folder in current.into_iter().chain([&session.project_root]) {
+        if tokio::fs::metadata(folder).await.is_ok() {
+            return None;
+        }
     }
     Some(format!(
         "project root does not exist: {}",
-        session.project_root.display()
+        current.unwrap_or(&session.project_root).display()
     ))
 }
 
@@ -434,7 +444,7 @@ mod request_log;
 mod request_terminal;
 #[path = "serve_run_ids.rs"]
 mod run_ids;
-use request_access::{check_access, is_session_read};
+use request_access::{authorize_route_request, check_access, is_session_read};
 mod send_plan;
 use run_ids::{mint_run_id, run_id_for_import};
 use send_plan::{admit_send_plan, approve_scope_error, worker_scope_error};
@@ -2780,57 +2790,6 @@ where
     Ok(())
 }
 
-async fn authorize_route_request<H: ServeHandler>(
-    handler: &H,
-    session: &BrocaBindIdentity,
-    bind: &BindObservation,
-    method: &str,
-    params: &serde_json::Value,
-) -> Result<(), ServeError> {
-    if method == OP_SEND {
-        handler
-            .authorize_session_send(session, bind.principal.as_ref())
-            .await
-    } else if broca_module::reader_admission::governs(method) {
-        handler
-            .authorize_session_read(session, &read_access(bind, method, params))
-            .await
-    } else if method == OP_RUN_RESULT {
-        handler
-            .authorize_run_result(session, bind.principal.as_ref())
-            .await
-    } else if method == OP_ADOPT {
-        // Adoption checks both the principal and the scope, not the general session grant.
-        // Its writer repeats that check against the session it actually found.
-        Ok(())
-    } else if method == OP_RETRACT {
-        handler
-            .authorize_session_retract(
-                session,
-                bind.principal.as_ref(),
-                &bind.scope,
-                retract_submission_id(params),
-            )
-            .await
-    } else if method == OP_CANCEL {
-        let at = match params.get("at") {
-            None => Some(broca_records::record::RunCancelAt::Now),
-            Some(at) => match at.as_str() {
-                Some("now") => Some(broca_records::record::RunCancelAt::Now),
-                Some("step_boundary") => Some(broca_records::record::RunCancelAt::StepBoundary),
-                _ => None,
-            },
-        };
-        handler
-            .authorize_session_cancel(session, bind.principal.as_ref(), &bind.scope, at)
-            .await
-    } else {
-        handler
-            .authorize_session(session, bind.principal.as_ref())
-            .await
-    }
-}
-
 fn retract_submission_id(params: &serde_json::Value) -> Option<&str> {
     params
         .get("submission_id")
@@ -3745,7 +3704,7 @@ async fn send_store_outcome<H: ServeHandler + ?Sized>(
     epoch: u32,
     corr: u64,
 ) -> Result<(), ServeIoError> {
-    use broca_module::store_import::StoreOutcome;
+    use broca_module::store_import::{StoreCommand, StoreOutcome};
     // `send_store_outcome` is the only way an import or install_view store refusal reaches
     // a caller in shipping code (the registry's `store_command` adapter serves only this
     // call site for those commands), so every store refusal logs once, here, with the
@@ -3753,21 +3712,28 @@ async fn send_store_outcome<H: ServeHandler + ?Sized>(
     // their WARN; this INFO line says what the caller was refused, not why the store
     // struggled. Successes stay silent.
     let operation = match &command {
-        broca_module::store_import::StoreCommand::Import(_) => OP_IMPORT,
-        broca_module::store_import::StoreCommand::InstallView(_) => OP_INSTALL_VIEW,
-        broca_module::store_import::StoreCommand::ApplyView(_) => "session.apply_view",
+        StoreCommand::Import(_) => OP_IMPORT,
+        StoreCommand::MoveIn(_) => cortexkit_role_llm_runner::ops::HARNESS_MOVE_IMPORT,
+        StoreCommand::InstallView(_) => OP_INSTALL_VIEW,
+        StoreCommand::ApplyView(_) => "session.apply_view",
+        // The registry sends these itself, for operations with refusals of their own.
+        StoreCommand::RecordExport(_) | StoreCommand::ReleasePackage(_) => {
+            unreachable!("a package's records aren't routed as store commands here")
+        }
     };
     let principal = match &command {
-        broca_module::store_import::StoreCommand::Import(command) => {
-            Some(command.principal.clone())
-        }
-        broca_module::store_import::StoreCommand::InstallView(command) => {
-            Some(command.principal.clone())
-        }
-        broca_module::store_import::StoreCommand::ApplyView(_) => None,
+        StoreCommand::Import(command) => Some(command.principal.clone()),
+        StoreCommand::MoveIn(command) => Some(command.principal.clone()),
+        StoreCommand::InstallView(command) => Some(command.principal.clone()),
+        StoreCommand::ApplyView(_)
+        | StoreCommand::RecordExport(_)
+        | StoreCommand::ReleasePackage(_) => None,
     };
     match handler.store_command(session, command).await {
         Ok(StoreOutcome::Imported(reply)) => {
+            send_json_response(writer, ver, channel, epoch, corr, &reply).await
+        }
+        Ok(StoreOutcome::MovedIn(reply)) => {
             send_json_response(writer, ver, channel, epoch, corr, &reply).await
         }
         Ok(StoreOutcome::ViewInstalled(reply)) => {
@@ -3821,6 +3787,9 @@ async fn send_store_outcome<H: ServeHandler + ?Sized>(
         // route, whose answers that route sends.
         Ok(StoreOutcome::ViewApplied(_)) => {
             unreachable!("session.apply_view isn't routed as a store command here")
+        }
+        Ok(StoreOutcome::Exported(_) | StoreOutcome::NotFrozen | StoreOutcome::PackageReleased) => {
+            unreachable!("a package's records aren't routed as store commands here")
         }
         Err(error) => {
             log_refused_import_error(operation, session, principal.as_ref(), &error);

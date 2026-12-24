@@ -44,19 +44,20 @@ async fn a_rides_view_whose_cut_goes_back_sends_the_messages_after_it_again() {
                 assert_eq!(rebuilt.render_episodes.signed_floor, floor, "{context}");
             }
             assert_eq!(chats[0].window_start(), 7);
-            // Every notice sent from the step on states the cutoff it moved to.
+            // Every notice from the ride's answer on states the cutoff, the one the same step sends
+            // before its request included.
             let entries = chats[0].entries().await;
             let through = floor.map(|floor| entries[floor as usize - 1].mid.clone());
             let notices = chats[0].plane.notices.lock().unwrap();
             let told: Vec<_> = notices
                 .iter()
+                .filter(|notice| notice["applied_view"]["version"] == 3)
                 .map(|notice| notice["conditions"]["signed_floor"]["through"].as_str())
                 .collect();
-            assert_eq!(
-                told.last().copied().flatten(),
-                through.as_deref(),
-                "{told:?}"
-            );
+            assert!(told.len() > 1, "{notices:?}");
+            for told in &told {
+                assert_eq!(*told, through.as_deref(), "binds {binds}, cut {cut:?}");
+            }
         }
     }
 }

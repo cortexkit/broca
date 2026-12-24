@@ -930,7 +930,15 @@ impl ToolPlane for Spy {
                 tool_call_id: call.tool_call_id.clone(),
                 call_key: call_key.to_owned(),
                 module: "provider".into(),
-                reason: "running".into(),
+                reason: if serde_json::to_string(&call.input)
+                    .unwrap()
+                    .contains("approve")
+                {
+                    "consent"
+                } else {
+                    "running"
+                }
+                .into(),
                 detail_digest: None,
             };
             if let Err(error) = recorder.sync_held(&reply).await {

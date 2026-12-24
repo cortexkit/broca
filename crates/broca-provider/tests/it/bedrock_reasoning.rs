@@ -229,6 +229,26 @@ fn bedrock_does_not_echo_foreign_reasoning_or_user_reasoning() {
     assert!(!body.to_string().contains("reasoningContent"));
 }
 
+/// A model that signs its reasoning gets only what it signed. A reply in which nothing is signed
+/// goes back as it is, because its model never signs.
+#[test]
+fn bedrock_leaves_an_unsigned_block_out_of_a_signed_reply() {
+    let frozen = bedrock_frozen_config("model");
+    let mut opts = prompt();
+    let before = BedrockConverse.shape(&frozen, &opts).to_string();
+    assert!(before.contains("unsigned"), "{before}");
+    let mut messages = opts.prompt.clone();
+    messages[1].content.insert(
+        1,
+        ContentBlock::Reasoning {
+            text: "from another harness".into(),
+            signature: None,
+        },
+    );
+    opts.prompt = messages;
+    assert_eq!(BedrockConverse.shape(&frozen, &opts).to_string(), before);
+}
+
 #[test]
 fn bedrock_does_not_echo_reasoning_without_target() {
     let frozen = bedrock_frozen_config("model");

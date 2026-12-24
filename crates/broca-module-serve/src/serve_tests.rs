@@ -287,8 +287,15 @@ impl ServeHandler for ImportLogHandler {
                     .with_detail(serde_json::json!({"expected": 9, "sent": 7})),
                 ))
             }
+            broca_module::store_import::StoreCommand::MoveIn(_) => {
+                unimplemented!("harness_move.import never routes as a store command here")
+            }
             broca_module::store_import::StoreCommand::ApplyView(_) => {
                 unimplemented!("session.apply_view never routes as a store command here")
+            }
+            broca_module::store_import::StoreCommand::RecordExport(_)
+            | broca_module::store_import::StoreCommand::ReleasePackage(_) => {
+                unimplemented!("a package's records never route as store commands here")
             }
         }
     }
@@ -1027,6 +1034,7 @@ fn result_envelope_preserves_legacy_json_shape() {
                 rich_ui: None,
                 reply_method: None,
                 model_fallback: None,
+                reply_model: None,
                 written_at: None,
                 delivered_as: None,
                 run: None,
@@ -1043,6 +1051,7 @@ fn result_envelope_preserves_legacy_json_shape() {
                 part_orders: Vec::new(),
                 host_parts: Vec::new(),
                 host_frames: None,
+                joined_sends: Vec::new(),
                 runner_entry: None,
                 file_names: Vec::new(),
                 described: None,
@@ -1064,6 +1073,7 @@ fn result_envelope_preserves_legacy_json_shape() {
                 rich_ui: None,
                 reply_method: None,
                 model_fallback: None,
+                reply_model: None,
                 written_at: None,
                 delivered_as: None,
                 run: None,
@@ -1080,6 +1090,7 @@ fn result_envelope_preserves_legacy_json_shape() {
                 part_orders: Vec::new(),
                 host_parts: Vec::new(),
                 host_frames: None,
+                joined_sends: Vec::new(),
                 runner_entry: None,
                 file_names: Vec::new(),
                 described: None,
@@ -1803,6 +1814,15 @@ impl ServeHandler for GatedStatusHandler {
             self.release.notified().await;
         }
         Ok(())
+    }
+
+    async fn authorize_session_owner(
+        &self,
+        session: &BrocaBindIdentity,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        _scope: &broca_protocol::SendScope,
+    ) -> Result<(), ServeError> {
+        self.authorize_session(session, principal).await
     }
 
     async fn send(&self, _req: SendRequest) -> Result<SendResponse, ServeError> {
@@ -4372,7 +4392,12 @@ async fn a_cancelled_write_that_started_finishes_and_answers_normally() {
     bind_test_route(&mut daemon, "writing").await;
     // The write's authorization holds it after it took its turn.
     test_request(&mut daemon, OP_WARM, 3).await;
-    handler.entered.notified().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        handler.entered.notified(),
+    )
+    .await
+    .expect("the write asks for its authorization");
     write_frame(&mut daemon, &cancel_frame(1, 3)).await.unwrap();
     write_frame(
         &mut daemon,

@@ -1,9 +1,11 @@
-use super::super::harness_freeze::{freeze, seed, thaw};
+use super::super::harness_freeze::{freeze, seed};
 use super::*;
 use broca_session_store::record::{Record, Resumed};
 
+/// The process that took up a run stopped by a restart ended before the run's next step. The next
+/// one takes the run to its end under the freeze, exactly as without it.
 #[tokio::test]
-async fn harness_freeze_reopens_the_resumed_before_step_cut_twice() {
+async fn harness_freeze_finishes_a_resumed_run_cut_before_its_step() {
     let original = paused(true).await;
     assert!(original.registry.stop_and_seal().await);
     let frozen = original.restarted().await;
@@ -30,46 +32,26 @@ async fn harness_freeze_reopens_the_resumed_before_step_cut_twice() {
     assert_eq!(control.status().await["state"], "completed");
     assert!(control.registry.stop_and_seal().await);
 
-    let mut side = frozen;
-    for pass in 0..2 {
-        side.registry.enable_restart_resumes();
-        resume_command(&side).await;
-        assert_eq!(side.status().await["state"], "paused", "reopen {pass}");
-        assert_eq!(story(&side).await, before, "reopen {pass}");
-        assert!(side.executor.provider.inner.calls().is_empty());
-        assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 0);
-        assert!(side.registry.stop_and_seal().await);
-        side = side.restarted().await;
-    }
-    seed(&side, &[thaw()]).await;
-    side.registry.enable_restart_resumes();
-    resume_command(&side).await;
-    ended_without_reading(&side, "r1").await;
-    assert_eq!(side.executor.provider.inner.calls().len(), 1);
-    assert_eq!(story(&side).await, story(&control).await);
-    assert!(side.registry.stop_and_seal().await);
+    frozen.registry.enable_restart_resumes();
+    resume_command(&frozen).await;
+    ended_without_reading(&frozen, "r1").await;
+    assert_eq!(frozen.executor.provider.inner.calls().len(), 1);
+    assert_eq!(story(&frozen).await, story(&control).await);
+    assert!(frozen.registry.stop_and_seal().await);
 }
 
+/// An interrupt accepted before the freeze waits behind a run stopped by a restart. It ends that
+/// run and starts after it, with or without the freeze.
 #[tokio::test]
-async fn harness_freeze_waiting_interrupt_runs_only_after_thaw() {
+async fn harness_freeze_lets_a_waiting_interrupt_end_a_restart_pause_and_run() {
     let original = paused(true).await;
     assert!(original.registry.stop_and_seal().await);
     let mut endings = Vec::new();
     for frozen in [false, true] {
-        let mut side = original.restarted().await;
+        let side = original.restarted().await;
         seed_queued_delivery(&side, Some(broca_protocol::Delivery::Interrupt)).await;
         if frozen {
             seed(&side, &[freeze()]).await;
-            let before = story(&side).await;
-            side.registry.enable_restart_resumes();
-            resume_command(&side).await;
-            assert_eq!(side.status().await["state"], "paused");
-            assert_eq!(side.pending().await, ["sub-r2"]);
-            assert_eq!(story(&side).await, before);
-            assert!(side.executor.provider.inner.calls().is_empty());
-            assert!(side.registry.stop_and_seal().await);
-            side = side.restarted().await;
-            seed(&side, &[thaw()]).await;
         }
         side.registry.enable_restart_resumes();
         resume_command(&side).await;

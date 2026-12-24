@@ -33,8 +33,8 @@ impl<B: SessionBackend> Reader<'_, '_, B> {
     ) -> Result<Vec<(u64, Record)>, SessionError> {
         let mut found = Vec::new();
         self.place
-            .visit_indexed(kind, id, |seq, kept, record| {
-                if kept && idindex::names(record, kind, id) {
+            .visit_indexed(kind, id, |seq, _, record| {
+                if idindex::names(record, kind, id) {
                     found.push((seq, record.clone()));
                 }
                 Ok(())

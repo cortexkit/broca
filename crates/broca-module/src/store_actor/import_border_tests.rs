@@ -463,7 +463,7 @@ async fn the_rules(newest: &str, last: u64) {
     let (commands, served) = serve_finding(session, &parts, stores);
     let version_two = install(&commands, &cut(2, &border.mid), None).await;
     assert!(version_two.get("invalid_params").is_some());
-    for sent in [OWN_TAGS, border.tag_checkpoint, whole + 1] {
+    for sent in [0, OWN_TAGS, border.tag_checkpoint, whole + 1] {
         assert_eq!(
             install(&commands, &at_border, Some(sent)).await,
             json!({"tag_checkpoint_mismatch": {"expected": whole, "sent": sent}})
@@ -602,6 +602,46 @@ async fn the_rules(newest: &str, last: u64) {
         assert!(in_earlier_part(&mut actor, id).await, "{id}");
     }
     assert!(!in_earlier_part(&mut actor, "nobody").await);
+}
+
+/// After a cut was sealed, a view that cuts at the border sends every message the session has. So
+/// a send can name the numbers of all of them, and a note about a plan change that stands after
+/// one counts as shown.
+#[tokio::test]
+async fn a_view_that_goes_back_to_the_border_shows_every_message_of_the_session() {
+    let older = nowhere();
+    let border = older.border().clone();
+    let first = border.ordinal + 1;
+    let backend: &'static MemoryBackend = Box::leak(Box::default());
+    let mut session = with_exchanges(continuing(backend, &older).await).await;
+    let mut parts = MemoryParts::default();
+    let compactor = Compactor::default();
+    for (at, through) in [border.mid.as_str(), "msg_a3"].into_iter().enumerate() {
+        compactor.answer_next_ride(cut(at as u64 + 1, through));
+        let (run, model) = (format!("r{at}"), format!("m{at}"));
+        let run = (run.as_str(), model.as_str());
+        run_once(&mut session, &mut parts, &compactor, run, "Go on.").await;
+    }
+    assert_eq!(session.conversation.window_start(), first + 6);
+    let newest = session.conversation.placed;
+    for (version, through, from) in [(3, "msg_a2", first + 4), (4, border.mid.as_str(), first)] {
+        let (commands, served) = serve_finding(session, &parts, &older.stores);
+        assert_eq!(apply(&commands, &cut(version, through)).await, "accepted");
+        drop(commands);
+        let actor = finding(served.await.unwrap(), &parts, &older.stores);
+        // The applied view names the message before the window, and the accepted one its own cut.
+        let named = if version == 3 { from - 1 } else { from };
+        assert_eq!(
+            cut_back::numbered(&actor).await,
+            (named..=newest).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            actor.first_sent(&cut_back::noted(first)).await.unwrap(),
+            from
+        );
+        session = actor.session;
+    }
+    assert_eq!(older.stores.asked(), 0, "no earlier part was opened");
 }
 
 /// What the actor answers a run that asks whether the message `mid`, which the session doesn't

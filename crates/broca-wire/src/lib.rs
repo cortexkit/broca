@@ -1243,6 +1243,10 @@ pub struct SessionReadMessage {
     pub reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_fallback: Option<cortexkit_role_llm_runner::display::ModelFallback>,
+    /// The model that wrote an assistant message, as recorded with it. Absent when unknown.
+    /// Served only with `include_display_facts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_model: Option<cortexkit_role_llm_runner::read::ReplyModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written_at: Option<u64>,
     pub ordinal: u64,
@@ -1278,6 +1282,10 @@ pub struct SessionReadMessage {
     /// The text a host put around a person's words, on a closed row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_frames: Option<Vec<cortexkit_role_llm_runner::attribution::HostFrame>>,
+    /// The sends that another runner's host wrote into this one message: which bytes of its texts
+    /// are whose words. Served only with `include_display_facts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joined_sends: Vec<cortexkit_role_llm_runner::read::JoinedSend>,
     /// What the runner itself added to the chat with this message, on a closed row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_entry: Option<cortexkit_role_llm_runner::display::RunnerEntry>,
@@ -1351,6 +1359,8 @@ impl Serialize for SessionReadMessage {
             host_parts: &'a [cortexkit_role_llm_runner::read::HostPart],
             #[serde(skip_serializing_if = "Option::is_none")]
             host_frames: &'a Option<Vec<cortexkit_role_llm_runner::attribution::HostFrame>>,
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            joined_sends: &'a [cortexkit_role_llm_runner::read::JoinedSend],
             #[serde(skip_serializing_if = "Option::is_none")]
             runner_entry: &'a Option<cortexkit_role_llm_runner::display::RunnerEntry>,
             #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -1365,6 +1375,8 @@ impl Serialize for SessionReadMessage {
             rich_ui: &'a Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
             #[serde(skip_serializing_if = "Option::is_none")]
             model_fallback: &'a Option<cortexkit_role_llm_runner::display::ModelFallback>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reply_model: &'a Option<cortexkit_role_llm_runner::read::ReplyModel>,
             #[serde(skip_serializing_if = "Option::is_none")]
             client_message_id: &'a Option<String>,
             #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -1395,6 +1407,7 @@ impl Serialize for SessionReadMessage {
             part_orders: &self.part_orders,
             host_parts: &self.host_parts,
             host_frames: &self.host_frames,
+            joined_sends: &self.joined_sends,
             runner_entry: &self.runner_entry,
             file_names: &self.file_names,
             delivered_as: &self.delivered_as,
@@ -1402,6 +1415,7 @@ impl Serialize for SessionReadMessage {
             part_digests: &self.part_digests,
             rich_ui: &self.rich_ui,
             model_fallback: &self.model_fallback,
+            reply_model: &self.reply_model,
             client_message_id: &self.client_message_id,
             tool_times: &self.tool_times,
             completed_at: self.completed_at,

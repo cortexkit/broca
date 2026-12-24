@@ -33,7 +33,8 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use super::{
-    internal_refusal, ModelPin, ProviderReply, ReportedErrorUsage, SystemOne, ToolAdmission,
+    internal_refusal, ListedRow, ModelPin, ProviderReply, ReportedErrorUsage, SystemOne,
+    ToolAdmission,
 };
 use crate::llm_tools::spend::{ItemSpend, MarkedItemError, Spend};
 
@@ -737,9 +738,10 @@ pub(super) fn admit_tool(
             vec![],
         ),
     )?;
-    let frozen = if let Some(stored) = stored {
-        serde_json::from_str::<FrozenRow>(&stored.frozen_row)
-            .map_err(|_| internal_refusal("the stored tool price does not decode"))?
+    let (frozen, trust_id) = if let Some(stored) = stored {
+        let frozen = serde_json::from_str::<FrozenRow>(&stored.frozen_row)
+            .map_err(|_| internal_refusal("the stored tool price does not decode"))?;
+        (frozen, stored.trust_id.clone())
     } else {
         check_request_bytes(
             params.len(),
@@ -748,14 +750,14 @@ pub(super) fn admit_tool(
                 service.config.max_request_bytes,
             ),
         )?;
-        let row = service
+        let listed = service
             .catalog
-            .row(request.model.as_deref().unwrap_or_default());
+            .listed(request.model.as_deref().unwrap_or_default());
         check_catalog_row(
             request.model.as_deref().unwrap_or_default(),
-            catalog_row(row.as_ref()),
+            catalog_row(listed.as_ref().map(|listed| &listed.row)),
         )?;
-        let row = row.expect("catalog admission checked presence");
+        let ListedRow { row, trust_id } = listed.expect("catalog admission checked presence");
         let pin = service
             .pin(request.model.as_deref().unwrap_or_default())
             .ok_or_else(|| {
@@ -766,11 +768,12 @@ pub(super) fn admit_tool(
         // re-send of the stored batch (and an older broca reading it) finds the bytes it always
         // wrote. Whether the sign-in really is billed per token is the vault's answer, checked
         // below for the credential the call would send with.
-        FrozenRow {
+        let frozen = FrozenRow {
             input_rate_nanos: row.input_rate_nanos,
             output_rate_nanos: row.output_rate_nanos,
             charge_basis: Some(broca_core::ChargeBasis::MeteredApi),
-        }
+        };
+        (frozen, trust_id)
     };
     // A stored batch keeps the basis it was admitted with; one recorded with any other basis
     // is still refused.
@@ -794,6 +797,7 @@ pub(super) fn admit_tool(
         .map_err(sign_in_refusal)?;
     Ok(ToolAdmission {
         frozen_row: serde_json::to_string(&frozen).expect("admitted pricing encodes"),
+        trust_id,
     })
 }
 
@@ -851,28 +855,31 @@ pub(super) async fn run_inner(
     )?;
     let raw: RawParams<'_> = serde_json::from_str(params)
         .map_err(|e| Refusal::invalid_params("params", e.to_string()))?;
-    let row = if let Some((_, admission)) = tool {
+    let listed = if let Some((_, admission)) = tool {
         let frozen: FrozenRow = serde_json::from_str(&admission.frozen_row)
             .map_err(|_| internal_refusal("the stored tool price does not decode"))?;
-        Some(broca_catalog::ModelBatchRow {
-            model_name: None,
-            provider_name: None,
-            kind: Some(DECISION_KIND.into()),
-            context_tokens: None,
-            attachment: false,
-            input_rate_nanos: frozen.input_rate_nanos,
-            output_rate_nanos: frozen.output_rate_nanos,
+        Some(ListedRow {
+            row: broca_catalog::ModelBatchRow {
+                model_name: None,
+                provider_name: None,
+                kind: Some(DECISION_KIND.into()),
+                context_tokens: None,
+                attachment: false,
+                input_rate_nanos: frozen.input_rate_nanos,
+                output_rate_nanos: frozen.output_rate_nanos,
+            },
+            trust_id: admission.trust_id.clone(),
         })
     } else {
         service
             .catalog
-            .row(request.model.as_deref().unwrap_or_default())
+            .listed(request.model.as_deref().unwrap_or_default())
     };
     check_catalog_row(
         request.model.as_deref().unwrap_or_default(),
-        catalog_row(row.as_ref()),
+        catalog_row(listed.as_ref().map(|listed| &listed.row)),
     )?;
-    let row = row.expect("check_catalog_row refuses an absent row");
+    let listed = listed.expect("check_catalog_row refuses an absent row");
     // A classifier row broca has no route to: the catalog knows it, broca cannot serve it.
     let pin = service
         .pin(request.model.as_deref().unwrap_or_default())
@@ -886,7 +893,7 @@ pub(super) async fn run_inner(
             request.model.as_deref().unwrap_or_default(),
         ));
     }
-    let entry = service.model_entry(&pin, &row);
+    let entry = service.model_entry(&pin, &listed.row);
     if tool.is_none() {
         service.check_images_request(&request, &entry)?;
     }
@@ -949,7 +956,7 @@ pub(super) async fn run_inner(
         &mut hold,
         &request,
         &raw,
-        &row,
+        &listed,
         &pin,
         &identity,
         &identity_json,
@@ -977,7 +984,7 @@ async fn serve_claimed(
     hold: &mut Hold<'_>,
     request: &ClassifyRequest,
     raw: &RawParams<'_>,
-    row: &ModelBatchRow,
+    listed: &ListedRow,
     pin: &ModelPin,
     identity: &BatchIdentity,
     identity_json: &str,
@@ -997,8 +1004,8 @@ async fn serve_claimed(
             .map_err(|_| internal_refusal("the admitted tool price does not decode"))?
     } else {
         FrozenRow {
-            input_rate_nanos: row.input_rate_nanos,
-            output_rate_nanos: row.output_rate_nanos,
+            input_rate_nanos: listed.row.input_rate_nanos,
+            output_rate_nanos: listed.row.output_rate_nanos,
             charge_basis: None,
         }
     };
@@ -1013,6 +1020,7 @@ async fn serve_claimed(
         );
         let (identity_json, digest) = (identity_json.to_owned(), digest.to_owned());
         let frozen = serde_json::to_string(&live_frozen).expect("frozen facts encode");
+        let trust_id = listed.trust_id.clone();
         let scope = scope.clone();
         blocking(move || {
             store.claim_admitted_at(
@@ -1023,6 +1031,7 @@ async fn serve_claimed(
                     identity: &identity_json,
                     body_digest: &digest,
                     frozen_row: &frozen,
+                    trust_id: trust_id.as_deref(),
                     scope: &scope,
                     ceiling_nanos: sent_ceiling,
                     owner: &owner,

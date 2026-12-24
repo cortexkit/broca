@@ -10,7 +10,10 @@ use crate::fold::operations::{
 };
 use crate::keys::Cipher;
 use crate::log::{ChainBase, LogEnd, LogError, LogReader};
-use crate::record::{HarnessFrozen, HarnessThawed, ImportedIds, Pause, Record, Stream};
+use crate::record::{
+    HarnessExported, HarnessFrozen, HarnessPackage, HarnessThawed, ImportedIds, Pause, Record,
+    Stream,
+};
 use crate::segment::Segment;
 use crate::session::{log_bind, Session, SessionError};
 use broca_protocol::caller::PauseReason;
@@ -398,5 +401,125 @@ fn invalid_harness_freeze_transitions_refuse_to_open() {
                 before
             );
         }
+    });
+}
+
+fn exported(package_id: &str, request_key: &str) -> Record {
+    Record::HarnessExported(HarnessExported {
+        package_id: package_id.into(),
+        receipt: Some(HarnessPackage {
+            request_key: request_key.into(),
+            reader: "other-runner".into(),
+            through_mid: "m1".into(),
+            after: 0,
+            bytes: 10,
+            sha256: "0a".repeat(32),
+            entries: 1,
+            media: 0,
+            media_bytes: 0,
+            created_at_ms: 5,
+            sealed: None,
+        }),
+    })
+}
+
+fn released(package_id: &str) -> Record {
+    Record::HarnessExported(HarnessExported {
+        package_id: package_id.into(),
+        receipt: None,
+    })
+}
+
+/// The receipts live as long as the freeze: a seal carries them, a thaw drops them.
+#[test]
+fn receipts_of_exports_go_with_the_freeze_through_a_seal() {
+    let mut session = Operations::default();
+    assert_eq!(
+        session.apply(&exported("p1", "e1")),
+        Err(FoldError::HarnessNotFrozen)
+    );
+    session.apply(&frozen("move-1", "freeze-1")).unwrap();
+    session.apply(&exported("p1", "e1")).unwrap();
+    session.apply(&exported("p2", "e2")).unwrap();
+    for repeated in [exported("p3", "e1"), exported("p1", "e3")] {
+        assert_eq!(
+            session.apply(&repeated),
+            Err(FoldError::HarnessExportRepeated)
+        );
+    }
+    session.apply(&released("p1")).unwrap();
+    session.apply(&released("unknown")).unwrap();
+    let freeze = session.harness_freeze.as_ref().unwrap();
+    assert_eq!(freeze.export("p1").unwrap().released, Some(true));
+    assert_eq!(freeze.export_by_key("e2").unwrap().package_id, "p2");
+    assert_eq!(freeze.export("p2").unwrap().released, None);
+    let sealed = Operations::decode(&session.encode()).unwrap();
+    assert_eq!(sealed.harness_freeze, session.harness_freeze);
+
+    // Only the newest are kept.
+    for number in 3..=34 {
+        let export = exported(&format!("p{number}"), &format!("e{number}"));
+        session.apply(&export).unwrap();
+    }
+    let freeze = session.harness_freeze.as_ref().unwrap();
+    assert!(freeze.export("p2").is_none() && freeze.export("p3").is_some());
+    session.apply(&thawed("move-1", "abort-1")).unwrap();
+    session.apply(&frozen("move-2", "freeze-2")).unwrap();
+    let freeze = session.harness_freeze.as_ref().unwrap();
+    assert!(freeze.export("p3").is_none());
+
+    let mut long = exported("p", "e");
+    if let Record::HarnessExported(HarnessExported {
+        receipt: Some(receipt),
+        ..
+    }) = &mut long
+    {
+        receipt.sha256.pop();
+    }
+    assert!(matches!(
+        session.apply(&long),
+        Err(FoldError::InvalidHarnessMove(_))
+    ));
+}
+
+/// A process that ends at any write of the record leaves a session that is frozen and either has
+/// the whole receipt or none, and in which the export can be recorded again.
+#[test]
+fn a_crash_at_any_write_of_an_export_leaves_the_receipt_whole_or_absent() {
+    block_on(async {
+        let key = deployment(Cipher::None);
+        let feature = broca_records::floor::HARNESS_EXPORT_FEATURE;
+        let mut found = [0; 2];
+        for crash in 0.. {
+            let backend = MemoryBackend::default();
+            let mut session = Session::create(&backend, addr(), triple(), &key, false)
+                .await
+                .unwrap();
+            let freeze = frozen("move-1", "freeze-1");
+            session
+                .append(&[start("r"), end("r"), freeze], true)
+                .await
+                .unwrap();
+            backend.crash_after(Some(crash));
+            let written = session.append(&[exported("p1", "e1")], true).await;
+            backend.crash_after(None);
+            let left = backend.power_loss();
+            let mut session = Session::load(&left, addr(), &triple(), &key).await.unwrap();
+            let freeze = session.operations.harness_freeze.clone().unwrap();
+            assert_eq!(freeze.move_id(), "move-1");
+            let kept = freeze.export("p1").is_some();
+            let named = session.head().features.iter().any(|name| name == feature);
+            assert!(named || !kept, "the name is there before the record");
+            found[usize::from(kept)] += 1;
+            if !kept {
+                assert!(written.is_err());
+                let again = exported("p2", "e1");
+                session.append(&[again], true).await.unwrap();
+            }
+            if written.is_ok() {
+                break;
+            }
+        }
+        assert!(found[0] > 1 && found[1] > 0, "{found:?}");
     });
 }

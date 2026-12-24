@@ -177,6 +177,19 @@
         "user"
       ]
     },
+    "harness_switch": {
+      "type": "boolean",
+      "title": "Move chats between Model Runner and other harnesses (trial)",
+      "description": "Let a chat move between Model Runner and another harness, such as Claude Code or OpenCode, without copying its older messages. This setting is temporary and goes away once moving chats is offered to everyone.",
+      "default": false,
+      "x-ck-level": "expert",
+      "x-ck-section": "Importing chats",
+      "x-ck-order": 2,
+      "x-ck-apply": "module_restart",
+      "x-ck-layers": [
+        "user"
+      ]
+    },
     "max_same_account_wait": {
       "type": "integer",
       "title": "Wait for an account's limit to reset (minutes)",

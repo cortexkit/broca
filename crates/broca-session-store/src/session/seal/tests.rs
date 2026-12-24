@@ -19,6 +19,7 @@ mod held_result_tests;
 cipher_tests!(
     a_cut_seals_below_it_and_the_session_loads_back_the_same,
     sealed_records_read_back_and_finished_runs_lose_their_opaque_reasoning,
+    a_tools_result_is_not_the_message_that_lost_something,
     a_ledger_seal_keeps_the_whole_transcript_open,
     a_live_writer_releases_copied_messages_after_a_seal,
     a_historical_ledger_only_log_replays_its_copied_transcript,
@@ -358,6 +359,66 @@ fn sealed_records_read_back_and_finished_runs_lose_their_opaque_reasoning(cipher
             .flat_map(|m| &m.content)
             .any(|block| matches!(block, ContentBlock::RedactedReasoning { data, .. } if data == "opaque-c"));
         assert!(open);
+    });
+}
+
+/// A seal removes reasoning from the reply that calls a tool. Read back, that reply says that it
+/// lost something, and the call's result, whose records lie beside it, doesn't.
+fn a_tools_result_is_not_the_message_that_lost_something(cipher: Cipher) {
+    use crate::record::ToolReply;
+    use broca_protocol::content::{ToolCall, ToolOutput, ToolResult};
+    use broca_protocol::ids::ToolCallId;
+
+    let backend = MemoryBackend::default();
+    block_on(async {
+        let mut session = Session::create(&backend, addr(), triple(), &deployment(cipher), false)
+            .await
+            .unwrap();
+        let mut calls = answer("a", "a");
+        if let Record::Assistant(assistant) = &mut calls {
+            let message = std::sync::Arc::make_mut(&mut assistant.message);
+            message.content.push(ContentBlock::ToolCall(ToolCall {
+                tool_call_id: ToolCallId("c".into()),
+                tool_name: "read".into(),
+                input: serde_json::json!({}).into(),
+                thought_signature: None,
+                provider_state: None,
+            }));
+        }
+        let result = Record::ToolReply(ToolReply {
+            run_id: "a".into(),
+            batch_id: Some("b".into()),
+            result: ToolResult {
+                tool_call_id: ToolCallId("c".into()),
+                output: ToolOutput::Text { text: "ok".into() },
+                cut: None,
+                provider_error_code: None,
+                is_error: false,
+            },
+            finished_at_ms: None,
+            tags_v1: None,
+            media: Vec::new(),
+        });
+        session.append(&[start("a")], true).await.unwrap();
+        session
+            .append(&[input("a", "ask a"), calls, result], true)
+            .await
+            .unwrap();
+        session.append(&[end("a")], true).await.unwrap();
+        session.append(&[start("b")], true).await.unwrap();
+        let cut = session.append(&[input("b", "ask b")], true).await.unwrap();
+        session.seal(Some(cut), 1_000).await.unwrap();
+        let read = session.entries(1, 3).await.unwrap();
+        let lost: Vec<_> = read
+            .iter()
+            .map(|entry| (entry.message.role, entry.pruned))
+            .collect();
+        let expected = [
+            (Role::User, false),
+            (Role::Assistant, true),
+            (Role::Tool, false),
+        ];
+        assert_eq!(lost, expected);
     });
 }
 

@@ -13,9 +13,13 @@
           "default_demand": "linux"
         },
         "siblings": [
-          "/Users/worker/projects/commons",
-          "/Users/worker/projects/claustrum"
-        ]
+          "/Users/example/projects/commons",
+          "/Users/example/projects/claustrum"
+        ],
+        "model": {
+          "provider": "anthropic",
+          "model": "claude-opus-5"
+        }
       }
     },
     {
@@ -70,6 +74,12 @@
             "capabilities": [
               "code.read/v1"
             ]
+          },
+          {
+            "name": "write",
+            "capabilities": [
+              "code.edit/v1"
+            ]
           }
         ]
       },
@@ -87,23 +97,15 @@
             ]
           },
           {
-            "name": "browser_use",
-            "capabilities": [
-              "browser.use/v1",
-              "cerebellum:browser.use/v1"
-            ]
-          },
-          {
-            "name": "computer_use",
-            "capabilities": [
-              "cerebellum:computer.use/v1",
-              "computer.use/v1"
-            ]
-          },
-          {
             "name": "knowhow",
             "capabilities": [
               "prefrontal-core:knowhow.read/v1"
+            ]
+          },
+          {
+            "name": "notify",
+            "capabilities": [
+              "prefrontal-core:notify/v1"
             ]
           },
           {
@@ -117,5 +119,5 @@
     ],
     "step_transform_items": []
   },
-  "composition_digest": "9255606990e8b29239d1920645b91078a9cb71d65076ede9f4b724b448cae376"
+  "composition_digest": "40e7a83842d0bccd11b3670645fe42c32accae60c3761eac05b6302e6489d24f"
 }

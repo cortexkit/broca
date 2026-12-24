@@ -558,10 +558,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return Ok(window_start);
         }
         let state = self.view_state().await?;
-        let after_cut = match state.latest().map(v2::views::cut_through) {
-            None => window_start,
-            Some(None) => self.session.first_ordinal(),
-            Some(Some(through)) => self
+        let Some(view) = state.latest() else {
+            return Ok(window_start);
+        };
+        let after_cut = match self.own_cut(view) {
+            None => self.session.first_ordinal(),
+            Some(through) => self
                 .session
                 .find_message(through)
                 .await

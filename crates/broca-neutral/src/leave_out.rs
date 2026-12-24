@@ -455,6 +455,7 @@ fn parts(
     }
     let entry = &mut message.entry;
     entry.host_parts.retain(|mark| !is_left(&mark.part));
+    message.left_out.retain(|part| !is_left(part));
     let mut at = 0..;
     entry
         .parts

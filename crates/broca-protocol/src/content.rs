@@ -46,6 +46,9 @@ pub struct Message {
     /// deterministically at replay from each episode's frozen run config (so it reproduces
     /// byte-identically on resume), so it never enters a request's rendered bytes and is
     /// skipped when absent (a message with no origin renders exactly as before).
+    ///
+    /// A reply that came with a chat from another harness can have a mark here instead
+    /// ([`Message::show_reasoning_only`]). Whoever shows the model asks [`Message::made_by`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<crate::request::ModelHandle>,
     /// This message's durable position in the full, UNTRIMMED lineage-ordered prompt (0 for
@@ -96,7 +99,49 @@ impl std::fmt::Debug for Message {
     }
 }
 
+/// Stands before the provider's name in the origin of a reply whose reasoning is only for people.
+/// No provider's id has a colon.
+const REASONING_ONLY_SHOWN: &str = "moved:";
+
 impl Message {
+    /// Says that no request may send this reply's reasoning. A reply that came with a chat from
+    /// another harness can hold reasoning whose signature isn't usable here, or that never had
+    /// one. People still read it, but a model must not get it as plain text, which is how
+    /// DeepSeek and Kimi get the reasoning of a session's own replies.
+    ///
+    /// The mark also keeps such a reply apart from those of the session's own model, whose name it
+    /// can have. So a reply without reasoning gets it too when its model is known.
+    ///
+    /// `made_by` is the model that wrote the reply, when that is known.
+    pub fn show_reasoning_only(&mut self, made_by: Option<crate::request::ModelHandle>) {
+        let (provider, model) = made_by
+            .map(|made_by| (made_by.provider_module_id, made_by.model_id))
+            .unwrap_or_default();
+        let provider = format!("{REASONING_ONLY_SHOWN}{provider}");
+        self.origin = Some(crate::request::ModelHandle::new(provider, model));
+    }
+
+    /// Whether no request may send this reply's reasoning ([`Self::show_reasoning_only`]).
+    pub fn reasoning_is_only_shown(&self) -> bool {
+        self.origin
+            .as_ref()
+            .is_some_and(|origin| origin.provider_module_id.starts_with(REASONING_ONLY_SHOWN))
+    }
+
+    /// The model that wrote the message, as readers are told it.
+    pub fn made_by(&self) -> Option<std::borrow::Cow<'_, crate::request::ModelHandle>> {
+        use std::borrow::Cow;
+        let origin = self.origin.as_ref()?;
+        match origin.provider_module_id.strip_prefix(REASONING_ONLY_SHOWN) {
+            None => Some(Cow::Borrowed(origin)),
+            Some("") => None,
+            Some(provider) => Some(Cow::Owned(crate::request::ModelHandle::new(
+                provider,
+                origin.model_id.clone(),
+            ))),
+        }
+    }
+
     /// A message with no producing-model origin (user/tool/system input, or any message
     /// whose origin is not tracked). The common constructor for input + test messages.
     pub fn new(role: Role, content: Vec<ContentBlock>) -> Self {
@@ -1059,6 +1104,35 @@ pub(crate) fn is_generated_image_notice(line: &str) -> bool {
             serde::de::value::Error,
         >::new(reason))
         .is_ok()
+}
+
+#[cfg(test)]
+mod reasoning_only_shown_tests {
+    use super::*;
+    use crate::request::ModelHandle;
+
+    /// Readers get the model that wrote the reply, or none when nobody knows it, and never the
+    /// mark. A reply without the mark is shown as it is.
+    #[test]
+    fn a_marked_reply_shows_the_model_that_wrote_it() {
+        let claude = ModelHandle::new("anthropic", "claude-opus-5");
+        let reasoning = ContentBlock::Reasoning {
+            text: "hm".into(),
+            signature: None,
+        };
+        let plain = Message::assistant_from(vec![reasoning], claude.clone());
+        assert!(!plain.reasoning_is_only_shown());
+        for made_by in [Some(claude), None] {
+            let mut marked = plain.clone();
+            marked.show_reasoning_only(made_by.clone());
+            assert!(marked.reasoning_is_only_shown());
+            assert_eq!(marked.made_by().map(|it| it.into_owned()), made_by);
+            let shown = crate::tags::exposed_message(&marked);
+            assert_eq!((&shown.origin, &shown.content), (&made_by, &plain.content));
+            let row = crate::caller_message::message_content_identity(&marked).inline;
+            assert!(!row.to_string().contains(REASONING_ONLY_SHOWN), "{row}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -74,6 +74,14 @@ pub fn frozen_provider<B: SessionBackend>(
     parts: &dyn Parts,
     session: &Session<B>,
 ) -> Result<Option<String>, String> {
+    Ok(frozen_compaction(parts, session)?.map(|item| item.0))
+}
+
+/// [`frozen_provider`] with the preset and the settings that plan gives it.
+pub(crate) fn frozen_compaction<B: SessionBackend>(
+    parts: &dyn Parts,
+    session: &Session<B>,
+) -> Result<Option<broca_core::compaction::CompactionItem>, String> {
     let manifest_of = |start: &RunStart, which: &str| {
         broca_session_loop::run::admission_of_start(start, parts)
             .map(|admission| admission.manifest)
@@ -99,8 +107,7 @@ pub fn frozen_provider<B: SessionBackend>(
         .as_deref()
         .map(broca_core::compaction::item)
         .transpose()?
-        .flatten()
-        .map(|item| item.0))
+        .flatten())
 }
 
 /// Serves one `compaction-runner/v1` operation for the session `key`, kept in the session store.
@@ -412,7 +419,7 @@ fn applied_answer(state: &State) -> Result<Box<RawValue>, Refusal> {
 }
 
 mod earlier;
-pub(crate) use earlier::projected;
+pub(crate) use earlier::{entries_of, projected};
 pub(crate) mod move_list;
 mod page;
 

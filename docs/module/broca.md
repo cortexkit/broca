@@ -1,216 +1,74 @@
 # Model Runner
 
-The Model Runner connects your Fonsos to AI models. A Fonso is an AI partner you work with
-over time in Alfonso. The module id is `broca`, and its program is `ck-broca`.
-It sends each prompt to the model, runs the tools the model asks for,
-and feeds the results back until the turn is done. It keeps a log of each session, so after a
-crash or a restart it can rebuild the run from that log.
+The Model Runner is what lets your Fonsos think: it sends what you write to an AI model, runs the
+tools the model asks for, and brings the reply back into the chat. A Fonso is an AI partner you
+work with over time in the Alfonso app. In commands and file names the Model Runner is called
+`broca`.
 
 ## What it does
 
-- **Runs sessions.** A session holds one conversation with a model. It can belong to a project
-  folder. The Model Runner keeps the session's history, sends new prompts, runs the tools the
-  model calls, and streams the reply to whoever is watching.
-- **Recovers after a restart.** The Model Runner records what it needs to recover a run, and it
-  records each tool call before sending it. After a crash or a restart, it rebuilds the run from
-  its log. It never sends a tool call again just because it can't tell whether the call already
-  ran. It may send an interrupted model request again; the provider may already have processed,
-  and charged for, the earlier one. A crash can lose the unfinished part of a model reply.
-- **Talks to many providers.** It speaks the Anthropic, OpenAI (Chat and Responses),
-  ChatGPT/Codex, Gemini, Code Assist and Bedrock request formats.
-- **Serves one-off model calls.** Programs and flows can classify, complete or extract text with
-  one call (`llm_classify`, `llm_complete`, `llm_extract`), without a session.
-- **Records usage.** Usage records carry the model, the login if one was used, the token counts
-  the provider reported and how the usage is charged. A number the provider didn't report stays
-  empty instead of becoming zero.
-- **Imports conversations.** Sessions from OpenCode and Pi can be imported, so their history
-  continues here.
-- **Runs persistent reasoning.** A run can ask for `reasoning_mode: "persistent"` instead of a
-  reasoning effort. The model then works against a 24-hour time budget, checking a clock and
-  pacing itself. It costs more tokens than an effort. See
-  [Persistent reasoning](#persistent-reasoning).
+- **Runs your chats.** It keeps each chat's history, sends your messages to the model, runs the
+  tools the model calls, and shows the reply while it is being written.
+- **Goes on after a restart.** After a crash or a restart it picks up each unfinished turn from its
+  own log. It never runs a tool again just because it can't tell whether the tool already ran. It
+  may ask the model again for a reply that was cut off; the provider may already have charged for
+  the first one.
+- **Talks to many providers.** Anthropic, OpenAI, ChatGPT, Google Gemini, Amazon Bedrock, and
+  many whose service works like OpenAI's.
+- **Answers single questions for programs.** Automations and programs can have a text classified,
+  completed or searched for facts with one call, without a chat.
+- **Records usage.** For each reply it notes the model, the sign-in, the number of tokens the
+  provider reported, and how the usage is charged. A number the provider didn't report stays empty
+  instead of becoming zero.
+- **Brings in older conversations.** Chats from OpenCode and Pi can be imported and go on here.
+- **Lets a model work for hours.** GPT-6.3 Astra can take up to 24 hours for one turn and pace
+  itself. That costs more tokens than an ordinary turn.
 
 Other modules work through it:
 
 - **Agent Coordination** runs Fonsos, workers and sidekicks on it.
-- **Context and Memory Manager** compacts long sessions, as each session's compaction provider.
-- **Chat Views** reads and follows chats for the desktop and phone apps, and sends your
-  messages into them.
+- **Context and Memory Manager** summarizes long chats, so that they fit into the model.
+- **Chat Views** shows your chats in the apps, and sends your messages into them.
 - **Automations** runs flows and one-off model calls through it.
 - **Spending Tracker** reads the usage records it writes.
-- **Fonsos and Projects** moves Fonsos and their sessions between computers.
-- **Backup and Restore** backs up the sessions kept for backup.
+- **Fonsos and Projects** moves Fonsos and their chats between computers.
+- **Backup and Restore** backs up your Fonsos' chats.
 
 The Model Runner reads logins from the **Credential Vault** and model facts from the
-**Model Catalog**. It can ask **AI Model Routing** to pick the login for a run; some runs use a
-pinned login instead. It asks **Browser and Computer Use** whether a run has read private
-content, and files approval cards through **Approvals**.
+**Model Catalog**. It can ask **AI Model Routing** which login a turn uses. It asks **Browser
+and Computer Use** whether a run has read private content, and files approval cards through
+**Approvals**.
 
 ## How to use it
 
 You don't start the Model Runner yourself. The CortexKit service starts and supervises it, and
 connects it to the other modules. You use it when you chat with a Fonso in Alfonso.
 
-**Check that it's running:**
+**Check that it's running.** Open a terminal on the computer where CortexKit runs, and type:
 
 ```sh
 ck health broca --verbose
 ```
 
-**Change a setting:** open Settings in Alfonso Desktop and pick Model Runner, or edit the
-settings file. See [Settings](#settings).
+**Change a setting.** In the Alfonso app, open Settings, then Model Runner. Each setting is
+explained under [Settings](#settings).
 
-**Keep sessions for backup:** by default, the Model Runner keeps each Fonso's main session
-(session class `head`) for backup, unless it is short-lived. It also keeps imported sessions
-for backup. To keep other session classes, add them to [`/backup_classes`](#/backup_classes).
+**Choose which chats are backed up.** Every Fonso's main chat is, and so is every chat you
+imported. The chats of the workers it sends out aren't. To add other kinds of chats, see
+[`/backup_classes`](#/backup_classes).
 
-**Import a session from a file:** file imports read from the folders you list in
-[`/import/roots`](#/import/roots). If the list is empty, the Model Runner reads only from its
-own import folder.
-
-**Look at a session from the terminal:** use `broca-session`. See [Commands](#commands).
-
-### Persistent reasoning
-
-A `session.send` may carry `reasoning_mode: "persistent"` (the llm-runner `reasoning_mode`
-member). The Model Runner declares the capability group `persistent_reasoning` in
-`role.describe`. The mode belongs to the one run the send starts: a later send without it runs
-as usual, and a steer may name only the mode its run already has.
-
-- **Where it runs.** Only where the Model Catalog states `capability.persistent_reasoning: true`
-  for the served model (GPT-6.3 Astra), on an OpenAI API key or a ChatGPT sign-in.
-- **On an API key** the request asks OpenAI for a 24-hour deadline and offers OpenAI's clock
-  tool. OpenAI's timing items come back in the reply. They are stored as `provider_item` parts
-  in reply order and sent back unchanged.
-- **On a ChatGPT sign-in** the Model Runner runs the loop itself, as Codex does. It reads the
-  persistent instructions and the task budget from ChatGPT's models endpoint, with the run's own
-  sign-in, and reuses that sign-in's answer for 5 minutes (at most 64 answers are kept, the
-  least recently used going first). It falls back to Codex's built-in instructions
-  only when the endpoint serves none, and logs that. At the run's start it sends the
-  instructions (only when they differ from what the session was sent last) and a fresh task
-  deadline. It renews the deadline every 12 hours and adds time reminders. It serves the clock
-  tools `clock.curr_time` and `clock.sleep` (up to 12 hours) itself; they show as ordinary tool
-  calls from a namespace no plan names, and run in the order the model asked for them: a sleep
-  starts when the call before it ends, so two sleeps in one reply each sleep their full length.
-  A sleeping run stays active. A sleep survives a restart: when the runner shuts down
-  mid-sleep, the run pauses for the restart without answering the sleep, and the resumed run
-  waits only for the time that is left of the original deadline.
-- **What ends a sleep early.** New input for the running run wakes it with Codex's "Sleep
-  interrupted by new input." answer: a steer, an interrupting send, or an ordered send that can
-  be delivered at a step boundary. A plain queued send waits for the run to end and doesn't wake
-  it. Separately, a cancel (or an interrupt, which cancels the run) ends the sleep with the run.
-- **How it ends.** When the deadline passes before the model finishes, the run ends `error`,
-  class `permanent`, with `provider_code: "reasoning_deadline"`, and keeps the partial reply.
-
-A send is refused, and nothing is recorded, when:
-
-- it also names a reasoning effort: `model.variant`, or any of `model.effort`,
-  `model.reasoning_effort`, `effort`, `reasoning_effort` or `reasoning` (other runners'
-  spellings of an effort). The refusal is `invalid_params` with `detail.field:
-  "reasoning_mode"`.
-- the served model and its route can't run the mode: the catalog doesn't state the fact as
-  `true`, the route is neither an OpenAI API key nor a ChatGPT sign-in, or the mode is one this
-  build doesn't know. The refusal is `reasoning_mode_unsupported`, class `permanent`, with the
-  mode in `detail.reasoning_mode`. On a ChatGPT sign-in the same refusal follows when the models
-  endpoint lists no task budget for the model, or doesn't list the model.
-- the model takes the mode but the send asks for no tools: it carries `tools: []`, or, on a
-  session without a plan, it leaves its tools out after a run that was sent `tools: []`. The
-  mode needs its clock tools. The refusal is `invalid_params` with
-  `detail.field: "reasoning_mode"`. A plan that offers no tools is admitted; the clock tools are
-  added as usual.
-- ChatGPT's models endpoint can't be read just now and no answer from the last day is kept for
-  the sign-in: `transient`, with `retry_after_secs` when the endpoint asked callers to wait.
-- the ChatGPT sign-in isn't usable: it needs signing in again, routing hasn't admitted the send
-  yet, or the models endpoint rejected it (401 or 403). The answer kept for a rejected sign-in
-  is dropped, so it never stands in. The refusal is `transient`.
-
-A queued persistent send is checked again when its run starts, and refused the same way, ending
-with that refusal, if the model no longer takes the mode or the sign-in isn't usable. It never
-holds the queue: the sends behind it go on, and its sender sends again once the sign-in works.
-
-**Rollback.** Persistent runs are stored under the `record-fields/v8` floor, which this build
-raises in the state root before it writes a persistent run's start. Release placement then
-refuses builds that can't read them; 0.4.224 can. One case degrades on 0.4.224: a persistent send
-still queued behind another run when the machine rolls back starts as an ordinary run, because
-0.4.224 doesn't know `reasoning_mode`.
-
-### Block order
-
-The Model Runner declares the capability group `block_order` in `role.describe`. A
-`session.subscribe` with `block_order: true` then gets a `block_started` announcement for each
-block of an assistant message before the block's words, at the position the stored message will
-hold it, and each delta and live `tool_started` of that message carries the block's `order`.
-
-The display has two lanes. A subscriber that doesn't opt in reads the plain lane: byte for byte
-the frames it got before announcements existed, published as before, with no announcement, no
-held words and no reset of the ordered lane's own. A subscriber that opts in reads the ordered
-lane. Its display events and control events reach it in the order they were published: before
-the Model Runner stores a message or ends a run, every display event of it is published, so a
-message's `message_finished` and the run's end never come before an announcement or word of that
-message. A step's words stream live before its `message_started`, which the Model Runner sends
-with `message_finished` when it stores the message. A subscriber that opts in while the session's
-live state is being loaded starts once it is loaded. One that falls behind on the ordered lane
-drops what it holds and gets one recovery, which goes out after the control events published
-before it: a `display_gap`, a `display_reset`, and the announcements and words of every message
-not finished yet. A message that finished meanwhile gets its `message_finished` and is not
-announced again. A message that isn't ordered is sent once, on the plain lane, and
-the ordered lane gets each of its events as it is sent. The ordered lane keeps, per unfinished
-message, up to 1,024 announcements and 1,024 parts and 1 MiB, announcements included; when it
-can't hold an announcement, the message's later blocks aren't streamed on the ordered lane until
-its next reset or its stored row. The ordered lane's ring and live state add memory per
-streaming session about equal to the plain lane's.
-
-- **Which messages are ordered.** The wire family decides: Anthropic Messages, OpenAI Responses,
-  ChatGPT Responses, Gemini, Code Assist and Bedrock Converse messages are ordered. OpenAI Chat
-  messages (including compatible providers) are ordered only when their run's frozen render
-  config has `arrival_order: true`. In that case the joined text and reasoning are stored in
-  the order each first appeared, with calls at the end in discovery order. Otherwise Chat
-  stores reasoning first and does not announce blocks. The decision survives a restart.
-- **Every block is announced**, including blocks that stream nothing: hidden or encrypted
-  reasoning, a call whose arguments come whole, a provider item. A block that starts before an
-  earlier one is announced waits, with its words, until the earlier one is.
-- **Corrections.** When what was announced doesn't match the message as it is stored, kind, call
-  id and tool name each (a block the provider dropped, moved, renamed, named only at its end, or
-  started below one already announced; a retry that withdrew an answer it then kept; a
-  continuation stored after an earlier answer), the ordered lane alone is reset and gets the
-  message again as it will be stored, before it is stored. A retry that continues an answer an
-  earlier attempt showed announces its own blocks after that answer's; any other new attempt of
-  a step starts with a reset of the ordered lane, so no order is announced twice.
-- **Reasoning kinds.** A block is announced with the kind its stored part has in the display
-  row. An OpenAI Responses or ChatGPT Responses reasoning item is announced `reasoning` by its
-  first summary words, or when it completes if it has a summary; one that completes with no
-  summary is announced `other`. Anthropic redacted thinking, a Gemini thought signature with no
-  thought text and Bedrock redacted reasoning are stored opaque and announced `other`.
-- **Display rows of Responses reasoning.** `session.history` in display form shows a Responses
-  or ChatGPT Responses reasoning item that has a readable summary as a `reasoning` part holding
-  the summary, as llm-runner's shared projections do. Earlier releases showed it as an `other`
-  (`redacted_reasoning`) part, and this applies to sessions stored before this release too. An
-  item with no summary is still an `other` part.
-- **Attach.** A live attach while a message streams gets the blocks announced so far right after
-  its `display_reset`, before any delta.
-- **Reads.** `session.read` with `include_display_facts` serves `part_orders` on each ordered
-  assistant entry: each stored part's order is its stored position. The run's frozen config
-  decides which entries are ordered. Entries stored before block announcements existed in the
-  always-ordered families read with their stored positions too, though nothing announced them. An
-  entry whose run has no start in the history (an import's seeded messages) or whose run config
-  can't be read gets no `part_orders`, and the read goes on.
-- **Not covered.** The Model Runner never resets a message it has already stored, so it never
-  announces a stored message again.
-- **Replayed calls.** A `tool_started` replayed from a cursor carries the same `order` the live
-  one did, the call's stored position, though the replay doesn't announce that finished step's
-  blocks again; a reader places such a call by the stored `part_orders`.
+**Import a chat from a file.** The Model Runner reads files only from its own import folder and
+from the folders you list in [`/import/roots`](#/import/roots).
 
 ## Features
 
 On every platform:
 
-- Sessions use a durable log to recover runs and to record tool calls before they are sent.
-- New sessions are encrypted by default.
+- A session is one chat as the Model Runner stores it. New sessions are encrypted by default.
 - Sessions are kept in three places: ordinary sessions, sessions kept for backup, and short-lived
-  sessions that are deleted when their retention time runs out. Short-lived sessions are never
-  kept for backup.
-- Only one `ck-broca` can serve a data folder at a time. A second copy fails to take the folder's
-  lock and stops before opening any session data.
+  sessions, which are deleted when their time runs out and never backed up.
+- Only one Model Runner can use a data folder at a time. A second copy stops before it opens any
+  chat.
 
 ### macOS
 
@@ -223,8 +81,8 @@ On every platform:
 
 ### Linux
 
-- Releases are built for `linux-x64` and `linux-arm64`. The release build checks that neither
-  program needs glibc symbols newer than 2.34.
+- Releases are built for `linux-x64` and `linux-arm64`, for distributions with glibc 2.34 or
+  newer (Ubuntu 22.04, Debian 12, Fedora 35 and later).
 - A successful in-place upgrade of the CortexKit service keeps the Model Runner and its active
   runs in the same process. If it can't reconnect, it stops and recovers as usual at its next
   start.
@@ -314,9 +172,9 @@ outage does not suspend saved approvals. The direct `permissions.revoke` operati
 
 - Unless a session restricts who can read it, any caller the service lets in can read the
   session, follow it and see its run status.
-- In a session whose owning module the service has verified, only the owner can cancel runs or
-  take back messages, along with callers allowed to interrupt it and a caller taking back its own
-  message. Other sessions don't have this check.
+- In a session whose owning module the service has verified, only the owner can cancel runs,
+  take back messages or ask for a paid refresh of the prompt cache, along with callers allowed to
+  interrupt it and a caller taking back its own message. Other sessions don't have this check.
 - The vault's grants don't protect against a program running as your own user account. Such a
   program can read files your account can read. Protect your account, the service, the vault and
   the installed programs together.
@@ -331,8 +189,8 @@ outage does not suspend saved approvals. The direct `permissions.revoke` operati
 
 ## Settings
 
-You can change these settings in the desktop app's Settings screen, or in the settings file. On
-macOS and Linux the file is `~/.config/cortexkit/broca.jsonc`, or
+You can change these settings in the Alfonso app (Settings, then Model Runner), or in the
+settings file. On macOS and Linux the file is `~/.config/cortexkit/broca.jsonc`, or
 `$XDG_CONFIG_HOME/cortexkit/broca.jsonc` when `XDG_CONFIG_HOME` is set. On Windows the file is
 `%APPDATA%\cortexkit\broca.jsonc`. The file is JSON with comments.
 
@@ -351,8 +209,9 @@ section. When the CortexKit service manages settings, the Model Runner may stay 
 it gets valid settings, or keep running with its previous ones.
 
 The app groups settings into sections. **Simple** shows the everyday choices, **Advanced** adds
-provider and project policy, and **Expert** shows every setting. See [settings](../settings.md)
-for keys that must be removed from older files.
+provider and project policy, and **Expert** shows every setting. See
+[settings](https://github.com/cortexkit/broca/blob/master/docs/settings.md) for keys that must be
+removed from older files.
 
 Older versions kept the file at `~/.config/cortexkit/broca/broca.jsonc`. If the new file is
 missing and the old one exists, the Model Runner copies it to the new place and saves the
@@ -369,6 +228,16 @@ On macOS, also flushes the drive's write cache each time the session store syncs
 the latest synced writes in a power cut or a kernel panic, at the cost of slower syncs. Turn it
 on for a Mac that can lose power without warning, such as one with no battery. It changes
 nothing on Linux or Windows.
+
+- Default: off
+- Takes effect: restart
+
+### `/harness_switch`
+
+Lets a chat move between the Model Runner and another harness, such as Claude Code or OpenCode,
+without copying its older messages. This setting is temporary: it goes away once moving chats is
+offered to everyone. Don't turn it off while a chat is moving, because the move then stops (see
+[settings](https://github.com/cortexkit/broca/blob/master/docs/settings.md#harness_switch)).
 
 - Default: off
 - Takes effect: restart
@@ -515,11 +384,10 @@ OpenAI's own API always uses `24h` for a `long` cache. Some providers use their 
 instead.
 
 Kimi on Moonshot's paid API (`api.moonshot.ai` and `api.moonshot.cn`) always uses 1 hour for a
-`long` cache. A run that asks for a `short` cache, or for none in particular, gets that API's
-default of 5 minutes. A `/cache/provider_ttl` entry doesn't change that hour. This follows Kimi's
-documentation and hasn't been tested live. The Kimi coding plan ignores the setting (measured 22
-December 2026), so a `long` cache changes nothing there. Providers that only resell a Kimi model
-keep their own caching.
+`long` cache, as Kimi's documentation describes it. A run that asks for a `short` cache, or for
+none in particular, gets that API's default of 5 minutes. A `/cache/provider_ttl` entry doesn't
+change that hour. The Kimi coding plan ignores the setting, and providers that only resell a Kimi
+model keep their own caching.
 
 - Default: no entries
 - Takes effect: restart
@@ -554,13 +422,11 @@ For the `retention` form: the retention hint a `long` cache can send. Empty send
 
 ### `/context_management`
 
-How a session's prompt is kept inside the model's context window. A session's first run fixes
-this choice: when the first run doesn't name one, the Model Runner uses the project's entry or
-the default. Imported history doesn't set it, and changing these settings never changes a
-session that already has one.
+There is nothing to choose here yet: leave everything under this heading at `none`. Long chats are
+summarized by Context and Memory Manager, which has settings of its own.
 
-This is the Model Runner's own setting. It is separate from the compaction that Context and
-Memory Manager does for long sessions as their compaction provider.
+These settings are for sessions that Context and Memory Manager doesn't look after. A session's
+first run fixes the choice, and changing the settings never changes a session that already has one.
 
 ### `/context_management/default`
 
@@ -575,13 +441,9 @@ The choice for every project not listed in
 
 Which form the default takes:
 
-- `none`: no management. A run that fills the context window ends with an error.
-- `compaction`: summarise and continue. Not available yet.
-- `transform`: hand the prompt to another module to edit. The Model Runner no longer runs
-  these.
-
-Only `none` works today. The Model Runner refuses `compaction` and `transform` here, so set the
-default and every project entry to `none`.
+- `none`: a run that fills the model's context window ends with an error.
+- `compaction` and `transform`: not available. The Model Runner doesn't become ready with one of
+  them set.
 
 - Default: `none`
 - Takes effect: restart
@@ -622,12 +484,18 @@ For the `transform` form: the module that edits the prompt.
 The Model Runner has no `ck` commands of its own. Use `ck health broca --verbose` to see its
 health.
 
-Releases also ship `broca-session`, a command-line client for looking at and managing sessions
-on a running Model Runner. It talks to the module through the CortexKit service, so pass the
-service's connection file (`subc-connection.json`) with `--subc`. For session commands, pick the
-session with `--project-root` and `--session`, and add `--harness` if the session uses a harness
-other than `broca`. Use the `broca-session` from the same release as your `ck-broca`;
-`broca-session --version` shows its version.
+Releases also ship `broca-session`, a command-line client for looking at and managing the stored
+sessions. You don't need it in everyday use. Run it in a terminal on the computer where CortexKit
+runs. It talks to the Model Runner through the CortexKit service, so it needs the service's
+connection file, and the options come before the command. On macOS and Linux:
+
+```sh
+broca-session --subc ~/.local/share/cortexkit/run/subc-connection.json memory
+```
+
+For one session, add its project folder and its name with `--project-root` and `--session`, and
+`--harness` if the session uses a harness other than `broca`. Use the `broca-session` from the
+same release as your Model Runner; `broca-session --version` shows its version.
 
 Commands a person is most likely to use:
 
@@ -691,3 +559,10 @@ vault lists for the Model Runner, and compare the list with the login the failed
 session, or with `--all` to check every stored session. If the backup missed only the format
 marker for a saved spending request, the command restores the marker and keeps the full chat.
 It cannot repair every kind of damage.
+
+## For developers
+
+- [Requests and answers](https://github.com/cortexkit/broca/blob/master/docs/module-surface.md) of the Model Runner, for other modules.
+- [Persistent reasoning](https://github.com/cortexkit/broca/blob/master/docs/persistent-reasoning.md): how a run that takes up to a day works.
+- [Block order](https://github.com/cortexkit/broca/blob/master/docs/block-order.md): how an app shows each part of a reply in its final place.
+- [One-off model calls](https://github.com/cortexkit/broca/blob/master/docs/system-one.md) (`llm_classify`, `llm_complete`, `llm_extract`).

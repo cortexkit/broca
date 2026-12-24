@@ -79,51 +79,118 @@ pub async fn neutral_messages<B: SessionBackend>(
     through: u64,
     media: &Fetch,
 ) -> Result<Vec<NeutralMessage>, ExportError> {
-    let served = Served::of(session);
-    let after = if after == 0 { served.first - 1 } else { after };
-    if through > served.newest || after > through || after + 1 < served.first {
-        return Err(ExportError::OutOfRange);
-    }
-    if after == through {
-        return Ok(Vec::new());
-    }
-    let count = usize::try_from(through - after).map_err(|_| ExportError::OutOfRange)?;
-    let from = after + 1;
-    let mut entries =
-        crate::store_read::served_compaction_entries(session, from, count.saturating_add(1))
-            .await?;
-    let following = entries
-        .last()
-        .is_some_and(|entry| entry.ordinal > through)
-        .then(|| entries.pop())
-        .flatten();
-    check_range(session, &entries, following.as_ref())?;
+    let mut export = Export::new(session, parts, after, through, media)?;
+    Ok(export.next(usize::MAX).await?.unwrap_or_default())
+}
 
-    let mut facts = facts(session, parts, from, through).await?;
-    let mut messages = Vec::with_capacity(entries.len());
-    let mut calls = calls_before(session, &entries[0]).await?;
-    let mut rest = entries.as_slice();
-    while let Some((first, more)) = rest.split_first() {
-        let results = more
-            .iter()
-            .take_while(|entry| carries_results(&entry.message));
-        let (turn, after) = rest.split_at(1 + results.count());
-        rest = after;
-        // Only its own converter can read a row that came in neutral form, and a reply that holds
-        // its own results.
-        let neutral = turn.iter().any(|entry| {
-            let facts = entry.state.facts.as_ref();
-            facts
-                .is_some_and(|facts| facts.imported_display.is_some() || delivered_elsewhere(facts))
-        }) || holds_own_results(&first.message);
-        calls.extend(first.state.turn.clone());
-        if neutral {
-            came_in(turn, &calls, &mut facts, media, &mut messages)?;
-        } else {
-            stored_here(turn, &mut facts, media, &mut messages)?;
+/// The same messages, a few at a time, for a caller that stops when they become too much.
+pub struct Export<'a, B: SessionBackend> {
+    session: &'a Session<B>,
+    parts: &'a dyn Parts,
+    media: &'a Fetch,
+    /// The next message to read, and the last one.
+    next: u64,
+    through: u64,
+    /// The calls of the messages read so far. A later message can name one.
+    calls: Option<Vec<Arc<TurnFacts>>>,
+}
+
+impl<'a, B: SessionBackend> Export<'a, B> {
+    /// The range is that of [`neutral_messages`]. Reads nothing yet.
+    pub fn new(
+        session: &'a Session<B>,
+        parts: &'a dyn Parts,
+        after: u64,
+        through: u64,
+        media: &'a Fetch,
+    ) -> Result<Self, ExportError> {
+        let served = Served::of(session);
+        let after = if after == 0 { served.first - 1 } else { after };
+        if through > served.newest || after > through || after + 1 < served.first {
+            return Err(ExportError::OutOfRange);
         }
+        Ok(Self {
+            session,
+            parts,
+            media,
+            next: after + 1,
+            through,
+            calls: None,
+        })
     }
-    Ok(messages)
+
+    /// The next messages, about `limit` of them but always whole turns, or `None` after the last
+    /// one. The package names a result's place at its call, so what is read together has to hold
+    /// both.
+    pub async fn next(&mut self, limit: usize) -> Result<Option<Vec<NeutralMessage>>, ExportError> {
+        if self.next > self.through {
+            return Ok(None);
+        }
+        let from = self.next;
+        let left = usize::try_from(self.through - from + 1).map_err(|_| ExportError::OutOfRange)?;
+        let mut count = limit.clamp(1, left);
+        let (entries, following) = loop {
+            let mut entries = crate::store_read::served_compaction_entries(
+                self.session,
+                from,
+                count.saturating_add(1),
+            )
+            .await?;
+            if count == left {
+                let following = entries
+                    .last()
+                    .is_some_and(|entry| entry.ordinal > self.through)
+                    .then(|| entries.pop())
+                    .flatten();
+                break (entries, following);
+            }
+            let starts_a_turn = |entry: &StoredEntry| !carries_results(&entry.message);
+            match entries.iter().rposition(starts_a_turn) {
+                Some(at) if at > 0 => {
+                    let following = entries.drain(at..).next();
+                    break (entries, following);
+                }
+                // One turn is longer than that.
+                _ => count = count.saturating_mul(2).min(left),
+            }
+        };
+        check_range(self.session, &entries, following.as_ref())?;
+        let last = entries.last().map_or(self.through, |entry| entry.ordinal);
+
+        let mut facts = facts(self.session, self.parts, from, last).await?;
+        let mut messages = Vec::with_capacity(entries.len());
+        let calls = match &mut self.calls {
+            Some(calls) => calls,
+            None => {
+                let calls = calls_before(self.session, &entries[0]).await?;
+                self.calls.insert(calls)
+            }
+        };
+        let mut rest = entries.as_slice();
+        while let Some((first, more)) = rest.split_first() {
+            let results = more
+                .iter()
+                .take_while(|entry| carries_results(&entry.message));
+            let (turn, after) = rest.split_at(1 + results.count());
+            rest = after;
+            // Only its own converter can read a row that came in neutral form, and a reply that
+            // holds its own results.
+            let neutral = turn.iter().any(|entry| {
+                let facts = entry.state.facts.as_ref();
+                facts.is_some_and(|facts| {
+                    facts.imported_display.is_some() || delivered_elsewhere(facts)
+                })
+            }) || holds_own_results(&first.message);
+            calls.extend(first.state.turn.clone());
+            if neutral {
+                came_in(turn, calls, &mut facts, self.media, &mut messages)?;
+            } else {
+                stored_here(turn, &mut facts, self.media, &mut messages)?;
+            }
+        }
+        self.next = last + 1;
+        Ok(Some(messages))
+    }
 }
 
 /// Whether another runner delivered the message. A read says how a message went out only of the
@@ -175,6 +242,8 @@ fn check_range<B: SessionBackend>(
             });
         }
     }
+    // A frozen session has no such message once it is idle: its last run ended, and that answered
+    // or closed every call. This keeps whoever exports earlier from handing over half a turn.
     if let Some(open) = entries.iter().find(|entry| entry.open) {
         return Err(ExportError::InsideToolTurn {
             ordinal: open.ordinal,
@@ -183,7 +252,9 @@ fn check_range<B: SessionBackend>(
     let run = session.operations.run.as_ref();
     // A paused run waits for somebody and writes nothing by itself.
     let going = run.filter(|run| {
-        run.finished.is_none() && (run.paused.is_none() || session.operations.run_goes_on())
+        run.finished.is_none()
+            && (run.paused.is_none()
+                || broca_session_loop::freeze::run_goes_on(&session.operations))
     });
     if let Some(run) = going {
         let is_its = |entry: &StoredEntry| {
@@ -356,6 +427,7 @@ fn project(row: &StoredEntry, results: Option<&Message>) -> Result<NeutralMessag
         results: Vec::new(),
         results_inline: false,
         result_forms: Vec::new(),
+        left_out: Default::default(),
         media: Vec::new(),
         signatures: Vec::new(),
         listed: true,
