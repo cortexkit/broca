@@ -84,6 +84,102 @@ async fn a_message_that_was_split_is_known_by_its_ids_alone() {
     assert_eq!(answer.await, None);
 }
 
+/// The harness that the chat comes from wrote three waiting sends into one message. Each of them is
+/// known by its own id, its sender and its own words, and none runs again.
+#[tokio::test]
+async fn each_send_in_a_joined_message_is_known() {
+    let text = "Größer, bitte.\n\nAnd the lamp?\n\nIt's late.";
+    let send = |start: u64, end: u64, sender: &str, app_id: &str| {
+        json!({"part": 0, "start": start, "end": end, "sender": sender,
+            "client_message_id": app_id})
+    };
+    let facts = json!({
+        "written_at": 5, "created_at": 4, "sender": "example-app", "client_message_id": "app-1",
+        "joined_sends": [
+            send(0, 16, "example-app", "app-1"),
+            send(18, 31, "example-app", "app-2"),
+            send(33, 43, "another-app", "app-3"),
+        ],
+    });
+    let entries = [
+        message(1, "one", text, facts),
+        message(
+            2,
+            "two",
+            "alone",
+            json!({"written_at": 5, "sender": "example-app"}),
+        ),
+    ];
+    let packed = Packed::of(&entries, &BTreeMap::new(), header(false));
+    let (mut actor, _) = taken_in(packed, None).await;
+    let mut answer = async |sender: &str, app_id: &str, texts: &[&str]| {
+        let mut request = said(texts[0]);
+        for text in &texts[1..] {
+            request.input.extend(said(text).input);
+        }
+        request.client_message_id = Some(app_id.into());
+        request.principal = Some(broca_protocol::BindPrincipal::Reserved {
+            module_id: sender.into(),
+        });
+        // From broca itself, so that no owner is asked for.
+        request.scope = broca_protocol::SendScope::Internal;
+        let key = SendKey::SendId("send".into());
+        let answer = actor.sent_before(&request, broca_protocol::Delivery::Queue, &key);
+        answer.await
+    };
+    for (sender, app_id, words) in [
+        ("example-app", "app-1", "Größer, bitte."),
+        ("example-app", "app-2", "And the lamp?"),
+        ("another-app", "app-3", "It's late."),
+    ] {
+        match answer(sender, app_id, &[words]).await {
+            Some(SendOutcome::Finished { delivered, .. }) => {
+                assert_eq!(delivered.unwrap().r#ref.unwrap(), "one", "{app_id}");
+            }
+            other => panic!("{app_id}: {other:?}"),
+        }
+        // The words of the whole message, those of another send, and nearly the same words.
+        for other in [text, "Something else", &words[1..], &format!("{words} ")] {
+            if other.is_empty() || !words.is_char_boundary(1) {
+                continue;
+            }
+            let answer = answer(sender, app_id, &[other]).await;
+            assert!(
+                matches!(
+                    answer,
+                    Some(SendOutcome::SendIdReuse {
+                        differing: "client_message_id"
+                    })
+                ),
+                "{app_id} with {other:?}: {answer:?}"
+            );
+        }
+    }
+    // The same id from another sender is another message.
+    assert_eq!(
+        answer("another-app", "app-2", &["And the lamp?"]).await,
+        None
+    );
+    assert_eq!(answer("example-app", "app-3", &["It's late."]).await, None);
+    assert_eq!(
+        answer("example-app", "app-9", &["And the lamp?"]).await,
+        None
+    );
+
+    // A send of two texts, which the host joined with a space.
+    let texts = ["And the", "lamp?"];
+    let known = answer("example-app", "app-2", &texts).await;
+    assert!(
+        matches!(known, Some(SendOutcome::Finished { .. })),
+        "{known:?}"
+    );
+    let other = answer("example-app", "app-2", &["And the", "lamp"]).await;
+    assert!(
+        matches!(other, Some(SendOutcome::SendIdReuse { .. })),
+        "{other:?}"
+    );
+}
+
 /// A chat that never moved asks nothing, whatever a send carries.
 #[tokio::test]
 async fn a_chat_that_never_moved_reads_nothing_for_it() {

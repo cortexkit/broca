@@ -24,6 +24,7 @@ pub(super) fn joined() -> Vec<NeutralMessage> {
         json!({
             "sender": "app",
             "client_message_id": "app-1",
+            "send_id": "s-1",
             "host_frames": [{"part": "framed", "code": "x", "head_bytes": 3, "tail_bytes": 4}],
             "joined_sends": [
                 {"part": "first", "start": 0, "end": 16, "sender": "app", "send_id": "s-1",
@@ -134,6 +135,9 @@ fn a_range_that_does_not_fit_its_text_is_refused() {
             other => panic!("{other:?} instead of {reason:?}"),
         }
     }
+    let mut messages = joined();
+    set(&mut messages[1], json!({"send_id": "s-2"}));
+    assert!(refusal(messages).contains("joined_sends: contradicts another stored fact"));
     let mut messages = joined();
     messages[1].facts["joined_sends"][0]["part"] = json!("nobody");
     assert!(refusal(messages).contains("names a missing part"));

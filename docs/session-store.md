@@ -126,6 +126,21 @@ compared with the receipt's digest. The store raises the name in the state root 
 head before the first such record. Only the export operations write one, and they are served only
 while the `harness_switch` setting is on.
 
+A message that came from another runner can carry display facts that no other stored field holds
+(`EntryFacts::imported_display`). An import with such rows names `sealed-import/v1` in the state root
+and the session head before its first byte. Three of the facts are newer, and an import with one of
+them names `sealed-import/v2` as well: `left_out` (blocks that were shown beside a reply but were
+never part of it), `joined_sends` (which bytes of a message are whose words, where a host wrote
+several sends into one) and `live_id` (the id under which a message was streamed before its host
+named it). A build that doesn't know the name refuses the session.
+
+This build reads `sealed-import/v2` and can also write it, in the same release. Only a chat that
+moves here from another harness brings such a message, and broca takes one in only while the
+`harness_switch` setting is on. The setting is off by default, so it is what holds the writer back:
+wherever it is off, this release is only a reader. Turn it on for real chats only once the release
+after this one runs on every computer. After a move that brought such a message, going back to a
+release that doesn't know the name is refused, as for any other name on the floor.
+
 What a freeze does to work that the session had accepted before it is worked out from these records
 and the run's own, never from a further mark. An unfinished run goes on by itself, also after a
 restart, unless it needs a person: a sign-in, a spending limit, or an open tool call whose

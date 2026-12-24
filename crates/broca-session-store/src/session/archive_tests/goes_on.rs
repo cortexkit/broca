@@ -372,6 +372,13 @@ fn a_joined_send_is_found_in_a_part(cipher: Cipher) {
         let backend = MemoryBackend::default();
         let mut session = staged(&backend, cipher).await;
         let one = super::imports::joined("one", FIRST);
+        // A message that says it is a send which its list doesn't have.
+        let mut other = super::imports::joined("one", FIRST);
+        other.facts(0).client_message_id = Some("app-3".into());
+        let map = super::imports::ids(&[&other]);
+        let refused = super::imports::write(&mut session, &other, map).await;
+        let refused = format!("{:?}", refused.unwrap_err());
+        assert!(refused.contains("joined_sends: contradicts"), "{refused}");
         super::imports::write(&mut session, &one, super::imports::ids(&[&one]))
             .await
             .unwrap();

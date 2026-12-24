@@ -173,7 +173,7 @@ pub(super) fn import(label: &str, first: u64) -> Import {
 
 impl Import {
     /// The facts of the import's row `at`.
-    fn facts(&mut self, at: usize) -> &mut crate::record::EntryFacts {
+    pub(super) fn facts(&mut self, at: usize) -> &mut crate::record::EntryFacts {
         match &mut self.records[2 + 2 * at] {
             Record::EntryFacts(facts) => std::sync::Arc::make_mut(facts),
             other => panic!("expected facts, not {other:?}"),

@@ -21,6 +21,7 @@ use broca_protocol::content::Role;
 use broca_session_loop::parts::Parts;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::conversation::BlockKind;
+use broca_session_store::imported_display::{get, Member};
 use broca_session_store::record::{Record, RunStart};
 use broca_session_store::session::{Session, SessionError, StoredEntry};
 
@@ -187,6 +188,8 @@ pub struct StorePage {
     pub reply_methods: BTreeMap<u64, broca_protocol::reply_method::ReplyMethod>,
     /// The model that wrote each assistant message, where it is known, by one-based ordinal.
     pub reply_models: BTreeMap<u64, cortexkit_role_llm_runner::read::ReplyModel>,
+    /// The sends that a message of another runner holds, by one-based ordinal.
+    pub joined_sends: BTreeMap<u64, Vec<cortexkit_role_llm_runner::read::JoinedSend>>,
     /// For each message a run numbered under its computed part-number rules, by zero-based
     /// ordinal: that run's id and the number before the message's first part
     /// (`EntryFacts::runner_tag_base`).
@@ -254,6 +257,7 @@ async fn read_page_with_facts<B: SessionBackend>(
     let mut stamps = BTreeMap::new();
     let mut reply_methods = BTreeMap::new();
     let mut reply_models = BTreeMap::new();
+    let mut joined_sends = BTreeMap::new();
     let mut numbering = BTreeMap::new();
     let clean_imports = source.cleans_imported_rows();
     let mut clean_replies = std::collections::BTreeSet::new();
@@ -325,6 +329,17 @@ async fn read_page_with_facts<B: SessionBackend>(
             if let Some(model) = broca_neutral::reply_model(&entry.message, facts) {
                 reply_models.insert(entry.ordinal, model);
             }
+            let joined = facts.imported_display.as_deref();
+            let joined = joined.and_then(|display| get(display, Member::JoinedSends));
+            if let Some(joined) = joined {
+                let sends = serde_json::from_value(joined).map_err(|error| {
+                    SessionError::Fold(format!(
+                        "the sends in message {} can't be read: {error}",
+                        entry.ordinal
+                    ))
+                })?;
+                joined_sends.insert(entry.ordinal, sends);
+            }
             summaries.insert(
                 entry.ordinal - 1,
                 facts
@@ -373,6 +388,7 @@ async fn read_page_with_facts<B: SessionBackend>(
         stamps,
         reply_methods,
         reply_models,
+        joined_sends,
         numbering,
         clean_replies,
         closed,
@@ -781,6 +797,7 @@ async fn page_from<B: SessionBackend>(
         stamps,
         reply_methods,
         reply_models,
+        mut joined_sends,
         numbering,
         clean_replies,
         closed,
@@ -853,6 +870,12 @@ async fn page_from<B: SessionBackend>(
     }
     if request.include_display_facts {
         reply_model::attach(&mut response, reply_models, &withheld);
+        // A message that came with the chat keeps what its runner said of it.
+        for entry in &mut response.messages {
+            if !withheld.contains(&(entry.ordinal - 1)) {
+                entry.joined_sends = joined_sends.remove(&entry.ordinal).unwrap_or_default();
+            }
+        }
         if let Some(session) = source.folded() {
             model_fallback::attach(session, &mut response, &withheld);
         }

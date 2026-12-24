@@ -6,7 +6,7 @@ use broca_protocol::content::{ContentBlock, Message, Role as StoredRole};
 use broca_protocol::ids::ToolCallId;
 use broca_protocol::json::Json;
 use broca_protocol::request::ModelHandle;
-use broca_session_store::imported_display::Member;
+use broca_session_store::imported_display::{check_own_send, Member};
 use broca_session_store::record::{
     CallDisplayFact, CallFacts, EntryFacts, Notice, ReasoningSummary, RichUi, RideNotice,
     StepUsage, TurnFacts, Unanswered, ViewRef,
@@ -196,7 +196,7 @@ pub(super) fn encode(
         .into()
     });
     let imported_display = marks.finish(ordinal, message, turn, &notices)?;
-    Ok(EntryFacts {
+    let facts = EntryFacts {
         ordinal,
         written_at_ms: Some(entry.written_at),
         tag_base: tag_base(source)?,
@@ -227,7 +227,9 @@ pub(super) fn encode(
         kept_notice,
         reply_method,
         imported_display,
-    })
+    };
+    check_own_send(&facts).map_err(|error| unsupported(ordinal, error.to_string()))?;
+    Ok(facts)
 }
 
 /// The model that wrote the reply `source`, as the fact beside it says.

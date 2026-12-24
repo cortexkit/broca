@@ -1015,15 +1015,66 @@ fn a_joined_send_has_a_range_of_its_own_and_the_marks_of_a_message() {
     }
 }
 
+/// The message's own sender, ids and marks are together those of one send in its list.
+#[test]
+fn a_joined_message_names_one_of_its_sends_itself() {
+    let display = json!({"joined_sends": joined()});
+    let display = check(&display.to_string(), &joined_message(), None, &[]).unwrap();
+    let mut whole = no_facts();
+    whole.imported_display = Some(Box::new(display));
+    whole.sender = Some("app".into());
+    whole.send_id = Some("send 1".into());
+    whole.client_message_id = Some("Ab_9-z".into());
+    let speaker = json!({"agent_id": "agent one", "name": "Ada L."});
+    whole.marks = Some(json!({"notice": true, "speaks_for": speaker}).into());
+    assert_eq!(check_own_send(&whole), Ok(()));
+    let mut other = no_facts();
+    other.imported_display.clone_from(&whole.imported_display);
+    other.sender = Some("other app".into());
+    assert_eq!(check_own_send(&other), Ok(()));
+
+    let refused = Err(refusal(
+        Member::JoinedSends,
+        None,
+        None,
+        Problem::Contradiction,
+    ));
+    let changes: [fn(&mut EntryFacts); 7] = [
+        |facts| facts.sender = None,
+        |facts| facts.sender = Some("other app".into()),
+        |facts| facts.send_id = None,
+        |facts| facts.client_message_id = Some("Ab_9-y".into()),
+        |facts| facts.marks = None,
+        |facts| facts.marks = Some(json!({"notice": true}).into()),
+        |facts| {
+            let speaker = json!({"agent_id": "agent one", "name": "Ada L."});
+            facts.marks = Some(json!({"speaks_for": speaker}).into());
+        },
+    ];
+    for (nth, change) in changes.into_iter().enumerate() {
+        let mut facts = whole.clone();
+        change(&mut facts);
+        assert_eq!(check_own_send(&facts), refused, "{nth}");
+    }
+    // The rule is about messages with a list only.
+    whole.imported_display = None;
+    whole.sender = None;
+    assert_eq!(check_own_send(&whole), Ok(()));
+}
+
+fn no_facts() -> EntryFacts {
+    let change = crate::codec::Id128([0; 16]);
+    let record = crate::record::Record::ChangeAborted(crate::record::ChangeAborted { change });
+    crate::placement::entry_facts(&record, 1, "m".into(), None, 0, false)
+}
+
 #[test]
 fn the_words_of_a_joined_send_are_those_of_its_range() {
     let message = joined_message();
     let display = json!({"joined_sends": joined()});
     let display = check(&display.to_string(), &message, None, &[]).unwrap();
     assert!(needs_second_version(&display));
-    let change = crate::codec::Id128([0; 16]);
-    let record = crate::record::Record::ChangeAborted(crate::record::ChangeAborted { change });
-    let mut facts = crate::placement::entry_facts(&record, 1, "m".into(), None, 0, false);
+    let mut facts = no_facts();
     assert_eq!(joined_sends(&facts), []);
     facts.imported_display = Some(Box::new(display));
     let sends = joined_sends(&facts);

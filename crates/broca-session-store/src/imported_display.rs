@@ -11,8 +11,10 @@
 //! [`check`] takes the caller's text rather than a parsed value: a parsed JSON object has already
 //! lost a member that was written twice.
 //!
-//! One rule needs the messages before this one and is left to the writer: how `part_numbers`
-//! continue the numbering that `EntryFacts::tag_base` stands for.
+//! Two rules need more than the value and its message. [`check_own_send`] compares the list of
+//! joined sends with the message's other facts. How `part_numbers` continue the numbering that
+//! `EntryFacts::tag_base` stands for depends on the messages before this one, and is left to the
+//! writer.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -254,14 +256,51 @@ pub(crate) fn needs_second_version(display: &Json) -> bool {
         .any(|member| get(display, member).is_some())
 }
 
-/// The value of `member` in `display`. Most rows don't have the rarer members' names anywhere, and
-/// then the value isn't parsed.
-fn get(display: &Json, member: Member) -> Option<Value> {
+/// The value of `member` in `display`, a checked value. Most rows don't have the rarer members' names
+/// anywhere, and then the value isn't parsed.
+pub fn get(display: &Json, member: Member) -> Option<Value> {
     let name = member.as_str();
     if !display.text().contains(name) {
         return None;
     }
     display.parse().get(name).cloned()
+}
+
+/// Checks that a message with a list of joined sends names one of them itself, in its own sender,
+/// ids and marks. A reader that doesn't know the list shows the whole message as that send, so it
+/// must be one that exists.
+pub fn check_own_send(facts: &EntryFacts) -> Checked {
+    let display = facts.imported_display.as_deref();
+    let Some(Value::Array(items)) = display.and_then(|value| get(value, Member::JoinedSends))
+    else {
+        return Ok(());
+    };
+    let mark = |name: &str| {
+        facts
+            .marks
+            .as_ref()
+            .and_then(|marks| marks.get(name))
+            .cloned()
+    };
+    let own = [
+        ("sender", facts.sender.as_deref().map(Value::from)),
+        ("send_id", facts.send_id.as_deref().map(Value::from)),
+        (
+            "client_message_id",
+            facts.client_message_id.as_deref().map(Value::from),
+        ),
+        ("notice", mark("notice").filter(|mark| *mark == true)),
+        ("speaks_for", mark("speaks_for")),
+    ];
+    let is_own = |item: &Value| {
+        own.iter()
+            .all(|(name, own)| item.get(*name) == own.as_ref())
+    };
+    if items.iter().any(is_own) {
+        Ok(())
+    } else {
+        At::new(Member::JoinedSends).refuse(Problem::Contradiction)
+    }
 }
 
 /// One of the sends that a host wrote into one stored message.

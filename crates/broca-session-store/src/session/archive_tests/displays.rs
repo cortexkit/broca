@@ -137,6 +137,9 @@ fn displayed(label: &str, first: u64) -> (Import, Vec<Value>) {
                 Record::EntryFacts(facts) => {
                     let facts = Arc::make_mut(facts);
                     facts.imported_display = json(displays[rows].clone());
+                    if rows == 2 {
+                        facts.sender = Some("someone".into());
+                    }
                     if rows == 1 {
                         facts.notices = vec![notice(), notice()];
                         turn = Some(Record::TurnFacts(Arc::new(TurnFacts {

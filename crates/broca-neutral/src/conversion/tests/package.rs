@@ -27,6 +27,27 @@ fn files(reference: &str) -> Fetch {
     Arc::new(move |_| Ok(mime.clone().into_bytes()))
 }
 
+/// A number in a package's facts counts the message as it is rebuilt from the slots of its results. So
+/// the list of the sends in a message still names their texts, and the bytes in them.
+#[test]
+fn the_sends_in_one_message_travel_with_their_places() {
+    use super::joined_sends::{expected, joined, sends};
+    let rows = encode_page(joined()).unwrap();
+    let messages = restore(&rows).unwrap();
+    let packed = travel(to_package(&messages).unwrap());
+    let facts = json!(packed[1].facts);
+    let numbers = facts["joined_sends"].as_array().unwrap().iter();
+    let numbers: Vec<_> = numbers.map(|send| send["part"].clone()).collect();
+    assert_eq!(numbers, [1, 1, 2], "the result counts as the first");
+    let back = from_package(packed, &files).unwrap();
+    assert_eq!(sends(&back[1]), expected());
+    // Into a sealed row again, and into a chat that goes on, where the result stands apart.
+    let sealed = encode_page(back.clone()).unwrap();
+    assert_eq!(sends(&restore(&sealed).unwrap()[1]), expected());
+    let page = leaving_out(back).unwrap();
+    assert_eq!(sends(&restore(&page.rows).unwrap()[2]), expected());
+}
+
 /// The entries after the contract's encoder and decoder, which check them.
 pub(super) fn travel(entries: Vec<harness_move::Entry>) -> Vec<harness_move::Entry> {
     let mut media = BTreeMap::new();
