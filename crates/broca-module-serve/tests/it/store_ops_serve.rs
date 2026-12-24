@@ -1071,7 +1071,11 @@ async fn warm_reaches_the_store_through_serve() {
 #[tokio::test]
 async fn only_the_owner_may_warm_a_session() {
     let mut rig = Rig::start("warm-owner", vec![text_step("a1", "hello")]).await;
-    rig.send("r1", "hi", None).await;
+    let mut first = request("hi");
+    first.principal = Some(broca_protocol::BindPrincipal::Reserved {
+        module_id: "prefrontal-core".into(),
+    });
+    rig.send_request("r1", first, SendKey::Minted, None).await;
     for (channel, caller) in [(1, provider()), (2, Principal::Direct)] {
         rig.bind_session(channel, caller).await;
         assert_eq!(
