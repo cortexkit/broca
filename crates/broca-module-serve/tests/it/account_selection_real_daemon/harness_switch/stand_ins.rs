@@ -131,7 +131,7 @@ impl SourceRunner {
         let header = json!({
             "format": "harness-move/v1", "package_id": PACKAGE,
             "source": {"runner_module": SOURCE, "harness": "claude-code",
-                "session_ref": "source-chat",
+                "session_ref": "source-chat", "session": "ses-source-chat",
                 "model": {"provider": "anthropic", "model": MODEL}},
             "through": {"mid": last["source_mid"], "source_entry": last["source_entry"]},
             "entries": entries.len(), "media": {"count": 1, "bytes": file.len()},
