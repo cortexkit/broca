@@ -145,6 +145,8 @@ struct Masked {
     side: Side,
     resumer: Arc<Resumer>,
     delivery: SlotDelivery,
+    /// What the provider answers late, a [`long_text`] unless a test says otherwise.
+    late: Arc<Mutex<ToolOutput>>,
 }
 
 impl Masked {
@@ -165,24 +167,30 @@ impl Masked {
             registry: side.registry.clone(),
             notices: Mutex::default(),
         });
-        let late = |id: &ToolCallId, _: &LateEntry| {
+        let late = Arc::new(Mutex::new(ToolOutput::Text {
+            text: long_text().into(),
+        }));
+        let answer = late.clone();
+        let mapped = move |id: &ToolCallId, _: &LateEntry| {
             Some(UncutResult::from(ToolResult {
                 tool_call_id: id.clone(),
-                output: ToolOutput::Text {
-                    text: long_text().into(),
-                },
+                output: answer.lock().unwrap().clone(),
                 cut: None,
                 provider_error_code: None,
                 refused: false,
                 is_error: false,
             }))
         };
-        let delivery =
-            SlotDelivery::new(side.executor.slots.clone(), resumer.clone(), Arc::new(late));
+        let delivery = SlotDelivery::new(
+            side.executor.slots.clone(),
+            resumer.clone(),
+            Arc::new(mapped),
+        );
         Self {
             side,
             resumer,
             delivery,
+            late,
         }
     }
 
@@ -242,13 +250,30 @@ impl Masked {
         }
     }
 
-    /// The provider's late answer to the call `id`, a [`long_text`].
+    /// The provider's late answer to the call `id`.
     async fn answers_late(&self, id: &str) -> Result<HeldDeliveryOutcome, String> {
         let registration = self.registration(id);
         let entry = late_entry(&registration.call_key);
         self.delivery
             .deliver_outcome(&registration, &ToolCallId(id.into()), &entry)
             .await
+    }
+
+    /// Freezes the chat, whose run waits for a held call.
+    async fn freeze(&self) -> crate::registry::ActorHandle {
+        let actor = self.side.registry.actor_for(&self.side.key).await.unwrap();
+        freeze_live(&actor).await;
+        actor
+    }
+
+    /// The late results that were saved while the chat was frozen.
+    async fn saved(&self) -> Vec<Arc<broca_session_store::record::HarnessHeldResult>> {
+        let records = self.side.records().await.into_iter();
+        let saved = records.filter_map(|record| match record {
+            Record::HarnessHeldResult(saved) => Some(saved),
+            _ => None,
+        });
+        saved.collect()
     }
 
     async fn completed(&self) {
@@ -367,26 +392,16 @@ async fn no_path_of_a_result_keeps_a_piece_of_a_key_that_a_hook_takes_out() {
     assert!(all.contains(MASK), "the hook's text is what the chat keeps");
 
     // Saved while the chat is frozen: through the hook and the cut before it is written.
-    let actor = masked
-        .side
-        .registry
-        .actor_for(&masked.side.key)
-        .await
-        .unwrap();
-    freeze_live(&actor).await;
+    let actor = masked.freeze().await;
     assert!(matches!(
         masked.answers_late("held").await,
         Ok(HeldDeliveryOutcome::Saved)
     ));
     assert_eq!(masked.hook().count(), 4);
-    let records = masked.side.records().await;
-    let saved = records
-        .iter()
-        .find_map(|record| match record {
-            Record::HarnessHeldResult(saved) => Some(saved),
-            _ => None,
-        })
-        .expect("the late result is saved");
+    let saved = masked.saved().await;
+    let [saved] = saved.as_slice() else {
+        panic!("one late result is saved: {}", saved.len());
+    };
     let hooked = saved.hooked.as_ref().expect("the record names its hooks");
     assert_eq!(hooked.reason, None);
     assert!(hooked.hooks.is_some());
@@ -550,4 +565,141 @@ async fn the_model_gets_a_picture_whose_neighbouring_texts_a_hook_changed() {
     };
     assert_eq!(media.byte_size, IMAGE.len() as u64);
     assert!(masked.side.registry.stop_and_seal().await);
+}
+
+/// A hook that has to answer and doesn't withholds the result. Then nothing that the provider sent
+/// stays, neither its text nor the detail of its refusal, which repeats the text here.
+#[tokio::test]
+async fn nothing_of_a_withheld_result_is_kept() {
+    let long = long_text();
+    let masked = Masked::new(
+        &[
+            ("answered", Answer::Text(long)),
+            ("refused", Answer::Refused(long)),
+            ("yielded", Answer::Yielded(long)),
+        ],
+        &[],
+    )
+    .await;
+    // No result has a tenth text, so the hook's answer can't be used and counts as none.
+    *masked.hook().ops.lock().unwrap() =
+        Some(json!([{"op": "replace", "block": 9, "value": "hidden"}]));
+    masked.send().await;
+    masked.completed().await;
+    assert_eq!(masked.hook().count(), 3);
+    masked.keeps_no_piece("the run is over").await;
+
+    let outcomes = masked.side.outcomes().await;
+    assert_eq!(outcomes.len(), 3);
+    for outcome in &outcomes {
+        assert_eq!(outcome.reason.as_deref(), Some("post_tool_unavailable"));
+    }
+    let refused = outcomes
+        .iter()
+        .find(|outcome| outcome.tool_call_id.0 == "refused")
+        .unwrap();
+    let detail = refused.detail.as_ref().unwrap().parse();
+    assert_eq!(
+        detail,
+        json!({"provider": "tools", "refusal": {"tool": "read"}})
+    );
+    assert!(masked.side.registry.stop_and_seal().await);
+}
+
+/// A late result that names a picture this chat never captured, saved while the chat is frozen: the
+/// record and the model get words in the picture's place, and the hook gets neither.
+#[tokio::test]
+async fn a_late_result_is_saved_without_a_picture_the_chat_never_captured() {
+    let masked = Masked::new(&[("held", Answer::Held)], &["held"]).await;
+    masked.send().await;
+    masked.side.idle().await;
+    let actor = masked.freeze().await;
+    let media = broca_protocol::MediaRef {
+        kind: broca_protocol::MediaKind::Image,
+        mime: "image/png".into(),
+        byte_size: 10,
+        sha256: "ab".repeat(32),
+        width: Some(1),
+        height: Some(1),
+    };
+    let text = |text: String| ToolOutputPart::Text { text: text.into() };
+    let words = broca_protocol::content::media_not_shown_marker(
+        &media,
+        broca_protocol::MediaMarkerReason::Provenance,
+    );
+    *masked.late.lock().unwrap() = ToolOutput::Parts {
+        parts: vec![
+            text(format!("one {KEY}")),
+            ToolOutputPart::Media { media },
+            text("two".into()),
+        ],
+    };
+    assert!(matches!(
+        masked.answers_late("held").await,
+        Ok(HeldDeliveryOutcome::Saved)
+    ));
+    assert_eq!(
+        *masked.hook().seen.lock().unwrap(),
+        [[format!("one {KEY}"), "two".into()]]
+    );
+    let kept = ToolOutput::Parts {
+        parts: vec![text(format!("one {MASK}")), text(words), text("two".into())],
+    };
+    assert_eq!(masked.saved().await[0].result.output, kept);
+
+    masked.side.registry.enable_restart_resumes();
+    thaw_parked(&masked.side, &actor).await;
+    masked.completed().await;
+    let calls = masked.side.executor.provider.inner.calls();
+    let told = calls
+        .last()
+        .unwrap()
+        .prompt
+        .iter()
+        .flat_map(|message| &message.content)
+        .find_map(|block| match block {
+            ContentBlock::ToolResult(result) => Some(result.output.clone()),
+            _ => None,
+        });
+    assert_eq!(told, Some(kept));
+    masked.keeps_no_piece("the run is over").await;
+    assert!(masked.side.registry.stop_and_seal().await);
+}
+
+/// The module stops while the hook of a late result is still being asked. The stop doesn't wait for
+/// the hook, and nothing is saved. When the module runs again, the provider delivers the result
+/// again and the hook is asked again.
+#[tokio::test]
+async fn a_stop_does_not_wait_for_a_late_results_hook_and_the_next_start_asks_again() {
+    let masked = Masked::new(&[("held", Answer::Held)], &["held"]).await;
+    masked.send().await;
+    masked.side.idle().await;
+    masked.freeze().await;
+    masked.hook().stuck.store(true, Ordering::SeqCst);
+    let (delivered, stopped) = tokio::join!(masked.answers_late("held"), async {
+        masked.asked().await;
+        masked.side.registry.stop_and_seal().await
+    });
+    assert!(
+        stopped,
+        "the stop waited for the hook until its time was up"
+    );
+    assert!(delivered.is_err(), "the provider must keep its entry");
+
+    masked.hook().stuck.store(false, Ordering::SeqCst);
+    let resumed = masked.restarted().await;
+    assert!(resumed.saved().await.is_empty());
+    resumed.keeps_no_piece("after the restart").await;
+    assert!(matches!(
+        resumed.answers_late("held").await,
+        Ok(HeldDeliveryOutcome::Saved)
+    ));
+    assert_eq!(resumed.hook().count(), 2);
+    assert!(resumed.saved().await[0]
+        .result
+        .output
+        .model_text()
+        .contains(MASK));
+    resumed.keeps_no_piece("the result is saved").await;
+    assert!(resumed.side.registry.stop_and_seal().await);
 }

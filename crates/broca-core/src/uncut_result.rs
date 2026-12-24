@@ -356,9 +356,13 @@ impl Answer {
         else {
             unreachable!("a post-tool chain keeps its subject");
         };
-        // Without a change the answer is cut as it is without hooks, also when the last hook saw
-        // only its beginning.
-        let result = if changed || (self.over.is_none() && texts.left_out.is_some()) {
+        // Without a change the answer is cut as it is without hooks. But no hook could judge text
+        // beyond the bound of a hook call, so such text must not stay. The cut alone doesn't see to
+        // that: the runner's own words, such as its notices about files, don't count toward it, and
+        // with many of them it keeps more than a hook call holds.
+        let own: Vec<&str> = blocks.iter().map(String::as_str).collect();
+        let unseen = texts.left_out.is_some() && !self.saw_all_kept(&own, &texts);
+        let result = if changed || unseen {
             self.with_texts(&blocks, &texts)
         } else {
             stored.clone()
@@ -435,8 +439,19 @@ impl Answer {
             is_error: whole.is_error,
             cut,
             provider_error_code: code,
-            refused: whole.refused,
+            // No hook is asked about a refused call (`UncutResult::is_for_hooks`).
+            refused: false,
         }
+    }
+
+    /// Whether the last hook saw all the text that the cut keeps without hooks. `own` is the text
+    /// that is left of each part, without the hooks' additions.
+    fn saw_all_kept(&self, own: &[&str], texts: &ToolTexts) -> bool {
+        let kept = self.over.as_ref().map_or(&self.whole, |over| &over.kept);
+        kept.texts().iter().enumerate().all(|(at, kept)| {
+            (texts.parts.iter().zip(own))
+                .any(|(text, own)| text.index == at && own.len() >= kept.len())
+        })
     }
 
     /// What stays within the model's limits of `own`, the texts without the hooks' additions, and
@@ -447,25 +462,17 @@ impl Answer {
         texts: &ToolTexts,
     ) -> (Vec<Option<String>>, Option<ResultCut>) {
         let all = || own.iter().map(|text| Some((*text).to_owned())).collect();
-        if texts.parts.iter().all(|text| !text.replaced) {
-            match &self.over {
-                None if texts.left_out.is_none() => return (all(), None),
-                // The tool's own text is cut as it is without hooks, unless a hook already got less.
-                Some(over) => {
-                    let mut kept = over.kept.texts().into_iter().map(Some).collect::<Vec<_>>();
-                    let shown = |at: usize| texts.parts.iter().position(|text| text.index == at);
-                    let all_shown = kept.iter().flatten().enumerate().all(|(at, kept)| {
-                        shown(at).is_some_and(|block| own[block].len() >= kept.len())
-                    });
-                    if all_shown {
-                        let count = texts.parts.last().map_or(0, |text| text.index + 1);
-                        kept.resize(kept.len().max(count), None);
-                        let kept = texts.parts.iter().map(|text| kept[text.index].take());
-                        return (kept.collect(), over.stored.cut);
-                    }
-                }
-                None => {}
-            }
+        let replaced = texts.parts.iter().any(|text| text.replaced);
+        // The tool's own text is cut as it is without hooks, unless a hook already got less.
+        if !replaced && self.saw_all_kept(own, texts) {
+            let Some(over) = &self.over else {
+                return (all(), None);
+            };
+            let mut kept = over.kept.texts().into_iter().map(Some).collect::<Vec<_>>();
+            let count = texts.parts.last().map_or(0, |text| text.index + 1);
+            kept.resize(kept.len().max(count), None);
+            let kept = texts.parts.iter().map(|text| kept[text.index].take());
+            return (kept.collect(), over.stored.cut);
         }
         match kept_lengths(own) {
             Some((lengths, cut)) => (
