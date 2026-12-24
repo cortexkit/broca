@@ -735,11 +735,13 @@ async fn authorizing_a_read_of_a_kept_head_reads_no_log() {
             principal: None,
             op: "session.head".into(),
             send: None,
+            run: None,
         },
         crate::reader_admission::ReadAccess {
             principal: Some(broca_protocol::BindPrincipal::Direct),
             op: "session.read".into(),
             send: None,
+            run: None,
         },
         crate::reader_admission::ReadAccess {
             principal: Some(broca_protocol::BindPrincipal::Reserved {
@@ -747,6 +749,7 @@ async fn authorizing_a_read_of_a_kept_head_reads_no_log() {
             }),
             op: "run.status".into(),
             send: None,
+            run: None,
         },
     ];
     let mut loaded = Vec::new();
@@ -942,6 +945,7 @@ async fn authorizing_a_read_of_a_closed_paused_session_reads_no_log() {
             principal: Some(broca_protocol::BindPrincipal::Direct),
             op: "session.head".into(),
             send: None,
+            run: None,
         },
         crate::reader_admission::ReadAccess {
             principal: Some(broca_protocol::BindPrincipal::Reserved {
@@ -949,6 +953,7 @@ async fn authorizing_a_read_of_a_closed_paused_session_reads_no_log() {
             }),
             op: "session.read".into(),
             send: None,
+            run: None,
         },
     ];
     let mut from_log = Vec::new();

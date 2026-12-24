@@ -477,6 +477,7 @@ use route_request::execute_route_request_inner;
 
 #[path = "serve_accepting_drain.rs"]
 mod accepting_drain;
+mod awaited_account;
 #[path = "serve/block_order.rs"]
 mod block_order;
 mod dispatch_lane;
@@ -2877,10 +2878,15 @@ fn read_access(
         .then(|| params.get("send_id").and_then(serde_json::Value::as_str))
         .flatten()
         .map(|id| (None, id.to_owned()));
+    let run = broca_module::reader_admission::gives_run_answers(method)
+        .then(|| params.get("run_id").and_then(serde_json::Value::as_str))
+        .flatten()
+        .map(|id| broca_protocol::RunId(id.to_owned()));
     broca_module::reader_admission::ReadAccess {
         principal: bind.principal.clone(),
         op: method.into(),
         send,
+        run,
     }
 }
 
@@ -3091,6 +3097,13 @@ where
                         }
                     }
                     let mut delivery = limit_live_arguments(delivery, limits.as_ref());
+                    awaited_account::hide_in_delivery(
+                        handler.as_ref(),
+                        &session,
+                        read_access.principal.as_ref(),
+                        &mut delivery,
+                    )
+                    .await;
                     let order = match block_orders.admit(&mut delivery) {
                         block_order::Admit::Skip => continue,
                         block_order::Admit::Send { order } => order,

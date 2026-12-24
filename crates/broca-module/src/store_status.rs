@@ -2421,32 +2421,72 @@ struct SendLookup<'a, 'b, B: SessionBackend> {
     source: &'a StatusSource<'b, B>,
 }
 
-/// Whether a send was recorded for the caller or for the one predecessor its current plan
-/// names with `succeeds`.
-pub(crate) async fn authorization_own_send<B: SessionBackend>(
+/// Whether the caller sent what `access` names: see [`authorization_own_from`].
+pub(crate) async fn authorization_own<B: SessionBackend>(
     session: &Session<B>,
     parts: &dyn Parts,
-    assigned: Option<&RunId>,
-    send_id: &str,
-    principal: Option<&broca_protocol::BindPrincipal>,
+    access: &crate::reader_admission::ReadAccess,
     deletion_generation: u64,
 ) -> Result<bool, crate::serve::ServeError> {
-    let Some(sender @ broca_protocol::BindPrincipal::Reserved { .. }) = principal else {
+    let named = match (&access.send, &access.run) {
+        (Some((_, send_id)), _) => send_id,
+        (None, Some(run)) => &run.0,
+        (None, None) => return Ok(false),
+    };
+    let Some(broca_protocol::BindPrincipal::Reserved { .. }) = access.principal else {
         return Ok(false);
     };
     let senders = broca_session_loop::plan::senders(&session.operations, parts)
-        .map_err(|error| plan_unreadable(&session.head().triple, send_id, error))?;
-    authorization_own_send_from(
+        .map_err(|error| plan_unreadable(&session.head().triple, named, error))?;
+    authorization_own_from(
         &StatusSource::session(session).with_deletion_generation(deletion_generation),
-        assigned,
-        send_id,
-        Some(sender),
+        access,
         &senders,
     )
     .await
 }
 
-pub(crate) async fn authorization_own_send_from<B: SessionBackend>(
+/// Whether the caller sent what `access` names: a send recorded for it or for the one
+/// predecessor its current plan names with `succeeds`, or the message that opened the run.
+pub(crate) async fn authorization_own_from<B: SessionBackend>(
+    source: &StatusSource<'_, B>,
+    access: &crate::reader_admission::ReadAccess,
+    senders: &[cortexkit_role_llm_runner::delivery_order::PlanSender],
+) -> Result<bool, crate::serve::ServeError> {
+    let principal = access.principal.as_ref();
+    match (&access.send, &access.run) {
+        (Some((assigned, send_id)), _) => {
+            authorization_own_send_from(source, assigned.as_ref(), send_id, principal, senders)
+                .await
+        }
+        (None, Some(run)) => authorization_opened_run(source, run, principal, senders).await,
+        (None, None) => Ok(false),
+    }
+}
+
+/// Whether the caller's own message opened `run`. A message that only joined it doesn't count.
+async fn authorization_opened_run<B: SessionBackend>(
+    source: &StatusSource<'_, B>,
+    run: &RunId,
+    principal: Option<&broca_protocol::BindPrincipal>,
+    senders: &[cortexkit_role_llm_runner::delivery_order::PlanSender],
+) -> Result<bool, crate::serve::ServeError> {
+    use broca_protocol::BindPrincipal::Reserved;
+    let Some(Reserved { module_id: caller }) = authorization_send_granted(principal, senders)
+    else {
+        return Ok(false);
+    };
+    let lookup = SendLookup { source };
+    let failed = |error: StatusError| error.serve(&source.head().triple, Some(&run.0));
+    if lookup.run_start(run).await.map_err(failed)?.is_none() {
+        return Ok(false);
+    }
+    let sender = lookup.recorded_sender(run).await.map_err(failed)?;
+    Ok(matches!(sender, Some(Reserved { module_id })
+        if broca_protocol::same_module(&module_id, caller)))
+}
+
+async fn authorization_own_send_from<B: SessionBackend>(
     source: &StatusSource<'_, B>,
     assigned: Option<&RunId>,
     send_id: &str,

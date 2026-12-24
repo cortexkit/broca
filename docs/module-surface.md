@@ -2462,6 +2462,16 @@ refers to, so they admit exactly the callers that `session.read` admits. The two
 operations also admit a route opened under the session's own scope, which is how a tool reads
 another tool's output that it was given a reference to.
 
+`run.result`, `run.tool_calls` and `run.admission` hold the chat's text and the arguments of its
+tool calls, and every run event names a run id. So they admit the callers that `session.read`
+admits, and also a plan-named sender, for a run that its own send opened. A run that it only
+steered isn't its own, and `succeeds` gives no right to the runs of a predecessor.
+
+`awaits.person.on` names the account a run waits for, which often is the person's email address.
+With or without `readers`, only the session's owner, the listed readers and direct local operator
+connections get it. Everybody else who may read an answer or event with `awaits` gets it without
+`on`.
+
 A durably accepted refresh changes reader admission immediately, even during a run or when
 tools and system text must wait for a later prefix or history rebuild. Reader-only changes
 alter neither tools nor system text. Each open subscription rechecks its own caller and ends
@@ -2473,8 +2483,7 @@ read access only when the next run applies that plan.
 A reader grant authorizes no send, cancel or retract. `session.send_status` and `send.status`
 retain their own-send checks: under a reader policy, only the owner and current plan-named
 senders are admitted, with a sender limited to its own sends or the predecessor named by
-its current `succeeds` grant. `run.result` and `run.tool_calls` keep their existing rules.
-The reader member is stored inside the existing opaque plan and its refresh setup parts;
+its current `succeeds` grant. The reader member is stored inside the existing opaque plan and its refresh setup parts;
 plans omitting it keep their previous stored bytes.
 
 ## 16. Subscribe to a terminal run

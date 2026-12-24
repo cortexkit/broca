@@ -107,6 +107,9 @@ const READS: [&str; 7] = [
     "session.subscribe",
 ];
 
+/// The answers about one run, with the chat's text and tool arguments in them.
+const RUN_ANSWERS: [&str; 3] = ["run.result", "run.tool_calls", "run.admission"];
+
 pub(super) fn principal(module: &str) -> Principal {
     Principal::Reserved {
         module_id: module.into(),
@@ -211,7 +214,7 @@ async fn seed_scoped(rig: &Rig, plan: &Value, run: &str, scope: broca_protocol::
 
 fn params(op: &str) -> Value {
     match op {
-        "run.status" => json!({"run_id":"r1"}),
+        "run.status" | "run.result" | "run.tool_calls" | "run.admission" => json!({"run_id":"r1"}),
         "session.send_status" => json!({"send_id":"owner-send"}),
         "session.subscribe" => json!({"from":"start"}),
         _ => json!({}),
@@ -292,7 +295,8 @@ async fn app_readers_serve_matrix_live_and_stored() {
             })
             .await;
         }
-        for op in READS.into_iter().chain(["session.send_status"]) {
+        let reads = READS.into_iter().chain(RUN_ANSWERS);
+        for op in reads.chain(["session.send_status"]) {
             let before = metrics(&mut rig).await;
             let page_reads = broca_session_store::metrics::snapshot()["read"].count;
             let refused = rig
@@ -541,7 +545,8 @@ async fn app_readers_empty_list_closes_a_plan_senders_general_reads_only() {
     rig.bind_session(2, principal("occipital")).await;
     rig.bind_session(3, provider()).await;
     rig.bind_session(4, Principal::Direct).await;
-    for op in READS {
+    let reads = || READS.into_iter().chain(RUN_ANSWERS);
+    for op in reads() {
         let frame = rig
             .request(2, json!({"method":op,"params":params(op)}))
             .await;
@@ -552,7 +557,7 @@ async fn app_readers_empty_list_closes_a_plan_senders_general_reads_only() {
     }
     plan["readers"] = json!([]);
     response(&refresh_wire(&mut rig, &plan, 1).await);
-    for op in READS {
+    for op in reads() {
         assert_eq!(
             rig.refused(2, op, params(op)).await,
             "scope_owner_mismatch",
@@ -566,6 +571,102 @@ async fn app_readers_empty_list_closes_a_plan_senders_general_reads_only() {
                 matches!(frame.header.ty, FrameType::Response | FrameType::StreamData),
                 "implicit reader {channel} lost {op}: {frame:?}"
             );
+        }
+    }
+}
+
+/// The last wait in what `channel` is answered for `op`; a stream is followed until the run's
+/// pause.
+async fn served_wait(rig: &mut Rig, channel: u16, op: &str) -> Value {
+    if op == "session.subscribe" {
+        let ask = json!({"method":op,"params":params(op)});
+        let corr = write_request(rig, channel, ask).await;
+        let mut pending = Vec::new();
+        loop {
+            let frame = capture_until(rig, &mut pending, channel, corr, false).await;
+            assert_eq!(frame.header.ty, FrameType::StreamData, "{frame:?}");
+            let event: Value = serde_json::from_slice(&frame.body).unwrap();
+            if event["unit"]["type"] == "paused" {
+                return event;
+            }
+        }
+    }
+    let frame = rig
+        .request(channel, json!({"method":op,"params":params(op)}))
+        .await;
+    response(&frame)
+}
+
+/// Every `awaits` in `value`, at any depth.
+fn waits(value: &Value) -> Vec<&Value> {
+    match value {
+        Value::Array(items) => items.iter().flat_map(waits).collect(),
+        Value::Object(members) => members
+            .iter()
+            .flat_map(|(name, member)| match name.as_str() {
+                "awaits" => vec![member],
+                _ => waits(member),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A run that waits for a sign-in names the account, which often is the person's email address.
+/// Only the session's owner, a listed reader and a local operator tool get it. Everybody else who
+/// may read the run gets the same wait without it, from a closed session and from an open one.
+#[tokio::test]
+async fn the_account_a_run_waits_for_is_left_out_for_callers_without_a_right_to_it() {
+    let signed_out = vec![NormalizedEvent::Control(ProviderControl::Error {
+        error: serde_json::from_value(json!({
+            "class":"auth", "message":"Sign in again", "provider_code":"needs_reauth",
+            "credential_id":"oauth:stub:fixture",
+        }))
+        .unwrap(),
+        retries_used: 0,
+    })];
+    for readers in [Some(json!([READER])), None] {
+        let listed = readers.is_some();
+        let tag = format!("awaited-account-{listed}");
+        let mut rig = Rig::start(&tag, vec![signed_out.clone()]).await;
+        *rig.admission_ids.lock().unwrap() = Some(vec!["accepted-before".into()]);
+        seed(&rig, &readers_plan(readers, true), "r1").await;
+        let callers = [
+            (1, core(), true),
+            (2, Principal::Direct, true),
+            (3, principal(READER), listed),
+            (4, provider(), false),
+        ];
+        for (channel, caller, _) in &callers {
+            rig.bind_session(*channel, caller.clone()).await;
+        }
+        for open in [false, true] {
+            if open {
+                rig.registry.actor_for(&rig.key).await.unwrap();
+            }
+            for op in [
+                "session.head",
+                "run.status",
+                "run.result",
+                "session.subscribe",
+            ] {
+                for (channel, _, sees) in &callers {
+                    let answer = served_wait(&mut rig, *channel, op).await;
+                    let waits = waits(&answer);
+                    assert!(!waits.is_empty(), "{op} says no wait: {answer}");
+                    let person = if *sees {
+                        json!({"action":"sign_in", "on":"fixture"})
+                    } else {
+                        json!({"action":"sign_in"})
+                    };
+                    for wait in waits {
+                        assert_eq!(
+                            wait["person"], person,
+                            "{op} on channel {channel}, listed {listed}, open {open}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -778,6 +879,18 @@ async fn app_readers_send_status_uses_current_senders_and_never_grants_writes() 
     .await;
     let sender_run = response(&sent)["run_id"].as_str().unwrap().to_owned();
     rig.settled(&sender_run).await;
+    // A sender gets the answers about the runs that its own messages opened, and no others.
+    for op in RUN_ANSWERS {
+        let own = json!({"method":op,"params":{"run_id":sender_run}});
+        response(&rig.request(4, own).await);
+        for (channel, asked) in [(4, &run), (5, &sender_run)] {
+            assert_eq!(
+                rig.refused(channel, op, json!({"run_id":asked})).await,
+                "scope_owner_mismatch",
+                "{op} on channel {channel}"
+            );
+        }
+    }
     response(
         &rig.request(
             4,
@@ -800,6 +913,15 @@ async fn app_readers_send_status_uses_current_senders_and_never_grants_writes() 
             .await,
         "scope_owner_mismatch"
     );
+    for op in RUN_ANSWERS {
+        for channel in [4, 5] {
+            assert_eq!(
+                rig.refused(channel, op, json!({"run_id":sender_run})).await,
+                "scope_owner_mismatch",
+                "{op} on channel {channel}: a dropped sender, and one that takes over from it"
+            );
+        }
+    }
     assert_eq!(
         rig.refused(2, "run.cancel", json!({"run_id":run,"at":"now"}))
             .await,

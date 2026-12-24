@@ -872,8 +872,10 @@ async fn run_result_sender_admission_recognizes_proven_deletion_after_a_head_loo
 
     let (rig, key, head) = swept_retention_seconds_session("result-expired-admission").await;
     fail_head_metadata_probe(head, 303, || {});
+    let mut access = seconds_read_access(flow_only_principal());
+    access.op = "run.result".into();
     rig.registry
-        .authorize_run_result(&key, Some(&flow_only_principal()))
+        .authorize_session_read(&key, &access)
         .await
         .unwrap();
 }
@@ -915,6 +917,7 @@ fn seconds_read_access(
         principal: Some(principal),
         op: "session.read".into(),
         send: None,
+        run: None,
     }
 }
 
@@ -979,7 +982,7 @@ async fn assert_seconds_head_error_stays_open_failed(
         );
     };
     let principal = flow_only_principal();
-    for op in ["session.read", "session.head"] {
+    for op in ["session.read", "session.head", "run.result"] {
         let mut access = seconds_read_access(principal.clone());
         access.op = op.into();
         inject();
@@ -990,13 +993,6 @@ async fn assert_seconds_head_error_stays_open_failed(
                 .unwrap_err(),
         );
     }
-    inject();
-    unchanged(
-        rig.registry
-            .authorize_run_result(key, Some(&principal))
-            .await
-            .unwrap_err(),
-    );
     inject();
     unchanged(rig.registry.check_migration(key, false).await.unwrap_err());
     inject();

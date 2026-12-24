@@ -50,7 +50,9 @@ impl StoreRuntime {
         }
         let backend = self.backend(class);
         let project = match request {
-            StoreReadRequest::AuthorizationRead(access) if access.send.is_some() => receipt_record,
+            StoreReadRequest::AuthorizationRead(access) if access.may_need_records() => {
+                receipt_record
+            }
             _ => discard_record,
         };
         let ledger = Box::pin(StoredLedger::project_at(
@@ -121,20 +123,8 @@ async fn read_with_receipt<B: SessionBackend>(
     access: &ReadAccess,
 ) -> StoreReadReply {
     let result = async {
-        let own_send = match &access.send {
-            Some((run, send_id)) => {
-                store_status::authorization_own_send_from(
-                    source,
-                    run.as_ref(),
-                    send_id,
-                    access.principal.as_ref(),
-                    &policy.senders(),
-                )
-                .await?
-            }
-            None => false,
-        };
-        reader_admission::decide(addr, policy, access, Some(own_send))
+        let own = store_status::authorization_own_from(source, access, &policy.senders()).await?;
+        reader_admission::decide(addr, policy, access, Some(own))
             .unwrap_or(Err(crate::serve::ServeError::ReadAccessRefused))
     }
     .await;
