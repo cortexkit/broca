@@ -14,7 +14,7 @@ use std::collections::{hash_map::RandomState, HashSet};
 use std::hash::BuildHasher;
 use std::sync::{atomic::AtomicU16, Mutex, RwLock};
 use tokio::sync::oneshot;
-use tokio_tungstenite::{connect_async_with_config, tungstenite::client::IntoClientRequest};
+use tokio_tungstenite::{connect_async_tls_with_config, tungstenite::client::IntoClientRequest};
 use tungstenite::{
     extensions::{compression::deflate::DeflateConfig, ExtensionsConfig},
     Message,
@@ -917,7 +917,8 @@ async fn connect(
     // Dependency trace logs may dump frame or handshake contents. Keep library IO silent;
     // the transport emits only its own payload-free diagnostics outside this scope.
     crate::tls::install_crypto_provider();
-    let connected = connect_async_with_config(upgrade, Some(config), false)
+    let connector = tokio_tungstenite::Connector::Rustls(crate::tls::websocket_client_config());
+    let connected = connect_async_tls_with_config(upgrade, Some(config), false, Some(connector))
         .with_subscriber(tracing::subscriber::NoSubscriber::default())
         .await;
     if let Some(observer) = &request.quota_observer {
@@ -971,6 +972,13 @@ async fn connect(
         request.quota_observer.clone(),
     );
     Ok((socket, turn_state))
+}
+
+#[cfg(test)]
+pub(super) async fn connect_for_tls_test(
+    request: &PreparedHttpRequest,
+) -> Result<(), tungstenite::Error> {
+    connect(request, 1, Instant::now()).await.map(|_| ())
 }
 
 fn spawn_pump<S>(

@@ -822,6 +822,7 @@ pub fn build_single_attempt_http_client() -> ProviderHttpClient {
 /// on a host change, but a header such as `x-api-key` could reach an unapproved host.
 fn provider_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        .use_preconfigured_tls(crate::tls::http_client_config())
         .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
 }

@@ -4,7 +4,7 @@
 //! proxy does it for good, and no waiting helps. The login page of a hotel or a train does it
 //! until the person has signed in there, which is an outage like any other. The certificate itself
 //! doesn't tell them apart: both can carry the provider's name or their own, signed by an issuer
-//! this computer doesn't know. What was seen of the same host in this process does, mostly: a host
+//! this computer doesn't trust. What was seen of the same host in this process does, mostly: a host
 //! that answered before is taken to be behind an outage; one that never did gets
 //! [`UNKNOWN_HOST_WINDOW`], and once that has passed without an answer, a later step isn't held up
 //! at all.
@@ -13,8 +13,8 @@ use super::*;
 use rustls::CertificateError;
 use std::collections::HashMap;
 
-/// The `provider_code`s of a connection that ended on the certificate check: signed by an issuer
-/// this computer doesn't know (or damaged), outside its dates, or made for another address.
+/// The `provider_code`s of a connection that ended on the certificate check: not trusted by the
+/// built-in list or this computer's own list (or damaged), outside its dates, or for another address.
 pub(super) const UNTRUSTED: &str = "tls_untrusted";
 pub(super) const EXPIRED: &str = "tls_expired";
 pub(super) const WRONG_HOST: &str = "tls_wrong_host";
@@ -80,10 +80,11 @@ pub(super) fn refused(
         CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
             (WRONG_HOST, "was issued for another address")
         }
+        // An unknown issuer gets here only once the computer's own list doesn't know it either.
         // Also true of a company's own model server, whose certificate the company signed.
         _ => (
             UNTRUSTED,
-            "comes from an issuer it doesn't know, usually an antivirus program or a company proxy in between",
+            "comes from an issuer that this computer doesn't trust, usually an antivirus program or a company proxy in between",
         ),
     };
     let mut refused = transport_error(&format!(
