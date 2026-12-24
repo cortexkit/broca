@@ -152,6 +152,25 @@ name in the state root and the session head before the first such record. A buil
 has to be out for one release before any build writes it; until then the operation is answered
 `unsupported`.
 
+A session with a queued message that waits, or once waited, for the credential vault to come back
+from a restart takes `record-fields/v21`: the ledger record `SendWaiting` (kind 116) and the fields
+`first_refused_ms` and `waits_for_vault` on a waiting send in a checkpoint. The record names the send
+and what it waits for (`credential_vault_unavailable` is the only value), when that first refused the
+send's run, and whether the send waits for it now. The first one is written before anybody is told
+about the wait, and another one each time the send stops waiting for the vault, because something
+else refused its run, or waits for it again. All of them repeat the time of the first refusal: the
+message waits five minutes from there, and a restart of broca doesn't give it five more. The entry
+goes with its send, when that starts or ends. An older build would begin a new wait after a restart
+and could start a message whose sender was already told that it never ran. The store raises the
+name in the state root and the session head before the first such record, and before a checkpoint
+that carries one. This build reads the record and writes none.
+
+A message that didn't start within those five minutes ends as one whose model list was withdrawn
+does: one `Retraction` holds its run's error and why it ended undelivered (`ended`, with the reason
+`credential_vault_unavailable`), and takes `record-fields/v16`. The error is stored with the class
+`transient`, because the stored classes are a closed list, and is served with the class
+`credential_vault_unavailable`, as the runner contract names it.
+
 A message that came from another runner can carry display facts that no other stored field holds
 (`EntryFacts::imported_display`). An import with such rows names `sealed-import/v1` in the state root
 and the session head before its first byte. Three of the facts are newer, and an import with one of

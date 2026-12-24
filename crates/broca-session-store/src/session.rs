@@ -1277,6 +1277,11 @@ impl<B: SessionBackend> Session<B> {
             self.require_record_feature(broca_records::floor::SEND_PROMOTED_FEATURE)
                 .await?;
         }
+        // A build that can't read it would let the send wait another five minutes.
+        if records.iter().any(store_features::record_has_send_wait) {
+            self.require_record_feature(broca_records::floor::SEND_WAITING_FEATURE)
+                .await?;
+        }
         let timing = crate::metrics::Phase::Append
             .start()
             .with_session(|| Some(self.addr.0.clone()));

@@ -2150,7 +2150,8 @@ impl Reader<'_> {
                     broca_records::record::SendEndReason::Expired => QueuedSendState::Expired,
                     // The run's error is in the same record and answered above, so only a record
                     // that lost it gets here.
-                    broca_records::record::SendEndReason::CatalogWithdrawn => {
+                    broca_records::record::SendEndReason::CatalogWithdrawn
+                    | broca_records::record::SendEndReason::CredentialVaultUnavailable => {
                         QueuedSendState::Unknown
                     }
                 }),

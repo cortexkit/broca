@@ -216,6 +216,8 @@ fn marked_fold_entries() -> (
             message_marks: Some(marks),
             waits_for_run: None,
             promoted_into: None,
+            first_refused_ms: None,
+            waits_for_vault: None,
             expires_at_ms: None,
         },
     )

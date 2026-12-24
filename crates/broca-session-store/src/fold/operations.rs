@@ -908,6 +908,12 @@ crate::message! {
         /// the send waits as a plain one does and starts a turn of its own. A reader that skipped
         /// this would hold the send back until the run ends, so it is must-understand.
         12 opt [must] promoted_into: String,
+        /// When a restarting credential vault first refused the send's run (`SendWaiting`). The
+        /// five minutes that the send waits for the vault count from here. A reader that skipped
+        /// it would give the send five more, so it is must-understand.
+        13 opt [must] first_refused_ms: u64,
+        /// True, and present, while the vault is what the send waits for.
+        14 opt [must] waits_for_vault: bool,
     }
 }
 
@@ -932,6 +938,12 @@ impl Pending {
     /// queued until the run ends.
     pub fn meets_boundaries_of(&self, run_id: &str) -> bool {
         self.joins_run(run_id) || (self.ordered && !self.was_promoted())
+    }
+
+    /// While the send waits for a restarting credential vault: when that first refused its run.
+    pub fn vault_wait(&self) -> Option<u64> {
+        self.first_refused_ms
+            .filter(|_| self.waits_for_vault == Some(true))
     }
 
     /// An expired ordered send can no longer be delivered, even before a drain ends it.
@@ -2125,6 +2137,8 @@ impl Operations {
                     waits_for_run,
                     expires_at_ms,
                     promoted_into: None,
+                    first_refused_ms: None,
+                    waits_for_vault: None,
                 };
                 let at = if pending.interrupt {
                     self.queue
@@ -2153,6 +2167,19 @@ impl Operations {
                 self.apply_promotion(promoted);
                 None
             }
+            Record::SendWaiting(wait) => {
+                if let Some(pending) = self
+                    .queue
+                    .iter_mut()
+                    .find(|pending| pending.submission_id == wait.submission_id)
+                {
+                    pending
+                        .first_refused_ms
+                        .get_or_insert(wait.first_refused_ms);
+                    pending.waits_for_vault = wait.waiting.then_some(true);
+                }
+                None
+            }
             Record::Retraction(retraction) => Some(retraction.submission_id.as_str()),
             Record::SendEnded(ended) => Some(ended.submission_id.as_str()),
             Record::Delivery(delivery) => Some(delivery.submission_id.as_str()),
@@ -2165,7 +2192,8 @@ impl Operations {
 
     /// A promoted send joins the run it was promoted into, or starts one itself once that run has
     /// ended, and keeps its place in the queue. What only its own list said no longer holds: that it
-    /// can't start a run, and when it expires.
+    /// can't start a run, and when it expires. It no longer waits for the credential vault either:
+    /// the run it joins has its sign-in.
     fn apply_promotion(&mut self, promoted: &crate::record::SendPromoted) {
         if promoted.outcome != crate::record::PromoteOutcome::Promoted {
             return;
@@ -2178,6 +2206,7 @@ impl Operations {
             pending.promoted_into = Some(promoted.run_id.clone().unwrap_or_default());
             pending.waits_for_run = None;
             pending.expires_at_ms = None;
+            pending.waits_for_vault = None;
         }
     }
 
@@ -3004,9 +3033,13 @@ impl Operations {
                 run.end_error = (pause.error.clone()).map(|json| json.parse());
                 run.end_usage = None;
             }
-            Record::Retraction(retraction) if retraction.failure.is_some() => {
+            Record::Retraction(retraction)
+                if retraction.failure.is_some()
+                    && (retraction.ended.is_none() || run.finished.is_some()) =>
+            {
                 // A send that failed admission ends as a run of its own with no step, so the
-                // latest step's finish reason no longer describes the latest run.
+                // latest step's finish reason no longer describes the latest run. One that ended
+                // undelivered while this run was still open leaves this run the latest.
                 run.last_finish_reason = None;
             }
             _ => {}
