@@ -287,7 +287,8 @@ pub(super) async fn stay_the_same<B: SessionBackend>(
     form: Option<SignatureForm>,
     model: &ModelHandle,
 ) {
-    // The next release's reads say which model wrote a reply, and only what a read says travels.
+    // Only what a read says travels. Shipping builds don't say which model wrote a reply yet
+    // (`broca_protocol::REPLY_MODEL_SERVED`), so without this the model would be missing afterwards.
     let _served = ServedModel::set(true);
     // The parts that the runs of the first session name are nowhere else.
     let nothing = MemoryParts::default();

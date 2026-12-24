@@ -134,8 +134,8 @@ fn a_text_sent_with_a_result_is_sent_with_it_again() {
     );
 }
 
-/// A reply that came along names its run, but this session never ran it: it knows neither the plan
-/// nor the numbers behind the reply's references. So the reply's row has none, which says that they
+/// A reply that came along names its run, but this session never ran it: it knows neither which
+/// of its arguments can hold references nor which part each number stood for. So the reply's row has none, which says that they
 /// can't be told, and a question for them is refused. An empty set would say that the reply names
 /// nothing, and one made here that it names what doesn't exist.
 #[test]
