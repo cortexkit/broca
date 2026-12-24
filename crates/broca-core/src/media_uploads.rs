@@ -201,6 +201,11 @@ impl Uploads {
             if is_metadata_temp(&id) && entry.file_type()?.is_file() {
                 continue;
             }
+            // Broca names no ref with a leading dot. macOS leaves a .DS_Store in every folder
+            // the Finder has shown, which must not refuse every later upload.
+            if id.starts_with('.') {
+                continue;
+            }
             if !valid_id(&id) {
                 return Err(io::Error::other("invalid upload filename").into());
             }

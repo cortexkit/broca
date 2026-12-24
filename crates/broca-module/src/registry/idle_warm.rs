@@ -170,8 +170,9 @@ impl RegistryHandle {
 
 /// Waits until `due_ms` on the daemon's clock. A test clock moves without real time passing, so
 /// the wait recomputes whenever that clock changes, as [`broca_core::Clock::subscribe`] asks of
-/// its timers. Without the daemon's clock (a registry that runs no retention), the wait is real
-/// time from `now_ms`, the time the caller armed it at.
+/// its timers, and at short intervals for the time a sleeping computer lets pass. Without the
+/// daemon's clock (a registry that runs no retention), the wait is real time from `now_ms`, the
+/// time the caller armed it at.
 async fn until_due(clock: Option<&broca_core::Clock>, due_ms: u64, now_ms: u64) {
     let wait = |now: u64| std::time::Duration::from_millis(due_ms.saturating_sub(now));
     let Some(clock) = clock else {
@@ -179,18 +180,14 @@ async fn until_due(clock: Option<&broca_core::Clock>, due_ms: u64, now_ms: u64) 
         return;
     };
     let mut changes = clock.subscribe();
-    loop {
-        let now = clock.now_ms();
-        if now >= due_ms {
-            return;
-        }
+    while let Some(sleep) = clock.sleep_toward(due_ms) {
         tokio::select! {
-            () = tokio::time::sleep(wait(now)) => {}
+            () = tokio::time::sleep(sleep) => {}
             changed = changes.changed() => {
                 // The clock outlives every timer it serves, so a closed watch can only mean
                 // teardown: wait out the real time instead of polling a closed channel.
                 if changed.is_err() {
-                    tokio::time::sleep(wait(now)).await;
+                    tokio::time::sleep(wait(clock.now_ms())).await;
                     return;
                 }
             }

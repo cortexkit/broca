@@ -277,6 +277,15 @@ fn begin_after_reopen_ignores_an_interrupted_metadata_save() {
 }
 
 #[test]
+fn begin_ignores_the_file_the_finder_leaves_in_a_folder() {
+    let (root, uploads) = fixture();
+    let left = root.join("media-uploads/refs/.DS_Store");
+    fs::write(&left, b"Bud1").unwrap();
+    uploads.begin(&identity(), &request(b"abc"), 0).unwrap();
+    assert_eq!(fs::read(&left).unwrap(), b"Bud1");
+}
+
+#[test]
 fn begin_still_refuses_other_invalid_ref_names() {
     let (root, uploads) = fixture();
     let refs = root.join("media-uploads/refs");

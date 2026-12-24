@@ -531,3 +531,37 @@ async fn harness_freeze_suspends_the_deadline_of_an_open_session_until_its_relea
         assert_eq!(timer.known(&session), Some(due));
     }
 }
+
+/// A laptop is closed while a chat waits for a time of day, and opened hours after that time.
+/// Tokio's timers stood still meanwhile, so the wait has to read the clock again to see that its
+/// time has come; one sleep over the whole wait would last those hours once more.
+#[cfg(feature = "test-clock")]
+#[tokio::test(start_paused = true)]
+async fn a_wait_ends_soon_after_the_computer_slept_past_its_time() {
+    use std::time::Duration;
+    const HOUR_MS: u64 = 3_600_000;
+    let root = broca_test_support::scratch_root()
+        .join(format!("expiry-slept-past-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let set = |now_ms: u64| {
+        std::fs::write(root.join("test-clock"), format!(r#"{{"now_ms":{now_ms}}}"#)).unwrap();
+    };
+    set(0);
+    let clock = broca_core::Clock::for_state_root(&root).unwrap();
+    let started = tokio::time::Instant::now();
+    let wait = super::wait(Some(8 * HOUR_MS), &clock);
+    tokio::pin!(wait);
+    // Awake for ten minutes, then asleep for ten hours.
+    assert!(tokio::time::timeout(Duration::from_secs(600), &mut wait)
+        .await
+        .is_err());
+    set(10 * HOUR_MS);
+    clock.refresh().unwrap();
+    wait.await;
+    assert!(
+        started.elapsed() <= Duration::from_secs(660),
+        "the wait went on for {:?}",
+        started.elapsed()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -479,6 +479,7 @@ pub mod leaving;
 pub(crate) mod media_head;
 mod moving_in;
 mod parked;
+mod reopen;
 mod run_event_fetch;
 pub mod store_move;
 pub mod store_restore;
@@ -1369,6 +1370,8 @@ impl LineageRegistry {
                 actor_close_reasons: Mutex::default(),
                 idle_warms: Mutex::new(HashMap::new()),
                 idle_warm_stops: Mutex::new(HashSet::new()),
+                #[cfg(test)]
+                reopen_after: std::sync::OnceLock::new(),
                 batches_in_flight: Arc::new(AtomicUsize::new(0)),
                 retention: std::sync::OnceLock::new(),
                 late_results: std::sync::OnceLock::new(),
@@ -3799,6 +3802,9 @@ struct Inner {
     actor_close_reasons: Mutex<std::collections::BTreeMap<&'static str, u64>>,
     idle_warms: Mutex<HashMap<LineageKey, idle_warm::Scheduled>>,
     idle_warm_stops: Mutex<HashSet<LineageKey>>,
+    /// How soon a session whose write failed is opened again, when a test says so.
+    #[cfg(test)]
+    reopen_after: std::sync::OnceLock<std::time::Duration>,
     /// Raised and lowered by the System One batch service (`classify.run` on the classifier
     /// route); read into `batches_in_flight`.
     batches_in_flight: Arc<AtomicUsize>,

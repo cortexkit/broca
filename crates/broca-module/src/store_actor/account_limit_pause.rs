@@ -11,6 +11,20 @@ pub(super) struct TimedPause {
     sign_in: bool,
 }
 
+/// How long after its first try a wake that was refused for the moment is still tried again.
+const RETRY_FOR_MS: u64 = 10 * 60_000;
+const FIRST_RETRY_MS: u64 = 2_000;
+const LONGEST_RETRY_MS: u64 = 60_000;
+
+/// The tries of one pause's wake that were refused for the moment. A computer that slept past the
+/// wake asks before its network is back, when the vault can't renew an expired token yet.
+pub(super) struct WakeRetry {
+    run_id: RunId,
+    first_ms: u64,
+    wait_ms: u64,
+    pub not_before_ms: u64,
+}
+
 /// Routing's completed sign-in continuation answer and retry schedule for one durable pause.
 #[derive(Debug, Clone)]
 pub(super) struct SignInCheck {
@@ -216,6 +230,32 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
             }
         }
+    }
+
+    /// Leaves the run `run_id`, whose wake was refused for the moment, paused for another try.
+    /// `false` when the tries went on for [`RETRY_FOR_MS`]: the refusal ends the run then.
+    pub(super) fn retry_account_limit(&mut self, run_id: &RunId) -> bool {
+        let now = (self.now_ms)();
+        let retry = match self.account_limit_retry.take() {
+            Some(retry) if retry.run_id == *run_id => WakeRetry {
+                wait_ms: (retry.wait_ms * 2).min(LONGEST_RETRY_MS),
+                ..retry
+            },
+            _ => WakeRetry {
+                run_id: run_id.clone(),
+                first_ms: now,
+                wait_ms: FIRST_RETRY_MS,
+                not_before_ms: 0,
+            },
+        };
+        if now.saturating_sub(retry.first_ms) >= RETRY_FOR_MS {
+            return false;
+        }
+        self.account_limit_retry = Some(WakeRetry {
+            not_before_ms: now.saturating_add(retry.wait_ms),
+            ..retry
+        });
+        true
     }
 
     pub(super) async fn wake_account_limit(&mut self, expected: TimedPause) -> Result<(), String> {
