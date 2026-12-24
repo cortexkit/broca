@@ -996,8 +996,9 @@ pub fn render_prepared_with_provenance(
     }
 }
 
-/// The images whose long side breaks a rule that holds only above a number of items, when leaving
-/// out just those meets every such rule; empty otherwise (compaction contract RD7, step 1).
+/// Some providers take large images only up to a number of items in a request. The images over such
+/// a side length, when leaving out just those is enough; empty otherwise. This is step 1 of rule RD7
+/// in the contract of `cortexkit-role-compaction`.
 ///
 /// One large screenshot then doesn't push out old images, and the choice stays the same from step
 /// to step, so the provider keeps its cached prompt. When the large ones are more than a quarter of
@@ -1023,7 +1024,7 @@ fn few_over_the_long_edge(limits: &MediaLimits, bundle: &PreparedBundle) -> Vec<
 }
 
 /// The oldest items that may go, as many as the request is over its limits, rounded up to a multiple
-/// of a quarter of each limit (compaction contract RD7, step 2).
+/// of a quarter of each limit: step 2 of RD7.
 ///
 /// Every request chooses anew from the whole chat. Without the steps, each image that is added would
 /// push out one more, and the provider would lose its cached prompt from there on each time.

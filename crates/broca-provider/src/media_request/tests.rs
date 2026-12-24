@@ -1302,8 +1302,8 @@ fn a_few_large_images_go_first_and_stay_the_same_ones() {
     );
 }
 
-/// The model must see a large image once. Each request chooses anew from the whole chat, so what one
-/// request left out for that doesn't bind the next.
+/// The model must see a large image once, so older ones go while it is new. Each request chooses anew
+/// from the whole chat, so those come back when the large one goes.
 #[test]
 fn a_large_image_pushes_out_old_ones_only_until_it_is_answered() {
     let profile = sides_above(&[(20, 2_000)]);

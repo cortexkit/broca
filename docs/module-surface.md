@@ -3710,8 +3710,9 @@ same step. If the answer is `nothing` or fitting is still needed, broca replaces
 stable `reason=request_cap` note. It chooses anew for each request from the whole chat, in an order
 that keeps the choice the same from step to step, so the cached prompt survives:
 
-1. When the only broken rule is a side length that holds above a number of images, the images over
-   it go, all at once, if they are at most a quarter of that number and all answered.
+1. Some providers take large images only up to a number of images in a request, for example none
+   over 3,000 pixels once there are more than 20. When that is the only broken limit, the images over
+   the side length go, all at once, if they are at most a quarter of the number and all answered.
 2. Otherwise the oldest go, as many as the request is over the limit, rounded up to a multiple of a
    quarter of the limit. At a limit of 100 images, the 101st makes the oldest 25 go, and the next
    change comes with the 126th. Bytes go in the same steps.
