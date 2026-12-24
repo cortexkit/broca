@@ -2125,12 +2125,15 @@ keep their existing behavior and omit this diagnostic.
   again. A send started directly, whose caller waits for the answer, is refused at once with
   `resets_at_ms`.
 - **Waiting without a network:** a model request that couldn't connect is tried again for 30
-  minutes, and then the step ends with the transient `connection_failed`. Before each new try the
+  minutes, and then the step ends with the transient `connection_failed` (or `proxy_unreachable`,
+  see "A proxy between the runner and the provider"). Before each new try the
   runner asks whether this computer has a network at all. It has one when a provider answered any
   run of this process after the failure, when a TCP connection to the request's own host and port
-  opens, or when one to `models.cortexkit.io:443` does. These connections carry no bytes; each
-  gets 3 seconds, one question is asked at a time for the whole process, and an answer stands for
-  10 seconds. While the answer is no, no attempt is made or recorded, the question is asked again
+  opens, or when one to `models.cortexkit.io:443` does. For a request that goes through a proxy,
+  the proxy is asked in place of the request's host; the other connection stays direct, so a
+  laptop that left the network of its proxy counts as connected. These connections carry no bytes;
+  each gets 3 seconds, one question is asked at a time for the whole process, and an answer stands
+  for 10 seconds. While the answer is no, no attempt is made or recorded, the question is asked again
   every 15 seconds, and the step waits without a limit. Once it is yes, the request goes out at
   once, with the bytes rendered at first and a token that is valid then, and the 30 minutes start
   anew. Meanwhile the run is `active` with `awaits: {party: "runner", reason: "no_network",
@@ -2138,13 +2141,34 @@ keep their existing behavior and omit this diagnostic.
   `session.head` and the subscribe stream. It has no `next_ms` and no `deadline_ms`: nobody knows
   when, and broca doesn't give up. While there is a network and only the provider can't be
   reached, `awaits` is an ordinary `provider_retry` with `next_ms`. The plain 30 minutes apply,
-  and nothing is asked, for a request that goes through a proxy, for a host on this computer or in
-  the local network (loopback, private and link-local addresses), for a refused certificate, and
+  and nothing is asked, for a host on this computer or in the local network (loopback, private and
+  link-local addresses), for a refused certificate, for a proxy that refuses or wants a sign-in, and
   for the run of a send with `one_shot` (`llm_complete` among them), whose caller waits in a call
   of its own. A cancel ends the wait at once. So does a restart: a step that waits without a
   network has no request out, so the run pauses for the restart right away, in an accepting drain
   too, and sends the step again afterwards. Such a pause isn't one of the cuts that end a run with
   `restart_loop`.
+- **A proxy between the runner and the provider:** every connection to a provider takes the proxy
+  that is set on the computer: the one from `HTTPS_PROXY` (`HTTP_PROXY` for an `http://` address),
+  else from `ALL_PROXY`, else from the network settings of macOS or Windows. This computer and
+  private addresses go direct, and so does what `NO_PROXY` names. The proxy is looked up for each
+  new connection, so a change of the network settings needs no restart. A script that chooses the
+  proxy isn't run. A proxy that fails is never gone around. When a step ends because of it, the
+  error's `provider_code` says how, and its message names the proxy's host and port, never its name
+  or password:
+  - `proxy_unreachable`, transient: the proxy can't be reached, doesn't open the connection within
+    its 30 seconds, or its setting can't be used. It is retried like any failed connection.
+  - `proxy_wants_sign_in`, permanent: it wants a name and password that it didn't get. The step
+    waits two minutes.
+  - `proxy_refused`, permanent: it doesn't connect to this host. The step waits two minutes, or 30
+    when the host answered earlier in this process, since a proxy also refuses while the line behind
+    it is down.
+
+  After a step has ended with one of the two permanent codes, the next steps for that host end at
+  their first attempt while the same proxy answers the same. The attempts' outcome is
+  `connect_failed` for all three: nothing was sent to the provider. For a provider at an `http://`
+  address, a proxy's refusal is an ordinary HTTP answer with its status, such as 407. The failures
+  of decision models keep their codes and carry the same sentence.
 - **A queued send whose run is refused for the moment:** a send in the queue whose run is refused
   before its start because one of the runner's helpers isn't there stays queued. These refusals
   are the retryable `transient` of a vault listing, a sign-in or a model catalog that can't be
@@ -2152,8 +2176,8 @@ keep their existing behavior and omit this diagnostic.
   `account_selection_unavailable`. Its run is asked for again under the same run id after 2
   seconds, doubling to 60, for up to 10 minutes of time in which this computer has a network (see
   "Waiting without a network"; a queued send has no provider host yet, so only
-  `models.cortexkit.io` and the answers of providers count). A computer's sleep doesn't count
-  either. After that the send ends with the refusal. A vault that is reloading (the daemon refused
+  `models.cortexkit.io`, the proxy to it if one is set, and the answers of providers count). A
+  computer's sleep doesn't count either. After that the send ends with the refusal. A vault that is reloading (the daemon refused
   twice to forward the request to it) has 5 minutes from its first refusal instead, all of them
   counted, with the last try at their end. Everything else is as in the wait for a saved
   reset above: the send stays `pending`, without `send_awaits`, one send of a session waits at a

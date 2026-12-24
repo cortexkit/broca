@@ -64,7 +64,7 @@ broca-owner-only = { path = "crates/broca-owner-only" }
 # Everything only broca's own programs use keeps an exact version.
 cortexkit-anthropic-policy = "0.1.4"
 cortexkit-chatgpt-policy = "=0.1.1"
-cortexkit-tls = "=0.1.0"
+cortexkit-tls = { version = "=0.1.1", features = ["tokio"] }
 fusiform-protocol = { version = "=0.110.0", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
 # Keep shared normal-dependency features identical across package selections.

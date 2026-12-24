@@ -1,0 +1,142 @@
+// ChatGPT's socket and warm on a computer that has a proxy. As in `transport/tests/proxy.rs`, each
+// test runs in a process of its own that sets the proxy variables itself, and the host's name leads
+// nowhere, so only the proxy can lead to the mock.
+
+use super::super::tests::proxy::{
+    run_child_that_trusts_the_provider, set_proxy, tls_config, Answer, TestProxy, FORBIDDEN,
+};
+use super::*;
+use crate::proxy::tests::OWN_VARIABLES;
+
+const CHATGPT: &str = "https://provider.example";
+const TUNNEL: &str = "CONNECT provider.example:443 HTTP/1.1";
+
+/// Puts TLS in front of the mock, with the certificate of `provider.example`. Returns the port.
+async fn encrypted(mock: &Mock) -> u16 {
+    let mock = mock.url.strip_prefix("http://").unwrap().to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls_config());
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let (mock, acceptor) = (mock.clone(), acceptor.clone());
+            tokio::spawn(async move {
+                let mut client = acceptor.accept(client).await.unwrap();
+                let mut server = tokio::net::TcpStream::connect(mock).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    port
+}
+
+fn behind_the_proxy(mock: &Mock) -> LiveProvider<OpenAiResponsesChatgpt> {
+    let mut provider = codex_provider(mock);
+    Arc::make_mut(&mut provider.frozen).base_url = Some(CHATGPT.into());
+    // Where the credential may be sent, as its vault record would say it.
+    let hosts = crate::credential_hosts::CredentialHosts::from_record(Some(&[
+        "provider.example".to_owned()
+    ]));
+    provider.with_credential_hosts(hosts)
+}
+
+fn assert_one_complete_attempt(events: &[NormalizedEvent]) {
+    let attempts = attempts(events);
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    assert_eq!(attempts[0].outcome, AttemptOutcome::Complete);
+}
+
+async fn the_socket_takes_the_proxy() {
+    let mock = Mock::start(vec![text_events(), text_events()], false, false).await;
+    let proxy = TestProxy::start(encrypted(&mock).await, |_| Answer::Forward).await;
+    set_proxy(proxy.port);
+    assert_one_complete_attempt(&step(&behind_the_proxy(&mock), 1, &opts()).await);
+    assert_eq!(proxy.requests(), [TUNNEL]);
+    {
+        let seen = mock.observed.lock().unwrap();
+        assert_eq!((seen.handshakes, seen.requests.len()), (1, 1));
+        assert!(seen.http_bodies.is_empty());
+    }
+
+    // A server on this computer is reached directly.
+    assert_one_complete_attempt(&step(&codex_provider(&mock), 1, &opts()).await);
+    assert_eq!(mock.observed.lock().unwrap().handshakes, 2);
+    assert_eq!(proxy.requests().len(), 1);
+}
+
+/// The proxy opens no tunnel for the socket but one for the HTTPS request after it.
+async fn a_refused_socket_goes_on_over_https_once() {
+    let mock = Mock::start(vec![text_events()], false, false).await;
+    let proxy = TestProxy::start(encrypted(&mock).await, {
+        let asked = AtomicBool::new(false);
+        move |_| match asked.swap(true, Ordering::SeqCst) {
+            false => FORBIDDEN,
+            true => Answer::Forward,
+        }
+    })
+    .await;
+    set_proxy(proxy.port);
+    assert_one_complete_attempt(&step(&behind_the_proxy(&mock), 1, &opts()).await);
+    assert_eq!(proxy.requests(), [TUNNEL; 2]);
+    let seen = mock.observed.lock().unwrap();
+    assert_eq!((seen.handshakes, seen.http_bodies.len()), (0, 1));
+}
+
+async fn a_warm_takes_the_proxy() {
+    let mock = Mock::start(vec![text_events()], false, false).await;
+    let proxy = TestProxy::start(encrypted(&mock).await, |_| Answer::Forward).await;
+    set_proxy(proxy.port);
+    let provider = behind_the_proxy(&mock);
+    let base = provider.render_request(&opts());
+    provider.warm(&base).await.expect("the warm is answered");
+    assert_eq!(proxy.requests(), [TUNNEL]);
+    assert_eq!(mock.observed.lock().unwrap().http_bodies.len(), 1);
+
+    // One that can't be sent says what the proxy did.
+    let refusing = TestProxy::start(0, |_| FORBIDDEN).await;
+    set_proxy(refusing.port);
+    let Err(broca_core::WarmFailure::Provider(error)) = provider.warm(&base).await else {
+        panic!("the proxy refuses the warm");
+    };
+    let expected = format!(
+        "warm request failed: The proxy 127.0.0.1:{} that is set on this computer refuses connections to provider.example",
+        refusing.port
+    );
+    assert!(error.message.starts_with(&expected), "{error:?}");
+}
+
+/// The scenario that a parent test below names; without one there is nothing to do.
+#[tokio::test]
+async fn proxy_child() {
+    let Some(case) = std::env::var_os(OWN_VARIABLES) else {
+        return;
+    };
+    match case.to_str().unwrap() {
+        "socket" => the_socket_takes_the_proxy().await,
+        "refused_socket" => a_refused_socket_goes_on_over_https_once().await,
+        "warm" => a_warm_takes_the_proxy().await,
+        other => panic!("unknown case {other}"),
+    }
+}
+
+fn run(case: &str) {
+    run_child_that_trusts_the_provider(
+        "transport::websocket_tests::through_a_proxy::proxy_child",
+        case,
+    );
+}
+
+#[test]
+fn the_socket_goes_through_the_proxy_and_a_local_one_directly() {
+    run("socket");
+}
+
+#[test]
+fn a_socket_the_proxy_refuses_goes_on_over_https_in_the_same_step() {
+    run("refused_socket");
+}
+
+#[test]
+fn a_warm_goes_through_the_proxy() {
+    run("warm");
+}
