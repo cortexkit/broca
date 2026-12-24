@@ -495,7 +495,11 @@ impl State {
                 .map(|tool| tool.name.clone()),
         );
         admission.tools = Arc::clone(tools);
-        admission.manifest = Some(Arc::clone(&apply.manifest));
+        // A run keeps the hooks it started with when another plan comes into force inside it.
+        let started_with = admission.manifest.replace(Arc::clone(&apply.manifest));
+        if admission.hooks_manifest.is_none() {
+            admission.hooks_manifest = started_with;
+        }
         if let Some(system) = &apply.system {
             admission.global_system = Arc::clone(system);
         }

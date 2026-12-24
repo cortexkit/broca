@@ -36,6 +36,7 @@ use crate::store_exposure::{clean_entry, clean_imports, served_message};
 use crate::store_import::{ImportRefusal, MoveSetup, StoreCommand, StoreOutcome};
 use crate::store_import_stage::MemoryImportStaging;
 
+mod changed_by;
 mod costs;
 mod list;
 mod pages;

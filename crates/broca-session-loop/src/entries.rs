@@ -2606,6 +2606,7 @@ mod lifetime_tag_high_tests {
                     rich_ui: None,
                     reply_method: None,
                     imported_display: None,
+                    changed_by: Vec::new(),
                     runner_tag_base: None,
                     legacy_view_seq: None,
                     notices: Vec::new(),
@@ -2744,6 +2745,8 @@ mod send_id_tests {
                     send_id: Some(id.into()),
                     waits_for_run: None,
                     promoted_into: None,
+                    first_refused_ms: None,
+                    waits_for_vault: None,
                     expires_at_ms: None,
                 });
                 let mut message = Message::new(

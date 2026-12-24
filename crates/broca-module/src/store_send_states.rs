@@ -8,6 +8,8 @@
 //!
 //! Which records change a send, and the state each moves it to:
 //! - `QueuedSend`: queued, `pending`; a status re-read can see a restart wait in the receipt;
+//! - `SendWaiting`: still `pending`, but the queued send began or stopped waiting for the
+//!   credential vault, which a status re-read names;
 //! - `RunStart` naming the send, or a `Delivery` of it into a running run: `active`;
 //! - `SendEnded`: `superseded` or `expired` (`not_delivered` for a reason this build can't read);
 //! - `Retraction`: `retracted`, or `finished` when admitting the send failed, or `not_delivered`
@@ -219,6 +221,11 @@ impl Projector {
                     let sent = Sent { send_id, sender };
                     self.notice(&sent, seq, "pending");
                     self.queued.insert(send.submission_id.clone(), sent);
+                }
+            }
+            Record::SendWaiting(wait) if broca_protocol::vault_wait::vault_wait_said() => {
+                if let Some(sent) = self.queued.get(&wait.submission_id).cloned() {
+                    self.notice(&sent, seq, "pending");
                 }
             }
             Record::RunStart(start) => {
@@ -528,6 +535,39 @@ mod tests {
                 row("aft", "e", 11, "not_delivered"),
             ]
         );
+    }
+
+    /// A send that begins or stops waiting for the credential vault answers a status read
+    /// differently, so its sender hears of it, once senders are told of the wait at all.
+    #[cfg(feature = "test-clock")]
+    #[test]
+    fn a_send_that_waits_for_the_vault_has_a_notice_at_each_change() {
+        use broca_session_store::record::{SendWaitReason, SendWaiting};
+        let waits = |submission: &str, waiting| {
+            Record::SendWaiting(SendWaiting {
+                submission_id: submission.into(),
+                reason: SendWaitReason::CredentialVaultUnavailable,
+                first_refused_ms: 1,
+                waiting,
+                at_ms: 1,
+            })
+        };
+        for told in [true, false] {
+            let _switches = broca_protocol::vault_wait::record_vault_wait_for_test(told);
+            let notices = project(vec![
+                queued("sub-1", Some("a"), module("aft")),
+                waits("sub-1", true),
+                waits("sub-9", true),
+                waits("sub-1", false),
+                run_start("run-1", Some("sub-1"), None),
+            ]);
+            let mut expected = vec![row("aft", "a", 1, "pending"), row("aft", "a", 5, "active")];
+            if told {
+                expected.insert(1, row("aft", "a", 2, "pending"));
+                expected.insert(2, row("aft", "a", 4, "pending"));
+            }
+            assert_eq!(notices, expected, "{told}");
+        }
     }
 
     /// Only a send that a module made and that carries the caller's `send_id` has notices: an

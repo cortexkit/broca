@@ -818,8 +818,12 @@ fn a_client_mode_request_advertises_the_fallback_beta_without_asking_for_server_
     assert!(body(&client_body).get("fallbacks").is_none());
     let beta = "server-side-fallback-2026-07-01";
     assert!(beta_list(&client, client_body)
-        .split(',')
-        .any(|b| b == beta));
+        .contains("effort-2025-11-24,server-side-fallback-2026-07-01,"));
+    // An episode admitted under 2.1.302 keeps sending it last.
+    let mut older = client.clone();
+    older.claude_code_persona.as_mut().unwrap().version = "2.1.302".into();
+    let older_body = AnthropicMessages.render(&older, &opts);
+    assert!(beta_list(&older, older_body).ends_with(",server-side-fallback-2026-07-01"));
     assert!(!beta_list(&plain, plain_body.clone())
         .split(',')
         .any(|b| b == beta));

@@ -234,31 +234,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Ok(staged) => staged,
             Err(outcome) => return outcome,
         };
-        let manifest = match self.frozen_manifest() {
-            Ok(manifest) => manifest,
-            Err(error) => {
-                warn_refusal(
-                    &self.key,
-                    Some(&start.run_id.0),
-                    "read the session's plan for a queued send",
-                    error,
-                );
-                return SendOutcome::Error(
-                    "broca could not read this session's plan. Retrying won't help.".into(),
-                );
-            }
-        };
         let first_deferred =
             self.is_accepting_drain() && self.session.operations().owner.needs_admission();
         let prepared = match self
             .transform_input(
                 start.request.input.clone(),
                 delivery,
-                if first_deferred {
-                    start.manifest.as_deref()
-                } else {
-                    manifest.as_deref()
-                },
+                start.manifest.as_deref().filter(|_| first_deferred),
                 if first_deferred {
                     start.scope.as_ref()
                 } else {
@@ -325,7 +307,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             Ok(None) => {}
         }
-        Some(retry_of_queued(
+        Some(self.naming_vault_wait(retry_of_queued(
             &existing,
             start.request.clone(),
             start.message_marks.as_ref(),
@@ -334,7 +316,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             delivery,
             &self.parts,
             submission_id,
-        ))
+        )))
     }
 
     /// Writes the queued record of `start`, whose input its transforms left as `prepared` and

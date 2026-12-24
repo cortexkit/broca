@@ -213,6 +213,9 @@ pub struct StoreActor<B: SessionBackend> {
     account_limit_retry: Option<account_limit_pause::WakeRetry>,
     spend_limit_timer: Option<spend_limit_pause::Timer>,
     queued_send_wait: Option<queued_send_wait::QueuedSendWait>,
+    /// Set when ending a send that waited too long for the credential vault failed: when that is
+    /// tried again at the earliest.
+    vault_ends_not_before: u64,
     #[cfg(all(test, feature = "test-clock"))]
     spend_boundary_fault: std::sync::atomic::AtomicBool,
     #[cfg(all(test, feature = "test-clock"))]
@@ -300,6 +303,8 @@ pub struct StoreActor<B: SessionBackend> {
     step_message_ids: Option<broca_session_loop::entries::MessageIds>,
     step_attempt_requests: Option<broca_session_loop::writer::AttemptRequests>,
     request_shapes: broca_core::request_shape::RequestShapes,
+    /// The newest plan the session accepted, which the running run's hook calls go by as well.
+    accepted_plan: Arc<broca_core::hooks::AcceptedPlan>,
     /// Whether a run this actor admits declares `mid_run_apply`. A session gains the
     /// declaration only at a run start, so a run already going never gains it mid-run. Always
     /// on in production; a test turns it off to build a session from before the declaration.
@@ -405,6 +410,8 @@ struct ActiveRun {
     history_reconcile: Option<u64>,
     /// The queued send the run started from, when it drained from the queue.
     submission: Option<broca_protocol::SubmissionId>,
+    /// The latest time at which the run may start, when that send waited for the credential vault.
+    start_by: Option<u64>,
     done: JoinHandle<StoreRunEnd>,
     /// The run's in-flight model step, which the run loop keeps current and `run.status`
     /// serves for the active run.
@@ -526,6 +533,8 @@ enum Event {
     SpendLimit,
     /// The run of a queued send that waits is asked for again.
     QueuedSend,
+    /// A queued send waited for the credential vault as long as it may.
+    VaultDeadline,
     /// A restart pause refused for the moment is tried again.
     RestartRetry,
 }
@@ -639,6 +648,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             account_limit_retry: None,
             spend_limit_timer: None,
             queued_send_wait: None,
+            vault_ends_not_before: 0,
             #[cfg(all(test, feature = "test-clock"))]
             spend_boundary_fault: Default::default(),
             #[cfg(all(test, feature = "test-clock"))]
@@ -683,6 +693,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             step_message_ids: None,
             step_attempt_requests: None,
             request_shapes,
+            accepted_plan: Default::default(),
             admit_mid_run_apply: true,
             ordered_starts: Default::default(),
             created: None,
@@ -1091,6 +1102,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let spend_deadline = self.spend_deadline();
             let spend_due = spend_deadline.is_some_and(|deadline| deadline <= (self.now_ms)());
             let queued_send_deadline = self.queued_send_deadline();
+            let vault_deadline = self.vault_wait_deadline();
             let restart_retry_at = self.restart_retry.at();
             let wait_for_saved_readiness = self.saved_held_ready();
             let built = media_built(&mut self.media_build);
@@ -1142,6 +1154,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     record = kept_warm(&mut active.warming) => Event::KeptWarm(record),
                     request = active.link.next(), if !active.writer_gone => Event::Request(request),
                     end = &mut active.done => Event::Done(end),
+                    _ = clock_changes.changed(), if vault_deadline.is_some() => continue,
+                    _ = expiry::wait(vault_deadline, &clock) => Event::VaultDeadline,
                     result = warmed, if has_warm => Event::Warmed(result),
                     built = built => Event::MediaBuilt(built),
                     summarized = summarized => Event::SummaryBuilt(summarized),
@@ -1167,6 +1181,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     _ = expiry::wait(account_deadline, &clock) => {
                         Event::AccountLimit(timed_pause.expect("an account-limit timer is armed"))
                     },
+                    _ = expiry::wait(vault_deadline, &clock) => Event::VaultDeadline,
                     _ = expiry::wait(queued_send_deadline, &clock) => Event::QueuedSend,
                     _ = async {
                         match restart_retry_at {
@@ -1223,6 +1238,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
                 Event::SpendLimit => self.wake_spend_limit().await,
                 Event::QueuedSend => self.wake_queued_send().await,
+                Event::VaultDeadline => self.vault_deadline_passed().await,
                 Event::RestartRetry => self.retry_restart_resume().await,
                 Event::Command(None) => return Exit::Closed,
                 Event::Command(Some(command)) => {
@@ -1373,6 +1389,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 | Event::AccountLimit(_)
                 | Event::SpendLimit
                 | Event::QueuedSend
+                | Event::VaultDeadline
                 | Event::RestartRetry => {
                     unreachable!("no command is read here, and no idle deadline is waited on")
                 }
@@ -3272,7 +3289,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// `input`, a send delivered as `delivery` and accepted at `at_ms`, through the `pre_user`
-    /// transforms `manifest`'s plan declares (`crate::actor::pre_user`). They run under `scope`,
+    /// transforms (`crate::actor::pre_user`) of the newest plan the session accepted, called under
+    /// the plan in force: `starting`, the plan of the run that the send starts, or else the
+    /// session's. They run under `scope`,
     /// the scope a session's first send freezes, else under the one the session froze. They give
     /// up when the module stops or the sender waiting on `reply` stops waiting. A running run
     /// goes on writing while they run: a slow transform holds up only the send it transforms.
@@ -3280,7 +3299,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         input: Vec<broca_protocol::Message>,
         delivery: broca_protocol::Delivery,
-        manifest: Option<&broca_records::record::PlanManifest>,
+        starting: Option<&broca_records::record::PlanManifest>,
         scope: Option<&broca_protocol::SessionScope>,
         at_ms: Option<u64>,
         (reply, mailbox, phases): (
@@ -3298,7 +3317,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             refused: None,
         };
         let run_id = self.joining_run_id().map(|run_id| RunId(run_id.to_owned()));
-        let Some((plan, plane)) = pre_user::input_transforms(manifest, self.executor.hook_plane())
+        let plans = self.message_plans(starting).map_err(|error| {
+            let run_id = run_id.as_ref().map(|run| run.0.as_str());
+            warn_refusal(
+                &self.key,
+                run_id,
+                "read the session's plan for the input transforms",
+                error,
+            );
+            SendOutcome::Error(
+                "broca could not read this session's plan. Retrying won't help.".into(),
+            )
+        })?;
+        let Some((plan, plane)) = pre_user::input_transforms(plans, self.executor.hook_plane())
             .map_err(|outcome| {
                 warn_refusal(&self.key, run_id.as_ref().map(|run| run.0.as_str()), "load input transforms", outcome);
                 SendOutcome::Error("broca could not use the input hooks in this session's plan. Retrying won't help.".into())
@@ -3759,12 +3790,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 StoreRunError::Admission(error) => error.clone(),
                 StoreRunError::Loop(error) => broca_core::RunError::Config(format!("{error:?}")),
             };
-            let settled = if self.keeps_refused_send(submission, &error) {
-                Ok(())
-            } else {
-                self.end_refused_drain(submission, &active.run_id, error)
-                    .await
-            };
+            let settled = self
+                .settle_refused_send(submission, &active.run_id, error, active.start_by)
+                .await;
             if let Err(error) = settled {
                 // The send stays queued, and the queue behind it waits: the failed append left
                 // the writer poisoned, so a drain now would start a queued send whose start can't
@@ -3784,10 +3812,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             } else if let Some(reply) = active.admitting {
                 // A send whose sender waited on the run it drained into was queued first: it
                 // remains answered `pending`, waiting for its run or ended with the refusal.
-                let _ = reply.send(SendOutcome::Pending {
+                let _ = reply.send(self.naming_vault_wait(SendOutcome::Pending {
                     submission_id: submission.clone(),
                     send_awaits: None,
-                });
+                }));
             }
         } else if let Some(reply) = active.admitting {
             let _ = reply.send(match result {
@@ -4001,6 +4029,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     ) -> Result<(), String> {
         warn_refusal(&self.key, Some(&run_id.0), "admit a queued send", &error);
         let (error, detail) = crate::serve::admission_refusal::queued_admission_error(error);
+        self.end_unstarted(submission, run_id, error, detail, None)
+            .await
+    }
+
+    /// Ends a queued send whose run never started, with that run's `error`. With `ended`, the send
+    /// ends undelivered for that reason and its sender can send the words again; without, the
+    /// refused run is its answer.
+    async fn end_unstarted(
+        &mut self,
+        submission: &broca_protocol::SubmissionId,
+        run_id: &RunId,
+        error: broca_protocol::ProviderError,
+        detail: Option<serde_json::Value>,
+        ended: Option<&broca_records::record::SendEndReason>,
+    ) -> Result<(), String> {
         let failure = broca_records::record::QueuedAdmissionFailure {
             run_id: run_id.clone(),
             error,
@@ -4019,16 +4062,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         );
         // One record says both that the send was never delivered and which error its run ended
         // with, so a restart finds both or neither.
-        let mut ended = None;
-        if failure.error.provider_code.as_deref()
-            == Some(cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN)
-        {
-            let reason = broca_records::record::SendEndReason::CatalogWithdrawn;
-            ended = Some(QueueEnd {
-                reason: serde_json::to_value(reason).map_err(|error| error.to_string())?,
-                at_ms: (self.now_ms)(),
-            });
-        }
+        let withdrawn = broca_records::record::SendEndReason::CatalogWithdrawn;
+        let ended = ended.or_else(|| {
+            let code = failure.error.provider_code.as_deref();
+            (code == Some(cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN))
+                .then_some(&withdrawn)
+        });
         let mut failure = serde_json::to_value(failure).map_err(|error| error.to_string())?;
         if let Some(detail) = detail {
             failure["error"]["detail"] = detail;
@@ -4036,12 +4075,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let record = Record::Retraction(Retraction {
             submission_id: submission.0.clone(),
             failure: Some(failure),
-            ended,
+            ended: match ended {
+                Some(reason) => Some(broca_session_store::record::QueueEnd {
+                    reason: serde_json::to_value(reason).map_err(|error| error.to_string())?,
+                    at_ms: (self.now_ms)(),
+                }),
+                None => None,
+            },
         });
-        Writer::append(&mut self.durable(), std::slice::from_ref(&record), true)
-            .await
-            .map(drop)
-            .map_err(|error| format!("{error:?}"))
+        self.append_own(record).await
     }
 
     /// Starts the first queued send that starts a run when the session is idle and its latest
@@ -4097,6 +4139,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 session = %self.key.session,
                 error = %error,
                 "expired ordered sends could not be ended",
+            );
+            return;
+        }
+        if let Err(error) = self.end_vault_waits().await {
+            // As above: the queue waits for the next drain.
+            tracing::error!(
+                target: "broca.store_actor",
+                session = %self.key.session,
+                %error,
+                "a queued send that waited too long for the credential vault could not be ended",
             );
             return;
         }
@@ -4414,6 +4466,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         match self.append_own(record).await {
             Ok(()) => {
+                // What the new plan takes from a module counts at the running run's next hook call.
+                if let Err(error) = self.accepted_plan.set(Some(&manifest)) {
+                    return SessionRefreshOutcome::Error(error);
+                }
                 if manifest
                     .plan
                     .as_json_text()
@@ -4790,6 +4846,7 @@ mod harness_freeze;
 mod harness_move;
 mod held;
 mod held_release;
+mod hook_plans;
 mod idle_warm;
 mod import;
 mod inline_import;
@@ -4827,6 +4884,7 @@ mod spend_limit_pause;
 mod steer;
 mod timing;
 mod unserved;
+pub(crate) mod vault_wait;
 use unserved::{refuse, reopen};
 mod warm;
 mod writer_requests;
@@ -4913,6 +4971,8 @@ mod timing_tests;
 mod tool_calls_tests;
 #[cfg(test)]
 mod tool_changed_tests;
+#[cfg(all(test, feature = "test-clock"))]
+mod vault_wait_tests;
 
 /// The account route `start`'s run was admitted under, as its config members keep it; `None` for a
 /// run admitted without one. A member that doesn't decode reads as no route, which refuses every

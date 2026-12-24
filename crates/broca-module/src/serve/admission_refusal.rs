@@ -269,6 +269,36 @@ pub fn no_catalog_error() -> ProviderError {
     queued_admission_error(RunError::Transient(String::new())).0
 }
 
+/// The error of a run that never started because a restarting credential vault didn't come back
+/// within the time a queued send waits for it. `cause` is the transport's code for the refusal. The
+/// class says that the same words can be sent again; replies name a class of its own
+/// (`broca_protocol::caller::SharedProviderError`).
+pub(crate) fn vault_unavailable_error(cause: &str) -> ProviderError {
+    ProviderError {
+        class: broca_protocol::ErrorClass::Transient,
+        message: "no credential from the credential vault within 300 seconds, so the run never \
+                  started"
+            .into(),
+        provider_code: Some(
+            cortexkit_role_llm_runner::errors::provider_codes::CREDENTIAL_VAULT_UNAVAILABLE.into(),
+        ),
+        cause: Some(cause.into()),
+        status: None,
+        retry_after_secs: None,
+        resets_at_ms: None,
+        provider_subcode: None,
+        refusal: None,
+        resets_at_source: None,
+        limit_window: None,
+        account_ref: None,
+        credential_id: None,
+        affordable_max_tokens: None,
+        account_continue: None,
+        media_failure: None,
+        provider_details: None,
+    }
+}
+
 /// Preserve the direct refusal's error and routing detail for the queued send's terminal JSON.
 pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<Value>) {
     let class = error.admission_error_class();

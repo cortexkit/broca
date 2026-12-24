@@ -170,6 +170,7 @@ pub fn record_ids(record: &Record) -> Vec<(IdKind, String)> {
         Record::DeliveryOrdered(ordered) => {
             push(IdKind::SubmissionId, Some(&ordered.submission_id));
         }
+        Record::SendWaiting(wait) => push(IdKind::SubmissionId, Some(&wait.submission_id)),
         Record::SendPromoted(promoted) => {
             push(IdKind::SubmissionId, promoted.submission_id.as_deref());
             let request = promote_request_key(&promoted.caller, &promoted.request_id);

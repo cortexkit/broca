@@ -339,6 +339,7 @@ impl Writer {
             rich_ui: None,
             reply_method: None,
             imported_display: None,
+            changed_by: Vec::new(),
             runner_tag_base: Some(self.ordinal * 2),
             legacy_view_seq: None,
             notices: Vec::new(),

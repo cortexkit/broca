@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use crate::cache_markers::{
     plan_markers, DeclaredMarker, MarkerPlan, MarkerTarget, MarkerViewMessage,
 };
-use crate::claude_code_persona as persona_rules;
+use crate::claude_code_persona::{self as persona_rules, PersonaFormat};
 use crate::families::apply_generation_controls;
 use crate::normalize::AnthropicNormalizer;
 use crate::policy::{ReasoningPolicy, SystemPromptPolicy};
@@ -181,11 +181,12 @@ fn persona_betas(frozen: &FrozenRenderConfig, persona: &ClaudeCodePersona, body:
     } else {
         &[]
     };
-    if persona.version == "2.1.280" {
-        persona_rules::select_legacy_betas(body, &frozen.wire_model_id, host)
-    } else {
-        persona_rules::select_betas(body, &frozen.wire_model_id, host)
-    }
+    persona_rules::select_betas(
+        PersonaFormat::of(&persona.version),
+        body,
+        &frozen.wire_model_id,
+        host,
+    )
 }
 
 fn anthropic_beta_header(frozen: &FrozenRenderConfig) -> Option<String> {
@@ -225,10 +226,9 @@ fn billing_block<'a>(persona: &ClaudeCodePersona, messages: &[Node<'_>]) -> Opti
         persona_rules::CCH_PLACEHOLDER,
         None,
         persona.prompt_id.as_deref(),
-        if persona.version == "2.1.280" {
-            None
-        } else {
-            persona.prompt_ordinal
+        match PersonaFormat::of(&persona.version) {
+            PersonaFormat::V2_1_280 => None,
+            PersonaFormat::V2_1_302 | PersonaFormat::Current => persona.prompt_ordinal,
         },
     );
     Some(text_block(Node::string(text)))
@@ -298,10 +298,15 @@ fn render_body(frozen: &FrozenRenderConfig, opts: &CallOptions, body: &Node<'_>)
     }
 }
 
-/// The fixed Claude Code client headers that describe the SDK and runtime the reference client
-/// runs on. Only the OS and architecture come from this machine.
-const STAINLESS_PACKAGE_VERSION: &str = "0.112.1";
-const STAINLESS_RUNTIME_VERSION: &str = "v26.3.0";
+/// The SDK package and Node runtime versions the reference client of `format` names in its
+/// headers. Only the OS and architecture beside them come from this machine.
+fn stainless_versions(format: PersonaFormat) -> (&'static str, &'static str) {
+    match format {
+        PersonaFormat::V2_1_280 => ("0.112.1", "v26.3.0"),
+        PersonaFormat::V2_1_302 => ("0.128.0", "v26.3.0"),
+        PersonaFormat::Current => ("0.128.0", "v26.12.1"),
+    }
+}
 
 fn stainless_os() -> &'static str {
     match std::env::consts::OS {
@@ -366,7 +371,8 @@ fn persona_endpoint(
             view.insert("fallbacks".into(), Value::String("default".into()));
         }
     }
-    let legacy = persona.version == "2.1.280";
+    let format = PersonaFormat::of(&persona.version);
+    let (package_version, runtime_version) = stainless_versions(format);
     let betas = persona_betas(frozen, persona, &parsed);
     let mut headers = vec![("accept".to_string(), "application/json".to_string())];
     attach_auth(&mut headers, auth);
@@ -387,7 +393,12 @@ fn persona_endpoint(
         ),
         ("x-app".to_string(), "cli".to_string()),
     ]);
-    if !legacy {
+    // Every request broca sends, a cache warm included, is a main request of its conversation, so
+    // both request-class headers say `main`.
+    if format == PersonaFormat::Current {
+        headers.push(("x-claude-1p-request-class".into(), "main".into()));
+    }
+    if format != PersonaFormat::V2_1_280 {
         if let Some(prompt_id) = &persona.prompt_id {
             headers.push(("x-claude-code-prompt-id".into(), prompt_id.clone()));
         }
@@ -404,18 +415,13 @@ fn persona_endpoint(
         ("x-stainless-os".to_string(), stainless_os().to_string()),
         (
             "x-stainless-package-version".to_string(),
-            if legacy {
-                STAINLESS_PACKAGE_VERSION
-            } else {
-                "0.128.0"
-            }
-            .to_string(),
+            package_version.to_string(),
         ),
         ("x-stainless-retry-count".to_string(), "0".to_string()),
         ("x-stainless-runtime".to_string(), "node".to_string()),
         (
             "x-stainless-runtime-version".to_string(),
-            STAINLESS_RUNTIME_VERSION.to_string(),
+            runtime_version.to_string(),
         ),
         ("x-stainless-timeout".to_string(), "600".to_string()),
     ]);
@@ -1757,29 +1763,90 @@ mod tests {
         frozen
     }
 
+    /// A run sends the headers of the version it was admitted under on every kind of request it
+    /// makes: a step, a cache warm and a credited retry, each from the frozen config read back
+    /// from its record as a resume reads it. The whole list is spelled out per version, in wire
+    /// order, so 2.1.302 runs stay as they were when the current version changes.
     #[test]
-    fn current_main_request_headers_carry_class_and_frozen_prompt_id() {
-        let mut frozen = persona_frozen();
-        let persona = frozen.claude_code_persona.as_mut().unwrap();
-        persona.version = "2.1.302".into();
-        persona.prompt_id = Some("33333333-3333-4333-8333-333333333333".into());
-        persona.prompt_ordinal = Some(3);
-        let body = AnthropicMessages.render(&frozen, &opts(vec![user_message("hello")]));
-        let request = AnthropicMessages.endpoint(&frozen, &AuthHandle::None, body);
-        let header = |name| {
-            request
-                .headers
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.as_str())
-        };
-        assert_eq!(header("x-claude-code-request-class"), Some("main"));
-        assert_eq!(
-            header("x-claude-code-prompt-id"),
-            Some("33333333-3333-4333-8333-333333333333")
-        );
-        assert_eq!(header("x-claude-code-prev-tool-durations"), None);
-        assert_eq!(header("x-stainless-package-version"), Some("0.128.0"));
+    fn every_request_of_a_run_keeps_its_versions_headers() {
+        const PROMPT: &str = "33333333-3333-4333-8333-333333333333";
+        const OLD_BETAS: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07";
+        const BETAS: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07";
+        for (version, betas, runtime, first_party_class) in [
+            ("2.1.302", OLD_BETAS, "v26.3.0", None),
+            (
+                "2.1.358",
+                BETAS,
+                "v26.12.1",
+                Some(("x-claude-1p-request-class", "main")),
+            ),
+        ] {
+            let mut frozen = persona_frozen();
+            let persona = frozen.claude_code_persona.as_mut().unwrap();
+            persona.version = version.into();
+            persona.prompt_id = Some(PROMPT.into());
+            persona.prompt_ordinal = Some(3);
+            let frozen: FrozenRenderConfig =
+                serde_json::from_value(serde_json::to_value(&frozen).unwrap()).unwrap();
+
+            let step = AnthropicMessages.render(&frozen, &opts(vec![user_message("hello")]));
+            let warm = AnthropicMessages.warm_body(&frozen, &step).unwrap();
+            let target = RetryTarget {
+                model: &frozen.wire_model_id,
+                max_output_tokens: frozen.max_output_tokens,
+                context_limit: None,
+                input_tokens: 1,
+            };
+            let retry = credited_retry_body(&frozen, &step, target, None, None, false).unwrap();
+            let user_agent = format!("claude-cli/{version} (external, cli)");
+            let mut expected = vec![
+                ("accept", "application/json"),
+                ("content-type", "application/json"),
+                ("user-agent", user_agent.as_str()),
+                ("anthropic-beta", betas),
+                ("anthropic-dangerous-direct-browser-access", "true"),
+                ("anthropic-version", "2023-06-01"),
+                ("x-app", "cli"),
+            ];
+            expected.extend(first_party_class);
+            expected.extend([
+                ("x-claude-code-prompt-id", PROMPT),
+                ("x-claude-code-request-class", "main"),
+                (
+                    "x-claude-code-session-id",
+                    "11111111-1111-4111-8111-111111111111",
+                ),
+                ("x-client-request-id", "<fresh per request>"),
+                ("x-stainless-arch", stainless_arch()),
+                ("x-stainless-lang", "js"),
+                ("x-stainless-os", stainless_os()),
+                ("x-stainless-package-version", "0.128.0"),
+                ("x-stainless-retry-count", "0"),
+                ("x-stainless-runtime", "node"),
+                ("x-stainless-runtime-version", runtime),
+                ("x-stainless-timeout", "600"),
+            ]);
+            for (kind, body) in [("step", step), ("warm", warm), ("retry", retry)] {
+                let mut request = AnthropicMessages.endpoint(&frozen, &AuthHandle::None, body);
+                for (name, value) in &mut request.headers {
+                    if name == "x-client-request-id" {
+                        *value = "<fresh per request>".into();
+                    }
+                }
+                let sent: Vec<(&str, &str)> = request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect();
+                assert_eq!(sent, expected, "{version} {kind}");
+                assert!(
+                    String::from_utf8(request.body)
+                        .unwrap()
+                        .contains(&format!("cc_version={version}.")),
+                    "{version} {kind}: the billing block names the same version"
+                );
+            }
+        }
     }
 
     /// A persona warm request changes the sent body, so it is re-emitted in the persona's key

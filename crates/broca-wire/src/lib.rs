@@ -1292,6 +1292,10 @@ pub struct SessionReadMessage {
     /// The names another runner kept for the message's files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_names: Vec<cortexkit_role_llm_runner::read::FileName>,
+    /// The modules that changed this user message before it was stored, in the order in which they
+    /// did. Served on every read, without a request flag.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_by: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_as: Option<cortexkit_role_llm_runner::delivery_order::EntryDelivery>,
     /// The content identity of the whole stored message, before read-time media markers
@@ -1365,6 +1369,8 @@ impl Serialize for SessionReadMessage {
             runner_entry: &'a Option<cortexkit_role_llm_runner::display::RunnerEntry>,
             #[serde(skip_serializing_if = "<[_]>::is_empty")]
             file_names: &'a [cortexkit_role_llm_runner::read::FileName],
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            changed_by: &'a [String],
             #[serde(skip_serializing_if = "Option::is_none")]
             delivered_as: &'a Option<cortexkit_role_llm_runner::delivery_order::EntryDelivery>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -1410,6 +1416,7 @@ impl Serialize for SessionReadMessage {
             joined_sends: &self.joined_sends,
             runner_entry: &self.runner_entry,
             file_names: &self.file_names,
+            changed_by: &self.changed_by,
             delivered_as: &self.delivered_as,
             digest: &self.digest,
             part_digests: &self.part_digests,

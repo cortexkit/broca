@@ -61,6 +61,17 @@ pub(super) fn encode(
     let sender = take::<String>(&mut display, ordinal, "sender")?.map(Into::into);
     let client_message_id = take(&mut display, ordinal, "client_message_id")?;
     let send_id = take(&mut display, ordinal, "send_id")?;
+    let changed_by: Vec<String> = take(&mut display, ordinal, "changed_by")?.unwrap_or_default();
+    if !changed_by.is_empty() {
+        if message.role != StoredRole::User {
+            return Err(unsupported(
+                ordinal,
+                "changed_by on another message than a user's",
+            ));
+        }
+        cortexkit_role_llm_runner::hooked_message::check_changed_by(&changed_by)
+            .map_err(|problem| unsupported(ordinal, problem))?;
+    }
     let created_at_ms = take(&mut display, ordinal, "created_at")?;
     let reply_method = take::<String>(&mut display, ordinal, "reply_method")?.map(Into::into);
     let rich_ui = display
@@ -227,6 +238,7 @@ pub(super) fn encode(
         kept_notice,
         reply_method,
         imported_display,
+        changed_by,
     };
     check_own_send(&facts).map_err(|error| unsupported(ordinal, error.to_string()))?;
     Ok(facts)
@@ -414,6 +426,9 @@ pub(super) fn decode(
         stored.client_message_id.as_deref(),
     );
     add(served, "created_at", stored.created_at_ms);
+    if !stored.changed_by.is_empty() {
+        served.insert("changed_by".into(), json!(stored.changed_by));
+    }
     add(served, "reply_method", stored.reply_method.as_deref());
     add(served, "reply_model", reply_model(rows[at].message, stored));
     add(

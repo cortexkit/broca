@@ -567,7 +567,7 @@ fn a_seal_names_a_removed_tool_that_only_a_plan_note_holds() {
 fn a_session_names_the_formats_of_its_move_before_it() {
     use broca_records::floor::{
         CATALOG_TRUST_FEATURE, HARNESS_EXPORT_FEATURE, HARNESS_FREEZE_FEATURE,
-        ROUTED_CONTEXT_WINDOW_FEATURE, TOOL_REMOVALS_FEATURE,
+        ROUTED_CONTEXT_WINDOW_FEATURE, SEND_WAITING_FEATURE, TOOL_REMOVALS_FEATURE,
     };
     let undelivered = Undelivered {
         run_id: "late".into(),
@@ -585,8 +585,18 @@ fn a_session_names_the_formats_of_its_move_before_it() {
         send_id: None,
         waits_for_run: Some(true),
         promoted_into: None,
+        first_refused_ms: None,
+        waits_for_vault: None,
         expires_at_ms: Some(4),
         kept_notice: None,
+    };
+    // One the vault refused once needs its name whether or not it waits for the vault now.
+    let refused_by_the_vault = Pending {
+        ordered: false,
+        waits_for_run: None,
+        expires_at_ms: None,
+        first_refused_ms: Some(4),
+        ..waiting.clone()
     };
     let ended = Record::Retraction(crate::record::Retraction {
         submission_id: "late".into(),
@@ -602,6 +612,7 @@ fn a_session_names_the_formats_of_its_move_before_it() {
         ("another format", Some(ROUTED_CONTEXT_WINDOW_FEATURE)),
         ("undelivered", Some(CATALOG_TRUST_FEATURE)),
         ("waiting", Some(CATALOG_TRUST_FEATURE)),
+        ("refused by the vault", Some(CATALOG_TRUST_FEATURE)),
         ("a note of a moved tool", Some(TOOL_REMOVALS_FEATURE)),
     ] {
         block_on(async {
@@ -619,10 +630,15 @@ fn a_session_names_the_formats_of_its_move_before_it() {
                     .unwrap(),
                 "undelivered" => session.operations.undelivered = Some(undelivered.clone().into()),
                 "waiting" => session.operations.queue.push(waiting.clone()),
+                "refused by the vault" => {
+                    session.operations.queue.push(refused_by_the_vault.clone())
+                }
                 "a note of a moved tool" => note_a_moved_tool(&mut session.operations),
                 _ => {}
             }
             let mut expected: Vec<&str> = moved.into_iter().chain(more).collect();
+            let refused = case == "refused by the vault";
+            expected.extend(refused.then_some(SEND_WAITING_FEATURE));
             expected.sort_unstable();
             let said = session.features_after_move();
             assert_eq!(said, expected, "{case}");
@@ -631,7 +647,12 @@ fn a_session_names_the_formats_of_its_move_before_it() {
                 .append(&[frozen("move-1", "freeze-1")], true)
                 .await
                 .unwrap();
-            if case == "waiting" {
+            if refused {
+                // The record of the refusal named its format; this test only set the state.
+                let named = session.require_record_feature(SEND_WAITING_FEATURE);
+                named.await.unwrap();
+            }
+            if case == "waiting" || refused {
                 session
                     .append(std::slice::from_ref(&ended), true)
                     .await
