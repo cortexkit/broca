@@ -586,7 +586,11 @@ fn findings_changed_event() -> subc_protocol::manifest::EventDeclaration {
 
     let mut event =
         subc_protocol::manifest::EventDeclaration::new(FINDINGS_EVENT, FINDINGS_VERSION)
-            .with_headers(vec![EVENT_KEY_HEADER.into()]);
+            .with_headers(vec![EVENT_KEY_HEADER.into()])
+            // Approval cards for automations put "When " before it.
+            .with_summary(Some(
+                "Model Runner's own check finds a problem, or one is gone".into(),
+            ));
     event.body_schema = Some(serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -1107,6 +1111,7 @@ mod provenance_tests {
                 "name": "findings_changed",
                 "version": 1,
                 "headers": ["event_key"],
+                "summary": "Model Runner's own check finds a problem, or one is gone",
                 "body_schema": {
                     "$schema": "https://json-schema.org/draft/2020-12/schema",
                     "type": "object",
