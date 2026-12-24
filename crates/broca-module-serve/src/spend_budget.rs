@@ -6,7 +6,9 @@ use tokio::time::Instant;
 use broca_catalog::runtime::CatalogSnapshot;
 use broca_core::{AuthSelection, ChargeBasis};
 use broca_module_serve::account_routing::ListingCache;
-use broca_protocol::spend_budget::{self as wire, ReleaseReply, ReleaseRequest, VerdictRequest};
+use broca_protocol::spend_budget::{
+    self as wire, ReleaseReply, ReleaseRequest, UnpricedVerdictRequest, VerdictRequest,
+};
 use broca_protocol::{BindIdentity, SessionScope};
 use broca_provider::spec::CostSchedule;
 use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question, CHECK_BOUND};
@@ -23,6 +25,21 @@ pub(crate) struct Client {
     listing: Arc<ListingCache>,
     route: tokio::sync::Mutex<Option<(String, RouteHandle)>>,
     bound: Duration,
+}
+
+/// The spending service's module, and what it declares that it takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Owner {
+    module: String,
+    /// It takes a question without an estimate that adds to a hold.
+    extends_unpriced: bool,
+}
+
+/// The agent and project a question is about, as far as the daemon confirms them.
+#[derive(Default)]
+struct Attribution {
+    agent_id: Option<String>,
+    project_id: Option<String>,
 }
 
 enum Unanswered {
@@ -54,9 +71,9 @@ impl Client {
         self
     }
 
-    async fn owner_module(&self) -> Result<String, Unanswered> {
+    async fn owner(&self) -> Result<Owner, Unanswered> {
         let entries = self.conn.catalog_roster().await.map_err(unavailable)?;
-        owner_module(&entries).map(str::to_owned)
+        owner(&entries)
     }
 
     async fn route(&self, module: &str) -> Result<RouteHandle, Unanswered> {
@@ -87,12 +104,11 @@ impl Client {
         &self,
         session: &BindIdentity,
         scope: Option<&SessionScope>,
-        request: &mut VerdictRequest,
         deadline: Instant,
-    ) {
-        request.agent_id = None;
-        request.project_id = None;
-        let Some(scope) = scope else { return };
+    ) -> Attribution {
+        let Some(scope) = scope else {
+            return Attribution::default();
+        };
         // A slow describe must leave time for the owner to check overall and sign-in limits.
         let describe_budget = deadline.saturating_duration_since(Instant::now()) / 2;
         let stamp = tokio::time::timeout(describe_budget, async {
@@ -112,22 +128,23 @@ impl Client {
         .await;
         let Ok(Some(stamp)) = stamp else {
             tracing::warn!(target: "budget", session = %session.session, "could not confirm the session scope; checking spend without agent or project attribution");
-            return;
+            return Attribution::default();
         };
         let attrs = stamp.attributes;
         let agent = attrs.agent_id.or(attrs.on_behalf_of_agent);
         // Ordinary head scopes don't freeze an agent ID. The daemon keeps the scoped agent
         // stable within an epoch, and routing attributes from the same confirmed stamp.
-        if scope
+        let confirmed = scope
             .agent_id
             .as_ref()
-            .is_none_or(|frozen| Some(frozen) == agent.as_ref())
-        {
-            request.agent_id = agent;
-        } else {
+            .is_none_or(|frozen| Some(frozen) == agent.as_ref());
+        if !confirmed {
             tracing::warn!(target: "budget", session = %session.session, "session scope no longer names its frozen agent; checking spend without agent attribution");
         }
-        request.project_id = stamp.project_id;
+        Attribution {
+            agent_id: agent.filter(|_| confirmed),
+            project_id: stamp.project_id,
+        }
     }
 
     async fn call<T>(
@@ -150,7 +167,7 @@ impl Client {
     }
 }
 
-fn owner_module(entries: &[CatalogEntry]) -> Result<&str, Unanswered> {
+fn owner(entries: &[CatalogEntry]) -> Result<Owner, Unanswered> {
     let mut providers = entries
         .iter()
         .filter(|entry| broca_subc::catalog_entry_provides(entry, wire::CONTRACT))
@@ -165,7 +182,18 @@ fn owner_module(entries: &[CatalogEntry]) -> Result<&str, Unanswered> {
     if present.next().is_some() {
         return Err(unavailable("more than one budget provider is present"));
     }
-    Ok(&owner.module_id)
+    // The contract lets a spender leave the estimate out under the first name, and name a hold
+    // in such a question only under the second as well.
+    let extends_unpriced = [
+        wire::BUDGET_UNPRICED_CAPABILITY,
+        wire::BUDGET_UNPRICED_EXTEND_CAPABILITY,
+    ]
+    .iter()
+    .all(|name| broca_subc::catalog_entry_provides(owner, name));
+    Ok(Owner {
+        module: owner.module_id.clone(),
+        extends_unpriced,
+    })
 }
 
 fn unavailable(error: impl std::fmt::Display) -> Unanswered {
@@ -257,7 +285,7 @@ impl BudgetOwner for Client {
 
     async fn removed(&self) -> bool {
         // A stopped owner still has limits. Only an unfiltered roster can prove absence.
-        if matches!(self.owner_module().await, Err(Unanswered::Removed)) {
+        if matches!(self.owner().await, Err(Unanswered::Removed)) {
             outage(&OUTAGE, false, "no registered budget/v1 provider");
             true
         } else {
@@ -301,9 +329,11 @@ impl BudgetOwner for Client {
     ) -> BudgetReply {
         bounded_verdict(
             async {
-                let module = self.owner_module().await?;
-                self.attribute(session, scope, &mut request, deadline).await;
-                self.call(&module, wire::VERDICT, request, decode_verdict_reply)
+                let owner = self.owner().await?;
+                let about = self.attribute(session, scope, deadline).await;
+                request.agent_id = about.agent_id;
+                request.project_id = about.project_id;
+                self.call(&owner.module, wire::VERDICT, request, decode_verdict_reply)
                     .await
             },
             question,
@@ -313,15 +343,40 @@ impl BudgetOwner for Client {
         .await
     }
 
+    async fn unpriced_verdict(
+        &self,
+        session: &BindIdentity,
+        scope: Option<&SessionScope>,
+        mut request: UnpricedVerdictRequest,
+        question: Question,
+        deadline: Instant,
+    ) -> Option<BudgetReply> {
+        let owner = tokio::time::timeout_at(deadline, self.owner())
+            .await
+            .unwrap_or_else(|_| Err(unavailable("no module roster in time")));
+        if owner.as_ref().is_ok_and(|owner| !owner.extends_unpriced) {
+            return None;
+        }
+        let ask = async {
+            let owner = owner?;
+            let about = self.attribute(session, scope, deadline).await;
+            request.agent_id = about.agent_id;
+            request.project_id = about.project_id;
+            self.call(&owner.module, wire::VERDICT, request, decode_verdict_reply)
+                .await
+        };
+        Some(bounded_verdict(ask, question, &OUTAGE, deadline).await)
+    }
+
     fn verdict_timed_out(&self) {
         outage(&OUTAGE, false, "no budget answer within 300 ms");
     }
 
     async fn release(&self, run_id: &str, hold_id: String) -> bool {
         let result = tokio::time::timeout(self.bound, async {
-            let module = self.owner_module().await?;
+            let owner = self.owner().await?;
             self.call(
-                &module,
+                &owner.module,
                 wire::RELEASE,
                 ReleaseRequest::new(hold_id),
                 decode_release_reply,
@@ -367,14 +422,41 @@ mod tests {
         let stopped = entry("installed", "stopped", wire::CONTRACT);
         let running = entry("ready", "running", wire::CONTRACT);
         assert!(matches!(
-            owner_module(std::slice::from_ref(&other)),
+            owner(std::slice::from_ref(&other)),
             Err(Unanswered::Removed)
         ));
         assert!(matches!(
-            owner_module(&[other, stopped.clone()]),
+            owner(&[other, stopped.clone()]),
             Err(Unanswered::Unavailable(_))
         ));
-        assert!(matches!(owner_module(&[stopped, running]), Ok("ready")));
+        assert!(matches!(owner(&[stopped, running]), Ok(owner) if owner.module == "ready"));
+    }
+
+    /// The estimate may be left out only for an owner that declares both names the contract asks
+    /// for: a question without an estimate, and one that names a hold.
+    #[test]
+    fn only_an_owner_that_declares_it_is_asked_without_an_estimate() {
+        for (declared, extends) in [
+            (vec![], false),
+            (vec!["budget-unpriced/v1"], false),
+            (vec!["budget-unpriced-extend/v1"], false),
+            (
+                vec!["budget-unpriced/v1", "budget-unpriced-extend/v1"],
+                true,
+            ),
+        ] {
+            let mut provides = vec![wire::CONTRACT];
+            provides.extend(&declared);
+            let mut entry =
+                serde_json::to_value(CatalogEntry::new("tracker", vec![], vec![])).unwrap();
+            entry["state"] = serde_json::json!("running");
+            entry["capabilities"] = serde_json::json!({"provides": provides});
+            let entry: CatalogEntry = serde_json::from_value(entry).unwrap();
+            let Ok(owner) = owner(&[entry]) else {
+                panic!("a running owner is found")
+            };
+            assert_eq!(owner.extends_unpriced, extends, "{declared:?}");
+        }
     }
 
     #[test]
@@ -388,7 +470,7 @@ mod tests {
             entry["state"] = serde_json::json!(state);
             entry["capabilities"]["provides"] = serde_json::json!([wire::CONTRACT]);
             let entry: CatalogEntry = serde_json::from_value(entry.clone()).unwrap();
-            assert!(matches!(owner_module(&[entry]), Ok("sample-reader")));
+            assert!(matches!(owner(&[entry]), Ok(owner) if owner.module == "sample-reader"));
         }
     }
 
@@ -512,6 +594,55 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    /// What a question without an estimate looks like on the wire, and how the owner answers it,
+    /// from the owner's own samples.
+    #[test]
+    fn spend_limit_unpriced_samples_match_what_this_client_sends_and_reads() {
+        let sample = |bytes: &[u8]| -> Value { serde_json::from_slice(bytes).unwrap() };
+        let step = sample(include_bytes!(
+            "../tests/fixtures/budget-unpriced-extend-v1/unpriced-step.json"
+        ));
+        let ours = UnpricedVerdictRequest::new("example-run:step-1", wire::Kind::Embedding)
+            .with_project_id("pj-example")
+            .with_hold_id("example-hold");
+        assert_eq!(
+            step["request"]["params"],
+            serde_json::to_value(&ours).unwrap()
+        );
+        let decode =
+            |sample: &Value| decode_verdict_reply(&serde_json::to_vec(&sample["reply"]).unwrap());
+        let repeat = sample(include_bytes!(
+            "../tests/fixtures/budget-unpriced-extend-v1/repeat.json"
+        ));
+        assert_eq!(repeat["request"], step["request"]);
+        for allowed in [&step, &repeat] {
+            assert!(matches!(
+                decode(allowed),
+                Ok(wire::Verdict::Allow { hold_id: Some(hold), .. }) if hold == "example-hold"
+            ));
+        }
+        let refused = sample(include_bytes!(
+            "../tests/fixtures/budget-unpriced-extend-v1/refuse-at-limit.json"
+        ));
+        assert!(matches!(
+            decode(&refused),
+            Ok(wire::Verdict::Refuse { limit }) if limit.spent_nanos == 5_000_000_000
+        ));
+        // A repeat that adds an estimate gets no verdict, which is why a step's question keeps
+        // its form.
+        let changed = sample(include_bytes!(
+            "../tests/fixtures/budget-unpriced-extend-v1/malformed-added-estimate.json"
+        ));
+        assert_eq!(
+            changed["request"]["params"]["request_id"],
+            step["request"]["params"]["request_id"]
+        );
+        assert!(matches!(
+            decode(&changed),
+            Err(Unanswered::Unavailable(code)) if code == "malformed"
+        ));
     }
 
     /// The owner's sample replies decode through the same `result`-unwrapping path production

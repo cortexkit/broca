@@ -1,0 +1,20 @@
+{
+  "reply": {
+    "code": "malformed",
+    "detail": {
+      "field": "est_cost_nanos"
+    },
+    "message": "Malformed budget request"
+  },
+  "request": {
+    "method": "budget.verdict",
+    "params": {
+      "est_cost_nanos": 1000000000,
+      "hold_id": "example-hold",
+      "kind": "embedding",
+      "project_id": "pj-example",
+      "request_id": "example-run:step-1"
+    }
+  },
+  "spender_principal": "example-spender"
+}

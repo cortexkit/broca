@@ -560,6 +560,15 @@ fn cases() -> Vec<Case> {
             ),
             body: r#"{"code":"open_failed","message":"open failed: run resolution failed: catalog model 'cloudflare/@cf/cloudflare/clef' is a decision model (model.kind \"decision\"), not a chat model; session.send serves only chat models","detail":{"class":"permanent"}}"#,
         },
+        // broca-catalog live.rs, refuse_non_chat_model: the row is a model for live calls.
+        Case {
+            name: "model_for_live_calls",
+            error: config(
+                "catalog model 'openai/gpt-live-1.2' is a model for live calls (model.type \
+                 \"realtime\"), not a chat model; session.send serves only chat models",
+            ),
+            body: r#"{"code":"open_failed","message":"open failed: run resolution failed: catalog model 'openai/gpt-live-1.2' is a model for live calls (model.type \"realtime\"), not a chat model; session.send serves only chat models","detail":{"class":"permanent"}}"#,
+        },
         // broca-catalog runtime.rs, resolve_route: the row names no endpoint.
         Case {
             name: "route_no_endpoint",

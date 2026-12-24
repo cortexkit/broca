@@ -211,6 +211,10 @@ Routing is resolved from each model row's `wire.npm`, `wire.api` and optional
 such as `openai.responses`. An unstated endpoint, or an unsupported
 package, shape or family token, refuses a new send with the model and the
 missing fact named. Native defaults are now published as curated facts, not local endpoint pins.
+A row whose `model.type` is exactly `realtime` is a model for live calls. A chat with it is refused
+before anything is written or sent (`open_failed`, class `permanent`), whatever `wire.family` says,
+like a chat with a model whose stated `model.kind` isn't `chat`. Such a row never decides how its
+provider's other models are routed.
 Code Assist and Meta subscription credentials permanently select their own required
 client protocol and endpoint. Go rows that Pi does not route have no published
 `wire.api`; they refuse because that fact is missing, with the model and missing fact
@@ -298,7 +302,8 @@ overridden.
 
 Broca's HELLO `routing/v1` slot declares one harness, `broca`, with `output_cap`.
 `role.describe {"serves": true}` returns its current provider and model lists, including ChatGPT
-logins (`openai`). OpenAI and Anthropic API keys use the vault's `openai-platform` and
+logins (`openai`). Models that take no chat, such as models for live calls, are left out. OpenAI
+and Anthropic API keys use the vault's `openai-platform` and
 `anthropic-platform` account provider ids. OpenCode Zen routes are not placed on broca.
 
 Broca reads the loaded catalog and its own vault listing for this answer. If it cannot give a
@@ -1021,6 +1026,15 @@ request. A run already paused on the Spending Tracker's verdict ends that way to
 is gone, and stays paused while broca cannot rebuild its estimate for any other reason.
 Flex reserves at the Standard price, though it needs its own.
 
+If the catalog has no Standard price for the model, broca can't estimate the step. To a Spending
+Tracker that declares `budget-unpriced/v1` and `budget-unpriced-extend/v1` it says so: the step's
+`budget.verdict` leaves `est_cost_nanos` out. Any other gets an estimate of 0. The two questions
+have different ids, `<run id>:step-<n>:unpriced` and `<run id>:step-<n>`, so an id always stands
+for one form. A step that paused the run is asked about again under the id of its first question,
+also after a restart and also when the catalog has learned or lost the price since. If the longer
+id would exceed the contract's 128 bytes, the step gets an estimate of 0. The question that opens
+the run's hold buys nothing and always has an estimate of 0.
+
 A refusal fallback is a second paid request: before broca sends one, it needs a price for its own
 model and a reservation of its own (`<run id>:step-<n>:fallback-<k>`, on the run's hold, asked for
 with `card: "never"`). Without either, the fallback is not sent and the model's refusal stands.
@@ -1603,7 +1617,9 @@ In the contract's order (`SendRequest::check_reasoning_mode`):
   `capability.persistent_reasoning: true` (absent and `false` alike, and a model reached through
   an endpoint override, which has no row); a route other than the OpenAI Responses family (API
   key) or the ChatGPT Responses family (sign-in); and, on a ChatGPT sign-in, a models-endpoint
-  answer without `persistent_turn_budget` for the model or not listing it.
+  answer without `persistent_turn_budget` for the model or not listing it. A
+  `persistent_cost_budget` in its place is read, and the message then names it, but no run is
+  admitted with one yet.
 - `invalid_params` with `detail.field: "reasoning_mode"`: the model and route take the mode
   but the send asks for no tools (`RunControl::send_disabled_tools`): it carries `tools: []`,
   or, on a planless session, leaves its tools out after a latest run that was itself sent
