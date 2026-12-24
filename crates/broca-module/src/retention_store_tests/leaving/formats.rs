@@ -5,7 +5,7 @@ use super::nothing_sealed::frozen;
 use super::*;
 use broca_records::floor::{
     HARNESS_EXPORT_FEATURE, HARNESS_FREEZE_FEATURE, ROUTED_CONTEXT_WINDOW_FEATURE,
-    SEALED_IMPORT_FEATURE, SESSION_STORAGE_FEATURE,
+    ROUTING_ADMISSION_FEATURE, SEALED_IMPORT_FEATURE, SESSION_STORAGE_FEATURE,
 };
 use broca_session_store::backend::SessionBackend as _;
 use cortexkit_role_llm_runner::sealed::{ExportRequest, Formats};
@@ -127,4 +127,34 @@ async fn a_part_that_names_no_format_needs_the_stores_own() {
     assert!(before["broca"].contains(&storage), "{before:?}");
     let answer = frozen(&rig, &second).await;
     assert_eq!(answer.sealed.unwrap().formats.as_ref(), Some(&before));
+}
+
+/// The formats of earlier parts are kept for the session that names the parts. Another session made
+/// later under the same name goes on after other parts, and its head names the formats of those.
+#[tokio::test]
+async fn a_session_made_anew_names_the_formats_of_its_own_parts() {
+    let rig = Rig::new("formats-anew", Duration::from_secs(600)).await;
+    let (first, other, chat) = (rig.key("first"), rig.key("other"), rig.key("chat"));
+    let part = seed_chat(&rig, &first, &[]).await;
+    add_name(&rig, &first, ROUTED_CONTEXT_WINDOW_FEATURE).await;
+    let other_part = seed_chat(&rig, &other, &[]).await;
+    add_name(&rig, &other, ROUTING_ADMISSION_FEATURE).await;
+    let switch = crate::sealed_history::offer::HarnessSwitch::reading(&[]);
+    rig.registry.offer_harness_switch(switch);
+
+    let named = async || {
+        let said = said(&rig, &chat).await.unwrap();
+        [ROUTED_CONTEXT_WINDOW_FEATURE, ROUTING_ADMISSION_FEATURE]
+            .map(|name| said["broca"].iter().any(|said| said == name))
+    };
+    seed_continuing(&rig, &chat, &part).await;
+    assert_eq!(named().await, [true, false]);
+
+    let backend = LocalBackend::for_state_root(CLASS.store_root(&rig.root), &rig.root);
+    let (_, version) = backend.read_head(&addr(&chat)).await.unwrap().unwrap();
+    backend.delete_session(&addr(&chat), version).await.unwrap();
+    // `seed_continuing` builds a session in this folder first, and it still holds the deleted one.
+    std::fs::remove_dir_all(rig.root.join("empty")).unwrap();
+    seed_continuing(&rig, &chat, &other_part).await;
+    assert_eq!(named().await, [false, true]);
 }
