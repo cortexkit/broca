@@ -1060,8 +1060,6 @@ async fn paused_after(
     let name = format!("pause-cost-{}-{records}-{sealed}", lane as u8);
     let mut fixture = Fixture::new(&name, lane, replies).await;
     fixture.start().await;
-    // The build goes on reading after the actor that started it is dropped for a new one.
-    fixture.finish_media().await;
     let session = &mut fixture.actor.session;
     let (_, pause) = session.newest_pause(RUN).await.unwrap().unwrap();
     // Stands in for the records of the run's earlier steps. A long run's are sealed while it
