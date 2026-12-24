@@ -41,6 +41,19 @@ pub(super) struct Direct {
     pub(super) served: tokio::task::JoinHandle<Session<&'static MemoryBackend>>,
 }
 
+/// The reply of a read the open actor has to answer from memory; the panic names what it answered
+/// instead.
+fn served(outcome: StoreReadOutcome) -> Box<StoreReadReply> {
+    match outcome {
+        StoreReadOutcome::Served(reply) => reply,
+        StoreReadOutcome::Stored { position, .. } => {
+            panic!("the open actor sent the read to storage, at {position:?}")
+        }
+        StoreReadOutcome::Refused(error) => panic!("the open actor refused the read: {error:?}"),
+        StoreReadOutcome::Reopen => panic!("the actor was closing"),
+    }
+}
+
 impl Direct {
     /// The actor, with the run `r1` sent to it, whose first step makes `calls`. `structured` is
     /// what the run's render config says of its structured output.
@@ -228,9 +241,7 @@ impl Direct {
 
     /// `session.head` as the open actor serves it.
     pub(super) async fn head(&self) -> broca_wire::HeadResponse {
-        let StoreReadOutcome::Served(reply) = self.reads(StoreReadRequest::Head).await else {
-            panic!("the open actor answers from memory");
-        };
+        let reply = served(self.reads(StoreReadRequest::Head).await);
         let StoreReadReply::Head(Ok(head)) = *reply else {
             panic!("a head answers a head");
         };
@@ -239,9 +250,7 @@ impl Direct {
 
     /// Both reads as the open actor serves them.
     pub(super) async fn shown(&self) -> Shown {
-        let StoreReadOutcome::Served(reply) = self.page().await else {
-            panic!("the open actor answers from memory");
-        };
+        let reply = served(self.page().await);
         let StoreReadReply::Page(Ok(page)) = *reply else {
             panic!("a page answers a page");
         };
