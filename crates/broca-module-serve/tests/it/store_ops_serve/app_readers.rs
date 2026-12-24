@@ -392,7 +392,12 @@ async fn a_caller_the_reader_list_leaves_out_opens_no_attachment_and_no_quoted_o
     rig.bind_session(3, provider()).await;
     rig.bind_session(4, Principal::Direct).await;
     rig.bind_session(5, principal(STRANGER)).await;
-    for (channel, scope_ref) in [(6, "head-1"), (7, "head-2")] {
+    // Another owner may have a scope of the same name.
+    for (channel, owner, scope_ref) in [
+        (6, core(), "head-1"),
+        (7, core(), "head-2"),
+        (8, principal(STRANGER), "head-1"),
+    ] {
         let bind = ModuleControlRequest::RouteBind {
             route_channel: channel,
             epoch: 1,
@@ -404,7 +409,7 @@ async fn a_caller_the_reader_list_leaves_out_opens_no_attachment_and_no_quoted_o
             consumer_capabilities: None,
             admission_facts: None,
             scope: Some(
-                ScopeStamp::new(core(), scope_ref, 1, ScopeKind::Head).with_owner_authorized(true),
+                ScopeStamp::new(owner, scope_ref, 1, ScopeKind::Head).with_owner_authorized(true),
             ),
             role_versions: None,
             call_mode: None,
@@ -426,7 +431,7 @@ async fn a_caller_the_reader_list_leaves_out_opens_no_attachment_and_no_quoted_o
             .await;
         assert_eq!(read["data"], json!(base64(&image)), "caller {channel}");
     }
-    for channel in 5..=7 {
+    for channel in 5..=8 {
         assert_eq!(
             rig.refused(channel, "session.media_read", media.clone())
                 .await,
@@ -442,7 +447,7 @@ async fn a_caller_the_reader_list_leaves_out_opens_no_attachment_and_no_quoted_o
                 "{method} caller {channel}"
             );
         }
-        for channel in [5, 7] {
+        for channel in [5, 7, 8] {
             assert_eq!(
                 rig.refused(channel, method, params.clone()).await,
                 "scope_owner_mismatch",
