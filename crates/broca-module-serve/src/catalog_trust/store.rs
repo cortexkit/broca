@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 pub(super) const FILE: &str = "catalog-trust-state.json";
+/// The wait before a failed save is tried again. It doubles up to `MAX_RETRY_DELAY` while saves
+/// keep failing: each failure writes a log line, and the usual cause is a full disk.
 const RETRY_DELAY: Duration = Duration::from_millis(100);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const MAX_STAGING: usize = 2;
 const CLOSED: u64 = u64::MAX;
 
@@ -219,6 +222,7 @@ async fn write_loop(
     let mut writes = FuturesUnordered::new();
     let mut attempted = 0;
     let mut retry_at = None;
+    let mut retry_delay = RETRY_DELAY;
     loop {
         let latest = requested.borrow_and_update().clone();
         if writes.len() < MAX_STAGING {
@@ -234,10 +238,16 @@ async fn write_loop(
                 if changed.is_err() { return; }
             }
             Some((revision, result)) = writes.next() => match result {
-                Ok(_) => {} // Either committed or superseded before publication.
+                Ok(committed) => {
+                    // Otherwise a newer save overtook this one before publication.
+                    if committed {
+                        retry_delay = RETRY_DELAY;
+                    }
+                }
                 Err(error) if attempted == revision => {
                     log_catalog_trust_save_failed(&error);
-                    retry_at = Some(Instant::now() + RETRY_DELAY);
+                    retry_at = Some(Instant::now() + retry_delay);
+                    retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
                 }
                 Err(_) => {}
             },
@@ -270,4 +280,37 @@ async fn write_once(
 /// Kept outside `tokio::select!` because the log-manifest scanner skips macro token streams.
 fn log_catalog_trust_save_failed(error: &std::io::Error) {
     tracing::warn!(target: "catalog", %error, "could not save catalog trust state; retrying");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A disk that stays full must not be filled further by broca's own log, which gets a line
+    /// for each failed save. The first tries stay quick, so a short fault costs nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_save_that_keeps_failing_is_tried_less_and_less_often() {
+        let root = broca_test_support::scratch_root()
+            .join(format!("catalog-trust-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (attempts, mut attempted) = watch::channel(0_u32);
+        let mut disk = DiskStore::new(root.clone());
+        disk.before_publish = Box::new(move |_| {
+            attempts.send_modify(|count| *count += 1);
+            Err(io::Error::from(io::ErrorKind::StorageFull))
+        });
+        let writer = StoreWriter::start(Arc::new(disk));
+        let began = Instant::now();
+        writer.save(1, SavedTrust::default());
+        attempted.wait_for(|count| *count >= 3).await.unwrap();
+        assert!(began.elapsed() < Duration::from_secs(1));
+        attempted.wait_for(|count| *count >= 12).await.unwrap();
+        assert!(
+            began.elapsed() > Duration::from_secs(80),
+            "twelve tries took only {:?}",
+            began.elapsed()
+        );
+        drop(writer);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

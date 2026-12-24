@@ -169,6 +169,7 @@ fn the_old_file_moves_to_the_daemons_path() {
         move_old_file(&old, &new, &data).unwrap(),
         Moved::InPlace {
             rewritten: None,
+            not_rewritten: None,
             stale_old: Some(old.clone())
         }
     );
@@ -208,6 +209,7 @@ fn a_file_at_both_paths_keeps_the_new_one() {
         move_old_file(&old, &new, &dir.join("data")).unwrap(),
         Moved::InPlace {
             rewritten: None,
+            not_rewritten: None,
             stale_old: Some(old.clone())
         }
     );
@@ -217,6 +219,36 @@ fn a_file_at_both_paths_keeps_the_new_one() {
         move_old_file(&dir.join("gone"), &dir.join("none"), &dir.join("data")).unwrap(),
         Moved::Nothing
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A file at the daemon's path that a person left broken doesn't stop the start: the move reports
+/// why it left the file alone and changes no byte of it. The daemon reads that file itself.
+#[test]
+fn a_broken_file_at_the_daemons_path_does_not_stop_the_start() {
+    let dir = scratch("broken-new");
+    let new = dir.join("new.jsonc");
+    let utf16: Vec<u8> = "{}".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for broken in [
+        &b""[..],
+        b"{\n  \"chatgpt_force_https\": tru\n}\n",
+        b"{\"max_same_account_wait\": \"soon\"}",
+        &[&[0xff, 0xfe][..], &utf16].concat(),
+    ] {
+        std::fs::write(&new, broken).unwrap();
+        let moved = move_old_file(&dir.join("gone"), &new, &dir.join("data"))
+            .expect("a broken settings file must not stop the start");
+        let Moved::InPlace {
+            rewritten: None,
+            not_rewritten: Some(why),
+            stale_old: None,
+        } = moved
+        else {
+            panic!("{moved:?}");
+        };
+        assert!(!why.is_empty());
+        assert_eq!(std::fs::read(&new).unwrap(), broken);
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -304,8 +304,12 @@ where
     let calls = Calls::new(negotiated_ver);
     let declare =
         ConfigDeclareRequest::new(super::schema_document().clone(), user_file, Vec::new());
-    let (frame, mut declared) = calls.begin(&declare)?;
+    let (frame, rx) = calls.begin(&declare)?;
     write(writer, frame).await?;
+    // The daemon answers no request for the view before it has taken the declaration, so a
+    // refused one is made again rather than followed by such a request.
+    let mut declaring = Some(rx);
+    let mut declared = false;
     let mut asked: Option<oneshot::Receiver<Reply>> = None;
     let mut waiting = Waiting::Asking;
     loop {
@@ -318,9 +322,11 @@ where
             Err(error) => return Err(ServeIoError(error.to_string())),
         };
         if calls.on_frame(&frame) {
-            if let Ok(reply) = declared.try_recv() {
+            if let Some(reply) = declaring.as_mut().and_then(|rx| rx.try_recv().ok()) {
+                declaring = None;
                 match reply {
                     Reply::Done(_) => {
+                        declared = true;
                         let (frame, rx) = calls.begin(&ConfigGetRequest::new())?;
                         write(writer, frame).await?;
                         asked = Some(rx);
@@ -402,10 +408,10 @@ where
                     return Err(ServeIoError(error.into()));
                 }
                 if op(&frame.body).as_deref() == Some(CONFIG_CHANGED_OP) {
-                    if asked.is_none() && waiting != Waiting::Asking {
-                        let (frame, rx) = calls.begin(&ConfigGetRequest::new())?;
+                    if declaring.is_none() && asked.is_none() && waiting != Waiting::Asking {
+                        let (frame, rx) = ask_again(&calls, declared, &declare)?;
                         write(writer, frame).await?;
-                        asked = Some(rx);
+                        *(if declared { &mut asked } else { &mut declaring }) = Some(rx);
                     }
                 } else if let Ok(ModuleControlCommand::Draining { reason, .. }) =
                     serde_json::from_slice(&frame.body)
@@ -440,16 +446,30 @@ where
                 // A probe that finds broca still refused or failed asks again, so a refusal the
                 // daemon lifts without telling broca doesn't keep it waiting.
                 if probe
+                    && declaring.is_none()
                     && asked.is_none()
                     && matches!(waiting, Waiting::Failed(_) | Waiting::NotApproved)
                 {
-                    let (frame, rx) = calls.begin(&ConfigGetRequest::new())?;
+                    let (frame, rx) = ask_again(&calls, declared, &declare)?;
                     write(writer, frame).await?;
-                    asked = Some(rx);
+                    *(if declared { &mut asked } else { &mut declaring }) = Some(rx);
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// The request that can end the wait: the view, or the declaration when the daemon refused it.
+fn ask_again(
+    calls: &Calls,
+    declared: bool,
+    declare: &ConfigDeclareRequest,
+) -> Result<(Frame, oneshot::Receiver<Reply>), ServeIoError> {
+    if declared {
+        calls.begin(&ConfigGetRequest::new())
+    } else {
+        calls.begin(declare)
     }
 }
 

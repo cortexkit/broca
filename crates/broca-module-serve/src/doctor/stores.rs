@@ -41,6 +41,9 @@ pub(super) fn checks(root: &Path) -> Result<Vec<Finding>, CheckError> {
     for store in STORES {
         let path = root.join(store.file);
         match std::fs::symlink_metadata(&path) {
+            // A start creates the file before SQLite writes into it. One that ended in between,
+            // on a full disk for example, leaves it empty, and the next start opens it as new.
+            Ok(metadata) if metadata.is_file() && metadata.len() == 0 => continue,
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return Err(CheckError),
@@ -202,6 +205,18 @@ mod tests {
             .find(|finding| finding.id().as_str() == "store.corrupt")
             .unwrap();
         assert_eq!(finding.severity(), Severity::Warning);
+    }
+
+    /// The start that made an empty file ended before SQLite wrote into it. The next one opens it,
+    /// so restoring a backup would be the wrong advice.
+    #[test]
+    fn a_store_a_start_never_wrote_to_is_not_corrupt() {
+        let fixture = Fixture::new("store-empty");
+        std::fs::create_dir_all(fixture.state()).unwrap();
+        let path = fixture.state().join("run-index.db");
+        std::fs::write(&path, b"").unwrap();
+        assert!(!has(&fixture.check(Mode::Full), "store.corrupt"));
+        drop(broca_store::SqliteStore::open(&path).expect("the next start opens an empty file"));
     }
 
     #[test]
