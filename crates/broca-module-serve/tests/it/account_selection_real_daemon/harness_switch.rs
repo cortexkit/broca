@@ -432,9 +432,14 @@ async fn the_module_declares_what_it_serves() {
     );
     let sealed_history = checked.sealed_history.unwrap();
     sealed_history.check().unwrap();
+    let readable = broca_session_store::session::readable_features();
     assert_eq!(
         serde_json::to_value(&sealed_history).unwrap(),
-        json!({"store": "broca", "reads": ["broca", "thalamus-harness"]})
+        json!({
+            "store": "broca",
+            "reads": ["broca", "thalamus-harness"],
+            "formats": {"broca": readable, "thalamus-harness": readable},
+        })
     );
     for group in ["harness_move", "sealed_history"] {
         for method in cortexkit_role_llm_runner::capabilities::group_ops(group).unwrap() {
@@ -518,7 +523,13 @@ async fn a_chat_is_handed_to_another_runner_in_pages() {
     };
     switch.running("chat").await;
     let messages = switch.messages("chat").await;
+    let head = switch.answer("chat", "session.head", json!({})).await;
     let frozen = switch.freeze("chat").await;
+    // Which formats the other runner has to know was said before the chat stopped.
+    let formats = &frozen["sealed"]["formats"];
+    assert_eq!(head["sealed_formats"], *formats, "{head}");
+    let named: Vec<_> = formats.as_object().unwrap().keys().collect();
+    assert_eq!(named, ["broca", "thalamus-harness"]);
     assert_eq!(frozen["through"]["mid"], messages.last().unwrap()["mid"]);
     let parts = frozen["sealed"]["parts"].as_array().unwrap();
     let stores: Vec<_> = parts.iter().map(|part| part["store"].as_str()).collect();
