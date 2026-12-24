@@ -959,6 +959,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             );
         }
         life.registry.note_actor_close(exit.close_reason());
+        let reopen_later = matches!(exit, Exit::WriteFailed(_)) && !untouched;
         match exit {
             Exit::Cut(reply) => {
                 if let Some(close) = close {
@@ -986,6 +987,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         match close {
             Some(close) => close.commit(),
             None => life.registry.finalize_exit(&key, life.gen),
+        }
+        if reopen_later {
+            life.registry.reopen_after_failed_write(&key);
         }
     }
 

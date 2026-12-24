@@ -903,6 +903,63 @@ async fn a_failed_write_during_a_run_loses_no_acknowledged_send() {
     assert_eq!(finished, ["r1", "r2", "r4"]);
 }
 
+/// The disk fills up while a run is going and another send is already queued, and nobody asks the
+/// chat for anything afterwards. Once the disk has room it goes on by itself: the cut run ends,
+/// then the queued send runs, and a subscriber sees both on the stream it had.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn a_chat_goes_on_by_itself_after_a_failed_write() {
+    let executor = Arc::new(FailingExecutor {
+        script: Arc::new(StubProvider::new(vec![
+            text_step("a1", "first answer"),
+            text_step("a2", "queued answer"),
+        ])),
+        fails_next: AtomicBool::new(true),
+        fail: Notify::new(),
+        temporarily_refuse_resume: AtomicBool::new(false),
+        routing_unreachable_next: AtomicBool::new(false),
+        close_gate: None,
+    });
+    let side = Side::new(Arc::clone(&executor)).await;
+    side.registry.enable_restart_resumes();
+    side.registry.reopen_soon_for_test();
+    let sent = side.send("r1", "first").await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    let (sink, mut deliveries) = mpsc::channel(256);
+    side.registry
+        .route_subscribe(&side.key, crate::fanout::FromCursor::Start, sink)
+        .await
+        .unwrap();
+    let queued = side.send("r2", "queued").await;
+    assert!(matches!(queued, SendOutcome::Pending { .. }), "{queued:?}");
+    broca_session_store::backend::fill_disk_for_next_append_for_test();
+    executor.fail.notify_one();
+
+    // Only the stream is watched: a status read would open the session.
+    let mut finished = Vec::new();
+    while finished.len() < 2 {
+        let delivery = broca_test_support::wait_for(
+            "both runs' ends on the subscription",
+            deliveries.recv(),
+            || format!("{finished:?}"),
+        )
+        .await
+        .expect("the stream outlives the actor that failed");
+        if let crate::fanout::Delivery::Control(event) = delivery {
+            if let Some(broca_protocol::caller::ControlUnit::RunFinished {
+                run_id: Some(id),
+                reason,
+                ..
+            }) = &event.1
+            {
+                assert_eq!(*reason, broca_protocol::RunFinishReason::Completed);
+                finished.push(id.0.clone());
+            }
+        }
+    }
+    assert_eq!(finished, ["r1", "r2"]);
+}
+
 /// The first write of a new chat meets a full disk: its send is refused, and the next one starts
 /// the chat.
 #[cfg(feature = "test-clock")]
