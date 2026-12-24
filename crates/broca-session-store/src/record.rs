@@ -484,6 +484,13 @@ message! {
         /// Display metadata from the archive's source that is not stored in other fields.
         #[serde(skip_serializing_if = "Option::is_none")]
         28 opt [must] imported_display: Box<broca_protocol::json::Json>,
+        /// For a user message: the modules that the person allowed to change messages and that
+        /// changed this one before it was stored, in the order in which they did
+        /// (`cortexkit_role_llm_runner::hooked_message`). Every read of the message names them.
+        /// Empty on every other message, which then keeps the bytes it had before the field
+        /// existed. A reader that predates it shows the message without them.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        29 rep changed_by: String,
     }
 }
 

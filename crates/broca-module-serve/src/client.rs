@@ -752,6 +752,7 @@ mod tests {
                 joined_sends: Vec::new(),
                 runner_entry: None,
                 file_names: Vec::new(),
+                changed_by: Vec::new(),
                 run: None,
                 ordinal: 7,
                 mid: "m7".into(),

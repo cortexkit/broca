@@ -46,6 +46,7 @@ impl Row {
                 kept_notice: None,
                 reply_method: None,
                 imported_display: None,
+                changed_by: Vec::new(),
             },
             turn: None,
         }

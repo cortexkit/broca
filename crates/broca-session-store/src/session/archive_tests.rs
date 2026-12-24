@@ -169,6 +169,7 @@ fn facts(ordinal: u64, mid: String, tag_base: u64, runner_tag_base: Option<u64>)
         rich_ui: None,
         reply_method: None,
         imported_display: None,
+        changed_by: Vec::new(),
         runner_tag_base,
         legacy_view_seq: None,
         ordinal,
