@@ -331,6 +331,7 @@ pub(crate) fn refusal_over_limits(
 #[cfg(test)]
 pub(crate) fn stored(result: UncutResult) -> ToolResult {
     let call = broca_core::PostToolCall {
+        run_id: "run",
         step_id: 1,
         tool: "tool",
         call_key: "key",

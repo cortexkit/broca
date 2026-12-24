@@ -115,8 +115,8 @@ async fn whole_chat_text_and_reasoning_positions_do_not_change_hook_blocks() {
             }
             let mut candidate = today.clone();
             candidate.content.swap(0, 1);
-            post_assistant(&runtime, 1, &mut today).await;
-            post_assistant(&runtime, 1, &mut candidate).await;
+            post_assistant(&runtime, "run", 1, &mut today).await;
+            post_assistant(&runtime, "run", 1, &mut candidate).await;
 
             let inputs = std::mem::take(&mut *capture.0.lock().unwrap());
             assert_eq!(inputs, [vec!["Look here."], vec!["Look here."]]);

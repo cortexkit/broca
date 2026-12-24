@@ -37,6 +37,22 @@ contract requires a positive budget and does not set a maximum; this is the
 runner's own cap, not a contract maximum. Callers with an absolute deadline can
 use `SubcHookPlane::hook_with_deadline`.
 
+## What a call names
+
+A provider that keeps something from one hook to the next needs to know which step a call belongs
+to, and one that asks for the session's description needs to know which plan. So every hook call
+carries:
+
+- `plan_id`, the identity of the plan whose tools and system text the model has at that step. When a
+  changed plan comes into force inside a run, the calls name it from that step on. A changed plan
+  that still waits is never named. All calls of one step name the same plan.
+- `step_id` in `post_assistant`, `pre_tool` and `post_tool`: `<run id>:step-<n>`, counted from 1
+  (`broca_core::hooks::step_name`). It is unique in the session. `(step_id, tool_call_id)` names one
+  tool call in all its hooks, also after a restart and when the result comes later: from a held
+  call, for a chat that is frozen for a move, or from a call that was handed back.
+
+`role.describe` says so with the group `hook_plan_id`.
+
 ## Tool results
 
 A `post_tool` hook sees a tool's answer before broca cuts it to the model's limits (51,200 bytes

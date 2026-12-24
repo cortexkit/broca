@@ -86,6 +86,44 @@ pub fn applied_manifest(
     first_manifest(operations, parts)
 }
 
+/// The plan that was in force at step `step_id` of the run `run_id`: the one the run started with,
+/// or the last one applied inside it by then. A hook call made for that step later, such as one for
+/// a late result, names this plan, as the step's other hook calls did. `None` when the run has no
+/// plan.
+pub async fn step_manifest<W: crate::writer::Writer>(
+    writer: &W,
+    parts: &dyn Parts,
+    run_id: &str,
+    step_id: u64,
+) -> Result<Option<Arc<broca_records::record::PlanManifest>>, String> {
+    let start = writer
+        .run_start(run_id)
+        .await
+        .map_err(|error| format!("the call's run start: {error:?}"))?;
+    let Some(start) = start else {
+        return Ok(None);
+    };
+    if plan_changed(writer.operations()) {
+        let applies = writer
+            .mid_run_applies(run_id, step_id)
+            .await
+            .map_err(|error| format!("the plans applied inside the call's run: {error:?}"))?;
+        if let Some(last) = applies.last() {
+            return stored(last.manifest(), parts).map(Some);
+        }
+    }
+    crate::run::frozen_manifest(&start, parts)
+        .map_err(|error| format!("the call's run start: {error:?}"))
+}
+
+/// Whether any plan change was ever applied to the session.
+fn plan_changed(operations: &Operations) -> bool {
+    operations
+        .plan
+        .as_ref()
+        .is_some_and(|plan| plan.applied_generation != 0)
+}
+
 /// The session's initial applied plan, whether established by adoption or a run start.
 pub fn first_manifest(
     operations: &Operations,

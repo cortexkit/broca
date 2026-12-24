@@ -58,9 +58,17 @@ pub struct HookPlan {
     items: Vec<HookItem>,
     declarations: Vec<Declaration>,
     grants: Vec<UserGrant>,
+    /// The identity of the plan in force, which every hook call names.
+    plan_id: String,
     /// Result-operation permissions are retained in the frozen catalog JSON. The model's
     /// Tool schema intentionally contains only the renderer-facing catalog fields.
     result_ops: std::collections::HashMap<String, Vec<Op>>,
+}
+
+/// How hook calls name step `step` of the run `run_id`. The step's number alone repeats in every
+/// run, and a provider joins the hooks of one tool call by this name and the call's id.
+pub fn step_name(run_id: &str, step: u64) -> String {
+    format!("{run_id}:step-{step}")
 }
 
 pub fn has_transforms(plan: &OpaqueJson) -> bool {
@@ -163,9 +171,18 @@ impl HookPlan {
             items,
             declarations,
             grants,
+            plan_id: manifest.plan_identity.clone(),
             result_ops,
         })
     }
+
+    /// These hooks, called under the plan `manifest`: the one whose tools and system text the model
+    /// has at the step the calls are for. Every call names it.
+    pub fn in_force(mut self, manifest: &PlanManifest) -> Self {
+        self.plan_id.clone_from(&manifest.plan_identity);
+        self
+    }
+
     fn matching<'a>(
         &'a self,
         subject: &Subject,
@@ -502,6 +519,7 @@ impl HookRuntime<'_> {
             // texts. The hook contract gets an optional member `cut` for it. `HookCall` of the
             // hook library in use here doesn't have that member yet; it is to be set on `call`.
             let call = HookCall::new(output.subject.clone())
+                .with_plan_id(&self.plan.plan_id)
                 .with_item(item.preset.clone(), item.params.clone());
             let answer = tokio::select! {
                 biased;

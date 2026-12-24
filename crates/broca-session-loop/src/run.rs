@@ -85,7 +85,7 @@ use close_out::{
     open_batch_close_out, run_end, stale_sign_in_end, synced_closed, turn_positions,
 };
 mod call_plan;
-use call_plan::{hook_plan, plan_calls, CallPlan};
+use call_plan::{hook_plan, hook_runtime, in_force, plan_calls, CallPlan};
 mod dispatch;
 mod dispatch_records;
 mod fallback_send;
@@ -1955,17 +1955,7 @@ where
         .provider
         .defer_media_tags(frozen_render_tags(admission));
     let mut structured = structured_of(admission);
-    let hook_plan = hook_plan(admission, seams)?;
-    let hooks = hook_plan
-        .as_ref()
-        .map(|plan| broca_core::hooks::HookRuntime {
-            plan,
-            plane: seams.hook_plane.as_ref().expect("checked with the plan"),
-            bind: &seams.bind,
-            scope: admission.send.scope.as_ref(),
-            cancel: Some(&seams.cancel),
-            stop: Some(&seams.stop),
-        });
+    let mut hook_plan = hook_plan(admission, seams)?;
     let stop_when = admission.stop_when.clone();
     // A crash after every call of a batch had its result but before the batch closed: it
     // closes now.
@@ -2078,7 +2068,7 @@ where
             &unsent,
             &known,
             &manifest,
-            hooks.as_ref(),
+            hook_runtime(hook_plan.as_ref(), admission, seams).as_ref(),
             started,
             warming.as_ref(),
             changes.as_ref(),
@@ -2629,6 +2619,7 @@ where
                         compaction,
                     },
                 )?;
+                hook_plan = in_force(hook_plan, &next);
                 changed_admission = Some(next);
                 deferred_reply_method_start = false;
             }
@@ -3288,13 +3279,16 @@ where
                 .await;
             }
         };
+        let hooks = hook_runtime(hook_plan.as_ref(), admission, seams);
         // The post-assistant hooks edit the answer's text before anything decides on it, so
         // the stop conditions, the record and the next request all see the edited answer.
         let mut step = step;
         // What streamed live, kept only when the answer can still change before it is stored.
         let streamed = (hooks.is_some() || finalizing).then(|| step.message.content.clone());
         let step_hooks = match hooks.as_ref() {
-            Some(runtime) => post_assistant(runtime, step_id, &mut step.message).await,
+            Some(runtime) => {
+                post_assistant(runtime, &admission.run_id, step_id, &mut step.message).await
+            }
             None => None,
         };
         // The finalize step's answer is the run's last: calls the model made anyway are dropped
@@ -4300,7 +4294,7 @@ where
         manifest,
         seams.approval,
         hooks,
-        step_id,
+        (run_id, step_id),
         &removed,
         &answered_first,
         clock_now_ms,

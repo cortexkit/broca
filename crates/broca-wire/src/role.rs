@@ -622,6 +622,8 @@ pub fn broca_role_describe_with_writers(
     }
     if hook_writer {
         capabilities.push(cortexkit_role_llm_runner::capabilities::ORDERED_HOOK_PHASES.into());
+        // Every hook call names the plan in force at its step.
+        capabilities.push(cortexkit_role_llm_runner::capabilities::HOOK_PLAN_ID.into());
     }
     if retention_writer {
         capabilities.push(cortexkit_role_llm_runner::capabilities::RETENTION.into());
@@ -1853,7 +1855,8 @@ mod pinned_reply_bytes {
     #[test]
     fn ordered_hook_phases_follow_only_the_installed_hook_writer() {
         use cortexkit_role_llm_runner::{
-            capabilities::ORDERED_HOOK_PHASES, describe::check_describe,
+            capabilities::{HOOK_PLAN_ID, ORDERED_HOOK_PHASES},
+            describe::check_describe,
         };
         for compaction in [false, true] {
             for retention in [false, true] {
@@ -1864,10 +1867,9 @@ mod pinned_reply_bytes {
                     .unwrap();
                     check_describe(&encoded).unwrap_or_else(|error| panic!("{error:?}"));
                     let caps = encoded["capabilities"].as_array().unwrap();
-                    assert_eq!(
-                        caps.contains(&serde_json::json!(ORDERED_HOOK_PHASES)),
-                        hooks
-                    );
+                    for group in [ORDERED_HOOK_PHASES, HOOK_PLAN_ID] {
+                        assert_eq!(caps.contains(&serde_json::json!(group)), hooks, "{group}");
+                    }
                     // The hook call sites follow the same writer: all four, or the member is
                     // absent so a plan composer sends this runner no step items.
                     if hooks {
@@ -1977,7 +1979,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "3a8ffba8333f2a28fc1e9d3819c884d444b39bb140693746f63c46ecbe651c6c";
+        "032e1cbd9d4d85fd1249e384e7b4727d5c90c2a50e73fb9fd2199065c8986e42";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

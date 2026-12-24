@@ -14,6 +14,7 @@ pub(super) struct LateHooks {
     bind: broca_protocol::BindIdentity,
     scope: Option<broca_protocol::SessionScope>,
     hooks: Option<(HookPlan, Arc<dyn HookPlane>)>,
+    run_id: String,
     step_id: u64,
     tool: String,
     call_key: String,
@@ -32,6 +33,7 @@ impl LateHooks {
     /// provider still has the entry and serves it again.
     pub(super) async fn settle(self, mut result: UncutResult) -> Result<SettledResult, String> {
         let call = PostToolCall {
+            run_id: &self.run_id,
             step_id: self.step_id,
             tool: &self.tool,
             call_key: &self.call_key,
@@ -75,10 +77,28 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .rsplit_once("-b")
             .and_then(|(_, step)| step.parse().ok())
             .unwrap_or_default();
+        // The chat may have another plan by now, but the hooks of one step all name the same one.
+        let plan = match plan {
+            Some(plan) => {
+                let of_step = broca_session_loop::plan::step_manifest(
+                    &self.session,
+                    &self.parts,
+                    &intent.run_id,
+                    step_id,
+                )
+                .await?;
+                Some(match of_step {
+                    Some(manifest) => plan.in_force(&manifest),
+                    None => plan,
+                })
+            }
+            None => None,
+        };
         Ok(LateHooks {
             bind: self.key.clone(),
             scope: self.ownership()?.scope,
             hooks: plan.zip(plane),
+            run_id: intent.run_id,
             step_id,
             tool: intent.tool_name.unwrap_or_default(),
             call_key: call_key.to_owned(),
