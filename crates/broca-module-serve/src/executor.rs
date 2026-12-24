@@ -44,6 +44,7 @@ mod saved_reset;
 mod selected_service_tier;
 use selected_service_tier::frozen_abstract_routing_tier;
 mod session_transport;
+mod sign_in_project;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EpisodeAuthContext {
@@ -3104,6 +3105,12 @@ impl LiveLoopExecutor {
             },
             other => other,
         };
+        if let Some(Ok(recorded)) = recorded_render_config
+            .as_mut()
+            .filter(|_| !still_waiting_admission)
+        {
+            sign_in_project::take_project(recorded, &resolution, &model_id)?;
+        }
         let (lowered_output_on_resume, lowered_window_on_resume) = routed_limits::bound_switched(
             recorded_render_config
                 .as_mut()
@@ -3234,10 +3241,7 @@ impl LiveLoopExecutor {
             && resolved.family_id == WireFamilyId::GoogleCodeAssist
             && resolution.project_id.is_none()
         {
-            return Err(RunError::Config(format!(
-                "the Antigravity sign-in for model '{model_id}' came without a Google Cloud \
-                     project, and Code Assist requests name one; sign in to Antigravity again"
-            )));
+            return Err(sign_in_project::missing_project(&model_id));
         }
 
         let routing_admission = match refused_at_spend_limit {

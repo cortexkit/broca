@@ -49,12 +49,13 @@ async fn start_google(computer: &Computer, url: &str, record: CatalogTrust) -> (
 }
 
 /// What the vault answers when the runner asks for the sign-in: its token and `project`, or
-/// that the person has to sign in again.
+/// that the person has to sign in again. An empty `project` is a sign-in that has none.
 fn vault_has(computer: &Computer, project: Option<&str>) {
     let reply = match project {
         Some(project) => json!({"result": {
             "payload": stand_in_token(1).into_bytes(), "record_version": 1,
-            "account_id": "person", "project_id": project, "hosts": ["127.0.0.1"],
+            "account_id": "person", "hosts": ["127.0.0.1"],
+            "project_id": Some(project).filter(|project| !project.is_empty()),
         }}),
         None => json!({"result": {"error": {"class": "permanent", "code": "needs_reauth"}}}),
     };
@@ -225,4 +226,33 @@ async fn a_retry_after_a_sign_in_ends_a_run_whose_list_is_gone() {
             broca.stop().await;
         }
     }
+}
+
+/// A sign-in that comes back without a project can't write the run's first request. The run ends
+/// saying so, like a new send with that sign-in.
+#[tokio::test]
+async fn a_retry_after_a_sign_in_without_a_project_ends_the_run_with_that_reason() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::sends::sign_ins::a_retry_after_a_sign_in_without_a_project_ends_the_run_with_that_reason",
+    ) {
+        return;
+    }
+    let _list = install_catalog(antigravity(Some(A)));
+    let computer = Computer::new("sign-in-no-project").await;
+    let mut model = Model::start().await;
+    let (broca, _lists) = start_google(&computer, &model.url, verified(A)).await;
+    vault_has(&computer, None);
+    let first = ask_google(&broca, "first", "hello", QUEUE).await;
+    assert!(is_active(&first, "first"), "{first:?}");
+    broca.status_in("first", &["paused"]).await;
+    vault_has(&computer, Some(""));
+    ask_google(&broca, "first", "hello", QUEUE).await.unwrap();
+    let ended = broca.ended("first").await;
+    let message = ended["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("without a Google Cloud project"),
+        "{ended}"
+    );
+    model.assert_no_request();
+    broca.stop().await;
 }
