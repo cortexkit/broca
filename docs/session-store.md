@@ -160,6 +160,10 @@ never part of it), `joined_sends` (which bytes of a message are whose words, whe
 several sends into one) and `live_id` (the id under which a message was streamed before its host
 named it). A build that doesn't know the name refuses the session.
 
+Which modules changed a person's message before it was stored is an optional field of the message's
+`EntryFacts` (`changed_by`), for own messages and for those that came along. It needs no name on the
+floor: an older build shows the message without it.
+
 This build reads `sealed-import/v2` and can also write it, in the same release. Only a chat that
 moves here from another harness brings such a message, and broca takes one in only while the
 `harness_switch` setting is on. The setting is off by default, so it is what holds the writer back:

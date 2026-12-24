@@ -2401,6 +2401,13 @@ several sends into this one message, and which bytes of its texts are whose word
 display-history row carry it, for messages that came with a chat and for closed ones. Broca never
 joins sends itself, so no other message has it, and raw history leaves it out.
 
+**Who changed a message.** `changed_by: ["<module id>", …]` on a user entry names the modules that
+changed the message before it was stored, in the order in which they did. It doesn't say what they
+changed. Every read has it without a flag: `session.read`, both forms of `session.history`, and the
+`message_started` and `message_finished` events. It is outside every digest. A message that came along
+with a chat keeps it. A move package made here doesn't carry it yet: another runner refuses a package
+with a fact that it doesn't know, so every runner has to read it for one release first.
+
 **Messages that came along with a chat.** A message that a move brought into a session is served as
 it was before the move, whether broca or another runner wrote it: with its `run`, `completed_at`,
 `part_orders`, `rich_ui`, `model_fallback`, `delivered_as`, calls, times and notices, and with what
@@ -3482,6 +3489,7 @@ principal and the scope that the daemon stamped on the route.
   sealed messages of broca's last session of the chat, is answered as delivered with that
   message's id. For sealed messages this holds for seven days before and after the import. The
   same ids with another text are refused `send_id_reuse {field: "client_message_id"}`.
+  Where the message has `changed_by`, its text isn't compared, as it isn't the sender's any more.
 - `harness_move.abort` in the old session lifts the freeze. In the new session it deletes what the
   same move brought there, as long as no message was sent to it; after that it is refused
   `harness_move_started`. For any other move it changes nothing and answers `{}`.

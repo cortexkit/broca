@@ -702,6 +702,7 @@ pub fn session_read_response(
                 joined_sends: Vec::new(),
                 runner_entry: None,
                 file_names: Vec::new(),
+                changed_by: message.changed_by,
                 message: message.message,
                 run: message.run,
                 tool_calls: Vec::new(),

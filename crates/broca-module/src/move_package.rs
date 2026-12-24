@@ -177,7 +177,7 @@ pub async fn build<B: SessionBackend>(
     let mut through = after;
     let mut export = Export::new(session, parts, after, newest, &fetch)?;
     while let Some(messages) = export.next(CHUNK).await? {
-        for entry in to_package(&messages)? {
+        for entry in to_package(&as_exported(messages))? {
             package.add(&entry)?;
             through = entry.source_entry;
             package.through_mid = entry.source_mid;
@@ -198,6 +198,22 @@ pub async fn build<B: SessionBackend>(
     };
     package.finish(source(session, order), through, order, beside)?;
     Ok(package)
+}
+
+/// Whether a package names the modules that changed a message (`changed_by`). A package's facts are
+/// strict, so a runner that doesn't know the member refuses the whole chat. This version reads it;
+/// writing it waits until every runner that a chat can move to does.
+const EXPORTS_CHANGED_BY: bool = false;
+
+fn as_exported(
+    mut messages: Vec<broca_neutral::NeutralMessage>,
+) -> Vec<broca_neutral::NeutralMessage> {
+    if !EXPORTS_CHANGED_BY {
+        for message in &mut messages {
+            message.facts.remove("changed_by");
+        }
+    }
+    messages
 }
 
 fn source<B: SessionBackend>(session: &Session<B>, order: &Order) -> Source {

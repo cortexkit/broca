@@ -737,6 +737,7 @@ mod records {
         legacy_view_seq,
         named_speaker,
         kept_notice,
+        changed_by,
     } runtime { imported_display });
     crate::fuzzing::gen::fields!(RideNotice {
         part,

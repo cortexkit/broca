@@ -1184,6 +1184,7 @@ pub(crate) fn seed_with_source_map(
             reasoning_summaries: broca_session_loop::entries::reasoning_summaries(&message.message),
             rich_ui: None,
             imported_display: None,
+            changed_by: Vec::new(),
             reply_method: if message.message.role == Role::Assistant {
                 message
                     .mid
