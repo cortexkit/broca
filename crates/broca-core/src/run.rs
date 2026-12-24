@@ -353,11 +353,8 @@ pub enum RunError {
     /// durable was written, so callers may retry the same send through their standard
     /// transient-error policy.
     Transient(String),
-    /// The check before a request that this admission had to make held that request back, because
-    /// the model list the admission reads may not be used. Holds the check's error with its code
-    /// and cause. Callers get the plain transient refusal for now: whoever makes sends and queued
-    /// turns say that their model list was withdrawn must report this error the same way.
-    RequestWithheld(Box<ProviderError>),
+    /// The model list the admission would read its settings from may not be used.
+    CatalogWithdrawn(CatalogWithdrawn),
     /// The daemon refused to forward a scoped vault credential request, then did the same on
     /// the one retry after reopening the vault route. Callers receive a transient refusal.
     VaultReloadRefused(String),
@@ -397,6 +394,29 @@ pub enum RunError {
     /// Numbering the transcript's tags would pass `u64::MAX` (llm-runner
     /// `tags::try_number_parts`): the run is refused rather than show two parts one number.
     TagNumbering(broca_protocol::tags::NumberingOverflow),
+}
+
+/// Why a send or a queued turn was refused `catalog_withdrawn` before its run started. Nothing
+/// was sent, and the caller may repeat it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogWithdrawn {
+    /// One of the contract's causes (`cortexkit_role_llm_runner::errors::causes`), or `None` when
+    /// the list is withdrawn.
+    pub cause: Option<String>,
+}
+
+impl std::fmt::Display for CatalogWithdrawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use cortexkit_role_llm_runner::errors::causes;
+        f.write_str(match self.cause.as_deref() {
+            None => "The model list was withdrawn. Nothing was sent.",
+            Some(causes::MODEL_LIST_REFRESH_FAILED) => {
+                "The new model list could not be read. Nothing was sent."
+            }
+            Some(causes::MODEL_LIST_REPLACED) => "The model list changed. Nothing was sent.",
+            Some(_) => "The model list could not be checked. Nothing was sent.",
+        })
+    }
 }
 
 /// The selected provider endpoint still contains a template marker after resolution.
@@ -518,7 +538,7 @@ impl RunError {
             | Self::Panicked
             | Self::Transient(_)
             | Self::VaultReloadRefused(_)
-            | Self::RequestWithheld(_)
+            | Self::CatalogWithdrawn(_)
             | Self::RoutingUnavailable(_) => ErrorClass::Transient,
             Self::AccountSelectionRefused(refusal) => refusal.class,
             Self::ReasoningModeRefused(refusal) => refusal.class(),
@@ -547,9 +567,7 @@ impl std::fmt::Display for RunError {
             RunError::Transient(s) | RunError::VaultReloadRefused(s) => {
                 write!(f, "run admission temporarily unavailable: {s}")
             }
-            RunError::RequestWithheld(error) => {
-                write!(f, "run admission temporarily unavailable: {}", error.message)
-            }
+            RunError::CatalogWithdrawn(refusal) => write!(f, "{refusal}"),
             RunError::SendIdReuse { differing } => write!(
                 f,
                 "run_id/send_id was already used by a send with different {differing}; retries must be byte-identical and a new send needs a new send_id"

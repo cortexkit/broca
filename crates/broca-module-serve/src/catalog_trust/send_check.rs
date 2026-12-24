@@ -5,6 +5,7 @@ use super::reader::SAVE_BUDGET;
 use super::*;
 
 use broca_core::provider::BeforeAttempt;
+use broca_module::serve::admission_refusal::no_catalog_error;
 use broca_protocol::error::{ErrorClass, ProviderError};
 use cortexkit_role_llm_runner::errors::{causes, provider_codes};
 
@@ -79,10 +80,7 @@ impl BeforeAttempt for RequestCheck {
             DataUse::Current => Ok(()),
             DataUse::Blocked(cause) => Err(withdrawn(cause)),
             // Frozen settings are never refreshed, so `Refresh` doesn't occur for them.
-            DataUse::NoCatalog | DataUse::Refresh => Err(transient(
-                "transient",
-                broca_module::serve::RUN_ADMISSION_RETRY,
-            )),
+            DataUse::NoCatalog | DataUse::Refresh => Err(no_catalog_error()),
         }
     }
 }
@@ -95,18 +93,11 @@ fn withdrawn(cause: Option<&'static str>) -> ProviderError {
         Some(_) => "The model list could not be checked.",
     };
     ProviderError {
-        cause: cause.map(str::to_owned),
-        ..transient(provider_codes::CATALOG_WITHDRAWN, message)
-    }
-}
-
-fn transient(code: &str, message: &str) -> ProviderError {
-    ProviderError {
         class: ErrorClass::Transient,
         message: message.into(),
-        provider_code: Some(code.into()),
+        provider_code: Some(provider_codes::CATALOG_WITHDRAWN.into()),
+        cause: cause.map(str::to_owned),
         provider_details: None,
-        cause: None,
         provider_subcode: None,
         refusal: None,
         status: None,

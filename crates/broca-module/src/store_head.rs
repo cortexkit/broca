@@ -75,6 +75,7 @@ pub fn last_run_error(error: &broca_protocol::ProviderError) -> LastRunError {
     summary.resets_at_ms = error.resets_at_ms;
     summary.provider_code = shared.provider_code.clone();
     summary.limit_window = shared.limit_window.as_deref().map(str::to_owned);
+    summary.cause.clone_from(&shared.cause);
     summary
 }
 
@@ -433,13 +434,6 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
             let (snapshot, kept) = wait.for_head(&labels, retry, None, live);
             last.awaits = snapshot.awaits;
             clock = kept;
-            if let Some(error) = &mut reply.last_run_error {
-                error.cause = run
-                    .error
-                    .get("cause")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned);
-            }
         } else if finished {
             // A finished run waits on nothing but what its end says, so only its end is read,
             // through the id index: walking a long run's records, such as an import's seeded run

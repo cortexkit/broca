@@ -4,6 +4,7 @@
 use super::ServeError;
 use broca_core::RunError;
 use broca_protocol::{ErrorClass, ProviderError};
+use cortexkit_role_llm_runner::errors;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -147,6 +148,15 @@ pub fn admission_refusal(error: &ServeError) -> Option<AdmissionRefusal> {
         // The cause clears by itself (a catalog or credential listing not loaded yet, a
         // dependency that did not answer), so the same send may be admitted on retry.
         ServeError::Transient(_) => ("transient", Some(json!({"class": "transient"}))),
+        // The code alone says that the caller may retry, and `detail` holds nothing but the cause.
+        ServeError::CatalogWithdrawn(refusal) => {
+            let mut detail = errors::CatalogWithdrawnDetail::new();
+            detail.cause.clone_from(&refusal.cause);
+            (
+                errors::CATALOG_WITHDRAWN,
+                Some(serde_json::to_value(detail).unwrap()),
+            )
+        }
         // broca is stopping: this request did nothing, so repeating it after the restart may
         // be answered. The cause says nothing about an earlier request with the same send id.
         ServeError::ModuleStopping(_) => (
@@ -194,7 +204,7 @@ pub fn admission_refusal(error: &ServeError) -> Option<AdmissionRefusal> {
             (broca_wire::INVALID_PARAMS, Some(json!({"field": field})))
         }
         ServeError::MediaTooLarge(detail) => (
-            cortexkit_role_llm_runner::errors::MEDIA_TOO_LARGE,
+            errors::MEDIA_TOO_LARGE,
             Some(serde_json::to_value(detail).unwrap()),
         ),
         ServeError::SendIdReuse { differing } => (
@@ -253,6 +263,12 @@ pub fn send_field_of(differing: &str) -> Option<&'static str> {
     })
 }
 
+/// The error of a run that can't go on because no model list is available. A queued send refused
+/// for the same reason ends with the same error.
+pub fn no_catalog_error() -> ProviderError {
+    queued_admission_error(RunError::Transient(String::new())).0
+}
+
 /// Preserve the direct refusal's error and routing detail for the queued send's terminal JSON.
 pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<Value>) {
     let class = error.admission_error_class();
@@ -263,9 +279,10 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
             code: "media_unsupported",
             message,
         },
-        RunError::Transient(_) | RunError::VaultReloadRefused(_) | RunError::RequestWithheld(_) => {
+        RunError::Transient(_) | RunError::VaultReloadRefused(_) => {
             ServeError::Transient(super::RUN_ADMISSION_RETRY.into())
         }
+        RunError::CatalogWithdrawn(refusal) => ServeError::CatalogWithdrawn(refusal),
         RunError::CredentialsUnavailable => ServeError::CredentialsUnavailable,
         RunError::CredentialAmbiguous {
             credential,
@@ -303,6 +320,10 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
                 .filter(|window| !window.is_empty())
                 .map(Into::into)
         }
+        _ => None,
+    };
+    let cause = match &served {
+        ServeError::CatalogWithdrawn(refusal) => refusal.cause.clone(),
         _ => None,
     };
     let (code, message, retry_after_secs, resets_at_ms, detail) = match refusal {
@@ -345,7 +366,7 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
             retry_after_secs,
             resets_at_ms,
             status: None,
-            cause: None,
+            cause,
             provider_subcode: None,
             refusal: None,
             resets_at_source: None,
@@ -517,6 +538,49 @@ mod tests {
                 queued_admission_error(RunError::ReasoningModeRefused(refusal.clone()));
             assert_eq!(queued.provider_code.as_deref(), Some(code));
             assert_eq!(queued.class, class);
+        }
+    }
+
+    /// The contract's own samples, for a send refused at once and for one refused when its run was
+    /// due. The code alone tells the caller that it may retry: no body adds a class, a wait or
+    /// anything else about the list.
+    #[test]
+    fn a_model_list_refusal_is_answered_as_the_contract_records_it() {
+        use broca_core::run::CatalogWithdrawn;
+
+        let file = cortexkit_role_llm_runner::vectors::file("catalog-withdrawn.json").unwrap();
+        let vectors: Value = serde_json::from_str(file).unwrap();
+        let cause = |value: &Value| value.get("cause")?.as_str().map(str::to_owned);
+
+        for case in vectors["refused_sends"].as_array().unwrap() {
+            let cause = cause(&case["detail"]);
+            let error = ServeError::CatalogWithdrawn(CatalogWithdrawn {
+                cause: cause.clone(),
+            });
+            let body = serde_json::to_value(admission_refusal(&error).unwrap()).unwrap();
+            let message = body["message"].as_str().unwrap();
+            assert_eq!(
+                body,
+                json!({"code": case["code"], "message": message, "detail": case["detail"]})
+            );
+            assert_eq!(message.contains("withdrawn"), cause.is_none(), "{message}");
+            assert_eq!(
+                case["retryable"],
+                errors::is_retryable(body["code"].as_str().unwrap())
+            );
+        }
+
+        let never_ran = |case: &&Value| case.get("send_status").is_some();
+        let runs = vectors["runs"].as_array().unwrap();
+        assert_eq!(runs.iter().filter(never_ran).count(), 2);
+        for case in runs.iter().filter(never_ran) {
+            let expected = &case["status"]["error"];
+            let refusal = CatalogWithdrawn {
+                cause: cause(expected),
+            };
+            let (error, detail) = queued_admission_error(RunError::CatalogWithdrawn(refusal));
+            assert_eq!(detail, None);
+            assert_eq!(&serde_json::to_value(error).unwrap(), expected);
         }
     }
 

@@ -1678,6 +1678,8 @@ pub enum ServeError {
     },
     /// Admission failed before durable start because a dependency is temporarily unavailable.
     Transient(String),
+    /// The model list may not be used; nothing was written. Transient.
+    CatalogWithdrawn(broca_core::run::CatalogWithdrawn),
     CredentialsUnavailable,
     CredentialAmbiguous {
         credential: String,
@@ -1867,6 +1869,7 @@ impl std::fmt::Display for ServeError {
                 "send_id was already used with different {differing}; retries must be byte-identical"
             ),
             ServeError::Transient(s) => write!(f, "transient admission failure: {s}"),
+            ServeError::CatalogWithdrawn(refusal) => write!(f, "{refusal}"),
             // Each place keeps the message it has always answered this refusal with.
             ServeError::ModuleStopping(StoppingAt::Admission) => {
                 f.write_str("transient admission failure: module is stopping")
@@ -3542,6 +3545,7 @@ impl ServeHandler for crate::LineageRegistry {
                 Err(ServeError::NotServedOnNewStorage { feature })
             }
             SendOutcome::Transient(e) => Err(ServeError::Transient(e)),
+            SendOutcome::CatalogWithdrawn(refusal) => Err(ServeError::CatalogWithdrawn(refusal)),
             SendOutcome::CredentialsUnavailable => Err(ServeError::CredentialsUnavailable),
             SendOutcome::CredentialAmbiguous {
                 credential,

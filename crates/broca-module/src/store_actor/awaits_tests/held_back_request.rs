@@ -197,7 +197,7 @@ impl StepEventPublisher for Published {
 }
 
 /// The run's units on the control lane through its end.
-async fn units(events: &mut mpsc::Receiver<Delivery>, run: &str) -> Vec<ControlUnit> {
+pub(super) async fn units(events: &mut mpsc::Receiver<Delivery>, run: &str) -> Vec<ControlUnit> {
     let mut units = Vec::new();
     broca_test_support::wait_for(
         "the run's end",

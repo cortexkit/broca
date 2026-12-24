@@ -693,9 +693,16 @@ async fn models_read_at_admission(case: Arc<Case>) -> Seen {
     vault.assert_healthy();
     let blocked = match end.result {
         Ok(_) => None,
-        Err(StoreRunError::Admission(RunError::RequestWithheld(error))) => {
+        Err(StoreRunError::Admission(error)) => {
             assert!(starts(&session).await.is_empty(), "nothing was frozen");
-            Some(Blocked::of(&error))
+            Some(match error {
+                RunError::CatalogWithdrawn(refusal) => {
+                    Blocked::Error("catalog_withdrawn".into(), refusal.cause)
+                }
+                // A replaced list alone doesn't refuse a send as withdrawn.
+                RunError::Transient(message) => Blocked::Message(message),
+                error => panic!("{error:?}"),
+            })
         }
         Err(error) => panic!("{error:?}"),
     };

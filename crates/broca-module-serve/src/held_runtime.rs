@@ -716,6 +716,7 @@ fn notice_retryable(error: &broca_module::ServeError) -> bool {
     matches!(
         error,
         ServeError::Transient(_)
+            | ServeError::CatalogWithdrawn(_)
             | ServeError::Open(_, Some(broca_protocol::ErrorClass::Transient))
             | ServeError::ModuleStopping(_)
             | ServeError::SessionHeld(_)

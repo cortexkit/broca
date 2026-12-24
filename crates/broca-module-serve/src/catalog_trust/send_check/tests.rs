@@ -75,6 +75,50 @@ async fn a_request_is_judged_by_the_list_its_run_froze() {
     assert_eq!(asked(&trust, None).await, blocked(None));
 }
 
+/// A run stopped by the check ends with the errors that the runner contract's samples in
+/// `catalog-withdrawn.json` record. One that finds no catalog ends with the error a queued send
+/// gets for that.
+#[tokio::test]
+async fn a_blocked_requests_error_is_the_contracts() {
+    let samples: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/catalog-trust/catalog-withdrawn.json"
+    ))
+    .unwrap();
+    let ran = |case: &&serde_json::Value| case.get("send_status").is_none();
+    let samples: Vec<_> = samples["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(ran)
+        .map(|case| case["status"]["error"].clone())
+        .collect();
+    let trust = trust("request-errors", record(CatalogTrustState::Withdrawn, A, 1));
+    let error = async |list| {
+        trust.expire_permission();
+        let check = trust.reader.request_check(FrozenListId::known(list));
+        serde_json::to_value(check.check().await.unwrap_err()).unwrap()
+    };
+    let withdrawn = error(Some(A)).await;
+    trust.answer(Some(record(CatalogTrustState::Verified, B, 2)));
+    let replaced = error(Some(A)).await;
+    trust.answer(None);
+    let unreadable = error(Some(A)).await;
+    assert_eq!([withdrawn, replaced, unreadable], *samples);
+
+    trust.answer(Some(record(CatalogTrustState::FirstReleasePending, B, 3)));
+    let no_catalog = serde_json::to_value(no_catalog_error()).unwrap();
+    assert_eq!(error(None).await, no_catalog);
+    assert_eq!(
+        no_catalog,
+        serde_json::json!({
+            "class": "transient",
+            "message": "transient admission failure: broca could not start a run for your \
+                        message right now. Try again.",
+            "provider_code": "transient",
+        })
+    );
+}
+
 /// Catalog refusing a page as withdrawn ends a permission that had not expired yet.
 #[tokio::test]
 async fn a_newer_withdrawal_ends_a_permission_at_once() {

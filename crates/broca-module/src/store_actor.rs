@@ -63,7 +63,7 @@ use broca_session_store::backend::SessionBackend;
 use broca_session_store::idindex::IdKind;
 use broca_session_store::keys::{Cipher, DeploymentKey};
 use broca_session_store::record::{
-    Billed, CancelPoint, CancelRequest, PartRef, QueuedSend, Record, Retraction,
+    Billed, CancelPoint, CancelRequest, PartRef, QueueEnd, QueuedSend, Record, Retraction,
 };
 use broca_session_store::session::{Session, SessionError};
 use tokio::sync::{mpsc, oneshot};
@@ -3952,6 +3952,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             class = ?failure.error.class,
             "queued send ended refused at its run's start"
         );
+        // One record says both that the send was never delivered and which error its run ended
+        // with, so a restart finds both or neither.
+        let mut ended = None;
+        if failure.error.provider_code.as_deref()
+            == Some(cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN)
+        {
+            let reason = broca_records::record::SendEndReason::CatalogWithdrawn;
+            ended = Some(QueueEnd {
+                reason: serde_json::to_value(reason).map_err(|error| error.to_string())?,
+                at_ms: (self.now_ms)(),
+            });
+        }
         let mut failure = serde_json::to_value(failure).map_err(|error| error.to_string())?;
         if let Some(detail) = detail {
             failure["error"]["detail"] = detail;
@@ -3959,7 +3971,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let record = Record::Retraction(Retraction {
             submission_id: submission.0.clone(),
             failure: Some(failure),
-            ended: None,
+            ended,
         });
         Writer::append(&mut self.durable(), std::slice::from_ref(&record), true)
             .await

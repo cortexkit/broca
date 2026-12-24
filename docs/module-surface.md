@@ -3432,7 +3432,7 @@ Calls without a known model message position, including programmatic calls,
 omit `step`.
 
 An error `session.head` can carry `last_run_error: {class, retry_after_secs?,
-resets_at_ms?, provider_code?, limit_window?}`. Its values come from the error `run.status` reports
+resets_at_ms?, provider_code?, limit_window?, cause?}`. Its values come from the error `run.status` reports
 for the same named run, with the same caller-facing class mapping. Fractional retry
 delays are preserved; a missing delay remains absent. `provider_code` copies that
 run error's `provider_code` string verbatim, including `billing_exhausted` and
@@ -3440,6 +3440,7 @@ run error's `provider_code` string verbatim, including `billing_exhausted` and
 Only `account_limit_exhausted` errors can carry `limit_window`. It names the
 usage limit when known (`five_hour`, `seven_day`, `monthly`, or `credit`), and
 the head copies it from that run error. It is for display, not retry decisions.
+`cause` copies that run error's `cause` and is absent when the error has none.
 Paused, interrupted, successful and never-written sessions carry no error summary.
 
 Compaction Setup continues to omit `ride_wait_max_ms`, `view_apply` and child-run

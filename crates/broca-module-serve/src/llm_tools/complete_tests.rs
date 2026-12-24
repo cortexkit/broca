@@ -1346,6 +1346,7 @@ fn passing_refusals() -> Vec<ServeError> {
         ServeError::RoutingUnavailable(broca_core::RoutingUnavailable::unreachable()),
         ServeError::HistoryRewriting,
         ServeError::Transient("try again".into()),
+        ServeError::CatalogWithdrawn(broca_core::run::CatalogWithdrawn { cause: None }),
         ServeError::Open("disk".into(), None),
     ]
 }

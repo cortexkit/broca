@@ -395,6 +395,8 @@ pub enum SendOutcome {
     ModuleStopping(crate::serve::StoppingAt),
     /// Admission failed before any durable write because a dependency is temporarily unavailable.
     Transient(String),
+    /// The model list may not be used; nothing was written, and the caller may send again.
+    CatalogWithdrawn(broca_core::run::CatalogWithdrawn),
     /// The routing module refused to choose a provider account; nothing was written.
     AccountSelectionRefused(broca_core::AccountSelectionRefusal),
     /// The routing module gave no usable account decision; nothing was written. Transient.

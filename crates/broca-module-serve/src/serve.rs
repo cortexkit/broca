@@ -3544,6 +3544,9 @@ fn refused_send_code(error: &ServeError) -> String {
         }
         ServeError::SendIdReuse { .. } => "send_id_reuse".into(),
         ServeError::Transient(_) | ServeError::TagsAwaitSetup => "transient".into(),
+        ServeError::CatalogWithdrawn(_) => {
+            cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN.into()
+        }
         // Answered on the wire as the contract's `transient` code (see `admission_refusal`).
         ServeError::ModuleStopping(_) => "transient".into(),
         ServeError::Import(_) => "import_rejected".into(),
@@ -3599,6 +3602,7 @@ fn refused_send_class(error: &ServeError) -> &'static str {
         ServeError::RoutingUnavailable(_)
         | ServeError::CredentialsUnavailable
         | ServeError::Transient(_)
+        | ServeError::CatalogWithdrawn(_)
         | ServeError::ModuleStopping(_)
         | ServeError::TagsAwaitSetup
         | ServeError::HarnessFrozen
@@ -3836,6 +3840,7 @@ async fn send_serve_error(
         | ServeError::MediaTooLarge(_)
         | ServeError::SendIdReuse { .. }
         | ServeError::Transient(_)
+        | ServeError::CatalogWithdrawn(_)
         | ServeError::ModuleStopping(_)
         | ServeError::InvalidParams { .. }
         | ServeError::AccountSelectionRefused(_)

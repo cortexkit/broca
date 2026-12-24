@@ -14,10 +14,12 @@ use broca_catalog::live::{
     ResolveOptions, TierAdmission, WireFamilyId,
 };
 use broca_core::provider::ModelsReadFailure;
-use broca_core::run::{ReasoningModeRefusal, ReasoningModeRefusalKind, RunError};
+use broca_core::run::{CatalogWithdrawn, ReasoningModeRefusal, ReasoningModeRefusalKind, RunError};
 use broca_module_serve::catalog_trust::FrozenListId;
+use broca_protocol::ProviderError;
 use broca_provider::persistent_reasoning as persistent;
 use broca_provider::ProviderHttpClient;
+use cortexkit_role_llm_runner::errors::{causes, CATALOG_WITHDRAWN};
 
 use super::AuthResolution;
 
@@ -172,6 +174,19 @@ fn check_tools(
         })
 }
 
+/// The refusal of an admission whose read of ChatGPT's models was held back with `error`, because
+/// the model list it is resolving may not be used.
+fn withheld(error: ProviderError) -> RunError {
+    let replaced = error.cause.as_deref() == Some(causes::MODEL_LIST_REPLACED);
+    // A list replaced while a send was being admitted is no reason to call it withdrawn: the
+    // same send works again under the new list. The contract keeps that cause for work that
+    // can't change lists, such as a run that already started.
+    if error.provider_code.as_deref() == Some(CATALOG_WITHDRAWN) && !replaced {
+        return RunError::CatalogWithdrawn(CatalogWithdrawn { cause: error.cause });
+    }
+    RunError::Transient(error.message)
+}
+
 /// What a ChatGPT episode freezes for its persistent mode: the texts its sign-in's models
 /// endpoint serves for the model, with the budget starting now. `credential` is the sign-in's
 /// resolved credential id, `None` when the episode holds no usable sign-in yet, which can't read
@@ -208,7 +223,7 @@ async fn chatgpt_mode(
         Some(Err(ModelsReadFailure {
             withheld: Some(error),
             ..
-        })) => return Err(RunError::RequestWithheld(error)),
+        })) => return Err(withheld(*error)),
         Some(Err(failure)) => {
             tracing::warn!(
                 model = model_id,

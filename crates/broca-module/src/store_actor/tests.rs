@@ -355,7 +355,7 @@ impl broca_core::provider::Provider for Gated {
 /// Runs each store job through the new loop's admission and run, over a scripted provider.
 pub(super) struct LoopExecutor {
     pub(super) provider: Gated,
-    admission_error: Option<RunError>,
+    pub(super) admission_error: Option<RunError>,
     pub(super) next_render_config: std::sync::Mutex<Option<serde_json::Value>>,
     pub(super) next_readiness_error: std::sync::Mutex<Option<broca_protocol::ProviderError>>,
     /// Override admission's stored run-start time, including an unknown historical time.
@@ -1928,7 +1928,7 @@ async fn a_refused_queued_send_ends_and_the_next_one_runs() {
         .expect("the refused send's retraction carries its refusal");
     assert_eq!(failure["run_id"], "r2");
     assert!(session.operations().queue.is_empty());
-    // A refused send ends as before: this build only reads an undelivered send's end.
+    // Only a send refused because its model list may not be used ends undelivered.
     for (_, record) in &records {
         if let Record::Retraction(retraction) = record {
             assert!(retraction.ended.is_none());
@@ -2765,7 +2765,7 @@ async fn a_planned_session_runs_on_the_manifests_tools_and_system_text() {
 
 /// Sends `request` exactly as given as `run_id`, ordered to start its run on an idle session,
 /// carrying the plan `manifest` when given. Returns the channel its answer comes on.
-fn send_idle_start(
+pub(super) fn send_idle_start(
     commands: &mpsc::UnboundedSender<LineageCmd>,
     run_id: &str,
     request: SubmissionRequest,
