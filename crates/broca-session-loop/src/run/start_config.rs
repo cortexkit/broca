@@ -289,7 +289,7 @@ pub(super) fn differs_only_in_persona(current: &Value, frozen: &Value) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Mutex;
 
     use broca_session_store::record::PartRef;
@@ -465,6 +465,13 @@ mod tests {
             start.setup.truncate(plan);
         }
         start
+    }
+
+    /// The admission of a run without a plan.
+    pub(in crate::run) fn admission() -> crate::run::Admission {
+        let mut parts = Noting::default();
+        let start = without_manifest(&planned_start(&mut parts));
+        crate::run::admission_of_start(&start, &parts).unwrap()
     }
 
     /// An admission read back from a start names the model list the run was frozen under, as the
