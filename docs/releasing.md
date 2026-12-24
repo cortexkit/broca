@@ -107,7 +107,8 @@ at `Model Runner.app/Contents/MacOS/ck-broca` and the notices are at
 `Model Runner.app/Contents/Resources/THIRD-PARTY-NOTICES.md`. The app also contains
 its `Info.plist`, icon, signature and notarization ticket. The bundle lets macOS
 ask for local network access as **Model Runner** rather than **ck-broca** and
-explain why: “CortexKit reaches the model servers that you set up on this network.”
+explain why: “CortexKit reaches the model servers that you set up on this network,
+or the internet through its proxy.”
 Keep the whole app when installing it; copying just `ck-broca` breaks the signature.
 
 The build generates the notices with the pinned `third-party-notices` action from
