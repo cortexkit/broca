@@ -123,8 +123,8 @@ pub trait BeforeAttempt: Send + Sync {
 }
 
 /// Why ChatGPT's models endpoint couldn't be read ([`Provider::read_chatgpt_models`]): it was
-/// unreachable or answered with an error. A caller may retry later.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// unreachable, answered with an error, or may not be asked now. A caller may retry later.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModelsReadFailure {
     /// What went wrong, naming the endpoint and never the credential.
     pub message: String,
@@ -133,6 +133,8 @@ pub struct ModelsReadFailure {
     /// The sign-in is missing or the endpoint rejected it (401 or 403): no earlier answer
     /// stands in, and the run waits for a usable sign-in.
     pub auth_rejected: bool,
+    /// The error of the caller's check when that check held the read back, so nothing was sent.
+    pub withheld: Option<Box<broca_protocol::ProviderError>>,
 }
 
 #[async_trait]

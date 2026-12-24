@@ -285,6 +285,8 @@ async fn main() -> Result<(), String> {
             | ProviderReply::Unbillable(message) => {
                 format!("{name}: credential unavailable ({message}); nothing sent")
             }
+            // This check gives its client no model list to ask about.
+            ProviderReply::Withheld(message) => format!("{name}: held back ({message})"),
         };
         say(secret.as_deref(), line);
     }

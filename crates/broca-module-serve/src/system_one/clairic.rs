@@ -21,6 +21,8 @@ pub(super) struct Answered {
 pub(super) struct Failed {
     pub error: ItemError,
     pub may_have_spent: bool,
+    /// The check before the send held the request back, which says nothing about the provider.
+    withheld: bool,
     retry: Option<Duration>,
 }
 
@@ -46,6 +48,7 @@ fn response(reply: HttpResponse<'_>) -> Result<Answered, Box<Failed>> {
             Err(Box::new(Failed {
                 error,
                 may_have_spent,
+                withheld: false,
                 retry,
             }))
         }
@@ -53,11 +56,12 @@ fn response(reply: HttpResponse<'_>) -> Result<Answered, Box<Failed>> {
 }
 
 fn transport_failure(reply: ProviderReply) -> Box<Failed> {
+    let withheld = matches!(reply, ProviderReply::Withheld(_));
     let (code, message, may_have_spent) = match reply {
         ProviderReply::Credential(message) => (errors::AUTH_FAILED, message, false),
-        ProviderReply::CredentialUnavailable(message) | ProviderReply::Unconnected(message) => {
-            (errors::PROVIDER_ERROR, message, false)
-        }
+        ProviderReply::CredentialUnavailable(message)
+        | ProviderReply::Unconnected(message)
+        | ProviderReply::Withheld(message) => (errors::PROVIDER_ERROR, message, false),
         ProviderReply::Transport(message) => (errors::PROVIDER_ERROR, message, true),
         // The extraction tool's credential gate refused the sign-in; the tool turns this into
         // its refusal before anything is stored.
@@ -71,6 +75,7 @@ fn transport_failure(reply: ProviderReply) -> Box<Failed> {
     Box::new(Failed {
         error: ItemError::for_code(code, message),
         may_have_spent,
+        withheld,
         retry: None,
     })
 }
@@ -91,15 +96,17 @@ pub(super) async fn call(
                 .unwrap_or_else(|failure| Err(transport_failure(*failure)))
         };
         if let Err(failed) = &result {
-            service
-                .metrics
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .last_provider_error
-                .insert(
-                    super::workers_ai::PROVIDER_ID.into(),
-                    failed.error.code.clone(),
-                );
+            if !failed.withheld {
+                service
+                    .metrics
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .last_provider_error
+                    .insert(
+                        super::workers_ai::PROVIDER_ID.into(),
+                        failed.error.code.clone(),
+                    );
+            }
             if let Some(wait) = failed.retry.filter(|wait| {
                 attempt < service.config.max_attempts && *wait <= service.config.max_retry_wait
             }) {

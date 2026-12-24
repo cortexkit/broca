@@ -975,6 +975,11 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             }
             None => service,
         };
+        let service = if broca_module_serve::catalog_trust::ENFORCED {
+            service.with_catalog_trust(catalog_trust.clone())
+        } else {
+            service
+        };
         let service = Arc::new(service);
         startup.finished("classifier_providers");
         // The previous process may still be closing its files, so the release waits a little

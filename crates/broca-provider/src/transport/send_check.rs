@@ -1,6 +1,6 @@
 //! The check a run puts on its own clone of the HTTP client. It is asked right before every
-//! model request and cache warm that goes out, over HTTP or a Responses websocket, whichever
-//! retry, client or fallback sends it, so no caller has to remember to ask.
+//! model request, cache warm and read of ChatGPT's models that goes out, over HTTP or a Responses
+//! websocket, whichever retry, client or fallback sends it, so no caller has to remember to ask.
 //!
 //! `StepRuntime::before_attempt` is asked once per attempt of one step. This check is also asked
 //! before the uncompressed resend inside an attempt, and once more after a journal reservation,
@@ -37,20 +37,28 @@ impl SendCheck {
 
 impl ProviderHttpClient {
     /// This client, asking `check` right before each model request and cache warm it sends over
-    /// HTTP or a Responses websocket, and before it opens such a websocket. A refusal ends the
-    /// call with exactly the check's error: nothing is sent and nothing is retried. A request
-    /// that is already on its way is never asked about again. Requests sent through
-    /// [`Self::for_host`] are not asked about.
+    /// HTTP or a Responses websocket, before it opens such a websocket, and before it reads
+    /// ChatGPT's models. A refusal ends the call with exactly the check's error: nothing is sent
+    /// and nothing is retried. A request that is already on its way is never asked about again.
+    ///
+    /// Code that takes the plain client from [`Self::for_host`] or
+    /// [`Self::without_response_decoding`] sends past the check, so it must ask
+    /// [`Self::ask_send_check`] itself, right before each request.
     pub fn with_send_check(mut self, check: Arc<dyn BeforeAttempt>) -> Self {
         self.send_check = SendCheck(Some(check));
         self
     }
 
+    /// Whether a request may be sent right now. `Err` holds the check's error, and then nothing
+    /// may be sent. A client without a check always says yes.
+    pub async fn ask_send_check(&self) -> Result<(), ProviderError> {
+        self.send_check.ask().await
+    }
+
     pub(super) async fn ask_warm_check(&self) -> Result<(), broca_core::WarmFailure> {
-        self.send_check
-            .ask()
+        self.ask_send_check()
             .await
-            .map_err(|error| broca_core::WarmFailure::Provider(Box::new(error)))
+            .map_err(|error| broca_core::WarmFailure::Withheld(Box::new(error)))
     }
 }
 

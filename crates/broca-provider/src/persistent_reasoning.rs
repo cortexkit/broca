@@ -819,13 +819,14 @@ pub fn chatgpt_models_cache() -> &'static ChatgptModelsCache {
 /// Reads the models endpoint at `url` with the run's own sign-in headers (`Authorization` and
 /// `ChatGPT-Account-Id`, as the codex backend's requests carry them), reusing an answer
 /// `cache` holds for `credential` and `url`. When the endpoint can't be read (unreachable, or an
-/// error status such as a 429 or a 5xx), the last answer the cache holds stands in; with none,
-/// the failure names the endpoint and, on a 429, how long it asked callers to wait. A sign-in
-/// the endpoint rejects (401 or 403) never falls back, and the answer kept for it is dropped,
-/// so a later failure can't serve what was read before the rejection.
+/// error status such as a 429 or a 5xx, or `client`'s send check holds the read back), the last
+/// answer the cache holds stands in; with none, the failure names the endpoint and, on a 429, how
+/// long it asked callers to wait. A sign-in the endpoint rejects (401 or 403) never falls back,
+/// and the answer kept for it is dropped, so a later failure can't serve what was read before the
+/// rejection.
 #[cfg(feature = "live")]
 pub async fn read_chatgpt_models(
-    client: &reqwest::Client,
+    client: &crate::transport::ProviderHttpClient,
     url: &str,
     headers: &[(String, String)],
     credential: &str,
@@ -867,7 +868,7 @@ pub(crate) async fn read_for_run(
     frozen: &FrozenRenderConfig,
     auth: &crate::wire::AuthHandle,
     hosts: &crate::credential_hosts::CredentialHosts,
-    client: &reqwest::Client,
+    client: &crate::transport::ProviderHttpClient,
     credential: &str,
 ) -> Option<Result<Value, broca_core::provider::ModelsReadFailure>> {
     use crate::wire::AuthHandle;
@@ -892,6 +893,7 @@ pub(crate) async fn read_for_run(
             message: "the run holds no ChatGPT sign-in to read the models endpoint with".into(),
             retry_after_secs: None,
             auth_rejected: true,
+            withheld: None,
         }));
     }
     // The credential goes only to a host its record lists, as on every request a run sends.
@@ -900,6 +902,7 @@ pub(crate) async fn read_for_run(
             message: error.message,
             retry_after_secs: None,
             auth_rejected: false,
+            withheld: None,
         }));
     }
     Some(read_chatgpt_models(client, &url, &headers, credential, chatgpt_models_cache()).await)
@@ -907,7 +910,7 @@ pub(crate) async fn read_for_run(
 
 #[cfg(feature = "live")]
 async fn fetch_chatgpt_models(
-    client: &reqwest::Client,
+    client: &crate::transport::ProviderHttpClient,
     url: &str,
     headers: &[(String, String)],
 ) -> Result<Value, broca_core::provider::ModelsReadFailure> {
@@ -916,11 +919,19 @@ async fn fetch_chatgpt_models(
         message,
         retry_after_secs: None,
         auth_rejected: false,
+        withheld: None,
     };
-    let mut request = client.get(url);
+    let mut request = client.for_host(false).get(url);
     for (name, value) in headers {
         request = request.header(name, value);
     }
+    client
+        .ask_send_check()
+        .await
+        .map_err(|error| ModelsReadFailure {
+            withheld: Some(Box::new(error.clone())),
+            ..failed(error.message)
+        })?;
     let response = request.send().await.map_err(|error| {
         failed(format!(
             "the ChatGPT models endpoint is unreachable: {error}"
@@ -939,6 +950,7 @@ async fn fetch_chatgpt_models(
                 status,
                 reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
             ),
+            withheld: None,
         });
     }
     // A decode error can quote the answer, so only the fact is kept.

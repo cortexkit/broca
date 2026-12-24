@@ -675,7 +675,7 @@ async fn answering(answers: Vec<(&'static str, &'static str, &'static str)>) -> 
 #[cfg(feature = "live")]
 #[tokio::test]
 async fn an_unreadable_endpoint_falls_back_to_the_last_answer_kept() {
-    let client = crate::build_provider_http_client().for_host(false).clone();
+    let client = crate::build_provider_http_client();
     let cache = ChatgptModelsCache::default();
     let url = answering(vec![
         ("503 Service Unavailable", "", "{}"),
@@ -712,11 +712,59 @@ async fn an_unreadable_endpoint_falls_back_to_the_last_answer_kept() {
     assert!(failure.message.contains("503"), "{}", failure.message);
 }
 
+#[cfg(feature = "live")]
+struct HeldBack(broca_protocol::ProviderError);
+
+#[cfg(feature = "live")]
+#[async_trait::async_trait]
+impl broca_core::provider::BeforeAttempt for HeldBack {
+    async fn check(&self) -> Result<(), broca_protocol::ProviderError> {
+        Err(self.0.clone())
+    }
+}
+
+/// A read that the client's check holds back sends nothing. As with an endpoint that can't be
+/// read, the last answer kept stands in and stays kept. With none, the failure carries the
+/// check's error. A fresh answer needs no request, so the check isn't asked.
+#[cfg(feature = "live")]
+#[tokio::test]
+async fn a_read_held_back_by_the_check_falls_back_like_an_unreadable_endpoint() {
+    let held: broca_protocol::ProviderError = serde_json::from_value(json!({
+        "class": "transient", "message": "Held back.", "provider_code": "catalog_withdrawn",
+    }))
+    .unwrap();
+    let check = std::sync::Arc::new(HeldBack(held.clone()));
+    let client = crate::build_provider_http_client().with_send_check(check);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/models", listener.local_addr().unwrap());
+    let cache = ChatgptModelsCache::default();
+    let key = |credential: &str| chatgpt_models_cache_key(credential, &url);
+    let now = std::time::Instant::now();
+    let stale = now.checked_sub(CHATGPT_MODELS_CACHE_TTL * 2).unwrap();
+    let kept = json!({"models": [{"slug": "kept"}]});
+    cache.put(&key("stale"), stale, kept.clone());
+    cache.put(&key("fresh"), now, kept.clone());
+    for credential in ["stale", "stale", "fresh"] {
+        let answer = read_chatgpt_models(&client, &url, &[], credential, &cache).await;
+        assert_eq!(answer, Ok(kept.clone()), "{credential}");
+    }
+    let failure = read_chatgpt_models(&client, &url, &[], "none", &cache).await;
+    let expected = broca_core::provider::ModelsReadFailure {
+        message: "Held back.".into(),
+        retry_after_secs: None,
+        auth_rejected: false,
+        withheld: Some(Box::new(held)),
+    };
+    assert_eq!(failure, Err(expected));
+    let connected = tokio::time::timeout(std::time::Duration::ZERO, listener.accept()).await;
+    assert!(connected.is_err(), "no connection was made");
+}
+
 /// A run holding no credential never asks the endpoint.
 #[cfg(feature = "live")]
 #[tokio::test]
 async fn a_run_without_a_credential_reads_nothing() {
-    let client = crate::build_provider_http_client().for_host(false).clone();
+    let client = crate::build_provider_http_client();
     let frozen = crate::families::openai_responses_chatgpt_frozen_config("gpt-6.3-astra");
     let signed_in =
         crate::wire::AuthHandle::Headers(vec![("authorization".into(), "Bearer t".into())]);

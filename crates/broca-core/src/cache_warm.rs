@@ -280,9 +280,12 @@ pub enum WarmFailure {
         frozen: Option<String>,
         served: Option<String>,
     },
-    /// The provider refused the warm, or it couldn't be sent: the connection, its attempt
-    /// reservation or the caller's check before the send failed.
+    /// The provider refused the warm, or it couldn't be sent: the connection or its attempt
+    /// reservation failed.
     Provider(Box<ProviderError>),
+    /// The caller's check before the send held the warm back with this error. Only an earlier send
+    /// of the same warm, whose gzip body the provider refused, may have gone out.
+    Withheld(Box<ProviderError>),
 }
 
 /// The most recent model request a session's log records, rebuilt as the run loop assembled it.

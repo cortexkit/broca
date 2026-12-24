@@ -117,6 +117,8 @@ broca-store = { path = "../broca-store" }
 broca-subc = { path = "../broca-subc", features = ["test-clock", "test-refusals"] }
 cortexkit-llm-tools = { workspace = true, features = ["test-vectors"] }
 broca-catalog = { path = "../broca-catalog", features = ["test-support"] }
+# A client that sends api.anthropic.com to a stand-in, for the test of compressed requests.
+broca-provider = { path = "../broca-provider", features = ["live", "test-harness"] }
 cortexkit-bus-testkit = "=0.11.0"
 jsonschema.workspace = true
 nkeys = "0.4.5"
