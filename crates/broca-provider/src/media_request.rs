@@ -997,7 +997,7 @@ pub fn render_prepared_with_provenance(
 }
 
 /// The images whose long side breaks a rule that holds only above a number of items, when leaving
-/// out just those meets it; empty otherwise.
+/// out just those meets every such rule; empty otherwise (compaction contract RD7).
 ///
 /// Leaving out the oldest until the number is met would leave out one more at each step that adds
 /// an image, and each time the provider would lose its cached prompt from that image on. The large
@@ -1005,28 +1005,21 @@ pub fn render_prepared_with_provenance(
 /// chat full of screenshots, the oldest go after all: the model would see too few images.
 fn few_over_the_long_edge(limits: &MediaLimits, bundle: &PreparedBundle) -> Vec<usize> {
     let usage = Usage::of(bundle.media.iter().map(|item| &item.reference), None);
-    let Some(rule) = limits
-        .long_edge_above
-        .iter()
-        .flatten()
-        .filter(|rule| usage.images + usage.documents > rule.above)
-        .min_by_key(|rule| rule.px)
-    else {
-        return Vec::new();
-    };
-    let large: Vec<usize> = (bundle.media.iter().enumerate())
-        .filter(|(_, item)| {
-            let one = Usage::of([&item.reference], None);
-            one.long_edge > rule.px
-        })
-        .map(|(index, _)| index)
-        .collect();
-    let all_may_go = large.iter().all(|&index| !bundle.media[index].protected);
-    if all_may_go && large.len() as u64 <= rule.above / 4 {
-        large
-    } else {
-        Vec::new()
+    let items = usage.images + usage.documents;
+    let mut chosen = BTreeSet::new();
+    let broken = limits.long_edge_above.iter().flatten();
+    for rule in broken.filter(|rule| items > rule.above) {
+        let large = (bundle.media.iter().enumerate())
+            .filter(|(_, item)| Usage::of([&item.reference], None).long_edge > rule.px)
+            .map(|(index, _)| index);
+        let large: Vec<usize> = large.collect();
+        let protected = large.iter().any(|&index| bundle.media[index].protected);
+        if protected || large.len() as u64 > rule.above / 4 {
+            return Vec::new();
+        }
+        chosen.extend(large);
     }
+    chosen.into_iter().collect()
 }
 
 fn fit_to_statement(
@@ -1038,13 +1031,6 @@ fn fit_to_statement(
     bundle.check_responses_audio_limit(profile)?;
     let stated = profile.stated_limits();
     let mut marked = 0u32;
-    if !matches!(fit, Fit::Check) {
-        // From the last, because marking one takes it out of `media`.
-        for index in few_over_the_long_edge(&stated, bundle).into_iter().rev() {
-            bundle.mark(index, MediaMarkerReason::RequestCap);
-            marked += 1;
-        }
-    }
     loop {
         let body = render(bundle);
         let usage = Usage::of(
@@ -1105,6 +1091,17 @@ fn fit_to_statement(
                 tracing::info!(target: "provider.media.fit", marked, "used the last-resort media fit after compaction");
             }
             return Ok(());
+        }
+        let only_long_edge = matches!(&over[..], [one] if one.limit == MediaLimit::LongEdgeAbove);
+        if marked == 0 && only_long_edge && !local_cap && !retry_bound && !body_blocked {
+            // From the last, because marking one takes it out of `media`.
+            for index in few_over_the_long_edge(&limits, bundle).into_iter().rev() {
+                bundle.mark(index, MediaMarkerReason::RequestCap);
+                marked += 1;
+            }
+            if marked > 0 {
+                continue;
+            }
         }
         let Some(oldest) = bundle.media.iter().position(|item| !item.protected) else {
             // These are request-wide limits. The per-item checks ran before fitting, and an

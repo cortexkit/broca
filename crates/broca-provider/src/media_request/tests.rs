@@ -1228,13 +1228,20 @@ fn other_png(png: &[u8]) -> Vec<u8> {
 /// A request of `sides.len()` images, the last of them protected, fitted to a limit of 2,000 pixels
 /// above 20 images. Returns which images are still shown.
 fn shown_after_a_long_edge_fit(sides: &[u32]) -> Vec<usize> {
+    shown_after_a_fit(sides, &[(20, 2_000)], None)
+}
+
+/// The same for limits of `(above, pixels)` and a largest number of images.
+fn shown_after_a_fit(sides: &[u32], rules: &[(u32, u32)], max_count: Option<u32>) -> Vec<usize> {
     let fixture = Fixture::new();
     let mut profile = profile();
-    profile.dimension_limits = vec![DimensionLimit {
-        above_count: 20,
-        max_side_px: 2_000,
+    let rule = |&(above_count, max_side_px): &(u32, u32)| DimensionLimit {
+        above_count,
+        max_side_px,
         counts_documents: false,
-    }];
+    };
+    profile.dimension_limits = rules.iter().map(rule).collect();
+    profile.image.max_count = max_count;
     let images = sides.iter().map(|&side| MediaRef {
         width: Some(side),
         ..fixture.media.clone()
@@ -1331,6 +1338,24 @@ fn the_oldest_go_when_many_images_or_a_protected_one_are_over_the_long_edge() {
         shown_after_a_long_edge_fit(&sides),
         oldest_two_left_out,
         "the last image isn't answered yet, so the limit holds without the other one too"
+    );
+
+    let mut sides = vec![1_024; 22];
+    sides[5..9].fill(5_000);
+    assert_eq!(
+        shown_after_a_fit(&sides, &[(12, 4_000), (20, 2_000)], None),
+        (9..22).collect::<Vec<_>>(),
+        "four are few of 20 but more than a quarter of 12, so the oldest go until none is large"
+    );
+}
+
+#[test]
+fn the_oldest_go_when_the_long_edge_is_not_the_only_broken_limit() {
+    let mut sides = vec![1_024; 23];
+    sides[9] = 4_096;
+    assert_eq!(
+        shown_after_a_fit(&sides, &[(20, 2_000)], Some(22)),
+        (3..23).collect::<Vec<_>>()
     );
 }
 
