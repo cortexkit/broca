@@ -2027,7 +2027,7 @@ async fn compaction_session_entries_and_part_numbers_skip_dropped_replies() {
         "cd-two",
         "middle kept prompt",
         None,
-        json!({}),
+        json!({"context_limit": CONTEXT_LIMIT}),
     )
     .await;
     rig.wait_for_finished(2).await;
@@ -2042,7 +2042,7 @@ async fn compaction_session_entries_and_part_numbers_skip_dropped_replies() {
         "cd-three",
         "third interrupted prompt",
         None,
-        json!({}),
+        json!({"context_limit": CONTEXT_LIMIT}),
     )
     .await;
     let run_three = third["run_id"].as_str().unwrap().to_owned();
@@ -2054,7 +2054,7 @@ async fn compaction_session_entries_and_part_numbers_skip_dropped_replies() {
         "cd-interrupt",
         "interrupting prompt after drop two",
         Some("interrupt"),
-        json!({}),
+        json!({"context_limit": CONTEXT_LIMIT}),
     )
     .await;
     script_set_hold_stream(&rig, false);
