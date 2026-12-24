@@ -3430,7 +3430,8 @@ impl ServeHandler for crate::LineageRegistry {
                 }
             }
         }
-        match self
+        let uploads = crate::uploads::NamedUploads::of(self, &req);
+        let outcome = self
             .route_submission_with_order(
                 &req.session,
                 req.run_id,
@@ -3450,8 +3451,9 @@ impl ServeHandler for crate::LineageRegistry {
                 req.stop_sequences_named,
                 req.order,
             )
-            .await?
-        {
+            .await?;
+        uploads.note(&outcome).await;
+        match outcome {
             SendOutcome::RetentionInvalid(detail) => Err(ServeError::RetentionInvalid(detail)),
             SendOutcome::RetentionRefused(refusal) => Err(ServeError::RetentionRefused(refusal)),
             SendOutcome::SessionClassInvalid(message) => Err(ServeError::InvalidParams {

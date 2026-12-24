@@ -38,7 +38,7 @@ paths rather than begin an empty history (`crates/broca-module-serve/src/state_r
   late-results.db           SQLite: late-result intake registrations
   *.db.damaged-<time>       a damaged run-index.db, system-one.db or grants.db (below)
   check-databases           has the next start check those three, after one that met damage
-  media-uploads/            uploads waiting to be attached to a send
+  media-uploads/            uploads, kept for an hour; `sent/` names those an accepted send took
   agent-data/               state of Fonso moves to other computers (cuts and their fences)
   leases/                   per-session writer leases
   catalog/fusiform-lkg.json last-known-good model catalog

@@ -2693,6 +2693,10 @@ Upload appends are strictly contiguous; replaying a chunk refuses
 codes (`unknown_upload`, `upload_gone`, `upload_not_committed`) instead of reporting a failed
 session open. A send carrying a kind the model cannot accept is refused before admission.
 
+Uploads are limited to 128 and 512 MiB for one session and 4 GiB for all of them. An upload counts
+from its `session.upload_begin` until it expires, one hour after its commit, or until a send that
+names it is accepted. It stays readable for the whole hour, so another send can name it again.
+
 `session.head.input` reports a finished episode's next model's accepted input kinds and exact
 MIME types from the in-memory catalog
 and adapter MIME filter without changing the recorded config or fetching catalog data.
