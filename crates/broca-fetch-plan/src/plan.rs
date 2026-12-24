@@ -614,7 +614,8 @@ pub(crate) fn parse_plan_supporting_routes(
             }
             let unserved = subscription.reads_structured
                 || subscription.ops.contains(&Op::ReplaceStructured)
-                || subscription.ops.is_empty();
+                // A hook that only reads. `pre_tool` answers by phase and never has operations.
+                || (subscription.hook.takes_ops() && subscription.ops.is_empty());
             if HOOK_GROUPS.is_empty() && unserved {
                 return Err(Refusal::invalid(format!("{at}.subscriptions[{position}]")));
             }
