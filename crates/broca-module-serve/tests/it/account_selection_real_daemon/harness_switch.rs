@@ -22,9 +22,11 @@ mod callers;
 mod life;
 mod stand_ins;
 mod stops;
+mod two_programs;
 mod unoffered;
 
 use stand_ins::{Compactor, SourceRunner, COMPACTOR};
+pub(super) use two_programs::ChatModel;
 
 /// The module that exports are made for.
 const READER: &str = "other-runner";
@@ -40,6 +42,85 @@ fn sha256(bytes: &[u8]) -> String {
 fn code(answer: &Result<Value, Value>) -> &str {
     let refusal = answer.as_ref().expect_err("the request is refused");
     refusal["code"].as_str().unwrap()
+}
+
+/// Where a chat runs: the runner's module, the harness it is in there, and its name.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    module: &'a str,
+    harness: &'a str,
+    session: &'a str,
+}
+
+/// The rig's one scope, which belongs to the module `owner`.
+fn scope_of(owner: &str) -> ScopeSelector {
+    let owner = Principal::Reserved {
+        module_id: owner.into(),
+    };
+    ScopeSelector::new(owner, REFERENCE, Some(EPOCH))
+}
+
+/// What the runner at `place` answers on a new route of `conn`. A refusal that may pass is asked
+/// again, and so is a request that a restarting runner never got: every request here may be
+/// repeated.
+async fn ask(
+    rig: &Rig,
+    conn: &SubcConnection,
+    place: Place<'_>,
+    scope: Option<ScopeSelector>,
+    method: &str,
+    params: Value,
+) -> Result<Value, Value> {
+    Rig::decode_reply(ask_raw(rig, conn, place, scope, method, params).await)
+}
+
+/// The bytes of the answer that [`ask`] decodes.
+async fn ask_raw(
+    rig: &Rig,
+    conn: &SubcConnection,
+    place: Place<'_>,
+    scope: Option<ScopeSelector>,
+    method: &str,
+    params: Value,
+) -> Result<Vec<u8>, Vec<u8>> {
+    let identity =
+        broca_protocol::BindIdentity::new(rig.project_root.clone(), place.harness, place.session);
+    let what = format!("an answer to {method} on {}", place.session);
+    broca_test_support::wait_until(&what, || async {
+        let patience =
+            broca_subc::RouteOpenRetry::within(Duration::from_secs(10), Duration::from_millis(100));
+        let opened = match scope.clone() {
+            Some(scope) => {
+                conn.route_open_management_scoped_within(place.module, &identity, scope, patience)
+                    .await
+            }
+            None => {
+                conn.route_open_management_within(place.module, &identity, patience)
+                    .await
+            }
+        };
+        let route = opened.map_err(|error| format!("route.open: {error}"))?;
+        let request = json!({"method": method, "params": params});
+        let reply = conn
+            .route_request_terminal_with_deadline(
+                &route,
+                serde_json::to_vec(&request).unwrap(),
+                send_reply::deadline(method),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let _ = conn.route_close(&route).await;
+        match Rig::decode_reply(reply.clone()) {
+            Err(refusal)
+                if refusal["code"] == errors::TRANSIENT
+                    || refusal["code"] == errors::HARNESS_MOVE_SOURCE_UNAVAILABLE =>
+            {
+                Err(refusal.to_string())
+            }
+            _ => Ok(reply),
+        }
+    })
+    .await
 }
 
 /// A rig that offers to move chats, or doesn't, with the modules that take part.
@@ -134,8 +215,7 @@ impl Switch {
     }
 
     /// What broca answers on a new route of `conn` to `session`, under the owner's scope when
-    /// `scoped`. A refusal that may pass is asked again, and so is a request that a restarting
-    /// broca never got: every request here may be repeated.
+    /// `scoped`.
     async fn ask_on(
         &self,
         conn: &SubcConnection,
@@ -157,50 +237,13 @@ impl Switch {
         params: Value,
     ) -> Result<Vec<u8>, Vec<u8>> {
         // Agent Coordination files a Model Runner chat under this harness, and no other is exported.
-        let mut identity = self.rig.session(session);
-        identity.harness = "broca".into();
-        let owner = Principal::Reserved {
-            module_id: OWNER.into(),
+        let place = Place {
+            module: "broca",
+            harness: "broca",
+            session,
         };
-        let what = format!("an answer to {method} on {session}");
-        broca_test_support::wait_until(&what, || async {
-            let patience = broca_subc::RouteOpenRetry::within(
-                Duration::from_secs(10),
-                Duration::from_millis(100),
-            );
-            let opened = match scoped {
-                true => {
-                    let scope = ScopeSelector::new(owner.clone(), REFERENCE, Some(EPOCH));
-                    conn.route_open_management_scoped_within("broca", &identity, scope, patience)
-                        .await
-                }
-                false => {
-                    conn.route_open_management_within("broca", &identity, patience)
-                        .await
-                }
-            };
-            let route = opened.map_err(|error| format!("route.open: {error}"))?;
-            let request = json!({"method": method, "params": params});
-            let reply = conn
-                .route_request_terminal_with_deadline(
-                    &route,
-                    serde_json::to_vec(&request).unwrap(),
-                    send_reply::deadline(method),
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-            let _ = conn.route_close(&route).await;
-            match Rig::decode_reply(reply.clone()) {
-                Err(refusal)
-                    if refusal["code"] == errors::TRANSIENT
-                        || refusal["code"] == errors::HARNESS_MOVE_SOURCE_UNAVAILABLE =>
-                {
-                    Err(refusal.to_string())
-                }
-                _ => Ok(reply),
-            }
-        })
-        .await
+        let scope = scoped.then(|| scope_of(OWNER));
+        ask_raw(&self.rig, conn, place, scope, method, params).await
     }
 
     /// Asks for `session`'s head as an app does that opens the chat, and checks that the app can
