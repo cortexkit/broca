@@ -616,6 +616,7 @@ async fn settle<W: Writer, P, T: ToolPlane>(
         scope_end,
         detail,
         hooks,
+        taken_out: _,
         yielded_by,
     } = resolved;
     let id = plan.calls[index].tool_call_id.clone();
@@ -801,6 +802,11 @@ async fn answered(
             {
                 resolved.reason = Some(code);
             }
+            let detail = if resolved.taken_out {
+                broca_core::tool_plane::refusal_pins(&detail, &call.tool_name)
+            } else {
+                detail
+            };
             Resolved {
                 detail: Some(detail),
                 ..resolved

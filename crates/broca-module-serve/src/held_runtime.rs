@@ -633,7 +633,7 @@ impl HeldRunResumer for LateBoundResumer {
         session: &BindIdentity,
         call_key: &str,
         result: broca_core::UncutResult,
-    ) -> Result<broca_protocol::ToolResult, String> {
+    ) -> Result<broca_module::held_slots::LateSettlement, String> {
         let registry = self
             .0
             .get()

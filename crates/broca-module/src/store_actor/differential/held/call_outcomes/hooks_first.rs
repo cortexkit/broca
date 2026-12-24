@@ -13,7 +13,7 @@ use cortexkit_role_tool_provider::late_results::{kinds, LateEntry};
 
 use super::super::harness_freeze::{freeze_live, thaw_parked};
 use super::*;
-use crate::held_slots::{HeldIntake, HeldIntakeDecision, LateNotice, SlotDelivery};
+use crate::held_slots::{HeldIntake, HeldIntakeDecision, LateNotice, LateSettlement, SlotDelivery};
 use crate::late_results_puller::{HeldDelivery, HeldDeliveryOutcome, NoticeOutcome, YieldedCall};
 
 const KEY: &str = "sk-live-0123456789-tail-of-the-key";
@@ -126,7 +126,7 @@ impl HeldRunResumer for Resumer {
         session: &BindIdentity,
         call_key: &str,
         result: UncutResult,
-    ) -> Result<ToolResult, String> {
+    ) -> Result<LateSettlement, String> {
         HeldRunResumer::settle_late_result(&self.registry, session, call_key, result).await
     }
 
@@ -261,7 +261,7 @@ impl Masked {
         .await;
     }
 
-    /// Everything of the chat that anyone can get at, as text: its files, its records, both reads,
+    /// Everything of the chat that anyone can get at, as text: its files, its records, its reads,
     /// its live events and the requests to the model.
     async fn everything(&self) -> String {
         let mut all = String::new();
@@ -284,6 +284,11 @@ impl Masked {
             .unwrap();
         all.push_str(&serde_json::to_string(&read).unwrap());
         all.push_str(&self.side.display(Value::Null).await.to_string());
+        // What `session.entries` serves, without the grant that its caller needs.
+        let runtime = self.side.registry.store_runtime().unwrap();
+        let view = runtime.current_view(&self.side.key).await.unwrap().unwrap();
+        let entries = crate::store_entries::all_entries(&view).await.unwrap();
+        all.push_str(&serde_json::to_string(&entries).unwrap());
         let mut live = Live::of(&self.side).await;
         live.settled().await;
         all.push_str(&format!("{:?}", live.units));
@@ -488,16 +493,14 @@ async fn an_answer_whose_hook_never_answered_ends_unknown_after_a_restart() {
         .await
         .unwrap();
     assert!(sweep.failed.is_empty(), "{sweep:?}");
-    broca_test_support::wait_until("the call has an outcome", || async {
+    let outcome = broca_test_support::wait_until("the call has an outcome", || async {
         match resumed.side.outcomes().await.first() {
-            Some(outcome) => Ok(assert_eq!(
-                outcome.outcome,
-                broca_session_store::record::CallOutcome::Unknown
-            )),
+            Some(outcome) => Ok(outcome.outcome),
             None => Err(resumed.side.status().await.to_string()),
         }
     })
     .await;
+    assert_eq!(outcome, broca_session_store::record::CallOutcome::Unknown);
     resumed.side.idle().await;
     assert_eq!(resumed.hook().count(), 1);
     // `sent_key` refuses a call that was sent twice.

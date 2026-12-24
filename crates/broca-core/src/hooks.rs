@@ -506,8 +506,8 @@ impl HookRuntime<'_> {
                 _ => true,
             };
             // `tool_texts.left_out` says how many lines and bytes are missing at the end of the
-            // texts. The hook contract gets an optional member `cut` for it, which this version of
-            // its library doesn't have yet: it is to be added to the call here.
+            // texts. The hook contract gets an optional member `cut` for it. `HookCall` of the
+            // hook library in use here doesn't have that member yet; it is to be set on `call`.
             let call = HookCall::new(output.subject.clone())
                 .with_item(item.preset.clone(), item.params.clone());
             let answer = tokio::select! {

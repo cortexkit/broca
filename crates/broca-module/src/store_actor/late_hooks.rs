@@ -21,13 +21,11 @@ pub(super) struct LateHooks {
 }
 
 impl LateHooks {
-    /// Whether a hook of the chat's plan is to be asked about `result`.
-    pub(super) fn asked_about(&self, result: &UncutResult) -> bool {
-        result.is_for_hooks()
-            && self
-                .hooks
-                .as_ref()
-                .is_some_and(|(plan, _)| plan.post_tool(&self.tool))
+    /// Whether the chat's plan has a post-tool hook for the call's tool.
+    pub(super) fn subscribed(&self) -> bool {
+        self.hooks
+            .as_ref()
+            .is_some_and(|(plan, _)| plan.post_tool(&self.tool))
     }
 
     /// `result` through the hooks and the cut. An error when the actor closes meanwhile: the
@@ -38,7 +36,7 @@ impl LateHooks {
             tool: &self.tool,
             call_key: &self.call_key,
         };
-        if !self.asked_about(&result) {
+        if !self.subscribed() || !result.is_for_hooks() {
             return Ok(result.settle(None, call).await);
         }
         // A late result's media were never captured for this chat, so none of them may be named.

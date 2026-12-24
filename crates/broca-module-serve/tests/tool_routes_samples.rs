@@ -157,20 +157,26 @@ impl ToolPlane for FedFixture {
             call.input.parse(),
         ));
         match call.tool_call_id.0.as_str() {
-            entries_samples::ANSWERED_ERROR => DispatchResult::Completed(ToolResult {
-                tool_call_id: call.tool_call_id.clone(),
-                output: entries_samples::answered_error(),
-                cut: None,
-                provider_error_code: None,
-                is_error: true,
-            }),
-            entries_samples::PARTS => DispatchResult::Completed(ToolResult {
-                tool_call_id: call.tool_call_id.clone(),
-                output: entries_samples::parts(),
-                cut: None,
-                provider_error_code: None,
-                is_error: false,
-            }),
+            entries_samples::ANSWERED_ERROR => DispatchResult::Completed(
+                ToolResult {
+                    tool_call_id: call.tool_call_id.clone(),
+                    output: entries_samples::answered_error(),
+                    cut: None,
+                    provider_error_code: None,
+                    is_error: true,
+                }
+                .into(),
+            ),
+            entries_samples::PARTS => DispatchResult::Completed(
+                ToolResult {
+                    tool_call_id: call.tool_call_id.clone(),
+                    output: entries_samples::parts(),
+                    cut: None,
+                    provider_error_code: None,
+                    is_error: false,
+                }
+                .into(),
+            ),
             "never" => DispatchResult::NotSent {
                 reason: "fed_peer_away".into(),
             },
@@ -184,15 +190,18 @@ impl ToolPlane for FedFixture {
                     reason: "fake wire closed".into(),
                 }
             }
-            _ => DispatchResult::Completed(ToolResult {
-                tool_call_id: call.tool_call_id.clone(),
-                output: ToolOutput::Text {
-                    text: "file contents".into(),
-                },
-                cut: None,
-                provider_error_code: None,
-                is_error: false,
-            }),
+            _ => DispatchResult::Completed(
+                ToolResult {
+                    tool_call_id: call.tool_call_id.clone(),
+                    output: ToolOutput::Text {
+                        text: "file contents".into(),
+                    },
+                    cut: None,
+                    provider_error_code: None,
+                    is_error: false,
+                }
+                .into(),
+            ),
         }
     }
 

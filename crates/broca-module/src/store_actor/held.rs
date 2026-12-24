@@ -213,7 +213,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             // Nothing is written before the hooks have answered: the record may leave with the chat
             // for another harness, and what a hook takes out must not leave with it.
             let hooks = self.late_hooks(&registration.call_key).await?;
-            let asked = hooks.asked_about(&result);
+            // A result of the runner's own needs no hook, but is marked all the same: nothing in it
+            // tells the thaw that no provider wrote it. An unknown outcome names itself.
+            let hooked = hooks.subscribed() && !result.is_outcome_unknown();
             let unanswered = !result.answered_by_provider();
             let settled = hooks.settle(result).await?;
             let record = Record::HarnessHeldResult(Arc::new(
@@ -225,7 +227,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     call_key: registration.call_key.clone(),
                     event_id,
                     result: settled.result,
-                    hooked: asked.then(|| broca_session_store::record::HookedHeldResult {
+                    hooked: hooked.then(|| broca_session_store::record::HookedHeldResult {
                         reason: settled.reason,
                         hooks: settled.hooks.map(|hooks| {
                             serde_json::to_value(hooks)

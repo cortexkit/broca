@@ -184,7 +184,7 @@ async fn a_hook_sees_a_key_that_the_cut_would_have_split() {
         .contains(&KEY[..10]));
 
     let (settled, seen) = settle(text(whole.clone()), "pass", &[hide_key]).await;
-    assert_eq!(seen, [whole.clone()]);
+    assert_eq!(seen, std::slice::from_ref(&whole));
     let kept = settled.result.output.model_text();
     let cut = ResultCut::new(0, whole.len() - KEY.len() + MASK.len() - LIMIT);
     assert_eq!(
@@ -373,7 +373,7 @@ async fn an_answer_saved_after_an_older_cut_keeps_its_counts() {
 
     let (settled, seen) = settle(saved.clone(), "pass", &[add_line]).await;
     let kept = "line\n".repeat(2_000);
-    assert_eq!(seen, [kept.clone()]);
+    assert_eq!(seen, std::slice::from_ref(&kept));
     assert_eq!(settled.result.cut, saved.cut);
     let note = tool_result_limit::cut_note(&saved.cut.unwrap());
     assert_eq!(

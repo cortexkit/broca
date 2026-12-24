@@ -342,6 +342,27 @@ pub fn refusal_detail(provider: &str, detail: Option<&serde_json::Value>) -> ser
     serde_json::Value::Object(recorded)
 }
 
+/// [`refusal_detail`] of a refusal whose text a hook replaced or withheld. The provider's own detail
+/// may repeat what the hook took out, so only the call's `tool` and well-formed pins of it stay.
+pub fn refusal_pins(detail: &serde_json::Value, tool: &str) -> serde_json::Value {
+    use cortexkit_role_tool_provider::{call::VersionedSchemaPin, catalog::is_schema_digest};
+    let mut kept = detail.clone();
+    if let Some(refusal) = kept.get_mut("refusal") {
+        match refusal.as_object_mut() {
+            Some(members) => members.retain(|name, value| match (name.as_str(), value.as_str()) {
+                ("tool", Some(named)) => named == tool,
+                ("expected" | "current", Some(pin)) => {
+                    is_schema_digest(pin)
+                        || VersionedSchemaPin::parse(pin).is_ok_and(|pin| pin.tool() == tool)
+                }
+                _ => false,
+            }),
+            None => *refusal = serde_json::json!({}),
+        }
+    }
+    kept
+}
+
 /// Run signals carried to an approved adapter's final physical-send boundary.
 /// Clones observe the same tokens while route and flow-control waits are pending.
 #[derive(Clone, Default)]
@@ -958,6 +979,28 @@ pub enum ApprovalExecution {
 #[cfg(test)]
 mod release_baseline_tests {
     use super::*;
+
+    #[test]
+    fn only_the_tool_and_its_pins_stay_of_a_refusal_that_a_hook_changed() {
+        let digest = "a".repeat(64);
+        let pin = format!("tp1:read:{digest}:1");
+        let pins = serde_json::json!({"tool": "read", "expected": pin, "current": digest});
+        let mut sent = pins.clone();
+        sent["message"] = "sk-live".into();
+        let mut detail = super::refusal_detail("aft", Some(&sent));
+        detail["routed_target"] = true.into();
+        let mut kept = super::refusal_detail("aft", Some(&pins));
+        kept["routed_target"] = true.into();
+        assert_eq!(super::refusal_pins(&detail, "read"), kept);
+
+        // None of these is what its name says, so each may be the provider's own words.
+        let words = serde_json::json!({"tool": "sk", "expected": "sk", "current": {"a": "sk"}});
+        for sent in [words, "sk".into()] {
+            let detail = super::refusal_detail("aft", Some(&sent));
+            let kept = super::refusal_detail("aft", Some(&serde_json::json!({})));
+            assert_eq!(super::refusal_pins(&detail, "read"), kept);
+        }
+    }
 
     /// A steer admitted after the step started, while the call was still being prepared or its
     /// route reopened, was not delivered at that step. The hold that call later becomes must

@@ -639,10 +639,10 @@ async fn post_tool_replace_requires_frozen_grant() {
         let result = only(&records, "tool_outcome");
         if grants {
             assert_eq!(result["result"]["output"]["text"], "replacement");
-            assert_eq!(
-                result["hooks"]["original"],
-                json!({"tool_call_id":"c","is_error":false,"output":{"kind":"text","text":"worked"}})
-            );
+            // The text from before the hook is nowhere, but which hook changed it is recorded.
+            assert!(result["hooks"].get("original").is_none(), "{result}");
+            assert_eq!(result["hooks"]["ops"][0]["op"], "replace");
+            assert!(!result.to_string().contains("worked"), "{result}");
         } else {
             assert_eq!(result["reason"], "post_tool_unavailable");
             assert!(result.to_string().contains(MODULE));

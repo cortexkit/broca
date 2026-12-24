@@ -116,6 +116,14 @@ the first freeze and the first saved result. A session is only ever frozen by
 (`broca_module::sealed_history::offer`). `record-fields/v17` stays in the session's head from the
 first freeze on, and that is how broca knows, with the setting off, that a move may still have to be ended there.
 
+A saved result whose `post_tool` hooks were asked takes `record-fields/v19`: the member `hooked` of
+`HarnessHeldResult` holds what they did, and `result` is what they returned, cut to the model's
+limits. The thaw then takes it without asking them again; a build that skipped the member would ask
+them a second time, so it is must-understand. The store raises the name in the state root and the
+session head before the first such record, and before a checkpoint that carries one. A result whose
+tool has no such hook has no `hooked` and needs only `record-fields/v17`. Results that older builds
+saved have none either, and go through the hooks at the thaw.
+
 A frozen session whose messages were exported for another runner takes `record-fields/v18`: the
 ledger record `HarnessExported` (kind 114), and the receipts a checkpoint carries with the freeze
 (`HarnessFreeze.exports`, the newest 32). A record with a receipt says what an export answered: its

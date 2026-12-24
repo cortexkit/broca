@@ -14,6 +14,9 @@ pub(super) struct Resolved {
     /// [`DispatchResult::Refused`]).
     pub(super) detail: Option<Value>,
     pub(super) hooks: Option<Value>,
+    /// A hook replaced or withheld what the provider wrote
+    /// ([`SettledResult::taken_out`](broca_core::SettledResult::taken_out)).
+    pub(super) taken_out: bool,
     /// The provider of a call handed back for the person's steer, whose later terminal for it
     /// becomes a notice (see [`DispatchResult::Yielded`]).
     pub(super) yielded_by: Option<String>,
@@ -28,6 +31,7 @@ impl From<(ToolResult, CallOutcome)> for Resolved {
             scope_end: None,
             detail: None,
             hooks: None,
+            taken_out: false,
             yielded_by: None,
         }
     }

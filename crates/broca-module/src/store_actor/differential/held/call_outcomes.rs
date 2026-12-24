@@ -55,7 +55,7 @@ pub(super) enum Answer {
     Lost,
     /// Handed back with this interim content; the provider still owes its own answer.
     Yielded(&'static str),
-    /// Refused by the provider that received it, with this message.
+    /// Refused by the provider that received it, with this message, which its detail repeats.
     Refused(&'static str),
     /// [`IMAGE`] between two texts.
     Around(&'static str, &'static str),
@@ -230,7 +230,10 @@ impl Script {
             Answer::Refused(message) => DispatchResult::Refused {
                 result: done(ToolOutput::error(*message)).into(),
                 code: "tool_major_changed".into(),
-                detail: json!({"provider": "tools"}),
+                detail: json!({
+                    "provider": "tools",
+                    "refusal": {"tool": call.tool_name, "message": message},
+                }),
             },
             Answer::Around(before, after) => {
                 let capture = ctx.media_capture.as_ref().expect("the run captures media");

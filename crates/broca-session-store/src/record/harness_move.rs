@@ -108,9 +108,11 @@ crate::message! {
         /// Only the store codec carries the payload; diagnostic record dumps do not.
         #[serde(skip_serializing)]
         7 req result: ToolResult,
-        /// Present once the call's post-tool hooks were asked: `result` is what they returned, cut
-        /// to the model's limits, and settles the call as it is. Absent when no hook is subscribed
-        /// for the tool, and on results that an older build saved before asking the hooks.
+        /// Present when the call's tool has a post-tool hook and nothing is left for it to see:
+        /// `result` is what the hooks returned, cut to the model's limits, or the runner's own words
+        /// for a call that never ran, and settles the call as it is. Absent when no hook is
+        /// subscribed for the tool, for an unknown outcome, and on results that an older build
+        /// saved before asking the hooks.
         #[serde(skip_serializing_if = "Option::is_none")]
         8 opt [must] hooked: HookedHeldResult,
     } => validate_held_result

@@ -67,6 +67,7 @@ pub(super) async fn post_tool(
         hooks: settled
             .hooks
             .map(|hooks| serde_json::to_value(hooks).expect("hook metadata serializes")),
+        taken_out: settled.taken_out,
         yielded_by: None,
     }
 }

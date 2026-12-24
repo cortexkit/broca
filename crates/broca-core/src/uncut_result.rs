@@ -16,6 +16,7 @@ use broca_protocol::{
     ToolCallId, ToolOutput, ToolResult,
 };
 use cortexkit_role_llm_runner::{errors::tool_result_reasons::OUTCOME_UNKNOWN, tool_result_limit};
+use cortexkit_role_step_transform_provider::answer::Operation;
 use cortexkit_role_tool_provider::result::{self as provider_result, ContentPart};
 
 use crate::hooks::{ChainOutput, HookRuntime, Subject, ToolTexts, Trace};
@@ -114,6 +115,9 @@ pub struct SettledResult {
     /// Which operations the hooks applied and which hooks were unavailable. Never the text from
     /// before the hooks.
     pub hooks: Option<Box<broca_records::record::Hooks>>,
+    /// A hook replaced text of the answer or the answer is withheld, so nothing else that its
+    /// provider sent with it may be kept either.
+    pub taken_out: bool,
 }
 
 /// Names the call only, since the text may hold what a hook takes out.
@@ -194,7 +198,7 @@ impl UncutResult {
     /// Whether the hooks subscribed for the call's tool are to be asked about the result.
     pub fn is_for_hooks(&self) -> bool {
         !self.0.by_runner
-            && self.error_code() != Some(OUTCOME_UNKNOWN)
+            && !self.is_outcome_unknown()
             && !matches!(self.output(), ToolOutput::Json { .. })
     }
 
@@ -237,10 +241,15 @@ impl UncutResult {
             )
     }
 
+    /// Whether this is the runner's own text for a call that may have run and has no usable answer.
+    pub fn is_outcome_unknown(&self) -> bool {
+        self.error_code() == Some(OUTCOME_UNKNOWN)
+    }
+
     /// The runner's own text for a call that may have run and has no usable answer. Any other
     /// result comes back as it was.
     pub fn outcome_unknown(self) -> Result<ToolResult, Self> {
-        if self.error_code() == Some(OUTCOME_UNKNOWN) && self.0.over.is_none() {
+        if self.is_outcome_unknown() {
             Ok(self.0.whole.result.clone())
         } else {
             Err(self)
@@ -292,6 +301,7 @@ impl UncutResult {
                 result: answer.stored().clone(),
                 reason: None,
                 hooks: None,
+                taken_out: false,
             };
         };
         let subject = Subject::PostTool {
@@ -333,9 +343,12 @@ impl Answer {
                 },
                 reason: Some("post_tool_unavailable".into()),
                 hooks,
+                taken_out: true,
             };
         }
         let changed = !output.operations.is_empty();
+        let taken_out =
+            (output.operations.iter()).any(|op| matches!(op, Operation::Replace { .. }));
         let (Subject::PostTool { blocks, .. }, Some(texts)) = (output.subject, output.tool_texts)
         else {
             unreachable!("a post-tool chain keeps its subject");
@@ -351,6 +364,7 @@ impl Answer {
             result,
             reason: None,
             hooks,
+            taken_out,
         }
     }
 

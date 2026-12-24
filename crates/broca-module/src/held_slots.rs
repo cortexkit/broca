@@ -444,13 +444,14 @@ pub trait HeldRunResumer: Send + Sync {
     }
 
     /// The final result of the handed-back call `call_key`, as `session` may show it: through the
-    /// post-tool hooks subscribed for its tool, then cut to the model's limits.
+    /// post-tool hooks subscribed for its tool, then cut to the model's limits. An error is worth
+    /// another try at a later pull.
     async fn settle_late_result(
         &self,
         _session: &BindIdentity,
         _call_key: &str,
         _result: UncutResult,
-    ) -> Result<ToolResult, String> {
+    ) -> Result<LateSettlement, String> {
         Err("this resumer asks no hooks about a late result".into())
     }
 
@@ -464,6 +465,13 @@ pub trait HeldRunResumer: Send + Sync {
     ) -> Result<NoticeOutcome, String> {
         Err("this resumer delivers no notices".into())
     }
+}
+
+/// What became of a handed-back call's final result before its notice is built.
+pub enum LateSettlement {
+    Settled(ToolResult),
+    /// The session is gone for good, so no notice can reach it.
+    Refused(String),
 }
 
 /// Internal handoff from the daemon's feed to the owning session actor.
@@ -547,7 +555,7 @@ impl HeldRunResumer for crate::registry::LineageRegistry {
         session: &BindIdentity,
         call_key: &str,
         result: UncutResult,
-    ) -> Result<ToolResult, String> {
+    ) -> Result<LateSettlement, String> {
         crate::registry::LineageRegistry::settle_late_result(self, session, call_key, result).await
     }
 }
@@ -640,10 +648,14 @@ impl HeldDelivery for SlotDelivery {
         let Some(result) = (self.mapper)(&call.tool_call_id, entry) else {
             return Err(format!("a {} entry settles no call", entry.kind));
         };
-        let result = self
+        let result = match self
             .resumer
             .settle_late_result(&registration.bind, &registration.call_key, result)
-            .await?;
+            .await?
+        {
+            LateSettlement::Settled(result) => result,
+            LateSettlement::Refused(reason) => return Ok(NoticeOutcome::Refused(reason)),
+        };
         let notice = LateNotice {
             carrier: registration.module.clone(),
             call_key: registration.call_key.clone(),

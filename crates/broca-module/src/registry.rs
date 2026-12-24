@@ -3218,14 +3218,22 @@ impl LineageRegistry {
         session: &LineageKey,
         call_key: &str,
         result: broca_core::UncutResult,
-    ) -> Result<broca_protocol::ToolResult, String> {
+    ) -> Result<crate::held_slots::LateSettlement, String> {
+        use crate::held_slots::LateSettlement;
         if self.inner.restore_fences.fenced(session) {
             return Err("session_moving: a restore holds this session".into());
         }
-        let actor = self
-            .actor_for(session)
-            .await
-            .map_err(|error| error.to_string())?;
+        let actor = match self.actor_for(session).await {
+            Ok(actor) => actor,
+            Err(
+                error @ (OpenError::SessionMoved { .. }
+                | OpenError::SessionArchived { .. }
+                | OpenError::SessionLeft
+                | OpenError::Expired { .. }
+                | OpenError::UnknownSession),
+            ) => return Ok(LateSettlement::Refused(error.to_string())),
+            Err(error) => return Err(error.to_string()),
+        };
         let (reply, rx) = tokio::sync::oneshot::channel();
         actor
             .send(crate::actor::LineageCmd::SettleLateResult {
@@ -3237,6 +3245,7 @@ impl LineageRegistry {
             .map_err(|_| "session actor closed before its hooks saw a late result")?;
         rx.await
             .map_err(|_| "session actor closed before its hooks answered".to_owned())?
+            .map(LateSettlement::Settled)
     }
 
     /// Boot recovery for provider-held calls: open every session that has an intake
