@@ -75,6 +75,9 @@ crate::values! {
         8 AppliedGeneration,
         /// The `send_id` of a `session.adopt`.
         9 AdoptSendId,
+        /// The `request_id` of a `session.promote` with the caller that sent it: see
+        /// [`promote_request_key`].
+        10 PromoteRequestId,
     }
 }
 
@@ -90,8 +93,16 @@ impl IdKind {
             IdKind::PrefixFlushSendId => 7,
             IdKind::AppliedGeneration => 8,
             IdKind::AdoptSendId => 9,
+            IdKind::PromoteRequestId => 10,
         }
     }
+}
+
+/// The key a `session.promote` is filed under: two callers may use the same `request_id`. A
+/// `request_id` is printable ASCII, so the separator can't occur in it and no two pairs share a
+/// key.
+pub fn promote_request_key(caller: &str, request_id: &str) -> String {
+    format!("{caller}\u{1f}{request_id}")
 }
 
 /// The ids `record` names. Only ledger records name one here: every id a transcript record names
@@ -158,6 +169,11 @@ pub fn record_ids(record: &Record) -> Vec<(IdKind, String)> {
         Record::SendEnded(ended) => push(IdKind::SubmissionId, Some(&ended.submission_id)),
         Record::DeliveryOrdered(ordered) => {
             push(IdKind::SubmissionId, Some(&ordered.submission_id));
+        }
+        Record::SendPromoted(promoted) => {
+            push(IdKind::SubmissionId, promoted.submission_id.as_deref());
+            let request = promote_request_key(&promoted.caller, &promoted.request_id);
+            push(IdKind::PromoteRequestId, Some(&request));
         }
         Record::SessionRefresh(refresh) => {
             push(

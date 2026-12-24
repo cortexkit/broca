@@ -2123,17 +2123,17 @@ where
             }
         }
         OP_SUBSCRIBE => unreachable!("prepare_route_request handles session.subscribe"),
-        // Broca declares no `send_promote`; the contract answers its op `unsupported` on such a
-        // runner (a known op it doesn't serve), not `unknown_method`.
         cortexkit_role_llm_runner::ops::SESSION_PROMOTE => {
-            send_error(
+            super::serve_promote::serve_promote(
                 writer,
                 ver,
                 channel,
                 epoch,
                 corr,
-                cortexkit_role_llm_runner::errors::UNSUPPORTED,
-                "this runner does not serve session.promote (send_promote undeclared)",
+                session,
+                bind,
+                &**handler,
+                &req.params,
             )
             .await
         }

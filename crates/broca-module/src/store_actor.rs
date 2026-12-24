@@ -1620,7 +1620,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 let mut order = order.map(|order| *order);
                 let mut ordered_by = None;
                 if order.is_none() {
-                    match self.string_sender(&request, delivery) {
+                    match self.string_sender(request.principal.as_ref(), &request.scope, delivery) {
                         Ok(crate::actor::StringSender::Owner) => {}
                         Ok(crate::actor::StringSender::AsOrder(as_order)) => {
                             order = Some(as_order);
@@ -2237,10 +2237,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             .await
                     };
                     let _ = reply.send(outcome);
-                } else if self.run.is_some()
-                    || self.running().is_some()
-                    || self.is_accepting_drain()
-                {
+                } else if self.run.is_some() || self.running().is_some() || self.holds_queue() {
                     // A run whose end is written still owns the session until its task returns
                     // and `finish_run` takes it: a run started now would replace it, and the
                     // finished run's remaining work (its warm records, the queue drain, the
@@ -2335,6 +2332,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 reply,
             } => {
                 let _ = reply.send(self.retract(submission_id).await);
+                false
+            }
+            LineageCmd::Promote { ask, reply } => {
+                let _ = reply.send(Box::pin(self.promote(*ask)).await);
                 false
             }
             LineageCmd::SessionAdopt {
@@ -4055,7 +4056,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         phases: &mut send_preview::SendPhases,
     ) {
         if self.stopping
-            || self.is_accepting_drain()
+            || self.holds_queue()
             || self.run.is_some()
             || self
                 .session
@@ -4780,6 +4781,7 @@ mod park;
 mod pauses;
 mod plan_prefix;
 pub(crate) mod preview_warm;
+mod promote;
 mod queued;
 pub(crate) mod recorded_warm;
 mod recovery_decision;

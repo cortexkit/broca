@@ -2743,6 +2743,7 @@ mod send_id_tests {
                     kept_notice: None,
                     send_id: Some(id.into()),
                     waits_for_run: None,
+                    promoted_into: None,
                     expires_at_ms: None,
                 });
                 let mut message = Message::new(

@@ -464,6 +464,11 @@ session.retract { session, submission_id }
     Any other params member (for example the caller's own send_id) refuses invalid_params:
     a retract names only the submission id broca returned.
 
+session.promote { send_id, request_id }
+    → { outcome: "promoted" | "delivered" | "not_queued" }
+    | { outcome: "not_promoted", reason: "no_active_run" } (§11)
+    Not served yet: this build answers `unsupported` and declares no `send_promote`.
+
 run.cancel { run_id, at?: "now" | "step_boundary" } → "ack" | "not_active" (§13)
 run.status { run_id | session }
     auth_selection?: credential id exactly as frozen at admission (also on run.result); omitted, never empty, when none was frozen or its config is not cheaply readable; never re-derived from current routing.
@@ -1952,6 +1957,33 @@ permission. The latest accepted refresh supplies the sender policy immediately.
   send pending (started on re-open); a
   crash AFTER ⇒ that run is active/resumable, never double-consumed. FIFO; each queued
   prompt becomes its own episode.
+
+**Sending a waiting message into the running turn.** `session.promote {send_id, request_id}` moves a
+message that waits for the end of the running turn into that turn (llm-runner `send_promote`). This
+build doesn't serve it yet: it answers `unsupported`, and only reads what a later build records.
+When it is served, it works like this:
+
+- Whoever may send with `delivery: "steer"` under the session's current plan may ask, for a message
+  of their own. The right is checked every time, also when a request is repeated; without it the
+  answer is `scope_owner_mismatch` and nothing is written.
+- `promoted`: the message was waiting and a turn is active. It joins that turn at its next step, at
+  the turn's service tier, with the text its `pre_user` hooks left when it was accepted. Waiting tool
+  calls are asked to hand back as they are for a steer of the same sender. If the turn ends before
+  another step, the message waits like any other queued one: it starts a turn of its own from its old
+  place, with its own settings, and a new request can move it into a later turn. It is never dropped: an expiry it was sent with no longer counts. A newer message with
+  its dedupe key still replaces it, and `session.retract` still withdraws it.
+- `delivered`: it had already started a turn or joined one.
+- `not_promoted` with `no_active_run`: no turn is active that a steer could join, so it keeps waiting
+  as before. A turn paused for a restart or for a held tool call counts as active, one that waits for
+  a sign-in, an account's limit or a spending limit doesn't.
+- `not_queued`: the caller has no such message, or it ended without being delivered.
+
+`request_id` (1 to 128 printable ASCII characters) names the request. The first answer is stored
+before it is given, and a repeat gets the same answer, also after a restart. The same `request_id`
+for another message is refused `request_id_reuse`. The message's own states and receipts don't
+change. A chat that is frozen for a move to another harness refuses `session_moving`. While the
+module shuts down for a restart the request is accepted, and the turn takes the message when it goes
+on.
 
 Broca declares `retract_own_send` with `retract`. On a session with a recorded owner,
 `session.retract {submission_id}` also admits the submission's recorded daemon-attested

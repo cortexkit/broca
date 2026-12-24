@@ -413,6 +413,15 @@ enum Cmd {
         #[arg(long)]
         submission_id: String,
     },
+    /// `session.promote`: send a message that waits for the end of the running turn into that turn
+    /// instead. `--request-id` names this request: repeating it repeats the first answer.
+    #[command(hide = !broca_protocol::SEND_PROMOTE_SERVED)]
+    Promote {
+        #[arg(long)]
+        send_id: String,
+        #[arg(long)]
+        request_id: String,
+    },
     /// `vault.audit`: the daemon lists every vault credential its grants cover and names every
     /// credential its configuration routes to that the vault did not list. Prints one line per
     /// listed credential and per missing one, plus a summary, and exits 0 when everything broca
@@ -1153,6 +1162,21 @@ async fn run(args: Args) -> Result<i32, String> {
                 json,
                 &serde_json::json!({"event": "retract", "result": format!("{resp:?}")}),
                 || format!("RETRACT {resp:?}"),
+            );
+            Ok(0)
+        }
+        Cmd::Promote {
+            send_id,
+            request_id,
+        } => {
+            let reply = client
+                .promote(&send_id, &request_id)
+                .await
+                .map_err(|e| format!("promote: {e}"))?;
+            emit(
+                json,
+                &serde_json::json!({"event": "promote", "result": reply}),
+                || format!("PROMOTE {reply:?}"),
             );
             Ok(0)
         }

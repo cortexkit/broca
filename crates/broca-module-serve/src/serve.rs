@@ -473,6 +473,8 @@ pub use live_upgrade::serve_supervised;
 mod route_request;
 #[path = "serve_adopt.rs"]
 mod serve_adopt;
+#[path = "serve_promote.rs"]
+mod serve_promote;
 use route_request::execute_route_request_inner;
 
 #[path = "serve_accepting_drain.rs"]
@@ -488,7 +490,7 @@ mod request_log;
 mod request_terminal;
 #[path = "serve_run_ids.rs"]
 mod run_ids;
-use request_access::{authorize_route_request, check_access, is_session_read};
+use request_access::{authorize_route_request, check_access, is_session_read, promotes};
 mod send_plan;
 use run_ids::{mint_run_id, run_id_for_import};
 use send_plan::{admit_send_plan, approve_scope_error, worker_scope_error};
@@ -2768,7 +2770,7 @@ where
             method,
             OP_SEND | OP_WARM | OP_IMPORT | OP_INSTALL_VIEW | OP_CANCEL | OP_RETRACT | OP_ADOPT | OP_REFRESH | OP_REFRESH_POLICY | OP_FLUSH_PREFIX | OP_RELEASE
         );
-        let write = write || matches!(method, "session.upload_begin" | "session.upload_append" | "session.upload_commit");
+        let write = write || matches!(method, "session.upload_begin" | "session.upload_append" | "session.upload_commit") || promotes(method);
         let session_read = is_session_read(method);
         if write || session_read {
             let migration = {

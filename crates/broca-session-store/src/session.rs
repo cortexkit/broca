@@ -1271,6 +1271,12 @@ impl<B: SessionBackend> Session<B> {
             self.require_record_feature(broca_records::floor::HOOKED_HELD_RESULT_FEATURE)
                 .await?;
         }
+        // A build that can't read it would ask again about a request already answered, and hold
+        // back a send that the running turn owes.
+        if records.iter().any(store_features::record_promotes) {
+            self.require_record_feature(broca_records::floor::SEND_PROMOTED_FEATURE)
+                .await?;
+        }
         let timing = crate::metrics::Phase::Append
             .start()
             .with_session(|| Some(self.addr.0.clone()));

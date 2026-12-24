@@ -903,6 +903,11 @@ crate::message! {
         /// True, and present, exactly when `message_marks` keeps the notice, as
         /// `EntryFacts::kept_notice` says.
         11 opt [must] kept_notice: bool,
+        /// The run the send was last moved into while it waited (`SendPromoted`). That run takes it
+        /// at its next step as a steer, whatever list it was queued with. Once that run has ended,
+        /// the send waits as a plain one does and starts a turn of its own. A reader that skipped
+        /// this would hold the send back until the run ends, so it is must-understand.
+        12 opt [must] promoted_into: String,
     }
 }
 
@@ -910,6 +915,23 @@ impl Pending {
     /// Whether an interrupting send queued it: it drains ahead of every plain send.
     pub fn interrupts(&self) -> bool {
         self.interrupt
+    }
+
+    /// Whether the send was ever moved into a run while it waited. Its own list doesn't count for
+    /// its delivery from then on, also after that run ended.
+    pub fn was_promoted(&self) -> bool {
+        self.promoted_into.is_some()
+    }
+
+    /// Whether the send was moved into the run `run_id`, which takes it at its next step.
+    pub fn joins_run(&self, run_id: &str) -> bool {
+        self.promoted_into.as_deref() == Some(run_id)
+    }
+
+    /// Whether the running run `run_id` looks at the send at its boundaries, rather than leaving it
+    /// queued until the run ends.
+    pub fn meets_boundaries_of(&self, run_id: &str) -> bool {
+        self.joins_run(run_id) || (self.ordered && !self.was_promoted())
     }
 
     /// An expired ordered send can no longer be delivered, even before a drain ends it.
@@ -2102,6 +2124,7 @@ impl Operations {
                     kept_notice: crate::record::marks_kept_notice(send.message_marks.as_ref()),
                     waits_for_run,
                     expires_at_ms,
+                    promoted_into: None,
                 };
                 let at = if pending.interrupt {
                     self.queue
@@ -2126,6 +2149,10 @@ impl Operations {
                 self.run_going = false;
                 None
             }
+            Record::SendPromoted(promoted) => {
+                self.apply_promotion(promoted);
+                None
+            }
             Record::Retraction(retraction) => Some(retraction.submission_id.as_str()),
             Record::SendEnded(ended) => Some(ended.submission_id.as_str()),
             Record::Delivery(delivery) => Some(delivery.submission_id.as_str()),
@@ -2133,6 +2160,24 @@ impl Operations {
         };
         if let Some(id) = removed {
             self.queue.retain(|pending| pending.submission_id != id);
+        }
+    }
+
+    /// A promoted send joins the run it was promoted into, or starts one itself once that run has
+    /// ended, and keeps its place in the queue. What only its own list said no longer holds: that it
+    /// can't start a run, and when it expires.
+    fn apply_promotion(&mut self, promoted: &crate::record::SendPromoted) {
+        if promoted.outcome != crate::record::PromoteOutcome::Promoted {
+            return;
+        }
+        if let Some(pending) = self
+            .queue
+            .iter_mut()
+            .find(|pending| Some(&pending.submission_id) == promoted.submission_id.as_ref())
+        {
+            pending.promoted_into = Some(promoted.run_id.clone().unwrap_or_default());
+            pending.waits_for_run = None;
+            pending.expires_at_ms = None;
         }
     }
 
