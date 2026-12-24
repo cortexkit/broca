@@ -422,7 +422,8 @@ impl LineageRegistry {
         if *expect == crate::store_head::revision(&view) {
             return Ok(None);
         }
-        let head = runtime.head_of(key, &view).await?;
+        let mut head = runtime.head_of(key, &view).await?;
+        head.read_cut(runtime, &broca_core::session_addr(key)).await;
         Ok(Some(Box::new(
             self.handle()
                 .finish_head(runtime, key, head, principal, scope)

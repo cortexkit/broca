@@ -464,7 +464,6 @@ pub(crate) async fn execute_head<B: SessionBackend>(
                 crate::store_head::Kept {
                     heads: ctx.heads,
                     walks: ctx.settled.map(|(settled, addr)| (&settled.walks, addr)),
-                    store: ctx.store,
                 },
             )
             .await

@@ -430,7 +430,7 @@ session.head {} → { incarnation, history_version, first_ordinal?, last_ordinal
                        fallback?: { requested, answered, since_ms, until, until_ms?, category?, remaining_replies? },
                        title?, model?: { provider, model, variant? }, usage?,
                        sender?: { modes, interrupt, owner?: true }, last_run_rich_ui? }
-session.warm { lineage_id? }
+session.warm { lineage_id? } (owner only)
     → { request_body_sha256, warm_body_sha256, cache_read_tokens?, cache_write_tokens?,
         input_tokens?, ttl_ms, expires_at_ms, expiry_basis: "estimated" } (§4a)
 run.result { run_id } → { run_id, state, usage, reason?, error?, final_message?: { ordinal, mid, text } }
@@ -498,6 +498,9 @@ never zero.
 model. `cut` identifies the entry just before it, using that entry's compaction digest and
 Unix-millisecond creation time. Without a marker for the applied view, a nonempty chat reports
 `first_ordinal: 1` and omits `cut`. Ordinary reads still start at 1 on compacted chats.
+After a move, `cut` can name the last message of the chat's earlier parts. While that part can't be
+read, the head reports no cut, and the next request tries again. The head in a release's
+`revision_changed` refusal names such a cut only if a head has read that message before.
 
 `session.head.model` is the latest recorded next-send selection. Broca declares the
 `head_selection` capability group in `role.describe`; it lets an admitted creating plan or
@@ -1069,6 +1072,8 @@ what it cost.
   session's last request, rebuilt from its records and rendered from the frozen config; it is sent
   only if it renders to the digest its step recorded, else refused `warm_prefix_unavailable`. A
   running run is never a refusal.
+- **Who may ask.** Only the session's owner, because a warm is a paid request on the session's
+  account. Anybody else is refused `scope_owner_mismatch`, whatever state the session is in.
 - **Refusals**, each decided before anything is sent and with a pinned golden body under
   `crates/broca-wire/tests/golden/warm_refusal.*.json` (`code` equals `detail.kind`):
   `lineage_changed`, `run_paused`, `account_walled` (the latest attempt hit
