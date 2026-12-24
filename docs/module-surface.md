@@ -496,6 +496,8 @@ set on `row.output_refs`, and each opted-in call's set on its tool-call part. A 
 along when its chat moved here has none.
 A reply's row has none of them while a reference in it leads into an earlier part of the chat that
 can't be read; `session.output_refs` then refuses that reply's set as `sealed_part_unreadable`.
+An output that an import or a move brought resolves like the session's own, by the number that the
+request behind the reply showed. A number that this request's compaction view hid is `unknown_tag`.
 Default `session.read`, `run.status`, stored messages and subscribe bytes are unchanged.
 
 Read-entry `written_at` is an optional Unix-millisecond time in the **entry envelope**, never
@@ -2363,7 +2365,8 @@ Both read envelopes and display rows
 use the same stored strings, not a current tool catalog. A prepared call declined before
 dispatch keeps its key but has no dispatch schema pin.
 `reply_model: {provider, model}` on an assistant entry names the model that wrote it, as recorded
-with it; `REPLY_MODEL_SERVED` keeps it off until every reader of a move package knows it.
+with it. It is absent when nobody recorded one, and on an entry that a runner wrote itself. A move
+package carries it, so a reply that came along has it as well.
 `joined_sends: [{part, start, end, sender, …}]` on a user entry says that another runner's host wrote
 several sends into this one message, and which bytes of its texts are whose words. The entry and its
 display-history row carry it, for messages that came with a chat and for closed ones. Broca never
@@ -2383,8 +2386,7 @@ shown name). Each member needs the same opt-in as on broca's own messages: `run`
   `session.output_refs` refuses its set. They are known only where the reply was written.
 - The message itself can differ where the move has no place for something: the failing module of a
   tool error (its text still names it), and blocks that only a provider can read when no request can
-  send them back. After such a block the part names move up. Until `REPLY_MODEL_SERVED` is on, the
-  origin of a reply without a kept signature is lost as well, and so is `model` of its display row.
+  send them back. After such a block the part names move up.
 
 For sessions held by `broca-session-store`, an assistant reply routed to the refusal fallback
 carries `model_fallback: {requested, answered, by, cause, category?}` on a `session.read` entry

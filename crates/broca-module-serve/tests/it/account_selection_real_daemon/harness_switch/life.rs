@@ -1,6 +1,6 @@
 //! One chat's life across four sessions of the module, opened after every step the way an app
 //! opens it, and the recording of it that other modules read
-//! (`tests/samples/moved-chat-v1.1`).
+//! (`tests/samples/moved-chat-v1.2`).
 
 use super::*;
 use std::collections::BTreeMap;
@@ -15,7 +15,7 @@ const PROJECT: &str = "/example/project";
 /// The time in the recorded module, which stands still there.
 const NOW_MS: u64 = 1_767_225_600_000;
 
-const SAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/samples/moved-chat-v1.1");
+const SAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/samples/moved-chat-v1.2");
 
 /// The steps in order, as the folders of the recording are called.
 const STEPS: [&str; 8] = [
@@ -86,17 +86,9 @@ fn same_messages(files: &Files, [before, after]: [&str; 2], moved: bool) {
         };
         let by_mid = messages.into_iter().map(|mut message| {
             if moved {
-                // Which model wrote a reply travels only when reads say it
-                // (`broca_protocol::REPLY_MODEL_SERVED`). What a reply refers to is known in the
-                // session that ran it.
-                for (within, name) in [
-                    ("/message", "origin"),
-                    ("/row", "model"),
-                    ("/row", "output_refs"),
-                ] {
-                    let within = message.pointer_mut(within).and_then(Value::as_object_mut);
-                    within.map(|within| within.remove(name));
-                }
+                // What a reply refers to is known in the session that ran it.
+                let row = message.get_mut("row").and_then(Value::as_object_mut);
+                row.map(|row| row.remove("output_refs"));
             }
             (message["mid"].as_str().unwrap().to_owned(), message)
         });

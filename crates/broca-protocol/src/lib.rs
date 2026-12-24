@@ -130,11 +130,6 @@ pub const FORK_ANSWER_SERVED: bool = true;
 /// Whether admission accepts `plan.reply_method` and discovery advertises that support.
 pub const REPLY_METHOD_SERVED: bool = true;
 
-/// Whether `session.read` says which model wrote each reply (`reply_model`), and with it the
-/// package of a chat that moves. A reader of a package refuses a member that it doesn't know, so
-/// this stays off until every runner reads the member. Taking it in and storing it is always on.
-pub const REPLY_MODEL_SERVED: bool = false;
-
 pub mod reply_method;
 
 /// Whether admission accepts new plans with per-tool-item routing.

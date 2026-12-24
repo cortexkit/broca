@@ -1,7 +1,6 @@
 //! Which model wrote a reply stays known when its chat moves in, and moves on with it.
 
 use super::*;
-use crate::store_read::reply_model::tests::Served as ServedModel;
 
 const SIGNATURE: &str = "c2lnbmVk";
 
@@ -111,29 +110,19 @@ async fn a_moved_reply_names_its_model_and_is_nobodys_own() {
             .map(|facts| facts.reply_model.as_ref().map(|model| model.display()))
             .collect()
     };
-    for served in [false, true] {
-        let _served = ServedModel::set(served);
-        let expected = match served {
-            true => named.clone(),
-            false => vec![None; cases.len()],
-        };
-        let read = read(&actor).await;
-        let (told, shown): (Vec<_>, Vec<_>) = read.into_iter().unzip();
-        assert_eq!(told, expected);
-        // The display row names the model whatever a read says.
-        assert_eq!(shown, named);
+    let (told, shown): (Vec<_>, Vec<_>) = read(&actor).await.into_iter().unzip();
+    assert_eq!(told, named);
+    assert_eq!(shown, named, "the display row");
 
-        let out = entries_of(&actor.session).await;
-        assert_eq!(said(&out), expected);
-        let again = moved(&out, &media, false, Some(SignatureForm::Anthropic), &model).await;
-        assert_eq!(entries_of(&again.session).await, out);
-    }
+    let out = entries_of(&actor.session).await;
+    assert_eq!(said(&out), named);
+    let again = moved(&out, &media, false, Some(SignatureForm::Anthropic), &model).await;
+    assert_eq!(entries_of(&again.session).await, out);
 }
 
 /// What a runner wrote itself is no model's reply, whatever the package says beside it.
 #[tokio::test]
 async fn an_entry_of_the_runner_names_no_model() {
-    let _served = ServedModel::set(true);
     let runner = json!({"runner_entry": {"code": "host_stored_no_reply"}});
     let entries = [
         reply(1, json!([text("a")]), Some(("p", "m")), runner.clone()),

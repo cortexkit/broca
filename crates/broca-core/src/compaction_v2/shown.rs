@@ -6,6 +6,7 @@
 use cortexkit_compaction_view::render::{self, PlanItem, RenderPlan};
 use std::collections::HashMap;
 
+use super::protocol::view::{EditOp, View};
 use super::protocol::{notice::Conditions, read::Entry};
 
 /// The numbers the session's next request shows, keyed by `(mid, part id)`. That request
@@ -76,6 +77,26 @@ fn next_render_plan(
         .map_err(|error| format!("next request render plan refused: {error:?}"))
 }
 
+/// Whether a request under `view` showed part number `tag` of `entry`, which stands after the
+/// view's cut: not when the view leaves the part or its message out, and not when it writes the
+/// part's text itself, because such a text has no number before it.
+pub fn shows(view: &View, entry: &Entry, tag: u64) -> bool {
+    let Some(numbered) = entry.parts.iter().find(|part| part.tag == Some(tag)) else {
+        return false;
+    };
+    !view.edits.iter().any(|edit| match &edit.op {
+        EditOp::Drop { mid, part } => {
+            *mid == entry.mid && part.as_ref().is_none_or(|part| *part == numbered.id)
+        }
+        EditOp::Replace {
+            mid, part, field, ..
+        } => {
+            *mid == entry.mid && *part == numbered.id && matches!(field.as_str(), "text" | "output")
+        }
+        _ => false,
+    })
+}
+
 /// The number `numbers` holds for a template `part_tag` reference. `part` is either the part id
 /// `session.entries` serves or the part key `<mid>#<id>` `session.read` serves; a key naming
 /// another message matches nothing.
@@ -86,4 +107,104 @@ pub fn lookup(numbers: &HashMap<(String, String), u64>, mid: &str, part: &str) -
         None => part,
     };
     numbers.get(&(mid.to_owned(), id.to_owned())).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use cortexkit_role_compaction::part::{Part, PartBody};
+    use cortexkit_role_compaction::read::Role;
+    use serde_json::{json, Value};
+
+    use super::*;
+
+    /// A message with a text and two calls, whose parts have the numbers `first` to `first + 2`.
+    fn message(ordinal: u64, mid: &str, first: u64) -> Entry {
+        let part = |at: u64, body: Value| {
+            let body: PartBody = serde_json::from_value(body).unwrap();
+            Part::new(at.to_string(), body).with_tag(first + at)
+        };
+        let call = |at: u64| {
+            let body = json!({"kind": "tool", "call_id": format!("{mid}/{at}"), "name": "read",
+                "input": {"path": "a"}, "status": "completed", "output": "file contents", "output_bytes": 13});
+            part(at, body)
+        };
+        let words = part(0, json!({"kind": "text", "text": "I look."}));
+        Entry::new(
+            ordinal,
+            mid,
+            Role::Assistant,
+            0,
+            vec![words, call(1), call(2)],
+        )
+    }
+
+    /// The numbers of a message that a request shows are those that the renderer writes under the
+    /// same view. An edit takes a number away only from the part it names, and only when it leaves
+    /// that part out or writes its text.
+    #[test]
+    fn a_view_hides_the_numbers_of_what_it_leaves_out_or_rewrites() {
+        let transcript = [message(1, "one", 4), message(2, "two", 7)];
+        let replaced = |mid: &str, at: usize, field: &str, value: Value| {
+            let entry = transcript.iter().find(|entry| entry.mid == mid).unwrap();
+            json!({"op": "replace", "mid": mid, "part": at.to_string(), "field": field,
+                "value": value, "expect": entry.parts[at].digest})
+        };
+        let cases = [
+            ("no edit", None, vec![4, 5, 6]),
+            (
+                "the message",
+                Some(json!({"op": "drop", "mid": "one"})),
+                vec![],
+            ),
+            (
+                "one part",
+                Some(json!({"op": "drop", "mid": "one", "part": "1"})),
+                vec![4, 6],
+            ),
+            (
+                "the same part of another message",
+                Some(json!({"op": "drop", "mid": "two", "part": "1"})),
+                vec![4, 5, 6],
+            ),
+            (
+                "a text",
+                Some(replaced("one", 0, "text", json!("short"))),
+                vec![5, 6],
+            ),
+            (
+                "an output",
+                Some(replaced("one", 1, "output", json!("short"))),
+                vec![4, 6],
+            ),
+            (
+                "an output of another message",
+                Some(replaced("two", 1, "output", json!("short"))),
+                vec![4, 5, 6],
+            ),
+            (
+                "what a call was asked",
+                Some(replaced("one", 1, "input.path", json!("b"))),
+                vec![4, 5, 6],
+            ),
+        ];
+        for (what, edit, expected) in cases {
+            let edits = edit.into_iter().map(|mut edit| {
+                edit["since"] = json!(1);
+                serde_json::from_value(edit).unwrap()
+            });
+            let view = View::seal(1, edits.collect());
+            let shown: Vec<u64> = (4..=9)
+                .filter(|tag| shows(&view, &transcript[0], *tag))
+                .collect();
+            assert_eq!(shown, expected, "{what}");
+            let plan = render::plan(&transcript, &view.edits).unwrap();
+            let rendered = plan.items.iter().filter_map(|item| match item {
+                PlanItem::Entry { mid, parts, .. } if mid == "one" => Some(parts),
+                _ => None,
+            });
+            let rendered = rendered.flatten().filter(|part| part.prefix);
+            let rendered: Vec<u64> = rendered.filter_map(|part| part.tag).collect();
+            assert_eq!(shown, rendered, "{what}, as it is rendered");
+        }
+    }
 }

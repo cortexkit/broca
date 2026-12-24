@@ -989,6 +989,7 @@ fn shape(reply: StoreReadReply) -> String {
         StoreReadReply::Media(media) => format!("{media:?}"),
         StoreReadReply::TagLocation(location) => format!("{location:?}"),
         StoreReadReply::WritingView(view) => format!("{view:?}"),
+        StoreReadReply::RequestShowed(showed) => format!("{showed:?}"),
         StoreReadReply::RunManifest(manifest) => format!("{manifest:?}"),
         StoreReadReply::OutputRefNamespace(namespace) => namespace,
         StoreReadReply::PlanChange(read) => format!("{:?}", read.map(|read| read.0)),
@@ -2270,6 +2271,7 @@ async fn in_memory_reads_refuse_only_where_they_did_before() {
         },
         StoreReadRequest::TagLocation(1),
         StoreReadRequest::WritingView { ordinal: 1 },
+        StoreReadRequest::RequestShowed { reply: 1, tag: 1 },
         StoreReadRequest::OutputRefNamespace,
         StoreReadRequest::PlanChange {
             generation: Some(1),

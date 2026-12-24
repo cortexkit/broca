@@ -4,15 +4,23 @@
 //! (`EntryFacts::runner_tag_base`, `EntryFacts::legacy_view_seq`), never by replaying the session,
 //! so either read costs a bounded number of lookups whatever the session's length.
 
+use std::sync::Arc;
+
 use broca_core::compaction_provider::view::CompactionView;
+use broca_core::compaction_v2::protocol::view::View;
+use broca_records::record::StoredViewEdit;
 use broca_session_loop::parts::Parts;
 use broca_session_store::backend::SessionBackend;
-use broca_session_store::record::Record;
-use broca_session_store::session::{PageDirection, Session, StoredEntry};
+use broca_session_store::codec::Id128;
+use broca_session_store::idindex::IdKind;
+use broca_session_store::record::{Record, View as StoredView, ViewRef};
+use broca_session_store::session::{PageDirection, Session, SessionError, StoredEntry};
 
 use crate::chat_parts::{closed_rows, Earlier, PartRows, Rows};
 use crate::serve::ServeError;
 use crate::store_open::StoreRuntime;
+use crate::store_reads::{mismatched, StoreReadReply, StoreReadRequest};
+use crate::{LineageKey, LineageRegistry};
 
 /// The type name a first-protocol compaction view keeps as a ledger event on a session converted
 /// from the old log format (`CompactionViewApplied` record).
@@ -186,7 +194,8 @@ impl RunFacts {
 /// a page read asks for the rules of every run on the page: apps reading long histories asked for
 /// thousands of runs' rules again and again (23,392 render config decodes, 625 MB, in the ten
 /// minutes after one restart). Holds at most [`RUN_RULES_KEPT`] runs, the oldest forgotten first.
-static RUN_RULES: std::sync::LazyLock<KeptRules> = std::sync::LazyLock::new(Default::default);
+static RUN_RULES: std::sync::LazyLock<Kept<RulesKey, RunFacts, RUN_RULES_KEPT>> =
+    std::sync::LazyLock::new(Default::default);
 
 const RUN_RULES_KEPT: usize = 16_384;
 
@@ -234,36 +243,83 @@ fn failed(error: String) -> ServeError {
 
 type RulesKey = (broca_session_store::codec::Id128, String);
 
-#[derive(Default)]
-struct KeptRules(std::sync::Mutex<KeptRulesInner>);
+/// At most `N` values, the oldest forgotten first.
+struct Kept<K, V, const N: usize>(std::sync::Mutex<KeptInner<K, V>>);
 
-#[derive(Default)]
-struct KeptRulesInner {
-    rules: std::collections::HashMap<RulesKey, RunFacts>,
-    order: std::collections::VecDeque<RulesKey>,
+struct KeptInner<K, V> {
+    values: std::collections::HashMap<K, V>,
+    order: std::collections::VecDeque<K>,
 }
 
-impl KeptRules {
-    fn lock(&self) -> std::sync::MutexGuard<'_, KeptRulesInner> {
+impl<K, V, const N: usize> Default for Kept<K, V, N> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(KeptInner {
+            values: Default::default(),
+            order: Default::default(),
+        }))
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone, const N: usize> Kept<K, V, N> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, KeptInner<K, V>> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn get(&self, key: &RulesKey) -> Option<RunFacts> {
-        self.lock().rules.get(key).copied()
+    fn get(&self, key: &K) -> Option<V> {
+        self.lock().values.get(key).cloned()
     }
 
-    fn put(&self, key: RulesKey, rules: RunFacts) {
+    fn put(&self, key: K, value: V) {
         let mut kept = self.lock();
-        if kept.rules.insert(key.clone(), rules).is_none() {
+        if kept.values.insert(key.clone(), value).is_none() {
             kept.order.push_back(key);
         }
-        while kept.order.len() > RUN_RULES_KEPT {
+        while kept.order.len() > N {
             if let Some(oldest) = kept.order.pop_front() {
-                kept.rules.remove(&oldest);
+                kept.values.remove(&oldest);
             }
         }
+    }
+}
+
+/// [`tag_location`] in the stored session `key`. One that the store doesn't hold, or whose creation
+/// never committed, holds no part.
+pub(crate) async fn locate(
+    registry: &LineageRegistry,
+    key: &LineageKey,
+    tag: u64,
+) -> Result<broca_core::TagLocation, ServeError> {
+    if let Some(store) = registry.store_holding(key)? {
+        let request = StoreReadRequest::TagLocation(tag);
+        match store.read(registry, key, request).await? {
+            Some(StoreReadReply::TagLocation(location)) => return location,
+            Some(_) => return Err(mismatched()),
+            None => {}
+        }
+    }
+    Ok(broca_core::TagLocation {
+        found: None,
+        indexed_through: u64::MAX,
+    })
+}
+
+/// [`request_showed`] in the stored session `key`.
+pub(crate) async fn showed(
+    registry: &LineageRegistry,
+    key: &LineageKey,
+    reply: u64,
+    tag: u64,
+) -> Result<bool, ServeError> {
+    let Some(store) = registry.store_holding(key)? else {
+        return Ok(false);
+    };
+    let request = StoreReadRequest::RequestShowed { reply, tag };
+    match store.read(registry, key, request).await? {
+        Some(StoreReadReply::RequestShowed(showed)) => showed,
+        Some(_) => Err(mismatched()),
+        None => Ok(false),
     }
 }
 
@@ -273,7 +329,7 @@ impl KeptRules {
 /// is `None` when no part takes the number. The store answers for every message it holds, so the
 /// location says it covers them all (`indexed_through`), and a caller never scans the transcript
 /// for a number the store doesn't hold. A number that a message of an earlier part of the chat
-/// took is found there.
+/// took is found there, and one of a message that an import brought where the request showed it.
 pub(crate) async fn tag_location<B: SessionBackend>(
     session: &Session<B>,
     parts: &dyn Parts,
@@ -288,7 +344,20 @@ pub(crate) async fn tag_location<B: SessionBackend>(
     })
     .await
     .map_err(failed)?;
-    if location.found.is_some() || tag > session.tag_before() {
+    if location.found.is_some() {
+        return Ok(location);
+    }
+    if tag > session.tag_before() {
+        if crate::store_entries::on_contract(session) && session.operations.imported_ids.is_some() {
+            let newest = crate::chat_border::Served::of(session).newest;
+            let found = closed_rows::shown_at(session, newest, tag).await;
+            location.found = match found.map_err(finding)? {
+                Some((ordinal, block)) if imported(session, ordinal).await.map_err(finding)? => {
+                    Some((ordinal - 1, block))
+                }
+                _ => None,
+            };
+        }
         return Ok(location);
     }
     let Some(earlier) = Earlier::of(session, store).map_err(finding)? else {
@@ -322,10 +391,195 @@ async fn shown_in_part(
         }
     }
     // Not numbered by a run of this module: a row another one wrote, here or in its own part.
-    let found = closed_rows::shown_at(rows, tag).await;
+    let found = closed_rows::shown_at(rows, rows.served().newest, tag).await;
     let found = found.map_err(|error| format!("{error:?}"))?;
     Ok(found.map(|(ordinal, block)| (ordinal - 1, block)))
 }
+
+/// Whether no run of the session wrote message `ordinal`.
+async fn imported<B: SessionBackend>(
+    session: &Session<B>,
+    ordinal: u64,
+) -> Result<bool, SessionError> {
+    let entries = Rows::entries(session, ordinal, PageDirection::Forward, 1).await?;
+    let facts = entries.first().and_then(|entry| entry.state.facts.as_ref());
+    Ok(facts.is_some_and(|facts| facts.run_id.is_none()))
+}
+
+/// Whether the request that wrote message `reply` (counting from 0) showed part number `tag`,
+/// which an import brought into the same session: not when the view that the request was sent
+/// under cut the part's message off, left the part out or wrote its text anew, and not when the
+/// request showed no such numbers. A number from before the first message of the reply's own
+/// session isn't checked: `session.output_refs` finds it in the chat's earlier parts, whatever the
+/// session's requests show of those.
+pub(crate) async fn request_showed<B: SessionBackend>(
+    session: &Session<B>,
+    store: Option<&StoreRuntime>,
+    reply: u64,
+    tag: u64,
+) -> Result<bool, ServeError> {
+    let reply = reply + 1;
+    let reading = |error| failed(format!("the request of message {reply}: {error:?}"));
+    if reply >= session.first_ordinal() {
+        let showed = showed_in(session, session.head().session_id, reply, tag).await;
+        return showed.map_err(reading);
+    }
+    let earlier = Earlier::of(session, store).map_err(reading)?;
+    let Some((earlier, named)) =
+        earlier.and_then(|earlier| Some((earlier, earlier.holding(reply)?)))
+    else {
+        return Ok(true);
+    };
+    let rows = earlier.open(named).await?;
+    let showed = showed_in(&rows, rows.session_id(), reply, tag).await;
+    showed.map_err(|_| rows.refused())
+}
+
+/// [`request_showed`] over the rows that hold the reply, message number `reply`.
+pub(crate) async fn showed_in(
+    rows: &impl Rows,
+    session_id: Id128,
+    reply: u64,
+    tag: u64,
+) -> Result<bool, SessionError> {
+    let Some((at, _)) = rows.by_number(tag).await? else {
+        return Ok(true);
+    };
+    let written = rows.entries(reply, PageDirection::Forward, 1).await?;
+    let facts = written.first().and_then(|entry| entry.state.facts.as_ref());
+    // The mark is on no row from before the current compaction contract, whose requests numbered
+    // their parts in another way.
+    let Some(facts) = facts.filter(|facts| facts.render_tags) else {
+        return Ok(false);
+    };
+    let Some(run) = facts.run_id.as_deref() else {
+        return Ok(false);
+    };
+    let run = rows.records_by_id(IdKind::RunId, run).await?;
+    let start = run.iter().find_map(|(seq, record)| {
+        let started = matches!(record, Record::RunStart(_));
+        started.then_some(*seq)
+    });
+    let Some(start) = start else {
+        return Ok(false);
+    };
+    let Some(under) = facts.generated_under.as_deref() else {
+        return Ok(true);
+    };
+    let end = run.iter().find_map(|(seq, record)| {
+        let ended = matches!(record, Record::RunEnd(_));
+        ended.then_some(*seq)
+    });
+    let key = (session_id, under.checksum.clone());
+    let view = match VIEWS.get(&key) {
+        Some(view) => view,
+        None => {
+            let view = view_named(rows, start, end.unwrap_or(u64::MAX), under).await?;
+            VIEWS.put(key, view.clone());
+            view
+        }
+    };
+    // What a view that can't be found showed can't be told, so the number names nothing.
+    let Some(view) = view else {
+        return Ok(false);
+    };
+    if let Some(through) = broca_core::compaction_v2::views::cut_through(&view) {
+        // A cut through a message of an earlier part leaves out nothing of these rows.
+        if let Some(last) = rows.by_mid(through).await? {
+            if at <= last.ordinal {
+                return Ok(false);
+            }
+        }
+    }
+    let stored = rows
+        .compaction_entries(at, PageDirection::Forward, 1)
+        .await?;
+    let Some(stored) = stored.first() else {
+        return Ok(false);
+    };
+    let entry = broca_session_loop::entries::project(stored).map_err(SessionError::Fold)?;
+    Ok(broca_core::compaction_v2::shown::shows(&view, &entry, tag))
+}
+
+/// How many seqs before a run's start are read first for the view that one of its requests was
+/// sent under. A view is accepted shortly before the run that uses it, or lies further back.
+const VIEW_SEQS: u64 = 256;
+/// The most seqs that are read at once on the way back.
+const MOST_VIEW_SEQS: u64 = 8_192;
+
+/// The view `named`, under which a request was sent whose run has the seqs `start` to `end`. The
+/// store keeps a view as its difference to the one before it, and each seal writes the views in
+/// force again in full. So the records are read back from the run until the view can be put
+/// together, and only the views among them are held. `None` when the rows don't hold it.
+async fn view_named(
+    rows: &impl Rows,
+    start: u64,
+    end: u64,
+    named: &ViewRef,
+) -> Result<Option<Arc<View>>, SessionError> {
+    let mut views: Vec<StoredView> = Vec::new();
+    let mut span = VIEW_SEQS;
+    let mut first = start.saturating_sub(span).max(1);
+    let mut last = end;
+    loop {
+        let records = rows.records_between(first, last).await?;
+        let found = records.into_iter().filter_map(|(_, record)| match record {
+            Record::View(view) => Some(view),
+            _ => None,
+        });
+        let older: Vec<StoredView> = found.collect();
+        if !older.is_empty() {
+            views.splice(..0, older);
+            if let Some(view) = put_together(&views, named) {
+                return Ok(Some(Arc::new(view)));
+            }
+        }
+        if first == 1 {
+            return Ok(None);
+        }
+        last = first - 1;
+        span = span.saturating_mul(8).min(MOST_VIEW_SEQS);
+        first = first.saturating_sub(span).max(1);
+    }
+}
+
+/// The view `named` from `views`, which were accepted in this order, when they hold all that it
+/// was made of.
+fn put_together(views: &[StoredView], named: &ViewRef) -> Option<View> {
+    use broca_core::compaction_v2::{fold::restore_view, state::State};
+    let mut state = State::default();
+    for view in views {
+        let edits = serde_json::from_value::<Vec<StoredViewEdit>>(view.edits.parse()).ok()?;
+        let restore = |state: &mut State| {
+            restore_view(
+                state,
+                view.version,
+                view.checksum.clone(),
+                &edits,
+                view.built_through.clone(),
+                view.new_signed.clone(),
+                None,
+            )
+        };
+        // Refused when a seal wrote the view again, or when the one before it isn't among these.
+        if restore(&mut state).is_err() {
+            state = State::default();
+            if restore(&mut state).is_err() {
+                continue;
+            }
+        }
+        if view.version == named.version && view.checksum == named.checksum {
+            return state.latest().cloned();
+        }
+    }
+    None
+}
+
+/// The views that [`view_named`] looked for last, by session and checksum. A page asks for the
+/// view of each reply on it that names an imported output, and most were written under the same.
+static VIEWS: std::sync::LazyLock<KeptViews> = std::sync::LazyLock::new(Default::default);
+
+type KeptViews = Kept<(Id128, String), Option<Arc<View>>, 32>;
 
 /// Where `entry`, which `tag` falls into, shows it, numbered under the rules that `rules` gives
 /// for the run that wrote it.
@@ -427,6 +681,9 @@ async fn view_written_under(
     // A view that doesn't parse is read as none applied.
     Ok(view.ok())
 }
+
+#[cfg(test)]
+mod view_tests;
 
 #[cfg(test)]
 mod block_order_tests {

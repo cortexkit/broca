@@ -2360,6 +2360,17 @@ pub trait ServeHandler: Send + Sync {
         Ok(None)
     }
 
+    /// Whether the request of the model step that wrote message `reply` (counting from 0) showed
+    /// part number `tag`, which a message has that no run of the session wrote.
+    async fn request_showed(
+        &self,
+        _session: &LineageKey,
+        _reply: u64,
+        _tag: u64,
+    ) -> Result<bool, ServeError> {
+        Ok(false)
+    }
+
     /// The namespace output references use. A converted session retains its source log's
     /// lineage even though its history cursors use the new store incarnation.
     async fn output_ref_namespace(
@@ -3079,26 +3090,9 @@ impl ServeHandler for crate::LineageRegistry {
         session: &LineageKey,
         tag: u64,
     ) -> Result<Option<broca_core::TagLocation>, ServeError> {
-        if let Some(store) = self.store_holding(session)? {
-            use crate::store_reads::{StoreReadReply, StoreReadRequest};
-            return match store
-                .read(self, session, StoreReadRequest::TagLocation(tag))
-                .await?
-            {
-                Some(StoreReadReply::TagLocation(location)) => location.map(Some),
-                Some(_) => Err(crate::store_reads::mismatched()),
-                // A session whose creation never committed holds no part.
-                None => Ok(Some(broca_core::TagLocation {
-                    found: None,
-                    indexed_through: u64::MAX,
-                })),
-            };
-        }
-        // A session the store doesn't hold holds no part.
-        Ok(Some(broca_core::TagLocation {
-            found: None,
-            indexed_through: u64::MAX,
-        }))
+        crate::store_output_refs::locate(self, session, tag)
+            .await
+            .map(Some)
     }
 
     async fn output_ref_history_version(
@@ -3129,6 +3123,15 @@ impl ServeHandler for crate::LineageRegistry {
             Some(_) => Err(crate::store_reads::mismatched()),
             None => Ok(incarnation.to_owned()),
         }
+    }
+
+    async fn request_showed(
+        &self,
+        session: &LineageKey,
+        reply: u64,
+        tag: u64,
+    ) -> Result<bool, ServeError> {
+        crate::store_output_refs::showed(self, session, reply, tag).await
     }
 
     async fn store_writing_view(
