@@ -2049,6 +2049,58 @@ cancellation waits for the decision/expiry and the batch's results; an immediate
 can end the wait. V2 Setup, notices and rides finish within their call budgets before the next model request.
 They do not create durable provider-wait states.
 
+**What a stopped answer leaves (`stopped_reply`, llm-runner §6.2).** Broca declares
+`stopped_reply`. For every run that ends `cancelled` while the model is still answering — by
+`run.cancel` with omitted `at` or `at: "now"`, or by `delivery: "interrupt"` — broca keeps three
+rules, and a reader may show the live words it already saw apart from the conversation and say
+the model doesn't have them only because broca declares it:
+
+- **The unfinished reply isn't kept.** None of the step's streamed text, reasoning or partial
+tool-call arguments is written to a transcript record or placed as a message. `session.read`
+(also with `include_originals`), `session.history` (raw and display), `session.entries`,
+`run.result` and `session.subscribe` replay from `"start"` serve nothing of it; live display
+deltas of the step are advisory only, and `RunEnd` clears the step's live replay state. It
+takes no ordinal and no `§N§` part number: ordinals and `tag_base` advance only for placed
+messages. The step's `StepStart` still names an announced `mid` (`g<generation>.<seq>`) that
+was stamped on its live deltas; because no message is placed under it and sequence numbers
+of durable records never repeat, that `mid` resolves to no message (`session.history` with
+`from_mid` refuses it `unknown_mid`) and is never used again — a new run's `StepStart` mints
+its `mid` from its own, later `seq`. Only a step retried within an unended run after a pause
+or restart reuses its announced `mid`, and a person's stop ends the run instead.
+- **The model isn't told.** The next model request carries neither the unfinished part nor a
+sentence saying a person stopped it. It carries the person's next message: for `delivery:
+"interrupt"` the interrupting message itself (durable in the queue before the cancel, ending
+that run `cancelled`, never `interrupted`, and starting the next turn ahead of plain queued
+sends), and for `run.cancel` the next send's message. A cancelled HTTP stream is dropped and
+not retried; a cancelled Codex/ChatGPT websocket attempt also retires its socket and clears its
+continuation receipt, and a continuation is used only when the next request's `input` equals
+the previous request's input plus that response's output items, so `previous_response_id`
+can never carry a dropped reply into the next turn either.
+- **Reads are the truth.** Everything the run keeps is durable in the same barrier as
+`RunEnd{Cancelled}` (or before it, for results of an already-started tool batch), and
+`run_finished` on `session.subscribe` is projected only from that durable end. So what is not
+in `session.read` when `run_finished` arrives, the model never gets; what is kept in
+`session.read` is what the next model request carries. Usage of the stopped step is reported
+as before from `Attempt` evidence (`stopped_usage` / `stopped_after_start`) and the terminal
+ledger `StepEnd` (`stopped: true`, which places no message): `run.result` and `run.status`
+count it in `usage.stopped_steps` with estimated tokens, not in completed `usage.steps`.
+
+Broca dispatches a step's tool calls only after that step's stream has finished and its
+`Assistant` and `StepEnd` are stored, so no tool of an unfinished reply ever starts while the
+reply is still arriving. When a reply's tool batch has already started and the run is
+cancelled, that reply therefore stays with its calls and its results: running ordinary tool
+calls are waited on to their answers, results are recorded as they arrive, provider-held calls
+are closed with a recorded result, and then `BatchEnd` and `RunEnd{Cancelled}` are written
+with no further model step in that run. The next run's model request carries that reply, its
+calls and their results.
+
+Outside these rules are `at: "step_boundary"` (which finishes the current step and its whole
+tool batch and keeps that reply and its results before ending `cancelled`), a step cut by a
+restart or lost connection (sent again), a reply cut at an output limit (§14.7), and a runner
+shutdown or drain (pauses `restart` or ends `interrupted`, never a person's cancel). Broca
+does not declare `stop_all` and refuses `session.stop_all` as `unknown_method`, cancelling
+nothing, so no run ends `cancelled` through `session.stop_all`.
+
 The provider-call watchdog is separate from caller cancellation. A timed-out provider attempt
 ends `Interrupted`, not `Cancelled`. A writer whose sync never returns remains a process-level
 failure for the supervisor, not a bounded close-out; ownership is not released early.

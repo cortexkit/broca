@@ -395,6 +395,8 @@ mod session_class;
 mod signed_floor;
 #[path = "llm_runner_conformance/step_events.rs"]
 mod step_events;
+#[path = "llm_runner_conformance/stopped_reply.rs"]
+mod stopped_reply;
 #[path = "llm_runner_conformance/tool_outcomes.rs"]
 mod tool_outcomes;
 #[path = "llm_runner_conformance/tool_result_cut.rs"]
@@ -2189,6 +2191,8 @@ struct BrocaSubject {
     test_tool_routes: bool,
     /// Runs only the cases of a queued send moved into the running turn: see [`send_promote`].
     only_send_promote: bool,
+    /// Only the kit's `stopped_reply` cases run against the full capability list they need.
+    stopped_reply_only: bool,
     reserved_reader: bool,
     quick_session_direct: bool,
     #[cfg(feature = "test-clock")]
@@ -2219,6 +2223,7 @@ impl BrocaSubject {
             process_kills_disabled: false,
             test_tool_routes: true,
             only_send_promote: false,
+            stopped_reply_only: false,
             reserved_reader: false,
             quick_session_direct: false,
             #[cfg(feature = "test-clock")]
@@ -4039,6 +4044,9 @@ impl LlmRunnerSubject for BrocaSubject {
             // role.describe declares persistent_reasoning (llm-runner 0.10.23). The kit checks the
             // group's one op, session.send; it has no cases that drive the mode.
             Capability::PersistentReasoning,
+            // role.describe declares stopped_reply (llm-runner 0.10.72 §6.2). Its cases drive
+            // `run.cancel` on a held mid-stream reply and compare model requests and reads.
+            Capability::StoppedReply,
         ]
         .into_iter()
         .collect();
@@ -4082,6 +4090,9 @@ impl LlmRunnerSubject for BrocaSubject {
         if self.only_send_promote {
             // Only what these cases need, so that the suite skips the others.
             return send_promote::CAPABILITIES.iter().copied().collect();
+        }
+        if self.stopped_reply_only {
+            return stopped_reply::CAPABILITIES.iter().copied().collect();
         }
         // Two of the cases need an idle session whose queue is held, which only a debug build with
         // the test clock can do.
@@ -4966,9 +4977,12 @@ impl LlmRunnerSubject for BrocaSubject {
         *self.shared.default_text_module.lock().unwrap() = None;
         // A fork's asks extend the same head, and a cut hides earlier assistant messages.
         // Neither can index the script by counting the assistant messages in each request.
+        // A stopped reply is dropped from the transcript too, so its case numbers turns by
+        // the requests the model has received rather than by stored assistant messages.
         if head_cut::uses_numbered_head(session)
             || script.turns.iter().any(|turn| turn.model_failure.is_some())
             || fork_answer::fixture_session(session)
+            || stopped_reply::request_numbered_turns(session)
         {
             self.shared
                 .failure_turns
@@ -5988,6 +6002,7 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
             (name, outcome)
         })
         .chain(tool_result_cut::pins())
+        .chain(stopped_reply::pins())
         .collect()
 }
 
@@ -6157,7 +6172,10 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 175 + send_promote::pins().count());
+    assert_eq!(
+        cases.len(),
+        175 + send_promote::pins().count() + stopped_reply::pins().count()
+    );
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
         for outcome in [
@@ -7797,6 +7815,7 @@ mod held_call_tests {
             process_kills_disabled: true,
             test_tool_routes: false,
             only_send_promote: false,
+            stopped_reply_only: false,
             reserved_reader: false,
             quick_session_direct: false,
             #[cfg(feature = "test-clock")]
