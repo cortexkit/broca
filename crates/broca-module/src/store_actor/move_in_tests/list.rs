@@ -100,8 +100,8 @@ async fn the_list_says_what_the_session_serves() {
         assert_eq!(list.messages.len() as u64, reply.list.unwrap().messages);
         assert_eq!(list.view.as_ref(), Some(&view));
         assert_eq!(list.tag_floor, Some(5_000));
-        assert_eq!(list.source_session, "sample-chat");
-        assert_eq!(list.source_harness, harness);
+        assert_eq!(list.source_session, "source-session");
+        assert_eq!(list.source_harness, plain.header["source"]["harness"]);
         assert_eq!(
             json!(list.project),
             json!({"id": "project-1", "root": "/work/project"})
@@ -291,4 +291,182 @@ async fn a_chat_without_a_message_in_use_has_an_empty_list() {
         (BORDER, "border")
     );
     assert_eq!(actor.session.conversation.placed, BORDER);
+}
+
+/// The first view of a chat that nothing was sealed of has no cut, and its provider says 0 for the
+/// highest number before the messages it kept. The chat's highest number is right as well.
+#[tokio::test]
+async fn a_chat_that_begins_here_takes_a_first_view_without_a_cut() {
+    use crate::store_import::InstallViewCommand;
+    let view = View::seal(1, Vec::new());
+    for (tag_checkpoint, taken) in [(0, true), (5_000, true), (7, false)] {
+        let packed = samples::sample(samples::HARNESSES[0], json!({"tag_floor": 5_000}));
+        let (mut actor, _) = taken_in(packed, None).await;
+        assert_eq!(actor.session.first_ordinal(), 1);
+        let command = StoreCommand::InstallView(Box::new(InstallViewCommand {
+            tag_checkpoint: Some(tag_checkpoint),
+            view: to_raw_value(&view).unwrap(),
+            principal: super::super::import_tests::core(),
+        }));
+        let (outcome, _) = Box::pin(actor.store_command(command)).await;
+        match outcome {
+            StoreOutcome::ViewInstalled(reply) => assert!(taken, "{reply:?}"),
+            other => {
+                assert!(!taken, "{tag_checkpoint}: {other:?}");
+                assert_eq!(refusal(other).code, "tag_checkpoint_mismatch");
+            }
+        }
+    }
+}
+
+/// The chat's messages took numbers above the highest one that its package names, so the provider
+/// is told the highest of both. No later message gets one of them again.
+#[tokio::test]
+async fn the_lists_highest_number_counts_the_messages_in_use() {
+    let texts: Vec<Entry> = (1..=3)
+        .map(|number| {
+            let part = json!([{"kind": "text", "id": "p", "text": "words"}]);
+            let entry = json!({
+                "source_entry": BORDER + number, "source_mid": format!("mid-{number}"),
+                "role": "user", "parts": part, "at_ms": 5, "facts": {"written_at": 5},
+            });
+            serde_json::from_value(entry).unwrap()
+        })
+        .collect();
+    let mut header = header(true);
+    header["compaction"] = compaction(None);
+    for (floor, highest) in [(BORDER_TAG, BORDER_TAG + 3), (500, 500)] {
+        header["tag_floor"] = json!(floor);
+        let packed = Packed::of(&texts, &BTreeMap::new(), header.clone());
+        let (actor, reply) = taken_in(packed, None).await;
+        let list: MoveList = serde_json::from_slice(&list_of(&actor, &reply).await).unwrap();
+        assert_eq!(list.tag_floor, Some(highest));
+    }
+}
+
+/// Two calls of one reply. A person's message holds the second one's result beside words, and the
+/// next message holds only the first one's. Results stand right after the reply here, so the
+/// first message goes on after them, and the second has no row of its own.
+fn results_in_two_messages(last: &str) -> [Entry; 4] {
+    let entry = |number: u64, mid: &str, role: &str, parts: Value| {
+        serde_json::from_value(json!({
+            "source_entry": number, "source_mid": mid, "role": role, "parts": parts,
+            "at_ms": 5, "facts": {"written_at": 5},
+        }))
+        .unwrap()
+    };
+    let call = |id: &str, message: u64| {
+        json!({"kind": "tool", "id": id, "call_id": id, "name": "run", "input": {},
+            "status": "completed", "output": "yes", "output_format": "text",
+            "result_entry": message, "result_index": 0})
+    };
+    let text = |id: &str| json!([{"kind": "text", "id": id, "text": "words"}]);
+    [
+        entry(
+            1,
+            "reply",
+            "assistant",
+            json!([call("c1", 3), call("c2", 2)]),
+        ),
+        entry(2, "mixed", "user", text("1")),
+        entry(3, "later", "user", json!([])),
+        entry(4, last, "user", text("0")),
+    ]
+}
+
+async fn receipt_of(entries: &[Entry]) -> Vec<(String, Option<u64>)> {
+    let packed = Packed::of(entries, &BTreeMap::new(), header(false));
+    let (actor, _) = taken_in(packed, None).await;
+    let receipt = actor.session.import_receipt().await.unwrap().unwrap();
+    let moves = receipt.moves.into_iter();
+    moves.map(|moved| (moved.mid, moved.ordinal)).collect()
+}
+
+/// The receipt names every message of the source once, also one that has no row of its own, and
+/// the rows that were added.
+#[tokio::test]
+async fn a_message_without_a_row_is_still_named() {
+    let named = |mid: &str, ordinal| (mid.to_owned(), ordinal);
+    assert_eq!(
+        receipt_of(&results_in_two_messages("after")).await,
+        [
+            named("reply", Some(1)),
+            named("xmove-012.2", Some(2)),
+            named("xmove-012.3", Some(3)),
+            named("mixed", Some(4)),
+            named("later", None),
+            named("after", Some(5)),
+        ]
+    );
+}
+
+/// An added row's id is made of the move's name and the row's number. A message of the chat can
+/// have that id from an earlier move of the same name, so the row gets another one.
+#[tokio::test]
+async fn an_added_row_takes_no_id_that_the_chat_has() {
+    let moves = receipt_of(&results_in_two_messages("xmove-012.2")).await;
+    let added = moves.iter().find(|(_, ordinal)| *ordinal == Some(2));
+    assert_eq!(added.unwrap().0, "xmove-012.11");
+    assert_eq!(moves.last().unwrap(), &("xmove-012.2".to_owned(), Some(5)));
+}
+
+/// A text that went out with a tool's result, from a source that doesn't say in which ways it was
+/// allowed to: it was allowed this one.
+#[tokio::test]
+async fn a_text_sent_with_a_result_may_go_with_a_result() {
+    let call = json!([{"kind": "tool", "id": "0", "call_id": "c1", "name": "run", "input": {},
+        "status": "completed", "output": "yes", "output_format": "text",
+        "delivered": [{"sender": "example-module", "text": "a reminder", "text_bytes": 10,
+            "send_id": "s-1"}]}]);
+    let entry = json!({"source_entry": 1, "source_mid": "reply", "role": "assistant",
+        "parts": call, "at_ms": 5, "facts": {"written_at": 5}});
+    let entry: Entry = serde_json::from_value(entry).unwrap();
+    let packed = Packed::of(&[entry], &BTreeMap::new(), header(false));
+    let (actor, _) = taken_in(packed, None).await;
+    let records = actor.session.open_log_records().await.unwrap();
+    let mut rides = records.iter().filter_map(|(_, record)| match record {
+        broca_session_store::record::Record::ResultAppend(append) => append.ride.as_ref(),
+        _ => None,
+    });
+    assert_eq!(rides.next().unwrap().forms, ["tool_result"]);
+    assert!(rides.next().is_none());
+}
+
+/// Nothing of a young chat is sealed. Its list has no border and names every message, and the view
+/// that its source applied comes along, unless it cuts: a cut needs a border before it.
+#[tokio::test]
+async fn a_chat_with_nothing_sealed_has_a_list_without_a_border() {
+    let message = json!({
+        "source_entry": 1, "source_mid": "mid-1", "role": "user", "at_ms": 5,
+        "parts": [{"kind": "text", "id": "p", "text": "words"}], "facts": {"written_at": 5},
+    });
+    let message: Entry = serde_json::from_value(message).unwrap();
+    let packed = |view: &View| {
+        let mut header = json!({"tag_floor": 0, "sealed": {"parts": []}});
+        header["compaction"] = compaction(Some(view));
+        Packed::of(std::slice::from_ref(&message), &BTreeMap::new(), header)
+    };
+    let view = View::seal(3, Vec::new());
+    let (actor, reply) = taken_in(packed(&view), None).await;
+    let bytes = list_of(&actor, &reply).await;
+    let list: MoveList = serde_json::from_slice(&bytes).unwrap();
+    check(&list).unwrap();
+    let sent: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(sent.get("sealed_through"), None);
+    assert_eq!((list.border(), list.view.as_ref()), (None, Some(&view)));
+    let rows: Vec<_> = list.messages.iter().map(|row| row.entry.ordinal).collect();
+    assert_eq!(rows, [1]);
+    assert_eq!((list.newest.ordinal, list.tag_floor), (1, Some(1)));
+
+    let through = "mid-1".into();
+    let cut = View::seal(3, vec![Edit::new(1, EditOp::Cut { through })]);
+    let packed = Arc::new(packed(&cut));
+    let mut actor = empty(None).await;
+    let command = command(&packed, packed.request(), Told::default());
+    let refused = refusal(asked(&mut actor, command).await);
+    assert_eq!(refused.code, "harness_move_package_invalid");
+    assert_eq!(
+        refused.detail,
+        Some(json!({"reason": "invalid_compaction"}))
+    );
 }

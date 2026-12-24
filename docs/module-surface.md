@@ -3280,9 +3280,23 @@ principal and the scope that the daemon stamped on the route.
   the chat had accepted before runs to its end.
 - An export stores only a receipt. Each page is cut from a package made again from the frozen
   session, so the same bytes come after a restart. A package can be read for 24 hours, and until
-  the freeze is lifted, the session is left or the package is released.
+  the freeze is lifted, a later freeze seals more messages, the session is left or the package is
+  released.
+- A freeze with `sealed` seals the messages before the cut of the applied view. The same move may
+  ask again under a new `request_key`, for example after the chat was summarized: broca then
+  applies the newer view and answers the later end of the sealed messages. The first key keeps its
+  answer.
+- A chat that never closed a message answers an empty list of parts. Its package holds every
+  message, and it needs no part afterwards. When a view cuts but nothing before its cut can be
+  sealed, `idle` comes without `sealed`, and the export is refused `sealed_history_unavailable
+  {reason: "cut_not_sealed"}`.
 - An import reads the package of another runner on a route to that runner's `llm-runner/v1` role,
   and a package of broca itself directly. It publishes the new session whole or not at all.
+- A message that reached the chat before it moved isn't run again. A `session.send` with the
+  `client_message_id` and the sender of a message that came along, or of one of the newest 4,096
+  sealed messages of broca's last session of the chat, is answered as delivered with that
+  message's id. For sealed messages this holds for seven days before and after the import. The
+  same ids with another text are refused `send_id_reuse {field: "client_message_id"}`.
 - `harness_move.abort` in the old session lifts the freeze. In the new session it deletes what the
   same move brought there, as long as no message was sent to it; after that it is refused
   `harness_move_started`. For any other move it changes nothing and answers `{}`.

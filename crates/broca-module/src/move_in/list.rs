@@ -32,8 +32,9 @@ pub(crate) struct Context<'a> {
     pub package: &'a Package,
     pub compaction: &'a Compaction,
     pub setup: MoveSetup,
-    /// The chat's last sealed message, and the same as readers of entries know it.
-    pub border: (&'a sealed::SealedThrough, Cursor),
+    /// The chat's last sealed message, and the same as readers of entries know it. `None` for a
+    /// chat that has none.
+    pub border: Option<(&'a sealed::SealedThrough, Cursor)>,
     pub now_ms: u64,
 }
 
@@ -54,38 +55,45 @@ pub(crate) fn seal(
     let tag_floor = context.package.tag_floor.max(converted.tag_through);
     let places = &converted.places.messages;
     let model = &context.request.model;
-    let (border, newest) = &context.border;
-    let newest = match entries.last() {
-        Some(last) => Cursor::new(last.ordinal, &last.mid, &last.digest),
-        None => newest.clone(),
-    };
+    let (border, sealed_newest) = context.border.unzip();
+    let newest = entries.last();
+    let newest = newest.map(|last| Cursor::new(last.ordinal, &last.mid, &last.digest));
+    let newest = newest
+        .or(sealed_newest)
+        .ok_or_else(|| unmade("the chat has no message".into()))?;
     let source = &context.package.header.source;
+    let source_session = context.package.header.source_session();
+    let source_session = source_session.map_err(|error| unmade(error.to_string()))?;
+    let facts = MoveContext {
+        session: SessionRef::new(
+            &context.setup.runner,
+            &context.destination.harness,
+            &context.destination.session,
+        ),
+        source_harness: source.harness.clone(),
+        source_session: source_session.to_owned(),
+        preset: context.compaction.preset.clone(),
+        project: context
+            .project
+            .map(|project| MoveProject::new(&project.id, &project.root)),
+        model: ModelRef::new(&model.provider, &model.model),
+        context_window: context.setup.context_window,
+        output_reserve: context.setup.output_reserve,
+        rules: context.setup.rules.clone(),
+        now: context.now_ms,
+        tag_floor: Some(tag_floor),
+    };
     let through = &context.package.header.through;
-    let mut list = MoveList::new(
-        MoveContext {
-            session: SessionRef::new(
-                &context.setup.runner,
-                &context.destination.harness,
-                &context.destination.session,
-            ),
-            source_harness: source.harness.clone(),
-            source_session: source.session_ref.clone(),
-            preset: context.compaction.preset.clone(),
-            project: context
-                .project
-                .map(|project| MoveProject::new(&project.id, &project.root)),
-            model: ModelRef::new(&model.provider, &model.model),
-            context_window: context.setup.context_window,
-            output_reserve: context.setup.output_reserve,
-            rules: context.setup.rules.clone(),
-            now: context.now_ms,
-            tag_floor: Some(tag_floor),
-        },
-        SealedThrough::new(border.ordinal, &border.mid, border.tag_checkpoint),
-        EntryRef::new(through.source_entry, &through.mid),
-        newest,
-        rows(&context.package.entries, places, &entries),
-    );
+    let through = EntryRef::new(through.source_entry, &through.mid);
+    let rows = rows(&context.package.entries, places, &entries);
+    let mut list = match border {
+        Some(border) => {
+            let border = SealedThrough::new(border.ordinal, &border.mid, border.tag_checkpoint);
+            MoveList::new(facts, border, through, newest, rows)
+        }
+        // Nothing of the chat is sealed, so the list names all its messages.
+        None => MoveList::without_border(facts, through, newest, rows),
+    };
     list.view.clone_from(&context.package.view);
     check(&list).map_err(|error| match error {
         CheckError::MessageIdRepeated { row } => id_repeated(&list.messages[row].entry.mid),
@@ -128,8 +136,9 @@ fn rows(entries: &[DecodedEntry], places: &[MessagePlace], stored: &[Entry]) -> 
 fn source(decoded: &DecodedEntry, place: &MessagePlace, row: Option<&Entry>) -> SourceEntry {
     let parts = decoded.entry.parts.iter().zip(&place.parts);
     let parts = parts.map(|(part, to)| {
-        let block = to.block.filter(|block| block.row == place.listed_with);
-        let id = block.map(|block| block.block.to_string());
+        // A message whose parts became blocks is listed with the row that has them. One that is
+        // listed with another row has no part here, only results.
+        let id = to.block.map(|block| block.block.to_string());
         // An empty text is a block that no reader of entries is served.
         let stored = row
             .zip(id.as_ref())
