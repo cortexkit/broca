@@ -514,6 +514,7 @@ impl broca_core::tool_plane::ToolPlane for GatedTools {
                     ),
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: true,
                 },
                 code: "tool_major_changed".into(),

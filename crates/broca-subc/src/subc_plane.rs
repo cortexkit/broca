@@ -2438,6 +2438,7 @@ impl SubcToolPlane {
                     output,
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: true,
                 };
                 self.fence
@@ -3540,6 +3541,7 @@ impl SubcToolPlane {
             output: ToolOutput::module_unavailable(module_id, code, detail),
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: true,
         };
         self.fence
@@ -3562,6 +3564,7 @@ impl SubcToolPlane {
             output: broca_core::tool_plane::permanent_refusal_output(code, detail),
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: true,
         };
         self.fence
@@ -4587,6 +4590,7 @@ fn route_failure_result(call: &ToolCall, message: String) -> ToolResult {
         output: ToolOutput::error(message),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }
@@ -4838,6 +4842,7 @@ fn map_text_call_tool_result(
         output,
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error,
     }
 }

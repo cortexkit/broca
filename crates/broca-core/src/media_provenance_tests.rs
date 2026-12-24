@@ -27,6 +27,7 @@ fn parts_result(parts: Vec<ToolOutputPart>) -> ContentBlock {
         output: ToolOutput::Parts { parts },
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: false,
     })
 }

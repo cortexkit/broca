@@ -1022,6 +1022,7 @@ async fn an_imported_call_keeps_its_facts_beside_a_local_one_with_its_key() {
                         },
                         cut: None,
                         provider_error_code: None,
+                        refused: false,
                         is_error: false,
                     },
                     finished_at_ms: Some(2_100),

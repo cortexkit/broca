@@ -109,6 +109,7 @@ fn result(id: &str) -> ContentBlock {
         is_error: false,
         cut: None,
         provider_error_code: None,
+        refused: false,
     })
 }
 

@@ -415,6 +415,7 @@ fn convert_tool_response(part: &Value, omitted_images: &mut usize) -> Option<Too
         output,
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error,
     })
 }

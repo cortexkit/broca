@@ -55,6 +55,7 @@ fn outage_result(tool_call_id: &str) -> ToolResult {
         output: ToolOutput::module_unavailable("aft", OUTAGE_CODE, OUTAGE_DETAIL),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }
@@ -86,6 +87,7 @@ fn plain_error_result(tool_call_id: &str) -> ToolResult {
         output: ToolOutput::error("plain failure"),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }

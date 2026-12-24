@@ -130,6 +130,7 @@ async fn harness_freeze_keeps_a_persons_pause_while_a_tools_call_is_held() {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         },
     );

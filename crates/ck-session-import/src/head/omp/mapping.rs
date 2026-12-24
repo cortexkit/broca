@@ -202,6 +202,7 @@ impl<'a, 'b> Converter<'a, 'b> {
                             output: ToolOutput::Parts { parts },
                             cut: None,
                             provider_error_code: None,
+                            refused: false,
                             is_error: source["isError"] == true,
                         }));
                         Role::Tool

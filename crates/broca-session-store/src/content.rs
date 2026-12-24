@@ -855,23 +855,28 @@ impl Value for ToolResult {
             is_error,
             cut,
             provider_error_code,
+            refused,
         } = self;
         put_req(out, 1, false, tool_call_id);
         crate::codec::put_one(out, 2, false, output);
         put_req(out, 3, false, is_error);
         put_opt(out, 4, false, cut);
         put_opt(out, 5, false, provider_error_code);
+        // An older reader skips this field and counts the result as a failure in its repetition
+        // guidance, as it did before the field existed.
+        put_req(out, 6, false, refused);
     }
     fn read(raw: Raw<'_>) -> Result<Self, DecodeError> {
         const AT: &str = "ToolResult";
         let (mut id, mut output, mut is_error) = (None, None, None);
-        let (mut cut, mut provider_error_code) = (None, None);
+        let (mut cut, mut provider_error_code, mut refused) = (None, None, None);
         read_fields(raw, AT, |f| match f.number {
             1 => take_req(&mut id, f, AT),
             2 => take_one(&mut output, f, AT),
             3 => take_req(&mut is_error, f, AT),
             4 => take_one(&mut cut, f, AT),
             5 => take_req(&mut provider_error_code, f, AT),
+            6 => take_req(&mut refused, f, AT),
             _ => skip_unknown(f, AT),
         })?;
         Ok(ToolResult {
@@ -880,6 +885,7 @@ impl Value for ToolResult {
             is_error: finish_req(is_error, AT)?,
             cut,
             provider_error_code,
+            refused: finish_req(refused, AT)?,
         })
     }
 }

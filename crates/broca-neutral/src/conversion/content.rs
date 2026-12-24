@@ -189,6 +189,7 @@ pub(super) fn encode_result(
             is_error,
             cut: form.and_then(|form| form.cut),
             provider_error_code: None,
+            refused: false,
         },
         attachments,
     ))

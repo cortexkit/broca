@@ -172,6 +172,7 @@ fn close_submit_batch(records: &mut Vec<Record>, run_id: &str, pending: &Pending
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             };
             terminal(

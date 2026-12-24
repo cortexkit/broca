@@ -565,6 +565,7 @@ fn convert_tool(part: &Value) -> (ToolCall, Option<ToolResult>) {
                 output,
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error,
             })
         }
@@ -578,6 +579,7 @@ fn convert_tool(part: &Value) -> (ToolCall, Option<ToolResult>) {
             ),
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: true,
         }),
         _ => None,

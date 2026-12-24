@@ -857,6 +857,15 @@ The `llm-runner/v1` role ops (`role.describe`, `session.head`, `run.result`, `ru
   call if the previous 19 settled results were identical. A different result resets the stop
   count. Parallel sibling calls don't wait for one another; if the streak crosses 20 inside
   a parallel batch, broca checks it at the next batch boundary.
+  A call that was refused before its tool ran is not a failure of the tool. That is a call a
+  `pre_tool` hook refused (`pre_tool_denied`, `pre_tool_unavailable`), one the approval policy
+  denied, and a held call its provider settled `not_started`, whatever the reason. Its result
+  never gets a note, since every note suggests another way to the goal. It neither adds to nor
+  clears the counts behind the notes about failures and unchanged results, so failures before
+  and after it count together. It counts as before towards `tool_loop`. An unknown tool, invalid
+  arguments, an unreachable tool and a provider's refusal of a call it received still count as
+  failures. The mark is stored with the result and is on no page, entry, event, digest or move
+  package; results stored before it existed keep the notes they were sent with.
 - `session.baseline` and the admitting send's `baseline`: sessions are admitted without a fetch
   plan, so `items` is empty and `composition_digest` absent; `tool_names` are the first
   episode's tools; both generations are 0. The send reply carries it only when the session's

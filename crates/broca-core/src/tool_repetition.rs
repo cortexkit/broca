@@ -290,6 +290,13 @@ impl RepetitionObserver {
         let count = self.consecutive.observe_digests(call, input, output);
         self.cycle_window
             .push(SettledDigest::from_digests(&call.tool_name, input, output));
+        // A refused call never reached its tool, so its result tells nothing about the tool, and
+        // every guidance text suggests another way to the goal, which would be advice to get
+        // around the refusal. The counters above still take it: they stop a run that keeps
+        // repeating a refused call.
+        if result.refused {
+            return RepetitionVerdict::Quiet;
+        }
         self.with_consecutive_warning(
             call,
             result_bytes(&result.output).as_ref(),
@@ -563,6 +570,9 @@ impl RepetitionFold {
 }
 
 #[cfg(test)]
+mod refused_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -590,6 +600,7 @@ mod tests {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             })],
         );
@@ -812,6 +823,7 @@ mod tests {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             })],
         );
@@ -989,6 +1001,7 @@ mod prompt_fold_tests {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error,
         })
     }

@@ -28,6 +28,7 @@ mod older_records;
 mod one_barrier;
 mod one_end;
 mod outcomes;
+mod refused;
 mod repeated_ids;
 mod replays;
 mod unchanged;
@@ -178,6 +179,7 @@ impl Script {
             output,
             cut: None,
             provider_error_code: None,
+            refused: false,
         };
         let text = |text: &str| done(ToolOutput::Text { text: text.into() });
         Some(match &self.answers[id] {
@@ -596,6 +598,7 @@ impl Side {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             },
         );

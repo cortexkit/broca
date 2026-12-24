@@ -100,6 +100,7 @@ fn every_family_renders_parts_as_ordered_carrier_markers() {
                                 output,
                                 cut: None,
                                 provider_error_code: None,
+                                refused: false,
                                 is_error,
                             })],
                         ),

@@ -190,6 +190,7 @@ async fn a_held_release_follows_its_durable_steer(ordered: bool) {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         },
     );
@@ -698,6 +699,7 @@ async fn a_batch_parked_again_on_its_next_hold_asks_for_the_waiting_steer() {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         },
     );

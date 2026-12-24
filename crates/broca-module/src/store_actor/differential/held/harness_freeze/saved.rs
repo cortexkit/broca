@@ -54,6 +54,7 @@ fn answer(call: &str) -> ToolResult {
         },
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: false,
     }
 }
