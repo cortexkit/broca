@@ -59,6 +59,7 @@ pub mod served_history;
 
 pub use context::state_for_terminal;
 pub use replay::RunAttribution;
+pub mod network;
 pub mod resume;
 pub mod run;
 pub mod saved_reset_wait;

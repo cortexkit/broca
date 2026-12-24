@@ -286,6 +286,7 @@ pub(super) fn open_batch_close_out<W: Writer>(
                             },
                             cut: None,
                             provider_error_code: None,
+                            refused: false,
                             is_error: false,
                         },
                         CallOutcome::Interrupted,

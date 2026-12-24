@@ -871,6 +871,7 @@ fn tool_routes_answer_suffix_preserves_structured_error_and_existing_parts() {
         },
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     };
     assert!(target_answered(&result));
@@ -909,6 +910,7 @@ fn tool_routes_an_oversized_target_refusal_keeps_where_it_ran() {
         tool_call_id: ToolCallId("read".into()),
         cut: Some(cut),
         provider_error_code: Some("permission_denied".into()),
+        refused: false,
         is_error: true,
         output: ToolOutput::error(message.clone()),
     };

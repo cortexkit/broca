@@ -214,6 +214,7 @@ impl Intake {
                         },
                         cut: None,
                         provider_error_code: None,
+                        refused: false,
                         is_error: false,
                     })
                 }),
@@ -614,6 +615,47 @@ async fn resumes(store: bool, cipher: Cipher) {
 
 async fn new_storage_feed_resumes_held_run_and_duplicate_is_noop(cipher: Cipher) {
     resumes(true, cipher).await;
+}
+
+/// A late answer that comes while the program already waits for its restart stays with the feed:
+/// the paused run doesn't take it, health doesn't call the delivery stuck, and the next program
+/// goes on with it.
+#[tokio::test]
+async fn a_late_answer_during_the_drain_waits_for_the_next_program() {
+    let initial = Side::new(
+        true,
+        Cipher::None,
+        vec![super::super::super::tests::read_step("m1")],
+    )
+    .await;
+    initial.send().await;
+    initial.idle().await;
+    let draining = initial.restarted().await;
+    draining.registry.route_status(&draining.key).await.unwrap();
+    draining.idle().await;
+    let rig = Intake::new(&draining).await;
+    rig.feed.entries.lock().unwrap().truncate(1);
+    draining.registry.begin_accepting_drain(u64::MAX);
+    for _ in 0..4 {
+        rig.tick().await;
+    }
+    assert_eq!(rig.delivery.calls.load(Ordering::SeqCst), 4);
+    assert!(rig.intake.stuck_deliveries().is_empty());
+    assert!(rig.feed.acks.lock().unwrap().is_empty());
+    // A run that waits for a tool reads as running.
+    assert_eq!(draining.result().await["state"], "active");
+
+    let next = draining.restarted().await;
+    next.registry.route_status(&next.key).await.unwrap();
+    next.idle().await;
+    let rig = Intake::with_store(&next, rig.key.clone(), rig.store.clone());
+    rig.tick().await;
+    next.idle().await;
+    assert_eq!(next.result().await["state"], "completed");
+    assert_eq!(rig.feed.acks.lock().unwrap().len(), 1);
+    assert!(initial.registry.stop_and_seal().await);
+    assert!(draining.registry.stop_and_seal().await);
+    assert!(next.registry.stop_and_seal().await);
 }
 
 #[tokio::test]

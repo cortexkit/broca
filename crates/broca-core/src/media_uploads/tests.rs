@@ -150,6 +150,80 @@ fn begin_refuses_a_session_with_128_live_uploads() {
     assert_eq!(snapshot(&root), before);
 }
 
+/// An accepted send has its own copy of what it named, so the upload stops counting: a session can
+/// send any number of attachments within an hour. It stays readable until then, as a send that is
+/// repeated reads it again.
+#[test]
+fn a_sent_upload_no_longer_counts_against_the_session() {
+    let (root, uploads) = fixture();
+    let owner = identity();
+    let mut last = String::new();
+    for _ in 0..SESSION_UPLOAD_MAX {
+        last = uploads
+            .begin(&owner, &request(b"abc"), 10)
+            .unwrap()
+            .upload_id;
+    }
+    let sent = [last.clone()];
+    // Not committed yet, so no send can have named it.
+    uploads.mark_sent(&owner, &sent, 10).unwrap();
+    uploads.append(&owner, &last, 0, b"abc", 10).unwrap();
+    uploads.commit(&owner, &last, 10).unwrap();
+    let full = |identity: &BindIdentity| uploads.begin(identity, &request(b"abc"), 11);
+    assert_eq!(full(&owner).unwrap_err().code, "transient");
+    let foreign = BindIdentity {
+        session: "other".into(),
+        ..identity()
+    };
+    uploads.mark_sent(&foreign, &sent, 11).unwrap();
+    uploads.mark_sent(&owner, &["unknown".into()], 11).unwrap();
+    assert_eq!(full(&owner).unwrap_err().code, "transient");
+
+    uploads.mark_sent(&owner, &sent, 11).unwrap();
+    uploads.mark_sent(&owner, &sent, 11).unwrap();
+    full(&owner).expect("the sent upload made room for one more");
+    assert_eq!(full(&owner).unwrap_err().code, "transient");
+    let end = 10 + RETENTION_SECONDS;
+    uploads.read_committed(&owner, &last, end - 1).unwrap();
+
+    let marker = root.join("media-uploads/sent").join(&last);
+    assert!(marker.exists());
+    uploads.remove_expired(end).unwrap();
+    assert!(!marker.exists(), "the marker goes with its upload");
+    assert_eq!(
+        uploads.read_committed(&owner, &last, end).unwrap_err().code,
+        "unknown_upload"
+    );
+}
+
+#[test]
+fn a_sent_upload_no_longer_counts_against_all_sessions() {
+    let (_root, uploads) = fixture();
+    let session = |n: u64| BindIdentity {
+        session: format!("session-{n}"),
+        ..identity()
+    };
+    let whole = |n| wire::UploadBeginRequest::new("video/mp4", UPLOAD_MAX, format!("{n:064x}"));
+    let mut last = String::new();
+    let sessions = GLOBAL_MAX / UPLOAD_MAX;
+    for n in 0..sessions {
+        last = uploads.begin(&session(n), &whole(n), 10).unwrap().upload_id;
+    }
+    let more = session(sessions);
+    let refused = uploads.begin(&more, &whole(0), 11).unwrap_err();
+    assert_eq!(
+        refused.reservation_retry.unwrap().cause,
+        "upload_staging_full"
+    );
+    // Committed without its 64 MiB: only the reserved size counts.
+    let owner = session(sessions - 1);
+    let mut meta = uploads.load(&owner, &last, 11).unwrap();
+    meta.committed = true;
+    uploads.save(&last, &meta).unwrap();
+    uploads.mark_sent(&owner, &[last], 11).unwrap();
+    uploads.begin(&more, &whole(0), 11).unwrap();
+}
+
 #[test]
 fn begin_reclaims_128_expired_committed_uploads() {
     let (root, uploads) = fixture();

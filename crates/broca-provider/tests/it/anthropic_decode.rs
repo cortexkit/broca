@@ -22,6 +22,7 @@ fn assistant_and_system_tool_results_remain_dropped() {
         },
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: false,
     });
     let opts = CallOptions::new(vec![

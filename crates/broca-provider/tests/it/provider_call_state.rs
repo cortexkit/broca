@@ -90,6 +90,7 @@ fn next_request(message: &AssistantMessage) -> CallOptions {
                 output: ToolOutput::Text { text: "ok".into() },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             })
         })

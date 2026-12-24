@@ -622,6 +622,7 @@ impl HeldScript {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         });
     }
@@ -911,6 +912,7 @@ impl ToolPlane for Spy {
                     output: ToolOutput::module_unavailable("aft", "module_warming", "test refusal"),
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: true,
                 });
             }
@@ -982,6 +984,7 @@ impl ToolPlane for Spy {
                     },
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: false,
                 },
                 carrier: "provider".into(),
@@ -1000,6 +1003,7 @@ impl ToolPlane for Spy {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             });
         }
@@ -1012,6 +1016,7 @@ impl ToolPlane for Spy {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             });
         }
@@ -1023,6 +1028,7 @@ impl ToolPlane for Spy {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             });
         }
@@ -1033,6 +1039,7 @@ impl ToolPlane for Spy {
                 output: ToolOutput::error("no such file"),
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: true,
             });
         }
@@ -1111,6 +1118,7 @@ async fn photo(ctx: &BatchCtx, call: &ToolCall) -> DispatchResult {
         output: ToolOutput::Parts { parts },
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: false,
     })
 }

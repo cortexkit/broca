@@ -211,6 +211,10 @@ Routing is resolved from each model row's `wire.npm`, `wire.api` and optional
 such as `openai.responses`. An unstated endpoint, or an unsupported
 package, shape or family token, refuses a new send with the model and the
 missing fact named. Native defaults are now published as curated facts, not local endpoint pins.
+A row whose `model.type` is exactly `realtime` is a model for live calls. A chat with it is refused
+before anything is written or sent (`open_failed`, class `permanent`), whatever `wire.family` says,
+like a chat with a model whose stated `model.kind` isn't `chat`. Such a row never decides how its
+provider's other models are routed.
 Code Assist and Meta subscription credentials permanently select their own required
 client protocol and endpoint. Go rows that Pi does not route have no published
 `wire.api`; they refuse because that fact is missing, with the model and missing fact
@@ -298,7 +302,8 @@ overridden.
 
 Broca's HELLO `routing/v1` slot declares one harness, `broca`, with `output_cap`.
 `role.describe {"serves": true}` returns its current provider and model lists, including ChatGPT
-logins (`openai`). OpenAI and Anthropic API keys use the vault's `openai-platform` and
+logins (`openai`). Models that take no chat, such as models for live calls, are left out. OpenAI
+and Anthropic API keys use the vault's `openai-platform` and
 `anthropic-platform` account provider ids. OpenCode Zen routes are not placed on broca.
 
 Broca reads the loaded catalog and its own vault listing for this answer. If it cannot give a
@@ -854,6 +859,15 @@ The `llm-runner/v1` role ops (`role.describe`, `session.head`, `run.result`, `ru
   call if the previous 19 settled results were identical. A different result resets the stop
   count. Parallel sibling calls don't wait for one another; if the streak crosses 20 inside
   a parallel batch, broca checks it at the next batch boundary.
+  A call that was refused before its tool ran is not a failure of the tool. That is a call a
+  `pre_tool` hook refused (`pre_tool_denied`, `pre_tool_unavailable`), one the approval policy
+  denied, and a held call its provider settled `not_started`, whatever the reason. Its result
+  never gets a note, since every note suggests another way to the goal. It neither adds to nor
+  clears the counts behind the notes about failures and unchanged results, so failures before
+  and after it count together. It counts as before towards `tool_loop`. An unknown tool, invalid
+  arguments, an unreachable tool and a provider's refusal of a call it received still count as
+  failures. The mark is stored with the result and is on no page, entry, event, digest or move
+  package; results stored before it existed keep the notes they were sent with.
 - `session.baseline` and the admitting send's `baseline`: sessions are admitted without a fetch
   plan, so `items` is empty and `composition_digest` absent; `tool_names` are the first
   episode's tools; both generations are 0. The send reply carries it only when the session's
@@ -1023,6 +1037,15 @@ request. A run already paused on the Spending Tracker's verdict ends that way to
 is gone, and stays paused while broca cannot rebuild its estimate for any other reason.
 Flex reserves at the Standard price, though it needs its own.
 
+If the catalog has no Standard price for the model, broca can't estimate the step. To a Spending
+Tracker that declares `budget-unpriced/v1` and `budget-unpriced-extend/v1` it says so: the step's
+`budget.verdict` leaves `est_cost_nanos` out. Any other gets an estimate of 0. The two questions
+have different ids, `<run id>:step-<n>:unpriced` and `<run id>:step-<n>`, so an id always stands
+for one form. A step that paused the run is asked about again under the id of its first question,
+also after a restart and also when the catalog has learned or lost the price since. If the longer
+id would exceed the contract's 128 bytes, the step gets an estimate of 0. The question that opens
+the run's hold buys nothing and always has an estimate of 0.
+
 A refusal fallback is a second paid request: before broca sends one, it needs a price for its own
 model and a reservation of its own (`<run id>:step-<n>:fallback-<k>`, on the run's hold, asked for
 with `card: "never"`). Without either, the fallback is not sent and the model's refusal stands.
@@ -1071,6 +1094,10 @@ tools, messages, `cache_control` markers and their TTLs, adaptive thinking, effo
 byte-identical. The caller schedules and caps warms; broca performs each one exactly and reports
 what it cost.
 
+- **Who.** The session's owner. In a session that a local program started, that is this program
+  alone; a module is refused `scope_owner_mismatch`, though it may cancel a run there. The
+  `session.upload_*` operations follow the same rule, and also admit the modules listed under `senders`
+  in the plan the session was started with.
 - **Base.** While a run is generating, the exact bytes its in-flight attempt sent (their digest
   is the `request_body_sha256` that attempt's `model_attempt_finished` records). Otherwise the
   session's last request, rebuilt from its records and rendered from the frozen config; it is sent
@@ -1605,7 +1632,9 @@ In the contract's order (`SendRequest::check_reasoning_mode`):
   `capability.persistent_reasoning: true` (absent and `false` alike, and a model reached through
   an endpoint override, which has no row); a route other than the OpenAI Responses family (API
   key) or the ChatGPT Responses family (sign-in); and, on a ChatGPT sign-in, a models-endpoint
-  answer without `persistent_turn_budget` for the model or not listing it.
+  answer without `persistent_turn_budget` for the model or not listing it. A
+  `persistent_cost_budget` in its place is read, and the message then names it, but no run is
+  admitted with one yet.
 - `invalid_params` with `detail.field: "reasoning_mode"`: the model and route take the mode
   but the send asks for no tools (`RunControl::send_disabled_tools`): it carries `tools: []`,
   or, on a planless session, leaves its tools out after a latest run that was itself sent
@@ -2063,6 +2092,41 @@ keep their existing behavior and omit this diagnostic.
   recorded: after a restart a queued send asks again by itself, and an interrupted step is sent
   again. A send started directly, whose caller waits for the answer, is refused at once with
   `resets_at_ms`.
+- **Waiting without a network:** a model request that couldn't connect is tried again for 30
+  minutes, and then the step ends with the transient `connection_failed`. Before each new try the
+  runner asks whether this computer has a network at all. It has one when a provider answered any
+  run of this process after the failure, when a TCP connection to the request's own host and port
+  opens, or when one to `models.cortexkit.io:443` does. These connections carry no bytes; each
+  gets 3 seconds, one question is asked at a time for the whole process, and an answer stands for
+  10 seconds. While the answer is no, no attempt is made or recorded, the question is asked again
+  every 15 seconds, and the step waits without a limit. Once it is yes, the request goes out at
+  once, with the bytes rendered at first and a token that is valid then, and the 30 minutes start
+  anew. Meanwhile the run is `active` with `awaits: {party: "runner", reason: "no_network",
+  since_ms, message: {text: "Waiting for the network.", from: "runner"}}` on `run.status`,
+  `session.head` and the subscribe stream. It has no `next_ms` and no `deadline_ms`: nobody knows
+  when, and broca doesn't give up. While there is a network and only the provider can't be
+  reached, `awaits` is an ordinary `provider_retry` with `next_ms`. The plain 30 minutes apply,
+  and nothing is asked, for a request that goes through a proxy, for a host on this computer or in
+  the local network (loopback, private and link-local addresses), for a refused certificate, and
+  for the run of a send with `one_shot` (`llm_complete` among them), whose caller waits in a call
+  of its own. A cancel ends the wait at once. So does a restart: a step that waits without a
+  network has no request out, so the run pauses for the restart right away, in an accepting drain
+  too, and sends the step again afterwards. Such a pause isn't one of the cuts that end a run with
+  `restart_loop`.
+- **A queued send whose run is refused for the moment:** a send in the queue whose run is refused
+  before its start because one of the runner's helpers isn't there stays queued. These refusals
+  are the retryable `transient` of a vault listing, a sign-in or a model catalog that can't be
+  read yet, `routing_unavailable`, and routing's own `routing_not_ready` and
+  `account_selection_unavailable`. Its run is asked for again under the same run id after 2
+  seconds, doubling to 60, for up to 10 minutes of time in which this computer has a network (see
+  "Waiting without a network"; a queued send has no provider host yet, so only
+  `models.cortexkit.io` and the answers of providers count). A computer's sleep doesn't count
+  either. After that the send ends with the refusal. Everything else is as in the wait for a saved
+  reset above: the send stays `pending`, without `send_awaits`, one send of a session waits at a
+  time, an interrupting send goes ahead at once, `session.retract` takes it back, nothing is
+  recorded, and after a restart it asks anew. Every other refusal still ends the send at once: a
+  permanent one, a used-up account limit, whose refusal says when to try again, and one the send
+  may have caused itself. A send started directly is refused at once, as before.
 - **The run's own account after a quota wall:** routing may offer an account that already
   refused the step, once it has seen the account open again. The step takes such an account
   once more. An account that refused the step twice, or that lost its sign-in during the step,
@@ -2144,7 +2208,8 @@ times appear as `next_ms` only while future. The old `reason`, `deadline_ms` and
 `resume_not_before_ms` fields retain their meanings.
 
 In-step provider retry waits are actor-held memory, never durable records. They appear once
-the wait has lasted a second, or immediately when a delay of at least a second is known.
+the wait has lasted a second, or immediately when a delay of at least a second is known or when
+nobody knows how long it lasts (`no_network`).
 Subscribe carries live wait changes as display events, `event.type: run_status`, with no durable
 cursor. A plain subscriber attaching during a wait also gets a status snapshot rebuilt from the
 actor-held retry slot; a cleared wait or a passed `next_ms` cannot reappear on replay. A subscriber
@@ -2695,6 +2760,10 @@ Upload appends are strictly contiguous; replaying a chunk refuses
 codes (`unknown_upload`, `upload_gone`, `upload_not_committed`) instead of reporting a failed
 session open. A send carrying a kind the model cannot accept is refused before admission.
 
+Uploads are limited to 128 and 512 MiB for one session and 4 GiB for all of them. An upload counts
+from its `session.upload_begin` until it expires, one hour after its commit, or until a send that
+names it is accepted. It stays readable for the whole hour, so another send can name it again.
+
 `session.head.input` reports a finished episode's next model's accepted input kinds and exact
 MIME types from the in-memory catalog
 and adapter MIME filter without changing the recorded config or fetching catalog data.
@@ -2995,7 +3064,8 @@ that boundary. A run whose model step is still in flight after grace, with no ca
 step dispatched, is paused for the restart too, and the replacement sends that step again from
 its start with the same request bytes; crash recovery does the same for a run a crash left
 mid-step. A step cut three times in a row ends the run `Interrupted` with reason
-`restart_loop`. A tool still in flight after grace is sealed `Interrupted` with
+`restart_loop`. A step that waits without a network is not cut but pauses at once (see
+"Waiting without a network" above). A tool still in flight after grace is sealed `Interrupted` with
 `outcome_unknown`. A retry of a paused run's send while it waits for the restart is answered
 with the pause, naming the run.
 The manifest declares `runs_in_flight`, `opening`, `closing`, and

@@ -480,3 +480,179 @@ async fn a_cycle_stops_after_reopening_the_run_or_its_pending_stop_step() {
         );
     }
 }
+
+/// The ways a call is refused before it is sent, by the tool the harness refuses that way, each
+/// with the output the model is told.
+fn refusals() -> [(&'static str, ToolOutput); 3] {
+    [
+        ("vetoed", ToolOutput::error("vetoed by the harness hook")),
+        (
+            "hook_down",
+            ToolOutput::error("pre_tool_unavailable: p0; the tool was not executed"),
+        ),
+        (
+            "forbidden",
+            ToolOutput::Denied {
+                reason: "denied by the harness policy".into(),
+            },
+        ),
+    ]
+}
+
+/// `count` steps that each call `name`, which the harness refuses, with the argument `slot`
+/// gives.
+fn refused_scenario(name: &str, count: usize, slot: impl Fn(usize) -> usize) -> Scenario {
+    let mut steps: Vec<_> = (1..=count)
+        .map(|n| {
+            answer(
+                &format!("a{n}"),
+                vec![call(&format!("c{n}"), name, json!({"slot": slot(n)}))],
+                FinishReason::ToolCalls,
+            )
+        })
+        .collect();
+    steps.push(text_step("last", "done"));
+    let mut scenario = scenario(name, steps);
+    scenario.manifest = Some(hooked_manifest(&scenario.tools));
+    scenario
+}
+
+fn has_guidance(requests: &[CallOptions]) -> bool {
+    serde_json::to_string(requests)
+        .unwrap()
+        .contains("Tool repetition guidance")
+}
+
+/// How many of `records` the run held when its batch `batch` closed.
+fn through_batch(source: &Source, batch: usize) -> usize {
+    let suffix = format!("-b{batch}");
+    1 + source
+        .records
+        .iter()
+        .position(
+            |record| matches!(record, Record::BatchEnd(end) if end.batch_id.ends_with(&suffix)),
+        )
+        .unwrap()
+}
+
+/// Three different calls of one tool are refused. Every result stays exactly what refused it, and
+/// a restart after the third sends the same next request.
+#[tokio::test]
+async fn refused_calls_get_no_guidance_live_or_after_a_restart() {
+    for (name, output) in refusals() {
+        let scenario = refused_scenario(name, 3, |n| n);
+        let source = CURRENT_REPETITION_RULES
+            .scope((), new_source(&scenario, None, scenario.steps.clone()))
+            .await;
+        let requests = &source.outcome.requests;
+        assert_eq!(requests.len(), 4, "{name}");
+        for id in ["c1", "c2", "c3"] {
+            assert_eq!(tool_output(&requests[3], id), output, "{name} {id}");
+        }
+        assert!(!has_guidance(requests), "{name}");
+        assert!(named(&source.outcome, "ToolIntent").is_empty(), "{name}");
+
+        let cut = source.cut(through_batch(&source, 3));
+        assert!(cut.snapshot.is_some(), "the stored session is reopened");
+        let resumed = new_from(&scenario, Some(cut), scenario.steps[3..].to_vec()).await;
+        assert_eq!(
+            serde_json::to_vec(&resumed.requests).unwrap(),
+            serde_json::to_vec(&requests[3..]).unwrap(),
+            "{name}"
+        );
+    }
+}
+
+/// The mark is on the stored result, and nothing else the run records tells it: neither a
+/// record's readable form nor the digest its outcome keeps of the result.
+#[tokio::test]
+async fn a_refused_calls_mark_is_only_on_its_stored_result() {
+    use broca_session_store::codec::{Digest, Message as _};
+    use sha2::Digest as _;
+    for (name, _) in refusals() {
+        let scenario = refused_scenario(name, 1, |n| n);
+        let source = new_source(&scenario, None, scenario.steps.clone()).await;
+        let mut results = Vec::new();
+        let mut digests = Vec::new();
+        for record in &source.records {
+            match record {
+                Record::ToolReply(reply) => results.push(reply.result.clone()),
+                Record::ToolOutcome(outcome) => digests.push(outcome.result_digest),
+                _ => {}
+            }
+        }
+        let [result] = results.as_mut_slice() else {
+            panic!("{name}: one call has one result");
+        };
+        assert!(result.refused, "{name}");
+        result.refused = false;
+        let unmarked = Digest(sha2::Sha256::digest(result.encode()).into());
+        assert_eq!(digests, [unmarked], "{name}");
+        assert!(
+            !serde_json::to_string(&source.outcome.records)
+                .unwrap()
+                .contains("\"refused\""),
+            "{name}"
+        );
+    }
+}
+
+/// A run stored before results carried the mark goes on with the text its requests already had.
+#[tokio::test]
+async fn a_run_stored_without_the_mark_keeps_the_guidance_it_was_sent_with() {
+    for (name, output) in refusals() {
+        let scenario = refused_scenario(name, 3, |n| n);
+        let source = CURRENT_REPETITION_RULES
+            .scope((), new_source(&scenario, None, scenario.steps.clone()))
+            .await;
+        let mut start = source.cut(through_batch(&source, 3));
+        start.snapshot = None;
+        for record in &mut start.records {
+            if let Record::ToolReply(reply) = record {
+                assert!(reply.result.refused, "{name}");
+                reply.result.refused = false;
+            }
+        }
+        let resumed = new_from(&scenario, Some(start), scenario.steps[3..].to_vec()).await;
+        let request = &resumed.requests[0];
+        for id in ["c1", "c2"] {
+            assert_eq!(tool_output(request, id), output, "{name} {id}");
+        }
+        let note = format!(
+            "\n\nTool repetition guidance: {name} has failed 3 times in a row. Something about \
+             this tool or its target is not working right now; try a different route to the same \
+             goal."
+        );
+        let expected = match output {
+            ToolOutput::Denied { reason } => ToolOutput::Denied {
+                reason: reason + &note,
+            },
+            ToolOutput::Error { message, .. } => ToolOutput::error(message + &note),
+            other => panic!("a refusal is an error: {other:?}"),
+        };
+        assert_eq!(tool_output(request, "c3"), expected, "{name}");
+    }
+}
+
+/// A model that repeats a refused call, or a cycle of them, is stopped where it would be if the
+/// calls had run, and reads no advice on the way.
+#[tokio::test]
+async fn a_model_that_repeats_refused_calls_is_still_stopped() {
+    for (name, _) in refusals() {
+        let scenario = refused_scenario(name, 20, |_| 1);
+        let outcome = CURRENT_REPETITION_RULES
+            .scope((), new_loop(&scenario))
+            .await;
+        assert_error(&outcome, "tool_loop");
+        assert_eq!(outcome.requests.len(), 20, "{name}");
+        assert_eq!(call_outcomes(&outcome).last().unwrap(), "c20:Interrupted:");
+        assert!(named(&outcome, "ToolIntent").is_empty(), "{name}");
+        assert!(!has_guidance(&outcome.requests), "{name}");
+    }
+    let scenario = refused_scenario("vetoed", 39, |n| n % 2);
+    let outcome = CURRENT_REPETITION_RULES
+        .scope((), new_loop(&scenario))
+        .await;
+    assert_cycle_stop(&outcome, 2, 39);
+    assert!(!has_guidance(&outcome.requests));
+}

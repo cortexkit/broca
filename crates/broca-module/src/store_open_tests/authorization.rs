@@ -74,10 +74,14 @@ async fn assert_stored_answers(
             let served = registry.authorize_session_read(key, &access).await;
             assert_eq!(format!("{served:?}"), format!("{expected:?}"), "{access:?}");
             let scope = SendScope::default();
-            let expected = broca_core::scope_admission::decide_owner_access(
-                &ownership,
-                access.principal.as_ref(),
-                &scope,
+            let principal = access.principal.as_ref();
+            let cancel =
+                broca_core::scope_admission::decide_owner_access(&ownership, principal, &scope)
+                    .map_err(ServeError::ScopeRefused);
+            let served = registry.owner_access(key, principal, &scope).await;
+            assert_eq!(format!("{served:?}"), format!("{cancel:?}"), "{access:?}");
+            let expected = broca_core::scope_admission::decide_strict_owner_access(
+                &ownership, principal, &scope,
             )
             .map_err(ServeError::ScopeRefused);
             let served = registry

@@ -464,6 +464,10 @@ pub struct HeldIntake {
     pub(crate) result: Option<ToolResult>,
 }
 
+/// Why a late result isn't taken by a program that is about to restart: its run is paused
+/// already, so the next program takes the entry. This is no failure.
+pub(crate) const HELD_UNTIL_RESTART: &str = "the held call waits for the restart";
+
 #[doc(hidden)]
 pub enum HeldIntakeDecision {
     Saved,
@@ -656,6 +660,7 @@ mod tests {
             output: ToolOutput::error("The tool never ran."),
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: true,
         };
         let mut not_started = result.clone();
@@ -704,6 +709,7 @@ mod tests {
             output: ToolOutput::Text { text: text.into() },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         }
     }

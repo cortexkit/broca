@@ -365,6 +365,43 @@ async fn a_withheld_row_that_came_along_says_nothing() {
     assert_eq!(read[2]["run"]["run_id"], "their-run");
 }
 
+/// The same for a message into which its host wrote several sends: withheld, it doesn't say whose
+/// words they are.
+#[tokio::test]
+async fn a_withheld_message_names_no_senders_of_its_words() {
+    // The results of the second message's calls have a row of their own before it.
+    const ROW: usize = 4;
+    for withheld in [false, true] {
+        let mut chat = chat();
+        chat[3] = message(
+            4,
+            NeutralRole::User,
+            vec![text("0", "One.\n\nTwo.")],
+            json!({"sender": "example-app", "joined_sends": [
+                {"part": 0, "start": 0, "end": 4, "sender": "example-app"},
+                {"part": 0, "start": 6, "end": 10, "sender": "another-app"}]}),
+        );
+        let mut page = from_one(chat);
+        if withheld {
+            Arc::make_mut(&mut page.rows[ROW].facts).no_display_facts = Some(true);
+        }
+        let session = goes_on(&page).await;
+        let key = broca_protocol::BindIdentity::new("/project", "store", "s1");
+        let mut request = crate::serve::SessionReadRequest::new(key, Some(1), None);
+        request.include_display_facts = true;
+        let parts = MemoryParts::default();
+        let read = crate::store_read::serve_view(&session, &parts, &request).await;
+        let read = json!(read.unwrap().messages);
+        assert_eq!(read[ROW]["message"]["content"][0]["text"], "One.\n\nTwo.");
+        let named = &read[ROW]["joined_sends"];
+        if withheld {
+            assert_eq!(*named, Value::Null);
+        } else {
+            assert_eq!(named[1]["sender"], "another-app");
+        }
+    }
+}
+
 /// What a read gave stays, and nothing is added to a row that has no such facts.
 #[test]
 fn a_fact_that_was_served_stays() {

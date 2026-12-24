@@ -32,6 +32,10 @@ pub(super) fn batch_has_all_outcomes(batch: &OpenBatch) -> bool {
 /// the step's first `StepStart`. Each continuation of a cut step writes a new `StepStart` with the
 /// same step id and each cut a new pause, so the count survives every crash it guards against.
 /// A step not yet started has none.
+///
+/// A pause of a step whose newest attempt never connected isn't counted: the step waited for a
+/// network, and a chat may wait through many restarts. A crash is counted all the same (its
+/// `Resumed` comes between), since the step itself may have caused it.
 async fn restart_cuts<W: Writer>(writer: &W, run_id: &str) -> Result<usize, LoopError> {
     let step_id = run_state(writer).completed_steps + 1;
     let records = writer.open_log_records().await?;
@@ -40,13 +44,26 @@ async fn restart_cuts<W: Writer>(writer: &W, run_id: &str) -> Result<usize, Loop
     }) else {
         return Ok(0);
     };
-    Ok(records[first..]
-        .iter()
-        .filter(|(_, record)| {
-            matches!(record, Record::Pause(pause)
-                if pause.run_id == run_id && pause.reason == PauseReason::Restart)
-        })
-        .count())
+    let mut cuts = 0;
+    let mut unconnected = false;
+    for (_, record) in &records[first..] {
+        match record {
+            Record::Attempt(attempt) if attempt.run_id == run_id => {
+                unconnected =
+                    attempt.outcome == broca_protocol::AttemptOutcome::ConnectFailed.as_str();
+            }
+            Record::StepStart(_) | Record::Resumed(_) => unconnected = false,
+            Record::Pause(pause)
+                if pause.run_id == run_id
+                    && pause.reason == PauseReason::Restart
+                    && !unconnected =>
+            {
+                cuts += 1;
+            }
+            _ => {}
+        }
+    }
+    Ok(cuts)
 }
 
 /// Ends or pauses the session's unfinished latest run, sending nothing: on a graceful stop

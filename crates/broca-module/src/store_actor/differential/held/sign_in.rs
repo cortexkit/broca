@@ -244,6 +244,7 @@ async fn a_held_resume_pauses_for_sign_in(cipher: Cipher) {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             },
         );

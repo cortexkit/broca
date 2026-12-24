@@ -302,6 +302,7 @@ async fn harness_freeze_refuses_a_wake_for_a_call_held_for_a_person() {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             },
         );

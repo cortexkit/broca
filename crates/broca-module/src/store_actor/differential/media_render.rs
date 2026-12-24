@@ -253,6 +253,7 @@ impl ToolPlane for PhotoPlane {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             });
         }
@@ -289,6 +290,7 @@ impl ToolPlane for PhotoPlane {
             output: ToolOutput::Parts { parts },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         })
     }
@@ -319,6 +321,7 @@ fn told(call: &ToolCall) -> DispatchResult {
         output,
         cut,
         provider_error_code: None,
+        refused: false,
     })
 }
 

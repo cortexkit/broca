@@ -42,7 +42,10 @@ A send is refused, and nothing is recorded, when:
   `true`, the route is neither an OpenAI API key nor a ChatGPT sign-in, or the mode is one this
   build doesn't know. The refusal is `reasoning_mode_unsupported`, class `permanent`, with the
   mode in `detail.reasoning_mode`. On a ChatGPT sign-in the same refusal follows when the models
-  endpoint lists no task budget for the model, or doesn't list the model.
+  endpoint lists no task budget for the model, or doesn't list the model. A budget in cost units
+  (`persistent_cost_budget`), which the endpoint can list for newer clients, isn't enough: a
+  resumed run would have to go on from the balance it had, and the Model Runner doesn't store
+  that yet.
 - the model takes the mode but the send asks for no tools: it carries `tools: []`, or, on a
   session without a plan, it leaves its tools out after a run that was sent `tools: []`. The
   mode needs its clock tools. The refusal is `invalid_params` with

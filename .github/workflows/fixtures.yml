@@ -6,6 +6,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Named, because a new Rust brings new lints: with "stable" an unchanged commit can fail.
+  RUST_VERSION: '1.100.1'
+
 jobs:
   fixtures:
     name: Fixtures (${{ matrix.os }})
@@ -34,7 +38,9 @@ jobs:
           source broca/scripts/ci-fixture-revisions.conf
           echo "SUBC_REV=$SUBC_REV" >> "$GITHUB_ENV"
           echo "CLAUSTRUM_REV=$CLAUSTRUM_REV" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, given the version
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
       # The daily compatibility lane still exercises moving sibling tips. Its
       # binaries are cached by the resolved SHA, never by a mutable branch name.
       - name: Resolve nightly sibling revisions

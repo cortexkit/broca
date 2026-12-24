@@ -737,6 +737,7 @@ impl ToolPlane for ScopedToolRoutes {
             output: ToolOutput::Text { text: "ok".into() },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         })
     }

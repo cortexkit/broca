@@ -1,0 +1,423 @@
+//! Whole steps on a computer without a network. Time is Tokio's paused clock, and nothing
+//! connects to a real host: a scripted dialler says whether there is a network.
+
+use super::*;
+use crate::transport::network::{Dial, Network};
+use broca_core::ShutdownSeal;
+use hyper_util::client::proxy::matcher::Matcher;
+
+/// Which hosts can be reached, from when on.
+#[derive(Clone)]
+struct Reachable {
+    /// From when on the provider's own host, and any other one, can be reached.
+    provider_at: Option<Instant>,
+    others_at: Option<Instant>,
+    /// Called when a host is reached: the outage is over for the requests too.
+    back: Arc<dyn Fn() + Send + Sync>,
+    dials: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Dial for Reachable {
+    async fn connects(&self, host: &str, _: u16) -> bool {
+        self.dials.fetch_add(1, Ordering::SeqCst);
+        let at = if host == "api.anthropic.com" {
+            self.provider_at
+        } else {
+            self.others_at
+        };
+        let reached = at.is_some_and(|at| Instant::now() >= at);
+        if reached {
+            (self.back)();
+        }
+        reached
+    }
+}
+
+/// Notes when the transport asks for a token that is valid now, as it does before each attempt.
+#[derive(Default)]
+struct AskedForToken(Mutex<Vec<Instant>>);
+
+impl crate::transport::CredentialRefresher for AskedForToken {
+    fn refresh_rejected(
+        &self,
+        _: u16,
+    ) -> crate::credential_refresh::RefreshFuture<'_, crate::credential_refresh::RefreshedCredential>
+    {
+        unreachable!("no request is refused")
+    }
+
+    fn refresh_expiring(
+        &self,
+    ) -> crate::credential_refresh::ExpiringRefreshFuture<
+        '_,
+        crate::credential_refresh::RefreshedCredential,
+    > {
+        self.0.lock().unwrap().push(Instant::now());
+        Box::pin(async { crate::credential_refresh::ExpiringRefresh::Unavailable })
+    }
+}
+
+/// A provider that can't be connected to, on a computer whose network is as `Reachable` says.
+struct Offline {
+    provider: LiveProvider<RetryTestFamily>,
+    server: ScriptedServer,
+    asked: Arc<AskedForToken>,
+    dials: Arc<AtomicUsize>,
+    started: Instant,
+    run: &'static str,
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+impl Offline {
+    /// The network comes back after `others` for every host but the provider's, whose requests
+    /// go through again after `provider`. Without a time it stays away.
+    async fn new(provider: Option<Duration>, others: Option<Duration>) -> Self {
+        let server = ScriptedServer::start(vec![success()]).await;
+        let port = server.url.rsplit(':').next().unwrap().to_owned();
+        let address = format!("127.0.0.1:{port}").parse().unwrap();
+        let mut test = retry_test_provider_at(format!("http://api.anthropic.com:{port}"));
+        test.client = ProviderHttpClient::resolving_anthropic_api_to(address, false);
+        test.client
+            .fail_connects
+            .store(usize::MAX, Ordering::SeqCst);
+        let started = Instant::now();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let fail_connects = Arc::clone(&test.client.fail_connects);
+        test.client.network = Arc::new(Network::new(
+            Reachable {
+                provider_at: provider.map(|after| started + after),
+                others_at: others.map(|after| started + after),
+                back: Arc::new(move || {
+                    if provider.is_some() {
+                        fail_connects.store(0, Ordering::SeqCst);
+                        // From here on real sockets are used, which the paused clock would run
+                        // away from.
+                        tokio::time::resume();
+                    }
+                }),
+                dials: Arc::clone(&dials),
+            },
+            Matcher::builder().build(),
+        ));
+        let asked = Arc::new(AskedForToken::default());
+        Self {
+            provider: test.with_credential_refresher(asked.clone()),
+            server,
+            asked,
+            dials,
+            started,
+            run: "r1",
+        }
+    }
+
+    async fn step(&self, seal: ShutdownSeal, cancel: CancellationToken) -> Step {
+        let progress = Arc::new(Mutex::new(Some(broca_protocol::provider::InFlightStep {
+            report_awaits: true,
+            retry_awaits: None,
+            step_id: StepId(1),
+            started_at_ms: 1,
+            attempt: 0,
+            attempt_started_at_ms: 1,
+            liveness: Default::default(),
+            last_content_at_ms: None,
+            max_content_gap_ms: None,
+            max_content_gap_ended_at_ms: None,
+            request: Default::default(),
+        })));
+        let mut opts = CallOptions::new(Vec::new());
+        opts.step_context = Some(StepContext {
+            run_id: self.run.into(),
+            step_index: 1,
+            session_address: None,
+            credential_id: None,
+            account_ref: None,
+            max_output_tokens: None,
+        });
+        let events = broca_core::Provider::step_with_runtime(
+            &self.provider,
+            StepId(1),
+            Arc::new(opts),
+            broca_core::provider::StepRuntime {
+                cancel,
+                deadline: None,
+                seal: Some(seal),
+                progress: Some(progress.clone()),
+                first_attempt: 0,
+                attempt_hook: None,
+                before_attempt: None,
+            },
+        )
+        .await;
+        Step { events, progress }
+    }
+}
+
+struct Step {
+    events: mpsc::Receiver<NormalizedEvent>,
+    progress: broca_core::provider::LiveStepProgress,
+}
+
+impl Step {
+    /// Every event until the step ends.
+    async fn ended(mut self) -> Vec<NormalizedEvent> {
+        let mut events = Vec::new();
+        while let Some(event) = self.events.recv().await {
+            events.push(event);
+        }
+        events
+    }
+
+    /// Reads events until the step says that it waits for a network; that wait and the number
+    /// of attempts before it.
+    async fn waits(&mut self) -> (serde_json::Value, usize) {
+        let mut attempts = 0;
+        loop {
+            match self.events.recv().await.expect("the step goes on") {
+                NormalizedEvent::Control(ProviderControl::AttemptFinished { .. }) => attempts += 1,
+                NormalizedEvent::Display(DisplayEvent::RunStatus {
+                    awaits: Some(awaits),
+                    ..
+                }) => {
+                    let awaits = serde_json::to_value(awaits).unwrap();
+                    if awaits["reason"] == "no_network" {
+                        return (awaits, attempts);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn success() -> ScriptResponse {
+    ScriptResponse::Http {
+        status: 200,
+        headers: Vec::new(),
+        body: b"success",
+    }
+}
+
+fn chat() -> ShutdownSeal {
+    ShutdownSeal::default().waiting_out_outages()
+}
+
+/// The waits a step showed, as their status said them.
+fn awaits(events: &[NormalizedEvent]) -> Vec<serde_json::Value> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedEvent::Display(DisplayEvent::RunStatus {
+                awaits: Some(awaits),
+                ..
+            }) => Some(serde_json::to_value(awaits).unwrap()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_waits_out_an_outage_and_its_request_goes_out_at_once_after_it() {
+    const RUN: &str = "r-waits-out-an-outage";
+    let outage = 31 * MINUTE;
+    let offline = Offline {
+        run: RUN,
+        ..Offline::new(Some(outage), Some(outage)).await
+    };
+    // The step runs in a task of its own, so its lines are told apart by the run they name.
+    let logs = broca_test_support::LogCapture::observe(|event| {
+        event.fields.get("run_id").is_some_and(|run| run == RUN)
+            && event.message().starts_with("a model step")
+    });
+    let events = offline.step(chat(), Default::default()).await.ended().await;
+    let took = offline.started.elapsed();
+    assert!(
+        (outage..outage + Duration::from_secs(20)).contains(&took),
+        "{took:?}"
+    );
+    assert!(terminal_error_if_any(&events).is_none(), "{events:?}");
+    // One attempt found no network, one succeeded, and none was made in between.
+    let attempts = attempt_records(&events);
+    let outcomes: Vec<_> = attempts.iter().map(|attempt| &attempt.outcome).collect();
+    assert_eq!(
+        outcomes,
+        [&AttemptOutcome::ConnectFailed, &AttemptOutcome::Complete]
+    );
+    assert_eq!(attempts[1].attempt, 1);
+    let digests = attempt_digests(&events);
+    assert_eq!(digests[0], digests[1], "the bytes rendered at first");
+    assert_eq!(offline.server.request_bodies().len(), 1);
+    assert_eq!(
+        offline.provider.family.render_calls.load(Ordering::SeqCst),
+        1
+    );
+    // The token is asked for again when the request goes out, not with the first attempt only.
+    let asked = offline.asked.0.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    assert!(asked[1] - asked[0] >= outage);
+    // The status names no time: nobody knows one.
+    let awaits = awaits(&events);
+    assert_eq!(awaits.len(), 1, "{awaits:?}");
+    let since_ms = awaits[0]["since_ms"].clone();
+    assert!(since_ms.as_u64().is_some_and(|since| since > 1));
+    assert_eq!(
+        awaits[0],
+        serde_json::json!({
+            "party": "runner", "reason": "no_network", "since_ms": since_ms,
+            "message": {"text": "Waiting for the network.", "from": "runner"},
+        })
+    );
+    let lines: Vec<_> = logs
+        .events()
+        .iter()
+        .map(|event| event.message().to_owned())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "a model step waits until this computer has a network",
+            "a model step stopped waiting for a network"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_provider_that_alone_is_out_of_reach_ends_the_step_after_thirty_minutes() {
+    let offline = Offline::new(None, Some(Duration::ZERO)).await;
+    let events = offline.step(chat(), Default::default()).await.ended().await;
+    assert_eq!(offline.started.elapsed(), 30 * MINUTE);
+    let error = terminal_error(&events);
+    assert_eq!(error.class, ErrorClass::Transient);
+    assert_eq!(error.provider_code.as_deref(), Some("connection_failed"));
+    let awaits = awaits(&events);
+    assert!(awaits.len() > super::super::MAX_ATTEMPTS, "{awaits:?}");
+    for awaits in &awaits {
+        assert_eq!(awaits["reason"], "provider_retry");
+        assert!(awaits["next_ms"].is_u64(), "{awaits}");
+    }
+}
+
+/// The time without a network doesn't count, and the provider gets its whole time after it.
+#[tokio::test(start_paused = true)]
+async fn the_thirty_minutes_start_anew_once_there_is_a_network() {
+    let offline = Offline::new(None, Some(60 * MINUTE)).await;
+    let events = offline.step(chat(), Default::default()).await.ended().await;
+    let took = offline.started.elapsed();
+    assert!(
+        (90 * MINUTE..91 * MINUTE).contains(&took),
+        "an hour without a network, then thirty minutes: {took:?}"
+    );
+    assert!(terminal_error(&events)
+        .message
+        .contains("connection failed"));
+    let reasons: Vec<_> = awaits(&events)
+        .iter()
+        .map(|awaits| awaits["reason"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(reasons[0], "no_network");
+    assert!(reasons[1..].iter().all(|reason| reason == "provider_retry"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_hour_without_a_network_makes_no_attempt_and_a_cancel_ends_it_at_once() {
+    let offline = Offline::new(None, None).await;
+    let cancel = CancellationToken::new();
+    let mut step = offline.step(chat(), cancel.clone()).await;
+    assert_eq!(step.waits().await.1, 1, "the attempt that found no network");
+    {
+        let live = step.progress.lock().unwrap();
+        let live = live.as_ref().unwrap();
+        assert!(live.retry_awaits.is_some(), "run.status shows the wait");
+        // No time limit of a request runs while none is out.
+        assert_eq!(live.liveness.idle_deadline_ms, None);
+        assert_eq!(live.liveness.content_deadline_ms, None);
+    }
+    // Between two of its questions.
+    tokio::time::sleep(60 * MINUTE + Duration::from_secs(7)).await;
+    assert!(step.events.try_recv().is_err(), "nothing happens meanwhile");
+    let dials = offline.dials.load(Ordering::SeqCst);
+    assert!(
+        (480..=484).contains(&dials),
+        "two hosts every 15 s: {dials}"
+    );
+    let cancelled = Instant::now();
+    cancel.cancel();
+    let progress = step.progress.clone();
+    let events = step.ended().await;
+    assert_eq!(Instant::now(), cancelled, "the cancel is heard at once");
+    assert!(attempt_records(&events).is_empty());
+    assert!(terminal_error_if_any(&events).is_none(), "{events:?}");
+    let live = progress.lock().unwrap();
+    assert!(live.as_ref().unwrap().retry_awaits.is_none());
+}
+
+/// A restart takes the waiting step back. The network that comes back afterwards doesn't send
+/// its request any more: the run sends the step again after the restart.
+#[tokio::test(start_paused = true)]
+async fn a_step_taken_back_while_it_waits_never_sends_its_request() {
+    let offline = Offline::new(None, Some(10 * MINUTE)).await;
+    let seal = chat();
+    let mut step = offline.step(seal.clone(), Default::default()).await;
+    step.waits().await;
+    let asked = Instant::now();
+    seal.take_back_unsent().await;
+    assert_eq!(Instant::now(), asked, "nothing has to end first");
+    tokio::time::sleep(11 * MINUTE).await;
+    let mut events = Vec::new();
+    while let Ok(event) = step.events.try_recv() {
+        events.push(event);
+    }
+    assert!(attempt_records(&events).is_empty());
+    assert!(offline.server.request_bodies().is_empty());
+}
+
+/// The shutdown seal of a hand stop ends the wait too, with no attempt to hand over.
+#[tokio::test(start_paused = true)]
+async fn the_shutdown_seal_finds_no_attempt_in_flight() {
+    let offline = Offline::new(None, None).await;
+    let seal = chat();
+    let mut step = offline.step(seal.clone(), Default::default()).await;
+    step.waits().await;
+    let asked = Instant::now();
+    assert!(!seal.seal_and_wait(MINUTE).await);
+    assert_eq!(Instant::now(), asked);
+}
+
+/// A one-shot run, a proxied request and a model server at home get the plain thirty minutes,
+/// and nobody is asked about the network.
+#[tokio::test(start_paused = true)]
+async fn thirty_minutes_hold_without_a_question_for_one_shots_proxies_and_local_servers() {
+    for case in ["one_shot", "proxied", "local"] {
+        let mut offline = Offline::new(None, None).await;
+        let mut seal = chat();
+        let dial = Reachable {
+            provider_at: None,
+            others_at: None,
+            back: Arc::new(|| ()),
+            dials: Arc::clone(&offline.dials),
+        };
+        match case {
+            "one_shot" => seal = ShutdownSeal::default(),
+            "proxied" => {
+                offline.provider.client.network = Arc::new(Network::new(
+                    dial,
+                    Matcher::builder().all("http://proxy.example:3128").build(),
+                ));
+            }
+            _ => {
+                Arc::make_mut(&mut offline.provider.frozen).base_url =
+                    Some("http://127.0.0.1:9".into());
+            }
+        }
+        let started = Instant::now();
+        let events = offline.step(seal, Default::default()).await.ended().await;
+        assert_eq!(started.elapsed(), 30 * MINUTE, "{case}");
+        assert_eq!(
+            terminal_error(&events).provider_code.as_deref(),
+            Some("connection_failed"),
+            "{case}"
+        );
+        assert_eq!(offline.dials.load(Ordering::SeqCst), 0, "{case}");
+    }
+}

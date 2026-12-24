@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Named, because a new Rust brings new lints: with "stable" an unchanged commit can fail.
+  RUST_VERSION: '1.100.1'
+
 jobs:
   native:
     name: Native release suites (${{ matrix.arch }})
@@ -68,9 +72,9 @@ jobs:
           repository: cortexkit/claustrum
           ref: ${{ env.CLAUSTRUM_REV }}
           path: claustrum
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, given the version
         with:
-          toolchain: stable-${{ matrix.host }}
+          toolchain: ${{ env.RUST_VERSION }}-${{ matrix.host }}
       - name: Verify the native Rust host
         env:
           RUST_HOST: ${{ matrix.host }}

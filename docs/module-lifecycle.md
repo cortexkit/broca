@@ -4,6 +4,15 @@ Broca's run lifetime is separate from the `session.send` RPC: the reply acknowle
 durable admission, while the lineage actor owns execution and queued submissions.
 Shutdown must therefore count actors' work, not just the daemon's forwarded RPCs.
 
+## Health while broca starts
+
+broca registers before it is ready, and answers the daemon's health probes from then on, so a
+start that takes minutes isn't taken for a hang and killed. Until broca has its settings, a probe
+answers `degraded` with the reason it waits. From the settings to the first served request
+(opening the stores, connecting to the other modules) it answers `degraded` with a `detail` that
+begins `starting:`, a `summary` for a person, and no metrics. It never answers `ok` before it is
+ready: the daemon would take that for readiness.
+
 ## In-place daemon upgrades
 
 On macOS and Linux, broca opts in to `live-upgrade/v1`. A `module.upgrading`
@@ -62,7 +71,8 @@ broca asks already-dispatched yield-capable calls to hand back on their own rout
 (`tool.yield`, reason `runner_restart`). Broca records held replies and pauses those
 runs `tool_held`; the replacement resumes the same runs when the providers' late
 results arrive. Streaming model steps and other dispatched tool calls still finish
-and record their results within the drain budget. Broca starts no new model step
+and record their results within the drain budget. A model step that waits because the computer
+has no network has nothing in flight, so its run pauses for the restart at once. Broca starts no new model step
 or tool batch. At the next boundary, an unfinished run records
 `Pause{reason: restart}`, whatever its send's `on_restart` says. A run whose
 model step is still in flight at the drain's deadline is cut and sealed as on an
@@ -131,7 +141,8 @@ path. A daemon shutdown can also take over an accepting drain this way.
     be rebuilt, the cut attempt records estimated input only, with no claimed send time.
     These attempts are priced separately from the later send, which numbers its tries after
     them. A step is sent again after at most
-   two consecutive cuts; the third ends the run `interrupted` with reason `restart_loop`. A run
+   two consecutive cuts; the third ends the run `interrupted` with reason `restart_loop`. A pause
+   of a step whose newest attempt never connected isn't counted as a cut. A run
    with an open tool batch is sealed as before: unresolved tool calls record
    `outcome_unknown` and `Interrupted`, never a resumable restart pause. Crash
    recovery at the next start applies the same rule to a run a crash left running.

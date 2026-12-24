@@ -424,6 +424,7 @@ pub fn late_entry_tool_result(
         output: broca_protocol::ToolOutput::error(message),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     };
     let unknown =
@@ -448,10 +449,15 @@ pub fn late_entry_tool_result(
                     .unwrap_or_else(|| crate::content_v1::no_model_content(tool_call_id))
             }
         }),
-        EntryKind::NotStarted => Some(error(format!(
-            "This call never ran: its provider settled it as not started ({}).",
-            entry.reason.as_deref().unwrap_or("no reason given")
-        ))),
+        // Whatever the reason, which is an open word: the contract treats each of them as a call
+        // that never ran, so none is a failure of the tool.
+        EntryKind::NotStarted => Some(broca_protocol::ToolResult {
+            refused: true,
+            ..error(format!(
+                "This call never ran: its provider settled it as not started ({}).",
+                entry.reason.as_deref().unwrap_or("no reason given")
+            ))
+        }),
         EntryKind::Expired => Some(unknown(
             "its result expired at the provider before it was collected",
         )),
@@ -907,6 +913,62 @@ mod tests {
         );
     }
 
+    /// Three held calls that never started, for three reasons, one of them unknown to this build:
+    /// the third result is told as its provider settled it, with no advice to try another way.
+    #[test]
+    fn held_calls_that_never_started_earn_no_repetition_guidance() {
+        use broca_protocol::{ContentBlock, Message, Role, ToolCall, ToolCallId};
+        let mut prompt = Vec::new();
+        for (at, reason) in ["denied", "restart_before_dispatch", "a_reason_from_later"]
+            .into_iter()
+            .enumerate()
+        {
+            let id = ToolCallId(format!("c{at}"));
+            let entry = settled(kinds::NOT_STARTED).with_reason(reason);
+            prompt.push(Message::new(
+                Role::Assistant,
+                vec![ContentBlock::ToolCall(ToolCall {
+                    tool_call_id: id.clone(),
+                    tool_name: "open_page".into(),
+                    input: json!({ "at": at }).into(),
+                    thought_signature: None,
+                    provider_state: None,
+                })],
+            ));
+            prompt.push(Message::new(
+                Role::Tool,
+                vec![ContentBlock::ToolResult(
+                    late_entry_tool_result(&id, &entry).unwrap(),
+                )],
+            ));
+        }
+        let guided = |mut prompt: Vec<Message>| {
+            broca_core::repetition::restore_repetition_guidance(
+                &mut prompt,
+                broca_core::tool_repetition::WarningRules::Cycles,
+            );
+            match &prompt[5].content[0] {
+                ContentBlock::ToolResult(result) => result.output.model_text(),
+                other => panic!("the last message holds the third result: {other:?}"),
+            }
+        };
+        let told =
+            "This call never ran: its provider settled it as not started (a_reason_from_later).";
+        assert_eq!(guided(prompt.clone()), told);
+
+        // The same results as an earlier build stored them, without the mark, still count.
+        for message in &mut prompt {
+            for block in &mut message.content {
+                if let ContentBlock::ToolResult(result) = block {
+                    result.refused = false;
+                }
+            }
+        }
+        assert!(guided(prompt).starts_with(&format!(
+            "{told}\n\nTool repetition guidance: open_page has failed 3 times in a row."
+        )));
+    }
+
     /// The model-facing text of every terminal a late entry can write, pinned byte for byte:
     /// the result body through the `content/v1` mapper, the reduced outcome, and the two
     /// terminal kinds. Progress and unknown kinds settle nothing.
@@ -955,6 +1017,29 @@ mod tests {
                 json!({"tool_call_id": "tc_1", "output": {"kind": "error", "code": "outcome_unknown", "message": "outcome_unknown: this tool call was sent and may have run, but no usable result was received: its result expired at the provider before it was collected. Check before trying again."}, "is_error": true})
             )
         );
+        // Only a call that never started is marked as refused, and for any reason, also one this
+        // build has never seen.
+        for entry in [
+            settled(kinds::NOT_STARTED).with_reason("denied"),
+            settled(kinds::NOT_STARTED).with_reason("scope_ended"),
+            settled(kinds::NOT_STARTED).with_reason("a_reason_from_later"),
+            settled(kinds::NOT_STARTED),
+        ] {
+            assert!(late_entry_tool_result(&id, &entry).unwrap().refused);
+        }
+        for entry in [
+            settled(kinds::EXPIRED),
+            settled(kinds::RESULT)
+                .with_reduced(true)
+                .with_outcome("denied"),
+            settled(kinds::RESULT).with_result(json!({
+                "content": [{"type": "text", "text": "no"}],
+                "isError": true,
+                "errorCode": "permission_denied"
+            })),
+        ] {
+            assert!(!late_entry_tool_result(&id, &entry).unwrap().refused);
+        }
         // A late body that is itself held again never reaches the model as interim content.
         let rehold = render(&settled(kinds::RESULT).with_result(json!({
             "content": [{"type": "text", "text": "STILL WAITING"}],

@@ -210,6 +210,7 @@ fn answered_in(run: &str, id: &str, batch_id: &str) -> [Record; 2] {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             },
             finished_at_ms: None,

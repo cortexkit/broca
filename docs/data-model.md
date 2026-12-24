@@ -38,7 +38,7 @@ paths rather than begin an empty history (`crates/broca-module-serve/src/state_r
   late-results.db           SQLite: late-result intake registrations
   *.db.damaged-<time>       a damaged run-index.db, system-one.db or grants.db (below)
   check-databases           has the next start check those three, after one that met damage
-  media-uploads/            uploads waiting to be attached to a send
+  media-uploads/            uploads, kept for an hour; `sent/` names those an accepted send took
   agent-data/               state of Fonso moves to other computers (cuts and their fences)
   leases/                   per-session writer leases
   catalog/fusiform-lkg.json last-known-good model catalog
@@ -95,6 +95,13 @@ contract.
 broca creates its folders and files owner-only (`0700` directories, `0600` files), and restricts
 `run-index.db` and its `-wal`/`-shm` sidecars to `0600` when it opens them. A reader must run as
 the same user.
+
+On Windows an access list for the user's account and SYSTEM stands in for those modes. The state
+root must therefore be on a drive that keeps access lists: on another one, such as an exFAT drive,
+broca refuses to start and says that the data folder must be on a drive formatted with NTFS, and
+`ck doctor` says so, too. The state root can be moved to another NTFS drive with a junction or a
+symbolic link in its place, as with a symlink on macOS and Linux. Broca then works in the folder the
+link leads to, whose access list counts (`crates/broca-module-serve/src/state_root.rs`).
 
 ---
 

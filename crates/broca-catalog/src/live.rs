@@ -289,7 +289,8 @@ impl std::fmt::Display for ResolutionError {
 }
 impl std::error::Error for ResolutionError {}
 
-/// Refuse a catalog model whose stated `model.kind` is not `chat`.
+/// Refuse a catalog model whose stated `model.kind` is not `chat`, or that only holds live calls
+/// (`model.type` is `realtime`).
 ///
 /// A decision or extraction model (for example Cloudflare's `@cf/cloudflare/clef`) answers a
 /// typed schema, not a conversation, so `session.send` must not render a chat request to it.
@@ -302,6 +303,13 @@ pub fn refuse_non_chat_model(
     provider_id: &str,
     model_id: &str,
 ) -> Result<(), ResolutionError> {
+    if catalog.is_live_call_model(provider_id, model_id) {
+        return Err(format!(
+            "catalog model '{provider_id}/{model_id}' is a model for live calls (model.type \
+             \"realtime\"), not a chat model; session.send serves only chat models"
+        )
+        .into());
+    }
     match catalog.model_kind(provider_id, model_id) {
         Some(kind) if kind != crate::runtime::MODEL_KIND_CHAT => Err(format!(
             "catalog model '{provider_id}/{model_id}' is a {kind} model (model.kind \
@@ -2475,6 +2483,7 @@ mod preserved_reasoning_tests;
 #[cfg(test)]
 mod tests {
     mod client_plan;
+    mod live_calls;
     mod moonshot_hour;
     mod thinking_binding;
     #[test]

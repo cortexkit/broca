@@ -615,6 +615,7 @@ fn reply(run: &str, id: &str) -> Record {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         },
         finished_at_ms: None,

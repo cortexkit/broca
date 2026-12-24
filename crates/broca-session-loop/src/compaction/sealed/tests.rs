@@ -119,6 +119,9 @@ struct Chat {
     seals: bool,
     /// The frozen render config of its runs.
     config: Value,
+    /// Whether its runs offer the tool `read`. Without it a call of the tool gets an error, as one
+    /// the run doesn't have, which most of these tests don't mind.
+    offers_read: bool,
     plane: Scripted,
 }
 
@@ -158,6 +161,7 @@ impl Chat {
             views: Arc::default(),
             seals,
             config: config.clone(),
+            offers_read: false,
             plane: Scripted::default(),
         }
     }
@@ -187,6 +191,7 @@ impl Chat {
             views,
             seals: self.seals,
             config: self.config.clone(),
+            offers_read: self.offers_read,
             plane: Scripted::default(),
         }
     }
@@ -341,13 +346,17 @@ impl Chat {
         // A run whose last answer calls a tool ends once the call has its result.
         let count = steps.len();
         let provider = self.provider(&steps);
-        let request: SubmissionRequest = serde_json::from_value(json!({
+        let mut request = json!({
             "model": {"provider_module_id": "stub", "model_id": model},
             "input": input,
             "stop_when": [{"type": "step_count", "n": count}],
             "context_limit": 1_000_000,
-        }))
-        .unwrap();
+        });
+        if self.offers_read {
+            request["tools"] = json!(manifest().tools);
+            request["policy_allowed"] = json!(["read"]);
+        }
+        let request: SubmissionRequest = serde_json::from_value(request).unwrap();
         let mut request = broca_core::RunRequest::from_submission(
             request,
             RunId(run.into()),
@@ -404,6 +413,23 @@ impl Chat {
     }
 }
 
+/// Refuses a call whose path is under `refused/`, before it is sent.
+struct ByPath;
+
+#[async_trait]
+impl broca_core::capability::ApprovalPolicy for ByPath {
+    async fn decide(&self, call: &ToolCall) -> broca_protocol::ApprovalResponse {
+        let tool_call_id = call.tool_call_id.clone();
+        match call.input.parse()["path"].as_str() {
+            Some(path) if path.starts_with("refused/") => broca_protocol::ApprovalResponse::Deny {
+                tool_call_id,
+                reason: "not this path".into(),
+            },
+            _ => broca_protocol::ApprovalResponse::Allow { tool_call_id },
+        }
+    }
+}
+
 fn seams<'a>(
     provider: &'a StubProvider,
     tools: &'a StubToolPlane,
@@ -421,7 +447,7 @@ fn seams<'a>(
         cancel: Default::default(),
         stop: Default::default(),
         held: None,
-        approval: &broca_core::capability::AllowAll,
+        approval: &ByPath,
         hook_plane: None,
         now_ms,
         session_address: None,

@@ -151,6 +151,7 @@ fn one_of_each() -> Vec<Record> {
         output: ToolOutput::Text { text: "ok".into() },
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: false,
     };
     let part = PartRef {

@@ -54,6 +54,9 @@ compile_error!("catalog test-support cannot be enabled in a release build");
 /// it refuses a model whose stated kind is anything else; an absent kind is not stated, never a
 /// claim of chat, and admits as before.
 ///
+/// `model.type` is `realtime` for a model that only holds live calls (a two-way audio stream).
+/// `session.send` refuses such a model; no other value of the fact is read.
+///
 /// `capability.server_side_fallback` is the one capability fusiform serves for a routing
 /// feature rather than a model property: the runtime may hand a refused request to another
 /// model itself. It sits under `capability.` because fusiform publishes it as a model
@@ -63,6 +66,7 @@ pub const FUSIFORM_FACT_PREFIXES: &[&str] = &[
     "existence",
     "model.kind",
     "model.name",
+    MODEL_TYPE_FACT,
     MODEL_CANONICAL_ID_FACT,
     "provider.",
     "limit.context",
@@ -106,6 +110,9 @@ const MODE_RATE_INPUT_PREFIX: &str = "rate.input.mode.";
 const MODE_RATE_OUTPUT_PREFIX: &str = "rate.output.mode.";
 /// The `model.kind` value of a chat model, the only kind `session.send` admits.
 pub(crate) const MODEL_KIND_CHAT: &str = "chat";
+const MODEL_TYPE_FACT: &str = "model.type";
+/// The one `model.type` value that says a model only holds live calls.
+const MODEL_TYPE_REALTIME: &str = "realtime";
 
 /// The catalog fact saying the runtime accepts a request that asks it to hand a refusal to
 /// another model itself. A named constant because the rest of the work keys on it: the prefix
@@ -226,6 +233,9 @@ struct ServingProvider {
 struct DraftServingProvider {
     spec: Option<ProviderSpec>,
     models: BTreeMap<String, ServingModel>,
+    /// Only rows of live-call models were read so far. The first other row then sets the
+    /// provider's defaults, as if the live-call rows weren't listed.
+    only_live_calls: bool,
 }
 
 /// The exact model facts retained between polls.
@@ -293,6 +303,8 @@ struct ServingModel {
     /// `model.kind` as served: `Some(kind)` when fusiform states one, `None` when it is absent
     /// or null. `None` means the catalog does not say, never that the model is a chat model.
     kind: Option<String>,
+    /// `model.type` is exactly `realtime`: the model only holds live calls and takes no chat.
+    live_calls: bool,
 }
 
 impl Default for ServingModel {
@@ -328,6 +340,7 @@ impl Default for ServingModel {
             mode_wire_ids: BTreeMap::new(),
             wire_family: None,
             kind: None,
+            live_calls: false,
         }
     }
 }
@@ -379,8 +392,9 @@ impl ServingModel {
             priced_modes: Vec::new(),
             mode_wire_ids: BTreeMap::new(),
             wire_family: (model_family != provider_family).then_some(model_family),
-            // The vendored models.dev snapshot has no `model.kind`.
+            // The vendored models.dev snapshot has neither `model.kind` nor `model.type`.
             kind: None,
+            live_calls: false,
         }
     }
 
@@ -1029,6 +1043,15 @@ impl CatalogSnapshot {
             .and_then(|(_, model)| model.kind.clone())
     }
 
+    /// Whether the catalog says this model only holds live calls (`model.type` is `realtime`), so
+    /// no chat can be sent to it. `false` for a model the catalog does not list.
+    pub fn is_live_call_model(&self, provider_id: &str, model_id: &str) -> bool {
+        self.0
+            .catalog
+            .provider_and_model(provider_id, model_id)
+            .is_some_and(|(_, model)| model.live_calls)
+    }
+
     /// Whether fusiform explicitly reports this identity as withdrawn.
     pub fn is_withdrawn(&self, provider_id: &str, model_id: &str) -> bool {
         self.0.catalog.is_withdrawn(provider_id, model_id)
@@ -1140,9 +1163,11 @@ impl ServingCatalog {
                         }
                     }
                     let route = route.as_ref();
-                    // Creating the provider before applying a model removal matches the old base:
-                    // a provider remains a valid overlay patch target even if removal empties it.
-                    let provider = providers.entry(provider_id.clone()).or_insert_with(|| {
+                    let live_calls = match kept {
+                        Some((_, model)) => model.live_calls,
+                        None => is_live_call_row(facts),
+                    };
+                    let new_provider = || {
                         let provider_overlay = overlay.patch.get(&provider_id);
                         let overlay_family =
                             provider_overlay.and_then(RuntimeProviderOverlay::family);
@@ -1162,13 +1187,31 @@ impl ServingCatalog {
                             provider_overlay,
                             &provider_id,
                             family,
+                            live_calls,
                         )
-                    });
+                    };
+                    // Creating the provider before applying a model removal matches the old base:
+                    // a provider remains a valid overlay patch target even if removal empties it.
+                    let provider = providers
+                        .entry(provider_id.clone())
+                        .or_insert_with(&new_provider);
+                    if provider.only_live_calls && !live_calls {
+                        // A live-call model speaks no chat format, so its row must not choose the
+                        // family and address that this provider's other rows fall back to.
+                        let models = std::mem::take(&mut provider.models);
+                        *provider = DraftServingProvider {
+                            models,
+                            ..new_provider()
+                        };
+                    }
 
                     if let Some(parsed) = parsed {
                         let model_route = route.and_then(|route| route.route().ok());
                         if let Some((family, api)) = &model_route {
-                            if provider.spec.is_none() && (parsed.is_ok() || kept.is_some()) {
+                            if provider.spec.is_none()
+                                && (parsed.is_ok() || kept.is_some())
+                                && (!live_calls || provider.only_live_calls)
+                            {
                                 provider.spec =
                                     Some(serving_provider_spec(&provider_id, *family, api.clone()));
                             }
@@ -1263,8 +1306,12 @@ impl ServingCatalog {
                 FamilyResolution::Supported { family, .. } => Some(family),
                 FamilyResolution::Pending { .. } => None,
             };
-            let mut provider =
-                RuntimeProviderOverlay::serving_provider(Some(addition), provider_id, family);
+            let mut provider = RuntimeProviderOverlay::serving_provider(
+                Some(addition),
+                provider_id,
+                family,
+                false,
+            );
             for (model_id, model_patch) in &addition.models {
                 let mut model = ServingModel::default();
                 model_patch.apply(&mut model);
@@ -1542,6 +1589,7 @@ impl RuntimeProviderOverlay {
         overlay: Option<&Self>,
         provider_id: &str,
         family: Option<WireFamilyId>,
+        only_live_calls: bool,
     ) -> DraftServingProvider {
         DraftServingProvider {
             spec: family.map(|family| {
@@ -1552,6 +1600,7 @@ impl RuntimeProviderOverlay {
                 )
             }),
             models: BTreeMap::new(),
+            only_live_calls,
         }
     }
 }
@@ -1783,7 +1832,14 @@ fn serving_model_from_facts(
         mode_wire_ids: mode_wire_ids_fact(identity, facts),
         wire_family: None,
         kind: model_kind_fact(identity, facts)?,
+        live_calls: is_live_call_row(facts),
     })
+}
+
+/// Whether a row's `model.type` is exactly `realtime`. Every other value, of whatever JSON type,
+/// reads like an absent fact: only this one says that the model takes no chat.
+fn is_live_call_row(facts: &BTreeMap<String, Value>) -> bool {
+    facts.get(MODEL_TYPE_FACT).and_then(Value::as_str) == Some(MODEL_TYPE_REALTIME)
 }
 
 /// Read one capability fact that is present: a boolean is known, an explicit null is the

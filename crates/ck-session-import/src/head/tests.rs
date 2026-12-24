@@ -898,6 +898,7 @@ fn no_result(call: &str) -> ContentBlock {
         output: ToolOutput::error("No result provided"),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     })
 }

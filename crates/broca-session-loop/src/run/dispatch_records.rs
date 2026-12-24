@@ -1,5 +1,20 @@
 use super::*;
 
+/// The digest a call's outcome records of its result. It leaves out the `refused` mark, which only
+/// repetition guidance reads, so a refused call's outcome has the digest it always had.
+pub(super) fn result_digest(result: &ToolResult) -> Digest {
+    let bytes = if result.refused {
+        ToolResult {
+            refused: false,
+            ..result.clone()
+        }
+        .encode()
+    } else {
+        result.encode()
+    };
+    Digest(Sha256::digest(bytes).into())
+}
+
 /// A call's reply in the transcript and its outcome in the ledger.
 pub(super) fn terminal(
     records: &mut Vec<Record>,
@@ -23,7 +38,7 @@ pub(super) fn terminal_with_reason(
     reason: Option<String>,
     now: Option<u64>,
 ) {
-    let digest = Digest(Sha256::digest(result.encode()).into());
+    let digest = result_digest(&result);
     let tool_call_id = result.tool_call_id.clone();
     let is_error = result.is_error;
     records.push(Record::ToolReply(ToolReply {

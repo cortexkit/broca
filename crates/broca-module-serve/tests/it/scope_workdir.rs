@@ -17,6 +17,11 @@ use subc_protocol::scope::{ScopeKind, ScopeStamp};
 use subc_protocol::session::{ModuleControlRequest, ModuleControlResponse};
 use subc_protocol::{BindIdentity as SubcBindIdentity, FrameType, RouteTarget};
 
+/// Held by each test here. They all bind sessions with a folder, and the program counts those for
+/// the whole process: under `cargo test`, which runs tests of one binary beside each other, a
+/// second test would change the counts that another one compares.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn scope_owner() -> subc_protocol::Principal {
     subc_protocol::Principal::Reserved {
         module_id: "prefrontal-core".into(),
@@ -237,13 +242,12 @@ fn facts_of(rig: &Rig, run_id: &str) -> Vec<Value> {
 
 #[tokio::test]
 async fn existing_sessions_keep_their_key_and_new_scoped_sessions_use_workdir() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     let mut rig = Rig::start_with_scopes("scope-workdir").await;
     let root: PathBuf = rig.session.project_root.clone();
     let elsewhere = rig.dir.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
 
-    // Keep stamped-folder sends in this test so the process-wide comparison counters have
-    // no other test changing their matching/differing totals.
     let before = workdir_counters(&mut rig).await;
 
     let same = bind_stamped(&mut rig, 8, "stamped-same", &root).await;
@@ -374,6 +378,7 @@ async fn existing_sessions_keep_their_key_and_new_scoped_sessions_use_workdir() 
 
 #[tokio::test]
 async fn ambiguous_and_incomplete_addresses_refuse_before_any_session_is_stored() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     let mut rig = Rig::start_with_scopes("address-refusal").await;
     let counters_before = health_metrics(&mut rig).await["session_address_refusals"].clone();
     let first = BindIdentity::new(
@@ -462,6 +467,7 @@ async fn ambiguous_and_incomplete_addresses_refuse_before_any_session_is_stored(
 
 #[tokio::test]
 async fn inventory_wait_refusals_keep_the_precise_transient_code_and_reason() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     use broca_module::registry::SessionInventoryReadiness;
     use broca_store::session_address::{InventoryUnavailable, SessionAddressError};
 
@@ -582,6 +588,7 @@ impl broca_fetch_plan::PlanAdmitter for FolderOfScope {
 /// chat recorded.
 #[tokio::test]
 async fn an_apps_message_to_a_moved_chat_goes_by_the_folder_of_the_chats_scope() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     use broca_fetch_plan::ScopeFolder;
     let mut rig = Rig::start("moved-app-message").await;
     let here = rig.dir.join("app-here");

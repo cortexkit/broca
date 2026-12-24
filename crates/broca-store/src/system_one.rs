@@ -253,9 +253,9 @@ impl SystemOneStore {
         let prepared_at = std::time::Instant::now();
         super::sqlite_open_observed();
         let conn = crate::open_sqlite_writer(path, rusqlite::OpenFlags::default())?;
-        let canonical = path
-            .canonicalize()
-            .map_err(|error| SystemOneStoreError(error.to_string()))?;
+        let canonical =
+            broca_owner_only::by_real_path(&|path| path.canonicalize(), |name| name(path))
+                .map_err(|error| SystemOneStoreError(error.to_string()))?;
         let name = canonical.file_name().expect("a database file has a name");
         let owner_dir = canonical
             .parent()

@@ -39,7 +39,7 @@ test-loopback-credentials = []
 bench = ["dep:broca-replay", "dep:subc-protocol", "dep:subc-transport"]
 # The live Anthropic provider (LiveAnthropicProvider): a real HTTP/SSE front for
 # Provider::step. OFF by default so the pure normalize path stays reqwest-free.
-live = ["dep:reqwest", "dep:rustls", "dep:broca-core", "dep:broca-records", "dep:futures", "dep:async-trait", "dep:httpdate", "dep:chrono", "dep:rand", "dep:tokio-util", "dep:tokio-tungstenite", "dep:tungstenite", "dep:flate2", "tokio/rt"]
+live = ["dep:reqwest", "dep:hyper-util", "dep:rustls", "dep:cortexkit-tls", "dep:broca-core", "dep:broca-records", "dep:futures", "dep:async-trait", "dep:httpdate", "dep:chrono", "dep:rand", "dep:tokio-util", "dep:tokio-tungstenite", "dep:tungstenite", "dep:flate2", "tokio/rt"]
 
 [dependencies]
 broca-owner-only.workspace = true
@@ -74,7 +74,12 @@ tokio.workspace = true
 # (gzip, deflate, br, zstd). Only the client used for `api.anthropic.com` turns them on; the client
 # for every other host leaves them off, so those requests carry no `accept-encoding` header.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "stream", "json", "gzip", "deflate", "brotli", "zstd"], optional = true }
+# The proxy settings as reqwest itself reads them, to know whether a request goes through a proxy.
+# reqwest already depends on this crate with this feature, so nothing new is compiled.
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"], optional = true }
 rustls = { workspace = true, optional = true }
+# Optional behind `live` so non-live provider graphs keep no rustls/HTTP stack.
+cortexkit-tls = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 bytes = "1"
@@ -101,8 +106,6 @@ tokio-tungstenite = { workspace = true, optional = true }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], optional = true }
 
 [dev-dependencies]
-# The handshake-only example uses the same server roots as the live clients.
-webpki-roots = "1"
 # Tests that drive a provider through whole runs use the session loop production runs, on a
 # session kept in memory (tests/session_loop_rig.rs).
 broca-session-loop = { path = "../broca-session-loop" }

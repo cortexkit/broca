@@ -138,6 +138,7 @@ pub(super) fn classify(
             output: ToolOutput::Parts { parts },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: raw
                 .get("isError")
                 .and_then(serde_json::Value::as_bool)

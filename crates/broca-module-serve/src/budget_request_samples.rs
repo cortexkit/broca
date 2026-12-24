@@ -5,7 +5,10 @@ use super::{fresh_vault_root, install_test_catalog, store_session, supervised_br
 use crate::spend_budget::Client;
 use broca_core::{Provider, RunRequest, StubProvider, StubToolPlane};
 use broca_protocol::content::{AssistantMessage, ContentBlock, ToolCall};
-use broca_protocol::spend_budget::{ReleaseReply, ReleaseRequest, Verdict, VerdictRequest};
+use broca_protocol::spend_budget::{
+    decode_verdict_ask, ReleaseReply, ReleaseRequest, UnpricedVerdictRequest, Verdict, VerdictAsk,
+    VerdictRequest,
+};
 use broca_protocol::{
     BindIdentity, BindPrincipal, FinishReason, MessageId, NormalizedEvent, PauseReason,
     ProviderControl, RunFinishReason, RunId, SessionScope, StepId, SubmissionId, ToolCallId, Usage,
@@ -79,6 +82,10 @@ mod spending {
     struct Owner {
         catalog: CatalogCache,
         requests: Mutex<Vec<VerdictRequest>>,
+        /// Every question in the order asked: its id, and its estimate if it had one.
+        asked: Mutex<Vec<(String, Option<u64>)>>,
+        /// It declares that it takes a step's question without an estimate.
+        takes_unpriced: AtomicBool,
         deny: Mutex<Option<&'static str>>,
         removed: bool,
         unlimited: bool,
@@ -90,6 +97,8 @@ mod spending {
             let owner = Self {
                 catalog: CatalogCache::empty(),
                 requests: Mutex::default(),
+                asked: Mutex::default(),
+                takes_unpriced: AtomicBool::default(),
                 deny: Mutex::default(),
                 removed: false,
                 unlimited: false,
@@ -108,6 +117,34 @@ mod spending {
 
         fn requests(&self) -> Vec<VerdictRequest> {
             self.requests.lock().unwrap().clone()
+        }
+
+        fn asked(&self) -> Vec<(String, Option<u64>)> {
+            self.asked.lock().unwrap().clone()
+        }
+
+        /// The answer to a question. Like the Spending Tracker, it takes a repeat only in the
+        /// form of the first question.
+        fn answer(&self, id: &str, estimate: Option<u64>) -> BudgetReply {
+            let mut asked = self.asked.lock().unwrap();
+            for (first, had) in asked.iter() {
+                assert!(
+                    first != id || had.is_some() == estimate.is_some(),
+                    "{id} was asked with and without an estimate"
+                );
+            }
+            asked.push((id.to_owned(), estimate));
+            if self.unavailable {
+                BudgetReply::Unavailable
+            } else if *self.deny.lock().unwrap() == Some(id) {
+                BudgetReply::answer(Verdict::Refuse {
+                    limit: SpendLimit::new(Scope::Overall, Period::Day, 2, 1, NOW + 60_000),
+                })
+            } else if self.unlimited {
+                BudgetReply::answer(Verdict::allow())
+            } else {
+                BudgetReply::answer(Verdict::allow_with_hold(HOLD, NOW + 60_000))
+            }
         }
     }
 
@@ -153,19 +190,26 @@ mod spending {
             _: tokio::time::Instant,
         ) -> BudgetReply {
             assert!(question != Question::Release);
-            let refused = *self.deny.lock().unwrap() == Some(request.request_id.as_str());
+            let answer = self.answer(&request.request_id, Some(request.est_cost_nanos));
             self.requests.lock().unwrap().push(request);
-            if self.unavailable {
-                BudgetReply::Unavailable
-            } else if refused {
-                BudgetReply::answer(Verdict::Refuse {
-                    limit: SpendLimit::new(Scope::Overall, Period::Day, 2, 1, NOW + 60_000),
-                })
-            } else if self.unlimited {
-                BudgetReply::answer(Verdict::allow())
-            } else {
-                BudgetReply::answer(Verdict::allow_with_hold(HOLD, NOW + 60_000))
+            answer
+        }
+
+        async fn unpriced_verdict(
+            &self,
+            _: &BindIdentity,
+            _: Option<&SessionScope>,
+            request: UnpricedVerdictRequest,
+            question: Question,
+            _: tokio::time::Instant,
+        ) -> Option<BudgetReply> {
+            assert!(question != Question::Release);
+            if !self.takes_unpriced.load(SeqCst) {
+                return None;
             }
+            assert_eq!(request.hold_id.as_deref(), Some(HOLD));
+            assert_eq!(request.credential_id.as_deref(), Some(CREDENTIAL));
+            Some(self.answer(&request.request_id, None))
         }
 
         async fn release(&self, _: &str, _: String) -> bool {
@@ -1051,6 +1095,233 @@ mod spending {
         assert_eq!(requests[3], requests[2]);
     }
 
+    const FIRST_UNPRICED: &str = "example-budget-run:step-1:unpriced";
+    const SECOND_UNPRICED: &str = "example-budget-run:step-2:unpriced";
+
+    /// The catalog's row without the given facts.
+    fn facts_without(names: &[&str]) -> Value {
+        let mut facts = catalog_facts();
+        for name in names {
+            facts.as_object_mut().unwrap().remove(*name);
+        }
+        facts
+    }
+
+    fn unpriced_facts() -> Value {
+        facts_without(&[
+            "rate.input",
+            "rate.output",
+            "rate.cache_read",
+            "rate.cache_write",
+        ])
+    }
+
+    fn question(id: &str, estimate: Option<u64>) -> (String, Option<u64>) {
+        (id.to_owned(), estimate)
+    }
+
+    /// Without a known price, a standard step is asked about without an estimate, but only when
+    /// the owner takes such a question. A stated price of 0 and a price known in part stay
+    /// estimates. A nonstandard level without a price isn't asked about at all: it's refused.
+    #[tokio::test]
+    async fn spend_limit_an_unknown_price_is_said_only_to_an_owner_that_takes_it() {
+        let standard = json!({});
+        let free = {
+            let mut facts = unpriced_facts();
+            facts["rate.input"] = json!({"state": "stated_zero"});
+            facts["rate.output"] = json!({"state": "stated_zero"});
+            facts
+        };
+        for (takes, facts, render, step) in [
+            (
+                true,
+                unpriced_facts(),
+                &standard,
+                Some(question(FIRST_UNPRICED, None)),
+            ),
+            (
+                false,
+                unpriced_facts(),
+                &standard,
+                Some(question(FIRST_EXTENSION, Some(0))),
+            ),
+            (
+                true,
+                free,
+                &standard,
+                Some(question(FIRST_EXTENSION, Some(0))),
+            ),
+            (
+                true,
+                facts_without(&["rate.output"]),
+                &standard,
+                Some(question(FIRST_EXTENSION, Some(10_000))),
+            ),
+            (
+                true,
+                catalog_facts(),
+                &standard,
+                Some(question(FIRST_EXTENSION, Some(50_000))),
+            ),
+            (
+                true,
+                facts_without(&["rate.input.mode.priority"]),
+                &json!({"wire_mode": "priority"}),
+                None,
+            ),
+            (
+                true,
+                facts_without(&["rate.output.mode.ultrafast"]),
+                &json!({"wire_mode": "ultrafast"}),
+                None,
+            ),
+        ] {
+            let owner = Arc::new(Owner::new());
+            owner.takes_unpriced.store(takes, SeqCst);
+            owner.install(facts);
+            let model = Model {
+                render: render.clone(),
+                ..Model::default()
+            };
+            let mut run = Run::new(owner.clone()).await;
+            let admission = run.admission(VENDOR, None, "apikey", &model);
+            run.start(&model, &run.accounts(), admission).await;
+            let label = format!("{takes} {render} {step:?}");
+            assert_eq!(
+                model.sent.lock().unwrap().len(),
+                usize::from(step.is_some()),
+                "{label}"
+            );
+            let expected: Vec<_> = step
+                .into_iter()
+                .flat_map(|step| [question(RUN, Some(0)), step])
+                .collect();
+            assert_eq!(owner.asked(), expected, "{label}");
+        }
+    }
+
+    /// A step that was refused is asked about again in the form of its first question, whatever
+    /// the catalog or the owner says by then, in this process and after a restart.
+    #[tokio::test]
+    async fn spend_limit_a_repeated_question_keeps_its_form() {
+        for cold in [false, true] {
+            // Asked without an estimate, and then the catalog learns the price.
+            // Asked with one, and then the catalog loses the price.
+            // Asked with one because the owner took no other form, and then it does.
+            for (takes, before, after, first, again) in [
+                (
+                    true,
+                    unpriced_facts(),
+                    catalog_facts(),
+                    question(FIRST_UNPRICED, None),
+                    question(FIRST_UNPRICED, None),
+                ),
+                (
+                    true,
+                    catalog_facts(),
+                    unpriced_facts(),
+                    question(FIRST_EXTENSION, Some(50_000)),
+                    // In memory the first question is kept whole; after a restart its estimate
+                    // is made anew.
+                    question(FIRST_EXTENSION, Some(if cold { 0 } else { 50_000 })),
+                ),
+                (
+                    false,
+                    unpriced_facts(),
+                    unpriced_facts(),
+                    question(FIRST_EXTENSION, Some(0)),
+                    question(FIRST_EXTENSION, Some(0)),
+                ),
+            ] {
+                let label = format!("cold {cold}, {first:?}");
+                let owner = Arc::new(Owner::new());
+                owner.takes_unpriced.store(takes, SeqCst);
+                owner.install(before);
+                *owner.deny.lock().unwrap() = Some(match first.1 {
+                    Some(_) => FIRST_EXTENSION,
+                    None => FIRST_UNPRICED,
+                });
+                let model = Model {
+                    render: json!({}),
+                    ..Model::default()
+                };
+                let mut run = Run::new(owner.clone()).await;
+                let mut accounts = run.accounts();
+                let admission = run.admission(VENDOR, None, "apikey", &model);
+                let paused = run.start(&model, &accounts, admission).await;
+                assert_eq!(paused.paused, Some(PauseReason::SpendLimit), "{label}");
+                let mut expected = vec![question(RUN, Some(0)), first];
+                assert_eq!(owner.asked(), expected, "{label}");
+
+                owner.install(after);
+                owner.takes_unpriced.store(true, SeqCst);
+                if cold {
+                    run.reload().await;
+                    accounts = run.accounts();
+                    expected.push(question(RUN, Some(0)));
+                }
+                *owner.deny.lock().unwrap() = None;
+                let finished = run.resume(&model, &accounts).await;
+                assert!(finished.paused.is_none(), "{label}");
+                assert_eq!(*model.sent.lock().unwrap(), [StepId(1)], "{label}");
+                expected.push(again);
+                assert_eq!(owner.asked(), expected, "{label}");
+            }
+        }
+    }
+
+    /// The process can die after the owner allowed a step that had paused the run, before the
+    /// step is sent. The restart adds a pause of its own, and the step is still asked about in
+    /// the form that the spending pause recorded.
+    #[tokio::test]
+    async fn spend_limit_a_question_keeps_its_form_when_the_allowed_step_is_cut() {
+        let owner = Arc::new(Owner::new());
+        owner.takes_unpriced.store(true, SeqCst);
+        owner.install(unpriced_facts());
+        *owner.deny.lock().unwrap() = Some(SECOND_UNPRICED);
+        let model = Model {
+            render: json!({}),
+            first_usage: Some(Usage {
+                input_tokens: Some(10),
+                output_tokens: Some(10),
+                ..Usage::default()
+            }),
+            ..Model::default()
+        };
+        let mut run = Run::new(owner.clone()).await;
+        let accounts = run.accounts();
+        let admission = run.admission(VENDOR, None, "apikey", &model);
+        let paused = run.start(&model, &accounts, admission).await;
+        assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+
+        // Armed only now: a step that wrongly didn't pause would otherwise wait here for ever.
+        let (cut, reached) = oneshot::channel();
+        *model.cut_before_step_two.lock().unwrap() = Some(cut);
+        *owner.deny.lock().unwrap() = None;
+        {
+            let mut resumed = Box::pin(run.resume(&model, &accounts));
+            tokio::select! {
+                result = &mut resumed => panic!("the run ended before the cut: {result:?}"),
+                reached = reached => reached.unwrap(),
+            }
+        }
+        assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+        let before = owner.asked();
+        assert_eq!(before.last(), Some(&question(SECOND_UNPRICED, None)));
+
+        owner.install(catalog_facts());
+        run.reload().await;
+        let accounts = run.accounts();
+        run.seal_restart(&model, &accounts).await;
+        let finished = run.resume(&model, &accounts).await;
+        assert!(finished.paused.is_none());
+        assert_eq!(*model.sent.lock().unwrap(), [StepId(1), StepId(2)]);
+        assert_eq!(
+            owner.asked()[before.len()..],
+            [question(RUN, Some(0)), question(SECOND_UNPRICED, None)]
+        );
+    }
+
     #[tokio::test]
     async fn spend_limit_restored_dispatch_checks_price_again_before_sending() {
         replay_after_dispatch_cut(false).await;
@@ -1336,21 +1607,92 @@ async fn spend_limit_only_an_empty_roster_proves_the_owner_was_removed() {
     }
 }
 
+/// The client sends a question without an estimate only to an owner whose listing declares it.
+/// Otherwise it sends nothing and says so, and the run asks with an estimate of 0.
+#[tokio::test]
+async fn spend_limit_an_unpriced_question_goes_only_to_an_owner_that_declares_it() {
+    use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
+
+    let id = "example-budget-run:step-1:unpriced";
+    for declares in [
+        &["budget-unpriced/v1", "budget-unpriced-extend/v1"][..],
+        &["budget-unpriced/v1"],
+        &[],
+    ] {
+        let root = fresh_vault_root("budget-unpriced");
+        let (connection, exchanges, owner) = budget_socket_scripted(
+            &root,
+            1,
+            Some("running"),
+            declares,
+            Arc::default(),
+            Arc::default(),
+        )
+        .await;
+        let identity = BindIdentity::new(&root, "broca", "budget");
+        let client = Client::new(
+            connection,
+            identity.clone(),
+            Arc::new(DaemonScopes(vec![])),
+            Arc::default(),
+        )
+        .patient();
+        let reply = client
+            .unpriced_verdict(
+                &identity,
+                None,
+                UnpricedVerdictRequest::new(id, broca_protocol::spend_budget::Kind::Model)
+                    .with_credential_id(CREDENTIAL)
+                    .with_hold_id(HOLD),
+                Question::Dispatch,
+                tokio::time::Instant::now() + client.bound(),
+            )
+            .await;
+        let sent: Vec<Value> = exchanges
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|exchange| serde_json::from_slice(&exchange.request).unwrap())
+            .collect();
+        if declares.len() == 2 {
+            assert!(matches!(
+                reply,
+                Some(BudgetReply::Answer(verdict)) if matches!(*verdict, Verdict::Allow { .. })
+            ));
+            assert_eq!(
+                sent,
+                [json!({"method": "budget.verdict", "params": {
+                    "request_id": id, "kind": "model",
+                    "credential_id": CREDENTIAL, "hold_id": HOLD,
+                }})]
+            );
+        } else {
+            assert!(reply.is_none(), "{declares:?}");
+            assert!(sent.is_empty(), "{declares:?}");
+        }
+        assert!(client.release(RUN, HOLD.into()).await);
+        owner.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 async fn budget_socket_with_roster(
     root: &Path,
     releases: usize,
     state: Option<&'static str>,
 ) -> (Arc<SubcConnection>, Exchanges, tokio::task::JoinHandle<()>) {
-    budget_socket_scripted(root, releases, state, Arc::default(), Arc::default()).await
+    budget_socket_scripted(root, releases, state, &[], Arc::default(), Arc::default()).await
 }
 
 /// [`budget_socket_with_roster`] whose owner refuses every step extension while `refuse_steps`
 /// is set, as a Spending Tracker does once the limit is already reached. The zero-estimate
 /// opening under the run id is still allowed with a hold, so a paused run has a hold to release.
+/// The daemon lists the owner with the capabilities in `declares` beside `budget/v1`.
 async fn budget_socket_scripted(
     root: &Path,
     mut releases: usize,
     state: Option<&'static str>,
+    declares: &'static [&'static str],
     refuse_steps: Arc<std::sync::atomic::AtomicBool>,
     rosters: Arc<std::sync::atomic::AtomicUsize>,
 ) -> (Arc<SubcConnection>, Exchanges, tokio::task::JoinHandle<()>) {
@@ -1401,7 +1743,10 @@ async fn budget_socket_scripted(
                             rosters.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             let module = CatalogEntry::new(OWNER_MODULE, vec![], vec![])
                                 .with_capabilities(Some(CapabilityDeclarations {
-                                    provides: vec!["budget/v1".into()],
+                                    provides: std::iter::once(&"budget/v1")
+                                        .chain(declares)
+                                        .map(|name| (*name).to_owned())
+                                        .collect(),
                                     requires: vec![],
                                     must_never_reach: vec![],
                                 }));
@@ -1526,8 +1871,15 @@ impl AdmissionBudget {
     ) -> Self {
         let refuse_steps = Arc::<std::sync::atomic::AtomicBool>::default();
         let rosters = Arc::<std::sync::atomic::AtomicUsize>::default();
-        let (connection, exchanges, owner) =
-            budget_socket_scripted(root, runs, state, refuse_steps.clone(), rosters.clone()).await;
+        let (connection, exchanges, owner) = budget_socket_scripted(
+            root,
+            runs,
+            state,
+            &[],
+            refuse_steps.clone(),
+            rosters.clone(),
+        )
+        .await;
         let listing = Arc::new(broca_module_serve::account_routing::ListingCache::default());
         let client = Arc::new(
             Client::new(
@@ -1576,9 +1928,12 @@ fn owner_reply(body: &[u8], refuse_steps: bool) -> (Vec<u8>, bool) {
     let params = request["params"].clone();
     let (answer, done) = match request["method"].as_str().unwrap() {
         "budget.verdict" => {
-            let verdict: VerdictRequest = serde_json::from_value(params).unwrap();
-            verdict.validate().unwrap();
-            let answer = if refuse_steps && verdict.request_id.contains(":step-") {
+            let request_id = match decode_verdict_ask(&params).unwrap() {
+                VerdictAsk::Priced(request) => request.request_id,
+                VerdictAsk::Unpriced(request) => request.request_id,
+                other => panic!("unexpected question: {other:?}"),
+            };
+            let answer = if refuse_steps && request_id.contains(":step-") {
                 Verdict::Refuse {
                     limit: SpendLimit::new(Scope::Overall, Period::Day, 10, 10, NOW + 600_000),
                 }
@@ -2110,4 +2465,128 @@ async fn spend_limit_recheck_audit_hung_describe_logs_attribution_failure_not_ow
         Some(entered),
     )
     .await;
+}
+
+type ScopeReply = Result<broca_subc::DescribedScope, String>;
+
+/// Gives the prepared answers in order. `None` never answers.
+struct ScopeAnswers(std::sync::Mutex<std::collections::VecDeque<Option<ScopeReply>>>);
+
+#[async_trait::async_trait]
+impl broca_subc::ScopeDescriber for ScopeAnswers {
+    async fn describe(&self, _: &subc_protocol::Principal, _: &str) -> ScopeReply {
+        let answer = self.0.lock().unwrap().pop_front().expect("one more answer");
+        match answer {
+            Some(answer) => answer,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// While the daemon can't say who a session works for, as after its restart, the limits of its
+/// agent and project still count. Once it says that the scope ended or moved on, they don't.
+#[tokio::test]
+async fn spend_limit_a_scope_the_daemon_cannot_confirm_keeps_its_agent_and_project() {
+    use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
+    use subc_protocol::scope::ScopeStatus;
+
+    let root = fresh_vault_root("scope-remembered");
+    let (connection, exchanges, owner) = budget_socket(&root).await;
+    let agent = json!({"agent_id": "original-agent"});
+    let mut stamp = scope_stamp("scope-remembered", ScopeKind::Head, agent);
+    stamp.project_id = Some(PROJECT.into());
+    let scope = SessionScope {
+        owner: BindPrincipal::Reserved {
+            module_id: OWNER.into(),
+        },
+        scope_ref: stamp.scope_ref.clone(),
+        scope_epoch: stamp.scope_epoch,
+        flow_id: None,
+        sender: None,
+        agent_id: Some("original-agent".into()),
+        run_id: None,
+        agent_id_frozen: true,
+    };
+    let next_epoch = SessionScope {
+        scope_epoch: scope.scope_epoch + 1,
+        ..scope.clone()
+    };
+    let mut moved = stamp.clone();
+    moved.scope_epoch += 1;
+    let live = |stamp| scope_answer(Some(stamp)).0;
+    let unknown = |status, owner_synced| {
+        scope_answer(None)
+            .0
+            .map(|answer| broca_subc::DescribedScope {
+                status,
+                owner_synced,
+                ..answer
+            })
+    };
+    let failed = || Err("broca's module connection is not registered".to_owned());
+    let not_synced = || unknown(ScopeStatus::NotLive, false);
+    let steps = [
+        ("nothing confirmed yet", &scope, Some(not_synced()), false),
+        ("confirmed", &scope, Some(live(stamp.clone())), true),
+        ("not synced", &scope, Some(not_synced()), true),
+        ("no connection", &scope, Some(failed()), true),
+        ("no answer in time", &scope, None, true),
+        ("another epoch asks", &next_epoch, Some(failed()), false),
+        (
+            "ended",
+            &scope,
+            Some(unknown(ScopeStatus::Ended, true)),
+            false,
+        ),
+        ("after the end", &scope, Some(failed()), false),
+        ("confirmed again", &scope, Some(live(stamp.clone())), true),
+        (
+            "gone",
+            &scope,
+            Some(unknown(ScopeStatus::NotLive, true)),
+            false,
+        ),
+        ("after it was gone", &scope, Some(not_synced()), false),
+        ("confirmed once more", &scope, Some(live(stamp)), true),
+        ("moved on", &scope, Some(live(moved)), false),
+        ("after it moved on", &scope, Some(failed()), false),
+    ];
+    let answers = steps.iter().map(|step| step.2.clone()).collect();
+    let identity = BindIdentity::new(&root, "broca", "scope-remembered-session");
+    let client = Client::new(
+        connection,
+        identity.clone(),
+        Arc::new(ScopeAnswers(std::sync::Mutex::new(answers))),
+        Arc::default(),
+    );
+    for (name, scope, _, _) in &steps {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let request = VerdictRequest::new(RUN, broca_protocol::spend_budget::Kind::Model, 0);
+        let answer = client
+            .verdict(
+                &identity,
+                Some(scope),
+                request,
+                Question::Dispatch,
+                deadline,
+            )
+            .await;
+        assert!(matches!(answer, BudgetReply::Answer(_)), "{name}");
+    }
+    client.release(RUN, HOLD.into()).await;
+    owner.await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+
+    let exchanges = exchanges.lock().unwrap();
+    for ((name, _, _, attributed), exchange) in steps.iter().zip(exchanges.iter()) {
+        let request: Value = serde_json::from_slice(&exchange.request).unwrap();
+        let expected = |value: &'static str| attributed.then_some(value);
+        let params = &request["params"];
+        assert_eq!(
+            params["agent_id"].as_str(),
+            expected("original-agent"),
+            "{name}"
+        );
+        assert_eq!(params["project_id"].as_str(), expected(PROJECT), "{name}");
+    }
 }

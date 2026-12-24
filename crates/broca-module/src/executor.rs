@@ -199,6 +199,11 @@ pub trait RunExecutor: Send + Sync + 'static {
         None
     }
 
+    /// Answers whether this computer has a network at all. `None` is taken as "it has one".
+    fn network_check(&self) -> Option<Arc<dyn broca_core::network::NetworkCheck>> {
+        None
+    }
+
     /// Runs one run of a session. An executor that runs no sessions (a test's) refuses with
     /// nothing written.
     async fn execute_on_store(

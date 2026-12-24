@@ -148,6 +148,7 @@ impl ToolPlane for StubToolPlane {
                 output,
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             },
             StubReply::ExecError(message) => ToolResult {
@@ -155,6 +156,7 @@ impl ToolPlane for StubToolPlane {
                 output: ToolOutput::error(message),
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: true,
             },
             // The request never left → SAFE. Not cached (not a result).

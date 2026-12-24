@@ -13,6 +13,7 @@ pub fn route_drained_result(id: &ToolCallId, reason: &str) -> ToolResult {
         )),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }
@@ -23,6 +24,7 @@ pub(crate) fn error_result(call: &ToolCall, message: &str) -> ToolResult {
         output: ToolOutput::error(message),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }
@@ -68,11 +70,19 @@ pub fn no_dispatch_result(tool_call_id: &ToolCallId, reason: &NoDispatchReason) 
             None => ToolOutput::error(detail),
         },
     };
+    let refused = match reason {
+        NoDispatchReason::Denied { .. } | NoDispatchReason::PolicyBlocked { .. } => true,
+        // The model or the tool is at fault here, so the result counts as a failure.
+        NoDispatchReason::ArgumentsIncomplete { .. }
+        | NoDispatchReason::ValidationFailed { .. }
+        | NoDispatchReason::Unavailable { .. } => false,
+    };
     ToolResult {
         tool_call_id: tool_call_id.clone(),
         output,
         cut: None,
         provider_error_code: None,
+        refused,
         is_error: true,
     }
 }
@@ -98,6 +108,7 @@ pub fn live_outcome_unknown_result(tool_call_id: &ToolCallId, reason: &str) -> T
         output,
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }
@@ -116,6 +127,7 @@ pub fn outcome_unknown_result(tool_call_id: &ToolCallId) -> ToolResult {
         output: ToolOutput::error(OUTCOME_UNKNOWN_TEXT),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }
@@ -130,6 +142,7 @@ pub fn not_dispatched_result(tool_call_id: &ToolCallId) -> ToolResult {
         output: ToolOutput::error(NOT_DISPATCHED_TEXT),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }
@@ -159,6 +172,7 @@ pub fn provider_held_close_result(
             )),
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: true,
         },
         outcome,
@@ -201,7 +215,11 @@ pub fn pre_tool_refusal(
     } else {
         text.into()
     };
-    (error_result(call, &message), reason)
+    let result = ToolResult {
+        refused: true,
+        ..error_result(call, &message)
+    };
+    (result, reason)
 }
 
 /// A tool result after its post-tool hooks: the edited text in the original output's form, or

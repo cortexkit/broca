@@ -2709,6 +2709,32 @@ async fn a_pinned_entry_that_later_settles_is_acked_and_unpinned() {
     assert!(!feed.ack_owed);
 }
 
+/// Before a restart, a paused run's late result waits for the next program. However often it is
+/// offered in the meantime, health doesn't call its delivery stuck, and it is never acked.
+#[tokio::test]
+async fn a_result_that_waits_for_the_restart_is_no_failed_delivery() {
+    let bind = session("restarting");
+    let rig = Rig::new(
+        "waits-for-restart",
+        Some(("lineage:4", "tools", bind.clone())),
+        vec![registration("lineage:4", "tools", &bind)],
+    )
+    .await;
+    let puller = rig.puller("tools");
+    *rig.delivery.refuse.lock().unwrap() = Some(crate::held_slots::HELD_UNTIL_RESTART.into());
+    for _ in 0..=DELIVERY_STUCK_AFTER {
+        rig.feed.replies(vec![reply(
+            vec![entry(kinds::RESULT, "lineage:4", "waits")],
+            1,
+            false,
+        )]);
+        rig.intake.tick("tools").await.unwrap();
+        assert!(rig.intake.stuck_deliveries().is_empty());
+        assert!(rig.feed.acks().is_empty());
+        assert_eq!(puller.pinned().len(), 1);
+    }
+}
+
 #[tokio::test]
 async fn repeated_delivery_failure_surfaces_health_without_blocking_the_page() {
     let bind = session("stuck");
@@ -2982,6 +3008,7 @@ async fn a_delivery_that_times_out_is_delivered_from_its_pin_and_acked() {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         })
     });

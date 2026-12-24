@@ -478,6 +478,7 @@ async fn a_cancel_after_an_interruption_in_the_same_millisecond_leaves_its_outco
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         },
     );

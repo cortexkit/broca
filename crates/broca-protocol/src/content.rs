@@ -651,10 +651,23 @@ pub struct ToolResult {
     /// The provider's code on a cut error, separate from model text and runner errors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_error_code: Option<String>,
+    /// Whether the call ended before its tool ran because it was refused (by a pre-tool hook, the
+    /// approval policy or a person), or because its provider settled the held call as never
+    /// started. Such a result is an error to the model, but it says nothing about how well the
+    /// tool works, so repetition guidance neither counts it as a failure nor adds advice to it.
+    ///
+    /// False for a call the model got wrong (an unknown tool, invalid arguments), for one whose
+    /// tool couldn't be reached, for one its provider refused after receiving it, and for every
+    /// result stored before the member existed: those keep the guidance they were sent with.
+    /// Stored by the session store's own codec and kept out of the JSON form, so no reader is
+    /// served it and no digest covers it.
+    #[serde(skip)]
+    pub refused: bool,
 }
 
 // Request pins hash the debug representation. Keep the existing representation for results
-// without cut metadata, just as their serialized form leaves both optional fields out.
+// without cut metadata, just as their serialized form leaves both optional fields out. `refused`
+// is never printed: a refused call's request has the bytes it had before the member existed.
 impl std::fmt::Debug for ToolResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut result = f.debug_struct("ToolResult");

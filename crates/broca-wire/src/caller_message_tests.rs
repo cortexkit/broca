@@ -69,6 +69,7 @@ fn media_refs_keep_large_payloads_and_flattened_tool_results() {
             tool_call_id: ToolCallId("call".into()),
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
             output: ToolOutput::Parts {
                 parts: vec![
@@ -83,6 +84,7 @@ fn media_refs_keep_large_payloads_and_flattened_tool_results() {
             tool_call_id: ToolCallId("text-only".into()),
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
             output: ToolOutput::Parts {
                 parts: vec![
@@ -194,6 +196,7 @@ fn default_media_read_uses_text_markers_without_changing_the_stored_message() {
             tool_call_id: ToolCallId("call".into()),
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: true,
             output: ToolOutput::Parts {
                 parts: vec![
@@ -262,6 +265,7 @@ fn the_default_read_shape_adds_only_the_known_role_to_legacy_members() {
             output,
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         })
     };
@@ -692,6 +696,7 @@ fn a_descriptors_read_keeps_a_structured_output_that_holds_only_short_text() {
         is_error: false,
         cut: None,
         provider_error_code: None,
+        refused: false,
     })]);
     message.describe().unwrap();
     assert_eq!(

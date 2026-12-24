@@ -48,6 +48,7 @@ fn result(id: &str, output: &str) -> ContentBlock {
         },
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: false,
     })
 }
