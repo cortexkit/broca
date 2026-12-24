@@ -60,7 +60,13 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let startup_at = Instant::now();
     broca_module::diagnostics::initialize();
     broca_module_serve::serve::initialize_session_readers();
-    run_runtime(serve_main(startup_at))??;
+    let served = run_runtime(serve_main(startup_at))?;
+    // Returning an error only prints it on stderr, so without this line broca's log ends with no
+    // reason for the stop. Before the logger is installed the line goes nowhere.
+    if let Err(error) = &served {
+        tracing::error!(target: "lifecycle", %error, "ck-broca stops because of an error");
+    }
+    served?;
     Ok(ExitCode::SUCCESS)
 }
 
