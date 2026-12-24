@@ -231,6 +231,10 @@ fn decode(bytes: &[u8], request: &ImportRequest) -> Result<Package, ImportRefusa
     if header.sealed != request.sealed {
         return Err(invalid_package("sealed_mismatch"));
     }
+    // The compaction provider finds what it knows of the chat only by the name that its session had.
+    if header.sealed.is_some() || header.compaction.is_some() {
+        header.source_session().map_err(refused)?;
+    }
     // Only an older exporter leaves the number out beside sealed parts. What the chat gave then
     // isn't known, so a new message could get a number that an old one had.
     let tag_floor = match (header.tag_floor, &header.sealed) {

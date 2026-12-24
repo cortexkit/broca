@@ -337,6 +337,9 @@ pub struct StoreActor<B: SessionBackend> {
     /// The messages that came with the chat, read when the first send had to be compared with them
     /// (see `sent_before`).
     came_with_chat: Option<sent_before::CameWithChat>,
+    /// The messages that were sent to the chat's last earlier session here, read by the first send
+    /// that may repeat one of them.
+    sent_to_earlier: Option<Arc<sent_before::SentToEarlier>>,
     /// Where a test stops an import as a crash would.
     #[cfg(test)]
     import_cut: Option<crate::store_import_stage::ImportCut>,
@@ -683,6 +686,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             import_staging: None,
             import_batch: broca_session_store::session::MAX_BATCH_RECORDS,
             came_with_chat: None,
+            sent_to_earlier: None,
             head_scoped: false,
             release_waiter: None,
             #[cfg(test)]
@@ -1435,7 +1439,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         return false;
                     }
                 }
-                if let Some(outcome) = self.sent_before(&request, delivery, &key).await {
+                if let Some(outcome) = self.sent_before(&request, delivery).await {
                     let _ = reply.send(outcome);
                     return false;
                 }

@@ -38,7 +38,8 @@ async fn moved(side: &mut Side, run: &str, text: &str) -> (BindIdentity, u64) {
     let header = json!({
         "tag_floor": 100,
         "sealed": {"parts": [reference(&part)]},
-        "source": {"runner_module": "broca", "harness": "broca", "session_ref": "old",
+        "source": {"runner_module": "broca", "harness": "broca", "session": "old",
+            "session_ref": "old",
             "model": {"provider": "provider", "model": "model"}},
     });
     let packed = Packed::of(&entries, &Default::default(), header);

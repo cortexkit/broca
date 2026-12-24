@@ -12,6 +12,8 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 
+use broca_core::compaction_v2::received::ReceivedView;
+use broca_core::compaction_v2::views::cut_through;
 use broca_neutral::package::to_package;
 use broca_neutral::{ConvertError, Fetch};
 use broca_protocol::BindIdentity;
@@ -24,7 +26,6 @@ use cortexkit_role_llm_runner::harness_move::{
     ResultPart, Source, Through,
 };
 use cortexkit_role_llm_runner::sealed::{PartRef, SealedPart, SealedParts, SealedThrough};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::chat_border::Served;
@@ -32,7 +33,7 @@ use crate::store_export::{Export, ExportError};
 use crate::store_open::PART_STORE;
 
 mod kept;
-pub(crate) use kept::{Held, Packages};
+pub(crate) use kept::{Held, MadeFrom, Packages};
 
 /// The harness whose chats this runner hands over, as coordinators call it.
 pub const HARNESS: &str = "broca";
@@ -52,8 +53,9 @@ pub struct Order {
     pub package_id: String,
     /// This runner's module id.
     pub runner_module: String,
-    /// The parts that hold the messages which stay behind. Empty for a package of the whole chat.
-    pub sealed: Vec<SealedPart>,
+    /// The parts that hold the messages which stay behind, none if nothing is sealed yet. `None`
+    /// for a package of the whole chat, which says nothing of parts.
+    pub sealed: Option<Vec<SealedPart>>,
     pub created_at_ms: u64,
 }
 
@@ -156,7 +158,8 @@ pub async fn build<B: SessionBackend>(
     order: &Order,
     room: &(dyn Fn(usize) + Sync),
 ) -> Result<Package, BuildError> {
-    let border = order.sealed.last().map(|part| &part.through);
+    let border = order.sealed.iter().flatten().last();
+    let border = border.map(|part| &part.through);
     let after = border.map_or(0, |border| border.ordinal);
     let newest = Served::of(session).newest;
     let fetch: Fetch = std::sync::Arc::new(|_: &str| {
@@ -189,8 +192,8 @@ pub async fn build<B: SessionBackend>(
     package.entries.shrink_to_fit();
     // A package of the whole chat needs neither: its reader counts the numbers of all messages, and
     // the contract knows no list of moved messages without sealed parts.
-    let beside = match border {
-        Some(border) => Some(beside(session, parts, border).await?),
+    let beside = match order.sealed {
+        Some(_) => Some(beside(session, parts, border).await?),
         None => None,
     };
     package.finish(source(session, order), through, order, beside)?;
@@ -209,18 +212,24 @@ fn source<B: SessionBackend>(session: &Session<B>, order: &Order) -> Source {
             Model::new(model.provider_module_id.clone(), model.model_id.clone())
         },
     );
-    Source::new(
+    let source = Source::new(
         order.runner_module.clone(),
         HARNESS.into(),
         broca_wire::agent_data::session_ref(&triple.harness, &triple.project_root, &triple.session),
         model,
-    )
+    );
+    // The chat's compaction provider knows the session by its name only. A reader that knows
+    // nothing of sealed parts may not know this member either, and would refuse the package.
+    match order.sealed {
+        Some(_) => source.with_session(&*triple.session),
+        None => source,
+    }
 }
 
 async fn beside<B: SessionBackend>(
     session: &Session<B>,
     parts: &dyn Parts,
-    border: &SealedThrough,
+    border: Option<&SealedThrough>,
 ) -> Result<Beside, BuildError> {
     let given =
         broca_session_loop::entries::lifetime_tag_high(&session.conversation, &session.operations)
@@ -232,19 +241,33 @@ async fn beside<B: SessionBackend>(
             let compaction = Compaction::new(provider, preset.ok_or(BuildError::NoPreset)?);
             Some(match applied_view(session).await? {
                 None => compaction,
-                Some(view) => compaction.with_view(view),
+                Some(view) => {
+                    let view = serde_json::to_value(view);
+                    compaction.with_view(view.map_err(|error| BuildError::Read(error.to_string()))?)
+                }
             })
         }
     };
     Ok(Beside {
-        tag_floor: given.max(session.tag_before()).max(border.tag_checkpoint),
+        tag_floor: given
+            .max(session.tag_before())
+            .max(border.map_or(0, |border| border.tag_checkpoint)),
         compaction,
     })
 }
 
+/// Whether the view that `session` applies cuts older messages away. Then a list of the chat's parts
+/// has to end at a border: a provider can't read a cut in a chat that begins with its first
+/// message. A cut within the chat's first call and its results leaves nothing to seal before it.
+pub(crate) async fn view_cuts<B: SessionBackend>(session: &Session<B>) -> Result<bool, BuildError> {
+    let view = applied_view(session).await?;
+    Ok(view.is_some_and(|view| cut_through(view.view()).is_some()))
+}
+
+/// Reads the open log when a view applies.
 async fn applied_view<B: SessionBackend>(
     session: &Session<B>,
-) -> Result<Option<Value>, BuildError> {
+) -> Result<Option<ReceivedView>, BuildError> {
     if session.operations.view_applied.is_none() {
         return Ok(None);
     }
@@ -254,9 +277,7 @@ async fn applied_view<B: SessionBackend>(
     let records = records.map_err(|error| BuildError::Read(format!("{error:?}")))?;
     let state = broca_session_loop::compaction::restore(&records, &key, &session.operations)
         .map_err(BuildError::Read)?;
-    let view = state.applied_received().map(serde_json::to_value);
-    view.transpose()
-        .map_err(|error| BuildError::Read(error.to_string()))
+    Ok(state.applied_received().cloned())
 }
 
 impl Package {
@@ -327,8 +348,8 @@ impl Package {
             MediaTotals::new(self.media.len() as u64, self.media_bytes),
             i64::try_from(order.created_at_ms).unwrap_or(i64::MAX),
         );
-        if !order.sealed.is_empty() {
-            header = header.with_sealed(SealedParts::new(order.sealed.clone()));
+        if let Some(sealed) = &order.sealed {
+            header = header.with_sealed(SealedParts::new(sealed.clone()));
         }
         if let Some(beside) = beside {
             header = header.with_tag_floor(beside.tag_floor);

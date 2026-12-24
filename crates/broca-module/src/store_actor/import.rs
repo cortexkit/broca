@@ -580,7 +580,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     );
                 }
             };
-            if sent != expected {
+            // A chat that moved here before anything of it was sealed has no number before its first
+            // message, and its provider says 0.
+            let begins_here =
+                self.session.session_start().is_some() && self.session.border().is_none();
+            if sent != expected && !(sent == 0 && begins_here) {
                 return StoreOutcome::Refused(
                     ImportRefusal::new(
                         "tag_checkpoint_mismatch",

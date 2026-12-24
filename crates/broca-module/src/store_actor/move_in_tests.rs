@@ -51,21 +51,26 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// The Setup of a chat that goes on with the model of `request`.
+pub(super) fn setup_for(request: &SealMoveList) -> MoveSetup {
+    use broca_core::compaction_v2::{conditions, protocol::setup::ModelRef};
+    let model = ModelRef::new(&request.model.provider, &request.model.model);
+    let facts = conditions::conditions(model, 200_000, 0, false);
+    MoveSetup {
+        runner: "broca".into(),
+        context_window: facts.context_window,
+        output_reserve: facts.output_reserve,
+        rules: facts.rules,
+    }
+}
+
 /// Runs no model. It knows every model, and sends its signatures back in one form.
 struct Knows(Option<SignatureForm>);
 
 #[async_trait]
 impl RunExecutor for Knows {
     async fn move_setup(&self, request: &SealMoveList) -> Result<MoveSetup, String> {
-        use broca_core::compaction_v2::{conditions, protocol::setup::ModelRef};
-        let model = ModelRef::new(&request.model.provider, &request.model.model);
-        let facts = conditions::conditions(model, 200_000, 0, false);
-        Ok(MoveSetup {
-            runner: "broca".into(),
-            context_window: facts.context_window,
-            output_reserve: facts.output_reserve,
-            rules: facts.rules,
-        })
+        Ok(setup_for(request))
     }
 
     async fn signature_form(&self, _model: &ModelHandle) -> Result<Option<SignatureForm>, String> {
@@ -215,6 +220,10 @@ impl Packed {
         header: Value,
     ) -> Self {
         let mut whole: Value = serde_json::from_slice(line).unwrap();
+        // The recorded packages are from before a package named its session.
+        if header.get("sealed").is_some() {
+            whole["source"]["session"] = json!("source-session");
+        }
         for (name, value) in header.as_object().unwrap() {
             whole[name] = value.clone();
         }

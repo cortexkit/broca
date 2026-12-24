@@ -578,6 +578,13 @@ pub(super) fn executor(
 
 #[async_trait]
 impl RunExecutor for LoopExecutor {
+    async fn move_setup(
+        &self,
+        request: &broca_wire::head_import::SealMoveList,
+    ) -> Result<crate::store_import::MoveSetup, String> {
+        Ok(super::move_in_tests::setup_for(request))
+    }
+
     async fn on_session_close(&self, _: &broca_protocol::BindIdentity) {
         if let Some(release) = &self.close_gate {
             release.notified().await;

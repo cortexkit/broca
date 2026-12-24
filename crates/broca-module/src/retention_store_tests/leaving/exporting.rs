@@ -238,6 +238,8 @@ async fn an_export_answers_what_its_pages_hold_and_the_same_key_answers_the_same
         other["source"]["session_ref"]
     );
     assert_eq!(header["source"]["harness"], "broca");
+    // The chat's compaction provider knows the session by this name.
+    assert_eq!(header["source"]["session"], one.session);
     assert_eq!(
         header["source"]["model"],
         json!({"provider": "p", "model": "m"})
@@ -330,6 +332,7 @@ async fn an_export_that_came_too_late_is_not_recorded() {
             media: 0,
             media_bytes: 0,
             created_at_ms: 1,
+            sealed: Some(true),
         },
     };
     let record = |command| StoreCommand::RecordExport(Box::new(command));
@@ -735,13 +738,6 @@ async fn an_export_is_refused_with_its_reason_and_writes_nothing() {
             with(&|request| request.sealed = false),
             "harness_move_unsupported",
             Some(json!({"harness": "broca"})),
-        ),
-        // Nothing of it is sealed, so there are no parts to leave behind.
-        (
-            &short,
-            with(&|_| ()),
-            "sealed_history_unavailable",
-            Some(json!({"reason": "nothing_sealed"})),
         ),
         (
             &frozen,

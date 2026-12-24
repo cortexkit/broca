@@ -135,8 +135,9 @@ const WHOLE: SessionStart = SessionStart {
 };
 
 impl Earlier {
-    /// Checks the list `parts` by the rules both runners have and by the store's own, and opens
-    /// every part. An empty list is a chat that brings all its messages along.
+    /// Checks the list `parts` by the store's rules and opens every part. The rules that both
+    /// runners have were checked with the package's header, which has the same list. An empty list
+    /// is a chat that brings all its messages along.
     pub async fn open(
         stores: &dyn PartStores,
         parts: &[sealed::SealedPart],
@@ -151,7 +152,6 @@ impl Earlier {
             });
         };
         let invalid = || invalid_package("invalid_sealed_parts");
-        sealed::check_parts(parts).map_err(|_| invalid())?;
         let first_ordinal = last.through.ordinal.checked_add(1).ok_or_else(invalid)?;
         let beginning = SessionBeginning {
             start: SessionStart {
