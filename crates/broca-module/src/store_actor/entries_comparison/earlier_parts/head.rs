@@ -6,7 +6,6 @@ use std::sync::atomic::Ordering;
 use cortexkit_role_llm_runner::read::{HeadCut, HeadMeta};
 
 use super::super::tag_map_tests::note_a_tool;
-use super::super::tag_read_tests::mover;
 use super::cuts::cut;
 use super::unreadable::broken;
 use super::*;
@@ -115,35 +114,30 @@ fn a_head_of_a_session_without_messages_ends_with_the_last_part() {
 fn an_adoption_answers_with_the_chats_newest_message() {
     on_a_large_stack("an_adoption_answers_with_the_chats_newest", || async {
         let mut chat = chat(vec![]).await;
-        let last = chat.parts.last().unwrap().part.through.ordinal;
-        let key = chat::continuing(&chat.side, &chat.parts, "adopted").await;
+        let parts = chat.parts.clone();
+        let last = parts.last().unwrap().part.through.ordinal;
         let composition = json!({"providers": [], "step_transform_items": []});
         let digest = cortexkit_role_tool_provider::catalog::composition_digest(&composition);
-        let body = json!({
+        let plan = json!({
             "model": {"provider": "stub", "model": "m"},
             "tool_items": [], "system_text_items": [], "step_transform_items": [],
             "composition_digest": digest.unwrap(),
             "composition": composition,
         });
         let plan: Value =
-            serde_json::from_str(plan_manifest("", body.clone()).plan.as_json_text()).unwrap();
+            serde_json::from_str(plan_manifest("", plan).plan.as_json_text()).unwrap();
         let adoption: cortexkit_role_llm_runner::adopt::AdoptRequest =
             serde_json::from_value(json!({"send_id": "adopt", "plan": plan})).unwrap();
-        let identity = crate::adopt::plan_identity(&adoption).unwrap();
-        let (owner, scope) = mover();
-        let scope = broca_protocol::SendScope::Stamped(broca_protocol::BindScope {
-            scope,
-            owner_authorized: true,
-            kind: broca_protocol::ScopeKind::Head,
-            parent: None,
-            parent_state: None,
-        });
-        let opening = Arc::new(plan_manifest(&identity, body));
+
+        // The session's run was admitted with this plan.
+        let mut start = chat::first_start(&chat).await;
+        start.run_choices.as_mut().unwrap()["manifest"]["plan_identity"] =
+            json!(crate::adopt::plan_identity(&adoption).unwrap());
+        let key = chat::started_as(&mut chat, &parts, "adopted", start).await;
         let registry = &chat.side.registry;
-        let adopted = registry
-            .route_adopt(&key, Some(owner), scope, adoption, Some(opening), true)
-            .await;
-        assert_eq!(adopted.unwrap().last_ordinal, Some(last));
+        let (owner, scope) = (Some(chat::owner()), Default::default());
+        let adopted = registry.route_adopt(&key, owner, scope, adoption, None, true);
+        assert_eq!(adopted.await.unwrap().last_ordinal, Some(last));
         chat.side.key = chat.old.clone();
     });
 }
