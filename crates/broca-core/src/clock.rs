@@ -81,11 +81,7 @@ impl Clock {
         if let Some(now) = *self.inner.fixed.lock().expect("clock control lock") {
             return now;
         }
-        let real = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| {
-                u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-            });
+        let real = epoch_millis().unwrap_or(0);
         real.saturating_add_signed(*self.inner.changes.borrow())
     }
 
@@ -189,6 +185,10 @@ impl Clock {
 /// Return the wall-clock metadata used by durable billing observability fields. A clock failure
 /// leaves the field absent rather than introducing a non-durable or fabricated timestamp.
 pub fn epoch_millis() -> Option<u64> {
+    #[cfg(feature = "test-clock")]
+    if let Some(now) = broca_records::repeatable::now_ms() {
+        return Some(now);
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()

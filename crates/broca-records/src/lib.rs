@@ -8,6 +8,8 @@ pub mod move_fence;
 pub mod part_names;
 pub mod record;
 pub mod recovery;
+#[cfg(feature = "fs-override")]
+pub mod repeatable;
 pub mod session_storage;
 pub mod vault_facts;
 

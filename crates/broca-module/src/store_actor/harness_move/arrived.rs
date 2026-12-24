@@ -55,6 +55,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .as_ref()
                 .and_then(|run| run.start.as_ref())
                 .is_some_and(|start| start.seeded == Some(true));
-        !only_imported || !operations.queue.is_empty() || self.work_in_progress().is_some()
+        !only_imported || !operations.queue.is_empty()
     }
 }

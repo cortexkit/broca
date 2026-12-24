@@ -275,10 +275,7 @@ fn steer_auth_pin_matches(
 
 /// Now, in milliseconds since the Unix epoch.
 pub(crate) fn epoch_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
+    broca_core::clock::epoch_millis().unwrap_or(0)
 }
 
 /// The reply to a warm the executor did not complete.

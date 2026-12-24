@@ -10,13 +10,16 @@ use super::account_selection_scopes::{
 };
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cortexkit_role_llm_runner::display::DisplayPage;
 use cortexkit_role_llm_runner::harness_move::Decoder;
+use cortexkit_role_llm_runner::read::{HeadMeta, ReadPage};
 use cortexkit_role_llm_runner::{errors, ops};
 use sha2::{Digest as _, Sha256};
 use subc_protocol::scope::ScopeSelector;
 use subc_protocol::Principal;
 
 mod callers;
+mod life;
 mod stand_ins;
 mod stops;
 mod unoffered;
@@ -59,14 +62,28 @@ impl Drop for Switch {
 impl Switch {
     /// `None` when the daemon isn't there and nothing requires it.
     async fn start() -> Option<Self> {
+        Self::start_with(None).await
+    }
+
+    /// The same with a module whose clock stands still at `now_ms` and whose ids are the same in
+    /// every run, as long as it isn't started again (`broca_records::repeatable`).
+    async fn start_repeatable(now_ms: u64) -> Option<Self> {
+        Self::start_with(Some(now_ms)).await
+    }
+
+    async fn start_with(repeatable_ms: Option<u64>) -> Option<Self> {
         let source = Arc::new(SourceRunner::recorded());
         let key = source.key.clone();
         let rig = Rig::start_with_modules(
             json!({"harness_switch": true}),
             ROUTING,
-            None,
+            repeatable_ms,
             |root, config| {
                 add_scope_owner(root, config);
+                if let Some(now_ms) = repeatable_ms {
+                    let env = &mut config["modules"]["broca"]["env"];
+                    env[broca_records::repeatable::TIME] = json!(now_ms.to_string());
+                }
                 let carriers = ["broca", READER, STRANGER]
                     .map(|id| json!({"principal": {"kind": "reserved", "module_id": id}}));
                 let scope = json!([{
@@ -127,6 +144,18 @@ impl Switch {
         method: &str,
         params: Value,
     ) -> Result<Value, Value> {
+        Rig::decode_reply(self.raw_on(conn, session, scoped, method, params).await)
+    }
+
+    /// The bytes of the answer that [`Self::ask_on`] decodes.
+    async fn raw_on(
+        &self,
+        conn: &SubcConnection,
+        session: &str,
+        scoped: bool,
+        method: &str,
+        params: Value,
+    ) -> Result<Vec<u8>, Vec<u8>> {
         // Agent Coordination files a Model Runner chat under this harness, and no other is exported.
         let mut identity = self.rig.session(session);
         identity.harness = "broca".into();
@@ -161,17 +190,28 @@ impl Switch {
                 .await
                 .map_err(|error| error.to_string())?;
             let _ = conn.route_close(&route).await;
-            match Rig::decode_reply(reply) {
+            match Rig::decode_reply(reply.clone()) {
                 Err(refusal)
                     if refusal["code"] == errors::TRANSIENT
                         || refusal["code"] == errors::HARNESS_MOVE_SOURCE_UNAVAILABLE =>
                 {
                     Err(refusal.to_string())
                 }
-                answer => Ok(answer),
+                _ => Ok(reply),
             }
         })
         .await
+    }
+
+    /// Asks for `session`'s head as an app does that opens the chat, and checks that the app can
+    /// use it: it passes the contract's own check and names the chat's newest message.
+    async fn opens(&self, session: &str) {
+        let said = self.answer(session, "session.head", json!({})).await;
+        let head: HeadMeta = serde_json::from_value(said.clone()).unwrap();
+        assert!(head.snapshot_consistent(), "{session}: {said}");
+        let messages = self.messages(session).await;
+        let newest = messages.last().unwrap()["ordinal"].as_u64();
+        assert_eq!(head.last_ordinal, newest, "{session}: {said}");
     }
 
     /// What the chat's owner is answered.
@@ -197,18 +237,24 @@ impl Switch {
         let taken = self
             .answer(session, ops::HARNESS_MOVE_IMPORT, request)
             .await;
+        self.install_view(session, "in-use-3").await;
+        taken
+    }
+
+    /// Installs a first view in `session` that keeps every message through `through` from the
+    /// model.
+    async fn install_view(&self, session: &str, through: &str) {
         let view = broca_core::compaction_v2::protocol::view::View::seal(
             1,
             vec![broca_core::compaction_v2::protocol::view::Edit::new(
                 1,
                 broca_core::compaction_v2::protocol::view::EditOp::Cut {
-                    through: "in-use-3".into(),
+                    through: through.into(),
                 },
             )],
         );
         self.answer(session, "session.install_view", json!({"view": view}))
             .await;
-        taken
     }
 
     /// One turn of the chat, to its end.
@@ -420,7 +466,9 @@ async fn a_chat_comes_in_from_another_runner_and_goes_on() {
         assert_eq!(bind["roles"], json!({"llm-runner": "v1"}));
     }
 
+    switch.opens("arrived").await;
     switch.turn("arrived", "after-the-move").await;
+    switch.opens("arrived").await;
     let messages = switch.messages("arrived").await;
     let ordinals: Vec<_> = messages.iter().map(|m| m["ordinal"].as_u64()).collect();
     let border = switch.source.border();
@@ -567,11 +615,14 @@ async fn a_chat_moves_to_another_session_of_the_module() {
     let refused = switch.ask("first", "session.read", json!({})).await;
     assert_eq!(code(&refused), errors::SESSION_LEFT);
 
+    // Nobody has installed a view here, and the chat opens without one.
+    switch.opens("second").await;
     let after = switch.messages("second").await;
     assert_eq!(facts(&after), facts(&before));
     let picture = stand_ins::old_picture(&before);
     assert_eq!(sha256(&switch.file("second", &picture).await), picture);
     switch.turn("second", "after-the-move").await;
+    switch.opens("second").await;
     let later = switch.messages("second").await;
     assert_eq!(facts(&later[..before.len()]), facts(&before));
     assert!(later.len() > before.len());

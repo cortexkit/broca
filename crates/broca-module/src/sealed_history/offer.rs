@@ -13,7 +13,6 @@
 
 use broca_protocol::{BindPrincipal, SendScope};
 use broca_records::floor::HARNESS_FREEZE_FEATURE;
-use broca_session_store::backend::SessionAddr;
 use broca_session_store::session::PartSession;
 use cortexkit_role_llm_runner::capabilities::{self, group_ops};
 use cortexkit_role_llm_runner::describe::RoleDescribe;
@@ -121,10 +120,6 @@ pub(super) async fn ends_a_move(
     }
     if registry.store_holding(session)?.is_none() || !allowed(session).await? {
         return Ok(false);
-    }
-    let addr = SessionAddr(broca_core::session_addr(session));
-    if runtime.left_mark(&addr)?.is_some() {
-        return Ok(true);
     }
     let Some(view) = runtime.current_view(session).await? else {
         return Ok(false);
