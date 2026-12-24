@@ -844,4 +844,8 @@ async fn an_expiry_and_a_move_go_first_and_a_failed_end_is_put_off() {
         direct.actor.vault_wait_deadline(),
         Some(DEADLINE + 15 * SECOND)
     );
+    // Nothing asks for the send's run now, as for one behind a paused turn. Its end alone keeps the
+    // actor, because a retired one would tell the sender too late.
+    assert!(direct.actor.queued_send_wait.is_none());
+    assert!(direct.actor.idle_holds().contains(&"queued_send_wait"));
 }
