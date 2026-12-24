@@ -51,6 +51,7 @@ impl RegistryHandle {
 #[cfg(test)]
 impl LineageRegistry {
     /// Opens a session this soon after a failed write, rather than after [`FIRST`].
+    #[cfg(feature = "test-clock")]
     pub(crate) fn reopen_soon_for_test(&self) {
         let _ = self.inner.reopen_after.set(Duration::from_millis(50));
     }
