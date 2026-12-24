@@ -460,7 +460,7 @@ session.subscribe { from?: "start" | "live" | cursor } (dedicated route; §9)
     → { state: "active" | "pending" | "finished", run_id?, submission_id?, reason?, baseline? } (DRIVER; §11)
 
 session.retract { session, submission_id }
-    → { retracted: true } | { retracted: false, reason: "already_started" } (§11)
+    → "retracted" | "already_started" | "not_pending" (§11)
     Any other params member (for example the caller's own send_id) refuses invalid_params:
     a retract names only the submission id broca returned.
 
