@@ -246,7 +246,7 @@ async fn harness_freeze_keeps_a_run_cut_by_a_restart_while_a_call_waits_for_a_pe
     assert_kept().await;
     open(&side).await;
     assert_kept().await;
-    super::super::restart::resume_command(&side).await;
+    super::super::resume_command(&side).await;
     side.idle().await;
     assert_kept().await;
     let actor = side.registry.actor_for(&side.key).await.unwrap();
