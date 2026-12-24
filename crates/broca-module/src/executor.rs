@@ -45,6 +45,15 @@ pub enum RunKind {
     ResumeAfterAuth,
 }
 
+/// Decides whether a new send may be admitted under the model list this process holds now.
+#[async_trait]
+pub trait SendListCheck: Send + Sync {
+    /// Reads the list again first when it may not be used as it is. Refuses with
+    /// [`RunError::CatalogWithdrawn`], or with [`RunError::Transient`] where a missing list is
+    /// refused, and returns within a few seconds either way.
+    async fn may_admit(&self) -> Result<(), RunError>;
+}
+
 /// Drives ONE agentic run to a terminal under an already-held lease, emitting its
 /// OutputStream to `out`. Neither acquires nor releases a lease (the actor owns the lease
 /// for the whole session lifetime). Implementors: the real loop adapter, and the test
@@ -71,6 +80,12 @@ pub trait RunExecutor: Send + Sync + 'static {
         &self,
         _model: &cortexkit_role_llm_runner::head_selection::PlanModel,
     ) -> Option<String> {
+        None
+    }
+
+    /// Asked before a new send reads anything from the model list. `None` admits sends without
+    /// asking.
+    fn send_list_check(&self) -> Option<Arc<dyn SendListCheck>> {
         None
     }
 

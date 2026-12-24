@@ -68,6 +68,10 @@ impl<L: LeaseStore> DefaultOpener<L> {
 
 #[async_trait]
 impl<L: LeaseStore + 'static> LineageOpener for DefaultOpener<L> {
+    fn send_list_check(&self) -> Option<Arc<dyn crate::executor::SendListCheck>> {
+        self.executor.send_list_check()
+    }
+
     async fn check_creating_plan_selection(
         &self,
         plan: &serde_json::Value,

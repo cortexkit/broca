@@ -273,11 +273,14 @@ impl LiveLoopExecutor {
         plan: &serde_json::Value,
     ) -> CreatingPlanSelection {
         let invalid = CreatingPlanSelectionError::Invalid;
+        let catalog = self.proven_list().await.ok();
         let Some(vault) = self.plan_selection_vault(plan) else {
-            return self.validate_plan_selection(plan, None).map_err(invalid);
+            return self
+                .validate_plan_selection(plan, catalog.as_ref(), None)
+                .map_err(invalid);
         };
         let listing = latest_listing(Arc::clone(vault)).await;
-        let checked = self.validate_plan_selection(plan, listing.as_deref());
+        let checked = self.validate_plan_selection(plan, catalog.as_ref(), listing.as_deref());
         // A malformed model is invalid even when the vault listing has not loaded.
         if listing.is_some() || !matches!(&checked, Err(PlanModelProblem::UnsupportedModel)) {
             return checked.map_err(invalid);
@@ -294,22 +297,23 @@ impl LiveLoopExecutor {
         })
         .await
         .map_err(|_| CreatingPlanSelectionError::CredentialsUnavailable)?;
-        self.validate_plan_selection(plan, Some(&listing))
+        let catalog = self.proven_list().await.ok();
+        self.validate_plan_selection(plan, catalog.as_ref(), Some(&listing))
             .map_err(invalid)
     }
 
     pub(super) fn validate_plan_selection(
         &self,
         plan: &serde_json::Value,
+        catalog: Option<&CatalogSnapshot>,
         listing: Option<&ScopedList>,
     ) -> Result<Option<PlanModel>, PlanModelProblem> {
-        let catalog = broca_catalog::catalog().ok();
         let describe = broca_module_serve::serves::with_account_service_tiers(
             broca_wire::broca_role_describe(env!("CARGO_PKG_VERSION")),
         );
         let selection = head_selection::check_plan(plan, &describe.role, |model| {
             let selected = self
-                .resolve_model_selection(catalog.as_ref()?, model, listing, None)
+                .resolve_model_selection(catalog?, model, listing, None)
                 .ok()?;
             if self.provider_base_url.is_none() {
                 let vault = self.vault.as_ref()?;
@@ -349,7 +353,7 @@ impl LiveLoopExecutor {
         })?;
         if let Some(model) = &selection {
             if let Some(tier) = model.service_tier.filter(|tier| !tier.is_standard()) {
-                let catalog = catalog.as_ref().ok_or(PlanModelProblem::UnsupportedModel)?;
+                let catalog = catalog.ok_or(PlanModelProblem::UnsupportedModel)?;
                 let selected = self
                     .resolve_model_selection(catalog, model, listing, None)
                     .map_err(|_| PlanModelProblem::UnsupportedModel)?;

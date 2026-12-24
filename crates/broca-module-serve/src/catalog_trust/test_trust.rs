@@ -42,6 +42,11 @@ impl TestTrust {
         *self.answer.lock().unwrap() = TrustObservation::Legacy;
     }
 
+    /// Model Catalog refuses a read of its list as withdrawn, as a refresh would report it.
+    pub fn refuse_as_withdrawn(&self) {
+        self.reader.note_withdrawal();
+    }
+
     /// Moves the reader's clock past the longest time one result may be used.
     pub fn expire_permission(&self) {
         let window = CHECK_WINDOW.as_millis() as u64;
