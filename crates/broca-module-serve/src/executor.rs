@@ -33,6 +33,7 @@ use account_persona::{persona_for_resumed_account, refreeze_persona};
 use admission_list::AdmissionList;
 use cache_markers::warn_single_call_cache_markers;
 mod continuation_refusal;
+mod list_check;
 mod move_setup;
 mod persistent_admission;
 mod plan_selection;
@@ -3530,11 +3531,13 @@ impl LiveLoopExecutor {
                         broca_session_store::fold::operations::Resolution::Idle(_)
                     )
             });
-        if matches!(mode, StoreRunMode::Seal(_)) || cancelled_resume || frozen_end_flush {
+        let refused = self.sign_in_retry_refusal(&control, writer, parts).await;
+        let settles = cancelled_resume || frozen_end_flush || refused.is_some();
+        if matches!(mode, StoreRunMode::Seal(_)) || settles {
             // These paths only settle durable state. An end already decided before a freeze
             // must not require fresh account admission, which could pause it for sign-in.
             let provider = broca_core::provider::StubProvider::new(Vec::new());
-            let seams = store_seams(
+            let mut seams = store_seams(
                 &provider,
                 tools,
                 req,
@@ -3551,6 +3554,7 @@ impl LiveLoopExecutor {
                 None,
                 self.max_same_account_wait,
             );
+            seams.model_call_ready = refused.map(list_check::refused);
             // Routing holds a lease for a run it admitted until it hears the run end, so a
             // seal or cancellation reports the end under the run's frozen account decision.
             let reporter = {
@@ -3862,7 +3866,11 @@ impl LiveLoopExecutor {
             resolution.selection.clone(),
             self.max_same_account_wait,
         );
-        seams.model_call_ready = model_call_ready;
+        let list = match &last_config {
+            Some(config) if !fresh_episode => config.trust_id.as_deref(),
+            _ => resolved.trust_id.as_deref(),
+        };
+        seams.model_call_ready = self.listed_run(model_call_ready, list, &control);
         seams.keep_warm = keep_warm;
         resolved
             .provider

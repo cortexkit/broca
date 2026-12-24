@@ -81,6 +81,8 @@ mod signed_out {
     include!("../signed_out_tests.rs");
     include!("../signed_out_window_tests.rs");
     include!("../missing_sign_in_tests.rs");
+    #[cfg(feature = "test-clock")]
+    include!("../sign_in_list_tests.rs");
     include!("../signed_out_audit_tests.rs");
     include!("../signed_out_reaudit_tests.rs");
     #[cfg(feature = "test-clock")]
