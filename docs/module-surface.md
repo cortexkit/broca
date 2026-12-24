@@ -481,7 +481,8 @@ Under llm-runner 0.6.13 §4.7, assistant rows carry their recorded producing mod
 Imported or adopted messages without one omit `model` (unknown); the projection
 never guesses or copies the session's current model. Messages written by a run keep theirs.
 Display rows alone expose the output-reference descriptors from §9.13: the reply
-set on `row.output_refs`, and each opted-in call's set on its tool-call part.
+set on `row.output_refs`, and each opted-in call's set on its tool-call part. A reply that came
+along when its chat moved here has none.
 A reply's row has none of them while a reference in it leads into an earlier part of the chat that
 can't be read; `session.output_refs` then refuses that reply's set as `sealed_part_unreadable`.
 Default `session.read`, `run.status`, stored messages and subscribe bytes are unchanged.
@@ -2264,6 +2265,23 @@ with it; `REPLY_MODEL_SERVED` keeps it off until every reader of a move package 
 several sends into this one message, and which bytes of its texts are whose words. The entry and its
 display-history row carry it, for messages that came with a chat and for closed ones. Broca never
 joins sends itself, so no other message has it, and raw history leaves it out.
+
+**Messages that came along with a chat.** A message that a move brought into a session is served as
+it was before the move, whether broca or another runner wrote it: with its `run`, `completed_at`,
+`part_orders`, `rich_ui`, `model_fallback`, `delivered_as`, calls, times and notices, and with what
+only another runner records (`host_parts`, `host_frames`, `runner_entry`, `file_names`, a call's
+shown name). Each member needs the same opt-in as on broca's own messages: `run`, `delivered_as` and
+`tool_calls` none, `rich_ui` and `reply_method` their own, every other one
+`include_display_facts`. `file_names` needs it too, except on a page of closed rows.
+
+- `run` names the run that wrote the message in the session it came from. The new session never ran
+  it, so `run.status` and `run.result` don't know it.
+- A reply that came along has no output references: its display row has no `output_refs`, and
+  `session.output_refs` refuses its set. They are known only where the reply was written.
+- The message itself can differ where the move has no place for something: the failing module of a
+  tool error (its text still names it), and blocks that only a provider can read when no request can
+  send them back. After such a block the part names move up. Until `REPLY_MODEL_SERVED` is on, the
+  origin of a reply without a kept signature is lost as well, and so is `model` of its display row.
 
 For sessions held by `broca-session-store`, an assistant reply routed to the refusal fallback
 carries `model_fallback: {requested, answered, by, cause, category?}` on a `session.read` entry
