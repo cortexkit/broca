@@ -46,8 +46,8 @@ impl Step {
     }
 
     /// The step's request breaks the limits `over`, so the compaction provider is asked to take
-    /// media out before the runner does. No record holds the limits, so the log line is the only
-    /// trace of what the provider was asked.
+    /// media out before the runner does. The limits aren't stored in the session, so the log line is
+    /// the only trace of what the provider was asked.
     pub fn exceeded(&mut self, session: &str, mut over: Vec<MediaOver>, fallback: bool) {
         if self.fallback == fallback {
             over.retain(|limit| !self.checked.contains(&limit.limit));

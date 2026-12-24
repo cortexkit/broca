@@ -3714,14 +3714,16 @@ that keeps the choice the same from step to step, so the cached prompt survives:
 
 1. Some providers take large images only up to a number of images in a request, for example none
    over 3,000 pixels once there are more than 20. When that is the only broken limit, the images over
-   the side length go, all at once, if they are at most a quarter of the number and all answered.
+   the side length go, all at once, if they are at most a quarter of the number and the model has
+   answered since each of them arrived.
 2. Otherwise the oldest go, as many as the request is over the limit, rounded up to a multiple of a
    quarter of the limit. At a limit of 100 images, the 101st makes the oldest 25 go, and the next
    change comes with the 126th. Bytes go in the same steps.
 
 Unanswered user media are never replaced. A new attachment over its own per-item limit fails
-`media_too_large`; an item that cannot be sent at all does not cause a ride. If the remaining request is still oversized and
-no more media can be marked, the model provider decides whether it fits.
+`media_too_large`; an item that cannot be sent at all does not cause a ride. If the remaining
+request is still oversized and no more media can be marked, the model provider decides whether it
+fits.
 
 A positively identified upstream media refusal on the negotiated path gives compaction a chance
 to provide a smaller view before one resend, unless the step's view is frozen. A frozen step
