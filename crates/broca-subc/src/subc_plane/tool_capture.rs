@@ -1,7 +1,9 @@
 //! Pure reply classification followed by session-owned byte capture.
 
 use super::*;
+use crate::content_v1::Versions;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use broca_core::Mapped;
 use broca_protocol::{
     content::media_not_shown_marker, MediaKind, MediaMarkerReason, MediaRef, ToolOutputPart,
 };
@@ -93,19 +95,17 @@ fn pending_part(
     )
 }
 
-pub(super) fn classify(
-    id: &ToolCallId,
-    raw: &serde_json::Value,
-) -> (ToolResult, Vec<PendingCapture>) {
+pub(super) fn classify(id: &ToolCallId, raw: &serde_json::Value) -> (Mapped, Vec<PendingCapture>) {
     let content = raw.get("content").and_then(serde_json::Value::as_array);
     let Some(content) = content.filter(|blocks| blocks.iter().any(|block| blob(block).is_some()))
     else {
         return (
-            super::map_text_call_tool_result(id, raw, non_text_tool_content_placeholder),
+            super::map_text_call_tool_result(id, raw, non_text_tool_content_placeholder).into(),
             Vec::new(),
         );
     };
     let mut captures = Vec::new();
+    let mut notices = Vec::new();
     let parts = content
         .iter()
         .enumerate()
@@ -113,6 +113,7 @@ pub(super) fn classify(
             if blob(block).is_some() {
                 let (part, pending) = pending_part(block, index);
                 captures.extend(pending);
+                notices.push(index);
                 part
             } else {
                 let text = match block.get("type").and_then(serde_json::Value::as_str) {
@@ -123,6 +124,9 @@ pub(super) fn classify(
                         .and_then(serde_json::Value::as_str),
                     _ => None,
                 };
+                if text.is_none() {
+                    notices.push(index);
+                }
                 ToolOutputPart::Text {
                     text: text
                         .map(str::to_owned)
@@ -133,16 +137,19 @@ pub(super) fn classify(
         })
         .collect();
     (
-        ToolResult {
-            tool_call_id: id.clone(),
-            output: ToolOutput::Parts { parts },
-            cut: None,
-            provider_error_code: None,
-            refused: false,
-            is_error: raw
-                .get("isError")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
+        Mapped {
+            result: ToolResult {
+                tool_call_id: id.clone(),
+                output: ToolOutput::Parts { parts },
+                cut: None,
+                provider_error_code: None,
+                refused: false,
+                is_error: raw
+                    .get("isError")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            },
+            notices,
         },
         captures,
     )
@@ -151,62 +158,86 @@ pub(super) fn classify(
 /// Validation happens before capture classification. Only a capture-enabled dispatch replaces
 /// the normalized shipping text with ordered parts and session-owned media references.
 pub(super) fn content_v1_captures(
-    result: &mut ToolResult,
+    version: &mut Mapped,
     raw: &serde_json::Value,
 ) -> Vec<PendingCapture> {
-    let (captured_result, captures) = classify(&result.tool_call_id, raw);
-    result.output = captured_result.output;
+    let (captured, captures) = classify(&version.result.tool_call_id, raw);
+    version.result.output = captured.result.output;
+    version.notices = captured.notices;
     captures
 }
 
+/// Captures the media of an answer and names them in every version of it. `captures` holds what each
+/// version has to capture, in the order of [`Versions::each`]: a cut keeps every file where it is,
+/// so they all name the same files in the same order, and each is stored once.
 pub(super) async fn capture(
     ctx: &BatchCtx,
-    mut result: ToolResult,
-    captures: Vec<PendingCapture>,
-) -> ToolResult {
-    let ToolOutput::Parts { parts } = &mut result.output else {
-        return result;
-    };
-    for pending in captures {
-        let captured = match &ctx.media_capture {
-            Some(handle) => {
-                handle
-                    .capture(
-                        &ctx.batch_id,
-                        &result.tool_call_id,
-                        pending.bytes,
-                        pending.metadata.mime.clone(),
-                    )
-                    .await
-            }
-            None => Err(
-                match broca_core::media_validation::validate_media(
-                    &pending.bytes,
-                    &pending.metadata.mime,
-                ) {
-                    Ok(media) => broca_core::tool_media::CaptureFailure {
-                        reason: MediaMarkerReason::StoreFailed,
-                        media: Some(media),
-                    },
-                    Err(reason) => broca_core::tool_media::CaptureFailure {
-                        reason,
-                        media: None,
-                    },
-                },
-            ),
-        };
-        parts[pending.index] = match captured {
-            Ok(media) => ToolOutputPart::Media { media },
-            Err(failure) => ToolOutputPart::Text {
-                text: media_not_shown_marker(
-                    failure.media.as_ref().unwrap_or(&pending.metadata),
-                    failure.reason,
-                )
-                .into(),
-            },
-        };
+    mut versions: Versions,
+    captures: Vec<Vec<PendingCapture>>,
+) -> Versions {
+    let mut captures = captures.into_iter();
+    let first = captures.next().unwrap_or_default();
+    let indices: Vec<Vec<usize>> = std::iter::once(first.iter().map(|file| file.index).collect())
+        .chain(captures.map(|files| files.iter().map(|file| file.index).collect()))
+        .collect();
+    let id = versions.whole.result.tool_call_id.clone();
+    let mut captured = Vec::with_capacity(first.len());
+    for pending in first {
+        captured.push(capture_one(ctx, &id, pending).await);
     }
-    result
+    for (version, indices) in versions.each().zip(indices) {
+        let ToolOutput::Parts { parts } = &mut version.result.output else {
+            continue;
+        };
+        debug_assert_eq!(indices.len(), captured.len(), "a cut drops no file");
+        for (index, part) in indices.into_iter().zip(&captured) {
+            parts[index] = part.clone();
+            if matches!(part, ToolOutputPart::Media { .. }) {
+                version.notices.retain(|notice| *notice != index);
+            }
+        }
+    }
+    versions
+}
+
+async fn capture_one(ctx: &BatchCtx, id: &ToolCallId, pending: PendingCapture) -> ToolOutputPart {
+    let captured = match &ctx.media_capture {
+        Some(handle) => {
+            handle
+                .capture(
+                    &ctx.batch_id,
+                    id,
+                    pending.bytes,
+                    pending.metadata.mime.clone(),
+                )
+                .await
+        }
+        None => Err(
+            match broca_core::media_validation::validate_media(
+                &pending.bytes,
+                &pending.metadata.mime,
+            ) {
+                Ok(media) => broca_core::tool_media::CaptureFailure {
+                    reason: MediaMarkerReason::StoreFailed,
+                    media: Some(media),
+                },
+                Err(reason) => broca_core::tool_media::CaptureFailure {
+                    reason,
+                    media: None,
+                },
+            },
+        ),
+    };
+    match captured {
+        Ok(media) => ToolOutputPart::Media { media },
+        Err(failure) => ToolOutputPart::Text {
+            text: media_not_shown_marker(
+                failure.media.as_ref().unwrap_or(&pending.metadata),
+                failure.reason,
+            )
+            .into(),
+        },
+    }
 }
 
 #[cfg(all(test, feature = "test-attachments"))]
@@ -237,7 +268,7 @@ mod tests {
             pending[0].metadata.sha256,
             "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640"
         );
-        let ToolOutput::Parts { parts } = result.output else {
+        let ToolOutput::Parts { parts } = result.result.output else {
             panic!("image must produce output parts")
         };
         assert_eq!(parts, [ToolOutputPart::Text {

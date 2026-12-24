@@ -206,12 +206,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return Err("the held call is closing or changing owners".into());
         }
         let result = result
-            .filter(|result| result.tool_call_id == tool_call_id)
+            .filter(|result| *result.tool_call_id() == tool_call_id)
             .ok_or("the feed entry did not map to the registered held call")?;
         if kept {
             if self.run.is_some() || !self.waiting_on_hold() {
                 return Err("the frozen held batch has not parked".into());
             }
+            // Nothing is written before the hooks have answered: the record may leave with the chat
+            // for another harness, and what a hook takes out must not leave with it.
+            let hooks = self.late_hooks(&registration.call_key).await?;
+            // A result of the runner's own needs no hook, but is marked all the same: nothing in it
+            // tells the thaw that no provider wrote it. An unknown outcome names itself.
+            let hooked = hooks.subscribed() && !result.is_outcome_unknown();
+            let unanswered = !result.answered_by_provider();
+            let settled = hooks.settle(result).await?;
             let record = Record::HarnessHeldResult(Arc::new(
                 broca_session_store::record::HarnessHeldResult {
                     run_id: run.run_id.clone(),
@@ -220,7 +228,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     module: held.module.clone(),
                     call_key: registration.call_key.clone(),
                     event_id,
-                    result,
+                    result: settled.result,
+                    hooked: hooked.then(|| broca_session_store::record::HookedHeldResult {
+                        reason: settled.reason,
+                        hooks: settled.hooks.map(|hooks| {
+                            serde_json::to_value(hooks)
+                                .expect("hook metadata serializes")
+                                .into()
+                        }),
+                        unanswered: unanswered.then_some(true),
+                    }),
                 },
             ));
             self.session

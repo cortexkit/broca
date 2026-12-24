@@ -84,18 +84,26 @@ impl ToolPlane for ImageTool {
                 {"type":"resource","resource":{"uri":"fixture:///tool.pdf","mimeType":"application/pdf","blob":STANDARD.encode(TOOL_PDF)}},
                 {"type":"text","text":"after-media"}
             ]})).unwrap();
-            broca_subc::content_v1::map_content_v1_result(&call.tool_call_id, &reply)
-                .unwrap()
-                .output
+            let mapped =
+                broca_subc::content_v1::map_content_v1_result(&call.tool_call_id, &reply).unwrap();
+            let call = broca_core::PostToolCall {
+                step_id: 1,
+                tool: &call.tool_name,
+                call_key: "",
+            };
+            mapped.settle(None, call).await.result.output
         };
-        DispatchResult::Completed(ToolResult {
-            tool_call_id: call.tool_call_id.clone(),
-            output,
-            cut: None,
-            provider_error_code: None,
-            refused: false,
-            is_error: false,
-        })
+        DispatchResult::Completed(
+            ToolResult {
+                tool_call_id: call.tool_call_id.clone(),
+                output,
+                cut: None,
+                provider_error_code: None,
+                refused: false,
+                is_error: false,
+            }
+            .into(),
+        )
     }
 }
 

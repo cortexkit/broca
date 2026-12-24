@@ -133,7 +133,7 @@ impl ToolPlane for StubToolPlane {
             let mut st = self.state.lock().unwrap();
             if let Some(prior) = st.fence.get(&call.tool_call_id).cloned() {
                 st.log.push(StubEvent::Fenced(call.tool_call_id.clone()));
-                return DispatchResult::Completed(prior);
+                return DispatchResult::Completed(prior.into());
             }
         }
 
@@ -175,7 +175,7 @@ impl ToolPlane for StubToolPlane {
         st.fence.insert(call.tool_call_id.clone(), result.clone());
         st.log
             .push(StubEvent::Dispatched(call.tool_call_id.clone()));
-        DispatchResult::Completed(result)
+        DispatchResult::Completed(result.into())
     }
 
     async fn batch_finished(&self, _ctx: &BatchCtx) -> Result<(), ToolPlaneError> {
@@ -223,11 +223,10 @@ mod tests {
     async fn unknown_tool_is_error_result_not_plane_error() {
         let plane = StubToolPlane::new();
         let r = completed(plane.dispatch(&ctx(), &call("t1", "nope")).await);
-        assert!(r.is_error);
-        assert!(matches!(r.output, ToolOutput::Error { .. }));
+        assert!(r.is_error());
     }
 
-    fn completed(d: DispatchResult) -> ToolResult {
+    fn completed(d: DispatchResult) -> crate::UncutResult {
         match d {
             DispatchResult::Completed(r) => r,
             other => panic!("expected Completed, got {other:?}"),

@@ -1,4 +1,4 @@
-//! Tool-hook subjects and synthetic tool results shared by dispatch and recovery.
+//! Pre-tool hook subjects and synthetic tool results shared by dispatch and recovery.
 
 use broca_protocol::{StepId, ToolCall, ToolCallId, ToolOutput, ToolResult};
 use broca_records::{record::DispatchOutcome, record::NoDispatchReason};
@@ -220,52 +220,6 @@ pub fn pre_tool_refusal(
         ..error_result(call, &message)
     };
     (result, reason)
-}
-
-/// A tool result after its post-tool hooks: the edited text in the original output's form, or
-/// a withheld result when a hook the plan requires was unavailable. Also returns the outcome's
-/// reason code and the hook trace.
-pub fn transformed_tool_result(
-    original: &ToolResult,
-    output: &crate::hooks::ChainOutput,
-) -> (
-    ToolResult,
-    Option<String>,
-    Option<Box<broca_records::record::Hooks>>,
-) {
-    let mut result = original.clone();
-    let mut reason = None;
-    if let Some((provider, _, _)) = &output.refusal {
-        reason = Some("post_tool_unavailable".into());
-        result.output = ToolOutput::error(format!(
-            "post_tool_unavailable: {provider}; the call executed, but its result is withheld"
-        ));
-        result.is_error = true;
-    } else if let crate::hooks::Subject::PostTool { blocks, .. } = &output.subject {
-        if !output.operations.is_empty() {
-            let text = blocks[0].clone();
-            result.output = match &original.output {
-                ToolOutput::Error { .. } => ToolOutput::error(text),
-                ToolOutput::Denied { .. } if text.starts_with("denied: ") => ToolOutput::Denied {
-                    reason: text[8..].into(),
-                },
-                _ => ToolOutput::Text { text: text.into() },
-            };
-        }
-    }
-    let metadata = output.trace.metadata(
-        serde_json::to_value(original).unwrap(),
-        serde_json::to_value(&result).unwrap(),
-        false,
-    );
-    (result, reason, metadata)
-}
-
-/// The text a post-tool hook sees for a result: the model's text for it, with media as markers
-/// (provenance permits only captured references). Never called for a JSON result, which stays
-/// hookless.
-pub fn post_tool_text(result: &ToolResult) -> String {
-    result.output.model_text()
 }
 
 #[cfg(test)]

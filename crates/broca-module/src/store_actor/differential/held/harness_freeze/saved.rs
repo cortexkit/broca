@@ -43,6 +43,7 @@ async fn saved_record(side: &Side, at: usize, result: ToolResult) -> Record {
         call_key: held.call_key.clone(),
         event_id: format!("synthetic-event-{at}"),
         result,
+        hooked: None,
     }))
 }
 

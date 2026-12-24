@@ -628,6 +628,19 @@ impl HeldRunResumer for LateBoundResumer {
         registry.accept_late_result(entry).await
     }
 
+    async fn settle_late_result(
+        &self,
+        session: &BindIdentity,
+        call_key: &str,
+        result: broca_core::UncutResult,
+    ) -> Result<broca_module::held_slots::LateSettlement, String> {
+        let registry = self
+            .0
+            .get()
+            .ok_or("the session registry is not running yet")?;
+        HeldRunResumer::settle_late_result(&**registry, session, call_key, result).await
+    }
+
     /// Sent as the provider's own notice would be, inside broca: it rides the next tool result
     /// while a call is open, else it arrives as a steer marked `notice`. On an idle session it
     /// starts a run when the plan lets the provider start runs, and otherwise waits for the

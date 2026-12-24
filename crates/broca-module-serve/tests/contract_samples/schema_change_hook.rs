@@ -155,10 +155,9 @@ async fn local_schema_refusal_emits_even_when_a_required_hook_withholds_the_resu
     assert_eq!(outcome.reason.as_deref(), Some(SCHEMA));
     let hooks = serde_json::to_value(outcome.hooks.as_ref().unwrap()).unwrap();
     assert_eq!(hooks["unavailable"], json!([OPTIONAL_HOOK]));
-    assert_eq!(
-        hooks["original"]["output"]["message"],
-        format!("tool/route rejected: {SCHEMA} — {REFUSAL}")
-    );
+    // The refusal's text is withheld, so the record doesn't keep it beside the result either.
+    assert!(hooks.get("original").is_none(), "{hooks}");
+    assert!(!serde_json::to_string(&records).unwrap().contains(REFUSAL));
 
     let list = rig
         .request(

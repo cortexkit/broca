@@ -5,7 +5,7 @@ fn completed(answer: DispatchResult) -> ToolResult {
     let DispatchResult::Completed(result) = answer else {
         panic!("the tool call did not complete: {answer:?}");
     };
-    result
+    crate::content_v1::stored(result)
 }
 
 #[tokio::test]

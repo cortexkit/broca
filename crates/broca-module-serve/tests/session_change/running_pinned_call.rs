@@ -150,16 +150,19 @@ impl ToolPlane for Aft {
         assert_eq!(call.input.parse(), arguments());
         self.entered.notify_one();
         self.release.notified().await;
-        DispatchResult::Completed(ToolResult {
-            tool_call_id: call.tool_call_id.clone(),
-            output: ToolOutput::Text {
-                text: TOOL_TEXT.into(),
-            },
-            cut: None,
-            provider_error_code: None,
-            refused: false,
-            is_error: false,
-        })
+        DispatchResult::Completed(
+            ToolResult {
+                tool_call_id: call.tool_call_id.clone(),
+                output: ToolOutput::Text {
+                    text: TOOL_TEXT.into(),
+                },
+                cut: None,
+                provider_error_code: None,
+                refused: false,
+                is_error: false,
+            }
+            .into(),
+        )
     }
 }
 

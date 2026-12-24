@@ -2297,6 +2297,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 let _ = reply.send(Box::pin(self.accept_held_result(*entry)).await);
                 false
             }
+            LineageCmd::SettleLateResult {
+                call_key,
+                result,
+                reply,
+            } => {
+                let _ = reply.send(Box::pin(self.settle_late_result(&call_key, result)).await);
+                false
+            }
             LineageCmd::HarnessMove {
                 caller,
                 request,
@@ -4762,6 +4770,7 @@ mod idle_warm;
 mod import;
 mod inline_import;
 mod keep_warm;
+mod late_hooks;
 mod memory;
 mod mid_run_apply;
 mod move_in;

@@ -77,6 +77,7 @@ pub mod tool_media;
 pub mod tool_plane;
 pub mod tool_repetition;
 pub mod tool_results;
+pub mod uncut_result;
 
 pub use admission::{
     digest_client_message_id, send_identity_difference_with_conversation_key,
@@ -157,6 +158,8 @@ pub use stub_plane::StubEvent;
 pub use stub_plane::{StubReply, StubToolPlane};
 pub use tags::LineageTags;
 pub use tool_plane::{BatchCtx, DispatchResult, ToolPlane, ToolPlaneError};
+
+pub use uncut_result::{Mapped, PostToolCall, SettledResult, UncutResult};
 
 pub use tool_results::{no_dispatch_result, not_dispatched_result, outcome_unknown_result};
 

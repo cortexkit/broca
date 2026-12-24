@@ -28,7 +28,7 @@ use broca_core::{
     tool_plane::{
         scope_has_ended, BatchCtx, DispatchResult, ToolOpenGuard, ToolPlane, ToolPlaneError,
     },
-    ToolManifest,
+    ToolManifest, UncutResult,
 };
 use broca_protocol::{
     BatchId, BindIdentity, RunId, SessionScope, ToolCall, ToolCallId, ToolOutput, ToolResult,
@@ -370,7 +370,7 @@ type FenceKey = (SessionKey, ToolCallId);
 #[derive(Default)]
 struct Fence {
     /// The deduped results, keyed by `(session, tool_call_id)`.
-    results: HashMap<FenceKey, ToolResult>,
+    results: HashMap<FenceKey, UncutResult>,
     /// The keys each in-flight batch inserted, so `evict_batch` removes exactly that
     /// batch's entries instead of letting the fence grow unbounded over many batches. Keyed by
     /// session and batch, like every other per-batch map, so one session's batch never
@@ -380,12 +380,12 @@ struct Fence {
 
 impl Fence {
     /// The prior result for this key, if any (the at-most-once hit).
-    fn get(&self, key: &FenceKey) -> Option<ToolResult> {
+    fn get(&self, key: &FenceKey) -> Option<UncutResult> {
         self.results.get(key).cloned()
     }
 
     /// Record a result under its batch (so `evict_batch` can later drop it).
-    fn insert(&mut self, batch_id: &BatchId, key: FenceKey, result: ToolResult) {
+    fn insert(&mut self, batch_id: &BatchId, key: FenceKey, result: UncutResult) {
         self.results.insert(key.clone(), result);
         self.by_batch
             .entry((key.0.clone(), batch_id.clone()))
@@ -2165,6 +2165,7 @@ impl SubcToolPlane {
                                         &call.tool_call_id,
                                         &format!("malformed handed-back tool reply: {error:?}"),
                                     )
+                                    .into()
                                 });
                         self.fence
                             .lock()
@@ -2260,25 +2261,27 @@ impl SubcToolPlane {
                             .insert(key.call_key.to_owned());
                     }
                 }
-                let (result, captures) = if has_held {
+                let (versions, captures) = if has_held {
                     // Never quote the body: even a malformed held reply contains interim text,
                     // which must not be mistaken for a final answer in a later prompt.
                     (
-                        if let Some(Err(reason)) = decoded.as_ref() {
-                            broca_core::tool_results::live_outcome_unknown_result(
-                                &call.tool_call_id,
-                                &format!("malformed provider-held reply: {reason}"),
-                            )
-                        } else {
-                            route_failure_result(
-                                call,
-                                "malformed provider-held reply: prerequisites not met".into(),
-                            )
-                        },
+                        crate::content_v1::Versions::by_runner(
+                            if let Some(Err(reason)) = decoded.as_ref() {
+                                broca_core::tool_results::live_outcome_unknown_result(
+                                    &call.tool_call_id,
+                                    &format!("malformed provider-held reply: {reason}"),
+                                )
+                            } else {
+                                route_failure_result(
+                                    call,
+                                    "malformed provider-held reply: prerequisites not met".into(),
+                                )
+                            },
+                        ),
                         Vec::new(),
                     )
                 } else if negotiated {
-                    let (mut result, capture_input) = decoded
+                    let (mut versions, capture_inputs) = decoded
                         .as_ref()
                         .expect("negotiated result was decoded")
                         .as_ref()
@@ -2301,33 +2304,37 @@ impl SubcToolPlane {
                                     &format!("malformed tool-result/v1 tool reply: {reason}"),
                                 )
                             };
-                            (error, None)
+                            (crate::content_v1::Versions::by_runner(error), Vec::new())
                         });
-                    let captures = capture_input
+                    let cut = versions.over.is_some();
+                    let captures = versions
+                        .each()
+                        .zip(&capture_inputs)
                         .filter(|_| ctx.media_capture.is_some())
-                        .map_or_else(Vec::new, |input| {
-                            let input = if result.cut.is_some() { &input } else { &raw };
-                            tool_capture::content_v1_captures(&mut result, input)
-                        });
-                    (result, captures)
+                        .map(|(version, input)| {
+                            tool_capture::content_v1_captures(
+                                version,
+                                if cut { input } else { &raw },
+                            )
+                        })
+                        .collect();
+                    (versions, captures)
                 } else {
                     legacy::map(&call.tool_call_id, raw, ctx.media_capture.is_some())
                 };
-                let result = tool_capture::capture(ctx, result, captures).await;
+                let versions = tool_capture::capture(ctx, versions, captures).await;
                 crate::tool_result_diagnostics::observe_inline_result(
                     ctx,
                     call,
                     module_id,
                     key.map(|key| key.call_key),
-                    &result,
+                    versions.stored(),
                 );
-                // Build the fence copy before taking the process-wide guard. Tool payloads can be
-                // large, while the critical section only needs to update the bounded maps.
-                let fenced_result = result.clone();
-                {
-                    let mut fence = self.fence.lock().unwrap();
-                    fence.insert(&ctx.batch_id, fence_key, fenced_result);
-                }
+                let result = UncutResult::from(versions);
+                self.fence
+                    .lock()
+                    .unwrap()
+                    .insert(&ctx.batch_id, fence_key, result.clone());
                 DispatchResult::Completed(result)
             }
             Err(ConnError::Rejected(msg)) => {
@@ -2377,7 +2384,7 @@ impl SubcToolPlane {
                     && msg.code() != subc_protocol::error_codes::MODULE_RELOADING;
                 if let Some(result) = provider_refusal
                     .then(|| {
-                        crate::content_v1::bounded_refusal(
+                        crate::content_v1::refusal_over_limits(
                             &call.tool_call_id,
                             msg.code(),
                             msg.message(),
@@ -2433,14 +2440,14 @@ impl SubcToolPlane {
                     } else {
                         ToolOutput::error(format!("tool/route rejected: {msg}"))
                     };
-                let result = ToolResult {
+                let result = UncutResult::within_limits(ToolResult {
                     tool_call_id: call.tool_call_id.clone(),
                     output,
                     cut: None,
                     provider_error_code: None,
                     refused: false,
                     is_error: true,
-                };
+                });
                 self.fence
                     .lock()
                     .unwrap()
@@ -3536,14 +3543,14 @@ impl SubcToolPlane {
         detail: &str,
         fence_key: &FenceKey,
     ) -> DispatchResult {
-        let result = ToolResult {
+        let result = UncutResult::by_runner(ToolResult {
             tool_call_id: call.tool_call_id.clone(),
             output: ToolOutput::module_unavailable(module_id, code, detail),
             cut: None,
             provider_error_code: None,
             refused: false,
             is_error: true,
-        };
+        });
         self.fence
             .lock()
             .unwrap()
@@ -3559,14 +3566,14 @@ impl SubcToolPlane {
         detail: Option<&serde_json::Value>,
         fence_key: &FenceKey,
     ) -> DispatchResult {
-        let result = ToolResult {
+        let result = UncutResult::by_runner(ToolResult {
             tool_call_id: call.tool_call_id.clone(),
             output: broca_core::tool_plane::permanent_refusal_output(code, detail),
             cut: None,
             provider_error_code: None,
             refused: false,
             is_error: true,
-        };
+        });
         self.fence
             .lock()
             .unwrap()
@@ -3638,7 +3645,7 @@ impl SubcToolPlane {
                     .await;
             }
             ToolRoute::Failure(message) => {
-                let result = route_failure_result(call, message);
+                let result = UncutResult::by_runner(route_failure_result(call, message));
                 self.fence
                     .lock()
                     .unwrap()
@@ -4767,7 +4774,7 @@ mod tool_capture;
 fn map_call_tool_result(
     id: &ToolCallId,
     raw: &serde_json::Value,
-) -> (ToolResult, Vec<tool_capture::PendingCapture>) {
+) -> (broca_core::Mapped, Vec<tool_capture::PendingCapture>) {
     tool_capture::classify(id, raw)
 }
 

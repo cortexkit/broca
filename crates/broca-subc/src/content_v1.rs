@@ -4,6 +4,7 @@
 //! decoding a reply with the role's types; reply shape alone is not negotiation.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use broca_core::{Mapped, UncutResult};
 use broca_protocol::{ToolCallId, ToolOutput, ToolResult};
 use cortexkit_role_llm_runner::tool_result_limit::{self, ResultCut};
 use cortexkit_role_tool_provider::result::{self, ContentPart};
@@ -114,21 +115,73 @@ impl std::fmt::Display for MapError {
 
 impl std::error::Error for MapError {}
 
-/// Validate and cut a negotiated final reply at intake. Replies within the limits use the
-/// legacy storage normalization, preserving their stored text and rendered prompts.
+/// Validates a negotiated final reply and measures it. Replies within the limits use the legacy
+/// storage normalization, preserving their stored text and rendered prompts.
 pub fn map_content_v1_result(
     id: &ToolCallId,
     reply: &result::ToolResult,
-) -> Result<ToolResult, MapError> {
-    map_content_v1_intake(id, reply).map(|(result, _)| result)
+) -> Result<UncutResult, MapError> {
+    map_content_v1_intake(id, reply).map(|(versions, _)| versions.into())
 }
 
-/// Alongside the stored result, return the normalized input for optional media capture.
-/// Keeping both from the same reply prevents media capture from restoring cut text.
+/// What an [`UncutResult`] is made of, while its files can still be captured in every version of the
+/// answer at once.
+pub(crate) struct Versions {
+    /// All of the answer, which within the limits is all there is.
+    pub whole: Mapped,
+    /// For an answer over the limits: what fits, without the cut's note and with it.
+    pub over: Option<(Mapped, Mapped)>,
+    /// The runner wrote the result, because the provider's answer can't be used.
+    pub by_runner: bool,
+}
+
+impl Versions {
+    pub fn within_limits(whole: impl Into<Mapped>) -> Self {
+        Self {
+            whole: whole.into(),
+            over: None,
+            by_runner: false,
+        }
+    }
+
+    pub fn by_runner(result: ToolResult) -> Self {
+        Self {
+            by_runner: true,
+            ..Self::within_limits(result)
+        }
+    }
+
+    /// What the chat keeps when no hook changes the answer.
+    pub fn stored(&self) -> &ToolResult {
+        &self
+            .over
+            .as_ref()
+            .map_or(&self.whole, |(_, stored)| stored)
+            .result
+    }
+
+    pub fn each(&mut self) -> impl Iterator<Item = &mut Mapped> {
+        let over = self.over.iter_mut();
+        std::iter::once(&mut self.whole).chain(over.flat_map(|(kept, stored)| [kept, stored]))
+    }
+}
+
+impl From<Versions> for UncutResult {
+    fn from(versions: Versions) -> Self {
+        match versions.over {
+            Some((kept, stored)) => UncutResult::over_limits(versions.whole, kept, stored.result),
+            None if versions.by_runner => UncutResult::by_runner(versions.whole.result),
+            None => UncutResult::within_limits(versions.whole),
+        }
+    }
+}
+
+/// Alongside the answer, returns the normalized input of each of its versions for optional media
+/// capture. Keeping both from the same reply prevents media capture from restoring cut text.
 pub(crate) fn map_content_v1_intake(
     id: &ToolCallId,
     reply: &result::ToolResult,
-) -> Result<(ToolResult, Option<Value>), MapError> {
+) -> Result<(Versions, Vec<Value>), MapError> {
     if reply.held().is_some() {
         return Err(MapError::ProviderHeld);
     }
@@ -138,29 +191,49 @@ pub(crate) fn map_content_v1_intake(
             STANDARD.decode(&image.data).map_err(MapError::ImageData)?;
         }
     }
-    let mut bounded = result::ToolResult::new(tool_result_limit::project(reply).to_vec());
-    bounded.is_error = reply.is_error;
-    bounded.error_code = reply.error_code.clone();
-    if let Some(cut) = tool_result_limit::cut(&mut bounded) {
-        // Unknown parts count as canonical JSON and stay whole when they fit. Make them
-        // text only after measuring and cutting, so media capture won't mistake their data
-        // for a known attachment type.
-        for part in &mut bounded.content {
-            if let ContentPart::Unknown(value) = part {
-                *part = ContentPart::text(
-                    serde_jcs::to_string(value).expect("a JSON value has a canonical form"),
-                );
-            }
+    let raw_of = |reply: &result::ToolResult| {
+        serde_json::to_value(reply).expect("tool results serialize as JSON")
+    };
+    let mut whole = result::ToolResult::new(tool_result_limit::project(reply).to_vec());
+    whole.is_error = reply.is_error;
+    whole.error_code = reply.error_code.clone();
+    let mut stored = whole.clone();
+    let Some(cut) = tool_result_limit::cut(&mut stored) else {
+        let raw = raw_of(&whole);
+        let whole = crate::subc_plane::map_legacy_call_tool_result(id, &raw);
+        return Ok((Versions::within_limits(whole), vec![raw]));
+    };
+    let mut kept = stored.clone();
+    kept.content.pop();
+    // Unknown parts count as canonical JSON and stay whole when they fit. Make them text only
+    // after measuring and cutting, so media capture won't mistake their data for a known
+    // attachment type. The whole answer gets them as text too: a hook has to see everything that
+    // may stay after the cut.
+    for part in [&mut whole, &mut kept, &mut stored]
+        .into_iter()
+        .flat_map(|reply| &mut reply.content)
+    {
+        if let ContentPart::Unknown(value) = part {
+            *part = ContentPart::text(
+                serde_jcs::to_string(value).expect("a JSON value has a canonical form"),
+            );
         }
-        let raw = serde_json::to_value(&bounded).expect("tool results serialize as JSON");
-        let mut mapped = result_from_cut(id, &bounded, cut);
-        mapped.provider_error_code = bounded.error_code;
-        return Ok((mapped, Some(raw)));
     }
-    let raw = serde_json::to_value(&bounded).expect("tool results serialize as JSON");
+    let raws = vec![raw_of(&whole), raw_of(&kept), raw_of(&stored)];
+    let mapped = |parts: &[ContentPart], cut: Option<ResultCut>| ToolResult {
+        provider_error_code: reply.error_code.clone(),
+        ..joined_result(id, parts, reply.is_error == Some(true), cut)
+    };
     Ok((
-        crate::subc_plane::map_legacy_call_tool_result(id, &raw),
-        Some(raw),
+        Versions {
+            whole: mapped(&whole.content, None).into(),
+            over: Some((
+                mapped(&kept.content, None).into(),
+                mapped(&kept.content, Some(cut)).into(),
+            )),
+            by_runner: false,
+        },
+        raws,
     ))
 }
 
@@ -187,35 +260,35 @@ pub(crate) fn legacy_content_valid(raw: &Value) -> bool {
         })
 }
 
-fn result_from_cut(id: &ToolCallId, reply: &result::ToolResult, cut: ResultCut) -> ToolResult {
+/// An answer over the limits as one text: its parts with image notices in their places, and the
+/// note of its `cut`. The note always starts a line of its own, and never comes after a blank one.
+fn joined_result(
+    id: &ToolCallId,
+    parts: &[ContentPart],
+    is_error: bool,
+    cut: Option<ResultCut>,
+) -> ToolResult {
     let mut text = String::new();
-    let note_at = reply.content.len().saturating_sub(1);
-    for (at, part) in reply.content.iter().enumerate() {
+    let start_line = |text: &mut String| {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+    };
+    for part in parts {
         match part {
-            // The cut always appends its note as the last part, starting with a `\n` when the
-            // last kept text part doesn't end a line. This result joins every part into one
-            // text, with image notices and unknown parts as text too, so whether the note needs
-            // that `\n` depends on the joined text: it always starts its own line, and never
-            // after a blank one.
-            ContentPart::Text { text: note } if at == note_at => {
-                let note = note.strip_prefix('\n').unwrap_or(note);
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str(note);
-            }
             ContentPart::Text { text: part } => text.push_str(part),
             ContentPart::Image(image) => {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
+                start_line(&mut text);
                 text.push_str(&dropped_media_notice(&image.mime_type));
                 text.push('\n');
             }
             _ => {}
         }
     }
-    let is_error = reply.is_error == Some(true);
+    if let Some(cut) = &cut {
+        start_line(&mut text);
+        text.push_str(&tool_result_limit::cut_note(cut));
+    }
     let output = if is_error {
         ToolOutput::error(text)
     } else {
@@ -225,23 +298,44 @@ fn result_from_cut(id: &ToolCallId, reply: &result::ToolResult, cut: ResultCut) 
         tool_call_id: id.clone(),
         output,
         is_error,
-        cut: Some(cut),
+        cut,
         provider_error_code: None,
         refused: false,
     }
 }
 
-pub(crate) fn bounded_refusal(id: &ToolCallId, code: &str, message: &str) -> Option<ToolResult> {
-    let mut message = message.to_owned();
-    let cut = tool_result_limit::cut_refusal(&mut message)?;
-    Some(ToolResult {
+/// A refusal over the model's limits, which is recorded with the provider's `code`.
+pub(crate) fn refusal_over_limits(
+    id: &ToolCallId,
+    code: &str,
+    message: &str,
+) -> Option<UncutResult> {
+    let mut stored = message.to_owned();
+    let cut = tool_result_limit::cut_refusal(&mut stored)?;
+    let refusal = |message: &str, cut| ToolResult {
         tool_call_id: id.clone(),
         output: ToolOutput::error(message),
         is_error: true,
-        cut: Some(cut),
+        cut,
         provider_error_code: (!code.is_empty()).then(|| code.to_owned()),
         refused: false,
-    })
+    };
+    Some(UncutResult::over_limits(
+        refusal(message, None),
+        refusal(&message[..message.len() - cut.bytes_omitted], None),
+        refusal(&stored, Some(cut)),
+    ))
+}
+
+/// What a call without a hook gets of `result`: only the cut.
+#[cfg(test)]
+pub(crate) fn stored(result: UncutResult) -> ToolResult {
+    let call = broca_core::PostToolCall {
+        step_id: 1,
+        tool: "tool",
+        call_key: "key",
+    };
+    futures::executor::block_on(result.settle(None, call)).result
 }
 
 #[cfg(test)]
@@ -264,14 +358,16 @@ pub(crate) mod tests {
 
     fn map(raw: serde_json::Value) -> Result<ToolResult, MapError> {
         let reply = serde_json::from_value(raw).unwrap();
-        map_content_v1_result(&ToolCallId("call_01".into()), &reply)
+        map_content_v1_result(&ToolCallId("call_01".into()), &reply).map(stored)
     }
 
     #[test]
     fn cut_content_v1_keeps_the_prefix_and_appends_the_exact_note() {
         let kept = "ab\r\n".repeat(2_000);
         let reply = result::ToolResult::new(vec![ContentPart::text(format!("{kept}ab\r\n"))]);
-        let stored = map_content_v1_result(&ToolCallId("cut".into()), &reply).unwrap();
+        let stored = map_content_v1_result(&ToolCallId("cut".into()), &reply)
+            .map(super::stored)
+            .unwrap();
         let ToolOutput::Text { text } = &stored.output else {
             panic!("a cut successful reply must remain text");
         };
@@ -297,12 +393,13 @@ pub(crate) mod tests {
             ]
         }))
         .unwrap();
-        let (stored, capture_input) =
+        let (versions, mut raws) =
             map_content_v1_intake(&ToolCallId("cut".into()), &reply).unwrap();
+        let stored = versions.stored();
         assert!(stored.is_error);
         assert_eq!(stored.provider_error_code.as_deref(), Some("script_failed"));
         assert_eq!(stored.cut, Some(ResultCut::new(2, 12)));
-        let raw = capture_input.unwrap();
+        let raw = raws.pop().unwrap();
         assert!(raw.get("structuredContent").is_none());
         assert_eq!(
             reply.structured_content.as_ref().unwrap()["ignored"]
@@ -420,8 +517,8 @@ pub(crate) mod tests {
         let id = ToolCallId("cut".into());
         let kept = "r".repeat(51_200);
         let body = format!("{kept}r");
-        assert!(bounded_refusal(&id, "provider_refused", &kept).is_none());
-        let stored = bounded_refusal(&id, "provider_refused", &body).unwrap();
+        assert!(refusal_over_limits(&id, "provider_refused", &kept).is_none());
+        let stored = stored(refusal_over_limits(&id, "provider_refused", &body).unwrap());
         assert!(stored.is_error);
         assert_eq!(
             stored.provider_error_code.as_deref(),
@@ -439,6 +536,7 @@ pub(crate) mod tests {
             "structuredContent":{"long":"x".repeat(51_200)}});
         assert!(
             map_content_v1_result(&id, &serde_json::from_value(raw.clone()).unwrap())
+                .map(stored)
                 .unwrap()
                 .cut
                 .is_none()
@@ -985,7 +1083,9 @@ mod size_limit_tests {
             (&format!("{kept}x"), Some(ResultCut::new(0, 1))),
         ] {
             let reply = result::ToolResult::new(vec![ContentPart::text(text)]);
-            let stored = map_content_v1_result(&id, &reply).unwrap();
+            let stored = map_content_v1_result(&id, &reply)
+                .map(super::stored)
+                .unwrap();
             assert!(!stored.is_error);
             assert_eq!(stored.cut, cut);
             let ToolOutput::Text { text } = &stored.output else {
@@ -1009,7 +1109,9 @@ mod size_limit_tests {
             "structuredContent":{"large":"x".repeat(65_537)}
         }))
         .unwrap();
-        let stored = map_content_v1_result(&ToolCallId("call".into()), &reply).unwrap();
+        let stored = map_content_v1_result(&ToolCallId("call".into()), &reply)
+            .map(super::stored)
+            .unwrap();
         assert!(!stored.is_error);
         assert!(matches!(stored.output, ToolOutput::Text { text } if text == "short"));
     }

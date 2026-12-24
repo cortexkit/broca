@@ -521,7 +521,7 @@ async fn assert_steer_hands_back_once(reason: SteerYield, wire_reason: &str) {
             DispatchResult::Yielded { result, carrier } => {
                 assert_eq!(carrier, "provider");
                 assert_eq!(
-                    result.output,
+                    crate::content_v1::stored(result).output,
                     ToolOutput::Text {
                         text: "still building".into()
                     }
@@ -690,7 +690,7 @@ async fn a_handed_back_call_closes_even_when_its_final_frame_beats_the_yield_ans
             DispatchResult::Yielded { result, carrier } => {
                 assert_eq!(carrier, "provider");
                 assert_eq!(
-                    result.output,
+                    crate::content_v1::stored(result).output,
                     ToolOutput::Text {
                         text: "still building".into()
                     }
