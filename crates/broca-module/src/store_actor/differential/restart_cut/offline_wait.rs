@@ -87,6 +87,54 @@ async fn a_restart_does_not_wait_for_the_network_and_the_run_waits_on_after_it()
     online.stop().await;
 }
 
+/// Only the pause of a step that waits unsent is free. Once the step was sent again and cut, that
+/// is a cut, although an earlier attempt of the same step couldn't connect: the third one ends
+/// the run, as it does for a step that never was offline.
+#[tokio::test]
+async fn cuts_after_an_outage_count_although_an_earlier_attempt_never_connected() {
+    for crashes in [false, true] {
+        let first = Rig::new(offline()).await;
+        first.send_and_hang(request("hello")).await;
+        first.drain().await;
+        first.stop().await;
+        let mut processes = vec![first];
+        for cut in 1..=3 {
+            let sending = processes
+                .last()
+                .unwrap()
+                .restarted(Cutting::new(1, Vec::new(), Vec::new()))
+                .await;
+            sending.provider.hung().await;
+            assert_eq!(sending.provider.sent().len(), 1, "send {cut}");
+            if !crashes {
+                sending.stop().await;
+            }
+            // A crash leaves the state root as it lies now, with the request still out.
+            processes.push(sending);
+        }
+        let last = processes
+            .last()
+            .unwrap()
+            .restarted(Cutting::new(1, Vec::new(), Vec::new()))
+            .await;
+        let story = last.story().await;
+        let status = last.status().await;
+        assert_eq!(
+            status["reason"], "restart_loop",
+            "crashes: {crashes}; three cuts of a sent request weren't all counted: {status}, \
+             {story:?}"
+        );
+        assert!(last.provider.sent().is_empty(), "no fourth send");
+        let count = |entry: &str| story.iter().filter(|found| *found == entry).count();
+        // The wait for the network, and the first two cuts.
+        assert_eq!(count("pause Restart"), 3, "crashes: {crashes}; {story:?}");
+        last.stop().await;
+        for process in processes.iter().filter(|_| crashes).skip(1) {
+            process.stop().await;
+        }
+    }
+}
+
 /// A one-shot run's caller waits in a call with a deadline of its own.
 #[tokio::test]
 async fn a_one_shot_run_keeps_the_plain_time_limit() {
