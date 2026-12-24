@@ -134,10 +134,10 @@ fn a_text_sent_with_a_result_is_sent_with_it_again() {
     );
 }
 
-/// A reply that came along names its run, but this session never ran it: it knows neither which
-/// of its arguments can hold references nor which part each number stood for. So the reply's row has none, which says that they
-/// can't be told, and a question for them is refused. An empty set would say that the reply names
-/// nothing, and one made here that it names what doesn't exist.
+/// A reply that came along names its run, but this session never ran it. It knows neither what the
+/// run was admitted with nor which part each number stood for. So the reply's row has no
+/// references, which says that they can't be told, and a question for them is refused. An empty set
+/// would say that the reply names nothing, and one made here that it names what doesn't exist.
 #[test]
 fn a_reply_that_came_along_has_no_references() {
     on_a_large_stack("a_reply_that_came_along_has_no_references", || async {
