@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,6 +16,7 @@ use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question, CHECK_
 use broca_subc::{CatalogEntry, RouteHandle, RouteOpenRetry, ScopeDescriber, SubcConnection};
 use serde::Serialize;
 use serde_json::Value;
+use subc_protocol::scope::ScopeStatus;
 
 static OUTAGE: Mutex<bool> = Mutex::new(false);
 
@@ -23,6 +25,7 @@ pub(crate) struct Client {
     identity: BindIdentity,
     scope: Arc<dyn ScopeDescriber>,
     listing: Arc<ListingCache>,
+    confirmed: LastConfirmed,
     route: tokio::sync::Mutex<Option<(String, RouteHandle)>>,
     bound: Duration,
 }
@@ -36,10 +39,47 @@ struct Owner {
 }
 
 /// The agent and project a question is about, as far as the daemon confirms them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Attribution {
     agent_id: Option<String>,
     project_id: Option<String>,
+}
+
+/// The last attribution the daemon confirmed for each scope, by the scope's ref.
+///
+/// After a restart the daemon knows no scope until the scope's owner has told it again, which has
+/// taken 40 s. Without this, the limits set for one agent or project would not be checked in that
+/// time. The daemon keeps a scope's agent and project within one epoch, so an older answer for
+/// the same epoch is as good as a new one.
+#[derive(Default)]
+struct LastConfirmed(Mutex<HashMap<String, (SessionScope, Attribution)>>);
+
+impl LastConfirmed {
+    /// Each worker's scope is new, so all are dropped once this many have come together. A scope
+    /// that still sends requests is noted again when its next one is checked.
+    const MAX: usize = 4096;
+
+    fn note(&self, scope: &SessionScope, attribution: &Attribution) {
+        let mut confirmed = self.0.lock().unwrap();
+        if confirmed.len() >= Self::MAX && !confirmed.contains_key(&scope.scope_ref) {
+            confirmed.clear();
+        }
+        let known = (scope.clone(), attribution.clone());
+        confirmed.insert(scope.scope_ref.clone(), known);
+    }
+
+    fn get(&self, scope: &SessionScope) -> Option<Attribution> {
+        let confirmed = self.0.lock().unwrap();
+        let (known, attribution) = confirmed.get(&scope.scope_ref)?;
+        (known == scope).then(|| attribution.clone())
+    }
+
+    fn forget(&self, scope: &SessionScope) {
+        let mut confirmed = self.0.lock().unwrap();
+        if (confirmed.get(&scope.scope_ref)).is_some_and(|(known, _)| known == scope) {
+            confirmed.remove(&scope.scope_ref);
+        }
+    }
 }
 
 enum Unanswered {
@@ -59,6 +99,7 @@ impl Client {
             identity,
             scope,
             listing,
+            confirmed: Default::default(),
             route: Default::default(),
             bound: CHECK_BOUND,
         }
@@ -111,23 +152,47 @@ impl Client {
         };
         // A slow describe must leave time for the owner to check overall and sign-in limits.
         let describe_budget = deadline.saturating_duration_since(Instant::now()) / 2;
-        let stamp = tokio::time::timeout(describe_budget, async {
-            let principal: subc_protocol::Principal =
-                serde_json::from_value(serde_json::to_value(&scope.owner).ok()?).ok()?;
-            let described = self
-                .scope
-                .describe(&principal, &scope.scope_ref)
-                .await
-                .ok()?;
-            described.stamp.filter(|stamp| {
-                stamp.scope_epoch == scope.scope_epoch
-                    && stamp.scope_ref == scope.scope_ref
-                    && stamp.owner == principal
-            })
+        let described = tokio::time::timeout(describe_budget, async {
+            let principal: subc_protocol::Principal = serde_json::to_value(&scope.owner)
+                .and_then(serde_json::from_value)
+                .map_err(|error| format!("unreadable scope owner: {error}"))?;
+            let described = self.scope.describe(&principal, &scope.scope_ref).await?;
+            Ok::<_, String>((principal, described))
         })
-        .await;
-        let Ok(Some(stamp)) = stamp else {
-            tracing::warn!(target: "budget", session = %session.session, "could not confirm the session scope; checking spend without agent or project attribution");
+        .await
+        .unwrap_or_else(|_| Err("the daemon did not answer in time".into()));
+        // Only an answer about the scope itself may end what an earlier one confirmed.
+        let (stamp, reason, answered) = match described {
+            Ok((_, described))
+                if described.status == ScopeStatus::NotLive
+                    && !described.owner_synced
+                    && described.owner_configured =>
+            {
+                let reason = "the scope's owner has not synced since the daemon started";
+                (None, reason.to_owned(), false)
+            }
+            Ok((principal, described)) => {
+                let reason = format!(
+                    "the daemon does not confirm the recorded scope: {:?}",
+                    described.status
+                );
+                let stamp = described.stamp.filter(|stamp| {
+                    stamp.scope_epoch == scope.scope_epoch
+                        && stamp.scope_ref == scope.scope_ref
+                        && stamp.owner == principal
+                });
+                (stamp, reason, true)
+            }
+            Err(reason) => (None, reason, false),
+        };
+        let Some(stamp) = stamp else {
+            if answered {
+                self.confirmed.forget(scope);
+            } else if let Some(known) = self.confirmed.get(scope) {
+                tracing::info!(target: "budget", session = %session.session, %reason, "checking spend with the agent and project the daemon confirmed last");
+                return known;
+            }
+            tracing::warn!(target: "budget", session = %session.session, %reason, "could not confirm the session scope; checking spend without agent or project attribution");
             return Attribution::default();
         };
         let attrs = stamp.attributes;
@@ -141,10 +206,12 @@ impl Client {
         if !confirmed {
             tracing::warn!(target: "budget", session = %session.session, "session scope no longer names its frozen agent; checking spend without agent attribution");
         }
-        Attribution {
+        let attribution = Attribution {
             agent_id: agent.filter(|_| confirmed),
             project_id: stamp.project_id,
-        }
+        };
+        self.confirmed.note(scope, &attribution);
+        attribution
     }
 
     async fn call<T>(

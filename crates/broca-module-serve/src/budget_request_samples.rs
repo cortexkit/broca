@@ -2466,3 +2466,127 @@ async fn spend_limit_recheck_audit_hung_describe_logs_attribution_failure_not_ow
     )
     .await;
 }
+
+type ScopeReply = Result<broca_subc::DescribedScope, String>;
+
+/// Gives the prepared answers in order. `None` never answers.
+struct ScopeAnswers(std::sync::Mutex<std::collections::VecDeque<Option<ScopeReply>>>);
+
+#[async_trait::async_trait]
+impl broca_subc::ScopeDescriber for ScopeAnswers {
+    async fn describe(&self, _: &subc_protocol::Principal, _: &str) -> ScopeReply {
+        let answer = self.0.lock().unwrap().pop_front().expect("one more answer");
+        match answer {
+            Some(answer) => answer,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// While the daemon can't say who a session works for, as after its restart, the limits of its
+/// agent and project still count. Once it says that the scope ended or moved on, they don't.
+#[tokio::test]
+async fn spend_limit_a_scope_the_daemon_cannot_confirm_keeps_its_agent_and_project() {
+    use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
+    use subc_protocol::scope::ScopeStatus;
+
+    let root = fresh_vault_root("scope-remembered");
+    let (connection, exchanges, owner) = budget_socket(&root).await;
+    let agent = json!({"agent_id": "original-agent"});
+    let mut stamp = scope_stamp("scope-remembered", ScopeKind::Head, agent);
+    stamp.project_id = Some(PROJECT.into());
+    let scope = SessionScope {
+        owner: BindPrincipal::Reserved {
+            module_id: OWNER.into(),
+        },
+        scope_ref: stamp.scope_ref.clone(),
+        scope_epoch: stamp.scope_epoch,
+        flow_id: None,
+        sender: None,
+        agent_id: Some("original-agent".into()),
+        run_id: None,
+        agent_id_frozen: true,
+    };
+    let next_epoch = SessionScope {
+        scope_epoch: scope.scope_epoch + 1,
+        ..scope.clone()
+    };
+    let mut moved = stamp.clone();
+    moved.scope_epoch += 1;
+    let live = |stamp| scope_answer(Some(stamp)).0;
+    let unknown = |status, owner_synced| {
+        scope_answer(None)
+            .0
+            .map(|answer| broca_subc::DescribedScope {
+                status,
+                owner_synced,
+                ..answer
+            })
+    };
+    let failed = || Err("broca's module connection is not registered".to_owned());
+    let not_synced = || unknown(ScopeStatus::NotLive, false);
+    let steps = [
+        ("nothing confirmed yet", &scope, Some(not_synced()), false),
+        ("confirmed", &scope, Some(live(stamp.clone())), true),
+        ("not synced", &scope, Some(not_synced()), true),
+        ("no connection", &scope, Some(failed()), true),
+        ("no answer in time", &scope, None, true),
+        ("another epoch asks", &next_epoch, Some(failed()), false),
+        (
+            "ended",
+            &scope,
+            Some(unknown(ScopeStatus::Ended, true)),
+            false,
+        ),
+        ("after the end", &scope, Some(failed()), false),
+        ("confirmed again", &scope, Some(live(stamp.clone())), true),
+        (
+            "gone",
+            &scope,
+            Some(unknown(ScopeStatus::NotLive, true)),
+            false,
+        ),
+        ("after it was gone", &scope, Some(not_synced()), false),
+        ("confirmed once more", &scope, Some(live(stamp)), true),
+        ("moved on", &scope, Some(live(moved)), false),
+        ("after it moved on", &scope, Some(failed()), false),
+    ];
+    let answers = steps.iter().map(|step| step.2.clone()).collect();
+    let identity = BindIdentity::new(&root, "broca", "scope-remembered-session");
+    let client = Client::new(
+        connection,
+        identity.clone(),
+        Arc::new(ScopeAnswers(std::sync::Mutex::new(answers))),
+        Arc::default(),
+    );
+    for (name, scope, _, _) in &steps {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let request = VerdictRequest::new(RUN, broca_protocol::spend_budget::Kind::Model, 0);
+        let answer = client
+            .verdict(
+                &identity,
+                Some(scope),
+                request,
+                Question::Dispatch,
+                deadline,
+            )
+            .await;
+        assert!(matches!(answer, BudgetReply::Answer(_)), "{name}");
+    }
+    client.release(RUN, HOLD.into()).await;
+    owner.await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+
+    let exchanges = exchanges.lock().unwrap();
+    for ((name, _, _, attributed), exchange) in steps.iter().zip(exchanges.iter()) {
+        let request: Value = serde_json::from_slice(&exchange.request).unwrap();
+        let expected = |value: &'static str| attributed.then_some(value);
+        let params = &request["params"];
+        assert_eq!(
+            params["agent_id"].as_str(),
+            expected("original-agent"),
+            "{name}"
+        );
+        assert_eq!(params["project_id"].as_str(), expected(PROJECT), "{name}");
+    }
+}
