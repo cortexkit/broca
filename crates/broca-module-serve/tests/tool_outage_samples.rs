@@ -67,7 +67,7 @@ async fn finished_session(tag: &str, call_id: &'static str, result: ToolResult) 
         .tool_results
         .lock()
         .unwrap()
-        .insert(call_id.into(), DispatchResult::Completed(result));
+        .insert(call_id.into(), DispatchResult::Completed(result.into()));
     rig.send("send-1", "hi", None).await;
     rig.wait_for_finished(1).await;
     rig.wait_idle().await;

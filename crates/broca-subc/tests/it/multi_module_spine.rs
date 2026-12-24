@@ -188,9 +188,19 @@ fn calls() -> Vec<ToolCall> {
     ]
 }
 
+/// What a call without a hook gets of `result`.
+pub(crate) fn stored(result: broca_core::UncutResult) -> broca_protocol::content::ToolResult {
+    let call = broca_core::PostToolCall {
+        step_id: 1,
+        tool: "tool",
+        call_key: "key",
+    };
+    futures::executor::block_on(result.settle(None, call)).result
+}
+
 fn completed(result: DispatchResult) -> ToolResult {
     match result {
-        DispatchResult::Completed(result) => result,
+        DispatchResult::Completed(result) => stored(result),
         DispatchResult::Refused { code, .. } => panic!("tool call was refused: {code}"),
         DispatchResult::NotSent { reason } => panic!("tool was not sent: {reason}"),
         DispatchResult::SentButOutcomeUnknown { reason } => {

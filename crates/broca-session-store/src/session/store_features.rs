@@ -3,9 +3,9 @@
 use super::*;
 use broca_records::floor::{
     CATALOG_TRUST_FEATURE, CHAT_ARRIVAL_ORDER_FEATURE, HARNESS_EXPORT_FEATURE,
-    HARNESS_FREEZE_FEATURE, LOGICAL_SERVICE_TIER_FEATURE, PERSISTENT_REASONING_FEATURE,
-    RECORD_FIELDS_FEATURE_V7, ROUTING_ADMISSION_FEATURE, SEALED_IMPORT_FEATURE_V2,
-    TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
+    HARNESS_FREEZE_FEATURE, HOOKED_HELD_RESULT_FEATURE, LOGICAL_SERVICE_TIER_FEATURE,
+    PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V7, ROUTING_ADMISSION_FEATURE,
+    SEALED_IMPORT_FEATURE_V2, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
 };
 
 pub(super) fn reject_imported_displays<'a>(
@@ -172,6 +172,9 @@ fn checkpoint_features(state: &Operations) -> Vec<&'static str> {
     if state_has_catalog_trust(state) {
         needed.push(CATALOG_TRUST_FEATURE);
     }
+    if state_has_hooked_held_result(state) {
+        needed.push(HOOKED_HELD_RESULT_FEATURE);
+    }
     needed
 }
 
@@ -180,6 +183,21 @@ fn mark_required(head: &mut Head, required: &str) {
         head.features.push(required.to_owned());
         head.features.sort_unstable();
     }
+}
+
+/// Whether a late result was saved as its post-tool hooks returned it.
+pub(super) fn record_has_hooked_held_result(record: &Record) -> bool {
+    matches!(record, Record::HarnessHeldResult(saved) if saved.hooked.is_some())
+}
+
+fn state_has_hooked_held_result(state: &Operations) -> bool {
+    state
+        .run
+        .iter()
+        .flat_map(|run| run.open_batch.iter())
+        .flat_map(|batch| batch.calls.iter())
+        .filter_map(|call| call.saved_held_result.as_ref())
+        .any(|saved| saved.hooked.is_some())
 }
 
 pub(super) fn record_names_a_package(record: &Record) -> bool {

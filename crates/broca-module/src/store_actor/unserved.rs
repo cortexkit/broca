@@ -17,6 +17,7 @@ pub(super) fn reopen(command: LineageCmd) {
         // The registry can route another resume to a fresh actor.
         LineageCmd::ResumeHeld { reply } => drop(reply),
         LineageCmd::AcceptHeldResult { reply, .. } => drop(reply),
+        LineageCmd::SettleLateResult { reply, .. } => drop(reply),
         LineageCmd::HarnessMove { reply, .. } => {
             let _ = reply.send(None);
         }
@@ -104,6 +105,9 @@ pub(super) fn refuse(command: LineageCmd) {
             let _ = reply.send(Err(unserved("a late tool result")));
         }
         LineageCmd::AcceptHeldResult { reply, .. } => {
+            let _ = reply.send(Err(unserved("a late tool result")));
+        }
+        LineageCmd::SettleLateResult { reply, .. } => {
             let _ = reply.send(Err(unserved("a late tool result")));
         }
         LineageCmd::Import { reply, .. } => {

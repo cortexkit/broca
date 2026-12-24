@@ -246,15 +246,18 @@ impl ToolPlane for PhotoPlane {
             let hold = tool_hold(name);
             hold.reached.fetch_add(1, Ordering::SeqCst);
             hold.released.notified().await;
-            return DispatchResult::Completed(broca_protocol::ToolResult {
-                tool_call_id: call.tool_call_id.clone(),
-                output: ToolOutput::Text {
-                    text: "waited".into(),
-                },
-                cut: None,
-                provider_error_code: None,
-                is_error: false,
-            });
+            return DispatchResult::Completed(
+                broca_protocol::ToolResult {
+                    tool_call_id: call.tool_call_id.clone(),
+                    output: ToolOutput::Text {
+                        text: "waited".into(),
+                    },
+                    cut: None,
+                    provider_error_code: None,
+                    is_error: false,
+                }
+                .into(),
+            );
         }
         if call.tool_name == "told" {
             return told(call);
@@ -284,13 +287,16 @@ impl ToolPlane for PhotoPlane {
         if let Some(after) = call.input.parse()["then"].as_str() {
             parts.push(ToolOutputPart::Text { text: after.into() });
         }
-        DispatchResult::Completed(broca_protocol::ToolResult {
-            tool_call_id: call.tool_call_id.clone(),
-            output: ToolOutput::Parts { parts },
-            cut: None,
-            provider_error_code: None,
-            is_error: false,
-        })
+        DispatchResult::Completed(
+            broca_protocol::ToolResult {
+                tool_call_id: call.tool_call_id.clone(),
+                output: ToolOutput::Parts { parts },
+                cut: None,
+                provider_error_code: None,
+                is_error: false,
+            }
+            .into(),
+        )
     }
 
     async fn batch_finished(&self, ctx: &BatchCtx) -> Result<(), ToolPlaneError> {
@@ -313,13 +319,16 @@ fn told(call: &ToolCall) -> DispatchResult {
         let number = |at: usize| cut[at].as_u64().unwrap() as usize;
         broca_protocol::content::ResultCut::new(number(0), number(1))
     });
-    DispatchResult::Completed(broca_protocol::ToolResult {
-        tool_call_id: call.tool_call_id.clone(),
-        is_error: matches!(output, ToolOutput::Error { .. }),
-        output,
-        cut,
-        provider_error_code: None,
-    })
+    DispatchResult::Completed(
+        broca_protocol::ToolResult {
+            tool_call_id: call.tool_call_id.clone(),
+            is_error: matches!(output, ToolOutput::Error { .. }),
+            output,
+            cut,
+            provider_error_code: None,
+        }
+        .into(),
+    )
 }
 
 /// Runs both sides' runs, each installing its media renderer as the module's executor does.

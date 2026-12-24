@@ -18,10 +18,10 @@
 
 use async_trait::async_trait;
 use broca_protocol::{BindIdentity, RunId, SessionScope};
-use broca_protocol::{ToolCall, ToolCallId, ToolResult};
+use broca_protocol::{ToolCall, ToolCallId};
 pub use broca_records::record::DispatchSchemaPin;
 
-use crate::capability::ToolManifest;
+use crate::{capability::ToolManifest, uncut_result::UncutResult};
 
 use broca_protocol::BatchId;
 
@@ -113,7 +113,7 @@ pub trait ProviderHeldLifecycle: Send + Sync {
     /// A deposited result still owned by the waiting slot. Recovery uses this only after
     /// continuation admission is refused, so recording the provider's answer needs no model
     /// credentials or renderer. The slot retains it until `terminal_synced`.
-    fn deposited_result(&self, _ctx: &BatchCtx, _reply: &ProviderHeldReply) -> Option<ToolResult> {
+    fn deposited_result(&self, _ctx: &BatchCtx, _reply: &ProviderHeldReply) -> Option<UncutResult> {
         None
     }
 
@@ -277,7 +277,8 @@ pub fn permanent_refusal_output(
 /// whether a side effect could have occurred, so a plane failure is NOT a single
 /// opaque error — it is classified by whether the request LEFT the process:
 ///  - `Completed`  — a definite assembled result (the tool ran; `is_error` may be
-///    set by the tool itself).
+///    set by the tool itself). Like every result here, it has yet to go through its
+///    post-tool hooks and the cut to the model's limits ([`UncutResult`]).
 ///  - `NotSent`    — the request never left the process (connect failed / route
 ///    gone / refused before send). SAFE: no side effect occurred → the loop makes a
 ///    normal `is_error` result the model can retry.
@@ -287,14 +288,14 @@ pub fn permanent_refusal_output(
 ///    before trying again. The runner never retries this call.
 #[derive(Debug, Clone)]
 pub enum DispatchResult {
-    Completed(ToolResult),
+    Completed(UncutResult),
     /// The provider received the call and refused it with a refusal whose code and detail the
     /// call's outcome records, so the control lane can name it: today only
     /// `tool_major_changed`, the provider now serving a different major of the tool. `result`
     /// is the error result the model sees; `detail` is [`refusal_detail`]. Like any refusal of
     /// a received call, it is never re-sent.
     Refused {
-        result: ToolResult,
+        result: UncutResult,
         code: String,
         detail: serde_json::Value,
     },
@@ -323,7 +324,7 @@ pub enum DispatchResult {
     /// from now on. The work goes on at `carrier`, the call's provider, whose later terminal for
     /// the call reaches the session as a notice.
     Yielded {
-        result: ToolResult,
+        result: UncutResult,
         carrier: String,
     },
 }

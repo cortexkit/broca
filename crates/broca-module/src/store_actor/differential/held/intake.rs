@@ -207,15 +207,18 @@ impl Intake {
                 side.executor.slots.clone(),
                 Arc::new(side.registry.clone()),
                 Arc::new(|id, entry| {
-                    Some(ToolResult {
-                        tool_call_id: id.clone(),
-                        output: ToolOutput::Text {
-                            text: format!("late answer from {}", entry.event_id).into(),
-                        },
-                        cut: None,
-                        provider_error_code: None,
-                        is_error: false,
-                    })
+                    Some(
+                        ToolResult {
+                            tool_call_id: id.clone(),
+                            output: ToolOutput::Text {
+                                text: format!("late answer from {}", entry.event_id).into(),
+                            },
+                            cut: None,
+                            provider_error_code: None,
+                            is_error: false,
+                        }
+                        .into(),
+                    )
                 }),
             ),
             calls: AtomicUsize::new(0),

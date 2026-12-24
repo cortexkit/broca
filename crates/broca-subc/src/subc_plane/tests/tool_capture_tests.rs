@@ -65,7 +65,7 @@ async fn dispatch_reply(
     let DispatchResult::Completed(result) = plane.dispatch(ctx, &call).await else {
         panic!("executed tool must complete")
     };
-    (plane, conn, call, result)
+    (plane, conn, call, crate::content_v1::stored(result))
 }
 
 fn parts(result: &ToolResult) -> &[ToolOutputPart] {
@@ -127,7 +127,7 @@ async fn text_image_text_captures_before_fencing_and_repeat_publishes_nothing() 
     let DispatchResult::Completed(repeated) = plane.dispatch(&ctx, &call).await else {
         panic!("fenced repeat must complete")
     };
-    assert_eq!(repeated, result);
+    assert_eq!(crate::content_v1::stored(repeated), result);
     assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 1);
     assert_eq!(held(&ctx, &held_media), vec![media.clone()]);
 }
@@ -248,11 +248,12 @@ async fn negotiated_image_slots_capture_with_legacy_error_text() {
     raw["content"][1]["width"] = json!(1);
     raw["content"][1]["height"] = json!(1);
     let decoded = serde_json::from_value(raw.clone()).unwrap();
-    let mut result =
-        crate::content_v1::map_content_v1_result(&ToolCallId("capture-call".into()), &decoded)
+    let (mut versions, _) =
+        crate::content_v1::map_content_v1_intake(&ToolCallId("capture-call".into()), &decoded)
             .unwrap();
-    let captures = tool_capture::content_v1_captures(&mut result, &raw);
-    let result = tool_capture::capture(&ctx, result, captures).await;
+    let captures = tool_capture::content_v1_captures(&mut versions.whole, &raw);
+    let versions = tool_capture::capture(&ctx, versions, vec![captures]).await;
+    let result = versions.stored().clone();
     assert_round_trip(&result);
     assert!(result.is_error);
     assert_eq!(
@@ -274,15 +275,16 @@ async fn negotiated_image_slots_capture_with_legacy_error_text() {
 async fn missing_capture_handle_marks_an_explicit_capture_request_store_failed() {
     let ctx = batch_ctx("no-store");
     let raw = json!({"content":[media_block("image", "image/jpeg", &png())]});
-    let (result, captures) = map_call_tool_result(&ToolCallId("capture-call".into()), &raw);
-    let result = tool_capture::capture(&ctx, result, captures).await;
+    let result = capture_past_intake(&ctx, raw).await;
     assert_eq!(parts(&result)[0], ToolOutputPart::Text { text: "[media not shown: kind=image mime=image/png bytes=69 sha256=b1ff9c8ea3a7 reason=store_failed]".into() });
 }
 
 /// Capture media straight from its mapping to test capture limits independently of intake.
 async fn capture_past_intake(ctx: &BatchCtx, raw: serde_json::Value) -> ToolResult {
-    let (result, captures) = map_call_tool_result(&ToolCallId("capture-call".into()), &raw);
-    tool_capture::capture(ctx, result, captures).await
+    let (mapped, captures) = map_call_tool_result(&ToolCallId("capture-call".into()), &raw);
+    let versions = crate::content_v1::Versions::within_limits(mapped);
+    let versions = tool_capture::capture(ctx, versions, vec![captures]).await;
+    versions.stored().clone()
 }
 
 #[tokio::test]

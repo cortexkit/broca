@@ -3213,6 +3213,32 @@ impl LineageRegistry {
             .map_err(|_| "session actor closed before deciding a late result".to_owned())?
     }
 
+    pub(crate) async fn settle_late_result(
+        &self,
+        session: &LineageKey,
+        call_key: &str,
+        result: broca_core::UncutResult,
+    ) -> Result<broca_protocol::ToolResult, String> {
+        if self.inner.restore_fences.fenced(session) {
+            return Err("session_moving: a restore holds this session".into());
+        }
+        let actor = self
+            .actor_for(session)
+            .await
+            .map_err(|error| error.to_string())?;
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        actor
+            .send(crate::actor::LineageCmd::SettleLateResult {
+                call_key: call_key.to_owned(),
+                result,
+                reply,
+            })
+            .await
+            .map_err(|_| "session actor closed before its hooks saw a late result")?;
+        rx.await
+            .map_err(|_| "session actor closed before its hooks answered".to_owned())?
+    }
+
     /// Boot recovery for provider-held calls: open every session that has an intake
     /// registration, so its open-time recovery runs (a missing `RunPaused`, an owed batch commit,
     /// a crash-orphan seal) before any late result is pulled for it. At most `concurrency`

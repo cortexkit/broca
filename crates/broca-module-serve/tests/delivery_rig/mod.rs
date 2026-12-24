@@ -616,15 +616,18 @@ impl ToolPlane for ScriptedTools {
         {
             return result;
         }
-        DispatchResult::Completed(ToolResult {
-            tool_call_id: call.tool_call_id.clone(),
-            output: ToolOutput::Text {
-                text: "worked".into(),
-            },
-            cut: None,
-            provider_error_code: None,
-            is_error: false,
-        })
+        DispatchResult::Completed(
+            ToolResult {
+                tool_call_id: call.tool_call_id.clone(),
+                output: ToolOutput::Text {
+                    text: "worked".into(),
+                },
+                cut: None,
+                provider_error_code: None,
+                is_error: false,
+            }
+            .into(),
+        )
     }
 
     async fn dispatch_guarded(

@@ -147,13 +147,16 @@ impl ToolPlane for KindsTool {
             ),
             other => panic!("no case named {other}"),
         };
-        DispatchResult::Completed(ToolResult {
-            tool_call_id: call.tool_call_id.clone(),
-            output,
-            cut: None,
-            provider_error_code: None,
-            is_error,
-        })
+        DispatchResult::Completed(
+            ToolResult {
+                tool_call_id: call.tool_call_id.clone(),
+                output,
+                cut: None,
+                provider_error_code: None,
+                is_error,
+            }
+            .into(),
+        )
     }
 }
 

@@ -292,7 +292,8 @@ async fn tool_changed_contract_samples() {
                 cut: None,
                 provider_error_code: None,
                 is_error: true,
-            },
+            }
+            .into(),
             code: "tool_major_changed".into(),
             detail: broca_core::tool_plane::refusal_detail(
                 delivery_rig::WORK_MODULE,

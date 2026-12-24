@@ -2975,15 +2975,18 @@ async fn a_delivery_that_times_out_is_delivered_from_its_pin_and_acked() {
         call_key: call_key.into(),
     });
     let mapper: Arc<crate::held_slots::EntryMapper> = Arc::new(|id, _entry| {
-        Some(broca_protocol::ToolResult {
-            tool_call_id: id.clone(),
-            output: broca_protocol::ToolOutput::Text {
-                text: "late".into(),
-            },
-            cut: None,
-            provider_error_code: None,
-            is_error: false,
-        })
+        Some(
+            broca_protocol::ToolResult {
+                tool_call_id: id.clone(),
+                output: broca_protocol::ToolOutput::Text {
+                    text: "late".into(),
+                },
+                cut: None,
+                provider_error_code: None,
+                is_error: false,
+            }
+            .into(),
+        )
     });
     let delivery = Arc::new(crate::held_slots::SlotDelivery::new(
         Arc::clone(&slots),

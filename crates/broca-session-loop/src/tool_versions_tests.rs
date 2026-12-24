@@ -119,7 +119,8 @@ impl ToolPlane for Tools {
                 cut: None,
                 provider_error_code: None,
                 is_error: true,
-            },
+            }
+            .into(),
             code: "tool_major_changed".into(),
             detail: json!({"provider": "aft", "refusal": {"tool": "bash"}}),
         }

@@ -732,13 +732,16 @@ impl ToolPlane for ScopedToolRoutes {
     }
 
     async fn dispatch(&self, _: &BatchCtx, call: &ToolCall) -> DispatchResult {
-        DispatchResult::Completed(ToolResult {
-            tool_call_id: call.tool_call_id.clone(),
-            output: ToolOutput::Text { text: "ok".into() },
-            cut: None,
-            provider_error_code: None,
-            is_error: false,
-        })
+        DispatchResult::Completed(
+            ToolResult {
+                tool_call_id: call.tool_call_id.clone(),
+                output: ToolOutput::Text { text: "ok".into() },
+                cut: None,
+                provider_error_code: None,
+                is_error: false,
+            }
+            .into(),
+        )
     }
 
     async fn batch_finished(&self, _: &BatchCtx) -> Result<(), ToolPlaneError> {

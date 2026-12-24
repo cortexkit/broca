@@ -1263,6 +1263,14 @@ impl<B: SessionBackend> Session<B> {
             self.require_record_feature(broca_records::floor::HARNESS_EXPORT_FEATURE)
                 .await?;
         }
+        // A build that can't read the member would ask the hooks again.
+        if records
+            .iter()
+            .any(store_features::record_has_hooked_held_result)
+        {
+            self.require_record_feature(broca_records::floor::HOOKED_HELD_RESULT_FEATURE)
+                .await?;
+        }
         let timing = crate::metrics::Phase::Append
             .start()
             .with_session(|| Some(self.addr.0.clone()));

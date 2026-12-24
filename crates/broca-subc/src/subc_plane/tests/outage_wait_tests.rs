@@ -100,6 +100,7 @@ async fn a_run_deadline_earlier_than_the_patience_ends_the_wait() {
     let DispatchResult::Completed(result) = result else {
         panic!("expected the attributed outage, got {result:?}");
     };
+    let result = crate::content_v1::stored(result);
     assert!(
         matches!(&result.output, ToolOutput::Error { nothing_sent: Some(true), code: Some(code), .. } if code == "target_unavailable"),
         "{result:?}"
@@ -148,7 +149,7 @@ async fn a_run_deadline_cuts_an_in_flight_open_attempt() {
         "the in-flight attempt ends at the deadline: {waited:?}"
     );
     assert!(
-        matches!(&result, DispatchResult::Completed(result) if matches!(&result.output, ToolOutput::Error { nothing_sent: Some(true), .. })),
+        matches!(&result, DispatchResult::Completed(result) if matches!(crate::content_v1::stored(result.clone()).output, ToolOutput::Error { nothing_sent: Some(true), .. })),
         "{result:?}"
     );
     assert_eq!(
@@ -161,8 +162,8 @@ async fn a_run_deadline_cuts_an_in_flight_open_attempt() {
 /// The text a completed call's tool answered with.
 fn completed_text(result: &DispatchResult) -> String {
     match result {
-        DispatchResult::Completed(result) if !result.is_error => {
-            serde_json::to_string(&result.output).unwrap()
+        DispatchResult::Completed(result) if !result.is_error() => {
+            serde_json::to_string(&crate::content_v1::stored(result.clone()).output).unwrap()
         }
         other => panic!("expected a successful reply, got {other:?}"),
     }
@@ -358,6 +359,7 @@ async fn a_structured_refusal_detail_is_one_bounded_line() {
     let DispatchResult::Completed(result) = plane.dispatch(&ctx, &tool_call).await else {
         panic!("expected the attributed outage");
     };
+    let result = crate::content_v1::stored(result);
     let ToolOutput::Error {
         detail: Some(detail),
         ..

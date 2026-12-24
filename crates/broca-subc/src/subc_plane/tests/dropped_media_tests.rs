@@ -48,6 +48,7 @@ async fn record_reply_with_capture(
     else {
         panic!("tool must complete")
     };
+    let result = crate::content_v1::stored(result);
     assert_eq!(completed(plane.dispatch(&ctx, &call).await), result);
     assert_eq!(
         rig.sent.lock().unwrap().len(),

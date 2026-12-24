@@ -33,12 +33,19 @@ impl From<(ToolResult, CallOutcome)> for Resolved {
     }
 }
 
-/// A call's result and outcome from what the tool plane said:
-/// - a result is the tool's own answer;
+/// A call that got no answer from its provider, which the runner answers itself.
+pub(super) enum Unanswered {
+    NotSent { reason: String },
+    OutcomeUnknown { reason: String },
+    ScopeDrained { reason: String, sent: bool },
+}
+
+/// The runner's own result and outcome for a call without an answer. No tool wrote it, so no hook
+/// is asked about it:
 /// - never sent is safe: the model gets an error result and may try again;
 /// - sent with no result may have had its effect: the result warns the model before it acts on
 ///   the call again.
-pub(super) fn resolve(call: &ToolCall, result: DispatchResult) -> (ToolResult, CallOutcome) {
+pub(super) fn resolve(call: &ToolCall, unanswered: Unanswered) -> (ToolResult, CallOutcome) {
     let error = |message: String| ToolResult {
         tool_call_id: call.tool_call_id.clone(),
         output: ToolOutput::error(message),
@@ -46,20 +53,17 @@ pub(super) fn resolve(call: &ToolCall, result: DispatchResult) -> (ToolResult, C
         provider_error_code: None,
         is_error: true,
     };
-    match result {
-        DispatchResult::Completed(result)
-        | DispatchResult::Yielded { result, .. }
-        | DispatchResult::Refused { result, .. } => (result, CallOutcome::Completed),
-        DispatchResult::NotSent { reason } => (
+    match unanswered {
+        Unanswered::NotSent { reason } => (
             error(format!("tool not dispatched: {reason}")),
             CallOutcome::Completed,
         ),
-        DispatchResult::SentButOutcomeUnknown { reason } => (
+        Unanswered::OutcomeUnknown { reason } => (
             broca_core::tool_results::live_outcome_unknown_result(&call.tool_call_id, &reason),
             CallOutcome::Unknown,
         ),
         // Never sent, so the refusal is definite even if the scope's state cannot be proved.
-        DispatchResult::ScopeDrained {
+        Unanswered::ScopeDrained {
             reason,
             sent: false,
         } => (
@@ -67,7 +71,7 @@ pub(super) fn resolve(call: &ToolCall, result: DispatchResult) -> (ToolResult, C
             CallOutcome::Completed,
         ),
         // Sent with no result: the side effect may have applied, as with any lost reply.
-        DispatchResult::ScopeDrained { reason, sent: true } => (
+        Unanswered::ScopeDrained { reason, sent: true } => (
             broca_core::tool_results::live_outcome_unknown_result(
                 &call.tool_call_id,
                 &format!("its route closed ({reason})"),

@@ -515,7 +515,8 @@ impl broca_core::tool_plane::ToolPlane for GatedTools {
                     cut: None,
                     provider_error_code: None,
                     is_error: true,
-                },
+                }
+                .into(),
                 code: "tool_major_changed".into(),
                 detail: broca_core::tool_plane::refusal_detail("aft", Some(refusal)),
             };

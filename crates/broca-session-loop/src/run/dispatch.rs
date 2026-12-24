@@ -375,7 +375,11 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
             let (job, abort) = futures::future::abortable(async move {
                 if let Some(reply) = held {
                     let answer = match (saved, seams.held) {
-                        (Some(saved), _) => DispatchResult::Completed(*saved),
+                        (Some(SavedAnswer::Settled(settled)), _) => {
+                            returned[index].store(true, Ordering::Relaxed);
+                            return settled_answer(plan, call, *settled);
+                        }
+                        (Some(SavedAnswer::Uncut(saved)), _) => DispatchResult::Completed(saved),
                         (None, Some(lifecycle)) => lifecycle.wait(plan.ctx, call, reply).await,
                         (None, None) => std::future::pending().await,
                     };
@@ -524,6 +528,32 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
 pub(super) const FROZEN_HELD_RESUME: LoopError =
     LoopError::Unsupported("resuming a frozen run with a saved held result");
 
+/// A late result that was saved while the chat was frozen.
+enum SavedAnswer {
+    /// Its post-tool hooks were asked when it was saved, so it is taken as it is.
+    Settled(Box<HarnessHeldResult>),
+    /// No hook was asked: none is subscribed, or an older build saved it.
+    Uncut(UncutResult),
+}
+
+/// The outcome of a call whose saved result has been through its hooks and the cut.
+fn settled_answer(plan: &DispatchPlan<'_>, call: &ToolCall, saved: HarnessHeldResult) -> Resolved {
+    let hooked = saved.hooked.unwrap_or_default();
+    let mut resolved = Resolved {
+        reason: hooked.reason,
+        hooks: hooked.hooks.map(|hooks| hooks.parse()),
+        ..(saved.result, CallOutcome::Completed).into()
+    };
+    if let Some(fact) = plan
+        .route_facts
+        .get(&call.tool_call_id)
+        .filter(|_| hooked.unanswered != Some(true))
+    {
+        append_route_part(&mut resolved.result, fact);
+    }
+    resolved
+}
+
 /// Takes an owned copy only for a saved answer, so the job can run its hooks without borrowing
 /// the writer or increasing the size of every job by a result. The ordinary outcome removes the
 /// saved result from the ledger state; merely starting the job leaves it available after a crash.
@@ -533,7 +563,7 @@ fn saved_held_answer<W: Writer>(
     call: &ToolCall,
     reply: &ProviderHeldReply,
     key: &str,
-) -> Result<Option<Box<ToolResult>>, LoopError> {
+) -> Result<Option<SavedAnswer>, LoopError> {
     let run = run_state(writer);
     let Some(batch) = run.open_batch.as_ref() else {
         return Ok(None);
@@ -561,7 +591,11 @@ fn saved_held_answer<W: Writer>(
             "a saved held result that does not match the resumed call",
         ));
     }
-    Ok(Some(Box::new(saved.result.clone())))
+    Ok(Some(if saved.hooked.is_some() {
+        SavedAnswer::Settled(Box::new(saved.clone()))
+    } else {
+        SavedAnswer::Uncut(saved.result.clone().into())
+    }))
 }
 
 /// Takes call `index`'s answer. A held call's answer is appended durably at once, and the plane
@@ -738,13 +772,13 @@ async fn answered(
     use cortexkit_role_llm_runner::errors::tool_result_reasons::OUTCOME_UNKNOWN;
     match answer {
         // A matched reply can still be unusable (for example, a held result that expired).
-        DispatchResult::Completed(result) if matches!(&result.output, ToolOutput::Error { code: Some(code), .. } if code == OUTCOME_UNKNOWN) => {
-            Resolved {
+        DispatchResult::Completed(result) => match result.outcome_unknown() {
+            Ok(result) => Resolved {
                 reason: Some(OUTCOME_UNKNOWN.into()),
                 ..(result, CallOutcome::Unknown).into()
-            }
-        }
-        DispatchResult::Completed(result) => routed_result(plan, call, call_key, result).await,
+            },
+            Err(result) => routed_result(plan, call, call_key, result).await,
+        },
         // The interim content a hand-back answered with is the call's result, as any result is.
         DispatchResult::Yielded { result, carrier } => Resolved {
             yielded_by: Some(carrier),
@@ -772,19 +806,33 @@ async fn answered(
                 ..resolved
             }
         }
-        DispatchResult::NotSent { .. } if plan.selected_target(&call.tool_call_id) => {
-            (resolve(call, answer).0, CallOutcome::NotDispatched).into()
+        DispatchResult::NotSent { reason } => {
+            let mut resolved: Resolved = resolve(call, Unanswered::NotSent { reason }).into();
+            if plan.selected_target(&call.tool_call_id) {
+                resolved.outcome = CallOutcome::NotDispatched;
+            }
+            resolved
         }
-        DispatchResult::ScopeDrained { ref reason, sent } => {
+        DispatchResult::ScopeDrained {
+            reason: drained,
+            sent,
+        } => {
             let scope_end = (plan.ctx.scope.is_some()
-                && broca_core::tool_plane::scope_has_ended(reason))
-            .then(|| reason.clone());
+                && broca_core::tool_plane::scope_has_ended(&drained))
+            .then(|| drained.clone());
             let reason = Some(if sent {
                 OUTCOME_UNKNOWN.into()
             } else {
-                reason.clone()
+                drained.clone()
             });
-            let mut resolved: Resolved = resolve(call, answer).into();
+            let mut resolved: Resolved = resolve(
+                call,
+                Unanswered::ScopeDrained {
+                    reason: drained,
+                    sent,
+                },
+            )
+            .into();
             if !sent && plan.selected_target(&call.tool_call_id) {
                 resolved.outcome = CallOutcome::NotDispatched;
             }
@@ -794,11 +842,10 @@ async fn answered(
                 ..resolved
             }
         }
-        DispatchResult::SentButOutcomeUnknown { .. } => Resolved {
+        DispatchResult::SentButOutcomeUnknown { reason } => Resolved {
             reason: Some(OUTCOME_UNKNOWN.into()),
-            ..resolve(call, answer).into()
+            ..resolve(call, Unanswered::OutcomeUnknown { reason }).into()
         },
-        other => resolve(call, other).into(),
     }
 }
 
@@ -806,7 +853,7 @@ async fn routed_result(
     plan: &DispatchPlan<'_>,
     call: &ToolCall,
     call_key: &str,
-    result: ToolResult,
+    result: UncutResult,
 ) -> Resolved {
     let answered = target_answered(&result);
     let mut resolved = post_tool(plan.hooks, plan.step_id, call, call_key, result).await;
@@ -820,15 +867,8 @@ async fn routed_result(
     resolved
 }
 
-pub(super) fn target_answered(result: &ToolResult) -> bool {
-    !matches!(
-        &result.output,
-        ToolOutput::Error {
-            nothing_sent: Some(true),
-            ..
-        }
-    ) && !matches!(&result.output, ToolOutput::Error { code: Some(code), .. }
-        if matches!(code.as_str(), "outcome_unknown" | "not_started" | "module_unavailable"))
+pub(super) fn target_answered(result: &UncutResult) -> bool {
+    result.answered_by_provider()
 }
 
 pub(super) fn append_route_part(result: &mut ToolResult, fact: &ToolRoute) {
@@ -873,7 +913,7 @@ fn tool_routes_answer_suffix_preserves_structured_error_and_existing_parts() {
         provider_error_code: None,
         is_error: true,
     };
-    assert!(target_answered(&result));
+    assert!(target_answered(&result.clone().into()));
     append_route_part(&mut result, &route);
     assert!(
         matches!(result.output, ToolOutput::Error { ref code, ref detail, ref message, .. }
@@ -897,7 +937,7 @@ fn tool_routes_answer_suffix_preserves_structured_error_and_existing_parts() {
             nothing_sent: None,
             retry: None,
         };
-        assert!(!target_answered(&result), "{code}");
+        assert!(!target_answered(&result.clone().into()), "{code}");
     }
 }
 
@@ -912,7 +952,7 @@ fn tool_routes_an_oversized_target_refusal_keeps_where_it_ran() {
         is_error: true,
         output: ToolOutput::error(message.clone()),
     };
-    assert!(target_answered(&answer));
+    assert!(target_answered(&answer.clone().into()));
     append_route_part(&mut answer, &ToolRoute::new("machine", "laptop"));
     assert_eq!(
         answer.output,

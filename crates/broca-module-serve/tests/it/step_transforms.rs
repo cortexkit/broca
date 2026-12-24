@@ -1041,13 +1041,16 @@ async fn post_tool_excludes_structured_json_between_caps() {
     .await;
     rig.script.tool_results.lock().unwrap().insert(
         "c".into(),
-        broca_core::DispatchResult::Completed(ToolResult {
-            tool_call_id: ToolCallId("c".into()),
-            output,
-            cut: None,
-            provider_error_code: None,
-            is_error: false,
-        }),
+        broca_core::DispatchResult::Completed(
+            ToolResult {
+                tool_call_id: ToolCallId("c".into()),
+                output,
+                cut: None,
+                provider_error_code: None,
+                is_error: false,
+            }
+            .into(),
+        ),
     );
     rig.script.push(&[Step::Call("c"), Step::Text("done")]);
     result(&send(&mut rig, "first", Some(&plan), None).await);
