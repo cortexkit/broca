@@ -113,6 +113,13 @@ On every platform:
   connection file and optional request dumps can live elsewhere. Its file access is not limited
   to these folders.
 
+Model Runner accepts a provider's security certificate when either its built-in list or this
+computer's own certificate list trusts it; it asks this computer's list only when the built-in
+list doesn't know who issued the certificate. It therefore works behind a company proxy or an
+antivirus program that inspects encrypted connections, using the certificates the computer
+accepts. Whoever manages this computer's certificate list — its administrator, or your company —
+can then read those inspected connections, just as they can read your browser's.
+
 ### What it stores and where
 
 The data folder is:

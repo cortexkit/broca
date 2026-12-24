@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 const CERTIFICATE: &str = "MIIBRjCB7aADAgECAgkAiWDG+1nHVnowCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyNDA0NTUzMVoYDzIxMjYxMTMwMDQ1NTMxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATMXVEHieot+XWuLtyLqlcZkg7LYtaHxyKpVnKZMRZsNqTLGD9R5Vt8CwgxyrPXMtq/qDJCM/5EezSDNPstRqEdoyYwJDAUBgNVHREEDTALgglsb2NhbGhvc3QwDAYDVR0TAQH/BAIwADAKBggqhkjOPQQDAgNIADBFAiAvUDM6OQADRh3EP2KtvqxoVwNDoUkDWJMdy811+sDFRQIhAN71ooHTG5juJAZvVbl4uyXzzOTORPuqOtzvYTaD84l9";
 const KEY: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+1P4UqK3r0leJ1y9MjP1DMN0vEJ8zYDV+gnwX/lz+XuhRANCAATMXVEHieot+XWuLtyLqlcZkg7LYtaHxyKpVnKZMRZsNqTLGD9R5Vt8CwgxyrPXMtq/qDJCM/5EezSDNPstRqEd";
 
-const UNKNOWN_ISSUER: &str = "the security certificate it was shown comes from an issuer it doesn't know, usually an antivirus program or a company proxy in between.";
+const UNKNOWN_ISSUER: &str = "isn't trusted on this computer by either the built-in list or this computer's own list, usually because of an antivirus program or a company proxy in between.";
 
 /// Serves TLS with [`CERTIFICATE`] on its own thread for as long as the tests run, and answers
 /// whatever gets through the handshake with an empty 200. Returns its address.
@@ -204,12 +204,12 @@ fn each_refusal_names_its_reason() {
         (
             CertificateError::UnknownIssuer,
             "tls_untrusted",
-            "comes from an issuer it doesn't know, usually an antivirus program or a company proxy in between.",
+            "isn't trusted on this computer by either the built-in list or this computer's own list, usually because of an antivirus program or a company proxy in between.",
         ),
         (
             CertificateError::BadSignature,
             "tls_untrusted",
-            "comes from an issuer it doesn't know, usually an antivirus program or a company proxy in between.",
+            "isn't trusted on this computer by either the built-in list or this computer's own list, usually because of an antivirus program or a company proxy in between.",
         ),
         (
             CertificateError::Expired,
