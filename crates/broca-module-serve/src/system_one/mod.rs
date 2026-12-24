@@ -1343,6 +1343,9 @@ pub(crate) mod test_sign_in;
 mod tool_billing_tests;
 
 #[cfg(test)]
+mod list_check_tests;
+
+#[cfg(test)]
 mod tool_admission_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicI64};
