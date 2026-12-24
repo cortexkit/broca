@@ -1223,6 +1223,13 @@ tokio::task_local! {
     static SIGNED_OUT_ON_RESUME: ();
 }
 
+/// The refusal a resumed run finds at its start under [`SIGNED_OUT_ON_RESUME`].
+fn signed_out() -> Option<broca_protocol::ProviderError> {
+    let error = json!({"class": "auth_required", "message": "the account is signed out"});
+    let error = serde_json::from_value(error).expect("a provider error decodes");
+    SIGNED_OUT_ON_RESUME.try_with(|()| error).ok()
+}
+
 tokio::task_local! {
     /// When set, what happens as [`new_with_actions`] resumes a run that paused.
     static AT_HELD_RESUME: AtHeldResume;
@@ -3333,7 +3340,7 @@ async fn new_source_with_plane(
         accepting_drain: None,
         model_call_ready: provider.model_call_ready(),
         shutdown_seal: None,
-        pause_for_auth_at_start: None,
+        pause_for_auth_at_start: signed_out(),
         account_continue: spending.as_deref(),
     };
     let sealing = SEALING.try_with(|cause| *cause).ok();
@@ -5581,15 +5588,7 @@ async fn new_with_actions(
             steer_yields: None,
             stop,
             shutdown_seal: None,
-            pause_for_auth_at_start: SIGNED_OUT_ON_RESUME
-                .try_with(|()| {
-                    serde_json::from_value(json!({
-                        "class": "auth_required",
-                        "message": "the account is signed out",
-                    }))
-                    .expect("a provider error decodes")
-                })
-                .ok(),
+            pause_for_auth_at_start: signed_out(),
             ..seams
         };
         let second = through!(writer, |w| finishes(resume(w, &parts, &restarted)).await)

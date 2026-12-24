@@ -63,8 +63,9 @@ What a hook gets, and what broca does with its answer:
   they stand. A result of pictures alone has no blocks; the hook is asked, and can take no
   operation.
 - `blocks` is at most 1,048,576 bytes as compact JSON (`HOOK_BLOCKS_MAX_BYTES`), before each hook
-  of a chain. When it's more, broca first cuts the result's own text to that. The counts of the final
-  cut and its note include this one. When what hooks added is over the bound by itself, the next
+  of a chain. When it's more, broca first cuts the result's own text to that. What is left out here
+  isn't kept, also when the hook changes nothing, and the counts of the final cut and its note
+  include it. When what hooks added is over the bound by itself, the next
   hook isn't asked and counts as unavailable.
 - Text from `prepend` and `append` doesn't count toward the model's limits and is never cut away. It
   stands before or after what is left of its own part. Text from `replace` counts and can be cut.
