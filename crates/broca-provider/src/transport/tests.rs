@@ -5514,10 +5514,10 @@ mod computer_tls_certs;
 mod network_retry;
 #[path = "tests/offline_wait.rs"]
 mod offline_wait;
-#[path = "tests/send_check.rs"]
-pub(super) mod send_check;
 #[path = "tests/proxy.rs"]
 pub(super) mod proxy;
+#[path = "tests/send_check.rs"]
+pub(super) mod send_check;
 
 /// Every family other than the two OpenAI Responses families uses this retry schedule: a
 /// `Retry-After` is capped at 120 s, and a 429 without one is still retried on the 2 s
