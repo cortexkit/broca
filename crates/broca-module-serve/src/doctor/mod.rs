@@ -17,9 +17,11 @@ use cortexkit_doctor::{Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, S
 mod catalog;
 mod disk;
 mod permissions;
+mod replaced;
 mod settings_check;
 mod state;
 mod stores;
+mod writable;
 
 const MANIFEST: &str = include_str!("../../doctor-manifest.json");
 
@@ -65,7 +67,14 @@ fn check_with_env(
         Err(_) => return Err(CheckError),
     };
 
+    let not_writable = writable::checks(&state_root, root_exists)?;
+    if !not_writable.is_empty() {
+        // The other checks read what may be closed to this user, and one that can't read fails
+        // the whole answer, which would hide the finding that explains it.
+        return Ok(not_writable);
+    }
     let mut findings = state::checks(&state_root, root_exists)?;
+    findings.extend(replaced::checks(&state_root, root_exists)?);
     findings.extend(settings_check::checks(&settings_file)?);
     findings.extend(catalog::checks(&state_root));
     findings.extend(disk::checks(&state_root, root_exists)?);

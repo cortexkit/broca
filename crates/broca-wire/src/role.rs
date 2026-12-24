@@ -200,6 +200,11 @@ pub struct HeadResponse {
     /// earliest time it may be deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released: Option<cortexkit_role_llm_runner::session_retention::Released>,
+    /// The names of the storage formats that a runner has to know to go on with the chat, for each
+    /// store that holds a part of it. Only while broca offers to move chats, and absent while
+    /// they can't be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_formats: Option<cortexkit_role_llm_runner::sealed::Formats>,
 }
 
 impl Default for HeadResponse {
@@ -230,6 +235,7 @@ impl Default for HeadResponse {
             retention_policy: None,
             retention_state: None,
             released: None,
+            sealed_formats: None,
         }
     }
 }
@@ -1047,6 +1053,7 @@ mod pinned_reply_bytes {
                 retention_policy: None,
                 retention_state: None,
                 released: None,
+                sealed_formats: None,
             },
             "session_head.json",
             SESSION_HEAD_SHA256,
@@ -1090,6 +1097,7 @@ mod pinned_reply_bytes {
                 retention_policy: None,
                 retention_state: None,
                 released: None,
+                sealed_formats: None,
             },
             "session_head.title.json",
             SESSION_HEAD_TITLE_SHA256,
@@ -1170,6 +1178,7 @@ mod pinned_reply_bytes {
             retention_policy: None,
             retention_state: None,
             released: None,
+            sealed_formats: None,
         };
         assert_golden(
             head.clone(),
@@ -1918,6 +1927,7 @@ mod pinned_reply_bytes {
                 retention_policy: None,
                 retention_state: None,
                 released: None,
+                sealed_formats: None,
             },
             "session_head.cache.json",
             SESSION_HEAD_CACHE_SHA256,

@@ -553,3 +553,44 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{bind, deployment, executor, triple, ADDR};
+    use super::*;
+    use broca_session_loop::parts::MemoryParts;
+    use broca_session_store::backend::{MemoryBackend, SessionAddr};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The ten minutes of tries belong to one run. What an earlier run used of them doesn't count
+    /// for the next one, which also starts with the short wait again.
+    #[tokio::test]
+    async fn each_run_gets_its_own_ten_minutes_of_tries() {
+        let backend: &'static MemoryBackend = Box::leak(Box::default());
+        let address = SessionAddr(ADDR.into());
+        let session = Session::create(backend, address, triple(), &deployment(), false)
+            .await
+            .unwrap();
+        let mut actor = StoreActor::new(
+            bind(),
+            session,
+            Arc::new(executor(Vec::new(), None)),
+            Box::new(SharedParts::new(Box::new(MemoryParts::default()))),
+        );
+        let now = Arc::new(AtomicU64::new(1_000));
+        let clock = now.clone();
+        actor.now_ms = Arc::new(move || clock.load(Ordering::SeqCst));
+        let (first, second) = (RunId("r1".into()), RunId("r2".into()));
+        assert!(actor.retry_account_limit(&first));
+        now.store(1_000 + RETRY_FOR_MS - 1, Ordering::SeqCst);
+        assert!(actor.retry_account_limit(&first));
+
+        let began = 1_000 + RETRY_FOR_MS;
+        now.store(began, Ordering::SeqCst);
+        assert!(actor.retry_account_limit(&second));
+        let retry = actor.account_limit_retry.as_ref().unwrap();
+        assert_eq!(retry.not_before_ms, began + FIRST_RETRY_MS);
+        now.store(began + RETRY_FOR_MS, Ordering::SeqCst);
+        assert!(!actor.retry_account_limit(&second));
+    }
+}

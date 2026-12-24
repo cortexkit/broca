@@ -29,7 +29,7 @@ use broca_session_store::backend::{LocalBackend, SessionBackend};
 use broca_session_store::head::EarlierPart;
 use broca_session_store::session::{PartError, SealedPart, Session, SessionError};
 use cortexkit_role_llm_runner::errors::SealedHistoryRefusal;
-use cortexkit_role_llm_runner::sealed::SealedThrough;
+use cortexkit_role_llm_runner::sealed::{Formats, SealedThrough};
 
 use crate::chat_border::{message_before, EarlierMessages};
 use crate::registry::RegistryHandle;
@@ -37,6 +37,7 @@ use crate::serve::ServeError;
 use crate::store_open::StoreRuntime;
 
 pub(crate) mod closed_rows;
+pub(crate) mod formats;
 pub(crate) mod opened;
 pub(crate) mod rows;
 
@@ -248,29 +249,47 @@ pub(crate) async fn open(
     store: &StoreRuntime,
     named: &EarlierPart,
 ) -> Result<opened::OpenPart, PartError> {
-    let deployment = store.deployment();
-    if is_closed(named) {
-        let folder = store
-            .chat_parts
-            .folders
-            .iter()
-            .find(|folder| folder.store == named.store)
-            // A store that a later build knows.
-            .ok_or(PartError::Unsupported)?;
-        let backend = store.chat_parts.counted(LocalBackend::new(&folder.root));
-        let part = SealedPart::open(backend, deployment, &named.part).await?;
-        return Ok(opened::OpenPart::new(part, None));
-    }
-    // The reference doesn't say which root of the store holds the session. Only one does.
-    for class in StorageClass::ALL {
-        let backend = store.chat_parts.counted(store.class_backend(class));
-        match SealedPart::open(backend, deployment, &named.part).await {
+    for (backend, class) in roots(store, named)? {
+        match SealedPart::open(backend, store.deployment(), &named.part).await {
             Err(PartError::Missing) => {}
             Err(error) => return Err(error),
-            Ok(part) => return Ok(opened::OpenPart::new(part, Some(class))),
+            Ok(part) => return Ok(opened::OpenPart::new(part, class)),
         }
     }
     Err(PartError::Missing)
+}
+
+/// The format names that a reader of `named` needs, from the head of its files as they are now.
+async fn stored_features(
+    store: &StoreRuntime,
+    named: &EarlierPart,
+) -> Result<Vec<String>, PartError> {
+    for (backend, _) in roots(store, named)? {
+        match SealedPart::features_of(&backend, store.deployment(), &named.part).await {
+            Err(PartError::Missing) => {}
+            names => return names,
+        }
+    }
+    Err(PartError::Missing)
+}
+
+/// Where the files of `named` can be: in the folder of another module's store, or in one of the
+/// roots of this module's own, whose class comes with each. The reference doesn't say which root
+/// holds the session, and only one does.
+fn roots(
+    store: &StoreRuntime,
+    named: &EarlierPart,
+) -> Result<Vec<(LocalBackend, Option<StorageClass>)>, PartError> {
+    let parts = &store.chat_parts;
+    if is_closed(named) {
+        let mut folders = parts.folders.iter();
+        let folder = folders.find(|folder| folder.store == named.store);
+        // A store that a later build knows.
+        let folder = folder.ok_or(PartError::Unsupported)?;
+        return Ok(vec![(parts.counted(LocalBackend::new(&folder.root)), None)]);
+    }
+    let root = |class| (parts.counted(store.class_backend(class)), Some(class));
+    Ok(StorageClass::ALL.map(root).into())
 }
 
 /// The number of the chat's message with id `mid` in its earlier parts.
@@ -282,7 +301,7 @@ pub(crate) async fn message_by_id(
     Ok(found.map(|entry| entry.ordinal))
 }
 
-/// Finds older messages for the actors of a registry's sessions, in the parts its store runtime
+/// Answers the actors of a registry's sessions about older messages, from the parts its store runtime
 /// reads. It holds the registry's handle, as each of those actors does, and not the runtime.
 pub(crate) struct ActorsParts(pub(crate) RegistryHandle);
 
@@ -307,5 +326,10 @@ impl EarlierMessages for ActorsParts {
                 message_before(None, parts, mid).await
             }
         }
+    }
+
+    async fn formats(&self, parts: &[EarlierPart]) -> Result<Formats, PartError> {
+        let store = self.0.store_runtime().ok_or(PartError::Io)?;
+        formats::of_parts(&store, parts).await
     }
 }

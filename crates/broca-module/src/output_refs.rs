@@ -195,8 +195,11 @@ fn native_entry(mut entry: SessionReadMessage) -> SessionReadMessage {
 /// Every assistant message a run wrote has reference sets. Under llm-runner 0.8 (§9.13) output
 /// references no longer depend on part numbering: in a session that shows no numbers, a
 /// reference the model writes is still recorded, as `unknown_tag`.
+/// A reply that came along when its chat moved has none: this session knows neither the plan nor
+/// the numbers that its run showed the model.
 fn has_sets(entry: &SessionReadMessage) -> bool {
-    entry.message.role == Role::Assistant && entry.run.is_some()
+    let own = |run: &broca_core::RunAttribution| !run.elsewhere;
+    entry.message.role == Role::Assistant && entry.run.as_ref().is_some_and(own)
 }
 
 /// The model's own text parts of `message`, in block order, as every exposure shows them.

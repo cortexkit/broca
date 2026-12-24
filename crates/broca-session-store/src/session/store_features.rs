@@ -2,9 +2,10 @@
 
 use super::*;
 use broca_records::floor::{
-    CATALOG_TRUST_FEATURE, CHAT_ARRIVAL_ORDER_FEATURE, LOGICAL_SERVICE_TIER_FEATURE,
-    PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V7, ROUTING_ADMISSION_FEATURE,
-    SEALED_IMPORT_FEATURE_V2, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
+    CATALOG_TRUST_FEATURE, CHAT_ARRIVAL_ORDER_FEATURE, HARNESS_EXPORT_FEATURE,
+    HARNESS_FREEZE_FEATURE, LOGICAL_SERVICE_TIER_FEATURE, PERSISTENT_REASONING_FEATURE,
+    RECORD_FIELDS_FEATURE_V7, ROUTING_ADMISSION_FEATURE, SEALED_IMPORT_FEATURE_V2,
+    TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
 };
 
 pub(super) fn reject_imported_displays<'a>(
@@ -152,6 +153,28 @@ pub(super) fn state_has_routes(state: &Operations) -> bool {
     })
 }
 
+fn state_has_removals(state: &Operations) -> bool {
+    let of_run = state.run.iter().any(|run| !run.removals.is_empty());
+    let notes = state.plan.iter().flat_map(|plan| &plan.notes);
+    of_run || notes.into_iter().any(|note| !note.moved_tools.is_empty())
+}
+
+/// The formats that a checkpoint of `state` needs. A seal writes such a checkpoint, and names them
+/// in the head before it does.
+fn checkpoint_features(state: &Operations) -> Vec<&'static str> {
+    let mut needed = Vec::new();
+    if state_has_removals(state) {
+        needed.push(TOOL_REMOVALS_FEATURE);
+    }
+    if state_has_routes(state) {
+        needed.push(TOOL_ROUTES_FEATURE);
+    }
+    if state_has_catalog_trust(state) {
+        needed.push(CATALOG_TRUST_FEATURE);
+    }
+    needed
+}
+
 fn mark_required(head: &mut Head, required: &str) {
     if !head.features.iter().any(|feature| feature == required) {
         head.features.push(required.to_owned());
@@ -236,8 +259,28 @@ impl<B: SessionBackend> Session<B> {
     /// Fence the first saved held result before it can reach the ledger.
     #[doc(hidden)]
     pub async fn require_saved_held_result(&mut self) -> Result<(), SessionError> {
-        self.require_record_feature(broca_records::floor::HARNESS_FREEZE_FEATURE)
-            .await
+        self.require_record_feature(HARNESS_FREEZE_FEATURE).await
+    }
+
+    /// The formats that this session's head names once its chat was frozen for a move, sealed and
+    /// exported, sorted. Before any of that is written, it adds what this build would write:
+    /// - the freeze and the export: one record each;
+    /// - the seal: a checkpoint of the state the session has now;
+    /// - the end of a queued ordered send whose time has passed. A freeze writes it for every such
+    ///   send, and which one that will be isn't known yet, so any ordered send in the queue counts.
+    ///
+    /// Reads nothing. What a run writes that goes on, or that a queued send starts, isn't known: a
+    /// session that has such a run or send can name more afterwards.
+    pub fn features_after_move(&self) -> Vec<String> {
+        let operations = &self.operations;
+        let mut names: std::collections::BTreeSet<&str> =
+            self.head.features.iter().map(String::as_str).collect();
+        names.extend([HARNESS_FREEZE_FEATURE, HARNESS_EXPORT_FEATURE]);
+        names.extend(checkpoint_features(operations));
+        if operations.queue.iter().any(|pending| pending.ordered) {
+            names.insert(CATALOG_TRUST_FEATURE);
+        }
+        names.into_iter().map(str::to_owned).collect()
     }
 
     /// Fences an import into a session that starts after another one's messages. With
@@ -283,29 +326,17 @@ impl<B: SessionBackend> Session<B> {
     }
 
     pub(super) fn fence_checkpoint(&mut self, state: &Operations) -> Result<(), SessionError> {
-        let mut removals_required = false;
         if let Some(run) = &state.run {
             crate::record::validate_removals(&run.removals, "Run.removals")
                 .map_err(SessionError::InvalidToolRemovalFacts)?;
-            removals_required |= !run.removals.is_empty();
         }
         if let Some(plan) = &state.plan {
             for delivery in &plan.notes {
                 crate::record::validate_plan_notes(delivery)
                     .map_err(SessionError::InvalidToolRemovalFacts)?;
-                removals_required |= !delivery.moved_tools.is_empty();
             }
         }
-        let mut needed = Vec::new();
-        if removals_required {
-            needed.push(TOOL_REMOVALS_FEATURE);
-        }
-        if state_has_routes(state) {
-            needed.push(TOOL_ROUTES_FEATURE);
-        }
-        if state_has_catalog_trust(state) {
-            needed.push(CATALOG_TRUST_FEATURE);
-        }
+        let needed = checkpoint_features(state);
         // The state root names every format that the head does. It usually has them all already,
         // but the session can stand in another root than the one its records were written in.
         let named = self.head.features.iter().map(String::as_str);

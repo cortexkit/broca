@@ -55,6 +55,10 @@ const SYSTEM_ONE_RELEASE_WAIT: Duration = Duration::from_secs(5);
 /// sends read the session store before it lists every session's head.
 const LEASE_SWEEP_DELAY: Duration = Duration::from_secs(300);
 
+/// Set from the first database a start opens until the start serves. An error in between may come
+/// from damage that no open noticed.
+static OPENING_DATABASES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // Before any thread starts and any large buffer is freed. See the function for why.
     broca_memory_relief::map_large_buffers();
@@ -74,6 +78,11 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // reason for the stop. Before the logger is installed the line goes nowhere.
     if let Err(error) = &served {
         tracing::error!(target: "lifecycle", %error, "ck-broca stops because of an error");
+        if OPENING_DATABASES.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(root) = broca_module_serve::state_root::resolve_state_root() {
+                broca_module_serve::start_databases::note_failed_start(&root, error);
+            }
+        }
     }
     served?;
     Ok(ExitCode::SUCCESS)
@@ -439,6 +448,13 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         Arc::clone(&feed_conn),
         broca_module::late_results_puller::LateResultsIntake::feed_identity(&state_root),
     ));
+    let databases = broca_module_serve::start_databases::StartDatabases::begin(
+        broca_module_serve::start_databases::LOCK_WAIT,
+    );
+    databases.check_after_failed_start(&state_root);
+    OPENING_DATABASES.store(true, std::sync::atomic::Ordering::Relaxed);
+    // This store treats a database it can't open as damaged and makes a new one.
+    databases.wait_for_lock(&state_root.join(broca_module_serve::held_runtime::LATE_RESULTS_DB));
     let held_runtime = broca_module_serve::held_runtime::HeldRuntime::build(
         &state_root,
         feed_conn
@@ -462,7 +478,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let scope_describer = Arc::new(broca_subc::ModuleScopeDescriber::new());
     plane.set_scope_describer(scope_describer.clone());
     startup.finished("late_results_io_install");
-    let index = Arc::new(state_format::open_run_index(&state_root).map_err(ServeIoError)?);
+    let index =
+        Arc::new(state_format::open_run_index(&state_root, &databases).map_err(ServeIoError)?);
     let run_index = Some(index);
     startup.finished("run_index");
     // Load the last-known-good before any admission is possible. The fetch leg gets its own
@@ -899,7 +916,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     ));
     let system_one = {
         let store = Arc::new(
-            broca_store::SystemOneStore::open(state_root.join("system-one.db"))
+            databases
+                .open(&state_root.join("system-one.db"), |path| {
+                    broca_store::SystemOneStore::open(path)
+                })
                 .map_err(|e| ServeIoError(format!("open System One batch store: {e}")))?
                 .with_feature_floor(state_root.join(broca_records::FEATURE_FLOOR_FILENAME)),
         );
@@ -1012,7 +1032,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         )),
     ));
     let grants_store = Arc::new(
-        broca_store::grants::GrantsStore::open(state_root.join("grants.db"))
+        databases
+            .open(&state_root.join("grants.db"), |path| {
+                broca_store::grants::GrantsStore::open(path)
+            })
             .map_err(|error| ServeIoError(format!("open grants store: {error}")))?
             .with_feature_floor(state_root.join(broca_records::FEATURE_FLOOR_FILENAME)),
     );
@@ -1252,6 +1275,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         })
     };
     startup.finished("start_background_services");
+    OPENING_DATABASES.store(false, std::sync::atomic::Ordering::Relaxed);
     let serving = broca_module_serve::serve::serve_supervised(
         &conn_path,
         gated.connection,

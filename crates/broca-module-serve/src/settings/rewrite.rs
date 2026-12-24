@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use super::convert::convert;
+use crate::cache_routing::BYTE_ORDER_MARK;
 
 /// What a rewrite did.
 #[derive(Debug, Clone, PartialEq)]
@@ -126,6 +127,11 @@ pub fn move_old_file(old: &Path, new: &Path, data_dir: &Path) -> Result<Moved, S
 /// `text` with every value that needs a new shape rewritten, and the conversion's notes; `None`
 /// when `text` is already in the schema's shapes.
 pub(crate) fn rewritten_text(text: &str) -> Result<Option<(String, Vec<String>)>, String> {
+    if let Some(unmarked) = text.strip_prefix(BYTE_ORDER_MARK) {
+        // The person's editor put the mark there, so it stays.
+        let rewritten = rewritten_text(unmarked)?;
+        return Ok(rewritten.map(|(text, notes)| (format!("{BYTE_ORDER_MARK}{text}"), notes)));
+    }
     let old = read_object(text)?;
     let converted = convert(&old)?;
     if converted.notes.is_empty() && converted.document == old {

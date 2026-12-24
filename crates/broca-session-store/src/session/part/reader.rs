@@ -62,40 +62,11 @@ impl Pinned {
         part: &PartRef,
         (stored, head, key): (Vec<u8>, Head, DataKey),
     ) -> PartResult<Self> {
-        let known =
-            |feature: &String| broca_records::floor::KNOWN_FEATURES.contains(&feature.as_str());
+        let known = |feature: &String| super::readable_features().contains(&feature.as_str());
         if !head.features.iter().all(known) {
             return Err(PartError::Unsupported);
         }
-        match &head.residence {
-            Residence::Local(()) | Residence::Moving(_) => {}
-            // The owner finishes or repairs the session when it opens it; a reader can't.
-            Residence::Creating(_) | Residence::Recovering(_) => return Err(PartError::Io),
-            Residence::Moved(_) | Residence::Archived(_) => return Err(PartError::Missing),
-        }
-        let tag_before = head.tag_before();
-        if names::identity(&head.triple) != names.identity
-            || names::incarnation(&head.incarnation) != names.incarnation
-            || (part.first, part.tag_before) != (head.first_ordinal(), tag_before)
-            || part.through.ordinal < part.first
-        {
-            return Err(PartError::Mismatch);
-        }
-        let sealed = head
-            .transcript_dir
-            .as_ref()
-            .and_then(|root| root.last_ordinal);
-        if sealed.is_none_or(|last| last < part.through.ordinal) {
-            // An older copy of the session doesn't hold the part's end yet. In a session whose
-            // history was cut back, a record it already gave a seq to was dropped, and that seq
-            // is never given again.
-            let dropped = head.history_version > 0 && names.seq < head.next_seq;
-            return Err(if dropped {
-                PartError::Mismatch
-            } else {
-                PartError::Missing
-            });
-        }
+        check_head(&head, names, part)?;
         let kept = Kept::default();
         let place = Place {
             backend,
@@ -167,9 +138,48 @@ impl Pinned {
         .await
     }
 
+    /// The formats that the part's session needs of a reader, as its head names them.
+    pub(super) fn features(&self) -> &[String] {
+        &self.head.features
+    }
+
     pub(super) fn stored(&self) -> (&[u8], &DataKey) {
         (&self.stored, &self.key)
     }
+}
+
+/// Checks what the head alone says of `part`: that it is the session's, that the session can be
+/// read, and that its sealed history reaches the part's end.
+pub(super) fn check_head(head: &Head, names: &Names, part: &PartRef) -> PartResult<()> {
+    match &head.residence {
+        Residence::Local(()) | Residence::Moving(_) => {}
+        // The owner finishes or repairs the session when it opens it; a reader can't.
+        Residence::Creating(_) | Residence::Recovering(_) => return Err(PartError::Io),
+        Residence::Moved(_) | Residence::Archived(_) => return Err(PartError::Missing),
+    }
+    if names::identity(&head.triple) != names.identity
+        || names::incarnation(&head.incarnation) != names.incarnation
+        || (part.first, part.tag_before) != (head.first_ordinal(), head.tag_before())
+        || part.through.ordinal < part.first
+    {
+        return Err(PartError::Mismatch);
+    }
+    let sealed = head
+        .transcript_dir
+        .as_ref()
+        .and_then(|root| root.last_ordinal);
+    if sealed.is_none_or(|last| last < part.through.ordinal) {
+        // An older copy of the session doesn't hold the part's end yet. In a session whose
+        // history was cut back, a record it already gave a seq to was dropped, and that seq
+        // is never given again.
+        let dropped = head.history_version > 0 && names.seq < head.next_seq;
+        return Err(if dropped {
+            PartError::Mismatch
+        } else {
+            PartError::Missing
+        });
+    }
+    Ok(())
 }
 
 /// One try of a read. A try that misses an object may be followed by one more, from the head as

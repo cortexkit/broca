@@ -23,7 +23,7 @@
 //! | The timer of a spending limit | doesn't start; one already armed resumes nothing and asks the owner nothing | no timer | `spend_limit_writer_tests::harness_freeze` |
 //! | The timed recheck of a sign-in and the probe at open | the same, and routing is not asked | no timer | `sign_in_schedule_tests::harness_freeze` |
 //! | The end of a sign-in pause after 14 days | the pause stands, however old | no pause | `*keeps_a_sign_in_pause_past_its_limit*` |
-//! | A restart pause, at open and by the start-up sweep | goes on, or ends when it is older than an hour | no pause | `differential::held::restart` |
+//! | A restart pause, at open and by the start-up sweep | goes on, or ends when it is older than 14 days | no pause | `differential::held::restart` |
 //! | A crash orphan | sealed without a model; the restart pause that leaves goes on | no unfinished run | `differential::restart_cut::harness_freeze` |
 //! | An interrupt queued behind a pause | ends a pause that needs no person, and runs; otherwise waits | none queued | `*waiting_interrupt_end*`, `*keeps_a_new_pause_from_an_interrupt*` |
 //! | The queue, at open and after a run's end | sends accepted before the freeze run, also one that waits for a saved reset; expired ones end | only sends that wait for a turn; expired ones end | `*drains_startable_orders*` |

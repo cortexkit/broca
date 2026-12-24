@@ -108,3 +108,49 @@ async fn the_folder_a_session_works_in_now_stands_in_for_the_one_it_is_filed_und
     );
     std::fs::remove_dir_all(here).unwrap();
 }
+
+/// A message over an app's route after the chat moved here: neither the chat nor the route names
+/// a folder of this computer, the chat's recorded scope does.
+#[tokio::test]
+async fn a_send_without_a_folder_goes_by_the_scope_the_session_recorded() {
+    use broca_fetch_plan::ScopeFolder;
+    let here = broca_test_support::scratch_root().join(format!("recorded-{}", std::process::id()));
+    std::fs::create_dir_all(&here).unwrap();
+    let gone = here.join("only-on-the-other-computer");
+    let still_gone = here.join("not-made-here-yet");
+    let missing = |folder: &std::path::Path| {
+        Some(format!("project root does not exist: {}", folder.display()))
+    };
+    let moved = BrocaBindIdentity::new(&gone, "runner", "seat");
+    let no_folder = crate::scope_workdir::StampedProject::default();
+    for stamped in [None, Some(&no_folder)] {
+        for (recorded, refused) in [
+            (ScopeFolder::At(here.clone()), None),
+            (ScopeFolder::At(still_gone.clone()), missing(&still_gone)),
+            (ScopeFolder::None, missing(&gone)),
+            (ScopeFolder::Unknown, None),
+        ] {
+            let case = format!("{stamped:?} {recorded:?}");
+            assert_eq!(
+                send_root_refusal(&moved, stamped, async { recorded }).await,
+                refused,
+                "{case}"
+            );
+        }
+    }
+
+    // The recorded scope isn't asked for when the session's own folder is here, nor when the
+    // route names one.
+    let asked = || async { panic!("the recorded scope was asked for") };
+    let at_home = BrocaBindIdentity::new(&here, "runner", "seat");
+    assert_eq!(send_root_refusal(&at_home, None, asked()).await, None);
+    let named = crate::scope_workdir::StampedProject {
+        workdir: Some(still_gone.clone()),
+        project_id: None,
+    };
+    assert_eq!(
+        send_root_refusal(&moved, Some(&named), asked()).await,
+        missing(&still_gone)
+    );
+    std::fs::remove_dir_all(here).unwrap();
+}

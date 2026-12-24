@@ -1750,10 +1750,11 @@ async fn real_basal_sender_guard_protects_other_runs_and_allows_own_flow() {
             .route_request(&basal_route, serde_json::to_vec(&request).unwrap())
             .await
             .expect_err("foreign sender refused before effects");
-        let code = if matches!(method, "run.cancel" | "session.retract") {
-            "scope_owner_mismatch"
-        } else {
-            "sender_not_owner"
+        let code = match method {
+            "run.cancel" | "session.retract" => "scope_owner_mismatch",
+            // Only a local operator tool may ask for the logins, whoever owns the session.
+            "vault.audit" => "operator_required",
+            _ => "sender_not_owner",
         };
         assert!(error.to_string().contains(code), "{method}: {error}");
     }

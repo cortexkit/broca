@@ -69,10 +69,6 @@ pub(super) async fn authorize_route_request<H: ServeHandler>(
             return Ok(());
         }
         admission
-    } else if method == OP_RUN_RESULT {
-        handler
-            .authorize_run_result(session, bind.principal.as_ref())
-            .await
     } else if method == OP_ADOPT {
         // Adoption checks both the principal and the scope, not the general session grant.
         // Its writer repeats that check against the session it actually found.
