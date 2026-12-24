@@ -3707,7 +3707,10 @@ checks per-item eligibility and the stated request-wide limits. Known count and 
 join an earlier ride; the request-byte check uses the complete encoded body after rendering.
 A `media_over_limit` ride names the broken limits in `media_over`. The answer applies to the
 same step. If the answer is `nothing` or fitting is still needed, broca replaces the oldest
-unprotected items with its stable `reason=request_cap` note. Unanswered user media are never
+unprotected items with its stable `reason=request_cap` note. When the only broken rule is a
+side length that holds above a number of images, the images over it go first, all at once, if
+they are at most a quarter of that number: they stay the same from step to step, so the cached
+prompt survives. Unanswered user media are never
 replaced. A new attachment over its own per-item limit fails `media_too_large`; an item that
 cannot be sent at all does not cause a ride. If the remaining request is still oversized and
 no more media can be marked, the model provider decides whether it fits.
