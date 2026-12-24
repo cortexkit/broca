@@ -88,6 +88,92 @@ fn a_head_counts_the_chats_messages_from_the_first_part_on() {
     });
 }
 
+/// The actor that holds the session never reads a part, and its head still names the cut at the
+/// border, during a turn as well. The closed session's head says the same.
+#[test]
+fn a_head_of_an_open_session_names_the_cut_at_the_border() {
+    on_a_large_stack("a_head_of_an_open_session_names_the_cut", || async {
+        let steps = ["c", "d"].iter().flat_map(|n| three_steps(n));
+        let steps = steps.chain([text_step("e1", "Slowly.")]).collect();
+        let mut chat = chat::chat_with(steps, true).await;
+        let (side, key) = (&chat.side, &chat.side.key);
+        let border = chat.parts.last().unwrap().part.through.clone();
+        for pair in ["1", "2"] {
+            note_a_tool(
+                side,
+                ["a", "note", "b"]
+                    .map(|n| format!("{n}{pair}"))
+                    .each_ref()
+                    .map(String::as_str),
+            )
+            .await;
+            if pair == "1" {
+                assert_eq!(cut(side, 1, &border.mid).await, "accepted");
+            }
+        }
+        let gate = side.gate.as_ref().unwrap();
+        // What the last waiting step left behind.
+        let _ = tokio::time::timeout(Duration::from_millis(1), gate.notified()).await;
+        let sent = side
+            .send_request(
+                "held",
+                super::super::tag_map_tests::owned("take your time"),
+                Some(planned("plan-1", None)),
+            )
+            .await;
+        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+
+        let away = side.dir.join("away");
+        std::fs::rename(chat.archives(), &away).unwrap();
+        // The part may still be open from the runs before.
+        chat.store().chat_parts.opened.forget();
+        let unread = head(side, key).await;
+        assert_eq!((unread.first_ordinal, unread.cut), (Some(1), None));
+        std::fs::rename(&away, chat.archives()).unwrap();
+
+        let reads = Arc::clone(&chat.store().chat_parts.reads);
+        reads.store(0, Ordering::Relaxed);
+        let during = head(side, key).await;
+        assert_eq!(during.last_run_state.as_ref().unwrap().state, "active");
+        assert!(side.registry.open_handle(key).is_some());
+        assert!(reads.swap(0, Ordering::Relaxed) > 0);
+        assert_eq!(during.first_ordinal, Some(border.ordinal + 1));
+        assert_eq!(during.cut, Some(cut_through(side, border.ordinal).await));
+
+        // A release that names another state is answered with the head, which the actor finishes
+        // itself: it takes the message that was read before.
+        let owner = broca_protocol::BindPrincipal::Reserved {
+            module_id: "prefrontal-core".into(),
+        };
+        let other = cortexkit_role_llm_runner::session_retention::ReleaseExpect::new("other", 1);
+        reads.store(0, Ordering::Relaxed);
+        let refused = side
+            .registry
+            .route_session_release(key, Some(owner), &Default::default(), Some(other))
+            .await;
+        let Ok(crate::actor::ReleaseOutcome::RevisionChanged(refused)) = refused else {
+            panic!("{refused:?}");
+        };
+        let refused: HeadMeta = serde_json::from_value(json!(refused)).unwrap();
+        assert!(refused.snapshot_consistent(), "{refused:?}");
+        assert_eq!(
+            (refused.first_ordinal, &refused.cut),
+            (during.first_ordinal, &during.cut)
+        );
+
+        side.settled("held").await;
+        side.assert_completed("held").await;
+        closed(side).await;
+        let after = head(side, key).await;
+        assert_eq!(
+            (after.first_ordinal, after.cut),
+            (during.first_ordinal, during.cut)
+        );
+        assert_eq!(reads.swap(0, Ordering::Relaxed), 0, "read once per view");
+        chat.side.key = chat.old.clone();
+    });
+}
+
 /// A chat that has no message after the border ends with its last part.
 #[test]
 fn a_head_of_a_session_without_messages_ends_with_the_last_part() {
@@ -138,6 +224,55 @@ fn an_adoption_answers_with_the_chats_newest_message() {
         let (owner, scope) = (Some(chat::owner()), Default::default());
         let adopted = registry.route_adopt(&key, owner, scope, adoption, None, true);
         assert_eq!(adopted.await.unwrap().last_ordinal, Some(last));
+        chat.side.key = chat.old.clone();
+    });
+}
+
+/// So does taking over a session that nobody has used, which records its plan and owner too. The
+/// request again gets the same answer.
+#[test]
+fn an_adoption_that_opens_the_session_answers_with_the_chats_newest_message() {
+    on_a_large_stack("an_adoption_that_opens_the_session", || async {
+        let mut chat = chat(vec![]).await;
+        let last = chat.parts.last().unwrap().part.through.ordinal;
+        let key = chat::continuing(&chat.side, &chat.parts, "adopted").await;
+        let composition = json!({"providers": [], "step_transform_items": []});
+        let digest = cortexkit_role_tool_provider::catalog::composition_digest(&composition);
+        let body = json!({
+            "model": {"provider": "stub", "model": "m"},
+            "tool_items": [], "system_text_items": [], "step_transform_items": [],
+            "composition_digest": digest.unwrap(),
+            "composition": composition,
+        });
+        let plan: Value =
+            serde_json::from_str(plan_manifest("", body.clone()).plan.as_json_text()).unwrap();
+        let adoption: cortexkit_role_llm_runner::adopt::AdoptRequest =
+            serde_json::from_value(json!({"send_id": "adopt", "plan": plan})).unwrap();
+        let identity = crate::adopt::plan_identity(&adoption).unwrap();
+        let (owner, scope) = mover();
+        let scope = broca_protocol::SendScope::Stamped(broca_protocol::BindScope {
+            scope,
+            owner_authorized: true,
+            kind: broca_protocol::ScopeKind::Head,
+            parent: None,
+            parent_state: None,
+        });
+        let opening = Arc::new(plan_manifest(&identity, body));
+        let registry = &chat.side.registry;
+        for _ in 0..2 {
+            let (owner, scope, opening) = (owner.clone(), scope.clone(), Arc::clone(&opening));
+            let adopted = registry
+                .route_adopt(
+                    &key,
+                    Some(owner),
+                    scope,
+                    adoption.clone(),
+                    Some(opening),
+                    true,
+                )
+                .await;
+            assert_eq!(adopted.unwrap().last_ordinal, Some(last));
+        }
         chat.side.key = chat.old.clone();
     });
 }

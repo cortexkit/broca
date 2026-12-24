@@ -498,6 +498,9 @@ never zero.
 model. `cut` identifies the entry just before it, using that entry's compaction digest and
 Unix-millisecond creation time. Without a marker for the applied view, a nonempty chat reports
 `first_ordinal: 1` and omits `cut`. Ordinary reads still start at 1 on compacted chats.
+After a move, `cut` can name the last message of the chat's earlier parts. While that part can't be
+read, the head reports no cut, and the next request tries again. The head in a release's
+`revision_changed` refusal names such a cut only if a head has read that message before.
 
 `session.head.model` is the latest recorded next-send selection. Broca declares the
 `head_selection` capability group in `role.describe`; it lets an admitted creating plan or

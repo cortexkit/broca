@@ -154,18 +154,7 @@ impl<'a> Earlier<'a> {
 
     /// Opens `named`, or takes it as it is open already.
     pub(crate) async fn open(&self, named: &EarlierPart) -> Result<PartRows, ServeError> {
-        match opened(self.store, named).await {
-            Ok(open) => Ok(rows_of(open, named)),
-            Err(error) => {
-                tracing::warn!(
-                    store = %named.store,
-                    through = named.part.through.ordinal,
-                    reason = error.reason(),
-                    "an earlier part of a chat can't be read"
-                );
-                Err(unreadable(&through(named), error))
-            }
-        }
+        open_rows(self.store, named).await
     }
 
     /// The setup parts that `rows`' runs name, for a part this module wrote.
@@ -212,6 +201,25 @@ macro_rules! ask_parts {
     }};
 }
 pub(crate) use ask_parts;
+
+/// The rows of the part `named`. A refusal is logged.
+pub(crate) async fn open_rows(
+    store: &StoreRuntime,
+    named: &EarlierPart,
+) -> Result<PartRows, ServeError> {
+    match opened(store, named).await {
+        Ok(open) => Ok(rows_of(open, named)),
+        Err(error) => {
+            tracing::warn!(
+                store = %named.store,
+                through = named.part.through.ordinal,
+                reason = error.reason(),
+                "an earlier part of a chat can't be read"
+            );
+            Err(unreadable(&through(named), error))
+        }
+    }
+}
 
 /// The rows of `named`, which is open as `open`.
 pub(crate) fn rows_of(open: Arc<opened::OpenPart>, named: &EarlierPart) -> PartRows {
