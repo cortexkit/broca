@@ -111,6 +111,7 @@ fn full_check_leaves_both_homes_byte_for_byte_unchanged_with_live_wal_stores() {
     assert_eq!(before, after);
     // Once broca has stopped, the store is checked on a copy, and still nothing here changes.
     drop(lock);
+    let before = snapshot_pair(fixture.data(), fixture.config()).unwrap();
     let output = runner::check(
         env!("CARGO_BIN_EXE_ck-broca"),
         Mode::Full,
@@ -132,6 +133,9 @@ fn full_check_leaves_both_homes_byte_for_byte_unchanged_with_live_wal_stores() {
 enum SnapshotEntry {
     Directory,
     File(Vec<u8>),
+    /// A file whose bytes nobody else can read while its holder locks them, with its length.
+    #[cfg(windows)]
+    Locked(u64),
     #[cfg(unix)]
     Symlink(std::ffi::OsString),
 }
@@ -167,7 +171,13 @@ fn snapshot(
             snapshot(root, &entry?.path(), prefix, entries)?;
         }
     } else if metadata.is_file() {
-        entries.insert(name, SnapshotEntry::File(std::fs::read(path)?));
+        let entry = match std::fs::read(path) {
+            // ERROR_LOCK_VIOLATION: a running broca locks the bytes of its lock file.
+            #[cfg(windows)]
+            Err(error) if error.raw_os_error() == Some(33) => SnapshotEntry::Locked(metadata.len()),
+            read => SnapshotEntry::File(read?),
+        };
+        entries.insert(name, entry);
     }
     Ok(())
 }

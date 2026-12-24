@@ -317,6 +317,9 @@ async fn legacy_success_total_allocations_include_digest_and_all_boxes() {
         r#"{{"model":"{}","max_tokens":64,"messages":[{{"role":"user","content":"q"}}]}}"#,
         "r".repeat(17011)
     );
+    // What a process or a thread allocates once, at its first request, counts for neither path.
+    let first = provider.warm_legacy_reference_for_test(base.as_bytes());
+    first.await.unwrap();
     let reference =
         count(async { Box::pin(provider.warm_legacy_reference_for_test(base.as_bytes())).await })
             .await;

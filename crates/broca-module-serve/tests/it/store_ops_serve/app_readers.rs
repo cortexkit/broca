@@ -644,12 +644,8 @@ async fn the_account_a_run_waits_for_is_left_out_for_callers_without_a_right_to_
             if open {
                 rig.registry.actor_for(&rig.key).await.unwrap();
             }
-            for op in [
-                "session.head",
-                "run.status",
-                "run.result",
-                "session.subscribe",
-            ] {
+            // `run.result` tells a wait only once its run ended, and then it names no account.
+            for op in ["session.head", "run.status", "session.subscribe"] {
                 for (channel, _, sees) in &callers {
                     let answer = served_wait(&mut rig, *channel, op).await;
                     let waits = waits(&answer);
