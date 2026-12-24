@@ -858,7 +858,7 @@ where
                         let field = broca_wire::failing_field::<
                             broca_wire::head_import::FileImportParams,
                         >(&req.params, &error)
-                        .unwrap_or_else(|| error.to_string());
+                        .unwrap_or_default();
                         log_refused_import(
                             OP_IMPORT,
                             session,
@@ -1139,7 +1139,7 @@ where
                         let field = broca_wire::failing_field::<
                             broca_wire::head_import::InstallViewParams,
                         >(&req.params, &error)
-                        .unwrap_or_else(|| error.to_string());
+                        .unwrap_or_default();
                         log_refused_import(
                             OP_INSTALL_VIEW,
                             session,
@@ -1203,8 +1203,10 @@ where
             let params: ImportParams = match serde_json::from_value(req.params.clone()) {
                 Ok(params) => params,
                 Err(error) => {
+                    // The decoder's own words quote the value it refused, here a message of the
+                    // chat, so a member that can't be named is logged as none.
                     let field = broca_wire::failing_field::<ImportParams>(&req.params, &error)
-                        .unwrap_or_else(|| error.to_string());
+                        .unwrap_or_default();
                     log_refused_import(
                         OP_IMPORT,
                         session,

@@ -459,6 +459,41 @@ async fn tag_checkpoint_mismatch_logs_expected_and_sent() {
     assert!(!format!("{logs:?}").contains("/private/project"));
 }
 
+/// An import whose history doesn't decode names no single member at fault, and the decoder's error
+/// quotes the value it stopped at: a message of the chat. The reply may say so to the caller who
+/// sent it; the log, which a person hands to others, may not.
+#[tokio::test]
+async fn a_refused_import_logs_no_word_of_the_chat() {
+    let session = BrocaBindIdentity::new("/private/project", "runner", "import-log");
+    let bind = import_log_bind();
+    let secret = "my diagnosis came back today";
+    let origin = serde_json::json!({"kind": "import", "source_ref": "thalamus:ses_head"});
+    for (method, params) in [
+        (
+            OP_IMPORT,
+            serde_json::json!({
+                "import_id": "imp-1",
+                "messages": [{"role": "user", "content": secret}],
+                "origin": origin,
+            }),
+        ),
+        (
+            OP_IMPORT,
+            serde_json::json!({"import_id": "imp-1", "source": secret, "origin": origin}),
+        ),
+        (
+            OP_INSTALL_VIEW,
+            serde_json::json!({"view": {}, "tag_checkpoint": secret, "other": 1}),
+        ),
+    ] {
+        let (frame, logs) = import_log_request(method, params, &session, &bind).await;
+        let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body["code"], "invalid_params", "{body}");
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert!(!format!("{logs:?}").contains(secret), "{logs:?}");
+    }
+}
+
 /// A refused inline import logs one INFO line with the operation, the wire code and the refused
 /// member, while the reply keeps the old code-only bytes.
 #[tokio::test]
