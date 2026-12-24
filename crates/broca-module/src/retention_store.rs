@@ -225,7 +225,7 @@ fn policy_deleted(operations: &Operations) -> bool {
     operations.retention_policy.is_some() || operations.released_at_ms.is_some()
 }
 
-/// When a pass of a version that saved no time of its own last changed the kept deadlines.
+/// When the kept deadlines were last written: the newest time an earlier broca left here.
 pub(super) fn newest_kept_ms(root: &std::path::Path) -> Option<u64> {
     kept::saved_at_ms(root)
 }

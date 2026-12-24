@@ -103,9 +103,9 @@ impl StartDatabases {
         result
     }
 
-    /// Waits until no other program holds the database at `path` locked. For a store that
-    /// answers a failed open by itself, so that it doesn't take a lock for damage. Any other
-    /// failure here is left to that store's own open.
+    /// Waits until no other program holds the database at `path` locked. For a store that treats
+    /// every failed open as damage, which a lock isn't. Any other failure here is left to that
+    /// store's own open.
     pub fn wait_for_lock(&self, path: &Path) {
         if !path.is_file() {
             return;

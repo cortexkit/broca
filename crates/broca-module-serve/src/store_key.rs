@@ -416,7 +416,7 @@ mod tests {
         assert!(!needs_key(
             &StoreSlot::awaiting_key(root, None).creating(Cipher::None)
         ));
-        // The daemon drops a summary that is longer, or that goes on after its command.
+        // The daemon drops a longer summary, and one with words after its `ck` command.
         assert!(NO_KEY.chars().count() <= 200 && NO_KEY.ends_with("`ck setup`."));
     }
 

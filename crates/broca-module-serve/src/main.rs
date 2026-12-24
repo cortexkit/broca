@@ -453,7 +453,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     );
     databases.check_after_failed_start(&state_root);
     OPENING_DATABASES.store(true, std::sync::atomic::Ordering::Relaxed);
-    // This store takes a database it can't open for damaged, and makes it again.
+    // This store treats a database it can't open as damaged and makes a new one.
     databases.wait_for_lock(&state_root.join(broca_module_serve::held_runtime::LATE_RESULTS_DB));
     let held_runtime = broca_module_serve::held_runtime::HeldRuntime::build(
         &state_root,
