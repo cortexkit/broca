@@ -312,12 +312,19 @@ impl Masked {
 }
 
 fn read_files(folder: &std::path::Path, all: &mut String) {
+    /// Windows refuses to read a range that another handle has locked, as SQLite does with its
+    /// `-shm` file while a database is open. The same file is read on the other systems.
+    const ERROR_LOCK_VIOLATION: i32 = 33;
     for entry in std::fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
             read_files(&path, all);
-        } else {
-            all.push_str(&String::from_utf8_lossy(&std::fs::read(path).unwrap()));
+            continue;
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => all.push_str(&String::from_utf8_lossy(&bytes)),
+            Err(error) if cfg!(windows) && error.raw_os_error() == Some(ERROR_LOCK_VIOLATION) => {}
+            Err(error) => panic!("{}: {error}", path.display()),
         }
     }
 }
