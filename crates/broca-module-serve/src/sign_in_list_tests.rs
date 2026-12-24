@@ -114,3 +114,46 @@ async fn a_retry_after_a_sign_in_resumes_a_run_whose_list_is_current() {
     assert_eq!(run.finished, Some(RunFinishReason::Completed));
     assert_eq!(*rig.sent.lock().unwrap(), [A]);
 }
+
+/// The run's list is withdrawn while routing is asked for another account. The answer offers one,
+/// and the run ends without taking it.
+#[tokio::test]
+async fn a_list_withdrawn_while_routing_is_asked_ends_the_run_on_its_own_account() {
+    for withdrawn in [false, true] {
+        let label = format!("sign-in-list-offer-{withdrawn}");
+        let (mut rig, backend) = parked_sign_in(&label, false).await;
+        let state = rig.root.join("trust");
+        broca_owner_only::create_dir(&state).unwrap();
+        let trust = Arc::new(TestTrust::open(
+            &state,
+            list_record(CatalogTrustState::Verified, 0),
+        ));
+        Arc::get_mut(&mut rig.executor).unwrap().catalog_trust = Some(trust.reader.clone());
+        if withdrawn {
+            let trust = trust.clone();
+            let withdraw = move || {
+                trust.answer(Some(list_record(CatalogTrustState::Withdrawn, 5)));
+                trust.expire_permission();
+            };
+            *rig.routing.before_continue.lock().unwrap() = Some(Box::new(withdraw));
+        }
+        rig.sent.lock().unwrap().clear();
+        let session = recover_sign_in(&rig, backend, offer()).await;
+        let run = session.operations().run.as_ref().unwrap();
+        let log = records(&session).await;
+        let moved = log
+            .iter()
+            .any(|(_, record)| matches!(record, Record::AuthRefrozen(_)));
+        assert_eq!(moved, !withdrawn);
+        if withdrawn {
+            assert_eq!(run.finished, Some(RunFinishReason::Error));
+            let error = run.end_error.as_ref().unwrap();
+            assert_eq!(error["provider_code"], "catalog_withdrawn", "{error}");
+            assert_eq!(error["cause"], Value::Null, "{error}");
+            assert!(rig.sent.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(run.finished, Some(RunFinishReason::Completed));
+            assert_eq!(*rig.sent.lock().unwrap(), [B]);
+        }
+    }
+}

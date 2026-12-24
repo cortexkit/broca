@@ -10,7 +10,8 @@ pub trait ModelCallReady: Send + Sync {
     async fn ready(&self) -> Result<(), ProviderError>;
 
     /// Asked at each step boundary that would start a new step, before anything of that step is
-    /// written. An error ends the run with it there: the step never starts, so the messages
+    /// written, and before a run paused for a sign-in takes the settings or the account of the new
+    /// one. An error ends the run with it there: the step never starts, so the messages
     /// waiting to join it aren't recorded as shown to the model, and a queued send stays queued.
     async fn may_start_step(&self) -> Result<(), ProviderError> {
         Ok(())
@@ -41,8 +42,8 @@ pub(super) async fn step_refused<W: Writer, P, T>(
     }
 }
 
-/// Ends a run paused for a sign-in that may not go on, before its resume writes the settings or
-/// the account of the new sign-in.
+/// Ends a run paused for a sign-in that may not go on, before its resume asks anything of the
+/// sign-in or writes anything.
 pub(super) async fn refused_sign_in_end<W: Writer, P, T>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,
@@ -51,12 +52,36 @@ pub(super) async fn refused_sign_in_end<W: Writer, P, T>(
     let Some(ready) = &seams.model_call_ready else {
         return Ok(None);
     };
+    end_if_refused(writer, seams, run_id, ready.may_resume_sign_in()).await
+}
+
+/// Ends a run whose sign-in is back but which may not start its next step, right before its
+/// resume writes the settings or the account of that sign-in. Looking for the sign-in can take
+/// seconds, so an answer from before that may be out of date.
+pub(super) async fn refused_refreeze_end<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    run_id: &str,
+) -> Result<Option<Finished>, LoopError> {
+    let Some(ready) = &seams.model_call_ready else {
+        return Ok(None);
+    };
+    end_if_refused(writer, seams, run_id, ready.may_start_step()).await
+}
+
+/// Ends the paused run with the error `answer` gives, or as cancelled when a cancel comes first.
+async fn end_if_refused<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    run_id: &str,
+    answer: impl std::future::Future<Output = Result<(), ProviderError>>,
+) -> Result<Option<Finished>, LoopError> {
     let answer = tokio::select! {
         biased;
         _ = seams.cancel.cancelled() => {
             return finish(writer, seams, run_id, RunFinishReason::Cancelled).await.map(Some);
         }
-        answer = ready.may_resume_sign_in() => answer,
+        answer = answer => answer,
     };
     let Err(error) = answer else {
         return Ok(None);

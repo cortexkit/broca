@@ -122,6 +122,13 @@ impl Request {
         self.open(sites::chat(delta, "tool_calls")).await
     }
 
+    /// Answers that the sign-in the request came with no longer works.
+    async fn refuse_the_sign_in(mut self) {
+        let answer = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        self.stream.write_all(answer.as_bytes()).await.unwrap();
+        self.stream.shutdown().await.unwrap();
+    }
+
     fn texts(&self) -> Vec<&str> {
         let messages = self.body["messages"].as_array().unwrap();
         messages

@@ -9,7 +9,7 @@ use broca_module::LineageKey;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-/// A session without a run, whose send may not use the model list.
+/// A session without a run, which holds the send `known`. No other send may use the model list.
 struct NoList;
 
 #[async_trait::async_trait]
@@ -23,7 +23,10 @@ impl ServeHandler for NoList {
         send_id: Option<&str>,
         _: Option<&BindPrincipal>,
         _: &SendScope,
-    ) -> Result<(), ServeError> {
+    ) -> Result<bool, ServeError> {
+        if send_id == Some("known") {
+            return Ok(true);
+        }
         assert_eq!(send_id, Some("first"));
         Err(ServeError::CatalogWithdrawn(CatalogWithdrawn {
             cause: None,
@@ -93,4 +96,18 @@ async fn a_first_sends_plan_waits_for_a_list_it_may_use() {
         selected(json!({"send_id": "first"})).await,
         Ok(Ok(None))
     ));
+}
+
+/// A send whose id the session already holds is compared with the earlier one, so its plan's model
+/// is taken as named, whether or not a list could be asked about it.
+#[tokio::test]
+async fn a_repeated_first_sends_plan_is_not_looked_up() {
+    let session = LineageKey::new("/project", "test", "session");
+    let named = json!({"provider": "p", "model": "m", "variant": "high", "service_tier": "fast"});
+    let params = json!({"send_id": "known", "plan": {"model": named}});
+    let scope = SendScope::Unstamped;
+    let selected = creating_plan_selection(&NoList, &session, &params, None, &scope).await;
+    let model = selected.unwrap().unwrap().unwrap();
+    assert_eq!((&*model.provider, &*model.model), ("p", "m"));
+    assert_eq!(model.variant.as_deref(), Some("high"));
 }

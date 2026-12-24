@@ -1944,15 +1944,17 @@ impl std::error::Error for ServeError {}
 #[async_trait]
 pub trait ServeHandler: Send + Sync {
     /// Whether a send to a session without a run may be admitted under the model list held now,
-    /// asked before [`Self::check_creating_plan_selection`] reads that list.
+    /// asked before [`Self::check_creating_plan_selection`] reads that list. `true` for a send
+    /// whose id the session already holds: it repeats an earlier send, so nothing about it may
+    /// be judged by the list.
     async fn check_creating_send_list(
         &self,
         _session: &LineageKey,
         _send_id: Option<&str>,
         _principal: Option<&broca_protocol::BindPrincipal>,
         _scope: &broca_protocol::SendScope,
-    ) -> Result<(), ServeError> {
-        Ok(())
+    ) -> Result<bool, ServeError> {
+        Ok(false)
     }
 
     async fn check_creating_plan_selection(
@@ -2907,7 +2909,7 @@ impl ServeHandler for crate::LineageRegistry {
         send_id: Option<&str>,
         principal: Option<&broca_protocol::BindPrincipal>,
         scope: &broca_protocol::SendScope,
-    ) -> Result<(), ServeError> {
+    ) -> Result<bool, ServeError> {
         crate::send_list::check_before_plan(self, session, send_id, principal, scope).await
     }
 
