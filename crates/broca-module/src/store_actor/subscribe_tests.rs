@@ -73,6 +73,21 @@ async fn quiet(deliveries: &mut mpsc::Receiver<Delivery>) -> Vec<Delivery> {
     out
 }
 
+/// The next `count` non-display deliveries, however long a loaded machine takes for them, and any
+/// that follow until the stream stays quiet.
+async fn at_least(count: usize, deliveries: &mut mpsc::Receiver<Delivery>) -> Vec<Delivery> {
+    let mut out = Vec::new();
+    while out.len() < count {
+        match tokio::time::timeout(Duration::from_secs(30), deliveries.recv()).await {
+            Ok(Some(Delivery::Display(_))) => {}
+            Ok(Some(delivery)) => out.push(delivery),
+            Ok(None) | Err(_) => return out,
+        }
+    }
+    out.extend(quiet(deliveries).await);
+    out
+}
+
 /// The control units of `deliveries`, refusing anything else.
 fn units(deliveries: Vec<Delivery>) -> Vec<Arc<ControlEvent>> {
     deliveries
@@ -129,7 +144,7 @@ async fn two_runs() -> (
     idle(&commands).await;
     send(&commands, "r2", "two").await;
     idle(&commands).await;
-    let live = units(quiet(&mut live).await);
+    let live = units(at_least(1, &mut live).await);
     assert_eq!(finished_runs(&live), 2, "{:#?}", wires(&live));
     (commands, served, backend, parts, live)
 }
@@ -138,9 +153,10 @@ async fn two_runs() -> (
 async fn resumes_at_every_unit(commands: &Sender, stream: &[Arc<ControlEvent>]) {
     for (at, event) in stream.iter().enumerate() {
         let mut resumed = subscribe(commands, resume(event.0), false).await;
+        let expected = &stream[at + 1..];
         assert_eq!(
-            wires(&units(quiet(&mut resumed).await)),
-            wires(&stream[at + 1..]),
+            wires(&units(at_least(expected.len(), &mut resumed).await)),
+            wires(expected),
             "resuming after unit {at}"
         );
     }
@@ -150,7 +166,7 @@ async fn resumes_at_every_unit(commands: &Sender, stream: &[Arc<ControlEvent>]) 
 /// it, for the other scenarios that drive a store actor.
 pub(super) async fn every_unit_resumes(commands: &Sender) {
     let mut from_start = subscribe(commands, FromCursor::Start, false).await;
-    let stream = units(quiet(&mut from_start).await);
+    let stream = units(at_least(1, &mut from_start).await);
     assert!(!stream.is_empty(), "the session's stream has units");
     resumes_at_every_unit(commands, &stream).await;
 }
@@ -162,7 +178,7 @@ async fn the_live_stream_is_the_caught_up_one_and_resumes_at_every_unit() {
     let (commands, _served, _backend, _parts, live) = two_runs().await;
     let mut from_start = subscribe(&commands, FromCursor::Start, false).await;
     assert_eq!(
-        wires(&units(quiet(&mut from_start).await)),
+        wires(&units(at_least(live.len(), &mut from_start).await)),
         wires(&live),
         "a catch-up from the start delivers the live stream"
     );
@@ -172,9 +188,10 @@ async fn the_live_stream_is_the_caught_up_one_and_resumes_at_every_unit() {
     let mut future = subscribe(&commands, FromCursor::Start, true).await;
     send(&commands, "r3", "three").await;
     idle(&commands).await;
-    let after = units(quiet(&mut after).await);
+    let after = units(at_least(1, &mut after).await);
     assert_eq!(finished_runs(&after), 1);
-    assert_eq!(wires(&units(quiet(&mut future).await)), wires(&after));
+    let future = at_least(after.len(), &mut future).await;
+    assert_eq!(wires(&units(future)), wires(&after));
     assert!(after[0].0 > live.last().unwrap().0);
 }
 
@@ -245,15 +262,16 @@ async fn a_position_only_cursor_resumes_after_its_position() {
     let at = live.len() / 2;
     let position = Cursor::new(live[at].0.wal_seq, live[at].0.sub_index);
     let mut resumed = subscribe(&commands, FromCursor::After(position), false).await;
+    let expected = &live[at + 1..];
     assert_eq!(
-        wires(&units(quiet(&mut resumed).await)),
-        wires(&live[at + 1..])
+        wires(&units(at_least(expected.len(), &mut resumed).await)),
+        wires(expected)
     );
 }
 
 async fn expired(commands: &Sender, from: FromCursor) -> Vec<Delivery> {
     let mut deliveries = subscribe(commands, from, false).await;
-    quiet(&mut deliveries).await
+    at_least(1, &mut deliveries).await
 }
 
 fn is_expired(deliveries: &[Delivery]) -> bool {
@@ -322,7 +340,8 @@ async fn cursors_resume_across_a_seal() {
     session.close().await.unwrap();
     let (commands, _served) = reopen(backend, Arc::new(executor(Vec::new(), None)), &parts).await;
     let mut from_start = subscribe(&commands, FromCursor::Start, false).await;
-    assert_eq!(wires(&units(quiet(&mut from_start).await)), wires(&live));
+    let from_start = at_least(live.len(), &mut from_start).await;
+    assert_eq!(wires(&units(from_start)), wires(&live));
     resumes_at_every_unit(&commands, &live).await;
 }
 
@@ -389,7 +408,7 @@ async fn cursors_resume_across_a_revert() {
     .await;
     idle(&commands).await;
     let mut from_start = subscribe(&commands, FromCursor::Start, false).await;
-    let now = units(quiet(&mut from_start).await);
+    let now = units(at_least(1, &mut from_start).await);
     // The first run's units are kept; resuming at each of them gives what the session holds.
     let kept = now
         .iter()
@@ -433,9 +452,9 @@ async fn a_subscribe_from_a_reads_head_misses_and_repeats_nothing() {
     send(&commands, "r3", "three").await;
     idle(&commands).await;
     let mut from_head = subscribe(&commands, resume(head), false).await;
-    let after = units(quiet(&mut from_head).await);
+    let after = units(at_least(1, &mut from_head).await);
     let mut from_start = subscribe(&commands, FromCursor::Start, false).await;
-    let all = units(quiet(&mut from_start).await);
+    let all = units(at_least(1, &mut from_start).await);
     assert_eq!(finished_runs(&after), 1);
     assert_eq!(wires(&after), wires(&all[live.len()..]));
 }
@@ -532,7 +551,7 @@ async fn a_ride_is_one_notice_and_text_without_an_envelope_is_none() {
     let _served = tokio::spawn(actor.serve(receiver));
 
     let mut from_start = subscribe(&commands, FromCursor::Start, false).await;
-    let stream = units(quiet(&mut from_start).await);
+    let stream = units(at_least(1, &mut from_start).await);
     let notices: Vec<(String, String, String, u64)> = stream
         .iter()
         .filter_map(|event| match &event.2 {
@@ -623,7 +642,7 @@ async fn an_actor_served_reads_head_is_the_head_a_fresh_view_computes() {
         .unwrap()
         .expect("the session's stream has units");
     let mut from_start = subscribe(&commands, FromCursor::Start, false).await;
-    let stream = units(quiet(&mut from_start).await);
+    let stream = units(at_least(1, &mut from_start).await);
     assert_eq!(wire(stream.last().unwrap())["cursor"], json_of(fresh));
 
     let page = || StoreReadRequest::Page(PageRequest::default());
