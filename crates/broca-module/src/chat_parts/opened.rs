@@ -227,6 +227,12 @@ impl Opened {
         locked(&self.0).opens
     }
 
+    /// Closes every part that no question holds.
+    #[cfg(all(test, feature = "test-clock"))]
+    pub(crate) fn forget(&self) {
+        locked(&self.0).kept.clear();
+    }
+
     #[cfg(all(test, feature = "test-clock"))]
     pub(crate) fn open_now(&self) -> Vec<EarlierPart> {
         let inner = locked(&self.0);

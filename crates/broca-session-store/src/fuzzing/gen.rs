@@ -1359,6 +1359,7 @@ mod records {
             media: gen(g),
             media_bytes: gen(g),
             created_at_ms: gen(g),
+            sealed: gen(g),
         }
     }
 

@@ -13,21 +13,48 @@ use broca_protocol::content::{ContentBlock, Message, Role};
 use broca_protocol::{BindPrincipal, Delivery, RunFinishReason, RunId, SubmissionRequest};
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::head::EarlierPart;
+use broca_session_store::idindex::IdKind;
 use broca_session_store::imported_display::joined_sends;
-use broca_session_store::record::EntryFacts;
-use broca_session_store::session::{SessionError, StoredEntry};
+use broca_session_store::record::{EntryFacts, Record};
+use broca_session_store::session::{PartError, SealedPart, SessionError, StoredEntry};
 use cortexkit_role_llm_runner::send::{delivered_as, Delivered};
 
 use super::{warn_refusal, StoreActor};
-use crate::actor::{SendKey, SendOutcome};
+use crate::actor::SendOutcome;
+use crate::chat_parts::opened::OpenPart;
 use crate::store_open::PART_STORE;
 
 /// The messages that came with the chat and have an app's id: for each id, their numbers here.
-/// Kept from the first send that needs them, for one history version: an undo takes messages away.
-#[derive(Debug, Clone)]
-pub(super) struct CameWithChat {
-    history_version: u64,
-    by_app_id: Arc<HashMap<String, Vec<u64>>>,
+/// Kept from the first send that needs them. They stay: an undo only goes back to a message that
+/// was sent to this session.
+pub(super) type CameWithChat = Arc<HashMap<String, Vec<u64>>>;
+
+/// How far from the import, on either side, a send and its message can lie. A message is only sent
+/// again from an app's list of unanswered sends, and after that long nobody waits for the answer.
+const REPEATED_WITHIN_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+
+/// How many messages of the earlier session are looked at, from its newest one back.
+const LOOKED_AT: u64 = 4_096;
+
+/// How many messages' facts are read at a time.
+const FACTS_READ: u64 = 256;
+
+/// The sends that reached the chat in its last earlier session here. Read by the first send that
+/// asks, and kept: a sealed part never changes.
+#[derive(Debug)]
+pub(super) struct SentToEarlier {
+    /// From then on no send is looked for any more.
+    until_ms: u64,
+    /// By the app's id, newest first.
+    pub(super) by_app_id: HashMap<String, Vec<EarlierSend>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct EarlierSend {
+    pub(super) ordinal: u64,
+    mid: String,
+    sender: String,
+    run_id: String,
 }
 
 /// A message found for a send.
@@ -46,7 +73,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         request: &SubmissionRequest,
         delivery: Delivery,
-        key: &SendKey,
     ) -> Option<SendOutcome> {
         let app_id = request.client_message_id.as_deref()?;
         self.session.session_start()?;
@@ -54,14 +80,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return None;
         };
         let found = match self.came_with_chat(app_id, sender, request).await {
-            Ok(None) => match key.send_id() {
-                Some(send_id) => {
-                    self.in_earlier_session(send_id, app_id, sender, request)
-                        .await
-                }
-                None => None,
-            },
-            Ok(found) => found,
+            Ok(None) => self.in_earlier_session(app_id, sender, request).await,
+            found => found,
+        };
+        let found = match found {
+            Ok(found) => found?,
             Err(error) => {
                 warn_refusal(
                     &self.key,
@@ -73,7 +96,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     "broca could not read the messages that came with this chat. Try again.".into(),
                 ));
             }
-        }?;
+        };
         let run_id = RunId(found.run_id);
         // Only somebody who may send to the session learns what is in it.
         if let Err(refused) = self
@@ -100,18 +123,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         sender: &str,
         request: &SubmissionRequest,
     ) -> Result<Option<Found>, SessionError> {
-        let history_version = self.session.operations.history_version;
-        let kept = self.came_with_chat.as_ref();
-        let kept = kept.filter(|kept| kept.history_version == history_version);
-        let by_app_id = match kept {
-            Some(kept) => Arc::clone(&kept.by_app_id),
+        let by_app_id = match &self.came_with_chat {
+            Some(kept) => Arc::clone(kept),
             None => {
                 let by_app_id = Arc::new(self.messages_that_came().await?);
-                self.came_with_chat = Some(CameWithChat {
-                    history_version,
-                    by_app_id: Arc::clone(&by_app_id),
-                });
-                by_app_id
+                self.came_with_chat.insert(by_app_id).clone()
             }
         };
         let ordinals = by_app_id.get(app_id).cloned().unwrap_or_default();
@@ -149,9 +165,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         let first = self.session.first_ordinal();
         for entry in self.session.entries(first, count).await? {
-            // After an undo a run's own messages can have these numbers.
             let facts = entry.state.facts.as_ref();
-            let facts = facts.filter(|facts| facts.run_id.is_none() && !facts.native);
             let Some(facts) = facts else {
                 continue;
             };
@@ -167,57 +181,149 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Ok(by_app_id)
     }
 
-    /// Looks the send up in the sessions of this module that the chat ran in before, by their
-    /// index of send ids. A part of another module has none, and nobody reads it through for this.
+    /// Looks for the message in the last session of this module that the chat ran in before. Its
+    /// app sends it again under another send id, so only the id that the app gave the message finds
+    /// it, and no index has that one.
     async fn in_earlier_session(
-        &self,
-        send_id: &str,
+        &mut self,
         app_id: &str,
         sender: &str,
         request: &SubmissionRequest,
-    ) -> Option<Found> {
-        let own: Vec<EarlierPart> = self
-            .session
-            .head()
-            .earlier()
-            .iter()
-            .rev()
-            .filter(|part| part.store == PART_STORE)
-            .cloned()
-            .collect();
-        if own.is_empty() {
-            return None;
+    ) -> Result<Option<Found>, SessionError> {
+        let Some(part) = last_own(self.session.head().earlier()).cloned() else {
+            return Ok(None);
+        };
+        let Some(sent) = self.sent_to_earlier(&part).await? else {
+            return Ok(None);
+        };
+        if (self.now_ms)() >= sent.until_ms {
+            return Ok(None);
         }
-        let stores = self.registry.as_ref()?.store_runtime()?;
-        for part in own {
-            let sent = match crate::chat_parts::opened(&stores, &part).await {
-                Ok(open) => open.part.sent_message(send_id, app_id).await,
-                Err(error) => Err(error),
-            };
-            let sent = match sent {
-                Ok(sent) => sent,
-                Err(error) => {
-                    // A chat goes on whether or not its sealed messages can be read.
-                    tracing::warn!(session = ?self.key, reason = error.reason(),
-                        "an earlier part of the chat can't be asked for a repeated send");
-                    continue;
-                }
-            };
-            let Some(sent) = sent else {
-                continue;
-            };
-            let Some((facts, said)) = sent_in(&sent.entry, app_id, sender) else {
-                continue;
-            };
-            return Some(Found {
-                mid: facts.mid.clone(),
-                run_id: facts.run_id.as_deref().unwrap_or_default().to_owned(),
-                ended: sent.ended.unwrap_or(RunFinishReason::Completed),
-                same_text: said.by(request),
-            });
+        let mut sends = sent.by_app_id.get(app_id).into_iter().flatten();
+        let Some(send) = sends.find(|send| send.sender == sender) else {
+            return Ok(None);
+        };
+        let found = self.message_of(&part, send, request).await;
+        Ok(found.unwrap_or_else(|error| self.passed_over(&error)))
+    }
+
+    /// The sends in the sealed messages `part`. `None` when they can't be read now.
+    async fn sent_to_earlier(
+        &mut self,
+        part: &EarlierPart,
+    ) -> Result<Option<Arc<SentToEarlier>>, SessionError> {
+        if let Some(kept) = &self.sent_to_earlier {
+            return Ok(Some(Arc::clone(kept)));
         }
+        let Some(receipt) = self.session.import_receipt().await? else {
+            return Ok(None);
+        };
+        let run_id = crate::store_import::seed_run_id(&receipt.import_id);
+        let start = self.session.find_run_start(&run_id).await?;
+        let Some(imported_at) = start.and_then(|start| start.ts_ms) else {
+            return Ok(None);
+        };
+        let until_ms = imported_at.saturating_add(REPEATED_WITHIN_MS);
+        let by_app_id = if (self.now_ms)() >= until_ms {
+            HashMap::new()
+        } else {
+            let since_ms = imported_at.saturating_sub(REPEATED_WITHIN_MS);
+            let sends = async { sends_in(&self.open_part(part).await?.part, since_ms).await };
+            match sends.await {
+                Ok(sends) => sends,
+                Err(error) => return Ok(self.passed_over(&error)),
+            }
+        };
+        let sent = Arc::new(SentToEarlier {
+            until_ms,
+            by_app_id,
+        });
+        self.sent_to_earlier = Some(Arc::clone(&sent));
+        Ok(Some(sent))
+    }
+
+    async fn message_of(
+        &self,
+        part: &EarlierPart,
+        send: &EarlierSend,
+        request: &SubmissionRequest,
+    ) -> Result<Option<Found>, PartError> {
+        let open = self.open_part(part).await?;
+        let Some(entry) = open.part.entry(send.ordinal).await? else {
+            return Ok(None);
+        };
+        let of_run = open.part.records_by_id(IdKind::RunId, &send.run_id).await?;
+        let ended = of_run.into_iter().find_map(|(_, record)| match record {
+            Record::RunEnd(end) => Some(end.reason),
+            _ => None,
+        });
+        Ok(Some(Found {
+            mid: send.mid.clone(),
+            run_id: send.run_id.clone(),
+            ended: ended.unwrap_or(RunFinishReason::Completed),
+            same_text: Said::Message(&entry.message).by(request),
+        }))
+    }
+
+    async fn open_part(&self, part: &EarlierPart) -> Result<Arc<OpenPart>, PartError> {
+        let registry = self.registry.as_ref();
+        let stores = registry.and_then(|registry| registry.store_runtime());
+        let stores = stores.ok_or(PartError::Io)?;
+        crate::chat_parts::opened(&stores, part).await
+    }
+
+    /// A chat goes on whether or not its sealed messages can be read, so the send counts as new.
+    fn passed_over<T>(&self, error: &PartError) -> Option<T> {
+        tracing::warn!(session = ?self.key, reason = error.reason(),
+            "an earlier part of the chat can't be asked for a repeated send");
         None
     }
+}
+
+/// The part that the last session of this module left, if the chat ran here before. What another
+/// module wrote, this one didn't record, and nobody reads it through for a send.
+fn last_own(earlier: &[EarlierPart]) -> Option<&EarlierPart> {
+    earlier.iter().rev().find(|part| part.store == PART_STORE)
+}
+
+/// The sends whose messages `part` holds, by the app's id, newest first: of its newest
+/// [`LOOKED_AT`] messages those that weren't written before `since_ms`. A message that came into
+/// that session with an import was sent to another one, and none of its runs has it.
+///
+/// So each message here is one send, whose words are all its texts. Only an import writes a message
+/// that lists several, and the store refuses such a list on a message of a run.
+pub(super) async fn sends_in<B: SessionBackend>(
+    part: &SealedPart<B>,
+    since_ms: u64,
+) -> Result<HashMap<String, Vec<EarlierSend>>, PartError> {
+    let reference = part.reference();
+    let mut last = reference.through.ordinal;
+    let oldest = reference.first.max((last + 1).saturating_sub(LOOKED_AT));
+    let recent = |facts: &&Arc<EntryFacts>| facts.written_at_ms.is_none_or(|at| at >= since_ms);
+    let mut sends = HashMap::<String, Vec<EarlierSend>>::new();
+    while last >= oldest {
+        let count = (last + 1 - oldest).min(FACTS_READ);
+        let read = part.facts_back(last, count as usize).await?;
+        for facts in read.iter().rev().filter(recent) {
+            let ids = (&facts.client_message_id, &facts.sender, &facts.run_id);
+            if let (Some(app_id), Some(sender), Some(run_id)) = ids {
+                sends.entry(app_id.clone()).or_default().push(EarlierSend {
+                    ordinal: facts.ordinal,
+                    mid: facts.mid.clone(),
+                    sender: sender.to_string(),
+                    run_id: run_id.to_string(),
+                });
+            }
+        }
+        // Messages are written in order, so those before a page of old ones are old too.
+        if !read.iter().any(|facts| recent(&facts)) {
+            break;
+        }
+        last -= count;
+        // Files are read without ever waiting, and other tasks share this thread.
+        tokio::task::yield_now().await;
+    }
+    Ok(sends)
 }
 
 /// The message and the one after it.
@@ -300,4 +406,40 @@ fn holds_only<'a>(words: &str, texts: impl Iterator<Item = &'a str>) -> bool {
         });
     }
     rest == Some("")
+}
+
+#[cfg(test)]
+mod tests {
+    use broca_session_store::session::{PartRef, PartThrough};
+
+    use super::*;
+
+    #[test]
+    fn only_the_last_part_of_this_module_is_asked() {
+        let part = |store: &str, first: u64| EarlierPart {
+            store: store.into(),
+            part: PartRef {
+                locator: "l".into(),
+                incarnation: "i".into(),
+                position: "p".into(),
+                first,
+                tag_before: 0,
+                through: PartThrough {
+                    ordinal: first,
+                    mid: "m".into(),
+                    tag_checkpoint: 0,
+                },
+            },
+        };
+        let other = "another-store";
+        let mixed = [
+            part(PART_STORE, 1),
+            part(other, 2),
+            part(PART_STORE, 3),
+            part(other, 4),
+        ];
+        assert_eq!(last_own(&mixed), Some(&mixed[2]));
+        assert_eq!(last_own(&mixed[1..2]), None);
+        assert_eq!(last_own(&[]), None);
+    }
 }

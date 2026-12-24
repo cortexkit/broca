@@ -36,6 +36,7 @@ use cortexkit_role_llm_runner::usage::SessionUsage;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
+mod cut_in_part;
 mod fallback;
 
 /// Where a head's `input` comes from. Only the serving module can quote the catalog, so the
@@ -108,9 +109,9 @@ pub struct StoreHead {
     senders: Vec<PlanSender>,
     clock: crate::store_awaits::HeadClock,
     round: Option<Arc<fallback::Round>>,
-    /// The model's cut goes through a message in an earlier part of the chat that couldn't be read,
-    /// so the reply leaves it out. The next head has to try again.
-    cut_unread: bool,
+    /// Set while the reply leaves out the model's cut, because it goes through a message in an
+    /// earlier part of the chat that wasn't read yet.
+    cut_in_part: Option<cut_in_part::CutInPart>,
 }
 
 /// The delivery modes a head's sender grants are drawn from: every mode the serve layer offers.
@@ -293,8 +294,6 @@ pub async fn build<B: SessionBackend>(
 pub(crate) struct Kept<'a> {
     pub heads: Option<&'a KeptHeads>,
     pub walks: Option<(&'a crate::store_status::KeptWalks, &'a str)>,
-    /// What finds the chat's earlier parts.
-    pub store: Option<&'a crate::store_open::StoreRuntime>,
 }
 
 pub(crate) async fn build_with_retry<B: SessionBackend>(
@@ -414,12 +413,16 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         }
     }
     let served = crate::chat_border::Served::of(session);
-    let cut = Box::pin(model_cut(session, served, &kept)).await?;
-    let cut_unread = matches!(cut, Some((_, None)));
+    let cut = Box::pin(model_cut(session, served, kept.heads)).await?;
+    let (model_cut, cut_in_part) = match cut {
+        Some(ModelCut::Own(first, cut)) => (Some((first, cut)), None),
+        Some(ModelCut::InPart(at)) => (None, Some(at)),
+        None => (None, None),
+    };
     let mut reply = head_reply(HeadFacts {
         lineage_state: state,
         served,
-        model_cut: cut.and_then(|(first, entry)| Some((first, entry?))),
+        model_cut,
         interrupt_reason,
         selection,
         run_model: latest_model,
@@ -519,7 +522,7 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         senders,
         clock,
         round,
-        cut_unread,
+        cut_in_part,
     })
 }
 
@@ -541,14 +544,21 @@ fn last_run_reply_method(
         .and_then(|plan| plan.reply_method())
 }
 
-/// The first number kept for the model and the entry before it, when the applied view cuts the
-/// chat. A cut right before the session's first message goes through one that an earlier part of
-/// the chat holds; it is `None` while that part can't be read.
+/// The model's cut.
+enum ModelCut {
+    /// The first number kept for the model and the session's own message before it.
+    Own(u64, HeadCut),
+    /// The model keeps every message of the session, so the cut goes through the last message of
+    /// the chat's earlier parts.
+    InPart(cut_in_part::CutInPart),
+}
+
+/// Where the applied view cuts the chat, or `None` when it doesn't.
 async fn model_cut<B: SessionBackend>(
     session: &Session<B>,
     served: crate::chat_border::Served,
-    kept: &Kept<'_>,
-) -> Result<Option<(u64, Option<HeadCut>)>, StoreHeadError> {
+    heads: Option<&KeptHeads>,
+) -> Result<Option<ModelCut>, StoreHeadError> {
     let Some((marker, applied)) = session
         .conversation
         .marker
@@ -570,58 +580,33 @@ async fn model_cut<B: SessionBackend>(
         view_version: marker.view_version,
         first,
     };
-    // `Err(None)` is a part that can't be read.
+    if first == served.first {
+        let part = session.earlier().last().cloned().map(Box::new);
+        return Ok(part.map(|part| ModelCut::InPart(cut_in_part::CutInPart { key, part })));
+    }
     let read = || async {
         let ordinal = first - 1;
-        if ordinal < served.first {
-            let read = cut_in_earlier_part(session, ordinal, kept.store).await;
-            return read.map_err(Some)?.ok_or(None);
-        }
         let damaged = |reason: String| {
             StoreHeadError::Session(SessionError::Fold(format!("model cut: {reason}")))
         };
         let entry = crate::store_read::served_compaction_entries(session, ordinal, 1)
             .await
-            .map_err(|error| Some(StoreHeadError::Session(error)))?
+            .map_err(StoreHeadError::Session)?
             .pop()
             .filter(|entry| entry.ordinal == ordinal)
             .ok_or_else(|| damaged(format!("no entry at ordinal {ordinal}")))?;
         let entry = broca_session_loop::entries::project(&entry).map_err(damaged)?;
         Ok(HeadCut::new(entry.mid, entry.digest, entry.written_at))
     };
-    let cut = match kept.heads {
-        Some(heads) => {
-            let cell = heads.cut_cell(&session.address().0, key);
-            cell.get_or_try_init(read).await.cloned()
-        }
-        None => read().await,
+    let cut = match heads {
+        Some(heads) => heads
+            .cut_cell(&session.address().0, key)
+            .get_or_try_init(read)
+            .await?
+            .clone(),
+        None => read().await?,
     };
-    match cut {
-        Ok(cut) => Ok(Some((first, Some(cut)))),
-        Err(None) => Ok(Some((first, None))),
-        Err(Some(error)) => Err(error),
-    }
-}
-
-/// Message `ordinal`, which an earlier part of the chat holds, as a cut through it names it.
-/// `None` while the part can't be read.
-async fn cut_in_earlier_part<B: SessionBackend>(
-    session: &Session<B>,
-    ordinal: u64,
-    store: Option<&crate::store_open::StoreRuntime>,
-) -> Result<Option<HeadCut>, StoreHeadError> {
-    let earlier =
-        crate::chat_parts::Earlier::of(session, store).map_err(StoreHeadError::Session)?;
-    let Some((earlier, named)) = earlier.and_then(|e| Some((e, e.holding(ordinal)?))) else {
-        return Ok(None);
-    };
-    // The refusal is in the log already.
-    let Ok(rows) = earlier.open(named).await else {
-        return Ok(None);
-    };
-    let entries = crate::store_entries::entries_of(&rows, ordinal, 1).await;
-    let entry = entries.ok().and_then(|mut entries| entries.pop());
-    Ok(entry.map(|entry| HeadCut::new(entry.mid, entry.digest, entry.written_at)))
+    Ok(Some(ModelCut::Own(first, cut)))
 }
 
 /// Serves `session.head` for the session `key`, kept in the session store: the head built from a
@@ -680,18 +665,22 @@ pub(crate) async fn serve_head(
             built
         }
     };
+    let mut built = built;
+    built.read_cut(store, &broca_core::session_addr(key)).await;
     Ok(finish_head(registry, store, key, built, principal, scope).await)
 }
 
-/// Adds the same caller and runtime fields to an ordinary head or a release refusal's head.
+/// Adds the same caller and runtime fields to an ordinary head or a release refusal's head. An
+/// actor calls it too, so nothing here reads another session's files.
 pub(crate) async fn finish_head(
     registry: &crate::registry::LineageRegistry,
     store: &crate::store_open::StoreRuntime,
     key: &BindIdentity,
-    built: StoreHead,
+    mut built: StoreHead,
     principal: Option<&BindPrincipal>,
     scope: &SendScope,
 ) -> broca_wire::HeadResponse {
+    built.known_cut(store.heads(), &broca_core::session_addr(key));
     let sender = built.sender(principal, scope);
     let fallback = built.round.as_ref().and_then(|round| {
         let now_ms = registry
@@ -865,10 +854,6 @@ impl KeptHeads {
             self.count_not_kept("wait_too_large");
             return;
         }
-        if head.cut_unread {
-            self.count_not_kept("earlier_part_unread");
-            return;
-        }
         let mut head = head.clone();
         if let Some(awaits) = head
             .reply
@@ -901,6 +886,9 @@ impl KeptHeads {
             if let Some((_, head)) = &entry.closed {
                 add("head", std::mem::size_of_val(head.as_ref()));
                 add("reply", serde_heap_bytes(&head.reply));
+                if let Some(at) = &head.cut_in_part {
+                    add("cut", at.part.heap_bytes());
+                }
                 add("ownership", serde_heap_bytes(&head.ownership));
                 add("senders", serde_heap_bytes(&head.senders));
                 add("wait_clock", head.clock.heap_bytes());

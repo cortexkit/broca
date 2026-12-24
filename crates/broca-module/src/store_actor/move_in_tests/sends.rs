@@ -1,7 +1,7 @@
 //! Sends that name a message which came with the chat.
 
 use super::*;
-use crate::actor::{SendKey, SendOutcome};
+use crate::actor::SendOutcome;
 
 fn message(number: u64, mid: &str, text: &str, facts: Value) -> Entry {
     let part = json!([{"kind": "text", "id": "p", "text": text}]);
@@ -50,8 +50,7 @@ async fn a_message_that_was_split_is_known_by_its_ids_alone() {
         });
         // From broca itself, so that no owner is asked for.
         request.scope = broca_protocol::SendScope::Internal;
-        let key = SendKey::SendId("send".into());
-        let answer = actor.sent_before(&request, broca_protocol::Delivery::Queue, &key);
+        let answer = actor.sent_before(&request, broca_protocol::Delivery::Queue);
         answer.await
     };
     let mid = |answer: Option<SendOutcome>| match answer {
@@ -79,8 +78,7 @@ async fn a_message_that_was_split_is_known_by_its_ids_alone() {
         module_id: "another-app".into(),
     });
     request.scope = broca_protocol::SendScope::Internal;
-    let key = SendKey::SendId("send".into());
-    let answer = actor.sent_before(&request, broca_protocol::Delivery::Queue, &key);
+    let answer = actor.sent_before(&request, broca_protocol::Delivery::Queue);
     assert_eq!(answer.await, None);
 }
 
@@ -123,8 +121,7 @@ async fn each_send_in_a_joined_message_is_known() {
         });
         // From broca itself, so that no owner is asked for.
         request.scope = broca_protocol::SendScope::Internal;
-        let key = SendKey::SendId("send".into());
-        let answer = actor.sent_before(&request, broca_protocol::Delivery::Queue, &key);
+        let answer = actor.sent_before(&request, broca_protocol::Delivery::Queue);
         answer.await
     };
     for (sender, app_id, words) in [
@@ -189,9 +186,8 @@ async fn a_chat_that_never_moved_reads_nothing_for_it() {
     let mut request = said("hello");
     request.client_message_id = Some("app-1".into());
     request.principal = Some(super::super::import_tests::core());
-    let key = SendKey::SendId("send".into());
-    let answer = actor.sent_before(&request, broca_protocol::Delivery::Queue, &key);
+    let answer = actor.sent_before(&request, broca_protocol::Delivery::Queue);
     assert_eq!(answer.await, None);
-    assert!(actor.came_with_chat.is_none());
+    assert!(actor.came_with_chat.is_none() && actor.sent_to_earlier.is_none());
     assert_eq!((backend.object_reads(), backend.log_reads()), before);
 }

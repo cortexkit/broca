@@ -1066,6 +1066,31 @@ async fn warm_reaches_the_store_through_serve() {
     );
 }
 
+/// A cache refresh is a paid request on the session's account, so only the session's owner may ask
+/// for one. Another module and a plain local program are refused before the warm rules answer.
+#[tokio::test]
+async fn only_the_owner_may_warm_a_session() {
+    let mut rig = Rig::start("warm-owner", vec![text_step("a1", "hello")]).await;
+    let mut first = request("hi");
+    first.principal = Some(broca_protocol::BindPrincipal::Reserved {
+        module_id: "prefrontal-core".into(),
+    });
+    rig.send_request("r1", first, SendKey::Minted, None).await;
+    for (channel, caller) in [(1, provider()), (2, Principal::Direct)] {
+        rig.bind_session(channel, caller).await;
+        assert_eq!(
+            rig.refused(channel, "session.warm", json!({})).await,
+            "scope_owner_mismatch",
+            "channel {channel}"
+        );
+    }
+    rig.bind_session(3, core()).await;
+    assert_eq!(
+        rig.refused(3, "session.warm", json!({})).await,
+        "warm_unsupported"
+    );
+}
+
 /// Writes `body` as `name` into the folder `TAG_MAP_SAMPLES_DIR` names, when it names one: the
 /// bytes the serve path sent, kept as samples of the operation's wire form.
 fn tag_map_sample(name: &str, body: &[u8]) {

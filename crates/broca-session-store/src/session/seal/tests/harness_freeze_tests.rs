@@ -418,6 +418,7 @@ fn exported(package_id: &str, request_key: &str) -> Record {
             media: 0,
             media_bytes: 0,
             created_at_ms: 5,
+            sealed: None,
         }),
     })
 }

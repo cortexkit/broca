@@ -119,7 +119,8 @@ first freeze on, and that is how broca knows, with the setting off, that a move 
 A frozen session whose messages were exported for another runner takes `record-fields/v18`: the
 ledger record `HarnessExported` (kind 114), and the receipts a checkpoint carries with the freeze
 (`HarnessFreeze.exports`, the newest 32). A record with a receipt says what an export answered: its
-request key, its reader, the messages it covers, and the package's length, digest, totals and time.
+request key, its reader, whether sealed messages stay behind, the messages it covers, and the
+package's length, digest, totals and time.
 A record without one says that the package was released. A thaw drops all of them. The package's
 bytes are never stored: each page is cut from a package made again from the frozen session and
 compared with the receipt's digest. The store raises the name in the state root and the session

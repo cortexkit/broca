@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use broca_session_store::backend::SessionBackend;
 use broca_session_store::record::HarnessPackage;
-use broca_session_store::session::Position;
+use broca_session_store::session::{Position, Session};
 use tokio::time::Instant;
 
 use super::{Package, MAX_BYTES};
@@ -15,12 +16,31 @@ use crate::memory_relief::note_large_free;
 /// once, so one that didn't come by then is done or gone, and the package can be made again.
 const IDLE: Duration = Duration::from_secs(5 * 60);
 
+/// What a package is made from and a freeze can still change: where the messages in use begin, and
+/// the view that applies to them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MadeFrom {
+    in_use_from: u64,
+    view: Option<String>,
+}
+
+impl MadeFrom {
+    pub fn of<B: SessionBackend>(session: &Session<B>) -> Self {
+        let applied = session.operations.view_applied.as_ref();
+        Self {
+            in_use_from: session.conversation.window_start(),
+            view: applied.map(|applied| applied.view.checksum.clone()),
+        }
+    }
+}
+
 /// A package and what it was made for.
 #[derive(Clone)]
 pub(crate) struct Held {
     pub package_id: String,
     pub receipt: HarnessPackage,
     pub package: Arc<Package>,
+    pub made_from: MadeFrom,
     /// Where the session stood when it last said that the package is still there. While it stands
     /// there, nothing about the package can have changed.
     pub seen_at: Option<Position>,

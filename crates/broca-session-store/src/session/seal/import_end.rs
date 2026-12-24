@@ -60,11 +60,7 @@ impl<B: SessionBackend> Session<B> {
             }
             self.check_views_carried(&Carry::default())?;
             let run_id = self.check_import_end_state()?;
-            let open = if self.head.takes_imported_displays() {
-                self.read_imported_log().await?
-            } else {
-                self.read_open_log().await?
-            };
+            let open = self.read_open_log().await?;
             let (records, _, checkpoint) = &open;
             let placed = checkpoint.conversation.placed;
             let closed = if self.head.start.is_some() {

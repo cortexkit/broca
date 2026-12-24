@@ -17,8 +17,7 @@ use crate::move_in::package::{self, Package};
 use crate::move_in::parts::Earlier;
 use crate::move_in::seed::{self, Importer, Records};
 use crate::move_in::{
-    check_request, invalid_package, numbering_differs, request_digest, MoveInCommand, MoveInError,
-    RECEIPT_SHAPE,
+    check_request, numbering_differs, request_digest, MoveInCommand, MoveInError, RECEIPT_SHAPE,
 };
 use crate::registry::leaving::may_move_in;
 use crate::store_import::{ImportRefusal, MoveSetup, StoreOutcome};
@@ -33,7 +32,8 @@ pub(super) struct Prepared {
     earlier: Earlier,
     pub(super) converted: broca_neutral::Converted,
     records: Records,
-    setup: Option<MoveSetup>,
+    /// For a chat with a compaction provider, what its list is made with beside the messages.
+    listing: Option<MoveSetup>,
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
@@ -135,7 +135,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let sealed = package.header.sealed.as_ref();
         let parts = sealed.map_or(&[][..], |sealed| &sealed.parts);
         let earlier = Earlier::open(command.parts.as_ref(), parts).await?;
-        let setup = match &package.header.compaction {
+        let listing = match &package.header.compaction {
             Some(compaction) => {
                 let list = SealMoveList {
                     reader: compaction.provider.clone(),
@@ -180,7 +180,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             earlier,
             converted,
             records,
-            setup,
+            listing,
         })
     }
 
@@ -201,7 +201,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             earlier,
             converted,
             records,
-            setup,
+            listing,
         } = prepared;
         let backend = staging
             .begin(attempt)
@@ -238,13 +238,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         let joined = broca_session_loop::entries::join_split_turns(&staged, entries).await;
         let entries = joined.map_err(stored)?;
-        let sealed = match (&package.header.compaction, setup) {
+        let sealed = match (&package.header.compaction, listing) {
             (Some(compaction), Some(setup)) => {
                 let newest = earlier.newest().await.map_err(stays)?;
-                // The contract's decoder lets no chat without sealed messages name a provider.
-                let border = earlier.border().zip(newest);
-                let border =
-                    border.ok_or_else(|| stays(invalid_package("invalid_compaction").into()))?;
                 let context = list::Context {
                     destination: &self.key,
                     project: command.project.as_ref(),
@@ -252,7 +248,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     package: &package,
                     compaction,
                     setup,
-                    border,
+                    border: earlier.border().zip(newest),
                     now_ms: command.now_ms,
                 };
                 let sealed = list::seal(context, &converted, &entries);
@@ -279,7 +275,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         drop(staged);
         let published = self.publish_staged(staging, attempt).await;
         published.map_err(|(refusal, retire)| {
-            // The same request finds out which of the two sessions is there.
+            // The publication may have happened although it failed here. The same request asked
+            // again finds the chat taken in, or this session still empty, and goes on from there.
             (MoveInError::Transient(refusal.message), retire)
         })?;
         Ok(receipt)

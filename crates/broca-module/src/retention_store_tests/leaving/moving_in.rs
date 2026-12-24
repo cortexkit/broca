@@ -75,7 +75,8 @@ async fn packed(
     let header = json!({
         "tag_floor": 9,
         "sealed": {"parts": [reference(part)]},
-        "source": {"runner_module": "broca", "harness": "broca", "session_ref": "first",
+        "source": {"runner_module": "broca", "harness": "broca", "session": "first",
+            "session_ref": "first",
             "model": {"provider": "provider", "model": "model"}},
     });
     let packed = Arc::new(Packed::of(&entries, &Default::default(), header));
@@ -94,7 +95,7 @@ struct Move {
     request: ImportRequest,
 }
 
-async fn take(
+pub(super) async fn take(
     rig: &Rig,
     into: &BindIdentity,
     request: &ImportRequest,
@@ -261,6 +262,53 @@ async fn a_chat_that_stays_here_is_read_from_its_own_package() {
     assert!(view.open_log_medium(&picture).unwrap().stored());
 }
 
+/// A file of the chat's own package that can't be read now may be readable again, so the same
+/// import can be asked again.
+#[tokio::test]
+async fn a_file_that_cant_be_read_now_refuses_for_now() {
+    let rig = Rig::new("move-in-file", Duration::from_secs(600)).await;
+    let (first, second) = (rig.key("first"), rig.key("second"));
+    let part = exporting::seed(&rig, &first).await;
+    let mut export = ExportRequest::new(MOVE.into(), "m4".into(), "broca".into(), "export".into());
+    export.sealed = true;
+    let scope = SendScope::Internal;
+    let exported = rig
+        .registry
+        .export_session(&first, Some(&owner()), &scope, &export)
+        .await
+        .unwrap();
+    let package = ImportPackage::new(
+        "broca".into(),
+        exported.package_id,
+        exported.bytes,
+        exported.sha256,
+    );
+    let mut request = ImportRequest::new(
+        package,
+        MOVE.into(),
+        "broca".into(),
+        Model::new("provider".into(), "model".into()),
+        "import".into(),
+    );
+    request.session_name = Some(second.session.clone());
+    let sealed = json!({"parts": [reference(&part)]});
+    request.sealed = Some(serde_json::from_value(sealed).unwrap());
+
+    // The picture is by far the largest thing that the session stored.
+    let objects = CLASS.store_root(&rig.root).join("objects");
+    let objects = objects.join(&addr(&first).0);
+    let size = |path: &PathBuf| std::fs::metadata(objects.join(path)).unwrap().len();
+    let stored = files_below(&objects).into_keys();
+    let picture = objects.join(stored.max_by_key(size).unwrap());
+    assert!(std::fs::metadata(&picture).unwrap().len() > 20_000);
+    let away = rig.root.join("away");
+    std::fs::rename(&picture, &away).unwrap();
+    let refused = take(&rig, &second, &request).await.unwrap_err();
+    assert_eq!(refused.code(), "harness_move_source_unavailable");
+    std::fs::rename(&away, &picture).unwrap();
+    take(&rig, &second, &request).await.unwrap();
+}
+
 /// Only the owner of the scope that the route has brings a session into being.
 #[tokio::test]
 async fn nobody_takes_a_chat_in_for_somebody_else() {
@@ -361,6 +409,10 @@ async fn an_import_stopped_at_any_write_is_made_once() {
             Ok(())
         });
         let answer = chat.ask(&chat.rig, &chat.request).await;
+        // Neither a published try nor a failed one leaves its private copy behind.
+        let staging = chat.rig.root.join("session-store-imports/staging");
+        let left = std::fs::read_dir(staging).map_or(0, |tries| tries.count());
+        assert_eq!(left, 0, "stopped at {stop}");
         // Its end writes nothing either.
         chat.rig.registry.stop_and_seal().await;
         drop(trace);
@@ -498,8 +550,11 @@ fn damage(folder: &Path) {
     }
 }
 
-/// The chat of [`seed_chat`], where a module sent the first message and the last one.
-async fn seed_sent(rig: &Rig, key: &BindIdentity) -> PartRef {
+const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// The chat of [`seed_chat`], where a module sent each message: the first one eight days before
+/// `now`, the others then. The fourth isn't sealed.
+async fn seed_sent(rig: &Rig, key: &BindIdentity, now: u64) -> PartRef {
     let mut session = empty(rig, key).await;
     let mut records = vec![started("r1", None)];
     for ordinal in 1..=4 {
@@ -507,11 +562,10 @@ async fn seed_sent(rig: &Rig, key: &BindIdentity) -> PartRef {
         if let Record::EntryFacts(facts) = &mut message[1] {
             let facts = Arc::make_mut(facts);
             facts.run_id = Some("r1".into());
-            if [1, 4].contains(&ordinal) {
-                facts.client_message_id = Some(format!("app-{ordinal}"));
-                facts.sender = Some("coordinator".into());
-                facts.send_id = Some(format!("send-{ordinal}"));
-            }
+            facts.written_at_ms = Some(if ordinal == 1 { now - 8 * DAY_MS } else { now });
+            facts.client_message_id = Some(format!("app-{ordinal}"));
+            facts.sender = Some("coordinator".into());
+            facts.send_id = Some(format!("send-{ordinal}"));
         }
         records.extend(message);
     }
@@ -525,80 +579,186 @@ async fn seed_sent(rig: &Rig, key: &BindIdentity) -> PartRef {
     part
 }
 
+/// A chat of [`seed_sent`] that goes on in a second session, which `rig`'s module took in now.
+struct Sent {
+    rig: Rig,
+    second: BindIdentity,
+}
+
+impl Sent {
+    async fn new(rig: Rig, now: u64) -> Self {
+        let (first, second) = (rig.key("first"), rig.key("second"));
+        let part = seed_sent(&rig, &first, now).await;
+        let (packed, request) = packed(&rig, &first, &part, &second).await;
+        rig.registry
+            .read_own_packages_from(packed as Arc<dyn PackageSource>);
+        take(&rig, &second, &request).await.unwrap();
+        Self { rig, second }
+    }
+
+    /// The answer to a send: the id of the message that it repeats, `other` with the id that was
+    /// used again for something else, or `new`.
+    async fn send(
+        &self,
+        send_id: &str,
+        app_id: Option<&str>,
+        text: &str,
+        delivery: broca_protocol::Delivery,
+        from: BindPrincipal,
+    ) -> String {
+        // Another module comes from broca itself, so that no owner is asked for and only the
+        // message's sender tells the two apart.
+        let scope = if from == owner() {
+            scope()
+        } else {
+            SendScope::Internal
+        };
+        self.send_in(scope, send_id, app_id, text, delivery, from)
+            .await
+    }
+
+    /// [`Self::send`] on a route with `scope`. `refused` when nobody may send there.
+    async fn send_in(
+        &self,
+        scope: SendScope,
+        send_id: &str,
+        app_id: Option<&str>,
+        text: &str,
+        delivery: broca_protocol::Delivery,
+        from: BindPrincipal,
+    ) -> String {
+        use crate::actor::{SendKey, SendOutcome};
+        let mut request = crate::store_actor::move_in_tests::said(text);
+        request.client_message_id = app_id.map(str::to_owned);
+        request.scope = scope;
+        request.principal = Some(from);
+        let sent = self.rig.registry.route_submission_with_delivery(
+            &self.second,
+            RunId(format!("run-{send_id}")),
+            request,
+            crate::executor::RunKind::FreshOrResume,
+            SendKey::SendId(send_id.into()),
+            false,
+            delivery,
+        );
+        match Box::pin(sent).await.unwrap() {
+            SendOutcome::Finished {
+                delivered: Some(delivered),
+                run_id,
+                ..
+            } => {
+                assert_eq!(delivered.r#as, "step");
+                let mid = delivered.r#ref.unwrap();
+                // A message that stayed is answered with the run it is in.
+                assert_eq!(run_id.0 == "r1", mid != "m4", "{run_id:?}");
+                mid
+            }
+            SendOutcome::SendIdReuse { differing } => format!("other {differing}"),
+            SendOutcome::ScopeRefused(_) => "refused".into(),
+            other => {
+                let other = format!("{other:?}");
+                assert!(other.contains("first owner send requires plan"), "{other}");
+                "new".into()
+            }
+        }
+    }
+
+    async fn asked(&self, app_id: &str, text: &str) -> String {
+        let queue = broca_protocol::Delivery::Queue;
+        self.send("another", Some(app_id), text, queue, owner())
+            .await
+    }
+}
+
+fn now_ms() -> u64 {
+    broca_core::clock::epoch_millis().unwrap()
+}
+
 /// A send that reached the chat before it moved is the message that is there: nothing runs, and
 /// its sender hears that message's id. That holds for a message that came along and for one that
-/// stayed in the first session, which knows it by the id of the send. The app's id and the sender
-/// have to be the same, whatever else is.
+/// stayed in the first session. The app's id and the sender have to be the same, whatever else is:
+/// an app gives the send another id when it sends the message to the new session.
 #[tokio::test]
 async fn a_send_that_reached_the_chat_before_isnt_run_again() {
-    use crate::actor::{SendKey, SendOutcome};
-    let rig = Rig::new("move-in-sent", Duration::from_secs(600)).await;
-    let (first, second) = (rig.key("first"), rig.key("second"));
-    let part = seed_sent(&rig, &first).await;
-    let (packed, request) = packed(&rig, &first, &part, &second).await;
-    rig.registry
-        .read_own_packages_from(packed as Arc<dyn PackageSource>);
-    take(&rig, &second, &request).await.unwrap();
-
-    let send =
-        async |send_id: &str, app_id: Option<&str>, text: &str, delivery, from: BindPrincipal| {
-            let mut request = crate::store_actor::move_in_tests::said(text);
-            request.client_message_id = app_id.map(str::to_owned);
-            request.principal = Some(from);
-            request.scope = scope();
-            let sent = rig.registry.route_submission_with_delivery(
-                &second,
-                RunId(format!("run-{send_id}")),
-                request,
-                crate::executor::RunKind::FreshOrResume,
-                SendKey::SendId(send_id.into()),
-                false,
-                delivery,
-            );
-            Box::pin(sent).await.unwrap()
-        };
     use broca_protocol::Delivery::{Queue, Steer};
-    let told = |outcome: SendOutcome| match outcome {
-        SendOutcome::Finished {
-            delivered: Some(delivered),
-            ..
-        } => format!("{}", json!(delivered)),
-        SendOutcome::SendIdReuse { differing } => format!("other {differing}"),
-        other => {
-            let other = format!("{other:?}");
-            assert!(
-                other.contains("first owner send requires plan") || other.contains("ScopeRefused"),
-                "{other}"
-            );
-            "new".into()
+    let chat = Sent::new(
+        Rig::new("move-in-sent", Duration::from_secs(600)).await,
+        now_ms(),
+    )
+    .await;
+    for (app_id, text, mid) in [("app-4", "message 4", "m4"), ("app-2", "message 2", "m2")] {
+        for send_id in ["send-2", "send-4", "another"] {
+            for delivery in [Queue, Steer] {
+                let sent = chat.send(send_id, Some(app_id), text, delivery, owner());
+                assert_eq!(sent.await, mid, "{send_id} {delivery:?}");
+            }
         }
+        let sent = chat.asked(app_id, "something else").await;
+        assert_eq!(sent, "other client_message_id");
+        for (send_id, app_id, from) in [
+            ("send-2", None, owner()),
+            ("send-4", None, owner()),
+            ("send-2", Some("app-5"), owner()),
+            ("send-2", Some(app_id), module("somebody-else")),
+        ] {
+            let sent = chat.send(send_id, app_id, text, Queue, from.clone()).await;
+            assert_eq!(sent, "new", "{send_id} {app_id:?} {from:?}");
+        }
+    }
+    // Written more than a week before the import.
+    assert_eq!(chat.asked("app-1", "message 1").await, "new");
+}
+
+/// Whether a message is in the chat is told only to somebody who may send there.
+#[tokio::test]
+async fn a_stranger_isnt_told_what_was_sent() {
+    let queue = broca_protocol::Delivery::Queue;
+    let chat = Sent::new(
+        Rig::new("move-in-stranger", Duration::from_secs(600)).await,
+        now_ms(),
+    )
+    .await;
+    let SendScope::Stamped(mut elsewhere) = scope() else {
+        unreachable!("the scope is stamped");
     };
-    let is = |mid: &str| json!({"as": "step", "ref": mid}).to_string();
-    // The message in use.
-    for delivery in [Queue, Steer] {
-        let sent = send("send-4", Some("app-4"), "message 4", delivery, owner()).await;
-        assert_eq!(told(sent), is("m4"));
-    }
-    let sent = send("another", Some("app-4"), "message 4", Queue, owner()).await;
-    assert_eq!(told(sent), is("m4"), "the send's own id doesn't matter");
-    let other = "other client_message_id";
-    let sent = send("send-4", Some("app-4"), "something else", Queue, owner()).await;
-    assert_eq!(told(sent), other);
-    // The message that stayed.
-    let sent = send("send-r1", Some("app-1"), "message 1", Queue, owner()).await;
-    assert_eq!(told(sent), is("m1"));
-    let sent = send("send-r1", Some("app-1"), "something else", Queue, owner()).await;
-    assert_eq!(told(sent), other);
-    for (send_id, app_id, from) in [
-        ("send-4", None, owner()),
-        ("send-4", Some("app-5"), owner()),
-        ("send-4", Some("app-4"), module("somebody-else")),
-        ("send-r1", None, owner()),
-        ("send-r1", Some("app-5"), owner()),
-        ("send-other", Some("app-1"), owner()),
-        ("send-r1", Some("app-1"), module("somebody-else")),
+    elsewhere.scope.scope_ref = "chat:2".into();
+    for (app_id, text) in [
+        ("app-4", "message 4"),
+        ("app-4", "something else"),
+        ("app-2", "message 2"),
     ] {
-        let sent = send(send_id, app_id, "message 4", Queue, from.clone()).await;
-        assert_eq!(told(sent), "new", "{send_id} {app_id:?} {from:?}");
+        let scope = SendScope::Stamped(elsewhere.clone());
+        let sent = chat.send_in(scope, "again", Some(app_id), text, queue, owner());
+        assert_eq!(sent.await, "refused", "{app_id}: {text}");
     }
+}
+
+/// After a week nobody waits for the answer to an old send any more, so nothing is read for one.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn a_week_after_the_import_only_messages_in_use_are_known() {
+    for (name, days, known) in [("before", 6, "m2"), ("after", 8, "new")] {
+        let rig = Rig::new(&format!("move-in-week-{name}"), Duration::from_secs(600)).await;
+        let imported = now_ms();
+        let chat = Sent::new(rig, imported).await;
+        let control = json!({ "now_ms": imported + days * DAY_MS }).to_string();
+        std::fs::write(chat.rig.root.join("test-clock"), control).unwrap();
+        chat.rig.service.clock.refresh().unwrap();
+        assert_eq!(chat.asked("app-2", "message 2").await, known, "{days} days");
+        assert_eq!(chat.asked("app-4", "message 4").await, "m4");
+    }
+}
+
+/// The new session goes on also when the old one can't be read: the send counts as a new one.
+#[tokio::test]
+async fn a_send_isnt_held_up_by_a_part_that_cant_be_read() {
+    let chat = Sent::new(
+        Rig::new("move-in-unread", Duration::from_secs(600)).await,
+        now_ms(),
+    )
+    .await;
+    let store = CLASS.store_root(&chat.rig.root);
+    damage(&store.join("objects").join(&addr(&chat.rig.key("first")).0));
+    assert_eq!(chat.asked("app-2", "message 2").await, "new");
+    assert_eq!(chat.asked("app-4", "message 4").await, "m4");
 }

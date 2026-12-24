@@ -19,8 +19,8 @@ use crate::record::{
     CallFacts, EntryFacts, Placement, Record, RideNotice, Stream, TurnFacts, Unanswered,
 };
 use crate::session::{
-    AppendSource, Carry, Recovery, RevertRefusal, Reverted, Session, SessionError, StoredLedger,
-    GRACE_MS,
+    AppendSource, Carry, Cold, Recovery, RevertRefusal, Reverted, Session, SessionError,
+    StoredLedger, GRACE_MS,
 };
 
 cipher_tests!(
@@ -455,15 +455,6 @@ fn only_a_prepared_import_of_an_archive_stores_a_display(cipher: Cipher) {
         prepare_refuses(&mut session, &one).await;
         session.head = whole;
         write(&mut session, &one, ids(&[&one])).await.unwrap();
-
-        // The rows are stored now. Only the seal that checks them may move them.
-        let before = snapshot(&backend).await;
-        let carry = Carry::default();
-        unsupported(session.seal(None, 1).await);
-        unsupported(session.seal_at_entry(903, &carry, 1).await);
-        unsupported(session.cold(u64::MAX, 0, &carry).await);
-        assert_eq!(snapshot(&backend).await, before);
-        session.seal_import_end(1).await.unwrap();
     });
 }
 
@@ -507,34 +498,27 @@ async fn goes_on<'a>(
     load(backend, cipher).await.unwrap()
 }
 
-/// A chat that came from another runner seals its messages like any other once a cut leaves them
-/// behind, and every reader still gets their display facts. Naming earlier parts, a freeze and a
-/// run of its own each tell its session from an archive.
+/// A chat that came from another runner seals its messages like any other, at a cut and when it
+/// goes cold, and every reader still gets their display facts as they came.
 fn a_chat_that_goes_on_seals_the_displays_it_came_with(cipher: Cipher) {
-    use crate::record::HarnessFrozen;
     block_on(async {
         let (one, displays) = displayed("one", 901);
         let rows: &[(&Import, &[Value])] = &[(&one, &displays)];
-        let frozen = Record::HarnessFrozen(HarnessFrozen {
-            move_id: "move".into(),
-            request_key: "freeze".into(),
-        });
-        let Record::RunStart(mut ran) = start("own") else {
-            unreachable!("`start` builds a run's start");
-        };
-        ran.seeded = None;
-        let ran = vec![Record::RunStart(ran), end("own")];
-        for (earlier, own) in [(true, vec![]), (false, vec![frozen]), (false, ran)] {
+        for earlier in [true, false] {
             let backend = MemoryBackend::default();
             let mut session = goes_on(&backend, cipher, &one, earlier).await;
-            if !own.is_empty() {
-                session.append(&own, true).await.unwrap();
-            }
             let sealed = session.seal_at_entry(903, &Carry::default(), 1).await;
             assert!(sealed.unwrap().is_some());
             assert_eq!(session.conversation.window_start(), 903);
             reads(&session, cipher, rows).await;
-            session.seal(None, 2).await.unwrap();
+            session.close().await.unwrap();
+
+            // The rows after the cut are still in the open log, with their facts.
+            let mut session = load(&backend, cipher).await.unwrap();
+            reads(&session, cipher, rows).await;
+            let cold = session.cold(u64::MAX, 1, &Carry::default()).await.unwrap();
+            assert!(matches!(cold, Cold::Applied { .. }), "{cold:?}");
+            reads(&session, cipher, rows).await;
             session.close().await.unwrap();
             reads(&load(&backend, cipher).await.unwrap(), cipher, rows).await;
         }
@@ -583,11 +567,14 @@ fn a_chat_that_goes_on_is_reverted_after_the_rows_it_came_with(cipher: Cipher) {
                 matches!(reverted, Ok(Reverted::Applied { ordinal: 905, .. })),
                 "{reverted:?}"
             );
+            session.close().await.unwrap();
+            let session = load(&backend, cipher).await.unwrap();
             let entries = session.entries(0, 100).await.unwrap();
             assert_eq!(entries.len(), 5);
             for (entry, display) in entries.iter().zip(&displays) {
                 let facts = entry.state.facts.as_ref().unwrap();
-                assert_eq!(facts.imported_display.as_ref().unwrap().parse(), *display);
+                let stored = facts.imported_display.as_ref().unwrap();
+                assert_eq!(**stored, Json::from_value(display));
             }
         }
     });

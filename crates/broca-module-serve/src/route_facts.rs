@@ -255,6 +255,19 @@ mod tests {
         assert_eq!(settled, Vec::<String>::new(), "routing never got the end");
     }
 
+    /// Routing that says "not yet" to a report hasn't got it, whatever it names as the cause.
+    #[tokio::test]
+    async fn an_end_report_routing_cannot_take_yet_stays_pending() {
+        for code in ["routing_not_ready", "account_selection_unavailable"] {
+            let body = json!({"code": code, "message": "loading", "detail": {}});
+            let reply = Ok(Err(serde_json::to_vec(&body).unwrap()));
+            let (requests, _, settled) =
+                observe_settling(CapabilitySupport::NotDeclared, None, reply).await;
+            assert_eq!(requests, [the_call()], "{code}");
+            assert_eq!(settled, Vec::<String>::new(), "{code}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_timed_out_bus_publish_leaves_the_full_direct_observation_budget() {
         let routing = Arc::new(Routing {

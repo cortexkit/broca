@@ -54,6 +54,18 @@ impl BlockBatch {
         key: &FrameKey,
         object: &str,
     ) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.selected(layout, position, key, object, |_| true)
+    }
+
+    /// [`Self::block`], decoding only the records whose kind `select` accepts.
+    pub(super) fn selected(
+        &self,
+        layout: &SegmentLayout,
+        position: usize,
+        key: &FrameKey,
+        object: &str,
+        select: fn(u32) -> bool,
+    ) -> Result<Vec<(u64, Record)>, SessionError> {
         let (offset, len) = layout.block_span(position).map_err(SessionError::Segment)?;
         let from = usize::try_from(offset.checked_sub(self.offset).ok_or_else(bad_span)?)
             .map_err(|_| bad_span())?;
@@ -61,7 +73,7 @@ impl BlockBatch {
         let end = from.checked_add(len).ok_or_else(bad_span)?;
         let sealed = self.bytes.get(from..end).ok_or_else(bad_span)?;
         layout
-            .block(position, sealed, key, object.as_bytes())
+            .selected_block(position, sealed, key, object.as_bytes(), select)
             .map_err(SessionError::Segment)
     }
 }
