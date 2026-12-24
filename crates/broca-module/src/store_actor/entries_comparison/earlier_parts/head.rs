@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use cortexkit_role_llm_runner::read::{HeadCut, HeadMeta};
 
 use super::super::tag_map_tests::note_a_tool;
+use super::super::tag_read_tests::mover;
 use super::cuts::cut;
 use super::unreadable::broken;
 use super::*;
