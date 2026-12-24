@@ -151,17 +151,7 @@ impl AuthorizationFacts {
             ))),
             StoreReadRequest::AuthorizationRead(access) => {
                 let policy = self.read_policy.as_ref()?;
-                let decision =
-                    reader_admission::decide(session, policy, access, None).or_else(|| {
-                        // A caller the plan does not name cannot prove ownership of a send.
-                        crate::store_status::authorization_send_granted(
-                            access.principal.as_ref(),
-                            &policy.senders(),
-                        )
-                        .is_none()
-                        .then(|| reader_admission::decide(session, policy, access, Some(false)))
-                        .flatten()
-                    })?;
+                let decision = reader_admission::decide(session, policy, access, None)?;
                 Some(StoreReadReply::AuthorizationRead(decision))
             }
             _ => None,

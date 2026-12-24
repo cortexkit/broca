@@ -19,8 +19,24 @@ use crate::serve::ServeError;
 pub struct ReadAccess {
     pub principal: Option<BindPrincipal>,
     pub op: String,
+    /// The send that a send-status request names.
     pub send: Option<(Option<RunId>, String)>,
+    /// The run whose answers ([`gives_run_answers`]) the request asks for.
+    pub run: Option<RunId>,
 }
+
+impl ReadAccess {
+    /// Whether the decision can depend on who sent what the request names, which only the
+    /// session's records tell.
+    pub(crate) fn may_need_records(&self) -> bool {
+        self.send.is_some() || self.run.is_some()
+    }
+}
+
+/// Asked in [`ReadAccess::op`] to learn whether the caller may see the account that a run waits
+/// for (`awaits.person.on`). It isn't an operation: the answers and events that carry a wait are
+/// admitted by their own.
+pub const AWAITED_ACCOUNT: &str = "awaits.person.on";
 
 /// The operations governed by the plan's reader list, or, without one, by the session's ordinary
 /// read rule. Both send-status methods use the same
@@ -37,7 +53,19 @@ pub fn governs(op: &str) -> bool {
             | "session.subscribe"
             | "session.send_status"
             | "send.status"
+            | AWAITED_ACCOUNT
     ) || opens_content(op)
+        || gives_run_answers(op)
+}
+
+/// The operations that answer for one run with the chat's text or its tool calls' arguments.
+/// Every run event names a run id, so knowing one gives no right to ask.
+pub fn gives_run_answers(op: &str) -> bool {
+    use cortexkit_role_llm_runner::ops;
+    matches!(
+        op,
+        ops::RUN_RESULT | ops::RUN_TOOL_CALLS | ops::RUN_ADMISSION
+    )
 }
 
 /// The operations that open what a transcript refers to: its attachments and the tool outputs
@@ -294,32 +322,20 @@ pub async fn admit<B: SessionBackend>(
     if let Some(decided) = decide(&session.address().0, &policy, access, None) {
         return decided;
     }
-    let own_send = match &access.send {
-        Some((run, send_id)) => {
-            crate::store_status::authorization_own_send(
-                session,
-                parts,
-                run.as_ref(),
-                send_id,
-                access.principal.as_ref(),
-                deletion_generation,
-            )
-            .await?
-        }
-        None => false,
-    };
-    decide(&session.address().0, &policy, access, Some(own_send))
+    let own =
+        crate::store_status::authorization_own(session, parts, access, deletion_generation).await?;
+    decide(&session.address().0, &policy, access, Some(own))
         .unwrap_or(Err(ServeError::ReadAccessRefused))
 }
 
-/// Admits `access` under `policy`. `own_send` says whether the send `access` names is the
-/// caller's own; `None` when it isn't known, and then the decision is `None` when it depends on
-/// it, which only the session's records tell.
+/// Admits `access` under `policy`. `own` says whether the caller sent the message that `access`
+/// names, or the one that opened the run it names; `None` when it isn't known, and then the
+/// decision is `None` when it depends on it, which only the session's records tell.
 pub fn decide(
     session: &str,
     policy: &ReadPolicy,
     access: &ReadAccess,
-    own_send: Option<bool>,
+    own: Option<bool>,
 ) -> Option<Result<(), ServeError>> {
     let ownership = &policy.ownership;
     let current = broca_core::scope_admission::decide_sender_access(
@@ -342,7 +358,8 @@ pub fn decide(
         Err(error) => return invalid_plan(error),
     };
     let restricted = accepted.contains_key(app_readers::PLAN_READERS);
-    if !restricted {
+    let awaited_account = access.op == AWAITED_ACCOUNT;
+    if !restricted && !awaited_account {
         return Some(current.map_err(ServeError::ScopeRefused));
     }
     let refusal = || ServeError::ReadAccessRefused;
@@ -372,37 +389,45 @@ pub fn decide(
         Some(BindPrincipal::Direct) if direct => caller,
         _ => &unmatched_owner,
     };
-    let own_send = if !broca_protocol::same_module(caller, owner) && access.send.is_some() {
-        own_send?
-    } else {
-        false
-    };
-    let facts = ReadAdmission::new(current.is_ok())
-        .with_local_operator(direct)
-        .with_own_send(own_send);
+    // The contract compares ids exactly; a renamed module's two ids compare as one.
+    let (caller, owner) = (
+        broca_protocol::canonical_module(caller),
+        broca_protocol::canonical_module(owner),
+    );
+    let facts = ReadAdmission::new(current.is_ok()).with_local_operator(direct);
     // The contract decides only the transcript's reads by name; opening content is one of them.
     let op = if opens_content(&access.op) {
         cortexkit_role_llm_runner::ops::SESSION_READ
     } else {
         &access.op
     };
-    // The contract compares ids exactly; a renamed module's two ids compare as one.
-    let allowed = app_readers::admit(
-        &effective,
-        Some(&accepted),
-        broca_protocol::canonical_module(caller),
-        broca_protocol::canonical_module(owner),
-        op,
-        facts,
-    )
-    .map_err(|field| ServeError::InvalidParams {
-        field: field.into(),
-        message: "the stored plan's readers are malformed".into(),
-    });
+    let allowed = |own: bool| {
+        if awaited_account {
+            let accepted = Some(&accepted);
+            return app_readers::sees_awaited_account(&effective, accepted, caller, owner, facts);
+        }
+        let facts = facts
+            .with_own_send(own && access.send.is_some())
+            .with_opened_run(own && access.run.is_some());
+        app_readers::admit(&effective, Some(&accepted), caller, owner, op, facts)
+    };
+    let allowed = match own {
+        Some(own) => allowed(own),
+        None => {
+            let decided = allowed(false);
+            if access.may_need_records() && decided != allowed(true) {
+                return None;
+            }
+            decided
+        }
+    };
     Some(match allowed {
         Ok(true) => Ok(()),
         Ok(false) => Err(refusal()),
-        Err(error) => Err(error),
+        Err(field) => Err(ServeError::InvalidParams {
+            field: field.into(),
+            message: "the stored plan's readers are malformed".into(),
+        }),
     })
 }
 
@@ -458,7 +483,25 @@ mod tests {
             (module("old-sender"), send, Some(true), Some(false)),
             (module("new-reader"), send, Some(true), Some(false)),
             (BindPrincipal::Direct, alias, Some(true), Some(false)),
+            (module("unlisted"), send, None, Some(false)),
         ];
+        // For a run the last member says whether the caller's own send opened it.
+        let runs = ["run.result", "run.tool_calls", "run.admission"];
+        let run_cases = runs.into_iter().flat_map(|op| {
+            [
+                (module("owner"), op, None, Some(true)),
+                (module("new-reader"), op, None, Some(true)),
+                (module("active-compactor"), op, None, Some(true)),
+                (BindPrincipal::Direct, op, None, Some(true)),
+                (module("unlisted"), op, None, Some(false)),
+                (module("old-reader"), op, Some(true), Some(false)),
+                (module("old-sender"), op, Some(true), Some(false)),
+                (module("new-sender"), op, Some(true), Some(true)),
+                (module("new-sender"), op, Some(false), Some(false)),
+                (module("new-sender"), op, None, None),
+            ]
+        });
+        let cases: Vec<_> = cases.into_iter().chain(run_cases).collect();
         let full_json = |plan: &OpaqueJson| ReadPlan::Json(plan.as_json_text().into());
         for accepted in [Some(&pending), Some(&unrestricted), None] {
             let full = ReadPolicy {
@@ -471,7 +514,8 @@ mod tests {
                 let access = ReadAccess {
                     principal: Some(principal.clone()),
                     op: (*op).into(),
-                    send: (*op != read).then(|| (None, "s1".into())),
+                    send: [send, alias].contains(op).then(|| (None, "s1".into())),
+                    run: runs.contains(op).then(|| RunId("r1".into())),
                 };
                 let outcome = |policy| match decide("session", policy, &access, *own_send) {
                     Some(Ok(())) => Some(true),
@@ -515,12 +559,61 @@ mod tests {
         }
     }
 
+    /// Whoever may read a run doesn't yet see whose account it waits for, also where the plan has
+    /// no reader list and everybody may read.
+    #[test]
+    fn the_awaited_account_goes_to_the_owner_listed_readers_and_operators() {
+        let listed = opaque(json!({
+            "readers": ["reader"], "senders": [{"module": "sender"}],
+            "compaction_item": {"provider": "compactor"}
+        }));
+        let open = opaque(json!({"senders": [{"module": "sender"}]}));
+        let ownership = broca_core::SessionOwnershipV1 {
+            episodes: 1,
+            first_principal: Some(BindPrincipal::Reserved {
+                module_id: "owner".into(),
+            }),
+            ..Default::default()
+        };
+        let direct = Some(BindPrincipal::Direct);
+        let module = |id: &str| {
+            Some(BindPrincipal::Reserved {
+                module_id: id.into(),
+            })
+        };
+        for (principal, with_list, without) in [
+            (module("owner"), true, true),
+            (direct, true, true),
+            (module("reader"), true, false),
+            (module("compactor"), false, false),
+            (module("sender"), false, false),
+            (module("stranger"), false, false),
+            (None, false, false),
+        ] {
+            let access = ReadAccess {
+                principal,
+                op: AWAITED_ACCOUNT.into(),
+                ..Default::default()
+            };
+            for (plan, sees) in [(&listed, with_list), (&open, without)] {
+                let policy = ReadPolicy::from_plans(ownership.clone(), Some(plan), Some(plan));
+                let decided = decide("session", &policy, &access, None);
+                assert_eq!(
+                    decided.map(|decided| decided.is_ok()),
+                    Some(sees),
+                    "{access:?} under {plan:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn projection_preserves_malformed_stored_plan_refusals() {
         let access = ReadAccess {
             principal: Some(BindPrincipal::Direct),
             op: "session.head".into(),
             send: None,
+            run: None,
         };
         let malformed = opaque(json!({"readers": null}));
         let policy = ReadPolicy::from_plans(Default::default(), None, Some(&malformed));
@@ -539,6 +632,7 @@ mod tests {
             }),
             op: "send.status".into(),
             send: Some((None, "s1".into())),
+            run: None,
         };
         let full = ReadPolicy {
             ownership: Default::default(),

@@ -100,6 +100,15 @@ pub(super) async fn list_import_sources<H: ServeHandler>(
     send_json_response(writer, ver, channel, epoch, corr, &reply).await
 }
 
+async fn hide_account<H: ServeHandler>(
+    handler: &Arc<H>,
+    session: &BrocaBindIdentity,
+    bind: &BindObservation,
+    answer: &mut impl awaited_account::CarriesWait,
+) {
+    awaited_account::hide(handler.as_ref(), session, bind.principal.as_ref(), answer).await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_route_request_inner<H>(
     req: RouteRequest,
@@ -1437,7 +1446,8 @@ where
                         .run_status_reply(session, broca_protocol::RunId(run_id))
                         .await
                     {
-                        Ok(resp) => {
+                        Ok(mut resp) => {
+                            hide_account(handler, session, bind, &mut resp).await;
                             send_json_response(writer, ver, channel, epoch, corr, &resp).await
                         }
                         Err(e) => send_serve_error(writer, ver, channel, epoch, corr, &e).await,
@@ -1673,7 +1683,10 @@ where
                 .head_for(session, bind.principal.as_ref(), &bind.scope)
                 .await
             {
-                Ok(head) => send_json_response(writer, ver, channel, epoch, corr, &head).await,
+                Ok(mut head) => {
+                    hide_account(handler, session, bind, &mut head).await;
+                    send_json_response(writer, ver, channel, epoch, corr, &head).await
+                }
                 Err(e) => send_serve_error(writer, ver, channel, epoch, corr, &e).await,
             }
         }
@@ -1702,7 +1715,10 @@ where
                 .run_result(session, broca_protocol::RunId(params.run_id))
                 .await
             {
-                Ok(result) => send_json_response(writer, ver, channel, epoch, corr, &result).await,
+                Ok(mut result) => {
+                    hide_account(handler, session, bind, &mut result).await;
+                    send_json_response(writer, ver, channel, epoch, corr, &result).await
+                }
                 Err(e) => send_serve_error(writer, ver, channel, epoch, corr, &e).await,
             }
         }
