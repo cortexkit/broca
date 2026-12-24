@@ -319,6 +319,10 @@ async fn a_restart_resume_refused_for_the_moment_is_tried_again() {
     );
     // The continued run's model call and the queued send's.
     assert_eq!(side.executor.provider.inner.calls().len(), 2);
+    // The refusal was followed by one try. A retry time left set would come due again and again, and
+    // would keep the session open for good.
+    let holds = side.registry.idle_holds(&side.key);
+    assert!(!holds.contains(&"restart_retry"), "{holds:?}");
     assert!(side.registry.stop_and_seal().await);
     assert!(original.registry.stop_and_seal().await);
 }

@@ -1372,6 +1372,8 @@ impl LineageRegistry {
                 idle_warm_stops: Mutex::new(HashSet::new()),
                 #[cfg(test)]
                 reopen_after: std::sync::OnceLock::new(),
+                #[cfg(test)]
+                reopens: AtomicUsize::new(0),
                 batches_in_flight: Arc::new(AtomicUsize::new(0)),
                 retention: std::sync::OnceLock::new(),
                 late_results: std::sync::OnceLock::new(),
@@ -3805,6 +3807,9 @@ struct Inner {
     /// How soon a session whose write failed is opened again, when a test says so.
     #[cfg(test)]
     reopen_after: std::sync::OnceLock<std::time::Duration>,
+    /// How many closed sessions were scheduled to be opened again.
+    #[cfg(test)]
+    reopens: AtomicUsize,
     /// Raised and lowered by the System One batch service (`classify.run` on the classifier
     /// route); read into `batches_in_flight`.
     batches_in_flight: Arc<AtomicUsize>,
