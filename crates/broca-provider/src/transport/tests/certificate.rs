@@ -1,0 +1,167 @@
+use super::*;
+use base64::Engine as _;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::error::Error;
+use std::io::{Read, Write};
+
+/// A certificate for `localhost` signed by its own key, valid until 2126, and that key. Both exist
+/// only for these tests: nothing trusts them.
+const CERTIFICATE: &str = "MIIBRjCB7aADAgECAgkAiWDG+1nHVnowCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyNDA0NTUzMVoYDzIxMjYxMTMwMDQ1NTMxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATMXVEHieot+XWuLtyLqlcZkg7LYtaHxyKpVnKZMRZsNqTLGD9R5Vt8CwgxyrPXMtq/qDJCM/5EezSDNPstRqEdoyYwJDAUBgNVHREEDTALgglsb2NhbGhvc3QwDAYDVR0TAQH/BAIwADAKBggqhkjOPQQDAgNIADBFAiAvUDM6OQADRh3EP2KtvqxoVwNDoUkDWJMdy811+sDFRQIhAN71ooHTG5juJAZvVbl4uyXzzOTORPuqOtzvYTaD84l9";
+const KEY: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+1P4UqK3r0leJ1y9MjP1DMN0vEJ8zYDV+gnwX/lz+XuhRANCAATMXVEHieot+XWuLtyLqlcZkg7LYtaHxyKpVnKZMRZsNqTLGD9R5Vt8CwgxyrPXMtq/qDJCM/5EezSDNPstRqEd";
+
+const REPLACED: &str = "This computer's network replaces the provider's security certificate, usually because of an antivirus program or a company proxy. Model Runner can't connect through it yet.";
+
+/// Serves TLS with [`CERTIFICATE`] on its own thread for as long as the tests run, and answers
+/// whatever gets through the handshake with an empty 200. Returns its address.
+fn untrusted_server() -> String {
+    crate::tls::install_crypto_provider();
+    let der = |text| {
+        base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .unwrap()
+    };
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(der(CERTIFICATE))],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der(KEY))),
+        )
+        .unwrap();
+    let config = Arc::new(config);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut tls = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
+            let mut tls = rustls::Stream::new(&mut tls, &mut stream);
+            // A client that refuses the certificate ends the handshake, so nothing is answered.
+            if tls.read(&mut [0; 1024]).is_ok() {
+                let _ = tls.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+            }
+        }
+    });
+    format!("https://localhost:{port}")
+}
+
+async fn step(provider: &LiveProvider<RetryTestFamily>) -> (ProviderError, usize) {
+    let events = collect_step_events(provider, CancellationToken::new(), None).await;
+    for attempt in attempt_records(&events) {
+        assert_eq!(attempt.outcome, AttemptOutcome::ConnectFailed);
+    }
+    (
+        terminal_error(&events).clone(),
+        attempt_records(&events).len(),
+    )
+}
+
+fn provider_at(url: &str, family: WireFamilyId) -> LiveProvider<RetryTestFamily> {
+    let mut provider = retry_test_provider_at(url.to_owned());
+    Arc::make_mut(&mut provider.frozen).family_id = family;
+    provider
+}
+
+/// An antivirus program answers in the provider's place from the first connection on, which the
+/// error in [`REPLACED`] explains to the person. The step waits two minutes, in case a login page is
+/// in the way, and ends with that explanation. The next step isn't held up at all.
+#[tokio::test]
+async fn an_untrusted_certificate_ends_the_step_after_two_minutes_and_the_next_at_once() {
+    let url = untrusted_server();
+    for family in [WireFamilyId::OpenAiChat, CODEX_FAMILIES[0]] {
+        let mut provider = provider_at(&url, family);
+        let waits = use_virtual_retry_waits(&mut provider);
+        provider.retry_clock.virtual_wait_overhead = Some(Duration::ZERO);
+        let (error, attempts) = step(&provider).await;
+        assert_eq!(error.class, ErrorClass::Permanent, "{family:?}: {error:?}");
+        assert_eq!(
+            error.provider_code.as_deref(),
+            Some("certificate_untrusted")
+        );
+        assert_eq!(error.message, REPLACED);
+        assert!(attempts > 1);
+        assert_eq!(
+            waits.lock().unwrap().iter().sum::<Duration>(),
+            Duration::from_secs(120)
+        );
+
+        waits.lock().unwrap().clear();
+        let (error, attempts) = step(&provider).await;
+        assert_eq!(error.class, ErrorClass::Permanent);
+        assert_eq!(error.message, REPLACED);
+        assert_eq!(attempts, 1);
+        assert!(waits.lock().unwrap().is_empty());
+    }
+}
+
+/// The provider answered earlier, then a hotel's login page takes its place: that is an outage,
+/// and the step waits as long as for any other.
+#[tokio::test]
+async fn a_host_that_answered_before_waits_out_an_outage() {
+    let url = untrusted_server();
+    let mut provider = provider_at(&url, WireFamilyId::OpenAiChat);
+    provider.client.certificates.answered(&url);
+    let waits = use_virtual_retry_waits(&mut provider);
+    provider.retry_clock.virtual_wait_overhead = Some(Duration::ZERO);
+    let (error, _) = step(&provider).await;
+    assert_eq!(
+        waits.lock().unwrap().iter().sum::<Duration>(),
+        Duration::from_secs(1800)
+    );
+    assert_eq!(
+        error.provider_code.as_deref(),
+        Some("certificate_untrusted")
+    );
+}
+
+/// The computer has no network at first and then meets the login page: the two minutes count from
+/// the first refused certificate, not from the start of the outage.
+#[tokio::test]
+async fn the_two_minutes_count_from_the_first_refused_certificate() {
+    let url = untrusted_server();
+    let mut provider = provider_at(&url, WireFamilyId::OpenAiChat);
+    let waits = use_virtual_retry_waits(&mut provider);
+    provider.retry_clock.virtual_wait_overhead = Some(Duration::ZERO);
+    provider.client.fail_connects.store(6, Ordering::SeqCst);
+    step(&provider).await;
+    let waits = waits.lock().unwrap();
+    assert_eq!(
+        waits[6..].iter().sum::<Duration>(),
+        Duration::from_secs(120)
+    );
+}
+
+/// What a certificate is refused for decides the text, wherever in the chain of errors the check's
+/// own error stands.
+#[test]
+fn each_refusal_names_its_reason() {
+    use rustls::CertificateError;
+    let text = |refused: CertificateError| {
+        let wrapped = std::io::Error::other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(refused),
+        ));
+        let wrapped: &(dyn Error + 'static) = &wrapped;
+        let error = super::super::certificate::refused(wrapped, "anthropic").unwrap();
+        assert_eq!(
+            error.provider_code.as_deref(),
+            Some("certificate_untrusted")
+        );
+        error.message
+    };
+    assert_eq!(text(CertificateError::UnknownIssuer), REPLACED);
+    assert_eq!(text(CertificateError::BadSignature), REPLACED);
+    assert_eq!(
+        text(CertificateError::Expired),
+        "Model Runner can't connect to anthropic: the security certificate it was shown has expired, or this computer's clock is wrong."
+    );
+    assert_eq!(
+        text(CertificateError::NotValidYet),
+        "Model Runner can't connect to anthropic: the security certificate it was shown isn't valid yet, or this computer's clock is wrong."
+    );
+    assert_eq!(
+        text(CertificateError::NotValidForName),
+        "Model Runner can't connect to anthropic: the security certificate it was shown was issued for another address."
+    );
+    let other = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+    assert!(super::super::certificate::refused(&other, "anthropic").is_none());
+}
