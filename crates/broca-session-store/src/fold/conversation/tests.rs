@@ -72,6 +72,7 @@ fn reply(id: &str, text: &str) -> Record {
             output: ToolOutput::Text { text: text.into() },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         },
         finished_at_ms: None,

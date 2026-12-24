@@ -44,6 +44,7 @@ pub(super) fn resolve(call: &ToolCall, result: DispatchResult) -> (ToolResult, C
         output: ToolOutput::error(message),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     };
     match result {

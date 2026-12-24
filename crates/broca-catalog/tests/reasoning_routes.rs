@@ -231,6 +231,7 @@ fn meta_replays_normalized_encrypted_reasoning_across_tool_and_user_turns() {
                 output: ToolOutput::Text { text: "7".into() },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             })],
         ),

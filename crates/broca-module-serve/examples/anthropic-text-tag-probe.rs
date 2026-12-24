@@ -271,6 +271,7 @@ fn tool_results(content: &[ContentBlock]) -> Vec<ContentBlock> {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             })),
             _ => None,

@@ -2982,6 +2982,7 @@ async fn a_delivery_that_times_out_is_delivered_from_its_pin_and_acked() {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         })
     });

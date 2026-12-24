@@ -60,6 +60,7 @@ fn result(output: ToolOutput) -> Message {
             output,
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         })],
     )
@@ -135,6 +136,7 @@ fn rides_after_results_are_held_beside_the_tool_message() {
             output: ToolOutput::Text { text: text.into() },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         })
     };
@@ -1631,6 +1633,7 @@ fn compaction_v2_every_final_result_kind_is_a_delivery_carrier() {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         };
         let last = ToolResult {
@@ -1638,6 +1641,7 @@ fn compaction_v2_every_final_result_kind_is_a_delivery_carrier() {
             output,
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         };
         assert_eq!(
@@ -1652,6 +1656,7 @@ fn compaction_v2_every_final_result_kind_is_a_delivery_carrier() {
         },
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: false,
     };
     assert_eq!(

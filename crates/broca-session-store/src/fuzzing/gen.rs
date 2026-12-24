@@ -440,6 +440,7 @@ impl Gen for ToolResult {
             cut: None,
             provider_error_code: None,
             is_error: gen(g),
+            refused: gen(g),
         }
     }
 }

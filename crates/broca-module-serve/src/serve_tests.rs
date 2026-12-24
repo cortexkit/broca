@@ -1249,6 +1249,7 @@ async fn an_oversized_subscribe_unit_ends_the_stream_with_a_typed_error() {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         },
     };

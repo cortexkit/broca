@@ -73,6 +73,7 @@ fn tool_routes_unsent_interrupted_call_keeps_result_bytes_and_clears_target() {
                 output: ToolOutput::error("not run: interrupted"),
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: true,
             },
             finished_at_ms: None,

@@ -241,6 +241,7 @@ fn broca_request(case: &Value) -> CallOptions {
                     },
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: false,
                 })),
                 other => panic!("no broca form for a {other} block"),

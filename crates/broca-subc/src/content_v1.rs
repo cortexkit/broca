@@ -227,6 +227,7 @@ fn result_from_cut(id: &ToolCallId, reply: &result::ToolResult, cut: ResultCut) 
         is_error,
         cut: Some(cut),
         provider_error_code: None,
+        refused: false,
     }
 }
 
@@ -239,6 +240,7 @@ pub(crate) fn bounded_refusal(id: &ToolCallId, code: &str, message: &str) -> Opt
         is_error: true,
         cut: Some(cut),
         provider_error_code: (!code.is_empty()).then(|| code.to_owned()),
+        refused: false,
     })
 }
 

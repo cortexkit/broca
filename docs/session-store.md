@@ -81,6 +81,11 @@ reproduce the cycle guidance in that run's requests.
 New runs freeze that value. Before publishing their start, the store raises the name in the
 state root and adds it to the authenticated session head, which carries it on a move.
 
+The mark on the result of a call that was refused before its tool ran (`ToolResult.refused`) takes
+no floor name either. Repetition guidance leaves a marked result out. An older build skips the
+mark, so if it continues such a run it adds the guidance from the third refusal on, and the prompt
+cache is read again from there. Results stored without the mark count as failures, as before.
+
 A persistent-reasoning run (the render config member `persistent_reasoning`, its notes, a
 runner-owned sleep's wake time and `provider_item` content) takes `record-fields/v8`. Before
 publishing such a run's start, the store raises the name in the state root and the session head

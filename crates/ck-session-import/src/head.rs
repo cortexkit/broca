@@ -467,6 +467,7 @@ impl OpenTurn {
                             output: broca_protocol::ToolOutput::error(text),
                             cut: None,
                             provider_error_code: None,
+                            refused: false,
                             is_error: true,
                         })],
                     ),

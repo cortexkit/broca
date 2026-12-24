@@ -1046,6 +1046,7 @@ async fn post_tool_excludes_structured_json_between_caps() {
             output,
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         }),
     );

@@ -1517,6 +1517,7 @@ fn legacy_map_call_tool_result(id: &ToolCallId, raw: &serde_json::Value) -> Tool
         output,
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error,
     }
 }
@@ -1685,6 +1686,7 @@ fn result(text: &str) -> ToolResult {
         output: ToolOutput::Text { text: text.into() },
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: false,
     }
 }

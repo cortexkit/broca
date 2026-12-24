@@ -85,6 +85,7 @@ fn every_block() -> Vec<ContentBlock> {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         }),
         ContentBlock::ToolResult(ToolResult {
@@ -99,6 +100,7 @@ fn every_block() -> Vec<ContentBlock> {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: true,
         }),
         ContentBlock::ToolResult(ToolResult {
@@ -108,6 +110,7 @@ fn every_block() -> Vec<ContentBlock> {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         }),
         ContentBlock::ToolResult(ToolResult {
@@ -117,6 +120,7 @@ fn every_block() -> Vec<ContentBlock> {
             },
             cut: None,
             provider_error_code: None,
+            refused: true,
             is_error: true,
         }),
         ContentBlock::ProviderFallback {
@@ -180,6 +184,44 @@ fn tool_result_cut_metadata_is_optional_and_does_not_change_legacy_bytes() {
     .unwrap();
     assert_ne!(legacy, updated);
     assert!(updated.starts_with(&legacy));
+}
+
+/// The mark on a refused call's result: a result without it keeps the bytes it had before the mark
+/// existed, a reader that doesn't know it reads the rest of the result, and only the store's own
+/// encoding holds it.
+#[test]
+fn the_refused_mark_is_optional_and_kept_out_of_the_json_form() {
+    // Written before the mark existed: the call id, the error output, and `is_error`.
+    let legacy = b"\x12\x04call\x22\x07\x52\x05\x12\x03bad\x30\x01";
+    let mut result = ToolResult::decode(legacy).unwrap();
+    assert!(!result.refused);
+    assert_eq!(result.output, ToolOutput::error("bad"));
+    assert_eq!(result.encode(), legacy);
+    let unmarked = serde_json::to_string(&result).unwrap();
+    let printed = format!("{result:?}");
+
+    result.refused = true;
+    let marked = result.encode();
+    assert_eq!(marked, [&legacy[..], b"\x60\x01"].concat());
+    assert_eq!(ToolResult::decode(&marked).unwrap(), result);
+    assert_eq!(serde_json::to_string(&result).unwrap(), unmarked);
+    assert_eq!(format!("{result:?}"), printed);
+
+    // The build before the mark reads fields 1 to 5 and skips any other without the
+    // must-understand bit.
+    let mut read = Vec::new();
+    crate::codec::read_fields(Raw::Len(&marked), "older ToolResult", |field| {
+        match field.number {
+            1..=5 => read.push(field.number),
+            _ => crate::codec::skip_unknown(field, "older ToolResult")?,
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(read, [1, 2, 3]);
+
+    // False is never written, so one result has one encoding.
+    assert!(ToolResult::decode(&[&legacy[..], b"\x60\x00"].concat()).is_err());
 }
 
 #[test]

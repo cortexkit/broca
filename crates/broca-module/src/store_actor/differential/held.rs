@@ -192,6 +192,7 @@ impl ToolPlane for HoldingTools {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             });
         }
@@ -930,6 +931,7 @@ async fn held_restart(cipher: Cipher, yield_at_stop: bool) {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             },
         );
@@ -1410,6 +1412,7 @@ async fn held_record_boundary_cuts_rejoin_without_redispatch(cipher: Cipher) {
         },
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: false,
     };
     let synced =

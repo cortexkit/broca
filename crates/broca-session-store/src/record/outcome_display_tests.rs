@@ -34,6 +34,7 @@ fn terminal(id: &str, output: ToolOutput, is_error: bool) -> (ToolOutcome, ToolR
             is_error,
             cut: None,
             provider_error_code: None,
+            refused: false,
         },
         finished_at_ms: Some(71),
         tags_v1: None,

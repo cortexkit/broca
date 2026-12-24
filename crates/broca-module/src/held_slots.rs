@@ -656,6 +656,7 @@ mod tests {
             output: ToolOutput::error("The tool never ran."),
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: true,
         };
         let mut not_started = result.clone();
@@ -704,6 +705,7 @@ mod tests {
             output: ToolOutput::Text { text: text.into() },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         }
     }

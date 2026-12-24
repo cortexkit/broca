@@ -1224,7 +1224,7 @@ message! {
         3 req tool_call_id: ToolCallId,
         4 req outcome: CallOutcome,
         /// SHA-256 of the result as stored on the transcript, so budget and repetition rules can
-        /// fold from the ledger without reading the result.
+        /// fold from the ledger without reading the result. Its `refused` mark isn't covered.
         5 req result_digest: Digest,
         6 req is_error: bool,
         7 opt reason: String,

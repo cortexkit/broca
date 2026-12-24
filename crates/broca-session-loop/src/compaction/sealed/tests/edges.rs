@@ -94,6 +94,44 @@ async fn warnings_count_a_sealed_run_from_its_first_call() {
     }
 }
 
+/// Refused calls that come back from sealed history get no warning, whether the calls counted
+/// before the cut were refused too or not, just as in a chat that never sealed.
+#[tokio::test]
+async fn refused_calls_from_sealed_history_get_no_warning() {
+    let config = anthropic(false);
+    let mut chats = Chat::pair(&config).await;
+    let mut sent = Vec::new();
+    for chat in &mut chats {
+        // Messages 1 to 18: the input, eight refused calls with their results, and the end.
+        let mut steps: Steps = (0..8)
+            .map(|at| {
+                Step(vec![call(
+                    &format!("c{at}"),
+                    &format!("refused/{}", at / 4),
+                )])
+            })
+            .collect();
+        steps.push(Step(vec![text("done")]));
+        chat.run("long", vec![person("go")], steps).await;
+        for (version, cut) in [(1, 18), (2, 5)] {
+            let view = chat.view(version, &[Does::Cut(cut)], &[]).await;
+            chat.accept(view).await;
+            let steps = vec![Step(vec![text("ok")])];
+            let run = format!("v{version}");
+            let requests = chat.run(&run, vec![person("on")], steps).await;
+            assert_eq!(chat.applied().await, Some(version));
+            if version == 2 {
+                sent.extend(requests);
+            }
+        }
+    }
+    assert_eq!(chats[0].window_start(), 19);
+    same_request("cut at 5", &config, &sent[0], &sent[1], &[], None);
+    let body = body(&config, &sent[0]);
+    assert_eq!(body.matches("not this path").count(), 6);
+    assert!(!body.contains("Tool repetition guidance"), "{body}");
+}
+
 /// The model signs each reply over the notes about plan changes that it saw before it. A view that
 /// brings back message 3 would show the note after it again, in front of replies signed without
 /// it, so it is refused. A note that the view before showed too, at the same place, refuses

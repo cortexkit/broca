@@ -586,6 +586,7 @@ fn deepseek_history() -> broca_protocol::CallOptions {
                 output: ToolOutput::Text { text: "contents".into() },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             })],
         ),

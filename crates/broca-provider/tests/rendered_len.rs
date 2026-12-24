@@ -58,6 +58,7 @@ fn options() -> CallOptions {
                     },
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: false,
                 }),
                 ContentBlock::ToolResult(ToolResult {
@@ -67,6 +68,7 @@ fn options() -> CallOptions {
                     },
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: true,
                 }),
             ],

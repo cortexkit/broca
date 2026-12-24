@@ -1240,6 +1240,7 @@ fn error_result(id: &ToolCallId, message: &str) -> ToolResult {
         output: ToolOutput::error(message.to_string()),
         cut: None,
         provider_error_code: None,
+        refused: false,
         is_error: true,
     }
 }
@@ -4786,7 +4787,7 @@ fn no_dispatch(
     now: u64,
 ) {
     let result = broca_core::tool_results::no_dispatch_result(id, reason);
-    let digest = Digest(Sha256::digest(result.encode()).into());
+    let digest = dispatch_records::result_digest(&result);
     let is_error = result.is_error;
     records.push(Record::ToolReply(ToolReply {
         run_id: run_id.into(),

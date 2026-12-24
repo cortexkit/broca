@@ -404,6 +404,23 @@ impl Chat {
     }
 }
 
+/// Refuses a call whose path is under `refused/`, before it is sent.
+struct ByPath;
+
+#[async_trait]
+impl broca_core::capability::ApprovalPolicy for ByPath {
+    async fn decide(&self, call: &ToolCall) -> broca_protocol::ApprovalResponse {
+        let tool_call_id = call.tool_call_id.clone();
+        match call.input.parse()["path"].as_str() {
+            Some(path) if path.starts_with("refused/") => broca_protocol::ApprovalResponse::Deny {
+                tool_call_id,
+                reason: "not this path".into(),
+            },
+            _ => broca_protocol::ApprovalResponse::Allow { tool_call_id },
+        }
+    }
+}
+
 fn seams<'a>(
     provider: &'a StubProvider,
     tools: &'a StubToolPlane,
@@ -421,7 +438,7 @@ fn seams<'a>(
         cancel: Default::default(),
         stop: Default::default(),
         held: None,
-        approval: &broca_core::capability::AllowAll,
+        approval: &ByPath,
         hook_plane: None,
         now_ms,
         session_address: None,

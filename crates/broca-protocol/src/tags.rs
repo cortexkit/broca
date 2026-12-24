@@ -910,6 +910,7 @@ mod tests {
                         output: ToolOutput::Text { text: "out".into() },
                         cut: None,
                         provider_error_code: None,
+                        refused: false,
                         is_error: false,
                     }),
                     ContentBlock::ToolResult(ToolResult {
@@ -919,6 +920,7 @@ mod tests {
                         },
                         cut: None,
                         provider_error_code: None,
+                        refused: false,
                         is_error: false,
                     }),
                 ],
@@ -1077,6 +1079,7 @@ mod tests {
             },
             cut: None,
             provider_error_code: None,
+            refused: false,
             is_error: false,
         })
     }
@@ -1121,6 +1124,7 @@ mod tests {
                     },
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: false,
                 }),
                 ContentBlock::ToolResult(ToolResult {
@@ -1128,6 +1132,7 @@ mod tests {
                     output: ToolOutput::error("failed"),
                     cut: None,
                     provider_error_code: None,
+                    refused: false,
                     is_error: true,
                 }),
             ],
@@ -1219,6 +1224,7 @@ mod tests {
                 },
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: false,
             })],
         );

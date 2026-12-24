@@ -291,6 +291,7 @@ async fn tool_changed_contract_samples() {
                 ),
                 cut: None,
                 provider_error_code: None,
+                refused: false,
                 is_error: true,
             },
             code: "tool_major_changed".into(),
