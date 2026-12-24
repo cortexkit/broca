@@ -87,7 +87,10 @@ deleted sessions' tag floors. `session-store-ephemeral/retention-deadlines.json`
 deadline retention found for each session, with the position it read the session at, so the
 first pass after a restart reads only the sessions written to since. It holds addresses,
 positions and times, never content, and it is a cache: a missing or unreadable file means
-every session is read again. Both are internal storage, not an external-reader contract.
+every session is read again. `session-store-ephemeral/retention-clock.json` keeps the time of
+the last pass. A pass whose clock is more than 30 days past it deletes nothing, until the clock
+is right again or has run on for a day. All three are internal storage, not an external-reader
+contract.
 
 broca creates its folders and files owner-only (`0700` directories, `0600` files), and restricts
 `run-index.db` and its `-wal`/`-shm` sidecars to `0600` when it opens them. A reader must run as

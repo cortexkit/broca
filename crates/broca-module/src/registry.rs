@@ -3657,11 +3657,6 @@ impl LineageRegistry {
         let clock = service.clock.clone();
         let poll = clock.poll_changes();
         tokio::pin!(poll);
-        // Kept outside `tokio::select!` so the log-manifest scanner sees the macro.
-        fn log_retention_sweep_deferred() {
-            tracing::warn!(target: "retention", "retention sweep deferred; retrying next pass");
-        }
-
         tokio::select! {
             _ = self.inner.stopping.cancelled() => Ok(()),
             result = &mut poll => result.map_err(|e| OpenError::Open(e.to_string())),
@@ -3673,15 +3668,34 @@ impl LineageRegistry {
                         _ = interval.tick() => false,
                         _ = changes.changed() => true,
                     };
-                    let full;
-                    (full, since_full) = crate::retention::next_pass(since_full, clock_changed);
-                    if self.sweep(service.clock.now_ms(), full, startup).await.is_err() {
-                        log_retention_sweep_deferred();
-                    }
-                    startup = false;
+                    self.retention_pass(&service, clock_changed, &mut since_full, &mut startup)
+                        .await;
                 }
             } => Ok(()),
         }
+    }
+
+    /// One pass of the sweeper, or nothing at all while the computer's clock can't be believed.
+    /// `since_full` and `startup` carry from one pass to the next, and a skipped pass leaves them.
+    pub(crate) async fn retention_pass(
+        &self,
+        service: &crate::retention::RetentionService,
+        clock_changed: bool,
+        since_full: &mut u32,
+        startup: &mut bool,
+    ) {
+        let now_ms = service.clock.now_ms();
+        // Only a test's clock can be moved, and it jumps on purpose.
+        let moved = clock_changed || *service.clock.subscribe().borrow() != 0;
+        if !moved && !service.clock_believed(now_ms) {
+            return;
+        }
+        let full;
+        (full, *since_full) = crate::retention::next_pass(*since_full, clock_changed);
+        if self.sweep(now_ms, full, *startup).await.is_err() {
+            tracing::warn!(target: "retention", "retention sweep deferred; retrying next pass");
+        }
+        *startup = false;
     }
 
     async fn check_authorization_expired(&self, key: &LineageKey) -> Result<(), OpenError> {
