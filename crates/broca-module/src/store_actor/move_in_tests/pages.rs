@@ -15,6 +15,8 @@
 //!   result finds its call by the id.
 //! - Which module failed and with what code (`code`, `module`, `detail`, `nothing_sent`). The
 //!   package has one text for a result, the one that the model got, and that says all of them.
+//! - The text of a failed result is stored as an error's text (`kind`). The package says that the
+//!   call failed and what came back, not whether its tool or this module said so.
 //! - `is_error` of a denied call. Every record of one says that it failed.
 //! - A block that nobody but the provider can read, when no request can send it back any more:
 //!   its note that it went on with another model, its own items, an encrypted thought without a
@@ -39,6 +41,15 @@ type Said = BTreeMap<&'static str, Value>;
 
 /// What reads say of every message of `session`, by its number.
 async fn said<B: SessionBackend>(session: &Session<B>, parts: &dyn Parts) -> BTreeMap<u64, Said> {
+    said_on_pages_of(None, session, parts).await
+}
+
+/// [`said`], read in pages of at most `limit` messages.
+async fn said_on_pages_of<B: SessionBackend>(
+    limit: Option<u64>,
+    session: &Session<B>,
+    parts: &dyn Parts,
+) -> BTreeMap<u64, Said> {
     let Served { first, newest } = Served::of(session);
     let mut said = BTreeMap::<u64, Said>::new();
     let mut note = |ordinal: u64, place, value| {
@@ -47,7 +58,7 @@ async fn said<B: SessionBackend>(session: &Session<B>, parts: &dyn Parts) -> BTr
     for (place, everything) in [("plain", false), ("read", true)] {
         let mut from = first;
         while from <= newest {
-            let mut request = crate::serve::SessionReadRequest::new(bind(), Some(from), None);
+            let mut request = crate::serve::SessionReadRequest::new(bind(), Some(from), limit);
             request.include_display_facts = everything;
             request.include_rich_ui = everything;
             request.include_reply_method = everything;
@@ -120,7 +131,7 @@ fn moved(before: &mut Said, after: &mut Said, twins: bool) {
             names.extend(["code", "module", "detail", "nothing_sent"]);
         }
         if own["is_error"] != came["is_error"] {
-            assert!(own["output"]["reason"].is_string(), "{own}");
+            assert_eq!(own["output"]["kind"], "denied", "{own}");
             assert_eq!(came["is_error"], true);
             names.insert("is_error");
         }
@@ -142,10 +153,14 @@ fn moved(before: &mut Said, after: &mut Said, twins: bool) {
             if cut {
                 blocks.retain(|block| !is_providers_own(&block["type"]));
             }
-            for output in blocks
-                .iter_mut()
-                .filter_map(|block| block.get_mut("output"))
-            {
+            for block in blocks.iter_mut() {
+                let is_error = block["is_error"] == true;
+                let Some(output) = block.get_mut("output") else {
+                    continue;
+                };
+                if is_error && output["kind"] == "text" {
+                    *output = json!({"kind": "error", "message": output["text"]});
+                }
                 if failed {
                     without(output, &["message"]);
                 }
@@ -162,20 +177,14 @@ fn moved(before: &mut Said, after: &mut Said, twins: bool) {
 
 /// Takes out what a seal empties.
 fn sealed(before: &mut Said, after: &mut Said, _twins: bool) {
-    let hidden = |block: &Value| block["type"] == "redacted_reasoning";
-    let hides = blocks(before).any(hidden);
-    for said in [before, after] {
-        for value in said.values_mut() {
-            without(
-                value,
-                &["signature", "thought_signature", "data", "provider_state"],
-            );
+    let hides = blocks(before).any(|block| block["type"] == "redacted_reasoning");
+    for value in before.values_mut().chain(after.values_mut()) {
+        without(value, &["signature", "thought_signature", "data"]);
+        // A display row takes the words of an encrypted thought from its block. The page still has
+        // them in `reasoning_summaries`.
+        if let Some(parts) = value.get_mut("parts").and_then(Value::as_array_mut) {
             if hides {
-                // A display row takes the words of an encrypted thought from its block. The page
-                // still has them in `reasoning_summaries`.
-                if let Some(parts) = value["parts"].as_array_mut() {
-                    parts.retain(|part| part["type"] != "reasoning" && part["type"] != "other");
-                }
+                parts.retain(|part| part["type"] != "reasoning" && part["type"] != "other");
             }
         }
     }
@@ -185,18 +194,87 @@ type Forgive = fn(&mut Said, &mut Said, bool);
 
 /// Compares what was said `before` with what is said `after`, of each message that was there.
 fn same(when: &str, before: &BTreeMap<u64, Said>, after: &BTreeMap<u64, Said>, forgive: Forgive) {
-    let twins = before.values().any(repeats_an_id);
+    let twins = before
+        .values()
+        .any(|said| said.contains_key("plain") && repeats_an_id(said));
+    let mut differ = Vec::new();
     for (ordinal, before) in before {
         let mut before = before.clone();
         let mut after = after[ordinal].clone();
         forgive(&mut before, &mut after, twins);
         for (place, before) in &before {
-            assert_eq!(
-                &after[place], before,
-                "message {ordinal} on a {place} page, {when}"
-            );
+            let mut names: BTreeSet<_> = before.as_object().unwrap().keys().collect();
+            names.extend(after[place].as_object().unwrap().keys());
+            for name in names {
+                let [before, after] = [&before[name], &after[place][name]];
+                if before != after {
+                    let what = format!("{name} of message {ordinal} on a {place} page");
+                    differ.push(format!("{what}: {before} became {after}"));
+                }
+            }
         }
     }
+    assert!(differ.is_empty(), "{when}:\n{}", differ.join("\n"));
+}
+
+/// Another runner can seal rows that this module wrote, and then hands the chat back. Its rows have
+/// a reader of their own. `open` is what a page says of the rows of `session` while they are open,
+/// and that reader says the same of them.
+async fn same_when_closed<B: SessionBackend>(session: &Session<B>, open: &BTreeMap<u64, Said>) {
+    let entries = session.entries(1, open.len()).await.unwrap();
+    let rows = entries.iter().map(|entry| broca_neutral::ClosedRow {
+        message: &entry.message,
+        facts: entry.state.facts.as_deref().unwrap(),
+        turn: entry.state.turn.as_deref(),
+    });
+    let mut rows = broca_neutral::read_closed(&rows.collect::<Vec<_>>())
+        .unwrap()
+        .into_iter();
+    // A page of closed rows is made the same way, up to what its rows say.
+    let mut request = crate::store_reads::PageRequest {
+        from_ordinal: Some(1),
+        include_display_facts: true,
+        include_rich_ui: true,
+        include_reply_method: true,
+        without_imported_facts: true,
+        ..Default::default()
+    };
+    let nothing = MemoryParts::default();
+    let mut closed = BTreeMap::new();
+    while closed.len() < open.len() {
+        let page = crate::store_read::page(session, &nothing, None, &request, Some(None)).await;
+        for mut message in page.unwrap().response.messages {
+            let row = rows.next().unwrap();
+            crate::chat_parts::closed_rows::set_closed(
+                &mut message,
+                row.facts,
+                &row.entry,
+                &request,
+            )
+            .unwrap();
+            request.from_ordinal = Some(message.ordinal + 1);
+            let said = Said::from([("read", json!(message))]);
+            closed.insert(message.ordinal, said);
+        }
+    }
+    let open = open.iter().map(|(ordinal, said)| {
+        let read = said["read"].clone();
+        (*ordinal, Said::from([("read", read)]))
+    });
+    same("closed", &open.collect(), &closed, |open, closed, _| {
+        // A call that ended without an answer, and without a word for why, was interrupted. The page
+        // of an open row says so, and that of a closed one leaves it to its reader.
+        for said in [open, closed]
+            .into_iter()
+            .flat_map(|said| said.values_mut())
+        {
+            let times = said.get_mut("tool_times").and_then(Value::as_array_mut);
+            for time in times.into_iter().flatten() {
+                let time = time.as_object_mut().unwrap();
+                time.retain(|_, said| *said != "interrupted");
+            }
+        }
+    });
 }
 
 /// Moves the whole chat of `session` into a new session. From there it goes to another runner,
@@ -220,6 +298,13 @@ pub(super) async fn stay_the_same<B: SessionBackend>(
     let mut here = super::moved(&out, media, false, form, model).await;
     let after = said(&here.session, &nothing).await;
     same("after a move", &before, &after, moved);
+    // A page can start at the results of a call, or at a message that went out with one.
+    if before.len() < 30 {
+        let alone = said_on_pages_of(Some(1), &here.session, &nothing).await;
+        same("on a page of its own", &after, &alone, |_, _, _| {});
+    }
+
+    same_when_closed(&here.session, &after).await;
 
     let mut out = entries_of(&here.session).await;
     let last = out.last().unwrap().source_entry;

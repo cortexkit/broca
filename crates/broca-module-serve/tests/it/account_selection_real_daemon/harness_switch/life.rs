@@ -1,6 +1,6 @@
 //! One chat's life across four sessions of the module, opened after every step the way an app
 //! opens it, and the recording of it that other modules read
-//! (`tests/samples/moved-chat-v1`).
+//! (`tests/samples/moved-chat-v1.1`).
 
 use super::*;
 use std::collections::BTreeMap;
@@ -15,7 +15,7 @@ const PROJECT: &str = "/example/project";
 /// The time in the recorded module, which stands still there.
 const NOW_MS: u64 = 1_767_225_600_000;
 
-const SAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/samples/moved-chat-v1");
+const SAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/samples/moved-chat-v1.1");
 
 /// The steps in order, as the folders of the recording are called.
 const STEPS: [&str; 8] = [
@@ -72,6 +72,66 @@ fn opened(step: &str, replies: [&[u8]; 3]) -> Option<HeadMeta> {
     let shown = serde_json::to_value(history.messages.last().unwrap()).unwrap();
     assert_eq!(shown["ordinal"], newest, "{step}: {shown}");
     Some(head)
+}
+
+/// Checks that every message which an app had before a step is the same after it, on a page and as
+/// a display row. `files` has what was answered at both steps. `moved` says that the chat got
+/// another session in between.
+fn same_messages(files: &Files, [before, after]: [&str; 2], moved: bool) {
+    let messages = |step: &str, method: &str| -> BTreeMap<String, Value> {
+        let reply = &files[&format!("{step}/{method}.reply.json")];
+        let mut reply: Value = serde_json::from_slice(reply).unwrap();
+        let Value::Array(messages) = reply["result"]["messages"].take() else {
+            panic!("{step}: {method} has no messages");
+        };
+        let by_mid = messages.into_iter().map(|mut message| {
+            if moved {
+                // Which model wrote a reply travels only when reads say it
+                // (`broca_protocol::REPLY_MODEL_SERVED`). What a reply refers to is known in the
+                // session that ran it.
+                for (within, name) in [
+                    ("/message", "origin"),
+                    ("/row", "model"),
+                    ("/row", "output_refs"),
+                ] {
+                    let within = message.pointer_mut(within).and_then(Value::as_object_mut);
+                    within.map(|within| within.remove(name));
+                }
+            }
+            (message["mid"].as_str().unwrap().to_owned(), message)
+        });
+        by_mid.collect()
+    };
+    for method in ["session.read", "session.history"] {
+        let [had, has] = [before, after].map(|step| messages(step, method));
+        let mut kept = 0;
+        for (mid, had) in &had {
+            if let Some(has) = has.get(mid) {
+                kept += 1;
+                assert_eq!(
+                    has, had,
+                    "{method}: message {mid}, from {before} to {after}"
+                );
+            }
+        }
+        assert!(
+            kept > 0,
+            "{method}: no message is in both, from {before} to {after}"
+        );
+    }
+}
+
+/// [`same_messages`] over the whole life of the chat.
+fn every_message_stays(files: &Files) {
+    for (before, after, moved) in [
+        (0, 1, false),
+        (1, 2, true),
+        (2, 4, false),
+        (4, 6, true),
+        (6, 7, false),
+    ] {
+        same_messages(files, [STEPS[before], STEPS[after]], moved);
+    }
 }
 
 impl Switch {
@@ -147,6 +207,7 @@ impl Switch {
         let newest = head.last_ordinal.unwrap();
         assert_eq!(ordinals, (1..=newest).map(Some).collect::<Vec<_>>());
         assert!(next_is_none(steps));
+        every_message_stays(&files);
         files
     }
 
@@ -231,6 +292,7 @@ fn the_recorded_chat_opens_after_every_step() {
     let readme = String::from_utf8(read("README.md")).unwrap();
     let mut named = std::collections::BTreeSet::from(["README.md".to_owned()]);
     let mut heads = Vec::new();
+    let mut files = Files::new();
     for step in STEPS {
         assert!(readme.contains(step), "{step}");
         let replies = opening().map(|(method, params)| {
@@ -239,6 +301,7 @@ fn the_recorded_chat_opens_after_every_step() {
             assert_eq!(asked, json!({"method": method, "params": params}));
             let reply = format!("{step}/{method}.reply.json");
             let bytes = read(&reply);
+            files.insert(reply.clone(), bytes.clone());
             named.extend([request, reply]);
             bytes
         });
@@ -255,6 +318,7 @@ fn the_recorded_chat_opens_after_every_step() {
         .map(|head| head.last_ordinal)
         .collect();
     assert!(newest.is_sorted(), "the chat only grows: {newest:?}");
+    every_message_stays(&files);
 
     let sums = String::from_utf8(read("SHA256SUMS")).unwrap();
     let mut summed = std::collections::BTreeSet::new();

@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use broca_core::compaction_v2::protocol::part::PartBody;
+use broca_core::compaction_v2::protocol::part::{PartBody, Seal};
 use broca_core::compaction_v2::protocol::read::Entry;
 use broca_neutral::{carries_results, served_entry, ClosedRow};
 use broca_protocol::tags::PartTags;
@@ -292,14 +292,10 @@ pub(crate) fn serve(
         if !closed.listed {
             continue;
         }
-        let mut facts = serde_json::from_value(Value::Object(closed.facts)).map_err(|error| {
+        set_closed(&mut message, closed.facts, &closed.entry, request).map_err(|error| {
             tracing::warn!(ordinal = message.ordinal, %error, "a closed row's facts can't be read");
             rows.fail(PartError::Unsupported)
         })?;
-        add_what_parts_say(&mut facts, &closed.entry);
-        name_parts(&mut facts, message.ordinal).ok_or_else(|| rows.fail(PartError::Unsupported))?;
-        keep_frames_that_fit(&mut facts, &message.message, message.ordinal);
-        set(&mut message, facts, request);
         // For this module's own readers of a page, which look up what a number names.
         message.message.set_tags(Some(Arc::new(PartTags {
             parts: closed.shown,
@@ -311,6 +307,25 @@ pub(crate) fn serve(
     Ok(())
 }
 
+/// Puts what a closed row says beside `message` into it, as far as `request` asks for it: `facts`,
+/// and what stands in the parts of `entry`.
+pub(crate) fn set_closed(
+    message: &mut SessionReadMessage,
+    facts: Map<String, Value>,
+    entry: &Entry,
+    request: &crate::store_reads::PageRequest,
+) -> Result<(), String> {
+    let mut facts: Facts =
+        serde_json::from_value(Value::Object(facts)).map_err(|error| error.to_string())?;
+    add_what_parts_say(&mut facts, entry);
+    name_parts(&mut facts, message.ordinal).ok_or(NO_PART)?;
+    keep_frames_that_fit(&mut facts, &message.message, message.ordinal);
+    set(message, facts, request);
+    Ok(())
+}
+
+const NO_PART: &str = "a fact names no part";
+
 /// Puts `facts`, what a row of an open session that came along with its chat says beside `message`,
 /// into it, as far as `request` asks for them. The parts of the row are named by their positions.
 pub(crate) fn set_open(
@@ -320,7 +335,7 @@ pub(crate) fn set_open(
 ) -> Result<(), String> {
     let mut facts: Facts =
         serde_json::from_value(Value::Object(facts)).map_err(|error| error.to_string())?;
-    name_parts(&mut facts, message.ordinal).ok_or("a fact names no part")?;
+    name_parts(&mut facts, message.ordinal).ok_or(NO_PART)?;
     keep_frames_that_fit(&mut facts, &message.message, message.ordinal);
     if !request.include_display_facts {
         // An open session's own rows show these two only with the other display facts.
@@ -342,7 +357,8 @@ pub(crate) fn part_name(ordinal: u64, at: usize) -> String {
 }
 
 /// Adds the facts that a harness's own row had in the message itself, which the converter gives as
-/// the entry's parts: the name of a file, and that the model provider ran a call.
+/// the entry's parts: the name of a file, that the model provider ran a call, and the summary of a
+/// thought that the provider encrypted, whose words a page's message has no place for.
 fn add_what_parts_say(facts: &mut Facts, entry: &Entry) {
     let mut times = std::mem::take(&mut facts.tool_times).into_iter().peekable();
     for part in &entry.parts {
@@ -360,6 +376,15 @@ fn add_what_parts_say(facts: &mut Facts, entry: &Entry) {
                 if let Some(mut time) = time {
                     time.provider_executed = ran;
                     facts.tool_times.push(time);
+                }
+            }
+            PartBody::Reasoning {
+                text: Some(words), ..
+            } if part.seal == Seal::Encrypted => {
+                if let Ok(at) = part.id.parse() {
+                    let summaries = &mut facts.reasoning_summaries;
+                    summaries.push(read::ReasoningSummary::new(at, words.to_string()));
+                    summaries.sort_by_key(|summary| summary.part);
                 }
             }
             _ => {}
