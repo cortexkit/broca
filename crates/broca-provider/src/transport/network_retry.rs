@@ -66,7 +66,7 @@ impl NetworkRetry {
                 .min(remaining);
             record_decision("retrying", "network_wait");
             if backoff
-                .wait(request.run_id.as_deref(), &error, delay, next_attempt)
+                .wait_for_network(request.run_id.as_deref(), &error, delay, next_attempt)
                 .await
                 .is_none()
             {

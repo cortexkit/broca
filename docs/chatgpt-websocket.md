@@ -145,7 +145,8 @@ Both schedules make an exception when no connection could be made and no model r
 written. The step retries for up to 30 minutes from the first such failure, with jittered
 backoff capped at 60 seconds. The retries do not spend the ordinary send or waiting budgets.
 If the cutoff arrives without a connection, the step ends with transient `connection_failed`;
-no new attempt starts at or after the cutoff. A failed WebSocket upgrade followed by an HTTPS
+no new attempt starts at or after the cutoff. While a step waits for a connection, its
+`awaits.message` is the runner's "Waiting for the network." A failed WebSocket upgrade followed by an HTTPS
 connect failure qualifies, since the upgrade carries no model input. A failed request that may
 have written its body or sent its WebSocket request frame does not qualify.
 The usual cancellation, receiver closure and shutdown seal stop the wait. An accepting drain
