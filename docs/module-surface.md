@@ -484,6 +484,8 @@ Display rows alone expose the output-reference descriptors from §9.13: the repl
 set on `row.output_refs`, and each opted-in call's set on its tool-call part.
 A reply's row has none of them while a reference in it leads into an earlier part of the chat that
 can't be read; `session.output_refs` then refuses that reply's set as `sealed_part_unreadable`.
+An output that an import or a move brought resolves like the session's own, by the number that the
+request behind the reply showed. A number that this request's compaction view hid is `unknown_tag`.
 Default `session.read`, `run.status`, stored messages and subscribe bytes are unchanged.
 
 Read-entry `written_at` is an optional Unix-millisecond time in the **entry envelope**, never

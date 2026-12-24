@@ -6,6 +6,7 @@
 use cortexkit_compaction_view::render::{self, PlanItem, RenderPlan};
 use std::collections::HashMap;
 
+use super::protocol::view::{EditOp, View};
 use super::protocol::{notice::Conditions, read::Entry};
 
 /// The numbers the session's next request shows, keyed by `(mid, part id)`. That request
@@ -74,6 +75,27 @@ fn next_render_plan(
     let edits = render::edits_for_transcript(entries, edits);
     render::plan(entries, &edits)
         .map_err(|error| format!("next request render plan refused: {error:?}"))
+}
+
+/// Whether a request under `view` showed part number `tag` of `entry`, which stands after the
+/// view's cut: not when the view leaves the part or its message out, and not when it writes the
+/// part's text itself, because such a text has no number before it.
+pub fn shows(view: &View, entry: &Entry, tag: u64) -> bool {
+    let numbered = entry.parts.iter().find(|part| part.tag == Some(tag));
+    let Some(numbered) = numbered.filter(|part| !part.omitted) else {
+        return false;
+    };
+    !view.edits.iter().any(|edit| match &edit.op {
+        EditOp::Drop { mid, part } => {
+            *mid == entry.mid && part.as_ref().is_none_or(|part| *part == numbered.id)
+        }
+        EditOp::Replace {
+            mid, part, field, ..
+        } => {
+            *mid == entry.mid && *part == numbered.id && matches!(field.as_str(), "text" | "output")
+        }
+        _ => false,
+    })
 }
 
 /// The number `numbers` holds for a template `part_tag` reference. `part` is either the part id

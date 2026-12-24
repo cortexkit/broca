@@ -5,10 +5,13 @@ use cortexkit_role_llm_runner::tag_read::TagReadRequest;
 
 use super::super::tag_map_tests::{later_run, noted_session, seal_before, writer};
 use super::super::tag_read_tests::{
-    mover, movers_run, refusal_code, serve_tag_read, tag_read, the_call,
+    mover, movers_run, published_exports, refusal_code, serve_tag_read, session_to_import,
+    tag_read, the_call,
 };
+use super::named::cited;
 use super::*;
 use crate::store_actor::move_in_tests::{reference, samples::sample, Packed};
+use broca_core::compaction_v2::protocol::view::{Edit, View};
 
 /// The note that went out with the tool's result.
 const NOTE: &str = "a note for the tool";
@@ -16,7 +19,7 @@ const NOTE: &str = "a note for the tool";
 /// Moves `side`'s chat into a new session, in which the messages from run `run`'s input `text` on
 /// are in use. `side` names the new session afterwards. The answer is the key of the old one and
 /// the number of the last closed message.
-async fn moved(side: &mut Side, run: &str, text: &str) -> (BindIdentity, u64) {
+pub(super) async fn moved(side: &mut Side, run: &str, text: &str) -> (BindIdentity, u64) {
     seal_before(side, run, text).await;
     let session = writer(side).await;
     let part = session.sealed_part().await.unwrap().unwrap();
@@ -244,5 +247,140 @@ fn the_border_of_a_move_has_the_digest_that_entries_serve() {
             assert_eq!(served["mid"], json!(newest.mid), "part {at}");
             assert_eq!(served["digest"], json!(newest.digest), "part {at}");
         }
+    });
+}
+
+/// Hands the view `edits` over, which applies at the next request.
+async fn apply(side: &Side, version: u64, edits: Vec<Edit>) {
+    let view = json!({"view": View::seal(version, edits)});
+    let accepted = side
+        .compaction(Some("ck-mc"), "session.apply_view", view)
+        .await;
+    assert_eq!(accepted.unwrap(), json!({"answer": "accepted"}));
+}
+
+/// The one reference in the newest reply, with the text of the output that it opens.
+async fn newest_citation(side: &Side) -> (Value, Option<String>) {
+    let page = history(side, &side.key, json!({"form": "display", "limit": 1})).await;
+    let newest = page["messages"][0]["ordinal"].as_u64().unwrap();
+    let mut cited = cited(side, &side.key, newest).await;
+    assert_eq!(cited.len(), 1);
+    cited.remove(0)
+}
+
+/// A tool's output that is still in use keeps its number when the chat moves, and requests show it.
+/// So a reply can name it, as it could before.
+#[test]
+fn a_reply_names_an_output_that_came_along() {
+    on_a_large_stack("a_reply_names_an_output_that_came_along", || async {
+        let steps = vec![
+            text_step("a4", "It says $$tc(5)."),
+            text_step("b1", "It says $$tc(5)."),
+            text_step("b2", "It says $$tc(5)."),
+        ];
+        let mut side = noted_session(steps).await;
+        later_run(&side, "r3", "third").await;
+        let (before, _) = newest_citation(&side).await;
+        moved(&mut side, "r2", "read a").await;
+        movers_run(&side, "m1", "go on", Some(compacting_manifest(true))).await;
+        let shown = serde_json::to_string(&side.sent().last().unwrap().prompt).unwrap();
+        assert!(shown.contains("file contents"), "{shown}");
+        let (record, output) = newest_citation(&side).await;
+        assert_eq!(output.as_deref(), Some("file contents"));
+        for member in ["tag", "tool", "state", "sha256", "bytes", "format"] {
+            assert_eq!(record[member], before[member], "{member}: {record}");
+        }
+
+        // It does so too once the output is sealed.
+        seal_before(&side, "m1", "go on").await;
+        movers_run(&side, "m2", "again", Some(compacting_manifest(true))).await;
+        let (_, output) = newest_citation(&side).await;
+        assert_eq!(output.as_deref(), Some("file contents"));
+    });
+}
+
+/// A number that the reply's own request didn't show names nothing, wherever the view that hid it
+/// is stored. A reply from before that view keeps what it named.
+#[test]
+fn a_reply_names_no_output_that_its_view_hid() {
+    on_a_large_stack("a_reply_names_no_output_that_its_view_hid", || async {
+        for hidden in ["cut", "message", "part", "output"] {
+            let cites = |step| text_step(step, "It says $$tc(5).");
+            let steps = vec![cites("b1"), cites("b2"), cites("b3")];
+            let mut side = noted_session(steps).await;
+            let (_, border) = moved(&mut side, "r2", "read a").await;
+            let plan = || Some(compacting_manifest(true));
+            movers_run(&side, "m1", "go on", plan()).await;
+            let last_closed = read_one(&side, &side.key, border).await["mid"].clone();
+            let select = json!({"by": "after", "after_ordinal": border});
+            let page = entries(&side, &side.key, select).await.unwrap();
+            let read = page["entries"].as_array().unwrap().iter();
+            let mut read = read.flat_map(|entry| {
+                let parts = entry["parts"].as_array().unwrap().iter();
+                parts.map(move |part| (entry, part))
+            });
+            let (message, part) = read.find(|(_, part)| part["tag"] == 5).unwrap();
+            let (mid, id) = (&message["mid"], &part["id"]);
+            let mut through = &last_closed;
+            let mut edits = match hidden {
+                "cut" => {
+                    through = mid;
+                    vec![]
+                }
+                "message" => vec![json!({"op": "drop", "mid": mid})],
+                "part" => vec![json!({"op": "drop", "mid": mid, "part": id})],
+                _ => vec![
+                    json!({"op": "replace", "mid": mid, "part": id, "field": "output",
+                    "value": "left out", "expect": part["digest"]}),
+                ],
+            };
+            // The view of a chat with closed messages always has a cut, at the last of them or later.
+            edits.push(json!({"op": "cut", "through": through}));
+            let edits = edits.into_iter().map(|mut edit| {
+                edit["since"] = json!(1);
+                serde_json::from_value(edit).unwrap()
+            });
+            apply(&side, 1, edits.collect()).await;
+            movers_run(&side, "m2", "and now", plan()).await;
+            let (record, output) = newest_citation(&side).await;
+            assert_eq!(record["reason"], "unknown_tag", "{hidden}: {record}");
+            assert_eq!(output, None);
+            let page = history(&side, &side.key, json!({"form": "display", "limit": 3})).await;
+            let earlier = page["messages"][0]["ordinal"].as_u64().unwrap();
+            let before = cited(&side, &side.key, earlier).await;
+            assert_eq!(before[0].1.as_deref(), Some("file contents"), "{hidden}");
+        }
+    });
+}
+
+/// The outputs of a chat that came as a file have the numbers that requests show, too.
+#[test]
+fn a_reply_names_an_output_that_a_file_brought() {
+    on_a_large_stack("a_reply_names_an_output_that_a_file_brought", || async {
+        let imported = async |reply: &str| {
+            let mut exports = published_exports().into_iter();
+            let export = exports.find(|(name, _)| name == "thalamus-export-calls-v1/opencode2");
+            let steps = vec![text_step("b1", reply)];
+            let (side, import) = session_to_import(steps, export.unwrap().1).await;
+            let done = side.registry.route_store_command(&side.key, import());
+            let done = done.await.unwrap();
+            assert!(matches!(
+                done,
+                crate::store_import::StoreOutcome::Imported(_)
+            ));
+            movers_run(&side, "r1", "go on", Some(compacting_manifest(true))).await;
+            side
+        };
+        let side = imported("Which output?").await;
+        let select = json!({"by": "after", "after_ordinal": 0});
+        let page = entries(&side, &side.key, select).await.unwrap();
+        let parts = page["entries"].as_array().unwrap().iter();
+        let mut parts = parts.flat_map(|entry| entry["parts"].as_array().unwrap());
+        let part = parts.find(|part| part["output"].as_str().is_some_and(|text| !text.is_empty()));
+        let part = part.expect("the file has a tool's output");
+        let side = imported(&format!("It says $$tc({}).", part["tag"])).await;
+        let (record, output) = newest_citation(&side).await;
+        assert_eq!(output.as_deref(), part["output"].as_str(), "{record}");
+        assert_eq!(record["tool"], part["name"]);
     });
 }

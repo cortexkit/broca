@@ -492,6 +492,20 @@ async fn writing_request<H: ServeHandler + ?Sized>(
                 // it is checked against the message itself, since the index may predate a
                 // lineage change.
                 if at < ordinal {
+                    // An imported message is read without numbers. Its location was found in the
+                    // message itself, but the request needn't have shown it.
+                    let read = messages.entry(at).await?;
+                    let imported = read.is_some_and(|entry| {
+                        entry.run.is_none() && entry.message.part_tags().is_none()
+                    });
+                    if imported {
+                        let session = messages.session;
+                        let showed = messages.handler.request_showed(session, ordinal, number);
+                        if showed.await? {
+                            found.insert(number, (at, index));
+                        }
+                        continue;
+                    }
                     let holds = messages.entry(at).await?.is_some_and(|entry| {
                         entry
                             .message

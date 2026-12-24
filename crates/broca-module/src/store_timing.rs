@@ -66,6 +66,7 @@ pub(crate) fn read_operation(request: &StoreReadRequest) -> Option<&'static str>
         | PlanIdentities
         | TagLocation(_)
         | WritingView { .. }
+        | RequestShowed { .. }
         | OutputRefNamespace
         | RunManifest(_)
         | HeldCalls { .. }
@@ -155,6 +156,7 @@ fn read_kind(request: &StoreReadRequest) -> &'static str {
         Media { .. } => "StoreRead::Media",
         TagLocation(_) => "StoreRead::TagLocation",
         WritingView { .. } => "StoreRead::WritingView",
+        RequestShowed { .. } => "StoreRead::RequestShowed",
         OutputRefNamespace => "StoreRead::OutputRefNamespace",
         RunManifest(_) => "StoreRead::RunManifest",
         PlanChange { .. } => "StoreRead::PlanChange",
