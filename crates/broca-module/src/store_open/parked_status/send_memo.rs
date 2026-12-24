@@ -28,10 +28,10 @@ impl Key {
             StoreReadRequest::RunStatusReply(run) => (Some(run), String::new(), 2),
             // Authorization projects fewer fields than status. Its receipts must not
             // satisfy a later status lookup that expects those omitted fields.
-            StoreReadRequest::AuthorizationRead(access) => {
-                let (run, send) = access.send.as_ref()?;
-                (run.as_ref(), send.clone(), 3)
-            }
+            StoreReadRequest::AuthorizationRead(access) => match (&access.send, &access.run) {
+                (Some((run, send)), _) => (run.as_ref(), send.clone(), 3),
+                (None, run) => (Some(run.as_ref()?), String::new(), 4),
+            },
             _ => return None,
         };
         Some(Self {

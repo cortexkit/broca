@@ -20,12 +20,14 @@
 use broca_session_loop::{compaction, Writer as _};
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::record::{HarnessFrozen, HarnessThawed, Record};
-use broca_session_store::session::NoPartRef;
+use broca_session_store::session::{NoPartRef, PartError};
 use cortexkit_role_llm_runner::sealed::{
-    check_parts, FreezeAnswer, FreezeRequest, FreezeSealedAnswer, FreezeThrough, SealedPart,
+    check_parts, Formats, FreezeAnswer, FreezeRequest, FreezeSealedAnswer, FreezeThrough,
+    SealedPart,
 };
 
 use super::StoreActor;
+use crate::chat_parts::formats::ChatFormats;
 use crate::harness_move::{
     check_caller, check_names, AbortRequest, MoveAnswer, MoveCaller, MoveOutcome, MoveRefusal,
     MoveRequest,
@@ -179,7 +181,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             self.settle_history(&request.request_key).await?;
             if let Some(parts) = self.closed_parts().await? {
                 let fits = self.last_request_fits(sealed.input_limit).await?;
-                answer.sealed = Some(FreezeSealedAnswer::new(parts, fits));
+                let formats = self.formats().await?;
+                answer.sealed = Some(FreezeSealedAnswer::new(parts, fits).with_formats(formats));
             }
         }
         answer.idle = true;
@@ -344,6 +347,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } else {
             Err(MoveRefusal::SealedHistoryUnavailable { reason: unnamed })
         }
+    }
+
+    /// The formats that a reader of the frozen chat has to know. Whoever moves the chat compares
+    /// them with what the new runner reads, so without them there is no answer yet.
+    async fn formats(&self) -> Result<Formats, MoveRefusal> {
+        let chat = ChatFormats::of(&self.session);
+        let of_parts = match &self.earlier_messages {
+            _ if chat.parts.is_empty() => Ok(Formats::new()),
+            Some(earlier) => earlier.formats(&chat.parts).await,
+            None => Err(PartError::Io),
+        };
+        let of_parts = of_parts
+            .map_err(|error| unavailable("the chat's earlier parts could not be read", error))?;
+        Ok(chat.with(&of_parts))
     }
 
     /// The chat's newest message. With none in this session yet, the last one of its earlier parts.

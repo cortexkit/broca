@@ -558,7 +558,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
     }
 
     /// Waits until no seeding reads the session's records any more.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-clock"))]
     pub(crate) async fn finish_seeding(&self) {
         while matches!(self.publisher.lock().unwrap().live, Live::Seeding { .. }) {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;

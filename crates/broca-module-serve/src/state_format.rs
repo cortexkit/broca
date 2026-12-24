@@ -3,6 +3,8 @@
 
 use std::path::Path;
 
+use broca_module_serve::start_databases::StartDatabases;
+
 /// Refuse a state root holding a `state-format` marker: it names a format this build doesn't
 /// run (the removed `broca-state/2` staging format, or another), and a marker is never
 /// permission to read the root as this build's format. The message quotes the marker.
@@ -33,7 +35,10 @@ pub(crate) fn prepare(root: &Path) -> Result<(), String> {
 ///
 /// The raise also gives a root last served by a build that wrote no `format-floor.json` that
 /// file, for every name its feature floor already holds. No session opens before this.
-pub(crate) fn open_run_index(root: &Path) -> Result<broca_store::SqliteStore, String> {
+pub(crate) fn open_run_index(
+    root: &Path,
+    databases: &StartDatabases,
+) -> Result<broca_store::SqliteStore, String> {
     let floor = root.join(broca_records::floor::FEATURE_FLOOR_FILENAME);
     broca_records::floor::raise_floor(&floor, &[broca_records::floor::USAGE_FACTS_FEATURE])
         .map_err(|error| {
@@ -43,7 +48,10 @@ pub(crate) fn open_run_index(root: &Path) -> Result<broca_store::SqliteStore, St
                 broca_records::floor::USAGE_FACTS_FEATURE
             )
         })?;
-    broca_store::SqliteStore::open(root.join("run-index.db"))
+    databases
+        .open(&root.join("run-index.db"), |path| {
+            broca_store::SqliteStore::open(path)
+        })
         .map_err(|error| format!("open run index: {error}"))
 }
 
@@ -93,7 +101,8 @@ mod tests {
         let floor = root.join(FEATURE_FLOOR_FILENAME);
         // Names a session already raised stay; the usage facts name is added beside them.
         std::fs::write(&floor, "record-fields/v1\n").unwrap();
-        let store = open_run_index(&root).unwrap();
+        let store =
+            open_run_index(&root, &StartDatabases::begin(std::time::Duration::ZERO)).unwrap();
         assert_eq!(
             read_floor(&floor).unwrap(),
             ["record-fields/v1", USAGE_FACTS_FEATURE]
@@ -110,7 +119,7 @@ mod tests {
         );
         drop(store);
         // A second start finds the name present and opens the same index.
-        drop(open_run_index(&root).unwrap());
+        drop(open_run_index(&root, &StartDatabases::begin(std::time::Duration::ZERO)).unwrap());
         assert_eq!(read_floor(&floor).unwrap().len(), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -123,7 +132,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         // A directory where the floor file belongs cannot be read or replaced as a floor.
         std::fs::create_dir_all(root.join(FEATURE_FLOOR_FILENAME)).unwrap();
-        let error = match open_run_index(&root) {
+        let error = match open_run_index(&root, &StartDatabases::begin(std::time::Duration::ZERO)) {
             Ok(_) => panic!("the start must stop when the floor cannot be raised"),
             Err(error) => error,
         };

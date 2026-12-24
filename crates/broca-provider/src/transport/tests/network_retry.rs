@@ -357,3 +357,65 @@ async fn network_retry_cancel_interrupts_the_wait_without_model_deadlines() {
         .retry_awaits
         .is_none());
 }
+
+/// A whole step that can't connect says so in its run status each time it waits.
+#[tokio::test]
+async fn a_step_that_cant_connect_says_it_waits_for_the_network() {
+    let server = ScriptedServer::start(Vec::new()).await;
+    let mut provider = retry_test_provider(&server, 0);
+    provider.client.fail_connects.store(128, Ordering::SeqCst);
+    let _waits = use_virtual_retry_waits(&mut provider);
+    provider.retry_clock.virtual_wait_overhead = Some(Duration::ZERO);
+    let progress = Arc::new(Mutex::new(Some(broca_protocol::provider::InFlightStep {
+        report_awaits: true,
+        retry_awaits: None,
+        step_id: StepId(1),
+        started_at_ms: 1,
+        attempt: 0,
+        attempt_started_at_ms: 1,
+        liveness: Default::default(),
+        last_content_at_ms: None,
+        max_content_gap_ms: None,
+        max_content_gap_ended_at_ms: None,
+        request: Default::default(),
+    })));
+    let mut opts = CallOptions::new(Vec::new());
+    opts.step_context = Some(StepContext {
+        run_id: "r1".into(),
+        step_index: 1,
+        session_address: None,
+        credential_id: None,
+        account_ref: None,
+        max_output_tokens: None,
+    });
+    let mut rx = broca_core::Provider::step_with_runtime(
+        &provider,
+        StepId(1),
+        Arc::new(opts),
+        broca_core::provider::StepRuntime {
+            cancel: CancellationToken::new(),
+            deadline: None,
+            seal: None,
+            progress: Some(progress),
+            first_attempt: 0,
+            attempt_hook: None,
+            before_attempt: None,
+        },
+    )
+    .await;
+    let mut waits = 0;
+    while let Some(event) = rx.recv().await {
+        if let NormalizedEvent::Display(DisplayEvent::RunStatus {
+            awaits: Some(awaits),
+            ..
+        }) = event
+        {
+            waits += 1;
+            assert_eq!(
+                serde_json::to_value(awaits).unwrap()["message"],
+                serde_json::json!({"text": "Waiting for the network.", "from": "runner"})
+            );
+        }
+    }
+    assert!(waits > super::super::MAX_ATTEMPTS, "{waits}");
+}

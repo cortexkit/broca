@@ -38,6 +38,7 @@ use crate::store_import_stage::MemoryImportStaging;
 
 mod costs;
 mod list;
+mod pages;
 mod refusals;
 mod reply_model;
 pub(crate) mod samples;
@@ -521,7 +522,7 @@ fn prompt<B: SessionBackend>(session: &Session<B>) -> Vec<Message> {
 /// import itself runs on the way, and what comes out the second time goes in and out unchanged.
 pub(crate) async fn out_and_back<B: SessionBackend>(
     session: &Session<B>,
-    _parts: &dyn Parts,
+    parts: &dyn Parts,
     exported: &[NeutralMessage],
 ) {
     let Some(media) = media_of(session, exported).await else {
@@ -532,6 +533,9 @@ pub(crate) async fn out_and_back<B: SessionBackend>(
         Signatures::Drop => (None, ModelHandle::new("provider", "model")),
     };
     let first = Served::of(session).first;
+    if first == 1 {
+        pages::stay_the_same(session, parts, &media, form, &model).await;
+    }
     for border in [false, true] {
         let mut messages = exported.to_vec();
         // The chat may begin before or after the message that the border puts it behind.

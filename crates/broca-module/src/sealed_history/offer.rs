@@ -13,13 +13,12 @@
 
 use broca_protocol::{BindPrincipal, SendScope};
 use broca_records::floor::HARNESS_FREEZE_FEATURE;
-use broca_session_store::backend::SessionAddr;
-use broca_session_store::session::PartSession;
+use broca_session_store::session::{readable_features, PartSession};
 use cortexkit_role_llm_runner::capabilities::{self, group_ops};
 use cortexkit_role_llm_runner::describe::RoleDescribe;
 use cortexkit_role_llm_runner::harness_move::HarnessMove;
 use cortexkit_role_llm_runner::ops;
-use cortexkit_role_llm_runner::sealed::SealedHistory;
+use cortexkit_role_llm_runner::sealed::{Formats, SealedHistory};
 
 use super::Operation;
 use crate::chat_parts::PartFolder;
@@ -57,6 +56,18 @@ impl HarnessSwitch {
         }
     }
 
+    /// The format names that this build reads in a part of each store. One reader opens the parts
+    /// of every store, so the lists are the same.
+    fn formats(&self) -> Formats {
+        let names: Vec<String> = readable_features()
+            .iter()
+            .copied()
+            .map(Into::into)
+            .collect();
+        let stores = self.reads.iter().cloned();
+        stores.map(|store| (store, names.clone())).collect()
+    }
+
     /// Adds both groups, their members and their operations to `describe`.
     pub fn declare(&self, mut describe: RoleDescribe) -> RoleDescribe {
         describe.capabilities.extend(GROUPS.map(String::from));
@@ -66,7 +77,9 @@ impl HarnessSwitch {
         let harness = || vec![HARNESS.to_owned()];
         describe
             .with_harness_move(HarnessMove::new(harness(), harness()))
-            .with_sealed_history(SealedHistory::new(PART_STORE, self.reads.clone()))
+            .with_sealed_history(
+                SealedHistory::new(PART_STORE, self.reads.clone()).with_formats(self.formats()),
+            )
     }
 }
 
@@ -121,10 +134,6 @@ pub(super) async fn ends_a_move(
     }
     if registry.store_holding(session)?.is_none() || !allowed(session).await? {
         return Ok(false);
-    }
-    let addr = SessionAddr(broca_core::session_addr(session));
-    if runtime.left_mark(&addr)?.is_some() {
-        return Ok(true);
     }
     let Some(view) = runtime.current_view(session).await? else {
         return Ok(false);

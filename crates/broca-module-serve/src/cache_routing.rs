@@ -476,7 +476,12 @@ pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// The mark some Windows editors put at the start of a file they save as UTF-8.
+pub(crate) const BYTE_ORDER_MARK: char = '\u{feff}';
+
+/// `input` without its comments, and without a [`BYTE_ORDER_MARK`] at its start.
 pub(crate) fn strip_jsonc_comments(input: &str) -> String {
+    let input = input.strip_prefix(BYTE_ORDER_MARK).unwrap_or(input);
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     let mut in_string = false;

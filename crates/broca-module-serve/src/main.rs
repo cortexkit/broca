@@ -26,6 +26,15 @@ mod state_format;
 
 const DEFAULT_MODULE_ID: &str = "broca";
 const AUTH_DEADLINE: Duration = Duration::from_secs(2);
+/// The registration channel exists once per process, so its handshake can't be tried again. The
+/// daemon has only just started broca, often together with every other module after a login.
+const CHANNEL_AUTH_DEADLINE: Duration = Duration::from_secs(10);
+/// How often a start tries each of its own connections to the daemon, and the pause in between.
+/// One try gives the connect and the handshake two seconds each, which a slow computer can miss
+/// while all modules start at once. Few and quick tries, because a daemon that is gone must not
+/// keep this process, and the lock on its data folder, in the way of the next one.
+const CONNECT_TRIES: u32 = 4;
+const CONNECT_PAUSE: Duration = Duration::from_millis(250);
 const EMBEDDED_ENGRAM_CATALOG: &[u8] = include_bytes!("../../../engram-catalog.json");
 /// Maximum time a credential-resolving call keeps STARTING work toward the credentials module:
 /// waiting for it to register, and retrying its temporary route-open refusals. Boot never spends
@@ -46,6 +55,10 @@ const SYSTEM_ONE_RELEASE_WAIT: Duration = Duration::from_secs(5);
 /// sends read the session store before it lists every session's head.
 const LEASE_SWEEP_DELAY: Duration = Duration::from_secs(300);
 
+/// Set from the first database a start opens until the start serves. An error in between may come
+/// from damage that no open noticed.
+static OPENING_DATABASES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // Before any thread starts and any large buffer is freed. See the function for why.
     broca_memory_relief::map_large_buffers();
@@ -60,7 +73,18 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let startup_at = Instant::now();
     broca_module::diagnostics::initialize();
     broca_module_serve::serve::initialize_session_readers();
-    run_runtime(serve_main(startup_at))??;
+    let served = run_runtime(serve_main(startup_at))?;
+    // Returning an error only prints it on stderr, so without this line broca's log ends with no
+    // reason for the stop. Before the logger is installed the line goes nowhere.
+    if let Err(error) = &served {
+        tracing::error!(target: "lifecycle", %error, "ck-broca stops because of an error");
+        if OPENING_DATABASES.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(root) = broca_module_serve::state_root::resolve_state_root() {
+                broca_module_serve::start_databases::note_failed_start(&root, error);
+            }
+        }
+    }
+    served?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -366,11 +390,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // frees a session's route on close (so the shared connection doesn't leak channels).
     // Every long-lived consumer connection follows the daemon's catalog generation, so the
     // catalog is read again only when it changed (`SubcConnection::follow_catalog`).
-    let tool_conn = Arc::new(
-        SubcConnection::connect(&conn_path)
-            .await
-            .map_err(|e| ServeIoError(format!("tool-plane consumer connect: {e}")))?,
-    );
+    let tool_conn = Arc::new(connect_to_daemon(&conn_path, "tool-plane consumer connect").await?);
     tool_conn.follow_catalog();
     // Whether the daemon admits routes under scopes (`scopes/v1`) decides how an unstamped
     // send into a scoped session is refused. When the question cannot be asked, serve falls
@@ -420,11 +440,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // provider's late results under broca's own principal and hands them to the run's batch.
     // Its feeds ride a consumer connection of their own, apart from the tool routes. Installing
     // this runtime declares held-reply support on dispatch routes in every build.
-    let feed_conn = Arc::new(
-        SubcConnection::connect(&conn_path)
-            .await
-            .map_err(|e| ServeIoError(format!("late-results consumer connect: {e}")))?,
-    );
+    let feed_conn = Arc::new(connect_to_daemon(&conn_path, "late-results consumer connect").await?);
     startup.finished("late_results_consumer_connect");
     feed_conn.follow_catalog();
     let held_resumer = Arc::new(broca_module_serve::held_runtime::LateBoundResumer::default());
@@ -432,6 +448,13 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         Arc::clone(&feed_conn),
         broca_module::late_results_puller::LateResultsIntake::feed_identity(&state_root),
     ));
+    let databases = broca_module_serve::start_databases::StartDatabases::begin(
+        broca_module_serve::start_databases::LOCK_WAIT,
+    );
+    databases.check_after_failed_start(&state_root);
+    OPENING_DATABASES.store(true, std::sync::atomic::Ordering::Relaxed);
+    // This store treats a database it can't open as damaged and makes a new one.
+    databases.wait_for_lock(&state_root.join(broca_module_serve::held_runtime::LATE_RESULTS_DB));
     let held_runtime = broca_module_serve::held_runtime::HeldRuntime::build(
         &state_root,
         feed_conn
@@ -455,7 +478,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let scope_describer = Arc::new(broca_subc::ModuleScopeDescriber::new());
     plane.set_scope_describer(scope_describer.clone());
     startup.finished("late_results_io_install");
-    let index = Arc::new(state_format::open_run_index(&state_root).map_err(ServeIoError)?);
+    let index =
+        Arc::new(state_format::open_run_index(&state_root, &databases).map_err(ServeIoError)?);
     let run_index = Some(index);
     startup.finished("run_index");
     // Load the last-known-good before any admission is possible. The fetch leg gets its own
@@ -480,11 +504,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         broca_memory_relief::note_freed();
     }
     broca_catalog::install_global_catalog_cache(Arc::clone(&catalog_cache));
-    let catalog_conn = Arc::new(
-        SubcConnection::connect(&conn_path)
-            .await
-            .map_err(|e| ServeIoError(format!("catalog consumer connect: {e}")))?,
-    );
+    let catalog_conn = Arc::new(connect_to_daemon(&conn_path, "catalog consumer connect").await?);
     catalog_conn.follow_catalog();
     let catalog_identity = broca_protocol::BindIdentity::new(
         state_root.to_string_lossy().to_string(),
@@ -518,11 +538,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // Admission and execution use the same role adapter and consumer connection. Hook routes
     // are cached by caller session, independently of the tool plane's dispatch routes.
     // Compaction shares this connection but owns a separate role-route cache and channels.
-    let plan_conn = Arc::new(
-        SubcConnection::connect(&conn_path)
-            .await
-            .map_err(|e| ServeIoError(format!("fetch-plan consumer connect: {e}")))?,
-    );
+    let plan_conn = Arc::new(connect_to_daemon(&conn_path, "fetch-plan consumer connect").await?);
     plan_conn.follow_catalog();
     let tool_route_health_plane = Arc::clone(&plane);
     let executor_impl =
@@ -612,11 +628,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             "broca",
             "vault",
         );
-        let vault_conn = Arc::new(
-            SubcConnection::connect(&conn_path)
-                .await
-                .map_err(|e| ServeIoError(format!("vault consumer connect: {e}")))?,
-        );
+        let vault_conn = Arc::new(connect_to_daemon(&conn_path, "vault consumer connect").await?);
         vault_conn.follow_catalog();
         vault_gauge = broca_module_serve::serve::VaultGauge::disconnected();
         // A detached catalog watch keeps health truthful without delaying this module's own
@@ -904,7 +916,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     ));
     let system_one = {
         let store = Arc::new(
-            broca_store::SystemOneStore::open(state_root.join("system-one.db"))
+            databases
+                .open(&state_root.join("system-one.db"), |path| {
+                    broca_store::SystemOneStore::open(path)
+                })
                 .map_err(|e| ServeIoError(format!("open System One batch store: {e}")))?
                 .with_feature_floor(state_root.join(broca_records::FEATURE_FLOOR_FILENAME)),
         );
@@ -1017,7 +1032,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         )),
     ));
     let grants_store = Arc::new(
-        broca_store::grants::GrantsStore::open(state_root.join("grants.db"))
+        databases
+            .open(&state_root.join("grants.db"), |path| {
+                broca_store::grants::GrantsStore::open(path)
+            })
             .map_err(|error| ServeIoError(format!("open grants store: {error}")))?
             .with_feature_floor(state_root.join(broca_records::FEATURE_FLOOR_FILENAME)),
     );
@@ -1257,6 +1275,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         })
     };
     startup.finished("start_background_services");
+    OPENING_DATABASES.store(false, std::sync::atomic::Ordering::Relaxed);
     let serving = broca_module_serve::serve::serve_supervised(
         &conn_path,
         gated.connection,
@@ -1575,11 +1594,17 @@ fn move_settings_file(old: Option<&std::path::Path>) -> Result<std::path::PathBu
         }
         rewrite::Moved::InPlace {
             rewritten,
+            not_rewritten,
             stale_old,
-        } => match rewritten {
-            Some(done) => (done.notes, Some(done.saved), stale_old),
-            None => (Vec::new(), None, stale_old),
-        },
+        } => {
+            if let Some(error) = not_rewritten {
+                tracing::warn!(target: "config", file = %new.display(), %error, "broca.jsonc can't be read as settings; left as it is");
+            }
+            match rewritten {
+                Some(done) => (done.notes, Some(done.saved), stale_old),
+                None => (Vec::new(), None, stale_old),
+            }
+        }
     };
     for note in &notes {
         tracing::warn!(
@@ -1797,10 +1822,31 @@ async fn registered_stream(
         return Ok(Box::new(connect(conn_path).await?));
     };
     let conn = connection_file::read(conn_path).map_err(|e| ServeIoError(e.to_string()))?;
-    authenticate_client(&mut channel, &conn, AUTH_DEADLINE)
+    authenticate_client(&mut channel, &conn, CHANNEL_AUTH_DEADLINE)
         .await
         .map_err(|e| ServeIoError(format!("authenticate on the registration channel: {e}")))?;
     Ok(channel)
+}
+
+/// Opens one of the connections broca keeps to the daemon while it builds itself. An error here
+/// ends the start, and after four quick ends the daemon waits ten minutes before the next.
+async fn connect_to_daemon(
+    conn_path: &Path,
+    purpose: &'static str,
+) -> Result<SubcConnection, ServeIoError> {
+    let mut tries = 1;
+    loop {
+        match SubcConnection::connect(conn_path).await {
+            Ok(connection) => return Ok(connection),
+            Err(error) if tries < CONNECT_TRIES => {
+                tracing::warn!(target: "lifecycle", tries, purpose, %error,
+                    "a connection to the daemon failed during the start; trying again");
+                tries += 1;
+                tokio::time::sleep(CONNECT_PAUSE).await;
+            }
+            Err(error) => return Err(ServeIoError(format!("{purpose}: {error}"))),
+        }
+    }
 }
 
 async fn connect(conn_path: &PathBuf) -> Result<TcpStream, ServeIoError> {
@@ -1822,6 +1868,77 @@ async fn connect(conn_path: &PathBuf) -> Result<TcpStream, ServeIoError> {
 mod endpoint_connect_tests {
     use super::*;
     use subc_transport::connection_file::{ConnectionInfo, Endpoint, SCHEMA_VERSION};
+
+    /// Serves `listener` as the daemon's handshake would, after dropping the first `dropped`
+    /// connections, and answers how many arrived once `broca` has finished.
+    async fn connect_with_dropped_handshakes(
+        dropped: u32,
+    ) -> (Result<SubcConnection, ServeIoError>, u32) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let key = vec![0x5c; 32];
+        let path = broca_test_support::scratch_root().join(format!(
+            "start-connect-{}-{dropped}.json",
+            std::process::id()
+        ));
+        connection_file::write_atomic(
+            &path,
+            &ConnectionInfo {
+                schema: SCHEMA_VERSION,
+                wire_version: None,
+                endpoints: vec![Endpoint {
+                    host: "127.0.0.1".into(),
+                    port: listener.local_addr().unwrap().port(),
+                }],
+                key: key.clone(),
+                daemon_id: [0xc5; 16],
+                pid: std::process::id(),
+                daemon_ver: "test".into(),
+            },
+        )
+        .unwrap();
+        let arrived = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = Arc::clone(&arrived);
+        let server = tokio::spawn(async move {
+            let mut open = Vec::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < dropped {
+                    continue;
+                }
+                subc_transport::authenticate_server(
+                    &mut stream,
+                    &key,
+                    &[0xc5; 16],
+                    "test",
+                    broca_test_support::STAND_IN_AUTH_DEADLINE,
+                )
+                .await
+                .unwrap();
+                open.push(stream);
+            }
+        });
+        let connected = connect_to_daemon(&path, "test connect").await;
+        server.abort();
+        std::fs::remove_file(path).unwrap();
+        (connected, arrived.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// A handshake the daemon was too busy for doesn't end the start, and a daemon that never
+    /// answers ends it after a few tries, with the connection's purpose in the error.
+    #[tokio::test]
+    async fn a_start_tries_a_failed_daemon_connection_again() {
+        let (connected, arrived) = connect_with_dropped_handshakes(2).await;
+        connected.expect("the third handshake succeeds");
+        assert_eq!(arrived, 3);
+        let (refused, arrived) = connect_with_dropped_handshakes(u32::MAX).await;
+        let Err(refused) = refused else {
+            panic!("no handshake was answered");
+        };
+        assert!(refused.to_string().contains("test connect: "), "{refused}");
+        assert_eq!(arrived, CONNECT_TRIES);
+    }
 
     #[tokio::test]
     async fn ipv6_endpoint_connects_after_failed_first() {

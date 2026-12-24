@@ -294,6 +294,75 @@ fn seqs(records: Vec<Record>) -> Vec<(u64, Record)> {
         .collect()
 }
 
+/// A pass leaves every session alone while the clock is far past the last one, and the same pass
+/// deletes the expired session once the clock is believable.
+#[tokio::test]
+async fn a_pass_deletes_nothing_by_a_clock_that_jumped() {
+    let rig = Rig::new("clock-jumped", Duration::from_secs(60)).await;
+    let key = rig.key("expired");
+    let records = [
+        store_start("r1", Some(SECONDS), STARTED_MS),
+        store_end("r1", ENDED_MS),
+        store_billed("r1"),
+    ];
+    rig.seed(&key, &records, false).await;
+    // The last pass was in 1970, so the clock is decades ahead of it.
+    let saved = rig.ephemeral().join("retention-clock.json");
+    std::fs::write(&saved, format!(r#"{{"believed_ms":{ENDED_MS}}}"#)).unwrap();
+    let (mut since_full, mut startup) = (0, true);
+    rig.registry
+        .retention_pass(&rig.service, false, &mut since_full, &mut startup)
+        .await;
+    assert!(rig.holds(&key), "a clock that jumped deleted a session");
+    assert_eq!((since_full, startup), (0, true), "the pass was skipped");
+
+    std::fs::remove_file(&saved).unwrap();
+    rig.registry
+        .retention_pass(&rig.service, false, &mut since_full, &mut startup)
+        .await;
+    assert!(!rig.holds(&key), "a believed clock deletes the session");
+}
+
+/// The first pass after an update finds no time saved by an earlier one. If the clock is two years
+/// ahead just then, the kept deadlines the older version wrote are the only witness.
+#[tokio::test]
+async fn the_first_pass_after_an_update_deletes_nothing_by_a_clock_that_jumped() {
+    let rig = Rig::new("clock-first", Duration::from_secs(60)).await;
+    let key = rig.key("expired");
+    let records = [
+        store_start("r1", Some(SECONDS), STARTED_MS),
+        store_end("r1", ENDED_MS),
+        store_billed("r1"),
+    ];
+    rig.seed(&key, &records, false).await;
+    let saved = rig.ephemeral().join("retention-clock.json");
+    let kept = rig.ephemeral().join("retention-deadlines.json");
+    std::fs::write(&kept, br#"{"format":1,"sessions":{}}"#).unwrap();
+    let written = |ago: Duration| {
+        std::fs::File::options()
+            .write(true)
+            .open(&kept)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - ago)
+            .unwrap();
+    };
+    written(Duration::from_secs(2 * 365 * 24 * 60 * 60));
+    assert!(!saved.exists(), "nothing has saved a time yet");
+    let (mut since_full, mut startup) = (0, true);
+    rig.registry
+        .retention_pass(&rig.service, false, &mut since_full, &mut startup)
+        .await;
+    assert!(rig.holds(&key), "a clock that jumped deleted a session");
+
+    // With deadlines written an hour ago the same first pass deletes it.
+    written(Duration::from_secs(60 * 60));
+    std::fs::remove_file(&saved).unwrap();
+    rig.registry
+        .retention_pass(&rig.service, false, &mut since_full, &mut startup)
+        .await;
+    assert!(!rig.holds(&key), "a believed clock deletes the session");
+}
+
 /// A session's retention policy, last activity and deadline, as its run starts, queued sends,
 /// steers, ends and pauses decide them.
 #[test]
@@ -803,8 +872,10 @@ async fn run_result_sender_admission_recognizes_proven_deletion_after_a_head_loo
 
     let (rig, key, head) = swept_retention_seconds_session("result-expired-admission").await;
     fail_head_metadata_probe(head, 303, || {});
+    let mut access = seconds_read_access(flow_only_principal());
+    access.op = "run.result".into();
     rig.registry
-        .authorize_run_result(&key, Some(&flow_only_principal()))
+        .authorize_session_read(&key, &access)
         .await
         .unwrap();
 }
@@ -846,6 +917,7 @@ fn seconds_read_access(
         principal: Some(principal),
         op: "session.read".into(),
         send: None,
+        run: None,
     }
 }
 
@@ -910,7 +982,7 @@ async fn assert_seconds_head_error_stays_open_failed(
         );
     };
     let principal = flow_only_principal();
-    for op in ["session.read", "session.head"] {
+    for op in ["session.read", "session.head", "run.result"] {
         let mut access = seconds_read_access(principal.clone());
         access.op = op.into();
         inject();
@@ -921,13 +993,6 @@ async fn assert_seconds_head_error_stays_open_failed(
                 .unwrap_err(),
         );
     }
-    inject();
-    unchanged(
-        rig.registry
-            .authorize_run_result(key, Some(&principal))
-            .await
-            .unwrap_err(),
-    );
     inject();
     unchanged(rig.registry.check_migration(key, false).await.unwrap_err());
     inject();
@@ -1639,6 +1704,40 @@ async fn a_pass_between_full_passes_deletes_only_sessions_whose_kept_deadline_ca
         vec![unlisted.clone()]
     );
     assert!(!rig.holds(&unlisted));
+}
+
+/// The file a person attached is staged unencrypted beside the sessions, and is deleted once its
+/// time is up, without waiting for somebody to attach another.
+#[tokio::test]
+async fn retention_pass_removes_expired_uploads() {
+    use cortexkit_role_llm_runner::attachments::UploadBeginRequest;
+    use sha2::{Digest, Sha256};
+    let rig = Rig::new("upload-expiry", Duration::from_secs(600)).await;
+    // A root nothing was uploaded under has nothing to remove.
+    rig.registry.sweep_once(0).await.unwrap();
+    broca_core::media_uploads::create_upload_directories(&rig.root).unwrap();
+    let uploads = broca_core::media_uploads::Uploads::at(&rig.root);
+    let session = broca_protocol::BindIdentity::new("", "runner", "uploads");
+    let now = broca_core::clock::epoch_millis().unwrap() / 1000;
+    let bytes = b"a private photo";
+    let upload = |at: u64| {
+        let request = UploadBeginRequest::new(
+            "image/png",
+            bytes.len() as u64,
+            format!("{:x}", Sha256::digest(bytes)),
+        );
+        let id = uploads.begin(&session, &request, at).unwrap().upload_id;
+        uploads.append(&session, &id, 0, bytes, at).unwrap();
+        uploads.commit(&session, &id, at).unwrap();
+        ["objects", "refs"].map(|folder| rig.root.join("media-uploads").join(folder).join(&id))
+    };
+    // Begun first: beginning an upload removes the expired ones itself.
+    let fresh = upload(now);
+    let old = upload(now - 2 * 60 * 60);
+    assert!(old.iter().chain(&fresh).all(|path| path.exists()));
+    rig.registry.sweep_once(0).await.unwrap();
+    assert!(old.iter().all(|path| !path.exists()), "{old:?}");
+    assert!(fresh.iter().all(|path| path.exists()), "{fresh:?}");
 }
 
 #[tokio::test]

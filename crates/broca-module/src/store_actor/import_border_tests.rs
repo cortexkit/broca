@@ -14,7 +14,7 @@ use broca_session_store::backend::SessionBackend as _;
 use broca_session_store::head::{EarlierPart, SessionBeginning, SessionStart};
 use broca_session_store::record::{EntryFacts, Input, Placement};
 use broca_session_store::session::{
-    Carry, PartRef, PartThrough, RevertRefusal, Reverted, SealedPart, GRACE_MS,
+    Carry, PartError, PartRef, PartThrough, RevertRefusal, Reverted, SealedPart, GRACE_MS,
 };
 use cortexkit_role_llm_runner::errors::SealedHistoryRefusal;
 use serde_json::{json, Value};
@@ -70,6 +70,13 @@ impl EarlierMessages for Stores {
             }
         }
         Ok(None)
+    }
+
+    async fn formats(
+        &self,
+        parts: &[EarlierPart],
+    ) -> Result<cortexkit_role_llm_runner::sealed::Formats, PartError> {
+        chat_border::OnlyFormats.formats(parts).await
     }
 }
 
@@ -1138,7 +1145,7 @@ async fn a_freeze_applies_a_waiting_view_at_the_border_or_after_it() {
             session = served.await.unwrap();
             assert!(session.operations.view_applied.is_none(), "it waits");
 
-            // No part can be read, and none has to be.
+            // No message of a part can be read, and none has to be.
             let mut actor = finding(session, &parts, &older.stores);
             let answer = actor.freeze_for_move(freeze()).await.unwrap();
             assert!(answer.idle, "{answer:?}");

@@ -2108,13 +2108,19 @@ pub trait ServeHandler: Send + Sync {
             .await
     }
 
-    /// Authorize `run.result` by the session's sender, not by its plan reader list.
-    async fn authorize_run_result(
+    /// Whether the caller may see which account a run of `session` waits for. When that can't be
+    /// told, the caller doesn't see it.
+    async fn sees_awaited_account(
         &self,
         session: &LineageKey,
         principal: Option<&broca_protocol::BindPrincipal>,
-    ) -> Result<(), ServeError> {
-        self.authorize_session(session, principal).await
+    ) -> bool {
+        let access = crate::reader_admission::ReadAccess {
+            principal: principal.cloned(),
+            op: crate::reader_admission::AWAITED_ACCOUNT.into(),
+            ..Default::default()
+        };
+        self.authorize_session_read(session, &access).await.is_ok()
     }
 
     /// Reader policies are served only for sessions kept, or being created, in the session store.
@@ -2941,6 +2947,23 @@ impl ServeHandler for crate::LineageRegistry {
                 .await
         }
         .await;
+        // A deleted session has no content left to protect. Opening an attachment or a quoted
+        // output of one answers as for an id that never existed, which the operation itself says.
+        // So does an answer about a run, which can also match the run id of an expired session.
+        if (crate::reader_admission::opens_content(&access.op)
+            || crate::reader_admission::gives_run_answers(&access.op))
+            && matches!(
+                admission,
+                Err(ServeError::Open(..) | ServeError::UnknownSession | ServeError::Expired { .. })
+            )
+            && self.retention_refusal_without_head(session).is_some()
+        {
+            return broca_core::scope_admission::decide_sender_access(
+                access.principal.as_ref(),
+                None,
+            )
+            .map_err(ServeError::ScopeRefused);
+        }
         if !matches!(access.op.as_str(), "session.read" | "session.head")
             || !matches!(admission, Err(ServeError::Open(..)))
         {
@@ -2958,23 +2981,6 @@ impl ServeHandler for crate::LineageRegistry {
             .map_err(ServeError::ScopeRefused)?;
         self.check_fate_migration(session).await?;
         Err(expired.into())
-    }
-
-    async fn authorize_run_result(
-        &self,
-        session: &LineageKey,
-        principal: Option<&broca_protocol::BindPrincipal>,
-    ) -> Result<(), ServeError> {
-        let admission = self.authorize_session(session, principal).await;
-        if matches!(admission, Err(ServeError::Open(..)))
-            && self.retention_refusal_without_head(session).is_some()
-        {
-            // The deleted session has no sender. Leave the expiry decision to the result read,
-            // which can match the request's run ID after migration and parameter checks.
-            return broca_core::scope_admission::decide_sender_access(principal, None)
-                .map_err(ServeError::ScopeRefused);
-        }
-        admission
     }
 
     async fn fork_prepare(

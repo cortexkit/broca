@@ -203,12 +203,6 @@ impl Direct {
         )
     }
 
-    /// A page as the open actor serves it.
-    pub(super) async fn page(&self) -> StoreReadOutcome {
-        self.reads(StoreReadRequest::Page(PageRequest::of(&Self::opted())))
-            .await
-    }
-
     /// A read of the whole session with its display facts.
     pub(super) fn opted() -> crate::serve::SessionReadRequest {
         opted_request(&bind(), (None, None), (true, false, false))
@@ -226,12 +220,27 @@ impl Direct {
         answer.await.unwrap()
     }
 
+    /// What the open actor answers `request` from memory. Right after it opened, a task still
+    /// projects its log for subscribers, and until that is done it sends a read that needs the
+    /// stream's last cursor to storage.
+    async fn answer_from_memory(&self, request: StoreReadRequest) -> StoreReadReply {
+        broca_test_support::wait_until("the open actor answers from memory", || async {
+            match self.reads(request.clone()).await {
+                StoreReadOutcome::Served(reply) => Ok(*reply),
+                StoreReadOutcome::Stored { position, .. } => {
+                    Err(format!("it sent the read to storage, at {position:?}"))
+                }
+                StoreReadOutcome::Refused(error) => panic!("it refused the read: {error:?}"),
+                StoreReadOutcome::Reopen => panic!("it was closing"),
+            }
+        })
+        .await
+    }
+
     /// `session.head` as the open actor serves it.
     pub(super) async fn head(&self) -> broca_wire::HeadResponse {
-        let StoreReadOutcome::Served(reply) = self.reads(StoreReadRequest::Head).await else {
-            panic!("the open actor answers from memory");
-        };
-        let StoreReadReply::Head(Ok(head)) = *reply else {
+        let reply = self.answer_from_memory(StoreReadRequest::Head).await;
+        let StoreReadReply::Head(Ok(head)) = reply else {
             panic!("a head answers a head");
         };
         head.reply
@@ -239,10 +248,8 @@ impl Direct {
 
     /// Both reads as the open actor serves them.
     pub(super) async fn shown(&self) -> Shown {
-        let StoreReadOutcome::Served(reply) = self.page().await else {
-            panic!("the open actor answers from memory");
-        };
-        let StoreReadReply::Page(Ok(page)) = *reply else {
+        let page = StoreReadRequest::Page(PageRequest::of(&Self::opted()));
+        let StoreReadReply::Page(Ok(page)) = self.answer_from_memory(page).await else {
             panic!("a page answers a page");
         };
         Self::both(&page.response)

@@ -134,6 +134,54 @@ fn a_text_sent_with_a_result_is_sent_with_it_again() {
     );
 }
 
+/// A reply that came along names its run, but this session never ran it. It knows neither what the
+/// run was admitted with nor which part each number stood for. So the reply's row has no
+/// references, which says that they can't be told, and a question for them is refused. An empty set
+/// would say that the reply names nothing, and one made here that it names what doesn't exist.
+#[test]
+fn a_reply_that_came_along_has_no_references() {
+    on_a_large_stack("a_reply_that_came_along_has_no_references", || async {
+        let steps = vec![
+            text_step("a4", "It says $$tc(5)."),
+            text_step("b1", "On it goes."),
+        ];
+        let mut side = noted_session(steps).await;
+        later_run(&side, "r3", "third").await;
+        let shown = async |side: &Side, ordinal: u64| {
+            let request = json!({"form": "display", "from_ordinal": ordinal, "limit": 1});
+            let page = history(side, &side.key, request).await;
+            page["messages"][0]["row"].clone()
+        };
+        let newest = side
+            .registry
+            .read(SessionReadRequest::new(side.key.clone(), None, None));
+        let newest = newest.await.unwrap().messages.pop().unwrap();
+        let before = shown(&side, newest.ordinal).await;
+        assert_eq!(before["output_refs"]["count"], 1);
+
+        moved(&mut side, "r3", "third").await;
+        let after = shown(&side, newest.ordinal).await;
+        assert_eq!(after["text"], before["text"]);
+        assert_eq!(after.get("output_refs"), None);
+        let read = read_one(&side, &side.key, newest.ordinal).await;
+        assert_eq!(read["mid"], json!(newest.mid));
+        assert_eq!(read["run"]["run_id"], "r3");
+
+        movers_run(&side, "m1", "go on", Some(compacting_manifest(true))).await;
+        let own = shown(&side, newest.ordinal + 2).await;
+        let own = own["output_refs"]["set_id"].as_str().unwrap();
+        let (session, message) = own.split_once('/').unwrap();
+        assert_eq!(message, format!("m{}", newest.ordinal + 1));
+        let ask = async |ordinal: u64| {
+            let set = format!("{session}/m{}", ordinal - 1);
+            let list = serde_json::from_value(json!({"set_id": set})).unwrap();
+            side.registry.output_refs(&side.key, &list).await.unwrap()
+        };
+        assert!(ask(newest.ordinal + 2).await.is_ok());
+        assert!(ask(newest.ordinal).await.is_err());
+    });
+}
+
 /// Another model's thinking has no signature that is usable here. A person still reads it, with
 /// the model that thought it. DeepSeek, which gets the reasoning of its own replies as plain text,
 /// doesn't get this one, and a second move takes the words along.

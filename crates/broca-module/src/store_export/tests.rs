@@ -160,30 +160,29 @@ async fn same_as_read<B: SessionBackend>(
                     entry.parts.iter().any(part) || !blocks.is_empty()
                 });
             }
-            let stored = &session.entries(ordinal, 1).await.unwrap()[0].state.facts;
-            let came_in = stored.as_ref().unwrap().imported_display.is_some();
-            for (name, value) in read.as_object().unwrap() {
-                // A read says of a call or notice that came in only what every row can say.
-                let says_less = ["tool_calls", "tool_times", "notices"].contains(&name.as_str());
-                if name == "part_orders" || came_in && says_less {
-                    continue;
-                }
-                assert_eq!(
-                    message.facts.get(name),
-                    Some(value),
-                    "{name} of message {ordinal}"
-                );
+            let mut facts = message.facts.clone();
+            // An export says these in the entry's parts.
+            read.as_object_mut().unwrap().remove("file_names");
+            let times = read.get_mut("tool_times").and_then(Value::as_array_mut);
+            for time in times.into_iter().flatten() {
+                time.as_object_mut().unwrap().remove("provider_executed");
             }
-            let orders = read["part_orders"].as_array().map_or(0, Vec::len);
-            let own = message
-                .facts
-                .get("part_orders")
-                .map_or(0, |orders| orders.as_array().unwrap().len());
-            // Only the converter knows the orders of a row that came in.
-            assert!(
-                came_in || own == orders.min(entry.parts.len()),
-                "orders of {ordinal}"
-            );
+            // The contract's read reply has no member for the harness's own word for why a call
+            // ended, nor for the id that a message was streamed under.
+            facts.remove("live_id");
+            let times = facts.get_mut("tool_times").and_then(Value::as_array_mut);
+            for time in times.into_iter().flatten() {
+                time.as_object_mut().unwrap().remove("reason");
+            }
+            // A block that isn't exported has no order.
+            if let Some(Value::Array(orders)) = read.get_mut("part_orders") {
+                orders.retain(|order| entry.parts.iter().any(|part| order["part"] == part.id));
+                if orders.is_empty() {
+                    assert_eq!(facts.remove("part_orders"), Some(json!([])));
+                    read.as_object_mut().unwrap().remove("part_orders");
+                }
+            }
+            assert_eq!(Value::Object(facts), read, "message {ordinal}");
         }
         from = page.messages.last().unwrap().ordinal + 1;
     }
@@ -522,30 +521,6 @@ fn arrives(
     facts.insert("part_keys".into(), keys.collect());
     if entry.written_at == 0 {
         facts.insert("written_at".into(), json!(0));
-    }
-    // The call's part can say these.
-    if let Some(Value::Array(times)) = facts.get_mut("tool_times") {
-        let calls = entry.parts.iter().filter_map(|part| match &part.body {
-            PartBody::Tool(tool) => Some(tool),
-            _ => None,
-        });
-        for (time, tool) in times.iter_mut().zip(calls) {
-            let time = time.as_object_mut().unwrap();
-            let status = match tool.status {
-                ToolStatus::Completed => "ok",
-                ToolStatus::Denied => "denied",
-                _ => "error",
-            };
-            let end = tool.output.as_ref().map(|_| json!(status));
-            let end = time.get("unanswered").cloned().or(end);
-            if time.get("outcome") == end.as_ref() {
-                time.remove("outcome");
-            }
-            let bytes = tool.output.as_ref().map(|output| json!(output.len()));
-            if time.get("output_bytes") == bytes.as_ref() {
-                time.remove("output_bytes");
-            }
-        }
     }
     facts.entry("tool_calls").or_insert_with(|| json!([]));
     // A kept signature names the model that made it.

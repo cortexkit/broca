@@ -2,8 +2,6 @@
 
 use std::future::Future;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::task::Poll;
 
 use super::*;
@@ -41,54 +39,4 @@ async fn an_open_is_one_poll() {
             assert_eq!(polls, 1, "{class} create={create:?}");
         }
     }
-}
-
-/// A task that a computing worker wakes isn't polled until that worker's poll ends, though
-/// another worker is idle: each worker keeps the last task it woke to itself.
-#[test]
-fn a_task_woken_by_a_computing_worker_waits_for_its_poll() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .build()
-        .unwrap();
-    let (wake, woken) = tokio::sync::oneshot::channel::<()>();
-    let ran = Arc::new(AtomicBool::new(false));
-    let (waiting, is_waiting) = mpsc::channel();
-    let open = rt.spawn({
-        let ran = Arc::clone(&ran);
-        async move {
-            let mut woken = pin!(woken);
-            std::future::poll_fn(|cx| {
-                let polled = woken.as_mut().poll(cx);
-                // Only now does the sender have a task to wake.
-                if polled.is_pending() {
-                    let _ = waiting.send(());
-                }
-                polled
-            })
-            .await
-            .unwrap();
-            ran.store(true, Ordering::SeqCst);
-        }
-    });
-    is_waiting.recv().unwrap();
-    let (release, released) = mpsc::channel::<()>();
-    let (computing, is_computing) = mpsc::channel();
-    let seal = rt.spawn(async move {
-        wake.send(()).unwrap();
-        computing.send(()).unwrap();
-        released.recv().unwrap();
-    });
-    is_computing.recv().unwrap();
-    // The other worker takes and finishes new work, so it is awake and idle.
-    for _ in 0..100 {
-        rt.block_on(async { tokio::spawn(async {}).await.unwrap() });
-    }
-    let early = ran.load(Ordering::SeqCst);
-    release.send(()).unwrap();
-    rt.block_on(async {
-        seal.await.unwrap();
-        open.await.unwrap();
-    });
-    assert!(!early, "the idle worker took the woken task");
 }

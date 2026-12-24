@@ -172,6 +172,15 @@ fn the_spawned_binary_writes_its_logs_under_the_pinned_data_home() {
          operator's real one",
         logs.display()
     );
+    // The log is where a person and a problem report look, so it must hold the reason too.
+    let logged: String = std::fs::read_dir(&logs)
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default())
+        .collect();
+    assert!(
+        logged.contains("providers.deepseek.base_url"),
+        "the log doesn't say why the start was refused: {logged}"
+    );
     let _ = std::fs::remove_dir_all(&data_home);
     let _ = std::fs::remove_file(&path);
 }

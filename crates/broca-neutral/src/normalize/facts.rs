@@ -408,12 +408,14 @@ fn in_call_order(
     }
 }
 
-/// Members of a `tool_times` item that say what the call's part says. They are compared and then
-/// taken off, so that a copy with them equals one without.
+/// Members of a `tool_times` item that say what the call's part says. In a sealed file they are
+/// compared and then taken off, so that a copy with them equals one without. No harness runner
+/// serves them today, so such a file refuses a difference.
 ///
-/// No harness runner serves them today, so a sealed file refuses a difference. Model Runner's say
-/// more than its part: that an error came from a cancel, and the size of a result with its files
-/// counted. A chat that moves keeps those, unless the outcome says the opposite of the part.
+/// Model Runner records how a call ended and how much it gave, and shows both with the call. A chat
+/// that moves keeps them, or its readers would miss them afterwards. They can say more than the
+/// part: that an error came from a cancel, and the size of a result with its files counted. Only an
+/// outcome that says the opposite of the part is refused.
 fn derived(
     ordinal: u64,
     time: &mut Facts,
@@ -439,6 +441,9 @@ fn derived(
             continue;
         };
         if Some(&had) == expected.as_ref() {
+            if unstored == Unstored::LeaveOut && name != "provider_executed" {
+                time.insert(name.into(), had);
+            }
             continue;
         }
         let succeeded = tool.status == ToolStatus::Completed;

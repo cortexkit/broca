@@ -479,6 +479,7 @@ pub mod leaving;
 pub(crate) mod media_head;
 mod moving_in;
 mod parked;
+mod reopen;
 mod run_event_fetch;
 pub mod store_move;
 pub mod store_restore;
@@ -1369,6 +1370,10 @@ impl LineageRegistry {
                 actor_close_reasons: Mutex::default(),
                 idle_warms: Mutex::new(HashMap::new()),
                 idle_warm_stops: Mutex::new(HashSet::new()),
+                #[cfg(test)]
+                reopen_after: std::sync::OnceLock::new(),
+                #[cfg(test)]
+                reopens: AtomicUsize::new(0),
                 batches_in_flight: Arc::new(AtomicUsize::new(0)),
                 retention: std::sync::OnceLock::new(),
                 late_results: std::sync::OnceLock::new(),
@@ -3605,6 +3610,18 @@ impl LineageRegistry {
         {
             tracing::warn!(target: "retention", %error, "request dump sweep did not finish");
         }
+        let uploads = broca_core::media_uploads::Uploads::at(&service.state_root);
+        // Uploads are dated by the system's clock in seconds, as the request that began each was.
+        let now = broca_core::clock::epoch_millis().unwrap_or(0) / 1000;
+        match tokio::task::spawn_blocking(move || uploads.remove_expired(now)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(target: "retention", ?error, "expired uploads could not be removed");
+            }
+            Err(error) => {
+                tracing::warn!(target: "retention", %error, "expired upload sweep did not finish");
+            }
+        }
         let now_ms = if service
             .clock
             .refresh()
@@ -3645,11 +3662,6 @@ impl LineageRegistry {
         let clock = service.clock.clone();
         let poll = clock.poll_changes();
         tokio::pin!(poll);
-        // Kept outside `tokio::select!` so the log-manifest scanner sees the macro.
-        fn log_retention_sweep_deferred() {
-            tracing::warn!(target: "retention", "retention sweep deferred; retrying next pass");
-        }
-
         tokio::select! {
             _ = self.inner.stopping.cancelled() => Ok(()),
             result = &mut poll => result.map_err(|e| OpenError::Open(e.to_string())),
@@ -3661,15 +3673,34 @@ impl LineageRegistry {
                         _ = interval.tick() => false,
                         _ = changes.changed() => true,
                     };
-                    let full;
-                    (full, since_full) = crate::retention::next_pass(since_full, clock_changed);
-                    if self.sweep(service.clock.now_ms(), full, startup).await.is_err() {
-                        log_retention_sweep_deferred();
-                    }
-                    startup = false;
+                    self.retention_pass(&service, clock_changed, &mut since_full, &mut startup)
+                        .await;
                 }
             } => Ok(()),
         }
+    }
+
+    /// One pass of the sweeper, or nothing at all while the computer's clock can't be believed.
+    /// `since_full` and `startup` carry from one pass to the next, and a skipped pass leaves them.
+    pub(crate) async fn retention_pass(
+        &self,
+        service: &crate::retention::RetentionService,
+        clock_changed: bool,
+        since_full: &mut u32,
+        startup: &mut bool,
+    ) {
+        let now_ms = service.clock.now_ms();
+        // Only a test's clock can be moved, and it jumps on purpose.
+        let moved = clock_changed || *service.clock.subscribe().borrow() != 0;
+        if !moved && !service.clock_believed(now_ms) {
+            return;
+        }
+        let full;
+        (full, *since_full) = crate::retention::next_pass(*since_full, clock_changed);
+        if self.sweep(now_ms, full, *startup).await.is_err() {
+            tracing::warn!(target: "retention", "retention sweep deferred; retrying next pass");
+        }
+        *startup = false;
     }
 
     async fn check_authorization_expired(&self, key: &LineageKey) -> Result<(), OpenError> {
@@ -3787,6 +3818,12 @@ struct Inner {
     actor_close_reasons: Mutex<std::collections::BTreeMap<&'static str, u64>>,
     idle_warms: Mutex<HashMap<LineageKey, idle_warm::Scheduled>>,
     idle_warm_stops: Mutex<HashSet<LineageKey>>,
+    /// How soon a session whose write failed is opened again, when a test says so.
+    #[cfg(test)]
+    reopen_after: std::sync::OnceLock<std::time::Duration>,
+    /// How many closed sessions were scheduled to be opened again.
+    #[cfg(test)]
+    reopens: AtomicUsize,
     /// Raised and lowered by the System One batch service (`classify.run` on the classifier
     /// route); read into `batches_in_flight`.
     batches_in_flight: Arc<AtomicUsize>,

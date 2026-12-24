@@ -2373,6 +2373,7 @@ async fn a_running_sessions_stored_read_keeps_no_view_and_projects_no_stream_hea
                 principal: None,
                 op: "send.status".into(),
                 send: Some((Some(RunId(run.into())), key.into())),
+                run: None,
             },
         )
         .await

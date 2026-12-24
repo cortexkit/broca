@@ -256,6 +256,22 @@ mod tests {
         }
     }
 
+    /// Editors on Windows can save the file with a byte order mark. It reads like the same file
+    /// without one, and a rewrite leaves the mark.
+    #[test]
+    fn a_byte_order_mark_changes_nothing() {
+        let file = "\u{feff}{\n  // Mine.\n  \"tool_results\": {\"cut\": true},\n  \"chatgpt_force_https\": true\n}\n";
+        let settings = Settings::parse(file).unwrap();
+        assert_eq!(settings.keys().collect::<Vec<_>>(), ["chatgpt_force_https"]);
+        let (rewritten, _) = super::rewrite::rewritten_text(file).unwrap().unwrap();
+        assert!(
+            rewritten.starts_with("\u{feff}{\n  // Mine.\n"),
+            "{rewritten:?}"
+        );
+        assert!(!rewritten.contains("tool_results"));
+        assert_eq!(super::rewrite::rewritten_text(&rewritten).unwrap(), None);
+    }
+
     #[test]
     fn a_section_keeps_its_default_unless_the_document_sets_it() {
         let settings = Settings::parse(

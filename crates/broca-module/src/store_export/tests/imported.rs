@@ -16,6 +16,10 @@ use cortexkit_role_compaction::part::{
     Attachment, AttachmentItem, FileMedia, OutputFormat, Part, ToolPart,
 };
 use cortexkit_role_compaction::read::Entry;
+use cortexkit_role_llm_runner::attribution::host_frames::{
+    CLAUDE_CODE_MID_TURN as FRAME, CLAUDE_CODE_MID_TURN_HEAD as HEAD,
+    CLAUDE_CODE_MID_TURN_TAIL as TAIL,
+};
 
 use super::*;
 
@@ -67,14 +71,14 @@ fn chat() -> Vec<NeutralMessage> {
         1,
         NeutralRole::User,
         vec![
-            text("0", "<go>read it</go>"),
+            text("0", &format!("{HEAD}read it{TAIL}")),
             Part::new("1", PartBody::File(report)),
         ],
         json!({
             "sender": "prefrontal-core", "send_id": "s-1", "client_message_id": "c-1",
             "run": run, "created_at": 400,
-            "host_frames": [{"part": 0, "code": "queued_message", "head_bytes": 4,
-                "tail_bytes": 5}],
+            "host_frames": [{"part": 0, "code": FRAME, "head_bytes": HEAD.len(),
+                "tail_bytes": TAIL.len()}],
         }),
     );
     words.media = vec![bytes];
@@ -141,7 +145,9 @@ fn chat() -> Vec<NeutralMessage> {
         5,
         NeutralRole::System,
         vec![text("0", "be brief")],
-        json!({"sender": "prefrontal-core", "delivered_as": {"mode": "turn_system"}}),
+        // Every message of a package comes with the keys of its parts.
+        json!({"sender": "prefrontal-core", "delivered_as": {"mode": "turn_system"},
+            "part_keys": ["0"]}),
     );
     // What went out with a result says so by the call's key.
     let steer = message(
@@ -149,7 +155,7 @@ fn chat() -> Vec<NeutralMessage> {
         NeutralRole::User,
         vec![text("0", "one more thing")],
         json!({"sender": "example-module", "delivered_as": {"mode": "tool_result",
-            "call_key": "k-1", "call_carrier": "their-runner"}}),
+            "call_key": "k-1", "call_carrier": "their-runner"}, "part_keys": ["0"]}),
     );
     vec![words, reply, unlisted, unknown, rule, steer]
 }
@@ -326,6 +332,37 @@ async fn an_export_starts_at_the_sessions_first_number() {
         let refused = export(after, through).await;
         assert!(matches!(refused, Err(ExportError::OutOfRange)), "{after}");
     }
+}
+
+/// A message whose display facts are withheld says nothing beside itself, also when its row came
+/// along with a chat and has them. The rows around it say theirs.
+#[tokio::test]
+async fn a_withheld_row_that_came_along_says_nothing() {
+    let mut page = from_one(chat());
+    Arc::make_mut(&mut page.rows[1].facts).no_display_facts = Some(true);
+    let session = goes_on(&page).await;
+    let key = broca_protocol::BindIdentity::new("/project", "store", "s1");
+    let mut request = crate::serve::SessionReadRequest::new(key, Some(1), None);
+    request.include_display_facts = true;
+    request.include_rich_ui = true;
+    let parts = MemoryParts::default();
+    let read = crate::store_read::serve_view(&session, &parts, &request).await;
+    let read = json!(read.unwrap().messages);
+    for name in [
+        "run",
+        "completed_at",
+        "part_orders",
+        "host_parts",
+        "model_fallback",
+        "runner_entry",
+        "tool_times",
+    ] {
+        assert_eq!(read[1].get(name), None, "{name}");
+    }
+    assert_eq!(read[0]["run"]["run_id"], "their-run");
+    assert!(read[0]["host_frames"].is_array());
+    // The results of its calls came along too, in a row of their own.
+    assert_eq!(read[2]["run"]["run_id"], "their-run");
 }
 
 /// What a read gave stays, and nothing is added to a row that has no such facts.

@@ -36,6 +36,8 @@ paths rather than begin an empty history (`crates/broca-module-serve/src/state_r
   system-one.db             SQLite: System One decision batches and their facts
   grants.db                 SQLite: consent grants and held tool calls
   late-results.db           SQLite: late-result intake registrations
+  *.db.damaged-<time>       a damaged run-index.db, system-one.db or grants.db (below)
+  check-databases           has the next start check those three, after one that met damage
   media-uploads/            uploads waiting to be attached to a send
   agent-data/               state of Fonso moves to other computers (cuts and their fences)
   leases/                   per-session writer leases
@@ -71,6 +73,12 @@ non-zero at once, without writing to the root. The file holds no data and never 
 as holding state. `broca-session` does not take it
 (`crates/broca-module-serve/src/state_root_lock.rs`).
 
+A start that finds `run-index.db`, `system-one.db` or `grants.db` damaged renames the file to
+`<name>.damaged-<UTC time>`, together with SQLite's files beside it, and goes on with an empty
+one. Only SQLite's "corrupt" and "not a database" count as damage. Broca never deletes the
+renamed file, and `ck doctor` says what was lost for as long as it is there
+(`crates/broca-module-serve/src/start_databases.rs`).
+
 Retention publishes an expiry marker at
 `session-store-ephemeral/expired/<addr>/<session_id>` before deleting a session's head, logs
 and objects, under the same session lease. The marker remains after the address is reused:
@@ -79,7 +87,10 @@ deleted sessions' tag floors. `session-store-ephemeral/retention-deadlines.json`
 deadline retention found for each session, with the position it read the session at, so the
 first pass after a restart reads only the sessions written to since. It holds addresses,
 positions and times, never content, and it is a cache: a missing or unreadable file means
-every session is read again. Both are internal storage, not an external-reader contract.
+every session is read again. `session-store-ephemeral/retention-clock.json` keeps the time of
+the last pass. A pass whose clock is more than 30 days past it deletes nothing, until the clock
+is right again or has run on for a day. All three are internal storage, not an external-reader
+contract.
 
 broca creates its folders and files owner-only (`0700` directories, `0600` files), and restricts
 `run-index.db` and its `-wal`/`-shm` sidecars to `0600` when it opens them. A reader must run as

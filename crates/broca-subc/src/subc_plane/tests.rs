@@ -4119,6 +4119,44 @@ mod scope_carrier {
         RouteHandle::synthetic(channel)
     }
 
+    /// The folder a session works in now is the one its scope names at whatever epoch it is live,
+    /// and not knowing it yet is told apart from there being none.
+    #[tokio::test]
+    async fn a_scopes_folder_comes_from_its_live_epoch() {
+        use broca_fetch_plan::ScopeFolder;
+        let describer = ScriptedDescriber::default();
+        let head = scope("head", 1);
+        let folder = |answer: Result<DescribedScope, String>| {
+            describer.script("head", vec![answer]);
+            scope_folder(&describer, &head)
+        };
+        let mut moved = live("head", 7, "none").unwrap();
+        assert_eq!(folder(Ok(moved.clone())).await, ScopeFolder::None);
+        let stamp = moved.stamp.take().unwrap();
+        moved.stamp = Some(stamp.with_workdir(Some("/here/app".into())));
+        assert_eq!(
+            folder(Ok(moved.clone())).await,
+            ScopeFolder::At("/here/app".into())
+        );
+        let not_live = |owner_synced, owner_configured| DescribedScope {
+            status: ScopeStatus::NotLive,
+            scope_epoch: None,
+            owner_synced,
+            owner_configured,
+            stamp: None,
+        };
+        assert_eq!(
+            folder(Ok(not_live(false, true))).await,
+            ScopeFolder::Unknown
+        );
+        assert_eq!(folder(Ok(not_live(true, true))).await, ScopeFolder::None);
+        assert_eq!(folder(Ok(not_live(false, false))).await, ScopeFolder::None);
+        assert_eq!(
+            folder(Err("no connection".into())).await,
+            ScopeFolder::Unknown
+        );
+    }
+
     /// Start a scoped batch of one `read` call under `head` epoch 1, as run `r`.
     async fn started(plane: &SubcToolPlane) -> (BatchCtx, ToolCall) {
         let scoped = ctx("r-b1", "s", "r", Some(scope("head", 1)));

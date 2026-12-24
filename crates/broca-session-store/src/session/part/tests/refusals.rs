@@ -18,6 +18,8 @@ cipher_tests!(
     a_part_that_isnt_here_is_missing,
     a_changed_or_lost_file_is_damage,
     what_a_newer_writer_wrote_is_unsupported,
+    a_part_opens_with_every_readable_format_and_no_other,
+    the_formats_of_a_part_come_from_its_head_alone,
     every_member_of_a_reference_is_compared,
     two_sessions_at_one_address_dont_open_each_others_part,
     a_message_without_facts_is_never_a_border,
@@ -386,5 +388,85 @@ fn a_call_answered_after_the_border_is_never_a_border(cipher: Cipher) {
                 PartError::Unsupported
             );
         }
+    });
+}
+
+/// An archive with one import: every format name can stand in its head.
+async fn sealed_archive(backend: &MemoryBackend, cipher: Cipher) -> PartRef {
+    let mut session = archive(backend, cipher).await;
+    import(&mut session, 0, &[("key", Some(CARRIER))]).await;
+    session.seal_import_end(1).await.unwrap();
+    session.sealed_part().await.unwrap().unwrap()
+}
+
+fn a_part_opens_with_every_readable_format_and_no_other(cipher: Cipher) {
+    let backend = MemoryBackend::default();
+    block_on(async {
+        let part = sealed_archive(&backend, cipher).await;
+        let readable = crate::session::readable_features();
+        let all: Vec<String> = readable.iter().map(|name| (*name).to_owned()).collect();
+        rewrite_head(&backend, &deployment(cipher), |head| {
+            head.features = all.clone();
+        })
+        .await;
+        let opened = open(&backend, cipher, &part).await.unwrap();
+        assert_eq!(opened.features(), all);
+        for name in broca_records::floor::placement_features().chain(["record-fields/v9999"]) {
+            if readable.contains(&name) {
+                continue;
+            }
+            let copy = backend.snapshot();
+            rewrite_head(&copy, &deployment(cipher), |head| {
+                head.features.push(name.into());
+            })
+            .await;
+            assert_eq!(
+                reason(&copy, cipher, &part).await,
+                PartError::Unsupported,
+                "{name}"
+            );
+            // What the part needs is told all the same: another build may know the name.
+            let needs = SealedPart::features_of(&copy, &deployment(cipher), &part).await;
+            assert_eq!(needs.unwrap().last().unwrap(), name);
+        }
+    });
+}
+
+fn the_formats_of_a_part_come_from_its_head_alone(cipher: Cipher) {
+    let backend = MemoryBackend::default();
+    block_on(async {
+        let part = sealed_archive(&backend, cipher).await;
+        let key = deployment(cipher);
+        let watched = Watched::new(&backend);
+        let needs = SealedPart::features_of(&watched, &key, &part).await;
+        assert_eq!(
+            needs.unwrap(),
+            [broca_records::floor::SEALED_IMPORT_FEATURE]
+        );
+        assert_eq!(watched.take_reads(), (1, 0));
+        watched.only_read();
+
+        let refused = async |backend: &MemoryBackend, part: &PartRef| {
+            let needs = SealedPart::features_of(backend, &key, part).await;
+            needs.unwrap_err()
+        };
+        assert_eq!(
+            refused(&MemoryBackend::default(), &part).await,
+            PartError::Missing
+        );
+        // The head of another session, of another incarnation, or of an older copy says nothing
+        // of the part.
+        let changes: [fn(&mut crate::head::Head); 3] = [
+            |head| head.triple.session = "another".into(),
+            |head| head.incarnation = Id128([7; 16]),
+            |head| head.transcript_dir = None,
+        ];
+        for change in changes {
+            let copy = backend.snapshot();
+            rewrite_head(&copy, &key, change).await;
+            assert_ne!(refused(&copy, &part).await, PartError::Unsupported);
+        }
+        damage_head(&backend, |stored| stored[0] ^= 1).await;
+        assert_eq!(refused(&backend, &part).await, PartError::Damaged);
     });
 }

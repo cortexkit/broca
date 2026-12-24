@@ -7,11 +7,42 @@ use broca_session_loop::restart_timing::RestartTiming;
 
 /// How long after a run paused for a restart broca still continues it by itself.
 ///
-/// A restart takes seconds to minutes. A pause older than this was left by a long outage, or
-/// by a build that could not resume it, and whoever sent the run has stopped waiting for it:
-/// continuing would spend model calls on an answer nobody reads. Such a run ends Interrupted,
-/// which is what happened to it, and its caller decides whether to send again.
-const RESTART_RESUME_WINDOW_MS: u64 = 60 * 60 * 1000;
+/// A computer that is off at night, over a weekend or for a holiday restarts broca hours or days
+/// after it paused its runs, and every chat goes on by itself then, as a run that a crash cut
+/// does. The limit is the one a sign-in is waited for: a run older than that ends Interrupted,
+/// and its caller decides whether to send again.
+const RESTART_RESUME_WINDOW_MS: u64 = broca_session_loop::run::SIGN_IN_WAIT_LIMIT_MS;
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The wait before a continuation that was refused for the moment is tried again: it doubles from
+/// the first to the longest. The pause's age still ends the tries at [`RESTART_RESUME_WINDOW_MS`].
+const FIRST_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+const LONGEST_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The next try of a restart pause whose continuation was refused for the moment.
+#[derive(Default)]
+pub(super) struct Retry {
+    at: Option<tokio::time::Instant>,
+    waited: Option<std::time::Duration>,
+}
+
+impl Retry {
+    pub(super) fn at(&self) -> Option<tokio::time::Instant> {
+        self.at
+    }
+
+    pub(super) fn later(&mut self) {
+        let wait = self
+            .waited
+            .map_or(FIRST_RETRY, |waited| (waited * 2).min(LONGEST_RETRY));
+        self.waited = Some(wait);
+        self.at = Some(tokio::time::Instant::now() + wait);
+    }
+}
+
+pub(super) fn warn_resume_failed(error: &str) {
+    tracing::warn!(target: "lifecycle", %error, "restart resume recovery failed");
+}
 
 /// Whether a restart pause written at `paused_at_ms` is too old at `now_ms` to continue. A
 /// pause that records no time has an unknown age, and an unknown age is not a recent one: the
@@ -57,10 +88,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             if self.interrupt_waits_on_pause() {
                 return self.end_paused().await;
             }
-            if let Err(error) = Box::pin(self.resume_restart_pause()).await {
-                tracing::warn!(target: "lifecycle", %error, "restart resume recovery failed");
-            }
-            return;
+            return self.retry_restart_resume().await;
         }
         let mode = match recovery_mode(run, self.freeze_keeps_run()) {
             Some(mode) => mode,
@@ -137,6 +165,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 error = %error,
                 "the unfinished run's start could not be read back to recover it",
             ),
+        }
+    }
+
+    /// Continues the restart-paused run, if there is one, and logs why when that failed.
+    pub(super) async fn retry_restart_resume(&mut self) {
+        self.restart_retry.at = None;
+        if let Err(error) = Box::pin(self.resume_restart_pause()).await {
+            warn_resume_failed(&error);
         }
     }
 
@@ -217,9 +253,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             if restart_pause_expired(paused_at_ms, now_ms) {
                 let message = match paused_at_ms {
                     Some(at) => format!(
-                        "the run paused for a restart {} s ago; a pause is continued for {} s",
-                        now_ms.saturating_sub(at) / 1000,
-                        RESTART_RESUME_WINDOW_MS / 1000
+                        "the run paused for a restart {} days ago; a pause is continued for {} days",
+                        now_ms.saturating_sub(at) / DAY_MS,
+                        RESTART_RESUME_WINDOW_MS / DAY_MS
                     ),
                     None => "the run's restart pause records no time, so its age is unknown".into(),
                 };

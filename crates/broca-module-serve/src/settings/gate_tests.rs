@@ -240,6 +240,152 @@ async fn broca_waits_for_approved_settings_and_asks_again_on_a_change() {
     );
 }
 
+/// On a computer where nobody approved settings, a file the daemon can't use keeps broca waiting,
+/// and health tells a person which file, and which setting when the daemon names one. The next
+/// probe asks again, so broca starts once the file is right.
+#[tokio::test]
+async fn a_broken_settings_file_is_named_until_it_is_right() {
+    let _policy = crate::transport_config::MANAGED_TEST_LOCK.lock().await;
+    let (mut daemon, mut read, mut write) = connected();
+    let broca = tokio::spawn(async move {
+        wait_for_settings(
+            &mut read,
+            &mut write,
+            subc_protocol::PROTOCOL_VERSION,
+            "/config/broca.jsonc",
+        )
+        .await
+    });
+    let mut get = daemon.accept_declaration().await;
+    const SENTENCE: &str = "Model Runner can't read its settings in /config/broca.jsonc. Correct \
+                            the file, or open Settings in the Alfonso app.";
+    for (message, sentence) in [
+        (
+            "configuration must be JSON with unique keys and lossless finite numbers",
+            SENTENCE.to_owned(),
+        ),
+        (
+            "broca: /cache/provider_ttl",
+            format!("{SENTENCE} The setting at fault is cache.provider_ttl."),
+        ),
+    ] {
+        daemon
+            .send(
+                FrameType::Error,
+                get,
+                json!({"code": "value_invalid", "message": message}),
+            )
+            .await;
+        daemon
+            .send(FrameType::Request, 7, json!({"op": "health.check"}))
+            .await;
+        let probe: Value = serde_json::from_slice(&daemon.next().await.body).unwrap();
+        assert_eq!(probe["status"], "degraded");
+        assert_eq!(probe["summary"], sentence);
+        assert_eq!(
+            probe["detail"],
+            format!("waiting for the daemon's settings: {sentence}")
+        );
+        get = daemon.request("config.get").await.0;
+    }
+    daemon
+        .send(
+            FrameType::Response,
+            get,
+            get_reply(Some(view(0, 1, json!({}), ConfigStatus::Unstamped)), None),
+        )
+        .await;
+    assert!(matches!(
+        broca.await.unwrap().unwrap(),
+        GateStart::Settings(..)
+    ));
+}
+
+/// The daemon shows a person at most 200 characters, so a long path is left out.
+#[test]
+fn a_settings_sentence_never_gets_too_long_to_be_shown() {
+    let waiting = super::Waiting::File { path: None };
+    let long = format!("/{}/broca.jsonc", "folder".repeat(40));
+    assert_eq!(
+        waiting.summary(&long).unwrap(),
+        "Model Runner can't read its settings file. Correct the file, or open Settings in the \
+         Alfonso app."
+    );
+}
+
+/// The daemon refuses the declaration while its own settings store is being recovered, and it
+/// answers no request for the view on a connection that has declared nothing. So the next probe
+/// declares again, and broca starts without a restart.
+#[tokio::test]
+async fn a_refused_declaration_is_made_again() {
+    let _policy = crate::transport_config::MANAGED_TEST_LOCK.lock().await;
+    let (mut daemon, mut read, mut write) = connected();
+    let broca = tokio::spawn(async move {
+        wait_for_settings(
+            &mut read,
+            &mut write,
+            subc_protocol::PROTOCOL_VERSION,
+            "/config/broca.jsonc",
+        )
+        .await
+    });
+    let (declare, _) = daemon.request("config.declare").await;
+    daemon
+        .send(
+            FrameType::Error,
+            declare,
+            json!({"code": "config_gated", "message": "configuration store is in recovery"}),
+        )
+        .await;
+    daemon
+        .send(FrameType::Request, 7, json!({"op": "health.check"}))
+        .await;
+    let probe: Value = serde_json::from_slice(&daemon.next().await.body).unwrap();
+    assert_eq!(
+        probe["detail"],
+        "waiting for the daemon's settings: the daemon refused (config_gated)"
+    );
+    let (declare, _) = daemon.request("config.declare").await;
+    // A change that arrives before the daemon has answered this declaration sends no second one:
+    // the next frame is the answer to the probe that follows the change.
+    daemon
+        .send(
+            FrameType::Push,
+            0,
+            json!({"op": "config.changed", "generation": 1, "fields": []}),
+        )
+        .await;
+    daemon
+        .send(FrameType::Request, 8, json!({"op": "health.check"}))
+        .await;
+    let next = daemon.next().await;
+    assert_eq!(
+        (next.header.ty, next.header.corr),
+        (FrameType::Response, 8),
+        "{}",
+        String::from_utf8_lossy(&next.body)
+    );
+    daemon
+        .send(
+            FrameType::Response,
+            declare,
+            json!({"op": "config.declare"}),
+        )
+        .await;
+    let get = daemon.request("config.get").await.0;
+    daemon
+        .send(
+            FrameType::Response,
+            get,
+            get_reply(Some(view(1, 1, json!({}), ConfigStatus::Active)), None),
+        )
+        .await;
+    assert!(matches!(
+        broca.await.unwrap().unwrap(),
+        GateStart::Settings(..)
+    ));
+}
+
 /// A view broca could not build from is refused with a NACK that names the key, never the
 /// value, and broca keeps waiting for a better one.
 #[tokio::test]

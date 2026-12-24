@@ -137,6 +137,8 @@ mod warm_body;
 use warm_body::read_warm_body_legacy;
 mod tool_name_restore;
 use tool_name_restore::ToolNameRestoringNormalizer;
+#[path = "transport/certificate.rs"]
+mod certificate;
 #[path = "transport/completion.rs"]
 mod completion;
 #[path = "transport/content_gaps.rs"]
@@ -231,6 +233,8 @@ pub struct ProviderHttpClient {
     decoding: reqwest::Client,
     journaled: Arc<JournaledHttpClients>,
     request_gzip: request_gzip::RequestGzipPolicy,
+    /// What this process saw of each host's certificate, shared by every clone of the client.
+    certificates: Arc<certificate::HostCertificates>,
     chatgpt_connections: ChatgptConnections,
     cache_sessions: cache_runtime::Sessions,
     #[cfg(feature = "test-harness")]
@@ -284,6 +288,7 @@ impl ProviderHttpClient {
             }),
             request_gzip,
             chatgpt_connections: ChatgptConnections::default(),
+            certificates: Arc::default(),
             cache_sessions: cache_runtime::Sessions::default(),
             #[cfg(feature = "test-harness")]
             warm_reply: None,
@@ -329,7 +334,8 @@ impl ProviderHttpClient {
 
     /// The one-attempt HTTP/1.1 pool-escape client, with this client's request-gzip policy.
     fn http1_escape(&self) -> Self {
-        let escaped = Self::build(|| provider_client_builder().http1_only(), self.request_gzip);
+        let mut escaped = Self::build(|| provider_client_builder().http1_only(), self.request_gzip);
+        escaped.certificates = Arc::clone(&self.certificates);
         escaped.with_test_hooks_from(self)
     }
 
@@ -383,6 +389,7 @@ impl From<reqwest::Client> for ProviderHttpClient {
             }),
             request_gzip: request_gzip::RequestGzipPolicy::isolated(false),
             chatgpt_connections: ChatgptConnections::default(),
+            certificates: Arc::default(),
             cache_sessions: cache_runtime::Sessions::default(),
             #[cfg(feature = "test-harness")]
             warm_reply: None,
@@ -2540,7 +2547,7 @@ impl AttemptFailure {
 pub use crate::request_dump::request_dump_filename;
 
 pub(crate) fn now_millis() -> u64 {
-    system_time_millis(SystemTime::now())
+    broca_core::clock::epoch_millis().unwrap_or(0)
 }
 
 fn system_time_millis(time: SystemTime) -> u64 {
@@ -2839,7 +2846,7 @@ where
 {
     let use_codex = codex_retry::applies(request.family);
     let mut attempts = AttemptState::new(use_codex);
-    let mut network = network_retry::NetworkRetry::default();
+    let mut network = network_retry::NetworkRetry::new(&shared_client.certificates);
     let backoff = retry_wait::Backoff {
         seal: &step_seal,
         cancel,
@@ -4053,20 +4060,8 @@ async fn send_attempt(
                 )
             }
         })?
-        .map_err(|e| {
-            let outcome = if e.is_connect() {
-                if trace.attempt_hook.is_some() {
-                    trace.sent_at_ms = None;
-                    trace.sent_at = None;
-                    trace.content_gaps = ContentGaps::default();
-                }
-                AttemptOutcome::ConnectFailed
-            } else {
-                AttemptOutcome::NoStatus
-            };
-            let e = without_endpoint(e, account_path);
-            AttemptFailure::transport(transport_error(&e.to_string()), outcome)
-        })?;
+        .map_err(|error| failure::of_send(error, request, account_path, trace))?;
+    client.certificates.answered(&request.url);
     deadlines.headers();
     if trace.attempt_hook.is_some() {
         trace.vendor_request_id = vendor_request_id(response.headers());

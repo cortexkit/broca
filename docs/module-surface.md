@@ -429,7 +429,8 @@ session.head {} → { incarnation, history_version, first_ordinal?, last_ordinal
                        cache?: { last_sent_at_ms, ttl_ms?, expires_at_ms?, expiry_basis },
                        fallback?: { requested, answered, since_ms, until, until_ms?, category?, remaining_replies? },
                        title?, model?: { provider, model, variant? }, usage?,
-                       sender?: { modes, interrupt, owner?: true }, last_run_rich_ui? }
+                       sender?: { modes, interrupt, owner?: true }, last_run_rich_ui?,
+                       sealed_formats?: { <store>: [name] } }
 session.warm { lineage_id? } (owner only)
     → { request_body_sha256, warm_body_sha256, cache_read_tokens?, cache_write_tokens?,
         input_tokens?, ttl_ms, expires_at_ms, expiry_basis: "estimated" } (§4a)
@@ -481,7 +482,8 @@ Under llm-runner 0.6.13 §4.7, assistant rows carry their recorded producing mod
 Imported or adopted messages without one omit `model` (unknown); the projection
 never guesses or copies the session's current model. Messages written by a run keep theirs.
 Display rows alone expose the output-reference descriptors from §9.13: the reply
-set on `row.output_refs`, and each opted-in call's set on its tool-call part.
+set on `row.output_refs`, and each opted-in call's set on its tool-call part. A reply that came
+along when its chat moved here has none.
 A reply's row has none of them while a reference in it leads into an earlier part of the chat that
 can't be read; `session.output_refs` then refuses that reply's set as `sealed_part_unreadable`.
 Default `session.read`, `run.status`, stored messages and subscribe bytes are unchanged.
@@ -1856,8 +1858,9 @@ The exact `broca-unscoped-v1` storage namespace is exempt: it is never a filesys
 directory, even if a directory with that name exists in the process's working directory.
 Legacy directory-root sessions retain the guard.
 A scoped session is also accepted when the folder its scope names (`workdir`) exists: a session
-keeps its `project_root` when it moves to another computer, where that path means nothing. The
-refusal then names `workdir`.
+keeps its `project_root` when it moves to another computer, where that path means nothing. An
+app's route names no scope, so for a message that arrives there, broca asks the daemon for the
+scope the session has recorded. The refusal then names that `workdir`.
 
 **This is deliberate.** Writes create durable state under a key derived from the bind
 triple, and appending new state beneath a root that is gone (or running tools there) is
@@ -2265,6 +2268,23 @@ several sends into this one message, and which bytes of its texts are whose word
 display-history row carry it, for messages that came with a chat and for closed ones. Broca never
 joins sends itself, so no other message has it, and raw history leaves it out.
 
+**Messages that came along with a chat.** A message that a move brought into a session is served as
+it was before the move, whether broca or another runner wrote it: with its `run`, `completed_at`,
+`part_orders`, `rich_ui`, `model_fallback`, `delivered_as`, calls, times and notices, and with what
+only another runner records (`host_parts`, `host_frames`, `runner_entry`, `file_names`, a call's
+shown name). Each member needs the same opt-in as on broca's own messages: `run`, `delivered_as` and
+`tool_calls` none, `rich_ui` and `reply_method` their own, every other one
+`include_display_facts`. `file_names` needs it too, except on a page of closed rows.
+
+- `run` names the run that wrote the message in the session it came from. The new session never ran
+  it, so `run.status` and `run.result` don't know it.
+- A reply that came along has no output references: its display row has no `output_refs`, and
+  `session.output_refs` refuses its set. They are known only where the reply was written.
+- The message itself can differ where the move has no place for something: the failing module of a
+  tool error (its text still names it), and blocks that only a provider can read when no request can
+  send them back. After such a block the part names move up. Until `REPLY_MODEL_SERVED` is on, the
+  origin of a reply without a kept signature is lost as well, and so is `model` of its display row.
+
 For sessions held by `broca-session-store`, an assistant reply routed to the refusal fallback
 carries `model_fallback: {requested, answered, by, cause, category?}` on a `session.read` entry
 with `include_display_facts: true` and on its display-history row. The requested id comes from
@@ -2456,6 +2476,21 @@ session usually checks authorization from verified owner, plan and send receipt 
 loading a stored view. When those facts cannot be established, the ordinary stored read path
 can still refuse the request. A refused caller never opens an actor or builds a page.
 
+`session.media_read`, `session.output_refs` and `session.output_ref_read` open what the transcript
+refers to, so they admit exactly the callers that `session.read` admits. The two output reference
+operations also admit a route opened under the session's own scope, which is how a tool reads
+another tool's output that it was given a reference to.
+
+`run.result`, `run.tool_calls` and `run.admission` hold the chat's text and the arguments of its
+tool calls, and every run event names a run id. So they admit the callers that `session.read`
+admits, and also a plan-named sender, for a run that its own send opened. A run that it only
+steered isn't its own, and `succeeds` gives no right to the runs of a predecessor.
+
+`awaits.person.on` names the account a run waits for, which often is the person's email address.
+With or without `readers`, only the session's owner, the listed readers and direct local operator
+connections get it. Everybody else who may read an answer or event with `awaits` gets it without
+`on`.
+
 A durably accepted refresh changes reader admission immediately, even during a run or when
 tools and system text must wait for a later prefix or history rebuild. Reader-only changes
 alter neither tools nor system text. Each open subscription rechecks its own caller and ends
@@ -2467,8 +2502,7 @@ read access only when the next run applies that plan.
 A reader grant authorizes no send, cancel or retract. `session.send_status` and `send.status`
 retain their own-send checks: under a reader policy, only the owner and current plan-named
 senders are admitted, with a sender limited to its own sends or the predecessor named by
-its current `succeeds` grant. `run.result` and `run.tool_calls` keep their existing rules.
-The reader member is stored inside the existing opaque plan and its refresh setup parts;
+its current `succeeds` grant. The reader member is stored inside the existing opaque plan and its refresh setup parts;
 plans omitting it keep their previous stored bytes.
 
 ## 16. Subscribe to a terminal run
@@ -2973,13 +3007,14 @@ resolve, its recorded account must match the served account, tool routes must be
 available, and stamped scopes must pass synchronization and access checks. It
 continues the same run and send IDs, records a `Resumed` record, and reconstructs
 provider request bytes from the session's records. A readable session refused by admission is
-sealed `Interrupted` with the refusal reason. An unreadable session is only logged at WARN: no
+sealed `Interrupted` with the refusal reason, except when the refusal is transient, such as a vault
+that can't serve the sign-in yet: the run then stays paused and is tried again after 2 s, with
+the wait doubling to at most 60 s, until its pause is older than the window below. An unreadable session is only logged at WARN: no
 bytes or metadata are changed, and other sessions still resume.
 
-A restart pause is continued only within one hour of the
-time it records. A restart takes seconds to minutes, so an older pause was left by a long
-outage and its caller has stopped waiting. Such a run, or one whose pause records no time,
-is not continued: when its session is next opened (at startup for every session with an
+A restart pause is continued within 14 days of the time it records, as long as a sign-in is
+waited for, so a chat goes on by itself after a night, a weekend or a holiday with the computer
+off. An older run, or one whose pause records no time, is not continued: when its session is next opened (at startup for every session with an
 unfinished run) the run is sealed `Interrupted` with `restart_resume_expired`, no provider
 request is sent for it, and the session's queue drains. The caller decides whether to send
 again. A paused run with a cancel pending still ends `Cancelled`.
@@ -3245,8 +3280,11 @@ contract, `CONTRACT.md` of the `cortexkit-role-llm-runner` crate).
 
 ```json
 {"harness_move": {"format": "harness-move/v1", "exports": ["broca"], "imports": ["broca"]},
- "sealed_history": {"store": "broca", "reads": ["broca", "thalamus-harness"]}}
+ "sealed_history": {"store": "broca", "reads": ["broca", "thalamus-harness"],
+                    "formats": {"broca": ["record-fields/v1", …], "thalamus-harness": […]}}}
 ```
+
+`formats` lists the names of all storage formats this build reads in a part, for each store in `reads`.
 
 With the setting off, the answer has none of this and the operations are unknown methods, except
 where one ends a move that began while the setting was on (below). The manifest never names them,
@@ -3280,6 +3318,11 @@ principal and the scope that the daemon stamped on the route.
 
 **What the operations rely on.**
 
+- While the setting is on, `session.head` carries `sealed_formats`: the names of the storage formats that another
+  runner has to know to go on with the chat, for broca's own store and for each store of the chat's
+  earlier parts, including those that the move itself adds. It is absent while the head of one
+  earlier part can't be read. A freeze with `sealed` answers the same as `sealed.formats`, and is
+  refused `transient` while they can't be told. A run that still goes on can add a name in between.
 - While a chat is frozen, `session.send` is refused `session_moving` and reads are answered. What
   the chat had accepted before runs to its end.
 - An export stores only a receipt. Each page is cut from a package made again from the frozen
@@ -3432,6 +3475,13 @@ exported) is refused `session_busy`, naming which. One an actor holds open, or a
 finishing, is refused `transient`: it can be deleted once its actor closes idle. Another caller
 is refused `operator_required` before anything reads the session; a session today's storage
 keeps is refused `not_served_on_old_storage`. `broca-session delete` calls it.
+
+### Credential audit
+
+`vault.audit` (operator only, and not one of the runner role's operations) lists the credentials
+the vault gives broca, with their account ids and states, and names each one broca's settings
+need that the vault didn't list. Any other caller gets `operator_required`, and nothing is asked
+of the vault.
 
 ### Part number map
 

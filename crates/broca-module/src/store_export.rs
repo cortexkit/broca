@@ -291,6 +291,7 @@ async fn facts<B: SessionBackend>(
             include_display_facts: true,
             include_rich_ui: true,
             include_reply_method: true,
+            without_imported_facts: true,
             ..Default::default()
         };
         // Nobody subscribes from this page, so no cursor is looked up for it. Only the session's own

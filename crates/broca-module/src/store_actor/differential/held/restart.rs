@@ -293,12 +293,73 @@ async fn background_candidates_resume_an_untouched_restart_paused_store_session(
     assert!(original.registry.stop_and_seal().await);
 }
 
+/// Right after a start the vault can't always serve a sign-in: it is still locked, or it can't
+/// renew an expired token before the network is up. The run waits for it and then continues, with
+/// the send queued behind it, rather than ending because it was asked too early.
+#[tokio::test]
+async fn a_restart_resume_refused_for_the_moment_is_tried_again() {
+    let original = paused(true).await;
+    let text = super::super::super::tests::text_step;
+    let side = original
+        .restarted_with_steps(vec![text("m2", "continued"), text("m3", "queued")])
+        .await;
+    seed_queued_send(&side).await;
+    side.executor.restart_unavailable.store(1, Ordering::SeqCst);
+    side.registry.handle().enable_restart_resumes_for_test();
+    resume_command(&side).await;
+    ended_without_reading(&side, "r2").await;
+    let story = story(&side).await;
+    assert!(
+        story.iter().any(|line| line.starts_with("resume r1")),
+        "{story:?}"
+    );
+    assert!(
+        !story.iter().any(|line| line.contains("Interrupted")),
+        "{story:?}"
+    );
+    // The continued run's model call and the queued send's.
+    assert_eq!(side.executor.provider.inner.calls().len(), 2);
+    // The refusal was followed by one try. A retry time left set would come due again and again, and
+    // would keep the session open for good.
+    let holds = side.registry.idle_holds(&side.key);
+    assert!(!holds.contains(&"restart_retry"), "{holds:?}");
+    assert!(side.registry.stop_and_seal().await);
+    assert!(original.registry.stop_and_seal().await);
+}
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// A computer switched off for thirteen days starts again: the run it stopped goes on, and the
+/// send queued behind it follows.
+#[tokio::test]
+async fn a_run_paused_for_days_goes_on_after_the_restart() {
+    let original = paused_for(true, 13 * DAY_MS).await;
+    let text = super::super::super::tests::text_step;
+    let side = original
+        .restarted_with_steps(vec![text("m2", "continued"), text("m3", "queued")])
+        .await;
+    seed_queued_send(&side).await;
+    side.registry.handle().enable_restart_resumes_for_test();
+    resume_command(&side).await;
+    ended_without_reading(&side, "r2").await;
+    let story = story(&side).await;
+    assert!(
+        story.iter().any(|line| line.starts_with("resume r1")),
+        "{story:?}"
+    );
+    assert!(
+        !story.iter().any(|line| line.contains("Interrupted")),
+        "{story:?}"
+    );
+    assert!(side.registry.stop_and_seal().await);
+    assert!(original.registry.stop_and_seal().await);
+}
+
 /// A restart pause older than the continuation window is not continued in the session store:
 /// the run ends Interrupted without a model call, and the send queued behind it starts.
 #[tokio::test]
 async fn an_old_restart_pause_ends_interrupted_and_the_next_send_starts() {
-    let two_hours_ms = 2 * 60 * 60 * 1000;
-    let original = paused_for(true, two_hours_ms).await;
+    let original = paused_for(true, 15 * DAY_MS).await;
     let side = original.restarted().await;
     seed_queued_send(&side).await;
     side.registry.handle().enable_restart_resumes_for_test();
@@ -308,6 +369,11 @@ async fn an_old_restart_pause_ends_interrupted_and_the_next_send_starts() {
     assert_eq!(status["state"], "interrupted", "{status}");
     assert_eq!(
         status["error"]["provider_code"], "restart_resume_expired",
+        "{status}"
+    );
+    assert_eq!(
+        status["error"]["message"],
+        "the run paused for a restart 15 days ago; a pause is continued for 14 days",
         "{status}"
     );
     // The one model call is the queued send's: the old run sent nothing.
@@ -327,7 +393,7 @@ async fn an_old_restart_pause_ends_interrupted_and_the_next_send_starts() {
 async fn harness_freeze_expires_an_old_restart_pause_and_runs_the_next_send() {
     use super::harness_freeze::{freeze, seed};
 
-    let original = paused_for(true, 2 * 60 * 60 * 1000).await;
+    let original = paused_for(true, 15 * DAY_MS).await;
     let frozen = original.restarted().await;
     seed_queued_send(&frozen).await;
     seed(&frozen, &[freeze()]).await;

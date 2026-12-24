@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use super::convert::convert;
+use crate::cache_routing::BYTE_ORDER_MARK;
 
 /// What a rewrite did.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,9 +59,11 @@ pub enum Moved {
     /// Neither file is there: no settings were ever written.
     Nothing,
     /// The file was already at the daemon's path, and was rewritten there when it needed it.
-    /// `stale_old` names a file left at the old path, which nothing reads any more.
+    /// `not_rewritten` says why a file that couldn't be read, parsed or rewritten was left as it
+    /// is. `stale_old` names a file left at the old path, which nothing reads any more.
     InPlace {
         rewritten: Option<Rewritten>,
+        not_rewritten: Option<String>,
         stale_old: Option<PathBuf>,
     },
     /// The file at the old path was copied to the daemon's, rewritten when it needed it. The old
@@ -88,16 +91,23 @@ pub fn daemon_settings_file() -> Result<PathBuf, String> {
 /// at `new` already, the move happened before: that file is rewritten in place if it needs it,
 /// and `old` is named as stale, since edits to it no longer reach this build. A step that fails
 /// stops before the next, and `new` is written only once the old bytes are saved.
+///
+/// A file at `new` that can't be rewritten is not an error, because a person may be in the middle
+/// of editing it. The daemon reads that file itself and decides which settings broca gets.
 pub fn move_old_file(old: &Path, new: &Path, data_dir: &Path) -> Result<Moved, String> {
     let present = |path: &Path| {
         path.try_exists()
             .map_err(|error| format!("check {}: {error}", path.display()))
     };
     if present(new)? {
-        let rewritten = rewrite_old_file(new, data_dir)?;
+        let (rewritten, not_rewritten) = match rewrite_old_file(new, data_dir) {
+            Ok(rewritten) => (rewritten, None),
+            Err(error) => (None, Some(error)),
+        };
         let stale_old = present(old)?.then(|| old.to_owned());
         return Ok(Moved::InPlace {
             rewritten,
+            not_rewritten,
             stale_old,
         });
     }
@@ -117,6 +127,11 @@ pub fn move_old_file(old: &Path, new: &Path, data_dir: &Path) -> Result<Moved, S
 /// `text` with every value that needs a new shape rewritten, and the conversion's notes; `None`
 /// when `text` is already in the schema's shapes.
 pub(crate) fn rewritten_text(text: &str) -> Result<Option<(String, Vec<String>)>, String> {
+    if let Some(unmarked) = text.strip_prefix(BYTE_ORDER_MARK) {
+        // The person's editor put the mark there, so it stays.
+        let rewritten = rewritten_text(unmarked)?;
+        return Ok(rewritten.map(|(text, notes)| (format!("{BYTE_ORDER_MARK}{text}"), notes)));
+    }
     let old = read_object(text)?;
     let converted = convert(&old)?;
     if converted.notes.is_empty() && converted.document == old {

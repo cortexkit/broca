@@ -419,10 +419,7 @@ pub(super) fn decode(
     add(
         served,
         "rich_ui",
-        stored
-            .rich_ui
-            .as_deref()
-            .map(|stamp| json!({"dialect": stamp.dialect, "catalog_digest": stamp.catalog_digest})),
+        stored.rich_ui.as_deref().map(rich_ui_stamp),
     );
     // The words of a block that has no place for them are the part's own.
     let content = &rows[at].message.content;
@@ -472,8 +469,8 @@ pub(super) fn decode(
 }
 
 /// Add to `served`, what `session.read` serves beside the message of `row`, the facts that only
-/// a row that came from another runner holds and no read says: how the message was delivered, and
-/// everything in `EntryFacts::imported_display`. [`crate::restore`] gives the same ones. `earlier`
+/// a row that came from another runner holds and no read says: how the message was delivered, that
+/// a reply was made for rich display, and everything in `EntryFacts::imported_display`. [`crate::restore`] gives the same ones. `earlier`
 /// has the calls of the rows before, the nearest last: a notice names one, and so does a message
 /// that went out with a result.
 ///
@@ -486,11 +483,21 @@ pub fn add_imported_facts(
     earlier: &[Arc<TurnFacts>],
     served: &mut Map<String, Value>,
 ) -> Result<(), ConvertError> {
-    let facts = row.facts;
-    let marks = Marks::read(facts.ordinal, row.message, row.turn, facts)?;
-    if !marks.listed() {
-        return Ok(());
+    let marks = Marks::read(row.facts.ordinal, row.message, row.turn, row.facts)?;
+    if marks.listed() {
+        add_marked(row, &marks, earlier, served);
     }
+    Ok(())
+}
+
+/// [`add_imported_facts`] of a listed row whose `marks` are read.
+fn add_marked(
+    row: &ClosedRow<'_>,
+    marks: &Marks,
+    earlier: &[Arc<TurnFacts>],
+    served: &mut Map<String, Value>,
+) {
+    let facts = row.facts;
     let calls = || earlier.iter().rev().flat_map(|turn| &turn.calls);
     if let Some(mode) = &facts.delivery_mode {
         if !served.contains_key("delivered_as") {
@@ -500,7 +507,7 @@ pub fn add_imported_facts(
         }
     }
     if facts.imported_display.is_none() {
-        return Ok(());
+        return;
     }
     let missing = |served: &mut Map<String, Value>, name: &str, value: Option<&Value>| {
         if let Some(value) = value {
@@ -510,6 +517,9 @@ pub fn add_imported_facts(
     for member in AS_THEY_ARE.into_iter().chain([Member::HostParts]) {
         missing(served, member.as_str(), marks.get(member));
     }
+    // A read tells the stamps of a session's own runs only.
+    let stamp = facts.rich_ui.as_deref().map(rich_ui_stamp);
+    missing(served, "rich_ui", stamp.as_ref());
     if let Some(frames) = marks.get(Member::HostFrames) {
         // Nothing but the row knows of frames, so a read has no marks of their edges.
         let marks = served.get("host_parts").and_then(Value::as_array);
@@ -561,7 +571,35 @@ pub fn add_imported_facts(
             }
         }
     }
+}
+
+/// [`add_imported_facts`] for a reader of the row, who gets no entry beside it: also what the entry
+/// that the converter makes of the row says in its parts, the names of files and which calls the
+/// model provider ran.
+pub fn add_served_facts(
+    row: &ClosedRow<'_>,
+    earlier: &[Arc<TurnFacts>],
+    served: &mut Map<String, Value>,
+) -> Result<(), ConvertError> {
+    let marks = Marks::read(row.facts.ordinal, row.message, row.turn, row.facts)?;
+    if !marks.listed() {
+        return Ok(());
+    }
+    add_marked(row, &marks, earlier, served);
+    add(served, "file_names", marks.get(Member::FileNames));
+    let blocks = row.message.content.iter().enumerate();
+    let calls = blocks.filter(|(_, block)| matches!(block, ContentBlock::ToolCall(_)));
+    let times = served.get_mut("tool_times").and_then(Value::as_array_mut);
+    for (time, (block, _)) in times.into_iter().flatten().zip(calls) {
+        if marks.provider_executed(block) {
+            time["provider_executed"] = Value::Bool(true);
+        }
+    }
     Ok(())
+}
+
+fn rich_ui_stamp(stamp: &RichUi) -> Value {
+    json!({"dialect": stamp.dialect, "catalog_digest": stamp.catalog_digest})
 }
 
 /// How a message went out: `mode`, with the result of `call` if it says so.

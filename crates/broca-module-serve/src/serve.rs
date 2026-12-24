@@ -332,10 +332,7 @@ fn held_withdrawal_health_detail(withdrawals: &serde_json::Value) -> Option<Stri
 }
 
 fn now_epoch_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    broca_core::clock::epoch_millis().map_or(0, |now| now as i64)
 }
 
 /// A per-PROCESS launch nonce, computed once. Combined with a process-global counter it
@@ -349,6 +346,10 @@ fn launch_nonce() -> &'static str {
     use std::sync::OnceLock;
     static NONCE: OnceLock<String> = OnceLock::new();
     NONCE.get_or_init(|| {
+        #[cfg(feature = "test-clock")]
+        if let Some(now) = broca_records::repeatable::now_ms() {
+            return format!("repeatable-{now}");
+        }
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -412,6 +413,48 @@ async fn execute_class_root_refusal(
     ))
 }
 
+/// [`execute_class_root_refusal`] for a send. An app's route carries a person's message and names
+/// no scope, so after a move to this computer neither the session nor the route names a folder
+/// here. `recorded` finds out what the scope the session has recorded says; it is asked only then.
+async fn send_root_refusal(
+    session: &BrocaBindIdentity,
+    stamped: Option<&crate::scope_workdir::StampedProject>,
+    recorded: impl std::future::Future<Output = broca_fetch_plan::ScopeFolder>,
+) -> Option<String> {
+    use broca_fetch_plan::ScopeFolder;
+    let refused = execute_class_root_refusal(session, stamped).await?;
+    if stamped.is_some_and(|stamped| stamped.workdir.is_some()) {
+        return Some(refused);
+    }
+    match recorded.await {
+        ScopeFolder::At(folder) => {
+            let recorded = crate::scope_workdir::StampedProject {
+                workdir: Some(folder),
+                project_id: None,
+            };
+            execute_class_root_refusal(session, Some(&recorded)).await
+        }
+        ScopeFolder::None => Some(refused),
+        // The run opens its routes under the same scope, and waits there for the daemon to know
+        // it. A refusal here would be final for something that may pass within seconds.
+        ScopeFolder::Unknown => None,
+    }
+}
+
+/// The folder the scope recorded for `session` names on this computer.
+async fn recorded_scope_folder<H: ServeHandler>(
+    handler: &Arc<H>,
+    session: &BrocaBindIdentity,
+) -> broca_fetch_plan::ScopeFolder {
+    let Some(admitter) = handler.plan_admitter() else {
+        return broca_fetch_plan::ScopeFolder::None;
+    };
+    match handler.frozen_scope(session).await {
+        Some(scope) => admitter.scope_folder(&scope).await,
+        None => broca_fetch_plan::ScopeFolder::None,
+    }
+}
+
 fn to_broca_identity(id: &SubcBindIdentity) -> BrocaBindIdentity {
     BrocaBindIdentity {
         project_root: broca_protocol::session::UNSCOPED_SESSION_ROOT.into(),
@@ -434,6 +477,7 @@ use route_request::execute_route_request_inner;
 
 #[path = "serve_accepting_drain.rs"]
 mod accepting_drain;
+mod awaited_account;
 #[path = "serve/block_order.rs"]
 mod block_order;
 mod dispatch_lane;
@@ -1496,7 +1540,6 @@ where
                     epoch,
                     corr,
                     vault_auditor,
-                    handler.clone(),
                     session,
                     bind,
                 )
@@ -1911,6 +1954,11 @@ async fn handle_control_request(
             if bus_connector.is_some_and(NatsConnector::bus_unreachable) {
                 details.push("bus_unreachable".into());
             }
+            let summary =
+                crate::store_key::key_missing(vault.state == VaultGauge::CONNECTED).then(|| {
+                    details.push(crate::store_key::NO_KEY.into());
+                    crate::store_key::NO_KEY.to_owned()
+                });
             let (status, detail) = health_status_and_detail(details, catalog_info);
             let (stale_epoch_drops, unmatched_terminal_drops) = broca_subc::FRAME_DROPS.counts();
             // EVERY FIGURE BELOW IS THIS PROCESS DESCRIBING ITSELF: in-memory counters and
@@ -2089,7 +2137,7 @@ async fn handle_control_request(
                 status,
                 detail,
                 metrics: Some(metrics),
-                summary: None,
+                summary,
             })
             .map_err(|e| ServeIoError(e.to_string()))?;
             let response = Frame::build_with_version(
@@ -2516,10 +2564,11 @@ async fn spawn_memory_report_request<H: ServeHandler + 'static>(
     Ok(())
 }
 
-/// Dispatch `vault.audit` without acquiring an actor lease or touching the bound session.
+/// Dispatch `vault.audit` without acquiring an actor lease or touching the bound session. Only the
+/// operator's own connection is answered, as for `memory.report`.
 /// The configured `VaultAuditor` performs the vault call; this decodes params and writes the answer.
 #[allow(clippy::too_many_arguments)]
-async fn spawn_vault_audit_request<H: ServeHandler + 'static>(
+async fn spawn_vault_audit_request(
     req: RouteRequest,
     terminal: Arc<RequestTerminal>,
     writer: &EgressSender<Frame>,
@@ -2531,27 +2580,36 @@ async fn spawn_vault_audit_request<H: ServeHandler + 'static>(
     epoch: u32,
     corr: u64,
     vault_auditor: Option<Arc<dyn crate::vault_audit::VaultAuditor>>,
-    handler: Arc<H>,
     session: BrocaBindIdentity,
     bind: BindObservation,
 ) -> Result<(), ServeIoError> {
     let request_slots = request_slots.clone();
     let writer = writer.clone();
     let conn_cancel = conn_cancel.clone();
-    request_tasks.spawn(reply_on_panic(writer.clone(), (ver, channel, epoch, corr), terminal, async move {
-        log_served_request(OP_VAULT_AUDIT, &session, caller_module(&bind), "reply", async {
+    request_tasks.spawn(reply_on_panic(
+        writer.clone(),
+        (ver, channel, epoch, corr),
+        terminal,
+        async move {
+            log_served_request(OP_VAULT_AUDIT, &session, caller_module(&bind), "reply", async {
         let _permit = request_slots
             .acquire_owned()
             .await
             .map_err(|_| ServeIoError("request concurrency limiter closed".into()))?;
-        let authorization = tokio::select! {
-            _ = conn_cancel.cancelled() => return Ok(()),
-            result = authorize_route_request(handler.as_ref(), &session, &bind, &req.method, &req.params) => result,
-        };
-        if let Err(error) = authorization {
-            return send_serve_error(&writer, ver, channel, epoch, corr, &error).await;
-        }
         count_management_operation(OP_VAULT_AUDIT);
+        // The listing names the person's sign-ins and accounts, whichever module asks.
+        if !matches!(bind.principal, Some(broca_protocol::BindPrincipal::Direct)) {
+            return send_error(
+                &writer,
+                ver,
+                channel,
+                epoch,
+                corr,
+                "operator_required",
+                "vault.audit is for the operator only",
+            )
+            .await;
+        }
         let request = async move {
             tokio::select! {
                 _ = conn_cancel.cancelled() => Ok(()),
@@ -2586,7 +2644,8 @@ async fn spawn_vault_audit_request<H: ServeHandler + 'static>(
         };
         request.await
         }).await
-    }));
+        },
+    ));
     Ok(())
 }
 
@@ -2819,10 +2878,15 @@ fn read_access(
         .then(|| params.get("send_id").and_then(serde_json::Value::as_str))
         .flatten()
         .map(|id| (None, id.to_owned()));
+    let run = broca_module::reader_admission::gives_run_answers(method)
+        .then(|| params.get("run_id").and_then(serde_json::Value::as_str))
+        .flatten()
+        .map(|id| broca_protocol::RunId(id.to_owned()));
     broca_module::reader_admission::ReadAccess {
         principal: bind.principal.clone(),
         op: method.into(),
         send,
+        run,
     }
 }
 
@@ -3033,6 +3097,13 @@ where
                         }
                     }
                     let mut delivery = limit_live_arguments(delivery, limits.as_ref());
+                    awaited_account::hide_in_delivery(
+                        handler.as_ref(),
+                        &session,
+                        read_access.principal.as_ref(),
+                        &mut delivery,
+                    )
+                    .await;
                     let order = match block_orders.admit(&mut delivery) {
                         block_order::Admit::Skip => continue,
                         block_order::Admit::Send { order } => order,

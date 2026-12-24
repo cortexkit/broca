@@ -1481,7 +1481,7 @@ fn write_file(
     drop(file);
     probe.time("head_rename", || {
         let target = dir.join(name);
-        step(Step::Rename, || std::fs::rename(&temp, &target))?;
+        step(Step::Rename, || broca_owner_only::rename(&temp, &target))?;
         #[cfg(test)]
         crate::session::after_creation_path_io("head rename", &target);
         Ok::<(), io::Error>(())

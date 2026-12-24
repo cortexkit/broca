@@ -14,6 +14,8 @@ use broca_diagnostics::{now_ms, Egress};
 
 const STALE_MS: u64 = 5_000;
 const REPEAT_MS: u64 = 10_000;
+/// How many days a stall file is kept, as the ordinary log files are (`cortexkit_log`'s default).
+const KEEP_DAYS: u64 = 14;
 static ACTIVE: OnceLock<Arc<State>> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,10 +324,35 @@ impl Drop for Watchdog {
     }
 }
 
+/// Removes the stall files older than [`KEEP_DAYS`] and the empty ones: every start opens its file
+/// before anything stalls, so that a stall needs no file opened, and most files stay empty. Call it
+/// before this process opens its own.
+fn remove_old(logs: &Path, today: chrono::NaiveDate) -> std::io::Result<()> {
+    let oldest = today
+        .checked_sub_days(chrono::Days::new(KEEP_DAYS))
+        .unwrap_or(today);
+    for entry in std::fs::read_dir(logs)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let day = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("stall-")?.strip_suffix(".jsonl"))
+            .and_then(|day| chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok());
+        let Some(day) = day else { continue };
+        if day < oldest || entry.metadata()?.len() == 0 {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 pub fn start(root: &Path) -> std::io::Result<Watchdog> {
     let logs = root.join("logs");
     broca_owner_only::create_dir_all(&logs)?;
     let date: chrono::DateTime<chrono::Utc> = SystemTime::now().into();
+    // A file that can't be removed is no reason to run without the witness; the next start tries
+    // again.
+    let _ = remove_old(&logs, date.date_naive());
     let path = logs.join(format!("stall-{}.jsonl", date.format("%Y-%m-%d")));
     let mut options = OpenOptions::new();
     options.create(true).append(true);
