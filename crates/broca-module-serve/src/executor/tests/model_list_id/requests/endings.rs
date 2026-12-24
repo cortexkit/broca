@@ -156,8 +156,8 @@ fn session() -> broca_protocol::BindIdentity {
 impl Computer {
     async fn new(label: &str) -> Self {
         let root = fresh_vault_root(label);
-        broca_owner_only::create_dir(&root.join("state")).unwrap();
-        broca_owner_only::create_dir(&root.join("trust")).unwrap();
+        broca_owner_only::create_dir(root.join("state")).unwrap();
+        broca_owner_only::create_dir(root.join("trust")).unwrap();
         let vault = CapturingVaultDaemon::start(&root).await;
         Self { root, vault }
     }
