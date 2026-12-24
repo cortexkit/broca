@@ -10,6 +10,7 @@ from pathlib import Path
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -70,6 +71,11 @@ BINARIES = ('ck-broca', 'broca-session')
 NOTICES = 'THIRD-PARTY-NOTICES.md'
 NOTICES_ACTION = ('cortexkit/commons/.github/actions/third-party-notices'
                   '@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0')
+APP_ACTION = 'cortexkit/commons/.github/actions/macos-module-app'
+APP_ARCHIVE = 'ck-broca-darwin-arm64.zip'
+APP_EXECUTABLE = 'Model Runner.app/Contents/MacOS/ck-broca'
+APP_NOTICES = 'Model Runner.app/Contents/Resources/THIRD-PARTY-NOTICES.md'
+APP_TICKET = 'Model Runner.app/Contents/CodeResources'
 RELEASE_TEXT_ACTION = ('cortexkit/commons/.github/actions/release-text'
                        '@fb38d47a94ec9b57926f247efc2aab981f929244')
 RELEASE_TEXT_WITH = {
@@ -86,6 +92,20 @@ RELEASE_TEXT_WITH = {
 
 def executable_name(binary, platform):
     return binary + ('.exe' if platform.startswith('windows-') else '')
+
+
+def app_entries(program='signed ck-broca', notices='Fixture notices for ck-broca.\n'):
+    # These are ZIP member names, not values imported from the verifier under test.
+    return [
+        ('Model Runner.app/', ''),
+        ('Model Runner.app/Contents/MacOS/', ''),
+        (APP_EXECUTABLE, program),
+        ('Model Runner.app/Contents/Info.plist', 'bundle metadata'),
+        ('Model Runner.app/Contents/Resources/CortexKit.icns', 'icon'),
+        (APP_NOTICES, notices),
+        ('Model Runner.app/Contents/_CodeSignature/CodeResources', 'signature'),
+        (APP_TICKET, 'notarization ticket'),
+    ]
 
 
 class Workflow(unittest.TestCase):
@@ -136,11 +156,53 @@ class Workflow(unittest.TestCase):
         matrix = build['strategy']['matrix']
         self.assertEqual(set(matrix), {'include'})
         self.assertCountEqual([(row['platform'], row['target']) for row in matrix['include']], TARGETS.items())
-        sign_step, = [step for step in build['steps'] if 'macos-sign-notarize.sh' in step.get('run', '')]
-        self.assertEqual(sign_step['if'], "runner.os == 'macOS'")
-        self.assertEqual(sign_step['env'], SIGNING_SECRETS)
-        self.assertEqual(sign_step['run'], 'bash scripts/release/macos-sign-notarize.sh '
-                         '"target/$TARGET/release" dist "$PLATFORM" "$VERSION" target/notices')
+
+    def test_macos_packages_and_checks_the_app_and_signs_the_helper_separately(self):
+        steps = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']['steps']
+        prepare, session, cleanup = [i for i, step in enumerate(steps)
+                                     if 'macos-sign-notarize.sh' in step.get('run', '')]
+        make, check = [i for i, step in enumerate(steps) if 'macos-module-app' in step.get('uses', '')]
+        upload, = [i for i, step in enumerate(steps) if step.get('uses', '').startswith('actions/upload-artifact@')]
+        self.assertEqual(sorted([prepare, make, check, session, cleanup, upload]),
+                         [prepare, make, check, session, cleanup, upload])
+        for i in (prepare, make, check, session):
+            self.assertEqual(steps[i]['if'], "runner.os == 'macOS'")
+            self.assertNotIn('continue-on-error', steps[i])
+        credentials = '${{ steps.macos_credentials.outputs.directory }}'
+        identity = '${{ steps.macos_credentials.outputs.identity }}'
+        self.assertEqual(steps[prepare]['id'], 'macos_credentials')
+        self.assertEqual(steps[prepare]['env'], SIGNING_SECRETS)
+        self.assertEqual(steps[prepare]['run'], 'bash scripts/release/macos-sign-notarize.sh prepare')
+        self.assertEqual(steps[make]['id'], 'macos_app')
+        shared = {'module-id': 'broca', 'version': '${{ inputs.version }}',
+                  'notices': f'target/notices/ck-broca/{NOTICES}'}
+        action, pin = steps[make]['uses'].split('@')
+        self.assertEqual(action, APP_ACTION)
+        self.assertRegex(pin, r'^[0-9a-f]{40}$')
+        self.assertEqual(steps[make]['with'], {
+            **shared, 'program': 'target/${{ matrix.target }}/release/ck-broca', 'output': 'dist',
+            'identity': identity, 'api-key-path': credentials + '/notary.p8',
+            'api-key-id': SIGNING_SECRETS['APP_STORE_CONNECT_API_KEY_ID'],
+            'api-issuer-id': SIGNING_SECRETS['APP_STORE_CONNECT_API_ISSUER_ID'],
+        })
+        self.assertEqual(steps[check]['uses'], steps[make]['uses'])
+        self.assertEqual(steps[check]['with'], {
+            **shared, 'mode': 'check', 'archive': '${{ steps.macos_app.outputs.archive }}',
+            'team-id': '5R5846NBPW', 'notarized': 'true',
+        })
+        self.assertEqual(steps[session]['run'], 'bash scripts/release/macos-sign-notarize.sh session '
+                         '"target/$TARGET/release" dist "$PLATFORM" "$VERSION" '
+                         f'target/notices/broca-session/{NOTICES}')
+        self.assertEqual(steps[session]['env'], {
+            'CREDENTIALS_DIR': credentials, 'SIGNING_IDENTITY': identity,
+            **{name: SIGNING_SECRETS[name] for name in ('APP_STORE_CONNECT_API_KEY_ID',
+                                                       'APP_STORE_CONNECT_API_ISSUER_ID')},
+        })
+        self.assertEqual(steps[cleanup]['if'],
+                         "always() && runner.os == 'macOS' && steps.macos_credentials.outputs.directory != ''")
+        self.assertEqual(steps[cleanup]['env'], {'CREDENTIALS_DIR': credentials})
+        self.assertEqual(steps[cleanup]['run'], 'bash scripts/release/macos-sign-notarize.sh cleanup')
+        self.assertEqual(steps[upload]['with']['path'].splitlines(), ['dist/*.zip', 'dist/*.zip.sha256'])
 
     def test_notices_are_generated_before_packaging_and_checked_before_upload(self):
         steps = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']['steps']
@@ -150,7 +212,8 @@ class Workflow(unittest.TestCase):
             return found
 
         compiled = position(lambda step: 'build-binaries.sh' in step.get('run', ''))
-        packaging = [position(lambda step: 'macos-sign-notarize.sh' in step.get('run', '')),
+        packaging = [position(lambda step: step.get('id') == 'macos_app'),
+                     position(lambda step: 'macos-sign-notarize.sh session' in step.get('run', '')),
                      position(lambda step: '7z a -tzip' in step.get('run', ''))]
         upload = position(lambda step: step.get('uses', '').startswith('actions/upload-artifact@'))
         notices = [i for i, step in enumerate(steps) if 'third-party-notices' in step.get('uses', '')]
@@ -170,9 +233,10 @@ class Workflow(unittest.TestCase):
                 **inputs(binary),
             } for binary in BINARIES])
         for i in notices:
-            # No condition: every platform's ZIPs carry checked notices.
-            self.assertEqual(set(steps[i]), {'name', 'uses', 'with'})
             self.assertEqual(steps[i]['uses'], NOTICES_ACTION)
+        self.assertEqual(steps[check[0]]['if'], "runner.os != 'macOS'")
+        for i in (*generate, check[1]):
+            self.assertNotIn('if', steps[i])
 
     def test_notices_components_are_tracked_at_the_exact_path_the_action_reads(self):
         # A case-insensitive disk finds the file under any spelling of the folder, so ask Git
@@ -204,7 +268,8 @@ class Workflow(unittest.TestCase):
         self.assertEqual(steps[check]['run'], 'python scripts/release/release.py check-paths '
                          '"dist/ck-broca-$PLATFORM.zip" "dist/broca-session-$PLATFORM.zip"')
         packaging = [i for i, step in enumerate(steps)
-                     if 'macos-sign-notarize.sh' in step.get('run', '') or '7z a -tzip' in step.get('run', '')]
+                     if step.get('id') == 'macos_app' or 'macos-sign-notarize.sh session' in step.get('run', '')
+                     or '7z a -tzip' in step.get('run', '')]
         upload, = [i for i, step in enumerate(steps)
                    if step.get('uses', '').startswith('actions/upload-artifact@')]
         self.assertLess(max(packaging), check)
@@ -534,8 +599,11 @@ with open(os.environ['CALLS'], 'a') as log:
         for binary in ('ck-broca', 'broca-session'):
             for platform in platforms:
                 name = f'{binary}-{platform}.zip'
-                self.write_archive(assets / name, [(executable_name(binary, platform), f'fixture bytes for {name}'),
-                                                   (NOTICES, f'Fixture notices for {binary}.\n')])
+                entries = app_entries() if name == APP_ARCHIVE else [
+                    (executable_name(binary, platform), f'fixture bytes for {name}'),
+                    (NOTICES, f'Fixture notices for {binary}.\n'),
+                ]
+                self.write_archive(assets / name, entries)
         # The verify step adds the manifest, the module page and the page's sidecar itself.
         names = sorted([asset.name for asset in assets.iterdir()]
                        + ['release-manifest.json', MODULE_PAGE, MODULE_PAGE + '.sha256'])
@@ -789,6 +857,8 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
                 (linux, [('broca-session', 'binary'), notices], 'must contain exactly'),
                 (windows, [executable, notices], 'must contain exactly'),
                 (windows, [('ck-broca.exe', 'binary'), notices, ('vcruntime140.dll', 'extra')], 'must contain exactly'),
+                (APP_ARCHIVE, [executable, notices], 'must contain exactly'),
+                (APP_ARCHIVE, [entry for entry in app_entries() if entry[0] != APP_TICKET], 'must contain exactly'),
                 (linux, [executable, (NOTICES, '')], f"has empty files: ['{NOTICES}']"),
                 (linux, [('ck-broca', ''), notices], "has empty files: ['ck-broca']")):
             with self.subTest(name=name, entries=entries):
@@ -807,6 +877,24 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
         run = self.run_step('github-assets', 'verify')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def test_check_archive_refuses_unexpected_bundle_entries(self):
+        link = zipfile.ZipInfo(APP_NOTICES)
+        link.create_system = 3
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        extra, bad_dir = ('README.md', 'extra'), ('Model Runner.app/Contents/Unexpected/', '')
+        for entries, error in (
+                (app_entries() + [extra], 'must contain exactly'),
+                (app_entries() + [bad_dir], 'has an unexpected directory'),
+                (app_entries(notices=''), 'has empty files'),
+                ([(link if name == APP_NOTICES else name, data) for name, data in app_entries()],
+                 'has a duplicate or non-regular entry')):
+            with self.subTest(error=error):
+                self.write_archive(self.root / APP_ARCHIVE, entries)
+                run = subprocess.run([sys.executable, 'scripts/release/release.py', 'check-archive', APP_ARCHIVE],
+                                     cwd=self.root, text=True, capture_output=True, timeout=20)
+                self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+                self.assertIn(f'{APP_ARCHIVE} {error}', run.stderr)
+
     def check_paths(self, *archives, **env):
         return subprocess.run([sys.executable, 'scripts/release/release.py', 'check-paths', *archives],
                               cwd=self.root, env={**self.env, **env}, text=True, capture_output=True, timeout=20)
@@ -819,8 +907,10 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
             paths = [f'{binary}-{platform}.zip' for binary in BINARIES]
             for binary, path in zip(BINARIES, paths):
                 # Only the program is searched, not its notices.
-                self.write_archive(self.root / path, [(executable_name(binary, platform), renamed),
-                                                      (NOTICES, '/fixture/home')])
+                entries = app_entries(renamed.decode('ascii'), '/fixture/home') if path == APP_ARCHIVE else [
+                    (executable_name(binary, platform), renamed), (NOTICES, '/fixture/home'),
+                ]
+                self.write_archive(self.root / path, entries)
             run = self.check_paths(*paths, **folders)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             program = executable_name(BINARIES[1], platform)
@@ -838,6 +928,12 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
                     self.assertIn(f'{program} in {paths[1]} contains {name} {count} times', run.stderr)
                     self.assertNotIn(paths[0], run.stderr)
 
+    def test_build_machine_path_inside_the_app_executable_is_refused(self):
+        self.write_archive(self.root / APP_ARCHIVE, app_entries(program='/fixture/cargo/registry/src/lib.rs'))
+        run = self.check_paths(APP_ARCHIVE, CARGO_HOME='/fixture/cargo')
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn(f'{APP_EXECUTABLE} in {APP_ARCHIVE} contains /fixture/cargo 1 times', run.stderr)
+
     def test_a_program_with_test_only_code_is_refused(self):
         path = 'ck-broca-linux-x64.zip'
         marker = 'BROCA_TEST_CLOCK_RETENTION_CLOCK_OVERRIDE_V1'
@@ -850,17 +946,21 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
                     self.assertIn(f'ck-broca in {path} contains {marker}', run.stderr)
 
     def test_a_program_that_does_not_name_its_commit_is_refused(self):
-        path, commit = 'ck-broca-windows-x64.zip', 'c' * 40
-        for contents, notices, named, status in (
-                (f'binary {commit}', 'notices', commit, 0),
-                ('binary', commit, commit, 2),
-                (f'binary {commit}', 'notices', 'd' * 40, 2),
-                (f'binary {commit}', 'notices', commit[:12], 2)):
-            with self.subTest(contents=contents, named=named):
-                self.write_archive(self.root / path, [('ck-broca.exe', contents), (NOTICES, notices)])
-                run = subprocess.run([sys.executable, 'scripts/release/release.py', 'check-commit', path, named],
-                                     cwd=self.root, env=self.env, text=True, capture_output=True, timeout=20)
-                self.assertEqual(run.returncode, status, run.stdout + run.stderr)
+        commit = 'c' * 40
+        for path in ('ck-broca-windows-x64.zip', APP_ARCHIVE):
+            for contents, notices, named, status in (
+                    (f'binary {commit}', 'notices', commit, 0),
+                    ('binary', commit, commit, 2),
+                    (f'binary {commit}', 'notices', 'd' * 40, 2),
+                    (f'binary {commit}', 'notices', commit[:12], 2)):
+                with self.subTest(path=path, contents=contents, named=named):
+                    entries = app_entries(contents, notices) if path == APP_ARCHIVE else [
+                        ('ck-broca.exe', contents), (NOTICES, notices),
+                    ]
+                    self.write_archive(self.root / path, entries)
+                    run = subprocess.run([sys.executable, 'scripts/release/release.py', 'check-commit', path, named],
+                                         cwd=self.root, env=self.env, text=True, capture_output=True, timeout=20)
+                    self.assertEqual(run.returncode, status, run.stdout + run.stderr)
 
     def test_a_windows_cargo_home_is_found_with_either_separator_and_any_case(self):
         path = 'ck-broca-windows-x64.zip'
@@ -1092,7 +1192,8 @@ print(hashlib.sha256(pathlib.Path(args[0]).read_bytes()).hexdigest() + '  ' + ar
         self.stub('security', 'sys.exit("must not touch a keychain without credentials")\n')
         for missing in sorted(SECRETS):
             with self.subTest(secret=missing):
-                run = self.run_step('macos-sign-notarize', **{name: 'unused fixture' for name in SECRETS - {missing}})
+                run = self.run_step('macos-sign-notarize', 'prepare',
+                                    **{name: 'unused fixture' for name in SECRETS - {missing}})
                 self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertIn(f'missing Actions secret: {missing}', run.stderr)
         self.assertEqual(self.events('security'), [])
@@ -1103,8 +1204,11 @@ if args[0] == 'create-keychain':
     pathlib.Path(args[-1]).touch()
 elif args[0] == 'list-keychains' and '-s' not in args:
     print('    "/fixture/login.keychain-db"')
-elif args[0] == 'find-identity':
-    print('1) ' + 'A' * 40 + ' "Developer ID Application: fixture"')
+    print('    "/fixture/another keychain.keychain-db"')
+    for keychain in pathlib.Path(os.environ['RUNNER_TEMP']).glob('broca-sign.*/developer-id.keychain-db'):
+        print(f'    "{keychain}"')
+elif args[0] == 'find-identity' and not os.getenv('MISSING_IDENTITY'):
+    print('1) ' + 'A' * 40 + ' "Developer ID Application: Fixture (5R5846NBPW)"')
 ''')
         self.stub('codesign', '''
 if args[0] == '--force':
@@ -1121,7 +1225,9 @@ else:
         self.stub('xcrun', '''
 assert args[:2] == ['notarytool', 'submit']
 archive = pathlib.Path(args[2])
+assert archive.name == 'broca-session-darwin-arm64.zip'
 assert archive.is_file() and not archive.with_suffix('.zip.sha256').exists()
+assert pathlib.Path(args[args.index('--key') + 1]).read_text() == 'secret fixture key'
 # Apple must see the final contents: nothing may be added after notarization.
 import zipfile
 assert zipfile.ZipFile(archive).namelist()[1:] == ['THIRD-PARTY-NOTICES.md']
@@ -1134,7 +1240,39 @@ print(json.dumps({'id': 'fixture', 'status': os.getenv('NOTARY_RESULT', 'Accepte
             executable.write_text(f'#!/bin/sh\necho "{binary} {VERSION}"\n')
             executable.chmod(0o755)
         self.prepare_notices()
-        return {name: 'Zml4dHVyZQ==' if name.endswith('BASE64') else 'fixture' for name in SECRETS}
+        return {name: 'Zml4dHVyZQ==' if name.endswith('BASE64') else f'secret fixture {name}' for name in SECRETS} | {
+            'APP_STORE_CONNECT_API_KEY': 'secret fixture key',
+        }
+
+    def prepare_signing_step(self, credentials):
+        run = self.run_step('macos-sign-notarize', 'prepare', **credentials)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        outputs = dict(line.split('=', 1) for line in (self.root / 'output').read_text().splitlines())
+        self.assertEqual(set(outputs), {'directory', 'identity'})
+        self.assertEqual(outputs['identity'], 'A' * 40)
+        directory = Path(outputs['directory'])
+        self.assertEqual(directory.parent, self.root)
+        self.assertFalse((directory / 'developer-id.p12').exists())
+        key = directory / 'notary.p8'
+        self.assertEqual(key.read_text(), credentials['APP_STORE_CONNECT_API_KEY'])
+        self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
+        for secret in credentials.values():
+            self.assertNotIn(secret, run.stdout + run.stderr)
+            self.assertNotIn(secret, (self.root / 'output').read_text())
+        return {'CREDENTIALS_DIR': str(directory), 'SIGNING_IDENTITY': outputs['identity'],
+                **{name: credentials[name] for name in ('APP_STORE_CONNECT_API_KEY_ID',
+                                                       'APP_STORE_CONNECT_API_ISSUER_ID')}}
+
+    def assert_signing_cleanup(self):
+        searches = [args[3:] for args in self.events('security')
+                    if args[:4] == ['list-keychains', '-d', 'user', '-s']]
+        original = ['/fixture/login.keychain-db', '/fixture/another keychain.keychain-db']
+        self.assertEqual(len(searches), 2, searches)
+        self.assertTrue(searches[0][1].endswith('developer-id.keychain-db'), searches)
+        self.assertEqual(searches[0][2:], original)
+        self.assertEqual(searches[1], ['-s', *original])
+        self.assertEqual(self.events('security')[-1], ['delete-keychain', searches[0][1]])
+        self.assertEqual(list(self.root.glob('broca-sign.*')), [])
 
     def test_standalone_checks_precede_linux_zigbuild_or_native_release_build(self):
         self.stub('cargo', 'pass\n')
@@ -1301,58 +1439,73 @@ with open(os.environ['CALLS'], 'a') as log:
                 self.assertIn(error, run.stderr)
                 self.assertIn(str(executable), run.stderr)
 
-    def test_macos_notarizes_each_signed_binary_before_writing_checksums(self):
+    def test_macos_notarizes_the_standalone_helper_before_writing_its_checksum(self):
         credentials = self.prepare_macos()
-        run = self.run_step('macos-sign-notarize', 'source', 'dist', 'darwin-arm64', VERSION,
-                            'target/notices', **credentials)
+        signing_env = self.prepare_signing_step(credentials)
+        # The app action has already put its ZIP and its checksum in dist. Neither may change.
+        (self.root / 'dist').mkdir()
+        app_zip = self.root / 'dist' / APP_ARCHIVE
+        self.write_archive(app_zip, app_entries())
+        app_checksum = app_zip.with_suffix('.zip.sha256')
+        original = app_zip.read_bytes(), app_checksum.read_bytes()
+        run = self.run_step('macos-sign-notarize', 'session', 'source', 'dist', 'darwin-arm64', VERSION,
+                            f'target/notices/broca-session/{NOTICES}', **signing_env)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertEqual(len(self.events('xcrun')), 2)
+        self.assertEqual(len(self.events('xcrun')), 1)
         self.assertEqual([args[0] for args in self.events('codesign')],
-                         ['--force', '--verify', '--display'] * 2)
-        for binary in ('ck-broca', 'broca-session'):
-            archive = self.root / 'dist' / f'{binary}-darwin-arm64.zip'
-            self.assertEqual(archive.with_suffix('.zip.sha256').read_text(),
-                             f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n')
-            self.assert_packaged(archive, binary, 'darwin-arm64')
-        self.assertEqual(self.events('security')[-1][0], 'delete-keychain')
-        # codesign only finds an identity in a keychain on the search list: the temporary
-        # keychain goes first while signing, and the original list comes back on exit.
-        searches = [args[3:] for args in self.events('security') if args[:3] == ['list-keychains', '-d', 'user'] and '-s' in args]
-        self.assertEqual(len(searches), 2, searches)
-        self.assertTrue(searches[0][1].endswith('developer-id.keychain-db'), searches)
-        self.assertEqual(searches[0][2:], ['/fixture/login.keychain-db'])
-        self.assertEqual(searches[1], ['-s', '/fixture/login.keychain-db'])
-        self.assertEqual(list(self.root.glob('broca-sign.*')), [])
+                         ['--force', '--verify', '--display'])
+        self.assertEqual([args[-1] for args in self.events('codesign')], ['source/broca-session'] * 3)
+        archive = self.root / 'dist' / 'broca-session-darwin-arm64.zip'
+        self.assertEqual(archive.with_suffix('.zip.sha256').read_text(),
+                         f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n')
+        self.assert_packaged(archive, 'broca-session', 'darwin-arm64')
+        self.assertEqual((app_zip.read_bytes(), app_checksum.read_bytes()), original)
+        run = self.run_step('macos-sign-notarize', 'cleanup', CREDENTIALS_DIR=signing_env['CREDENTIALS_DIR'])
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assert_signing_cleanup()
 
     def test_macos_refuses_intel_target_without_touching_a_keychain(self):
-        credentials = self.prepare_macos()
-        run = self.run_step('macos-sign-notarize', 'source', 'dist', 'darwin-x64', VERSION,
-                            'target/notices', **credentials)
+        self.prepare_macos()
+        run = self.run_step('macos-sign-notarize', 'session', 'source', 'dist', 'darwin-x64', VERSION,
+                            f'target/notices/broca-session/{NOTICES}')
         self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('invalid macOS release platform: darwin-x64', run.stderr)
         self.assertEqual(self.events('security'), [])
+        self.assertEqual(self.events('codesign'), [])
 
-    def test_macos_refuses_missing_or_empty_notices_without_touching_a_keychain(self):
-        credentials = self.prepare_macos()
+    def test_macos_refuses_missing_or_empty_helper_notices_before_signing(self):
+        self.prepare_macos()
         notices = self.root / 'target/notices/broca-session' / NOTICES
         for damage in (notices.unlink, notices.touch):
             with self.subTest(damage=damage.__name__):
                 damage()
-                run = self.run_step('macos-sign-notarize', 'source', 'dist', 'darwin-arm64', VERSION,
-                                    'target/notices', **credentials)
+                run = self.run_step('macos-sign-notarize', 'session', 'source', 'dist', 'darwin-arm64', VERSION,
+                                    f'target/notices/broca-session/{NOTICES}')
                 self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertIn(f'missing or empty third-party notices: target/notices/broca-session/{NOTICES}',
                               run.stderr)
         self.assertEqual(self.events('security'), [])
+        self.assertEqual(self.events('codesign'), [])
 
     def test_macos_refuses_an_invalid_notary_result_even_when_notarytool_exits_zero(self):
         credentials = self.prepare_macos()
-        run = self.run_step('macos-sign-notarize', 'source', 'dist', 'darwin-arm64', VERSION,
-                            'target/notices', NOTARY_RESULT='Invalid', **credentials)
+        signing_env = self.prepare_signing_step(credentials)
+        run = self.run_step('macos-sign-notarize', 'session', 'source', 'dist', 'darwin-arm64', VERSION,
+                            f'target/notices/broca-session/{NOTICES}', NOTARY_RESULT='Invalid', **signing_env)
         self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('was not accepted', run.stderr)
         self.assertEqual(list((self.root / 'dist').glob('*.sha256')), [])
-        self.assertEqual(list(self.root.glob('broca-sign.*')), [])
+        run = self.run_step('macos-sign-notarize', 'cleanup', CREDENTIALS_DIR=signing_env['CREDENTIALS_DIR'])
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assert_signing_cleanup()
+
+    def test_macos_preparation_failure_restores_search_list_and_removes_credentials(self):
+        credentials = self.prepare_macos()
+        run = self.run_step('macos-sign-notarize', 'prepare', MISSING_IDENTITY='1', **credentials)
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn('keychain must contain exactly one Developer ID Application identity', run.stderr)
+        self.assertFalse((self.root / 'output').exists())
+        self.assert_signing_cleanup()
 
     def test_wait_recovers_from_a_cli_error_then_awaits_completion(self):
         self.stub('gh', '''

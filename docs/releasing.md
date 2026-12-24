@@ -81,7 +81,9 @@ Once the rehearsal workflow is on the default branch, run
 `gh workflow run release-rehearsal.yml --ref <branch> -f version=X.Y.Z` against a
 branch with the workflow and the matching crate version. It needs no release tag
 or passing push-triggered CI run. It runs the same builds, version smoke tests,
-and packaging as the release (including macOS signing and notarization). Download
+and packaging as the release, with the same five macOS secrets. Apple receives both
+Developer ID-signed macOS builds for notarization: `Model Runner.app` gets a stapled
+ticket, and `broca-session` gets a ticket Gatekeeper can look up online. Download
 the two ZIPs and their SHA-256 sidecars for each platform from the run's
 `release-<platform>` Actions artifacts. It also writes the release title and text
 with the same pinned `release-text` action and inputs as the release workflow (same
@@ -94,10 +96,20 @@ no draft and publishes nothing to GitHub Releases.
 
 For each of `darwin-arm64`, `linux-x64`, `linux-arm64`, `windows-x64`, and
 `windows-arm64`, the release has `ck-broca-<os>-<arch>.zip` and
-`broca-session-<os>-<arch>.zip`. Each archive contains exactly two files at
-its root: the executable (`.exe` on Windows) and `THIRD-PARTY-NOTICES.md`, which starts
-with Model Runner's own license and then lists those of the third-party code in that program. Each archive has a sibling
-`.zip.sha256` in `shasum -a 256` format.
+`broca-session-<os>-<arch>.zip`. Each archive has a sibling `.zip.sha256` in
+`shasum -a 256` format. Except for `ck-broca-darwin-arm64.zip`, each archive has
+two files at its root: the executable (`.exe` on Windows) and `THIRD-PARTY-NOTICES.md`.
+The notices start with Model Runner's own license and list the third-party licenses
+for that program.
+
+`ck-broca-darwin-arm64.zip` contains only `Model Runner.app`. The executable is
+at `Model Runner.app/Contents/MacOS/ck-broca` and the notices are at
+`Model Runner.app/Contents/Resources/THIRD-PARTY-NOTICES.md`. The app also contains
+its `Info.plist`, icon, signature and notarization ticket. The bundle lets macOS
+ask for local network access as **Model Runner** rather than **ck-broca** and
+explain why: “CortexKit reaches the model servers that you set up on this network.”
+Keep the whole app when installing it; copying just `ck-broca` breaks the signature.
+
 The build generates the notices with the pinned `third-party-notices` action from
 `cortexkit/commons`, before packaging and macOS notarization, and checks them again in the
 finished ZIP. Third-party components that Cargo does not know about are listed in
@@ -146,8 +158,9 @@ heading is left out), never a list of commits; the first public release has no
 manifest, the module page and the page's checksum to the build artifacts, uploads the
 complete asset set (23 files) to that draft, downloads each asset from GitHub Releases
 by ID, and compares the bytes and checksums against the uploaded files. Before the
-upload and after the download it also refuses any ZIP that does not hold exactly its
-executable and notices. The `publish` job downloads `verified-inventory` and the
+upload and after the download it also checks the exact ZIP members: the app bundle
+for macOS `ck-broca`, or the executable and notices for a plain program. The `publish`
+job downloads `verified-inventory` and the
 `release-text` artifact and, before making the draft public, rechecks that the draft's
 asset IDs and tag commit are unchanged, that the draft's title and text on GitHub still
 match `title.txt` and `text.md`, and that <https://docs.cortexkit.io/broca/> answers
@@ -168,10 +181,40 @@ Configure these repository Actions secrets (no local signing credentials are use
 - `APP_STORE_CONNECT_API_KEY_ID`
 - `APP_STORE_CONNECT_API_ISSUER_ID`
 
-The workflow uses a throwaway keychain under `RUNNER_TEMP` with a Developer ID
-Application certificate. Each binary is signed, strictly verified with hardened
-runtime, and run before it goes into its ZIP with its third-party notices. Apple notarization must report
-`Accepted` before the checksum is written. A ZIP containing a standalone executable
-cannot be stapled; Gatekeeper verifies its notarization ticket online on first run.
+The workflow imports the Developer ID Application certificate into a throwaway
+keychain under `RUNNER_TEMP` and writes the App Store Connect key to a private file.
+It removes both and restores the runner's keychain search list even if packaging fails.
+The pinned `macos-module-app` action signs `Model Runner.app` with hardened runtime,
+notarizes it, staples the ticket to the app, and writes the final ZIP and checksum.
+In `mode: check` it reopens the finished ZIP to check the app layout and notices,
+verify the signature and stapled ticket, and run the bundled executable.
+`broca-session` is signed and checked as a standalone executable. Its ZIP is
+checksummed only after Apple accepts notarization. A standalone executable cannot
+be stapled; Gatekeeper checks its ticket online on first run.
 There is no ad-hoc or unsigned fallback for macOS. Linux and Windows assets are
 checksum-verified, not platform-signed by this lane.
+
+### Check a finished macOS ZIP by hand
+
+On an Apple silicon Mac, put the ZIP and sidecar together. From that directory,
+with `scripts/release/release.py` available from the release checkout, run:
+
+```bash
+archive=ck-broca-darwin-arm64.zip
+shasum -a 256 -c "$archive.sha256"
+python3 /path/to/broca/scripts/release/release.py check-archive "$archive"
+scratch=$(mktemp -d /tmp/broca-verify.XXXXXX)
+ditto -x -k "$archive" "$scratch"
+app="$scratch/Model Runner.app"
+plutil -p "$app/Contents/Info.plist"
+codesign --verify --strict --verbose=2 "$app"
+codesign --display --verbose=4 "$app"
+xcrun stapler validate "$app"
+"$app/Contents/MacOS/ck-broca" --version
+```
+
+In the plist, expect `io.cortexkit.broca` and the local network explanation above.
+Check that `codesign --display` shows the expected Developer ID Application team,
+hardened runtime (`runtime` in the flags), and a timestamp, and that `--version`
+reports the release version. If you have the generated notices, compare them byte
+for byte with the copy under `Contents/Resources/`.
