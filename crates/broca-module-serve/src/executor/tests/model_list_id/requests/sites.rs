@@ -1070,6 +1070,8 @@ fn every_sender_is_a_known_site() {
                         .iter()
                         .any(|start| line.starts_with(start))
                 })
+                // A name without a call is a line of an import.
+                .filter(|line| line.contains('('))
                 .filter(|line| RAW_SENDS.iter().any(|raw| line.contains(raw)))
                 .count();
             if sends > 0 {
@@ -1097,8 +1099,8 @@ fn every_sender_is_a_known_site() {
         // The one place that builds the requests of steps and warms, the choice of its pool, and
         // the settings that every pool is built with.
         ("broca-provider/src/transport.rs", 3),
-        // The connection of a Responses socket.
-        ("broca-provider/src/transport_websocket.rs", 1),
+        // The connection of a Responses socket: directly, or through a proxy.
+        ("broca-provider/src/transport_websocket.rs", 2),
     ];
     assert_eq!(found, known);
 }
