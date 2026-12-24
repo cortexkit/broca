@@ -192,6 +192,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .run
             .as_ref()
             .filter(|active| active.run_id.0 == run.run_id);
+        if self.run.is_none() && (self.restart_stopping() || self.is_accepting_drain()) {
+            return Err(crate::held_slots::HELD_UNTIL_RESTART.into());
+        }
         let live_step_boundary =
             run.paused.is_none() && live.is_some_and(|active| !active.cancel.is_cancelled());
         if (self.run.is_some() && live.is_none())
@@ -199,7 +202,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             || run
                 .cancel
                 .is_some_and(|point| point != CancelPoint::StepBoundary || !live_step_boundary)
-            || (self.run.is_none() && (self.restart_stopping() || self.is_accepting_drain()))
         {
             return Err("the held call is closing or changing owners".into());
         }
