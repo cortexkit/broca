@@ -167,6 +167,56 @@ async fn refuse_a_due_turn(name: &str, refusal: RunError) -> (Rig, Commands, Joi
     (rig, commands, served)
 }
 
+/// A send whose own run is refused for its model list gets that refusal back, cause included,
+/// through the registry that serves it. Nothing of it is kept, so its id is free again.
+#[tokio::test]
+async fn a_direct_send_refused_for_its_model_list_keeps_its_code_and_cause() {
+    use crate::serve::{SendRequest, ServeError, ServeHandler as _};
+    use crate::store_open::{StoreRuntime, StoreSlot};
+
+    for cause in [None, Some(causes::TRUST_RECORD_UNREADABLE)] {
+        let refusal = CatalogWithdrawn {
+            cause: cause.map(str::to_owned),
+        };
+        let mut executor = tests::executor(vec![], None);
+        executor.admission_error = Some(RunError::CatalogWithdrawn(refusal.clone()));
+        let Rig { root, executor, .. } = Rig::new(&format!("direct-{}", cause.is_some()), executor);
+        let idle = std::time::Duration::from_secs(600);
+        let runtime = StoreRuntime::open(&root, tests::deployment(), executor.clone(), idle);
+        let slot = Arc::new(StoreSlot::loaded(Arc::new(runtime.await.unwrap())));
+        let leases = Arc::new(broca_core::FileLeaseStore::new(root.join("leases")));
+        let opener = crate::opener::DefaultOpener::new(leases, executor, slot);
+        let registry = crate::registry::LineageRegistry::new(Arc::new(opener));
+        let session = broca_protocol::BindIdentity::new(root.join("project"), "runner", "direct");
+        for _ in 0..2 {
+            let sent = registry.send(SendRequest {
+                session_class: None,
+                retention: None,
+                conversation_key: None,
+                session: session.clone(),
+                run_id: Some(RunId("r1".into())),
+                send_id: Some("r1".into()),
+                title: None,
+                request: Box::new(tests::untooled("hello")),
+                skip_materialization: false,
+                kind: crate::executor::RunKind::FreshOrResume,
+                delivery: broca_protocol::Delivery::Queue,
+                stop_sequences_named: false,
+                plan: None,
+                order: None,
+            });
+            match sent.await {
+                Err(ServeError::CatalogWithdrawn(answered)) => assert_eq!(answered, refusal),
+                other => panic!("{other:?}"),
+            }
+        }
+        let status = registry.run_status(&session, RunId("r1".into())).await;
+        let status = serde_json::to_value(status.unwrap()).unwrap();
+        assert_eq!(status["state"], "unknown", "{status}");
+        assert!(registry.stop_and_seal().await);
+    }
+}
+
 /// A send refused when its run is due ends undelivered in the one record that also holds its
 /// run's error and the time every surface shows.
 #[tokio::test]

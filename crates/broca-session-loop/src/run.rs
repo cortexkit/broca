@@ -83,6 +83,8 @@ use close_out::{
     end_with_error, finished, held_close_result, missing_sign_in_end, never_dispatched_close_out,
     open_batch_close_out, run_end, stale_sign_in_end, synced_closed, turn_positions,
 };
+mod call_ready;
+pub use call_ready::ModelCallReady;
 mod call_plan;
 use call_plan::{hook_plan, plan_calls, CallPlan};
 mod dispatch;
@@ -396,14 +398,6 @@ impl<'a, P, T> Seams<'a, P, T> {
     }
 }
 
-/// Something a run's model calls wait for (see [`Seams::model_call_ready`]).
-#[async_trait::async_trait]
-pub trait ModelCallReady: Send + Sync {
-    /// Returns once a model call may be rendered, or why none can be: the step then fails with
-    /// that error, never sending a request.
-    async fn ready(&self) -> Result<(), ProviderError>;
-}
-
 /// The run loop's account reports. Each names the record it reports by `event_id`, the
 /// session's id and the record's seq. The hooks must not block: a reporter queues the event
 /// and returns. An attempt's record is appended without a barrier unless the attempt failed,
@@ -715,6 +709,10 @@ where
         (None, false)
     };
     if resolution == Resolution::Paused(PauseReason::AuthRequired) && !cancelling_held {
+        let run_id = &admission.run_id;
+        if let Some(finished) = call_ready::refused_sign_in_end(writer, seams, run_id).await? {
+            return Ok(finished);
+        }
         if let Some(finished) = stale_sign_in_end(writer, seams, &admission).await? {
             return Ok(finished);
         }
@@ -2155,6 +2153,12 @@ where
         debug_assert!(entering
             .as_ref()
             .is_none_or(|entering| entering.step_id == step_id));
+        if entering.is_none() && !replaying_boundary {
+            if let Some(error) = call_ready::step_refused(writer, seams).await {
+                let (run_id, reason) = (&admission.run_id, RunFinishReason::Error);
+                return end_with_error(writer, seams, run_id, reason, &error).await;
+            }
+        }
         // A new step or a cancel places waiting messages with its start or end record. Check
         // for cancellation as the batch is built, before a shutdown pause, which leaves steers
         // for the resume regardless of the run's restart policy.

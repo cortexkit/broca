@@ -9,6 +9,7 @@ use broca_records::record::{AttemptEnvelope, AttemptId, AttemptSent, BillingAtte
 use fusiform_protocol::{CatalogTrust, CatalogTrustFormat, CatalogTrustState};
 use std::io::Write as _;
 
+mod endings;
 mod sites;
 
 fn record(state: CatalogTrustState, id: &str, since_ms: i64) -> CatalogTrust {

@@ -309,7 +309,7 @@ fn success(path: &str) -> String {
 const CLASSIFIED: &str =
     r#"{"answers":{"q":{"type":"noul","noul":0.9}},"usage":{"input_tokens":5,"output_tokens":0}}"#;
 
-fn chat(delta: serde_json::Value, finish: &str) -> String {
+pub(super) fn chat(delta: serde_json::Value, finish: &str) -> String {
     let first =
         json!({"id": "c", "choices": [{"index": 0, "delta": delta, "finish_reason": null}]});
     let last = json!({"id": "c", "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],

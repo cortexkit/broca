@@ -291,6 +291,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         let control = RunControl {
             asked_by,
+            sender_retry: mode != StoreRunMode::Fresh && reply.is_some(),
             steer_yields: Some(broca_core::tool_plane::SteerYields(steer_yields_seen)),
             clock: self.retention_clock.clone(),
             conversation_key,

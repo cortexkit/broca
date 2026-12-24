@@ -411,6 +411,51 @@ mod tests {
         assert_eq!(signed_out.kind, transient);
     }
 
+    /// A read held back because the model list may not be used refuses the send for that reason,
+    /// with its cause. A list that was only replaced refuses it with a plain `transient`: the
+    /// same send works under the new list.
+    #[tokio::test]
+    async fn a_read_held_back_for_the_model_list_refuses_with_the_lists_reason() {
+        let mode = ReasoningMode::Persistent;
+        let requested = ReasoningModeAdmission {
+            mode: &mode,
+            chatgpt: None,
+        };
+        for (cause, withdrawn) in [
+            (None, true),
+            (Some(causes::TRUST_RECORD_UNREADABLE), true),
+            (Some(causes::MODEL_LIST_REPLACED), false),
+        ] {
+            let error: ProviderError = serde_json::from_value(json!({
+                "class": "transient",
+                "message": "not sent",
+                "provider_code": CATALOG_WITHDRAWN,
+                "cause": cause,
+            }))
+            .unwrap();
+            let held_back = ModelsReadFailure {
+                message: "not sent".into(),
+                retry_after_secs: None,
+                auth_rejected: false,
+                withheld: Some(Box::new(error)),
+            };
+            let first = resolved(Some(Err(held_back)));
+            let credential = Some("chatgpt:openai/sign-in");
+            let refused = chatgpt_mode("openai/m", &requested, &first, credential, false).await;
+            match refused.unwrap_err() {
+                RunError::CatalogWithdrawn(refusal) => {
+                    assert!(withdrawn, "{cause:?}");
+                    assert_eq!(refusal.cause.as_deref(), cause);
+                }
+                RunError::Transient(message) => {
+                    assert!(!withdrawn, "{cause:?}");
+                    assert_eq!(message, "not sent");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
     /// A resumed run keeps the mode its recorded config froze, and one whose record lost it is
     /// refused rather than resumed without it; a fresh episode is never checked here.
     #[test]
