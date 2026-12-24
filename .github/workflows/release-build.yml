@@ -22,6 +22,8 @@ permissions:
   contents: read
 
 env:
+  # Named, because a new Rust brings new lints: with "stable" an unchanged commit can fail.
+  RUST_VERSION: '1.100.1'
   CARGO_INCREMENTAL: '0'
 
 jobs:
@@ -63,8 +65,9 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, given the version
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           targets: ${{ matrix.target }}
       # aws-lc's C code on Windows names its folder by the short form (RUNNER~1), which no
       # compiler flag for the long form renames. This folder is already short and names no account.
