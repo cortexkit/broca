@@ -803,7 +803,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     differing: "delivery",
                 });
             }
-            return Err(retry_of_queued(
+            return Err(self.naming_vault_wait(retry_of_queued(
                 &existing,
                 request,
                 message_marks.as_ref(),
@@ -812,7 +812,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 broca_protocol::Delivery::Queue,
                 &self.parts,
                 submission_id,
-            ));
+            )));
         }
         let _ = service_tier::requested_level(&request)?;
         let joins = joins_a_run(&order);

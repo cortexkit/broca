@@ -1754,6 +1754,9 @@ impl ServeError {
                 SendEndReason::CatalogWithdrawn => {
                     Some(cortexkit_role_llm_runner::send::REASON_CATALOG_WITHDRAWN)
                 }
+                SendEndReason::CredentialVaultUnavailable => {
+                    Some(cortexkit_role_llm_runner::send::REASON_CREDENTIAL_VAULT_UNAVAILABLE)
+                }
             },
         }
     }
@@ -2299,7 +2302,7 @@ pub trait ServeHandler: Send + Sync {
 
     /// `session.promote`: see [`crate::promote`].
     async fn promote(&self, _: &LineageKey, _: crate::promote::Ask) -> crate::promote::Answer {
-        Err(crate::promote::PromoteError::Unsupported)
+        Err(ServeError::UnknownSend.into())
     }
 
     /// `session.subscribe` — attach a control-stream subscriber; deliveries arrive on

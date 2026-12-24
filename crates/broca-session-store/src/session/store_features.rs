@@ -5,7 +5,8 @@ use broca_records::floor::{
     CATALOG_TRUST_FEATURE, CHAT_ARRIVAL_ORDER_FEATURE, HARNESS_EXPORT_FEATURE,
     HARNESS_FREEZE_FEATURE, HOOKED_HELD_RESULT_FEATURE, LOGICAL_SERVICE_TIER_FEATURE,
     PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V7, ROUTING_ADMISSION_FEATURE,
-    SEALED_IMPORT_FEATURE_V2, SEND_PROMOTED_FEATURE, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
+    SEALED_IMPORT_FEATURE_V2, SEND_PROMOTED_FEATURE, SEND_WAITING_FEATURE, TOOL_REMOVALS_FEATURE,
+    TOOL_ROUTES_FEATURE,
 };
 
 pub(super) fn reject_imported_displays<'a>(
@@ -178,6 +179,13 @@ fn checkpoint_features(state: &Operations) -> Vec<&'static str> {
     if state.queue.iter().any(|pending| pending.was_promoted()) {
         needed.push(SEND_PROMOTED_FEATURE);
     }
+    if state
+        .queue
+        .iter()
+        .any(|pending| pending.first_refused_ms.is_some())
+    {
+        needed.push(SEND_WAITING_FEATURE);
+    }
     needed
 }
 
@@ -205,6 +213,10 @@ fn state_has_hooked_held_result(state: &Operations) -> bool {
 
 pub(super) fn record_promotes(record: &Record) -> bool {
     matches!(record, Record::SendPromoted(_))
+}
+
+pub(super) fn record_has_send_wait(record: &Record) -> bool {
+    matches!(record, Record::SendWaiting(_))
 }
 
 pub(super) fn record_names_a_package(record: &Record) -> bool {
@@ -292,7 +304,8 @@ impl<B: SessionBackend> Session<B> {
     /// - the freeze and the export: one record each;
     /// - the seal: a checkpoint of the state the session has now;
     /// - the end of a queued ordered send whose time has passed. A freeze writes it for every such
-    ///   send, and which one that will be isn't known yet, so any ordered send in the queue counts.
+    ///   send, and which one that will be isn't known yet, so any ordered send in the queue counts;
+    /// - the end of a queued send that waited for the credential vault in vain, in the same way.
     ///
     /// Reads nothing. What a run writes that goes on, or that a queued send starts, isn't known: a
     /// session that has such a run or send can name more afterwards.
@@ -302,7 +315,10 @@ impl<B: SessionBackend> Session<B> {
             self.head.features.iter().map(String::as_str).collect();
         names.extend([HARNESS_FREEZE_FEATURE, HARNESS_EXPORT_FEATURE]);
         names.extend(checkpoint_features(operations));
-        if operations.queue.iter().any(|pending| pending.ordered) {
+        let may_end = |pending: &crate::fold::operations::Pending| {
+            pending.ordered || pending.first_refused_ms.is_some()
+        };
+        if operations.queue.iter().any(may_end) {
             names.insert(CATALOG_TRUST_FEATURE);
         }
         names.into_iter().map(str::to_owned).collect()

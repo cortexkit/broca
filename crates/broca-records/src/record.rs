@@ -645,6 +645,9 @@ pub enum SendEndReason {
     /// The model list was withdrawn, replaced or could not be checked when its run was due. The
     /// run's error says which. Stored only in a `Retraction`, whose one record holds that error too.
     CatalogWithdrawn,
+    /// The credential vault was restarting and didn't come back within the five minutes that the
+    /// send waits for it, so its run never started. Stored only in a `Retraction`, as above.
+    CredentialVaultUnavailable,
 }
 
 impl SendEndReason {
@@ -653,7 +656,9 @@ impl SendEndReason {
         match self {
             SendEndReason::Superseded { .. } => "superseded",
             SendEndReason::Expired => "expired",
-            SendEndReason::CatalogWithdrawn => "not_delivered",
+            SendEndReason::CatalogWithdrawn | SendEndReason::CredentialVaultUnavailable => {
+                "not_delivered"
+            }
         }
     }
 }

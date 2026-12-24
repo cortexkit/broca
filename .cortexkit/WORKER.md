@@ -9,7 +9,11 @@ them. Start with `CONTRIBUTING.md` and the public contracts under `docs/`.
   `CARGO_INCREMENTAL=0`. Never run cargo on this machine: one worker's local build takes about
   30 GB of its disk. Format only the files you changed, with `rustfmt --edition 2021 <files>`.
 - Always state the memory; a job that names none gets 2 GiB per vCPU, which is too little here. 4
-  vCPUs usually start sooner than 8. Put the lint and the tests of one crate into one job.
+  vCPUs are enough for filtered tests and start sooner than 8. Put the lint and the tests of one
+  crate into one job.
+- Build time is scarce, and everybody shares it. Start with `cargo check --tests -p <crate>` in the
+  same job, so that a compile error ends it in minutes. Don't send a red run again without a change,
+  and end a job whose result you no longer need (`ck motor cancel <job> --any`).
 - A small request starts sooner: at most 8 vCPUs, 12 GB, a timeout of one hour and no `net` also fit
   the overflow machines. The crates in `Cargo.lock` are there without `net`. Don't cancel a
   waiting job to send it again: it loses its place in the line.

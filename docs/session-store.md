@@ -148,9 +148,29 @@ was active. A request that comes again is answered from it. Only the outcome `pr
 session: the send keeps its place in the queue and is delivered at that run's next step. If the run
 ends first, the send waits like any other and starts a turn of its own. An older build would hold
 the send back until the turn ends, and would decide a repeated request again. The store raises the
-name in the state root and the session head before the first such record. A build that only reads it
-has to be out for one release before any build writes it; until then the operation is answered
-`unsupported`.
+name in the state root and the session head before the first such record. Builds from 0.4.284 on read
+it, and builds from 0.4.285 on write it.
+
+A session with a queued message that waits, or once waited, for the credential vault to come back
+from a restart takes `record-fields/v21`: the ledger record `SendWaiting` (kind 116) and the fields
+`first_refused_ms` and `waits_for_vault` on a waiting send in a checkpoint. The record names the send
+and what it waits for (`credential_vault_unavailable` is the only value), when that first refused the
+send's run, and whether the send waits for it now. The first one is written before anybody is told
+about the wait, and another one each time the send stops waiting for the vault, because something
+else refused its run, or waits for it again. All of them repeat the time of the first refusal: the
+message waits five minutes from there, and a restart of broca doesn't give it five more. The entry
+goes with its send, when that starts or ends. An older build would begin a new wait after a restart
+and could start a message whose sender was already told that it never ran. The store raises the
+name in the state root and the session head before the first such record, and before a checkpoint
+that carries one. Whether a build writes the record is one switch (`VAULT_WAIT_RECORDED` in
+`broca_protocol::vault_wait`), and it is off in this build: one that only reads the record has to be
+out for one release first.
+
+A message that didn't start within those five minutes ends as one whose model list was withdrawn
+does: one `Retraction` holds its run's error and why it ended undelivered (`ended`, with the reason
+`credential_vault_unavailable`), and takes `record-fields/v16`. The error is stored with the class
+`transient`, because the stored classes are a closed list, and is served with the class
+`credential_vault_unavailable`, as the runner contract names it.
 
 A message that came from another runner can carry display facts that no other stored field holds
 (`EntryFacts::imported_display`). An import with such rows names `sealed-import/v1` in the state root

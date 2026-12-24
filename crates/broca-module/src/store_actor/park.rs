@@ -38,7 +38,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if self.restart_retry.at().is_some() {
             holds.push("restart_retry");
         }
-        if self.queued_send_wait.is_some() {
+        // A send that waits for the credential vault ends when its sender was told, also while it
+        // stands behind a paused run and nothing asks for its own.
+        if self.queued_send_wait.is_some() || self.vault_wait_deadline().is_some() {
             holds.push("queued_send_wait");
         }
         if self.summary_build.is_some() {

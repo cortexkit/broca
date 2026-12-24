@@ -3,8 +3,10 @@
 //! needs isn't there for a moment. The send stays queued and its run is asked for again.
 //!
 //! The wait is the actor's, not the executor's: until a run's start is durable the actor serves
-//! no command, and a person must be able to take the message back meanwhile. Nothing is
-//! recorded. After a restart the queue drains as always, asks, and waits again.
+//! no command, and a person must be able to take the message back meanwhile. Only a wait for a
+//! restarting credential vault is stored, by a build that does so (see
+//! [`vault_wait`](super::vault_wait)): its end holds over a restart. After a restart the queue
+//! drains as always, asks, and waits again.
 
 use super::*;
 use broca_core::saved_reset_wait::{ask_again_at, refusal_asks_again_at, LATEST_MS};
@@ -19,6 +21,9 @@ const HELPER_WINDOW_MS: u64 = 10 * 60 * 1000;
 /// How long a send waits for a vault that is known to be reloading, from the first refusal that
 /// said so. All of it counts: the vault is on this computer.
 const VAULT_RELOAD_WINDOW_MS: u64 = 5 * 60 * 1000;
+/// How long before the end of a stored wait the vault is asked for the last time. No run may start
+/// after the end, so a try that left just then would always come back too late.
+const LAST_TRY_BEFORE_END_MS: u64 = 10_000;
 
 /// The queued send that waits. It holds the queue only while it is still the send that would
 /// start first: once it is taken back, expired or superseded, or an interrupt goes ahead of
@@ -49,13 +54,19 @@ struct MissingHelper {
     reload_ms: Option<u64>,
 }
 
+/// A refusal by a vault that is reloading.
+struct Reloading {
+    /// When the send's stored wait for it ends; `None` when the wait isn't stored.
+    ends_ms: Option<u64>,
+}
+
 impl MissingHelper {
     /// The wait after a refusal at `now`, or `None` when the send has waited long enough.
     /// `reloading` says that the refusal came from a reloading vault.
-    fn after(earlier: Option<&Self>, now: u64, reloading: bool) -> Option<Self> {
+    fn after(earlier: Option<&Self>, now: u64, reloading: Option<Reloading>) -> Option<Self> {
         let reload_ms = earlier
             .and_then(|earlier| earlier.reload_ms)
-            .or(reloading.then_some(now));
+            .or(reloading.as_ref().map(|_| now));
         let (counted_ms, delay_ms) = earlier.map_or((0, FIRST_DELAY_MS), |earlier| {
             // Never more than the delay it waited: a computer that slept meanwhile gave the
             // helper no time to come back.
@@ -66,10 +77,27 @@ impl MissingHelper {
                 (earlier.delay_ms * 2).min(LONGEST_DELAY_MS),
             )
         });
-        let (left_ms, delay_ms) = match reload_ms.filter(|_| reloading) {
+        let (left_ms, delay_ms) = match reloading {
+            Some(Reloading {
+                ends_ms: Some(ends_ms),
+            }) => {
+                // After the last try the send only waits for its end.
+                let last_try_ms = ends_ms.saturating_sub(LAST_TRY_BEFORE_END_MS);
+                let next = if now < last_try_ms {
+                    last_try_ms
+                } else {
+                    ends_ms
+                };
+                (
+                    ends_ms.saturating_sub(now),
+                    delay_ms.min(next.saturating_sub(now)),
+                )
+            }
             // The last try falls on the end of the five minutes, not up to a minute after it.
-            Some(since) => {
-                let end = since.saturating_add(VAULT_RELOAD_WINDOW_MS);
+            Some(Reloading { ends_ms: None }) => {
+                let end = reload_ms
+                    .unwrap_or(now)
+                    .saturating_add(VAULT_RELOAD_WINDOW_MS);
                 let left_ms = end.saturating_sub(now);
                 (left_ms, delay_ms.min(left_ms))
             }
@@ -110,8 +138,8 @@ fn helper_is_missing(error: &broca_core::RunError) -> bool {
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Keeps the queued send `submission`, whose run was refused with `error`, waiting when the
     /// refusal is only for the moment. False when the send must end with it instead: any other
-    /// refusal, or a wait that has lasted too long.
-    pub(super) fn keeps_refused_send(
+    /// refusal, a wait that has lasted too long, or one for the vault that can't be stored.
+    pub(super) async fn keeps_refused_send(
         &mut self,
         submission: &broca_protocol::SubmissionId,
         error: &broca_core::RunError,
@@ -121,7 +149,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .take_if(|wait| wait.submission == *submission);
         self.end_queued_send_wait("another send starts first");
         let now = (self.now_ms)();
-        let next = match error {
+        let mut stored = Ok(None);
+        let reloading = matches!(error, broca_core::RunError::VaultReloadRefused(_));
+        if reloading {
+            stored = self.record_vault_wait(submission, now).await;
+        }
+        let ends_ms = stored.as_ref().ok().copied().flatten();
+        let mut next = match error {
             broca_core::RunError::AccountSelectionRefused(refusal) => refusal
                 .routing_detail
                 .as_deref()
@@ -141,13 +175,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 Some(Reason::MissingHelper(helper)) => Some(helper),
                 _ => None,
             };
-            let reloading = matches!(error, broca_core::RunError::VaultReloadRefused(_));
             let helper = helper_is_missing(error)
-                .then(|| MissingHelper::after(helper, now, reloading))
+                .then(|| {
+                    MissingHelper::after(helper, now, reloading.then_some(Reloading { ends_ms }))
+                })
                 .flatten()?;
             let at = now.saturating_add(helper.delay_ms);
             Some((at, Reason::MissingHelper(helper)))
         });
+        if next.is_some() && !reloading {
+            stored = self.leave_vault_wait(submission, now).await.map(|()| None);
+        }
+        if stored.is_err() {
+            next = None;
+        }
         let began_ms = earlier.as_ref().map_or(now, |wait| wait.began_ms);
         let Some((ask_again_ms, reason)) = next else {
             if earlier.is_some() {
@@ -248,6 +289,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if !matches!(self.first_to_drain().await, Ok(Some(first)) if first == wait.submission.0) {
             self.end_queued_send_wait("it no longer starts first");
             self.drain().await;
+        }
+    }
+
+    /// The log line of a send that waited for the vault in vain, unless its wait began before a
+    /// restart, which this process has said nothing about.
+    pub(super) fn log_vault_wait_over(&mut self, submission: &broca_protocol::SubmissionId) {
+        let own = self.queued_send_wait.as_ref();
+        if own.is_some_and(|wait| wait.submission == *submission) {
+            self.end_queued_send_wait("the credential vault did not come back in time");
         }
     }
 

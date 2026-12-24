@@ -231,6 +231,9 @@ pub struct Script {
     pub failures: Mutex<Vec<String>>,
     pub provider_output: Mutex<Vec<String>>,
     module_log: Mutex<Option<broca_test_support::LogCapture>>,
+    /// While set, the run of every queued send is refused as if the credential vault were
+    /// restarting.
+    pub vault_reloads: Mutex<bool>,
     /// When set, the next run pauses for re-authentication right after admission.
     pub pause_next_run: Mutex<bool>,
     /// Optional compaction driver; availability remains off until set_compaction_plane installs it.
@@ -757,6 +760,13 @@ impl RunExecutor for CoreExec {
             queued_service_tier,
             ..
         } = job;
+        if req.submission_id.is_some() && *self.script.vault_reloads.lock().unwrap() {
+            let refusal = broca_core::RunError::VaultReloadRefused("module_reloading".into());
+            return broca_module::executor::StoreRunEnd {
+                parts,
+                result: Err(StoreRunError::Admission(refusal)),
+            };
+        }
         control.hook_plane = self.hook_plane();
         if control.new_log_compaction_plan_version.is_some() {
             control.admitted_context_limit = control.admitted_context_limit.or(req.context_limit);

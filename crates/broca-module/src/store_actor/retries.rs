@@ -70,12 +70,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let queued_id = format!("sub-{}", run_id.0);
             let still_queued = !holders.is_empty()
                 && holders.iter().all(|(_, record)| {
-                    // A promotion leaves the send queued, or finds that it no longer is.
+                    // A promotion leaves the send queued, or finds that it no longer is. A
+                    // recorded wait says only what holds the queued send back.
                     matches!(
                         record,
                         Record::QueuedSend(_)
                             | Record::DeliveryOrdered(_)
                             | Record::SendPromoted(_)
+                            | Record::SendWaiting(_)
                     )
                 })
                 && self

@@ -415,7 +415,6 @@ enum Cmd {
     },
     /// `session.promote`: send a message that waits for the end of the running turn into that turn
     /// instead. `--request-id` names this request: repeating it repeats the first answer.
-    #[command(hide = !broca_protocol::SEND_PROMOTE_SERVED)]
     Promote {
         #[arg(long)]
         send_id: String,

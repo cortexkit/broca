@@ -124,6 +124,14 @@ and is never sent again by itself.
 Broca doesn't pass on live output of a running call. If a host shows such output, it goes to the
 person only and passes no hook.
 
+When a person stops a run while the model is still answering (`run.cancel` with omitted `at` or
+`at: "now"`, or `delivery: "interrupt"`), the unfinished reply isn't kept and makes no
+`post_assistant` call. Its tool calls never start either, so it makes no `pre_tool` or `post_tool`
+call and leaves no hook trace or `hooks.original` of them. If the reply's tool batch had already
+started, broca keeps that reply with its calls and their results (llm-runner §6.2 `stopped_reply`):
+results that running tools return still go through `post_tool` and the cut before they are stored,
+while broca's own "tool not run" results for calls never dispatched pass no hook, as above.
+
 ## Declarations
 
 `SubcHookPlane::declare(provider, bind, scope, &DeclareRequest, deadline)` sends

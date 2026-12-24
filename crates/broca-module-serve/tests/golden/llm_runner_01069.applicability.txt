@@ -1,0 +1,9 @@
+PASS send_promote_active_next_step
+PASS send_promote_turn_ended_first
+PASS send_promote_run_ends_before_step
+PASS send_promote_parked
+PASS send_promote_sender_namespace
+PASS send_promote_steer_admission
+PASS send_promote_request_replay
+N/A send_promote_unsupported: send_promote and steer are declared
+PASS send_promote_requires_steer

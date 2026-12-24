@@ -460,14 +460,14 @@ session.subscribe { from?: "start" | "live" | cursor } (dedicated route; §9)
     → { state: "active" | "pending" | "finished", run_id?, submission_id?, reason?, baseline? } (DRIVER; §11)
 
 session.retract { session, submission_id }
-    → { retracted: true } | { retracted: false, reason: "already_started" } (§11)
+    → "retracted" | "already_started" | "not_pending" (§11)
     Any other params member (for example the caller's own send_id) refuses invalid_params:
     a retract names only the submission id broca returned.
 
 session.promote { send_id, request_id }
     → { outcome: "promoted" | "delivered" | "not_queued" }
     | { outcome: "not_promoted", reason: "no_active_run" } (§11)
-    Not served yet: this build answers `unsupported` and declares no `send_promote`.
+    Declared as `send_promote`. Another member, or a malformed one, refuses invalid_params naming it.
 
 run.cancel { run_id, at?: "now" | "step_boundary" } → "ack" | "not_active" (§13)
 run.status { run_id | session }
@@ -1966,9 +1966,8 @@ permission. The latest accepted refresh supplies the sender policy immediately.
   prompt becomes its own episode.
 
 **Sending a waiting message into the running turn.** `session.promote {send_id, request_id}` moves a
-message that waits for the end of the running turn into that turn (llm-runner `send_promote`). This
-build doesn't serve it yet: it answers `unsupported`, and only reads what a later build records.
-When it is served, it works like this:
+message that waits for the end of the running turn into that turn (llm-runner `send_promote`). On the
+command line it is `broca-session promote --send-id <id> --request-id <id>`.
 
 - Whoever may send with `delivery: "steer"` under the session's current plan may ask, for a message
   of their own. The right is checked every time, also when a request is repeated; without it the
@@ -1977,8 +1976,9 @@ When it is served, it works like this:
   the turn's service tier, with the text its `pre_user` hooks left when it was accepted. Waiting tool
   calls are asked to hand back as they are for a steer of the same sender. If the turn ends before
   another step, the message waits like any other queued one: it starts a turn of its own from its old
-  place, with its own settings, and a new request can move it into a later turn. It is never dropped: an expiry it was sent with no longer counts. A newer message with
-  its dedupe key still replaces it, and `session.retract` still withdraws it.
+  place, with its own settings, and a new request can move it into a later turn. It is never dropped:
+  an expiry it was sent with no longer counts. A newer message with its dedupe key still replaces
+  it, and `session.retract` still withdraws it.
 - `delivered`: it had already started a turn or joined one.
 - `not_promoted` with `no_active_run`: no turn is active that a steer could join, so it keeps waiting
   as before. A turn paused for a restart or for a held tool call counts as active, one that waits for
@@ -1990,7 +1990,7 @@ before it is given, and a repeat gets the same answer, also after a restart. The
 for another message is refused `request_id_reuse`. The message's own states and receipts don't
 change. A chat that is frozen for a move to another harness refuses `session_moving`. While the
 module shuts down for a restart the request is accepted, and the turn takes the message when it goes
-on.
+on. Recorded examples are in `crates/broca-module-serve/tests/samples/broca-send-promote-v1/`.
 
 Broca declares `retract_own_send` with `retract`. On a session with a recorded owner,
 `session.retract {submission_id}` also admits the submission's recorded daemon-attested
@@ -2053,6 +2053,58 @@ to remove it. An active tool batch awaiting human approval still owns that wait,
 cancellation waits for the decision/expiry and the batch's results; an immediate cancellation
 can end the wait. V2 Setup, notices and rides finish within their call budgets before the next model request.
 They do not create durable provider-wait states.
+
+**What a stopped answer leaves (`stopped_reply`, llm-runner §6.2).** Broca declares
+`stopped_reply`. For every run that ends `cancelled` while the model is still answering — by
+`run.cancel` with omitted `at` or `at: "now"`, or by `delivery: "interrupt"` — broca keeps three
+rules, and a reader may show the live words it already saw apart from the conversation and say
+the model doesn't have them only because broca declares it:
+
+- **The unfinished reply isn't kept.** None of the step's streamed text, reasoning or partial
+tool-call arguments is written to a transcript record or placed as a message. `session.read`
+(also with `include_originals`), `session.history` (raw and display), `session.entries`,
+`run.result` and `session.subscribe` replay from `"start"` serve nothing of it; live display
+deltas of the step are advisory only, and `RunEnd` clears the step's live replay state. It
+takes no ordinal and no `§N§` part number: ordinals and `tag_base` advance only for placed
+messages. The step's `StepStart` still names an announced `mid` (`g<generation>.<seq>`) that
+was stamped on its live deltas; because no message is placed under it and sequence numbers
+of durable records never repeat, that `mid` resolves to no message (`session.history` with
+`from_mid` refuses it `unknown_mid`) and is never used again — a new run's `StepStart` mints
+its `mid` from its own, later `seq`. Only a step retried within an unended run after a pause
+or restart reuses its announced `mid`, and a person's stop ends the run instead.
+- **The model isn't told.** The next model request carries neither the unfinished part nor a
+sentence saying a person stopped it. It carries the person's next message: for `delivery:
+"interrupt"` the interrupting message itself (durable in the queue before the cancel, ending
+that run `cancelled`, never `interrupted`, and starting the next turn ahead of plain queued
+sends), and for `run.cancel` the next send's message. A cancelled HTTP stream is dropped and
+not retried; a cancelled Codex/ChatGPT websocket attempt also retires its socket and clears its
+continuation receipt, and a continuation is used only when the next request's `input` equals
+the previous request's input plus that response's output items, so `previous_response_id`
+can never carry a dropped reply into the next turn either.
+- **Reads are the truth.** Everything the run keeps is durable in the same barrier as
+`RunEnd{Cancelled}` (or before it, for results of an already-started tool batch), and
+`run_finished` on `session.subscribe` is projected only from that durable end. So what is not
+in `session.read` when `run_finished` arrives, the model never gets; what is kept in
+`session.read` is what the next model request carries. Usage of the stopped step is reported
+as before from `Attempt` evidence (`stopped_usage` / `stopped_after_start`) and the terminal
+ledger `StepEnd` (`stopped: true`, which places no message): `run.result` and `run.status`
+count it in `usage.stopped_steps` with estimated tokens, not in completed `usage.steps`.
+
+Broca dispatches a step's tool calls only after that step's stream has finished and its
+`Assistant` and `StepEnd` are stored, so no tool of an unfinished reply ever starts while the
+reply is still arriving. When a reply's tool batch has already started and the run is
+cancelled, that reply therefore stays with its calls and its results: running ordinary tool
+calls are waited on to their answers, results are recorded as they arrive, provider-held calls
+are closed with a recorded result, and then `BatchEnd` and `RunEnd{Cancelled}` are written
+with no further model step in that run. The next run's model request carries that reply, its
+calls and their results.
+
+Outside these rules are `at: "step_boundary"` (which finishes the current step and its whole
+tool batch and keeps that reply and its results before ending `cancelled`), a step cut by a
+restart or lost connection (sent again), a reply cut at an output limit (§14.7), and a runner
+shutdown or drain (pauses `restart` or ends `interrupted`, never a person's cancel). Broca
+does not declare `stop_all` and refuses `session.stop_all` as `unknown_method`, cancelling
+nothing, so no run ends `cancelled` through `session.stop_all`.
 
 The provider-call watchdog is separate from caller cancellation. A timed-out provider attempt
 ends `Interrupted`, not `Cancelled`. A writer whose sync never returns remains a process-level
@@ -2192,6 +2244,35 @@ keep their existing behavior and omit this diagnostic.
   have caused itself, and a `transient` one that can't pass for this send: the session's scope has
   ended, or the plan change waiting to apply is damaged in the store. A send started directly is
   refused at once, as before.
+- **A queued send that waits for the credential vault, recorded and told:** this is built, but off
+  in this build, which behaves as the previous item says. Two switches turn it on
+  (`broca_protocol::vault_wait`): `VAULT_WAIT_RECORDED`, one release after the first build that
+  reads the record, and `VAULT_WAIT_SAID`, once the apps that read these answers are tested against
+  the recorded ones in `crates/broca-module-serve/tests/samples/broca-vault-wait-v1`. Then a send whose run a reloading vault refuses waits like this:
+  - The time of the first refusal is stored with the send (`SendWaiting`, see
+    [Session storage](session-store.md)) before anybody hears of the wait. Its end is five minutes
+    after that, always: a later refusal, a restart of broca or another wait in between doesn't move
+    it. If the time can't be stored, the send ends with the refusal.
+  - While it waits, `send_awaits` is `{party: "runner", reason: "credential_vault_unavailable",
+    since_ms, deadline_ms}` in the answer to `session.send`, also when the same send is repeated,
+    and in `session.send_status`. `session.head` lists no queued sends and doesn't change. A module
+    that sent it gets a send state notice when the wait begins and when it ends without a start.
+  - The run is asked for again after 2 seconds, doubling to 60, and for the last time ten seconds
+    before the end.
+  - When something else refuses the run, the wait for the vault is over: `send_awaits` goes, and the
+    send ends or waits by that refusal's own rule. If the vault refuses it again later, the same two
+    times are announced again, and past the end the send ends at once.
+  - At the end the send answers `not_delivered` with the reason `credential_vault_unavailable`, so
+    its sender can send the same words again. Its run ends `error` without a model step, with
+    `class` and `provider_code` `credential_vault_unavailable` and `cause: "module_reloading"`. The
+    send and its run end in one record. That happens on time, also while an interrupting send's run
+    is going or the vault hasn't answered the last try. The event stream announces such a run only
+    when no other run of the session is open.
+  - No run starts after the end. A run asked for in time is refused if its start would be written
+    later, and one whose start was written in time goes on, however long the disk takes to confirm
+    it. After a restart past the end, the send ends without a try.
+  - `session.retract`, an expiry of the send's own, a newer send with its dedupe key, an interrupting
+    send and a move to another harness come first, as for any queued send.
 - **The run's own account after a quota wall:** routing may offer an account that already
   refused the step, once it has seen the account open again. The step takes such an account
   once more. An account that refused the step twice, or that lost its sign-in during the step,

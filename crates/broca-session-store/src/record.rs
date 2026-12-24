@@ -2237,6 +2237,36 @@ message! {
     }
 }
 
+crate::values! {
+    /// What a queued send whose run was refused before its start waits for.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SendWaitReason {
+        /// The credential vault was restarting, so the request for the run's sign-in never
+        /// reached it.
+        1 CredentialVaultUnavailable,
+    }
+}
+
+message! {
+    /// Whether a queued send waits for something that refused its run before the start. The first
+    /// one is written before anybody is told about the wait, and another one each time the send
+    /// starts or stops waiting for it, so that a restart finds the wait as it was. A send that
+    /// left the queue has none any more: its start or its end is the last word.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct SendWaiting {
+        1 req submission_id: String,
+        2 req reason: SendWaitReason,
+        /// When this first refused the send's run. The wait's deadline counts from here, whatever
+        /// else the send waited for since, so every record of a send repeats the first one's time.
+        3 req first_refused_ms: u64,
+        /// False when something else refused the run after that. The send then goes on by that
+        /// refusal's own rule, and the deadline doesn't end it.
+        4 req waiting: bool,
+        5 req at_ms: u64,
+    }
+}
+
 message! {
     /// The context-ceiling check before a step's request: the request doesn't fit the model's
     /// window even after the compaction provider's answer, so the run ends without sending it.
@@ -2736,6 +2766,7 @@ records! {
         113 HarnessHeldResult shared,
         114 HarnessExported,
         115 SendPromoted,
+        116 SendWaiting,
     }
 }
 
@@ -2767,6 +2798,8 @@ pub fn marks_kept_notice(marks: Option<&serde_json::Value>) -> Option<bool> {
 mod promotion_tests;
 #[cfg(test)]
 mod render_identity_tests;
+#[cfg(test)]
+mod send_waiting_tests;
 #[cfg(test)]
 mod speaker_name_tests;
 #[cfg(test)]

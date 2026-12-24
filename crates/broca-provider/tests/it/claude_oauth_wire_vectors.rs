@@ -1,4 +1,4 @@
-//! The shared Claude OAuth wire vectors (Claude Code 2.1.302 persona) against broca.
+//! The shared Claude OAuth wire vectors (Claude Code 2.1.358 persona) against broca.
 //!
 //! Each vector is a request built and signed from fixed inputs by the anthropic-auth client
 //! integration for OpenCode. These tests compare broca's Claude Code headers, body fields,
@@ -142,7 +142,12 @@ fn each_vector_beta_list_follows_from_its_body_model_and_host_betas() {
             .into_iter()
             .collect();
         assert_eq!(
-            persona::select_betas(&body, case["input"]["model"].as_str().unwrap(), &host),
+            persona::select_betas(
+                persona::PersonaFormat::Current,
+                &body,
+                case["input"]["model"].as_str().unwrap(),
+                &host
+            ),
             header(&case, "anthropic-beta").unwrap(),
             "{id}: exact beta list"
         );
@@ -378,8 +383,8 @@ struct Difference {
 /// - `fine-grained-tool-streaming-2025-05-14`: a beta the OpenCode host sends, passed through;
 ///   broca has no host betas.
 /// - `cc_prev_req` (checked in the billing test): broca does not send it.
-/// - `thinking` differing by `block_binding`: an anthropic-auth account setting broca has no
-///   counterpart for.
+/// - `thinking` differing by `block_binding`: an anthropic-auth account setting. broca has none;
+///   it sends a binding only on Opus 5.6 and Sonnet 5.6, and this vector is Opus 5.5.
 /// - `context_management`, the removal of a forced
 ///   `tool_choice`, and the inserted effort `role: system` message: anthropic-auth request
 ///   transforms broca's request model does not carry.
@@ -566,7 +571,12 @@ fn broca_renders_each_vectors_persona_exactly() {
             .unwrap();
         assert_eq!(
             ours_beta,
-            persona::select_betas(&ours, &frozen.wire_model_id, &[]),
+            persona::select_betas(
+                persona::PersonaFormat::Current,
+                &ours,
+                &frozen.wire_model_id,
+                &[]
+            ),
             "{id}: betas follow from the sent body"
         );
         // OpenCode supplies a host streaming beta, which broca has no input for; every other
