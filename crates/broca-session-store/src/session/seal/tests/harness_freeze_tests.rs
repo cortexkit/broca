@@ -524,6 +524,42 @@ fn a_crash_at_any_write_of_an_export_leaves_the_receipt_whole_or_absent() {
     });
 }
 
+/// Adds a plan note that says a tool moved. No run knows of the tool's removal.
+fn note_a_moved_tool(operations: &mut Operations) {
+    let note = crate::record::PlanNotes {
+        generation: 1,
+        anchor: 0,
+        notes: Vec::new(),
+        refused_tools: vec!["read".into()],
+        model_key: "p/m".into(),
+        blocks: None,
+        moved_tools: vec!["read".into()],
+    };
+    let plan = operations.plan.get_or_insert_with(Default::default);
+    plan.notes.push(note);
+}
+
+/// A seal carries the plan's notes in its checkpoint, so it names the format of a removed tool in
+/// the head also when only a note says that the tool moved.
+#[test]
+fn a_seal_names_a_removed_tool_that_only_a_plan_note_holds() {
+    use broca_records::floor::TOOL_REMOVALS_FEATURE;
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let key = deployment(Cipher::None);
+        let mut session = Session::create(&backend, addr(), triple(), &key, false)
+            .await
+            .unwrap();
+        let records = [start("r"), input("r", "hello"), end("r")];
+        session.append(&records, true).await.unwrap();
+        note_a_moved_tool(&mut session.operations);
+        assert!(session.operations.run.as_ref().unwrap().removals.is_empty());
+        assert!(session.head().features.is_empty());
+        session.seal(None, 1_000).await.unwrap();
+        assert_eq!(session.head().features, [TOOL_REMOVALS_FEATURE]);
+    });
+}
+
 /// What a freeze, a seal and an export write into the head is what the session named before any
 /// of them, also where its state needs a format that only the seal names, and where the freeze
 /// ends a send that waited too long.
@@ -531,7 +567,7 @@ fn a_crash_at_any_write_of_an_export_leaves_the_receipt_whole_or_absent() {
 fn a_session_names_the_formats_of_its_move_before_it() {
     use broca_records::floor::{
         CATALOG_TRUST_FEATURE, HARNESS_EXPORT_FEATURE, HARNESS_FREEZE_FEATURE,
-        ROUTED_CONTEXT_WINDOW_FEATURE,
+        ROUTED_CONTEXT_WINDOW_FEATURE, TOOL_REMOVALS_FEATURE,
     };
     let undelivered = Undelivered {
         run_id: "late".into(),
@@ -565,6 +601,7 @@ fn a_session_names_the_formats_of_its_move_before_it() {
         ("another format", Some(ROUTED_CONTEXT_WINDOW_FEATURE)),
         ("undelivered", Some(CATALOG_TRUST_FEATURE)),
         ("waiting", Some(CATALOG_TRUST_FEATURE)),
+        ("a note of a moved tool", Some(TOOL_REMOVALS_FEATURE)),
     ] {
         block_on(async {
             let backend = MemoryBackend::default();
@@ -581,6 +618,7 @@ fn a_session_names_the_formats_of_its_move_before_it() {
                     .unwrap(),
                 "undelivered" => session.operations.undelivered = Some(undelivered.clone().into()),
                 "waiting" => session.operations.queue.push(waiting.clone()),
+                "a note of a moved tool" => note_a_moved_tool(&mut session.operations),
                 _ => {}
             }
             let mut expected: Vec<&str> = moved.into_iter().chain(more).collect();
