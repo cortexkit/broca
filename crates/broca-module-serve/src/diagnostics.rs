@@ -350,6 +350,11 @@ fn model_failing(errors: &[&RunOutcome], now: i64, findings: &mut Vec<Finding>) 
         .copied()
         .filter(|outcome| now.saturating_sub(outcome.at_ms) <= BURST_WINDOW_MS)
         .filter(|outcome| matches!(outcome_fields(outcome).0, None | Some("permanent")))
+        // A chat that was closed under its run says nothing about the run's model.
+        .filter(|outcome| {
+            outcome_fields(outcome).1
+                != Some(cortexkit_role_llm_runner::errors::provider_codes::SCOPE_ENDED)
+        })
         .collect();
     for mut f in group(&recent, "model_failing", |r| {
         let (class, code, _) = outcome_fields(r);

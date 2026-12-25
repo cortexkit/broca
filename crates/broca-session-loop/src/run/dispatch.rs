@@ -221,7 +221,7 @@ pub(super) struct DispatchPlan<'p> {
     pub(super) held: &'p [Option<&'p ProviderHeldReply>],
     /// If registering the group failed, new calls cannot be sent safely.
     pub(super) registration_error: Option<&'p str>,
-    /// Proof the run's scope had ended when the batch opened.
+    /// Why the run's scope was given up when the batch opened, if it was.
     pub(super) scope_end: Option<String>,
     pub(super) guard: &'p ToolOpenGuard,
     pub(super) batch_id: &'p str,
@@ -308,12 +308,15 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
     let mut next = 0;
     let mut closed: Vec<ProviderHeldReply> = Vec::new();
     let mut scope_end = plan.scope_end.clone();
+    // Whether the held calls' answers that were already in have been taken since the scope ended.
+    let mut answers_taken = false;
     loop {
         // A cancel or a dead scope closes a hold that still has no answer. Calls already
         // answering finish as usual; providers are asked to withdraw the closed holds after
         // the run's end is durable.
         let cancelled = seams.cancel.is_cancelled();
-        if (cancelled || scope_end.is_some()) && !open_held.is_empty() {
+        if (cancelled || answers_taken) && !open_held.is_empty() {
+            answers_taken = false;
             let (waiting, answered_held): (Vec<_>, Vec<_>) = std::mem::take(&mut open_held)
                 .into_iter()
                 .partition(|id| still_waiting(id));
@@ -426,6 +429,28 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
         }
         if settled.iter().all(|&done| done) {
             return Ok(Dispatched::All { closed, scope_end });
+        }
+        if scope_end.is_some() && open_held.iter().any(&still_waiting) {
+            // The scope ended while providers hold calls. A result that came in meanwhile is
+            // stored; the holds without one are closed above.
+            match futures::FutureExt::now_or_never(jobs.next()) {
+                Some(Some((index, Some(answer)))) if !settled[index] => {
+                    settle(
+                        writer,
+                        seams,
+                        plan,
+                        &mut open_held,
+                        index,
+                        answer,
+                        positions,
+                    )
+                    .await?;
+                    settled[index] = true;
+                }
+                Some(Some(_)) => {}
+                _ => answers_taken = true,
+            }
+            continue;
         }
         if !open_held.is_empty() && jobs.len() == open_held.len() {
             // Only held calls wait. Anything already answered is taken first, then the run pauses.
@@ -825,7 +850,11 @@ async fn answered(
             reason: drained,
             sent,
         } => {
-            let scope_end = (plan.ctx.scope.is_some()
+            // The plane has waited for the scope before it gives up a call that wasn't sent. For
+            // one that was, it only says why the route closed: the scope may still come back, and
+            // a run that needs no further route goes on without it.
+            let scope_end = (!sent
+                && plan.ctx.scope.is_some()
                 && broca_core::tool_plane::scope_has_ended(&drained))
             .then(|| drained.clone());
             let reason = Some(if sent {

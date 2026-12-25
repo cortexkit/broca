@@ -392,3 +392,56 @@ async fn held_release_cancel_interrupts_a_pending_describe() {
     assert_eq!(tokio::time::Instant::now(), cancelled_at);
     assert_no_more_requests(&mut daemon);
 }
+
+/// A withdrawal asks under the call's own epoch, and under the session's later one only when the
+/// daemon says that the own one has ended. Without a later epoch that refusal is its answer.
+#[tokio::test]
+async fn a_withdrawal_follows_an_ended_epoch_once() {
+    use cortexkit_role_tool_provider::withdraw::WithdrawVerdict;
+    for comes_back in [true, false] {
+        let (conn, mut daemon) = rig(true);
+        let call = scoped_release("tools").call;
+        let describer = Describe::new(|| {
+            Ok(match comes_back {
+                true => live(LATER, "none"),
+                false => ended(ORIGINAL),
+            })
+        });
+        let withdraw = crate::late_results::withdraw_held_call(&conn, &describer, &call, false);
+        let served = async {
+            let request = daemon.next_request().await;
+            assert_eq!(parsed(&request)["op"], "server.describe");
+            let capabilities = json!({
+                "op":"server.describe", "protocol_ver":1, "subc_ops":[],
+                "connected_clients":1, "capabilities":["scopes/v1"]
+            });
+            assert!(daemon.reply(&request, capabilities.to_string().into_bytes()));
+            catalog(&mut daemon, "tools", true).await;
+            let first = route_open(&mut daemon, "tools", ORIGINAL).await;
+            assert!(daemon.refuse(&first, "scope_ended"));
+            if comes_back {
+                let second = route_open(&mut daemon, "tools", LATER).await;
+                open(&conn, &daemon, &second, 7);
+                let request = daemon.next_request().await;
+                assert_eq!(request.header.channel, 7);
+                let body = parsed(&request);
+                assert_eq!(body["name"], "tool.withdraw");
+                assert_eq!(body["arguments"]["call_key"], "lineage:1");
+                assert!(daemon.reply(&request, br#"{"answer":"withdrawn"}"#.to_vec()));
+            }
+        };
+        let ((verdict, answer), ()) =
+            tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+                tokio::join!(withdraw, served)
+            })
+            .await
+            .unwrap();
+        assert_eq!(describer.calls.load(Ordering::SeqCst), 1);
+        if comes_back {
+            assert!(!matches!(verdict, WithdrawVerdict::Retry(_)), "{answer}");
+            assert_eq!(answer["answer"], "withdrawn");
+        } else {
+            assert_eq!(answer["code"], "scope_ended", "{answer}");
+        }
+    }
+}
