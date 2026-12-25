@@ -16,7 +16,12 @@ steps are numbered in the order they happened.
 Beside the promote request and its answer there are the replies to:
 
 - `session.send_status` with `{"send_id": "waits"}`: the message's own status. A promotion
-  adds no state. The message reads `pending` until a step or a turn has it.
+  adds no state. The message reads `pending` until a step or a turn has it. Once delivered, its
+  `delivered` receipt has `as: "step"` with `ref` naming the stored message (the `mid` of its row
+  in `session.read`, or of the row holding its tool result) when it joined the turn, and
+  `as: "turn"` with `ref` naming the run it started when it started one. Take the run from `run_id`,
+  never from a step's `ref`: deliveries recorded without their message keep answering with the
+  run's id in `ref`.
 - `session.head` with `{}`. It doesn't show a promotion either.
 - `session.read` with `{"include_display_facts": true}`, as the last step (`end`).
 

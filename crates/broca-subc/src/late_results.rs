@@ -16,13 +16,17 @@ use cortexkit_role_tool_provider::late_results::{
     AckRequest, Cursor, LateResultsReply, LateResultsRequest,
 };
 use serde::Serialize;
+use subc_protocol::error_codes::SCOPE_NOT_LIVE;
 
 use crate::connection::{ConnError, RouteHandle, SubcConnection};
+use crate::subc_plane::{followed_scope_selector, frozen_scope_selector, SCOPE_ENDED};
+use crate::ScopeDescriber;
 
-/// Withdraw on the original call's frozen scope and carrier connection, not the unscoped
-/// late-results route. The provider rejects a scoped record reached through another scope.
+/// Ask under the call's frozen scope first, using its original carrier's connection. A refused
+/// route open can follow the same session to a later epoch; a provider reply cannot.
 pub async fn withdraw_held_call(
     conn: &SubcConnection,
+    describer: &dyn ScopeDescriber,
     call: &broca_core::tool_plane::LateResultRegistration,
     session_identity: bool,
 ) -> (
@@ -37,12 +41,7 @@ pub async fn withdraw_held_call(
             ),
         );
     }
-    let selector = match call
-        .scope
-        .as_ref()
-        .map(crate::subc_plane::frozen_scope_selector)
-        .transpose()
-    {
+    let selector = match call.scope.as_ref().map(frozen_scope_selector).transpose() {
         Ok(selector) => selector,
         Err(message) => return withdraw_error(false, ConnError::Protocol(message)),
     };
@@ -61,15 +60,58 @@ pub async fn withdraw_held_call(
         &call.module,
         session_identity,
     );
-    let route = match conn
-        .route_open_tool_provider_with_policy(&call.module, &call.bind, selector, policy)
-        .await
-    {
+    let open = |selector| {
+        conn.route_open_tool_provider_with_policy(
+            &call.module,
+            &call.bind,
+            selector,
+            policy.clone(),
+        )
+    };
+    let mut later_epoch = None;
+    let opened = match (open(selector).await, &call.scope) {
+        (Err(error), Some(scope))
+            if matches!(&error, ConnError::Rejected(refusal)
+                if matches!(refusal.code(), SCOPE_ENDED | SCOPE_NOT_LIVE)) =>
+        {
+            // A refused open made no route and sent no withdrawal. Only this path may ask
+            // again at a later epoch; keep the stored registration at the call's own epoch.
+            match followed_scope_selector(Some(describer), scope, None, &call.bind, &call.module)
+                .await
+            {
+                Ok(later)
+                    if later
+                        .selector
+                        .scope_epoch
+                        .is_some_and(|epoch| epoch > scope.scope_epoch) =>
+                {
+                    later_epoch = later.selector.scope_epoch;
+                    open(Some(later.selector)).await
+                }
+                _ => Err(error),
+            }
+        }
+        (opened, _) => opened,
+    };
+    let route = match opened {
         Ok(route) => route,
         Err(error) => return withdraw_error(federated, error),
     };
     let result = withdraw_on_route(conn, &route, &call.call_key, federated).await;
     let _ = conn.route_close(&route).await;
+    if let Some(epoch) = later_epoch {
+        let message = if result.1["code"] == "withdraw_not_permitted" {
+            Some("The provider refused to withdraw the held call at the later scope epoch.")
+        } else if result.1["answer"] == "unknown_call" {
+            Some("The provider did not recognize the held call at the later scope epoch.")
+        } else {
+            None
+        };
+        if let Some(message) = message {
+            tracing::warn!(target: "late_results", module = %call.module, call_key = %call.call_key,
+                scope_epoch = epoch, "{message}");
+        }
+    }
     result
 }
 
@@ -1065,5 +1107,49 @@ mod tests {
             None
         );
         assert_eq!(render(&settled("later_kind")), None);
+    }
+
+    #[test]
+    fn a_short_late_error_keeps_its_code_and_runner_terminals_keep_theirs() {
+        let id = broca_protocol::ToolCallId("late-code".into());
+        let coded = settled(kinds::RESULT).with_result(json!({
+            "content": [{"type": "text", "text": "failed"}],
+            "isError": true,
+            "errorCode": "not_found"
+        }));
+        let result = crate::content_v1::stored(late_entry_tool_result(&id, &coded).unwrap());
+        assert!(result.is_error);
+        assert_eq!(result.cut, None);
+        assert_eq!(result.provider_error_code.as_deref(), Some("not_found"));
+        assert_eq!(result.output, broca_protocol::ToolOutput::error("failed"));
+
+        // Over-long code on a late answer: dropped, not cut, and the text is not cut either.
+        let too_long = settled(kinds::RESULT).with_result(json!({
+            "content": [{"type": "text", "text": "failed"}],
+            "isError": true,
+            "errorCode": "a".repeat(129)
+        }));
+        let dropped = crate::content_v1::stored(late_entry_tool_result(&id, &too_long).unwrap());
+        assert!(dropped.is_error);
+        assert_eq!(dropped.cut, None);
+        assert_eq!(dropped.provider_error_code, None);
+        assert_eq!(dropped.output, broca_protocol::ToolOutput::error("failed"));
+
+        // The runner's own terminal entries never take a `provider_error_code`.
+        for entry in [
+            settled(kinds::NOT_STARTED).with_reason("restart_before_dispatch"),
+            settled(kinds::EXPIRED),
+            settled(kinds::RESULT)
+                .with_reduced(true)
+                .with_outcome("completed"),
+        ] {
+            let runner = crate::content_v1::stored(late_entry_tool_result(&id, &entry).unwrap());
+            assert!(runner.is_error);
+            assert_eq!(runner.provider_error_code, None);
+            assert!(serde_json::to_value(&runner)
+                .unwrap()
+                .get("provider_error_code")
+                .is_none());
+        }
     }
 }

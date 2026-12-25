@@ -62,6 +62,7 @@ impl SubcToolPlane {
 
 pub async fn release_held_call(
     conn: &SubcConnection,
+    describer: &dyn ScopeDescriber,
     release: &HeldRelease,
     guard: &HeldReleaseGuard,
 ) -> HeldReleaseDelivery {
@@ -97,7 +98,7 @@ pub async fn release_held_call(
         return HeldReleaseDelivery::Undelivered;
     }
     let module = &entry.module_id;
-    let selector = match &call.scope {
+    let mut selector = match &call.scope {
         Some(scope) => {
             // A daemon without scoped routes can drop the selector. Never release a scoped
             // call on an unscoped route.
@@ -119,9 +120,8 @@ pub async fn release_held_call(
                 }
                 Ok(_) => {}
             }
-            // Always the frozen epoch, even when the owner has re-synced the scope at a later
-            // one: this yield is about a call already dispatched and held under that epoch,
-            // and a message about a composed call is never sent under another epoch.
+            // Start at the frozen epoch. A composed call itself is never sent again under
+            // another epoch, but a release can follow the same scope: it only gives the call up.
             let Ok(selector) = frozen_scope_selector(scope) else {
                 release.log_skipped("invalid_frozen_scope");
                 return HeldReleaseDelivery::Undelivered;
@@ -136,7 +136,7 @@ pub async fn release_held_call(
         release.session_identity,
     );
     let target = GateTarget::tool_provider(module);
-    let open = || {
+    let open = async |selector: &Option<ScopeSelector>| {
         retry_route_open_waiting_out_outage(
             OutageWait {
                 patience: TOOL_DISPATCH_PATIENCE.deadline,
@@ -165,6 +165,7 @@ pub async fn release_held_call(
                 .await
             },
         )
+        .await
     };
     let reason = release.reason.as_str();
     let log_call = CallYieldLog::new(
@@ -175,10 +176,29 @@ pub async fn release_held_call(
     );
     let body = serde_json::to_vec(&YieldArguments::new(&call.call_key, reason).into_request())
         .expect("tool.yield request serializes");
+    let mut unfollowed_scope = call.scope.as_ref();
     // As with dispatch, a route can lose its bind between open and send. Reopen once if
     // the daemon's routing refusal proves the request did not reach the provider.
     for _ in 0..2 {
-        let route = match open().await {
+        let opened = match (open(&selector).await, unfollowed_scope) {
+            (Err(RouteOpenError::Conn(ConnError::Rejected(refusal))), Some(scope))
+                if refusal.code() == SCOPE_ENDED =>
+            {
+                // The refused open made no route. Follow at most once, even if the scope moves
+                // again or a stale route needs reopening after the fallback.
+                unfollowed_scope = None;
+                match later_release_selector(describer, scope, guard).await {
+                    Ok(later) => selector = Some(later),
+                    Err(cause) => {
+                        release.log_skipped(cause);
+                        return HeldReleaseDelivery::Undelivered;
+                    }
+                }
+                open(&selector).await
+            }
+            (opened, _) => opened,
+        };
+        let route = match opened {
             Ok(route) => route,
             Err(error) => {
                 let delivery = open_failed(guard, error);
@@ -226,9 +246,38 @@ pub async fn release_held_call(
     before_delivery(guard)
 }
 
-/// A route open the daemon or the provider refused for good, with a code the protocol never
-/// lets a route open retry, fails the same way on every later attempt: the scope ended, the
-/// module is unknown, the bind isn't permitted, or the target refused even the fallback bind.
+async fn later_release_selector(
+    describer: &dyn ScopeDescriber,
+    scope: &SessionScope,
+    guard: &HeldReleaseGuard,
+) -> Result<ScopeSelector, &'static str> {
+    if !guard.is_open() {
+        return Err("release_claim_closed");
+    }
+    let owner = owner_principal(scope).map_err(|_| "invalid_frozen_scope")?;
+    let answer = tokio::select! {
+        biased;
+        _ = guard.cancel.cancelled() => return Err("release_claim_closed"),
+        answer = describe_either_owner(describer, &owner, &scope.scope_ref) => answer,
+    };
+    if !guard.is_open() {
+        return Err("release_claim_closed");
+    }
+    let answer = answer.map_err(|_| "release_scope_unverifiable")?;
+    let live = followable_later_epoch(scope, &owner, &answer).ok_or(match answer.status {
+        ScopeStatus::Ended => "release_scope_ended",
+        ScopeStatus::NotLive => "release_scope_not_live",
+        ScopeStatus::Live => "release_scope_not_followable",
+    })?;
+    Ok(ScopeSelector::new(
+        live.owner,
+        live.scope_ref,
+        Some(live.scope_epoch),
+    ))
+}
+
+/// A terminal refusal is not retried after the available route fallbacks: the scope ended,
+/// the module is unknown, or the daemon or provider would not bind the route.
 /// Timeouts, transport losses and temporary refusals that outlasted the wait may still pass.
 fn open_failed(
     guard: &HeldReleaseGuard,

@@ -1,6 +1,7 @@
 use super::*;
 use broca_protocol::RunFinishReason;
 use broca_session_store::record::Record;
+use std::time::Duration;
 
 fn sender_plan(interrupt: bool) -> Value {
     let mut plan = plan(&["work"], "system");
@@ -19,7 +20,10 @@ async fn bind_phone(rig: &mut Rig) {
 }
 
 async fn ready_sender(tag: &str, interrupt: bool) -> Rig {
-    let mut rig = Rig::start(tag).await;
+    ready_with(Rig::start(tag).await, sender_plan(interrupt)).await
+}
+
+async fn ready_with(mut rig: Rig, plan: Value) -> Rig {
     rig.bind_as(
         7,
         Some(Principal::Reserved {
@@ -31,7 +35,7 @@ async fn ready_sender(tag: &str, interrupt: bool) -> Rig {
         .set_plan_admitter(Arc::new(Admitter::default()));
     bind_phone(&mut rig).await;
     rig.script.push(&[Step::Text("first")]);
-    let sent = send(&mut rig, "first", Some(sender_plan(interrupt)), "fake").await;
+    let sent = send(&mut rig, "first", Some(plan), "fake").await;
     assert_eq!(sent.header.ty, FrameType::Response, "{sent:?}");
     rig.wait_idle().await;
     rig
@@ -306,4 +310,133 @@ async fn unlisted_cancel_at_from_owner_preserves_run_and_transcript_bytes() {
 #[tokio::test]
 async fn unlisted_cancel_at_from_granted_sender_preserves_run_and_transcript_bytes() {
     unlisted_cancel_at_is_read_only(8, "unlisted-sender-intact").await;
+}
+
+/// An app that a chat's plan names may interrupt a turn with a new message, also a turn that it
+/// started itself. It can ask what became of that message, and repeating it starts no second run.
+/// Where the plan lists who may read the chat, the question is first checked against who sent the
+/// message, with the chat open and closed.
+#[tokio::test]
+async fn an_interrupting_message_of_a_plans_sender_reports_its_own_turn() {
+    for (kind, tool, listed) in [
+        ("sender-in-text", false, false),
+        ("sender-in-tool", true, false),
+        ("listed-in-text", false, true),
+        ("listed-in-tool", true, true),
+    ] {
+        let mut plan = sender_plan(true);
+        if listed {
+            plan["readers"] = json!(["phone"]);
+        }
+        let closes_soon = Duration::from_millis(200);
+        let rig = Rig::start_with_idle_ttl(&format!("receipt-{kind}"), closes_soon).await;
+        let mut rig = ready_with(rig, plan).await;
+        if tool {
+            rig.script
+                .push(&[Step::Call("held-call"), Step::Text("done")]);
+            rig.script.hold_tool(true);
+        } else {
+            rig.script
+                .push(&[Step::Text("cut off"), Step::Text("done")]);
+            rig.script.hold_stream(true);
+        }
+        let message = |id: &str, text: &str| json!({"send_id": id, "prompt": text, "model": {"provider": "fake", "model": "fake"}});
+        let first = phone(
+            &mut rig,
+            "session.send",
+            message("first-of-phone", "a long task"),
+        )
+        .await;
+        assert_eq!(result(&first)["state"], "active", "{kind}");
+        rig.wait_entered().await;
+
+        rig.script.hold_model(true);
+        let mut interrupt = message("interrupts", "do this instead");
+        interrupt["delivery"] = json!("interrupt");
+        let initial = phone(&mut rig, "session.send", interrupt.clone()).await;
+        assert_eq!(result(&initial)["state"], "pending", "{kind}");
+        let submission = result(&initial)["submission_id"].clone();
+        let own_run = submission
+            .as_str()
+            .unwrap()
+            .strip_prefix("sub-")
+            .unwrap()
+            .to_owned();
+        let status = json!({"send_id": "interrupts"});
+        let waiting = phone(&mut rig, "session.send_status", status.clone()).await;
+        assert_eq!(
+            waiting.header.ty,
+            FrameType::Response,
+            "{kind}: {waiting:?}"
+        );
+        rig.script.hold_stream(false);
+        rig.script.hold_tool(false);
+        rig.wait_entered().await;
+        let turn = json!({"as": "turn", "ref": own_run});
+        let active = phone(&mut rig, "session.send_status", status.clone()).await;
+        let retry = phone(&mut rig, "session.send", interrupt).await;
+        assert_eq!(active.header.ty, FrameType::Response, "{kind}: {active:?}");
+        assert_eq!(result(&active)["state"], "active", "{kind}");
+        assert_eq!(result(&active)["delivered"], turn, "{kind}");
+        assert_eq!(retry.body, active.body, "{kind}");
+
+        rig.script.hold_model(false);
+        rig.wait_idle().await;
+        let finished = phone(&mut rig, "session.send_status", status.clone()).await;
+        assert_eq!(
+            finished.header.ty,
+            FrameType::Response,
+            "{kind}: {finished:?}"
+        );
+        assert_eq!(result(&finished)["state"], "finished", "{kind}");
+        assert_eq!(result(&finished)["delivered"], turn, "{kind}");
+        let runs = |records: Vec<Record>| {
+            let started = |record: &Record| matches!(record, Record::RunStart(_));
+            records.iter().filter(|record| started(record)).count()
+        };
+        assert_eq!(
+            runs(rig.records().await),
+            3,
+            "{kind}: the repeat started no run"
+        );
+
+        // In a chat at rest, such a message starts its turn at once.
+        rig.script.push(&[Step::Text("again")]);
+        let mut at_rest = message("at-rest", "and now this");
+        at_rest["delivery"] = json!("interrupt");
+        let started = phone(&mut rig, "session.send", at_rest.clone()).await;
+        rig.wait_idle().await;
+        let at_rest_status = json!({"send_id": "at-rest"});
+        let status_at_rest = phone(&mut rig, "session.send_status", at_rest_status.clone()).await;
+        assert_eq!(
+            status_at_rest.header.ty,
+            FrameType::Response,
+            "{kind}: {status_at_rest:?}"
+        );
+        assert_eq!(result(&status_at_rest)["state"], "finished", "{kind}");
+        assert_eq!(
+            result(&status_at_rest)["delivered"],
+            result(&started)["delivered"],
+            "{kind}"
+        );
+        let repeat = phone(&mut rig, "session.send", at_rest).await;
+        assert_eq!(repeat.body, status_at_rest.body, "{kind}");
+        assert_eq!(
+            runs(rig.records().await),
+            4,
+            "{kind}: the repeat started no run"
+        );
+
+        rig.wait_closed().await;
+        for (params, open) in [(status, &finished), (at_rest_status, &status_at_rest)] {
+            let closed = phone(&mut rig, "session.send_status", params).await;
+            assert_eq!(closed.body, open.body, "{kind}: {closed:?}");
+        }
+        rig.finish().await;
+    }
+}
+
+async fn phone(rig: &mut Rig, method: &str, params: Value) -> Frame {
+    rig.request(8, json!({"method": method, "params": params}))
+        .await
 }

@@ -98,7 +98,7 @@ pub(super) async fn run(rig: &mut Rig, case: &str) -> bool {
             let head = result(&call(rig, "session.head", json!({})).await);
             assert_eq!(
                 head["input"]["mime_types"],
-                json!(["image/png", "image/jpeg"])
+                json!(["image/png", "image/jpeg", "image/webp"])
             );
             assert_eq!(
                 rig.records().await,

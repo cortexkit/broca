@@ -9,21 +9,47 @@
 //! ```
 //!
 //! The `body` string's UTF-8 bytes go out exactly as written, so a body signed over its bytes
-//! stays valid. The file's `headers` are attached in their listed order. The file must not
-//! carry `authorization`, `x-api-key` or `cookie` (case-insensitively): the tool adds the
-//! credential header itself (`authorization: Bearer <token>` for OAuth-style credentials,
-//! `x-api-key: <token>` for `apikey:...` credentials). A request URL must use `https` and name
-//! exactly `--host`.
+//! stays valid. In place of `body`, a request file may instead carry `multipart`:
+//!
+//! ```json
+//! {"label":"0-upload","method":"POST","url":"https://api.anthropic.com/v1/files",
+//!  "headers":[["anthropic-version","2023-06-01"]],
+//!  "multipart":{"file":{"field":"file","path":"picture.png","filename":"picture.png","content_type":"image/png"},
+//!               "fields":[["expires_in_seconds","3600"]]},
+//!  "show":["/id","/expires_at"]}
+//! ```
+//!
+//! The tool builds the `multipart/form-data` body and its `content-type` header (with a
+//! boundary that does not occur in any part) itself: `fields` are written first in listed
+//! order, then the file part read from `path` (relative to the request file's folder, or an
+//! absolute path). A `multipart` request must not list `content-type` in `headers`. Exactly
+//! one of `body` and `multipart` must be present, except on `GET` and `DELETE`, which may
+//! omit both (and send no body).
+//!
+//! `"show"` lists JSON pointers (each starting with `/`) into a JSON answer. Their scalar
+//! values — strings, numbers and booleans of at most 200 characters — are recorded in the
+//! result line's `shown` object keyed by pointer (`{"shown":{"/id":"file_..."}}`). Pointers
+//! that are missing or point to anything else (null, arrays, objects, longer strings) are
+//! left out. Without `"show"`, `shown` is omitted from the result line and nothing beyond
+//! what is described below is recorded from an answer.
+//!
+//! The file's `headers` are attached in their listed order. The file must not carry
+//! `authorization`, `x-api-key` or `cookie` (case-insensitively): the tool adds the
+//! credential header itself (`x-api-key: <token>` for an `apikey:...` credential at
+//! `api.anthropic.com`, `authorization: Bearer <token>` for every other one). A request URL must
+//! use `https` and name exactly `--host`. `{account_id}` in its path stands for the account id that
+//! the vault keeps with the credential, as Cloudflare's URLs need it.
 //!
 //! RUN.
 //!   cargo run --locked -p broca-module-serve --example prepared-requests-probe -- \
 //!     --credential oauth:anthropic:some-account --host api.anthropic.com --out results.jsonl \
 //!     1-old.json 2-new.json 3-old.json 4-old.json
 //!
-//! `--dry-run` parses and validates `--credential`, `--host` and every request file and checks
-//! that the dev-tools handle file holds the credential's handle, then prints a summary and
-//! exits. It contacts neither subc/vault nor any request host, opens no network connection,
-//! and does not create `--out`.
+//! `--dry-run` parses and validates `--credential`, `--host` and every request file (for
+//! `multipart` also checking that the file is there, and naming its size in the printed
+//! summary) and checks that the dev-tools handle file holds the credential's handle, then
+//! prints a summary and exits. It contacts neither the subc socket nor vault nor any request
+//! host, opens no network connection, and does not create `--out`.
 //!
 //! Sending has no retries, follows no redirects, gives each request two minutes in total
 //! (connect, send and full response body), and stops at the first failure: a non-2xx HTTP
@@ -37,7 +63,9 @@
 //! `output_tokens`, merged across `message_start` and `message_delta` so the final output count
 //! wins. For any other answer, `usage` is the answer's `usage` object as it came. On a non-2xx
 //! status, `error` holds the first 600 characters of the response body; on a transport failure
-//! or timeout it holds the failure description. Model text is never recorded.
+//! or timeout it holds the failure description. When `"show"` was given and an HTTP body was
+//! read, `shown` holds the requested scalar values. Apart from `shown` values and the error
+//! preview, model text is never recorded.
 //!
 //! CREDENTIAL. The handle comes from `load_devtools_handle` (the dev-tools handle file, never
 //! the daemon's handle file) and the token from `VaultClient::get` over subc, without forcing a
@@ -65,6 +93,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const REFUSED_HEADERS: [&str; 3] = ["authorization", "x-api-key", "cookie"];
 
 const REDACTED: &str = "<REDACTED>";
+
+/// Longest string a `"show"` pointer may record, in characters.
+const MAX_SHOWN_CHARS: usize = 200;
 
 #[derive(Parser)]
 #[command(about = "Send prepared requests to one host with a vault credential and record usage")]
@@ -101,17 +132,46 @@ struct RequestFile {
     method: String,
     url: String,
     headers: Vec<(String, String)>,
-    body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    multipart: Option<MultipartSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    show: Vec<String>,
 }
 
-/// A validated request. `body` is untouched text, never a re-serialized JSON value.
+/// A `multipart/form-data` body to build: `fields` first in listed order, then the one file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MultipartSpec {
+    file: MultipartFileSpec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fields: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MultipartFileSpec {
+    field: String,
+    /// File path relative to the request file's folder (an absolute path is also accepted).
+    path: String,
+    filename: String,
+    content_type: String,
+}
+
+/// A validated request. `body` holds exact bytes (untouched `body` text or built multipart).
 #[derive(Debug)]
 struct PreparedRequest {
     label: String,
     method: reqwest::Method,
     url: String,
     headers: Vec<(String, String)>,
-    body: String,
+    body: Vec<u8>,
+    /// Set for `multipart` bodies; the tool's own `content-type` header.
+    content_type: Option<String>,
+    /// Multipart file path and byte size, kept so `--dry-run` can report them.
+    multipart_file: Option<(PathBuf, u64)>,
+    show: Vec<String>,
 }
 
 /// Validates `--host` as one bare host name (no scheme, port, path or credentials) and
@@ -131,8 +191,14 @@ fn validate_host_arg(raw: &str) -> Result<String, String> {
 }
 
 /// Validates one parsed request file against `allowed_host` (already lowercased by
-/// `validate_host_arg`). Nothing here opens a connection.
-fn prepare_request(spec: RequestFile, allowed_host: &str) -> Result<PreparedRequest, String> {
+/// `validate_host_arg`) and resolves a `multipart` file against `request_dir` (the request
+/// file's folder). Reads a `multipart` file so a missing or unreadable file fails here; opens
+/// no connection.
+fn prepare_request(
+    spec: RequestFile,
+    allowed_host: &str,
+    request_dir: &Path,
+) -> Result<PreparedRequest, String> {
     let url = url::Url::parse(&spec.url)
         .map_err(|e| format!("request '{}': invalid url: {e}", spec.label))?;
     if url.scheme() != "https" {
@@ -161,11 +227,18 @@ fn prepare_request(spec: RequestFile, allowed_host: &str) -> Result<PreparedRequ
             spec.label, spec.method
         )
     })?;
+    let is_multipart = spec.multipart.is_some();
     for (name, value) in &spec.headers {
         let lower = name.to_ascii_lowercase();
         if REFUSED_HEADERS.contains(&lower.as_str()) {
             return Err(format!(
                 "request '{}': header '{name}' is refused; the tool supplies credentials itself",
+                spec.label
+            ));
+        }
+        if lower == "content-type" && is_multipart {
+            return Err(format!(
+                "request '{}': header '{name}' is refused with multipart; the tool sets multipart/form-data itself",
                 spec.label
             ));
         }
@@ -178,13 +251,187 @@ fn prepare_request(spec: RequestFile, allowed_host: &str) -> Result<PreparedRequ
             )
         })?;
     }
+    for pointer in &spec.show {
+        if !pointer.starts_with('/') {
+            return Err(format!(
+                "request '{}': show pointer '{pointer}' must be a JSON pointer starting with '/'",
+                spec.label
+            ));
+        }
+    }
+    let (body, content_type, multipart_file) = match (spec.body, spec.multipart) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "request '{}': body and multipart cannot both be given; give exactly one",
+                spec.label
+            ));
+        }
+        (None, None) => {
+            if method != reqwest::Method::GET && method != reqwest::Method::DELETE {
+                return Err(format!(
+                    "request '{}': {method} needs exactly one of body or multipart (only GET and DELETE may omit both)",
+                    spec.label
+                ));
+            }
+            (Vec::new(), None, None)
+        }
+        (Some(text), None) => (text.into_bytes(), None, None),
+        (None, Some(multipart)) => {
+            let (file_path, file_bytes) =
+                read_multipart_file(&spec.label, &multipart, request_dir)?;
+            let file_size = file_bytes.len() as u64;
+            let (body, content_type) = build_multipart(&multipart, &file_bytes);
+            (body, Some(content_type), Some((file_path, file_size)))
+        }
+    };
     Ok(PreparedRequest {
         label: spec.label,
         method,
         url: spec.url,
         headers: spec.headers,
-        body: spec.body,
+        body,
+        content_type,
+        multipart_file,
+        show: spec.show,
     })
+}
+
+/// Refuses text that would break out of a `Content-Disposition` quoted string.
+fn check_disposition_value(label: &str, what: &str, value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| c == '"' || c == '\\' || c.is_control())
+    {
+        return Err(format!(
+            "request '{label}': multipart {what} {value:?} must be non-empty text without quotes, backslashes or control characters"
+        ));
+    }
+    Ok(())
+}
+
+fn read_multipart_file(
+    label: &str,
+    multipart: &MultipartSpec,
+    request_dir: &Path,
+) -> Result<(PathBuf, Vec<u8>), String> {
+    if multipart.file.path.is_empty() {
+        return Err(format!(
+            "request '{label}': multipart file path must not be empty"
+        ));
+    }
+    check_disposition_value(label, "file.field", &multipart.file.field)?;
+    check_disposition_value(label, "file.filename", &multipart.file.filename)?;
+    if multipart.file.content_type.is_empty()
+        || multipart.file.content_type.chars().any(char::is_control)
+        || reqwest::header::HeaderValue::from_str(&multipart.file.content_type).is_err()
+    {
+        return Err(format!(
+            "request '{label}': invalid multipart file.content_type {:?}",
+            multipart.file.content_type
+        ));
+    }
+    for (name, _) in &multipart.fields {
+        check_disposition_value(label, "fields name", name)?;
+    }
+
+    let file_path = request_dir.join(&multipart.file.path);
+    let metadata = std::fs::metadata(&file_path).map_err(|e| {
+        format!(
+            "request '{label}': multipart file {} is not readable: {e}",
+            file_path.display()
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "request '{label}': multipart file {} is not a regular file",
+            file_path.display()
+        ));
+    }
+    let bytes = std::fs::read(&file_path).map_err(|e| {
+        format!(
+            "request '{label}': read multipart file {}: {e}",
+            file_path.display()
+        )
+    })?;
+    Ok((file_path, bytes))
+}
+
+/// Picks a boundary that occurs in none of the parts, so no part can look like the end of
+/// another part.
+fn multipart_boundary(multipart: &MultipartSpec, file_bytes: &[u8]) -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = format!("broca-probe-boundary-{:x}-{n:x}", std::process::id());
+        let needle = candidate.as_bytes();
+        let in_file = file_bytes.windows(needle.len()).any(|w| w == needle);
+        let in_parts = multipart
+            .fields
+            .iter()
+            .any(|(k, v)| k.contains(&candidate) || v.contains(&candidate))
+            || multipart.file.field.contains(&candidate)
+            || multipart.file.filename.contains(&candidate);
+        if !in_file && !in_parts {
+            return candidate;
+        }
+    }
+}
+
+fn build_multipart(multipart: &MultipartSpec, file_bytes: &[u8]) -> (Vec<u8>, String) {
+    let boundary = multipart_boundary(multipart, file_bytes);
+    let mut body = Vec::new();
+    for (name, value) in &multipart.fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+            multipart.file.field, multipart.file.filename, multipart.file.content_type
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(file_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (body, format!("multipart/form-data; boundary={boundary}"))
+}
+
+/// The values named by `pointers` from a JSON answer, keeping only strings, numbers and
+/// booleans of at most `MAX_SHOWN_CHARS` characters. Strings are scrubbed of known secrets.
+fn extract_shown(
+    bytes: &[u8],
+    pointers: &[String],
+    secrets: &Secrets,
+) -> Option<Map<String, Value>> {
+    if pointers.is_empty() {
+        return None;
+    }
+    let parsed = serde_json::from_slice::<Value>(bytes).ok();
+    let mut shown = Map::new();
+    for pointer in pointers {
+        let Some(found) = parsed.as_ref().and_then(|value| value.pointer(pointer)) else {
+            continue;
+        };
+        let kept = match found {
+            Value::String(text) if text.chars().count() <= MAX_SHOWN_CHARS => {
+                let scrubbed = secrets.scrub(text);
+                if scrubbed.chars().count() > MAX_SHOWN_CHARS {
+                    continue;
+                }
+                Value::String(scrubbed)
+            }
+            Value::Number(number) => Value::Number(number.clone()),
+            Value::Bool(flag) => Value::Bool(*flag),
+            _ => continue,
+        };
+        shown.insert(pointer.clone(), kept);
+    }
+    Some(shown)
 }
 
 /// Every secret the run has learned so far, shared so error messages and late failures are
@@ -230,6 +477,8 @@ struct OutcomeLine {
     request_id: Option<String>,
     seconds: f64,
     usage: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shown: Option<Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -286,12 +535,24 @@ impl Sender {
         for (name, value) in &request.headers {
             builder = builder.header(name.as_str(), value.as_str());
         }
+        if let Some(content_type) = &request.content_type {
+            builder = builder.header(reqwest::header::CONTENT_TYPE, content_type.as_str());
+        }
         builder = builder.header(self.auth_name.clone(), self.auth_value.clone());
         let timeout = self.timeout;
-        let body_bytes = request.body.as_bytes().to_vec();
+        let body_bytes = request.body.clone();
+        let omit_empty_body = body_bytes.is_empty()
+            && request.content_type.is_none()
+            && (request.method == reqwest::Method::GET
+                || request.method == reqwest::Method::DELETE);
 
         let exchange = tokio::time::timeout(timeout, async move {
-            let response = match builder.body(body_bytes).send().await {
+            let builder = if omit_empty_body {
+                builder
+            } else {
+                builder.body(body_bytes)
+            };
+            let response = match builder.send().await {
                 Ok(response) => response,
                 Err(e) => {
                     if e.is_timeout() {
@@ -329,7 +590,7 @@ impl Sender {
         });
 
         let seconds = (started.elapsed().as_millis() as f64) / 1000.0;
-        let (status, request_id, usage, error, success) = match exchange {
+        let (status, request_id, usage, shown, error, success) = match exchange {
             Exchange::Http {
                 status,
                 request_id,
@@ -337,6 +598,7 @@ impl Sender {
             } => {
                 let success = (200..300).contains(&status);
                 let usage = extract_usage(&bytes);
+                let shown = extract_shown(&bytes, &request.show, &self.secrets);
                 let error = if success {
                     None
                 } else {
@@ -345,7 +607,7 @@ impl Sender {
                     let text = String::from_utf8_lossy(&bytes);
                     Some(self.secrets.scrub(&text).chars().take(600).collect())
                 };
-                (Some(status), request_id, usage, error, success)
+                (Some(status), request_id, usage, shown, error, success)
             }
             Exchange::Http {
                 status,
@@ -355,6 +617,7 @@ impl Sender {
                 Some(status),
                 request_id,
                 Value::Null,
+                None,
                 Some(self.secrets.scrub(&message)),
                 false,
             ),
@@ -362,6 +625,7 @@ impl Sender {
                 None,
                 None,
                 Value::Null,
+                None,
                 Some(self.secrets.scrub(&message)),
                 false,
             ),
@@ -373,6 +637,7 @@ impl Sender {
             request_id: request_id.map(|id| self.secrets.scrub(&id)),
             seconds,
             usage,
+            shown,
             error,
         };
         let line = serde_json::to_string(&record).expect("outcome record serializes");
@@ -581,7 +846,15 @@ where
     }
     let mut requests = Vec::with_capacity(args.requests.len());
     for path in &args.requests {
-        requests.push(prepare_request(read_request_file(path)?, &host)?);
+        let request_dir = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        requests.push(prepare_request(
+            read_request_file(path)?,
+            &host,
+            request_dir,
+        )?);
     }
 
     let handle = load_handle(&credential)
@@ -590,13 +863,20 @@ where
 
     if args.dry_run {
         for request in &requests {
+            let multipart_note = match &request.multipart_file {
+                Some((file_path, size)) => {
+                    format!(", multipart file {}: {size} bytes", file_path.display())
+                }
+                None => String::new(),
+            };
             let line = format!(
-                "dry-run {}: {} {} ({} body bytes, {} headers)",
+                "dry-run {}: {} {} ({} body bytes, {} headers{})",
                 request.label,
                 request.method,
                 request.url,
                 request.body.len(),
-                request.headers.len()
+                request.headers.len(),
+                multipart_note
             );
             writeln!(print, "{}", secrets.scrub(&line))
                 .map_err(|e| format!("write dry-run output: {e}"))?;
@@ -637,12 +917,15 @@ where
         secrets.add(account);
     }
     drop(handle);
+    for request in &mut requests {
+        fill_account_id(request, secret.account_id.as_deref())?;
+    }
 
-    let (auth_name, auth_value) = if credential.method == AuthMethod::ApiKey {
-        ("x-api-key", secret.token.clone())
-    } else {
-        ("authorization", format!("Bearer {}", secret.token))
-    };
+    let (auth_name, auth_value) = auth_header(
+        credential.method,
+        &args.host.to_ascii_lowercase(),
+        &secret.token,
+    );
     drop(secret);
 
     let sender = Sender::new(auth_name, &auth_value, REQUEST_TIMEOUT, secrets.clone())?;
@@ -655,6 +938,34 @@ where
         .map_err(|e| format!("create {}: {e}", args.out.display()))?;
     sender.run_sequence(&requests, &mut file, print).await?;
     Ok(())
+}
+
+/// The place of the account id in a request's URL.
+const ACCOUNT_ID: &str = "{account_id}";
+
+fn fill_account_id(request: &mut PreparedRequest, account: Option<&str>) -> Result<(), String> {
+    if !request.url.contains(ACCOUNT_ID) {
+        return Ok(());
+    }
+    // Short ids aren't scrubbed from the output, and other characters could change the URL.
+    let account = account
+        .filter(|id| id.len() >= 8 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .ok_or_else(|| {
+            format!(
+                "request '{}': the vault has no usable account id",
+                request.label
+            )
+        })?;
+    request.url = request.url.replace(ACCOUNT_ID, account);
+    Ok(())
+}
+
+fn auth_header(method: AuthMethod, host: &str, token: &str) -> (&'static str, String) {
+    if method == AuthMethod::ApiKey && host == "api.anthropic.com" {
+        ("x-api-key", token.to_owned())
+    } else {
+        ("authorization", format!("Bearer {token}"))
+    }
 }
 
 #[cfg(test)]
@@ -692,7 +1003,9 @@ mod tests {
             method: "POST".into(),
             url: url.into(),
             headers: vec![("content-type".into(), "application/json".into())],
-            body: "{\"exact\": true}\n".into(),
+            body: Some("{\"exact\": true}\n".into()),
+            multipart: None,
+            show: Vec::new(),
         }
     }
 
@@ -708,7 +1021,10 @@ mod tests {
             method: reqwest::Method::POST,
             url,
             headers: vec![("content-type".into(), "application/json".into())],
-            body,
+            body: body.into_bytes(),
+            content_type: None,
+            multipart_file: None,
+            show: Vec::new(),
         }
     }
 
@@ -884,7 +1200,7 @@ mod tests {
         ] {
             let mut spec = valid_spec("https://api.anthropic.com/v1/messages");
             spec.headers.push((name.into(), "value".into()));
-            let err = prepare_request(spec, "api.anthropic.com").unwrap_err();
+            let err = prepare_request(spec, "api.anthropic.com", Path::new(".")).unwrap_err();
             assert!(err.contains(name), "{err}");
             assert!(err.contains("label-1"), "{err}");
         }
@@ -893,7 +1209,7 @@ mod tests {
         injected
             .headers
             .push(("x-note".into(), "ok\r\nauthorization: Bearer stolen".into()));
-        assert!(prepare_request(injected, "api.anthropic.com").is_err());
+        assert!(prepare_request(injected, "api.anthropic.com", Path::new(".")).is_err());
 
         let mut ordered = valid_spec("https://api.anthropic.com/v1/messages");
         ordered.headers = vec![
@@ -901,9 +1217,10 @@ mod tests {
             ("x-b".into(), "2".into()),
             ("x-a".into(), "1".into()),
         ];
-        let prepared = prepare_request(ordered.clone(), "api.anthropic.com").unwrap();
+        let prepared =
+            prepare_request(ordered.clone(), "api.anthropic.com", Path::new(".")).unwrap();
         assert_eq!(prepared.headers, ordered.headers);
-        assert_eq!(prepared.body, ordered.body);
+        assert_eq!(prepared.body, ordered.body.unwrap().into_bytes());
     }
 
     #[test]
@@ -919,17 +1236,18 @@ mod tests {
         ] {
             let spec = valid_spec(url);
             assert!(
-                prepare_request(spec, "api.anthropic.com").is_err(),
+                prepare_request(spec, "api.anthropic.com", Path::new(".")).is_err(),
                 "{url} should be refused"
             );
         }
 
         let loopback = valid_spec("http://127.0.0.1:8080/v1/messages");
-        assert!(prepare_request(loopback, "127.0.0.1").is_err());
+        assert!(prepare_request(loopback, "127.0.0.1", Path::new(".")).is_err());
 
         assert!(prepare_request(
             valid_spec("https://api.anthropic.com/v1/messages?beta=true"),
-            "api.anthropic.com"
+            "api.anthropic.com",
+            Path::new("."),
         )
         .is_ok());
         assert_eq!(
@@ -962,7 +1280,7 @@ mod tests {
         let body = "  {\n  \"model\": \"claude-sonnet-5-5\", \"padding\": \"caf\u{e9} \u{1F600} \\\\ \\\"q\\\"\\n\"\n  }\n  ".to_owned();
         let http_url = format!("http://{addr}/v1/messages?beta=true");
         // Live validation refuses plain http even when a test points the sender at loopback.
-        assert!(prepare_request(valid_spec(&http_url), "127.0.0.1").is_err());
+        assert!(prepare_request(valid_spec(&http_url), "127.0.0.1", Path::new(".")).is_err());
 
         let token = "sk-ant-oat01-TOKEN-FOR-LOCAL-SERVER-ABCDEF";
         let secrets = Secrets::default();
@@ -1352,7 +1670,7 @@ mod tests {
         first.label = "one".into();
         let mut second = valid_spec(&url);
         second.label = "two".into();
-        second.body = "{\"other\":2}".into();
+        second.body = Some("{\"other\":2}".into());
         let first_path = write_spec(&dir, "one.json", &first);
         let second_path = write_spec(&dir, "two.json", &second);
         let out_path = dir.join("results.jsonl");
@@ -1412,6 +1730,451 @@ mod tests {
                 .await
                 .is_err(),
             "refused dry run opened a TCP connection"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn multipart_spec(url: &str, path: &str) -> RequestFile {
+        RequestFile {
+            label: "upload-1".into(),
+            method: "POST".into(),
+            url: url.into(),
+            headers: vec![("anthropic-version".into(), "2023-06-01".into())],
+            body: None,
+            multipart: Some(MultipartSpec {
+                file: MultipartFileSpec {
+                    field: "file".into(),
+                    path: path.into(),
+                    filename: "picture.png".into(),
+                    content_type: "image/png".into(),
+                },
+                fields: vec![("expires_in_seconds".into(), "3600".into())],
+            }),
+            show: vec!["/id".into(), "/expires_at".into()],
+        }
+    }
+
+    #[test]
+    fn enforces_body_and_multipart_rules_and_host_and_header_rules() {
+        let dir = test_dir("multipart-rules");
+        std::fs::write(dir.join("picture.png"), b"\x89PNG\r\n\x1a\nbytes").unwrap();
+
+        for method in ["GET", "DELETE"] {
+            let mut spec = valid_spec("https://api.anthropic.com/v1/files");
+            spec.method = method.into();
+            spec.body = None;
+            let prepared = prepare_request(spec.clone(), "api.anthropic.com", &dir).unwrap();
+            assert!(prepared.body.is_empty());
+            assert!(prepared.content_type.is_none());
+
+            spec.body = Some("{}".into());
+            assert!(prepare_request(spec.clone(), "api.anthropic.com", &dir).is_ok());
+
+            spec.body = None;
+            spec.headers = vec![("anthropic-version".into(), "2023-06-01".into())];
+            spec.multipart =
+                multipart_spec("https://api.anthropic.com/v1/files", "picture.png").multipart;
+            assert!(prepare_request(spec.clone(), "api.anthropic.com", &dir).is_ok());
+
+            spec.body = Some("{}".into());
+            let err = prepare_request(spec, "api.anthropic.com", &dir).unwrap_err();
+            assert!(err.contains("body and multipart"), "{err}");
+        }
+
+        for method in ["POST", "PUT", "PATCH"] {
+            let mut spec = valid_spec("https://api.anthropic.com/v1/files");
+            spec.method = method.into();
+            spec.body = None;
+            let err = prepare_request(spec, "api.anthropic.com", &dir).unwrap_err();
+            assert!(err.contains("body or multipart"), "{err}");
+        }
+
+        let mut off_host = multipart_spec("https://other.example/v1/files", "picture.png");
+        off_host.headers.clear();
+        assert!(prepare_request(off_host, "api.anthropic.com", &dir).is_err());
+        let plain_http = multipart_spec("http://api.anthropic.com/v1/files", "picture.png");
+        assert!(prepare_request(plain_http, "api.anthropic.com", &dir).is_err());
+
+        for name in ["authorization", "X-Api-Key", "cookie"] {
+            let mut spec = multipart_spec("https://api.anthropic.com/v1/files", "picture.png");
+            spec.headers.push((name.into(), "v".into()));
+            assert!(prepare_request(spec, "api.anthropic.com", &dir).is_err());
+        }
+
+        let mut ct_header = multipart_spec("https://api.anthropic.com/v1/files", "picture.png");
+        ct_header
+            .headers
+            .push(("Content-Type".into(), "multipart/form-data".into()));
+        let err = prepare_request(ct_header, "api.anthropic.com", &dir).unwrap_err();
+        assert!(
+            err.contains("content-type") || err.contains("Content-Type"),
+            "{err}"
+        );
+
+        let missing = multipart_spec("https://api.anthropic.com/v1/files", "missing.png");
+        let err = prepare_request(missing, "api.anthropic.com", &dir).unwrap_err();
+        assert!(err.contains("missing.png"), "{err}");
+        assert!(err.contains("upload-1"), "{err}");
+
+        let mut dir_as_file = multipart_spec("https://api.anthropic.com/v1/files", ".");
+        dir_as_file.label = "dir-file".into();
+        let err = prepare_request(dir_as_file, "api.anthropic.com", &dir).unwrap_err();
+        assert!(err.contains("regular file"), "{err}");
+
+        for (what, mutate) in [
+            (
+                "field",
+                (|m: &mut MultipartSpec| m.file.field = "fi\"eld".into()) as fn(&mut MultipartSpec),
+            ),
+            ("filename", |m: &mut MultipartSpec| {
+                m.file.filename = "a.png\r\nX-Bad: 1".into()
+            }),
+            ("content_type", |m: &mut MultipartSpec| {
+                m.file.content_type = "image/png\r\nX-Bad: 1".into()
+            }),
+            ("field name quote", |m: &mut MultipartSpec| {
+                m.fields = vec![("ex\"pires".into(), "3600".into())]
+            }),
+            ("empty path", |m: &mut MultipartSpec| {
+                m.file.path = "".into()
+            }),
+        ] {
+            let mut spec = multipart_spec("https://api.anthropic.com/v1/files", "picture.png");
+            mutate(spec.multipart.as_mut().unwrap());
+            assert!(
+                prepare_request(spec, "api.anthropic.com", &dir).is_err(),
+                "{what} should be refused"
+            );
+        }
+
+        for bad_pointer in ["", "id", "expires_at/0"] {
+            let mut spec = valid_spec("https://api.anthropic.com/v1/messages");
+            spec.show = vec![bad_pointer.into()];
+            assert!(prepare_request(spec, "api.anthropic.com", &dir).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multipart_sends_exact_parts_and_records_only_shown_scalars() {
+        let dir = test_dir("multipart-wire");
+        let reqs_dir = dir.join("reqs");
+        std::fs::create_dir_all(&reqs_dir).unwrap();
+        let mut png_bytes: Vec<u8> = (0..50_000u32)
+            .map(|i| (i.wrapping_mul(37) % 256) as u8)
+            .collect();
+        png_bytes.extend_from_slice(b"\r\n--not-the-boundary\r\n\x00\xff");
+        std::fs::write(reqs_dir.join("picture.png"), &png_bytes).unwrap();
+
+        let long_201 = "l".repeat(201);
+        let exact_200 = "e".repeat(200);
+        let reply_json = json!({
+            "id": "file_01AbCdEf",
+            "expires_at": "2027-01-02T03:04:05Z",
+            "size_bytes": 50_078,
+            "downloadable": false,
+            "nested": {"secret": "model-words-not-for-output"},
+            "long": long_201,
+            "exact200": exact_200,
+            "nullv": null,
+            "arr": [1, 2],
+            "note": "model-words-not-for-output"
+        });
+        let (addr, seen, server) = start_server(vec![Reply::text(
+            200,
+            "application/json",
+            reply_json.to_string(),
+        )])
+        .await;
+
+        let mut spec = multipart_spec("https://api.anthropic.com/v1/files", "picture.png");
+        spec.headers.clear();
+        spec.show = [
+            "/id",
+            "/expires_at",
+            "/size_bytes",
+            "/downloadable",
+            "/exact200",
+            "/nested",
+            "/long",
+            "/nullv",
+            "/arr",
+            "/missing",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        // Validation refuses plain http; swap only the URL to loopback for the local wire test.
+        let mut prepared = prepare_request(spec, "api.anthropic.com", &reqs_dir).unwrap();
+        prepared.url = format!("http://{addr}/v1/files");
+
+        let sender = Sender::new(
+            "authorization",
+            "Bearer multipart-test-token",
+            Duration::from_secs(5),
+            Secrets::default(),
+        )
+        .unwrap();
+        let mut file_buf = Vec::new();
+        let mut print_buf = Vec::new();
+        assert_eq!(
+            sender
+                .run_sequence(
+                    std::slice::from_ref(&prepared),
+                    &mut file_buf,
+                    &mut print_buf
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        server.abort();
+
+        assert_eq!(file_buf, print_buf);
+        let text = String::from_utf8(file_buf).unwrap();
+        assert!(!text.contains("model-words-not-for-output"), "{text}");
+        let record: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(record["status"], 200);
+        assert_eq!(record["usage"], Value::Null);
+        assert_eq!(
+            record["shown"],
+            json!({
+                "/id": "file_01AbCdEf",
+                "/expires_at": "2027-01-02T03:04:05Z",
+                "/size_bytes": 50_078,
+                "/downloadable": false,
+                "/exact200": exact_200,
+            })
+        );
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let (head, got_body) = split_wire(&seen[0]);
+        let ct = wire_header(&head, "content-type").expect("content-type header on multipart");
+        let boundary = ct
+            .strip_prefix("multipart/form-data; boundary=")
+            .expect("multipart content-type with boundary");
+        assert!(!boundary.contains('"'));
+        assert_eq!(
+            wire_header(&head, "authorization"),
+            Some("Bearer multipart-test-token")
+        );
+
+        let expected_prefix = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"expires_in_seconds\"\r\n\r\n3600\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"picture.png\"\r\n\
+             Content-Type: image/png\r\n\r\n"
+        );
+        assert!(
+            got_body.starts_with(expected_prefix.as_bytes()),
+            "bad multipart prefix"
+        );
+        let tail_start = expected_prefix.len();
+        let expected_suffix = format!("\r\n--{boundary}--\r\n");
+        assert_eq!(
+            &got_body[tail_start..got_body.len() - expected_suffix.len()],
+            &png_bytes[..],
+            "file bytes changed inside multipart body"
+        );
+        assert!(got_body.ends_with(expected_suffix.as_bytes()));
+        assert_eq!(
+            got_body
+                .windows(boundary.len())
+                .filter(|w| *w == boundary.as_bytes())
+                .count(),
+            3,
+            "boundary must appear only as the three part delimiters"
+        );
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shown_is_omitted_without_show_and_scrubbed_with_secrets() {
+        let token = "sk-ant-oat01-SHOWN-SECRET-99887766";
+        let secrets = Secrets::default();
+        secrets.add(token);
+        let reply = format!("{{\"id\":\"file-{token}\",\"expires_at\":\"2027-01-01T00:00:00Z\"}}");
+        let (addr, _seen, server) = start_server(vec![
+            Reply::text(200, "application/json", reply.clone()),
+            Reply::text(200, "application/json", reply),
+        ])
+        .await;
+        let sender = Sender::new(
+            "authorization",
+            &format!("Bearer {token}"),
+            Duration::from_secs(5),
+            secrets,
+        )
+        .unwrap();
+
+        let mut with_show = local_request(format!("http://{addr}/a"), "with-show", "{}".into());
+        with_show.show = vec!["/id".into(), "/expires_at".into()];
+        let without_show = local_request(format!("http://{addr}/b"), "without-show", "{}".into());
+        let mut file_buf = Vec::new();
+        let mut print_buf = Vec::new();
+        sender
+            .run_sequence(&[with_show, without_show], &mut file_buf, &mut print_buf)
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(file_buf, print_buf);
+        let text = String::from_utf8(file_buf).unwrap();
+        assert!(!text.contains(token), "secret leaked through shown: {text}");
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        let shown_id = lines[0]["shown"]["/id"].as_str().unwrap();
+        assert!(shown_id.contains(REDACTED), "{shown_id}");
+        assert_eq!(lines[0]["shown"]["/expires_at"], "2027-01-01T00:00:00Z");
+        assert!(lines[1].get("shown").is_none(), "{}", lines[1]);
+    }
+
+    #[test]
+    fn fills_in_the_account_id_or_refuses() {
+        let url = "https://api.example.com/accounts/{account_id}/run";
+        let spec = valid_spec(url);
+        let prepare = || prepare_request(spec.clone(), "api.example.com", Path::new(".")).unwrap();
+        let mut request = prepare();
+        fill_account_id(&mut request, Some("0123456789abcdef")).unwrap();
+        assert_eq!(
+            request.url,
+            "https://api.example.com/accounts/0123456789abcdef/run"
+        );
+        for unusable in [None, Some("short"), Some("0123456789/../x")] {
+            let mut request = prepare();
+            fill_account_id(&mut request, unusable).unwrap_err();
+        }
+        let mut plain = prepare();
+        plain.url = "https://api.example.com/run".into();
+        fill_account_id(&mut plain, None).unwrap();
+    }
+
+    #[test]
+    fn only_anthropic_gets_an_api_key_in_its_own_header() {
+        let header = |method, host| auth_header(method, host, "t");
+        let bearer = ("authorization", "Bearer t".to_owned());
+        assert_eq!(
+            header(AuthMethod::ApiKey, "api.anthropic.com"),
+            ("x-api-key", "t".to_owned())
+        );
+        assert_eq!(header(AuthMethod::Oauth, "api.anthropic.com"), bearer);
+        assert_eq!(header(AuthMethod::ApiKey, "api.cloudflare.com"), bearer);
+    }
+
+    #[tokio::test]
+    async fn get_and_delete_without_body_send_no_body() {
+        let (addr, seen, server) = start_server(vec![
+            Reply::text(200, "application/json", "{}"),
+            Reply::text(200, "application/json", "{}"),
+        ])
+        .await;
+        let mut requests = Vec::new();
+        for method in ["GET", "DELETE"] {
+            let mut spec = valid_spec("https://api.anthropic.com/v1/files/file_1");
+            spec.method = method.into();
+            spec.body = None;
+            spec.headers.clear();
+            let mut prepared = prepare_request(spec, "api.anthropic.com", Path::new(".")).unwrap();
+            prepared.url = format!("http://{addr}/v1/files/file_1");
+            requests.push(prepared);
+        }
+        let sender = Sender::new(
+            "authorization",
+            "Bearer t",
+            Duration::from_secs(5),
+            Secrets::default(),
+        )
+        .unwrap();
+        let mut file_buf = Vec::new();
+        let mut print_buf = Vec::new();
+        sender
+            .run_sequence(&requests, &mut file_buf, &mut print_buf)
+            .await
+            .unwrap();
+        server.abort();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for raw in seen.iter() {
+            let (_, body) = split_wire(raw);
+            assert!(body.is_empty(), "bodyless GET/DELETE sent a body: {body:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dry_run_checks_multipart_file_next_to_request_file_and_names_its_size() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = test_dir("multipart-dry-run");
+        let nested = dir.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("picture.png"), vec![0xABu8; 4097]).unwrap();
+
+        let spec = multipart_spec(&format!("https://127.0.0.1:{port}/v1/files"), "picture.png");
+        let req_path = write_spec(&nested, "upload.json", &spec);
+        let out_path = dir.join("results.jsonl");
+        let make_args = |paths: Vec<PathBuf>| Args {
+            credential: "oauth:anthropic:test-account".into(),
+            host: "127.0.0.1".into(),
+            out: out_path.clone(),
+            dry_run: true,
+            subc: Some(dir.join("no-such-subc-connection.json")),
+            credentials_module: "claustrum".into(),
+            requests: paths,
+        };
+
+        let mut print = Vec::new();
+        run_with(
+            make_args(vec![req_path.clone()]),
+            |_| Ok("dry-run-handle-SECRET-999".to_owned()),
+            &mut print,
+        )
+        .await
+        .expect("dry run with existing relative multipart file succeeds");
+        let printed = String::from_utf8(print).unwrap();
+        assert!(printed.contains("multipart file"), "{printed}");
+        assert!(printed.contains("4097 bytes"), "{printed}");
+        assert!(!printed.contains("dry-run-handle-SECRET-999"));
+        assert!(!out_path.exists(), "dry run wrote --out");
+
+        // Both body and multipart: refused before the handle lookup.
+        let mut both = spec.clone();
+        both.body = Some("{}".into());
+        let both_path = write_spec(&nested, "both.json", &both);
+        let err = run_with(
+            make_args(vec![both_path]),
+            |_| panic!("handle lookup must not run before all files are validated"),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("body and multipart"), "{err}");
+
+        // Missing file: refused before the handle lookup too.
+        let missing = multipart_spec(
+            &format!("https://127.0.0.1:{port}/v1/files"),
+            "no-such-picture.png",
+        );
+        let missing_path = write_spec(&nested, "missing.json", &missing);
+        let err = run_with(
+            make_args(vec![req_path, missing_path]),
+            |_| panic!("handle lookup must not run before all files are validated"),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("no-such-picture.png"), "{err}");
+        assert!(!out_path.exists());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), listener.accept())
+                .await
+                .is_err(),
+            "multipart dry run opened a TCP connection"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

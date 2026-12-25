@@ -413,12 +413,13 @@ pub fn kill_and_reap_tree(child: &mut tokio::process::Child) {
 /// a second panic would abort the test binary; otherwise it fails the test.
 ///
 /// Windows refuses to remove a file that is still open. A task that a test dropped can take a
-/// moment to close its database, so there the removal is tried for up to five seconds.
+/// moment to close its database, and a module only ends once it sees that its daemon is gone, so
+/// there the removal is tried for up to thirty seconds.
 pub fn remove_rig_dir(dir: impl AsRef<std::path::Path>) {
     let dir = dir.as_ref();
     let mut removed = std::fs::remove_dir_all(dir);
     if cfg!(windows) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while removed
             .as_ref()
             .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
@@ -432,7 +433,11 @@ pub fn remove_rig_dir(dir: impl AsRef<std::path::Path>) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
-            let message = format!("test rig: cannot remove {}: {error}", dir.display());
+            let left = files_below(dir).into_iter().take(10).collect::<Vec<_>>();
+            let message = format!(
+                "test rig: cannot remove {}: {error}; still there: {left:?}",
+                dir.display()
+            );
             if std::thread::panicking() {
                 eprintln!("{message}");
             } else {
@@ -440,6 +445,22 @@ pub fn remove_rig_dir(dir: impl AsRef<std::path::Path>) {
             }
         }
     }
+}
+
+/// The files below `dir`, as paths from there. What was deleted already isn't among them.
+fn files_below(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let (mut files, mut folders) = (Vec::new(), vec![dir.to_path_buf()]);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(path);
+            } else {
+                files.push(path.strip_prefix(dir).unwrap_or(&path).to_path_buf());
+            }
+        }
+    }
+    files
 }
 
 /// Unix process-tree helpers built on the `pgrep` and `kill` utilities, because this crate

@@ -164,7 +164,9 @@ refuses the connection (`proxy_refused`) is treated in the same way. One that wa
 (`proxy_wants_sign_in`) gets the two minutes also for a host that answered earlier. While a step
 waits for a connection, its `awaits.message` is the runner's "Waiting for the network." A failed WebSocket upgrade followed by an HTTPS
 connect failure qualifies, since the upgrade carries no model input. A failed request that may
-have written its body or sent its WebSocket request frame does not qualify.
+have written its body or sent its WebSocket request frame does not qualify. If such a request lost
+its connection, the retry rules below apply, but the step first waits while the computer has no
+network, and then sends the retry at once.
 The usual cancellation, receiver closure and shutdown seal stop the wait. An accepting drain
 does not stop an active step on its own, except one that waits without a network: the run takes
 that step back and pauses.

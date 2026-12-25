@@ -2516,6 +2516,13 @@ impl BrocaSubject {
             Some(bus) => Some(bus.register(&connection_file).await),
             None => None,
         };
+        let logs_dir = data_home.join("cortexkit/broca/logs");
+        // The bus registers after broca has started, so broca's first tries to reach it can fail,
+        // and it pauses before the next one. Step events of that time are lost by design.
+        #[cfg(feature = "test-clock")]
+        if routed && bus_credentials.is_some() {
+            step_events::bus_is_reached(&logs_dir).await;
+        }
         let fixture = self
             .shared
             .fixture_connections
@@ -2526,7 +2533,7 @@ impl BrocaSubject {
             connection_file,
             owner_nonce,
             state_root,
-            logs_dir: data_home.join("cortexkit/broca/logs"),
+            logs_dir,
             roster: data_home.join("cortexkit/run/live-children.json"),
             tools,
             route_target,
@@ -3093,9 +3100,7 @@ impl RunnerRoute for BrocaRoute {
         loop {
             let reply = self.request_once(method, params.clone()).await?;
             match &reply {
-                Reply::Error(error)
-                    if is_restart_resume_pending(error) && Instant::now() < deadline =>
-                {
+                Reply::Error(error) if is_still_starting(error) && Instant::now() < deadline => {
                     sleep(Duration::from_millis(20)).await;
                 }
                 _ => return Ok(reply),
@@ -3141,43 +3146,51 @@ impl RunnerRoute for BrocaRoute {
     }
 }
 
-/// Whether `error` is the transient refusal a restarted broca gives session reads while its
-/// restart admission is still deciding which paused runs continue.
-fn is_restart_resume_pending(error: &subc_protocol::ErrorBody) -> bool {
+/// Whether `error` is a transient refusal that a runner gives only in its first moments: to session
+/// reads while its restart admission is still deciding which paused runs continue, and to sends until
+/// it has read the vault's list of credentials, which it asks for with the first one. Nothing was
+/// started, so a caller asks again.
+fn is_still_starting(error: &subc_protocol::ErrorBody) -> bool {
     error.code == "transient"
-        && error
-            .detail
-            .as_ref()
-            .is_some_and(|detail| detail["cause"] == "restart_resume_pending")
+        && error.detail.as_ref().is_some_and(|detail| {
+            ["restart_resume_pending", "credentials_unavailable"]
+                .iter()
+                .any(|cause| detail["cause"] == *cause)
+        })
 }
 
 #[test]
-fn only_the_restart_admission_refusal_is_waited_out() {
+fn only_the_refusals_of_a_starting_runner_are_waited_out() {
     let refusal = |wire: Value| -> subc_protocol::ErrorBody {
         error_body(&serde_json::to_vec(&wire).unwrap())
     };
-    assert!(is_restart_resume_pending(&refusal(json!({
+    assert!(is_still_starting(&refusal(json!({
         "code": "transient",
         "message": "open failed: restart_resume_pending: restart admission has not completed",
         "detail": {"cause": "restart_resume_pending", "class": "transient"},
     }))));
+    assert!(is_still_starting(&refusal(json!({
+        "code": "transient",
+        "message": "the vault credential listing has not loaded yet",
+        "detail": {"cause": "credentials_unavailable", "class": "transient"},
+    }))));
     // Other transient refusals (a recovering session, a provider failure) are case evidence.
-    assert!(!is_restart_resume_pending(&refusal(json!({
+    assert!(!is_still_starting(&refusal(json!({
         "code": "transient",
         "message": "reattaching",
         "detail": {"reason": "recovering"},
     }))));
-    assert!(!is_restart_resume_pending(&refusal(json!({
+    assert!(!is_still_starting(&refusal(json!({
         "code": "transient",
         "message": "open failed: session_needs_recovery",
         "detail": {"cause": "session_needs_recovery", "class": "transient"},
     }))));
-    assert!(!is_restart_resume_pending(&refusal(json!({
+    assert!(!is_still_starting(&refusal(json!({
         "code": "invalid_params",
         "message": "bad selector",
         "detail": {"cause": "restart_resume_pending"},
     }))));
-    assert!(!is_restart_resume_pending(&refusal(
+    assert!(!is_still_starting(&refusal(
         json!({"code": "transient", "message": "no detail"})
     )));
 }
@@ -3993,9 +4006,7 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::HooksAtAcceptance,
             // role.describe declares hook_structured.
             Capability::HookStructured,
-            // Off: Capability::ToolResultHooksFirst. One of its cases expects the error code of a
-            // failed result that wasn't cut to be stored, and Model Runner stores none. The other
-            // cases run by themselves: see `tool_results`.
+            Capability::ToolResultHooksFirst,
             Capability::Serves,
             Capability::HostHistory,
             Capability::HistoryDisplay,

@@ -4,9 +4,9 @@
 //!
 //! The wait is the actor's, not the executor's: until a run's start is durable the actor serves
 //! few commands or none, and a person must be able to take the message back meanwhile. Only a
-//! wait for a restarting credential vault is stored, by a build that does so (see
-//! [`vault_wait`](super::vault_wait)): its end holds over a restart. After a restart the queue
-//! drains as always, asks, and waits again.
+//! wait for a restarting credential vault is stored (see [`vault_wait`](super::vault_wait)): its
+//! end holds over a restart. After a restart the queue drains and asks again for a send still in
+//! it.
 
 use super::*;
 use broca_core::saved_reset_wait::{ask_again_at, refusal_asks_again_at, LATEST_MS};
@@ -18,9 +18,6 @@ const LONGEST_DELAY_MS: u64 = 60_000;
 /// How long a send waits for a missing helper. Only time with a network counts: without one the
 /// vault can't renew a sign-in, for as long as that lasts.
 const HELPER_WINDOW_MS: u64 = 10 * 60 * 1000;
-/// How long a send waits for a vault that is known to be reloading, from the first refusal that
-/// said so. All of it counts: the vault is on this computer.
-const VAULT_RELOAD_WINDOW_MS: u64 = 5 * 60 * 1000;
 /// How long before the end of a stored wait the vault is asked for the last time. No run may start
 /// after the end, so a try that left just then would always come back too late.
 const LAST_TRY_BEFORE_END_MS: u64 = 10_000;
@@ -50,23 +47,12 @@ struct MissingHelper {
     counted_ms: u64,
     /// Whether there is a network, asked at `refused_ms`. Unset until the answer comes.
     network: Arc<OnceLock<bool>>,
-    /// When the vault was first found reloading in this wait.
-    reload_ms: Option<u64>,
-}
-
-/// A refusal by a vault that is reloading.
-struct Reloading {
-    /// When the send's stored wait for it ends; `None` when the wait isn't stored.
-    ends_ms: Option<u64>,
 }
 
 impl MissingHelper {
     /// The wait after a refusal at `now`, or `None` when the send has waited long enough.
-    /// `reloading` says that the refusal came from a reloading vault.
-    fn after(earlier: Option<&Self>, now: u64, reloading: Option<Reloading>) -> Option<Self> {
-        let reload_ms = earlier
-            .and_then(|earlier| earlier.reload_ms)
-            .or(reloading.as_ref().map(|_| now));
+    /// `reload_ends_ms` is when the send's stored wait for a reloading vault ends.
+    fn after(earlier: Option<&Self>, now: u64, reload_ends_ms: Option<u64>) -> Option<Self> {
         let (counted_ms, delay_ms) = earlier.map_or((0, FIRST_DELAY_MS), |earlier| {
             // Never more than the delay it waited: a computer that slept meanwhile gave the
             // helper no time to come back.
@@ -77,10 +63,8 @@ impl MissingHelper {
                 (earlier.delay_ms * 2).min(LONGEST_DELAY_MS),
             )
         });
-        let (left_ms, delay_ms) = match reloading {
-            Some(Reloading {
-                ends_ms: Some(ends_ms),
-            }) => {
+        let (left_ms, delay_ms) = match reload_ends_ms {
+            Some(ends_ms) => {
                 // After the last try the send only waits for its end.
                 let last_try_ms = ends_ms.saturating_sub(LAST_TRY_BEFORE_END_MS);
                 let next = if now < last_try_ms {
@@ -93,14 +77,6 @@ impl MissingHelper {
                     delay_ms.min(next.saturating_sub(now)),
                 )
             }
-            // The last try falls on the end of the five minutes, not up to a minute after it.
-            Some(Reloading { ends_ms: None }) => {
-                let end = reload_ms
-                    .unwrap_or(now)
-                    .saturating_add(VAULT_RELOAD_WINDOW_MS);
-                let left_ms = end.saturating_sub(now);
-                (left_ms, delay_ms.min(left_ms))
-            }
             None => (HELPER_WINDOW_MS.saturating_sub(counted_ms), delay_ms),
         };
         (left_ms > 0).then(|| Self {
@@ -108,7 +84,6 @@ impl MissingHelper {
             delay_ms,
             counted_ms,
             network: Arc::default(),
-            reload_ms,
         })
     }
 }
@@ -152,7 +127,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let mut stored = Ok(None);
         let reloading = matches!(error, broca_core::RunError::VaultReloadRefused(_));
         if reloading {
-            stored = self.record_vault_wait(submission, now).await;
+            stored = self.record_vault_wait(submission, now).await.map(Some);
         }
         let ends_ms = stored.as_ref().ok().copied().flatten();
         let mut next = match error {
@@ -176,9 +151,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 _ => None,
             };
             let helper = helper_is_missing(error)
-                .then(|| {
-                    MissingHelper::after(helper, now, reloading.then_some(Reloading { ends_ms }))
-                })
+                .then(|| MissingHelper::after(helper, now, ends_ms))
                 .flatten()?;
             let at = now.saturating_add(helper.delay_ms);
             Some((at, Reason::MissingHelper(helper)))

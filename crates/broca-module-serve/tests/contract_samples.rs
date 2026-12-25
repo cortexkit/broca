@@ -466,7 +466,6 @@ async fn envelope_ride_creates_no_transcript_entry() {
     );
     assert_eq!(receipt["run_id"], run_id);
     assert_eq!(receipt["delivered"]["as"], "step");
-    assert_eq!(receipt["delivered"]["ref"], run_id);
     let mut coordinates = None;
     for restart in [false, true] {
         if restart {
@@ -503,6 +502,7 @@ async fn envelope_ride_creates_no_transcript_entry() {
                     entry["message"]["role"] == "assistant" && entry.get("tool_calls").is_some()
                 })
                 .unwrap();
+            assert_eq!(receipt["delivered"]["ref"], carrier["mid"]);
             assert_eq!(
                 receipt["delivered"]["call_key"],
                 call["tool_calls"][0]["call_key"]

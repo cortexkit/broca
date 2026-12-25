@@ -118,6 +118,8 @@ impl Lane {
 
 struct Executor {
     cancel_on_entry: std::sync::atomic::AtomicBool,
+    /// Refuses the next run before its start, after routing gave it this hold.
+    refused_with_hold: Mutex<Option<String>>,
     fail_cancellation: std::sync::atomic::AtomicBool,
     pause_return: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     budget: Arc<Budget>,
@@ -325,6 +327,14 @@ impl RunExecutor for Executor {
         let auth = (!waiting_at_admission).then(|| self.selection("first-sign-in"));
         control.auth_selection = auth.clone();
         let budget = spend_budget.unwrap();
+        if let Some(hold) = self.refused_with_hold.lock().unwrap().take() {
+            budget.learn_hold(hold);
+            let error = broca_core::RunError::CredentialsUnavailable;
+            return StoreRunEnd {
+                parts,
+                result: Err(StoreRunError::Admission(error)),
+            };
+        }
         let accounts = Accounts {
             executor: self,
             budget: &budget,
@@ -481,6 +491,7 @@ impl Fixture {
         crate::store_run_events::observe(&mut session, &bind(), bus.clone());
         let executor = Arc::new(Executor {
             cancel_on_entry: Default::default(),
+            refused_with_hold: Default::default(),
             fail_cancellation: Default::default(),
             pause_return: Mutex::new(None),
             budget: Arc::new(Budget {

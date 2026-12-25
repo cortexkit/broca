@@ -5,6 +5,9 @@ use super::*;
 use crate::transport::network::{no_proxy, Dial, Network};
 use broca_core::ShutdownSeal;
 
+#[path = "lost_connection.rs"]
+pub(in crate::transport) mod lost_connection;
+
 /// Which hosts can be reached, from when on.
 #[derive(Clone)]
 struct Reachable {
@@ -112,6 +115,25 @@ impl Offline {
     }
 
     async fn step(&self, seal: ShutdownSeal, cancel: CancellationToken) -> Step {
+        let opts = CallOptions::new(Vec::new());
+        Step::start(&self.provider, self.run, opts, seal, cancel).await
+    }
+}
+
+pub(in crate::transport) struct Step {
+    events: mpsc::Receiver<NormalizedEvent>,
+    progress: broca_core::provider::LiveStepProgress,
+}
+
+impl Step {
+    /// Starts a step as a run does, whose status can be read while it goes on.
+    pub(in crate::transport) async fn start(
+        provider: &impl broca_core::Provider,
+        run: &str,
+        mut opts: CallOptions,
+        seal: ShutdownSeal,
+        cancel: CancellationToken,
+    ) -> Self {
         let progress = Arc::new(Mutex::new(Some(broca_protocol::provider::InFlightStep {
             report_awaits: true,
             retry_awaits: None,
@@ -125,9 +147,8 @@ impl Offline {
             max_content_gap_ended_at_ms: None,
             request: Default::default(),
         })));
-        let mut opts = CallOptions::new(Vec::new());
         opts.step_context = Some(StepContext {
-            run_id: self.run.into(),
+            run_id: run.into(),
             step_index: 1,
             session_address: None,
             credential_id: None,
@@ -135,7 +156,7 @@ impl Offline {
             max_output_tokens: None,
         });
         let events = broca_core::Provider::step_with_runtime(
-            &self.provider,
+            provider,
             StepId(1),
             Arc::new(opts),
             broca_core::provider::StepRuntime {
@@ -149,18 +170,11 @@ impl Offline {
             },
         )
         .await;
-        Step { events, progress }
+        Self { events, progress }
     }
-}
 
-struct Step {
-    events: mpsc::Receiver<NormalizedEvent>,
-    progress: broca_core::provider::LiveStepProgress,
-}
-
-impl Step {
     /// Every event until the step ends.
-    async fn ended(mut self) -> Vec<NormalizedEvent> {
+    pub(in crate::transport) async fn ended(mut self) -> Vec<NormalizedEvent> {
         let mut events = Vec::new();
         while let Some(event) = self.events.recv().await {
             events.push(event);
@@ -198,12 +212,12 @@ fn success() -> ScriptResponse {
     }
 }
 
-fn chat() -> ShutdownSeal {
+pub(in crate::transport) fn chat() -> ShutdownSeal {
     ShutdownSeal::default().waiting_out_outages()
 }
 
 /// The waits a step showed, as their status said them.
-fn awaits(events: &[NormalizedEvent]) -> Vec<serde_json::Value> {
+pub(in crate::transport) fn awaits(events: &[NormalizedEvent]) -> Vec<serde_json::Value> {
     events
         .iter()
         .filter_map(|event| match event {

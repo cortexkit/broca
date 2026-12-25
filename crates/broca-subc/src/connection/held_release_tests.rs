@@ -1,5 +1,6 @@
 use super::*;
 use crate::subc_plane::release_held_call;
+use crate::ModuleScopeDescriber;
 use broca_core::tool_plane::{
     HeldRelease, HeldReleaseDelivery, HeldReleaseGuard, LateResultRegistration, SteerYield,
 };
@@ -7,6 +8,11 @@ use serde_json::{json, Value};
 use subc_control::CatalogEntry;
 
 const FED: &str = "fed:0123456789abcdef0123456789abcdef:aft";
+
+#[path = "held_release_scope_tests.rs"]
+mod scope_tests;
+#[path = "held_withdrawal_scope_tests.rs"]
+mod withdrawal_scope_tests;
 
 fn rig(carrier: bool) -> (SubcConnection, InProcessModuleEnd) {
     let (mut conn, _, daemon) = SubcConnection::in_process_for_test(1, 1);
@@ -43,7 +49,13 @@ fn release(module: &str, scoped: bool, session_identity: bool) -> HeldRelease {
 }
 
 async fn ask(conn: &SubcConnection, call: &HeldRelease) -> HeldReleaseDelivery {
-    release_held_call(conn, call, &HeldReleaseGuard::default()).await
+    release_held_call(
+        conn,
+        &ModuleScopeDescriber::new(),
+        call,
+        &HeldReleaseGuard::default(),
+    )
+    .await
 }
 
 fn parsed(request: &Frame) -> Value {
@@ -319,13 +331,15 @@ async fn held_release_stopped_while_waiting_out_a_reload_sends_nothing() {
         let (conn, mut daemon) = rig(true);
         let call = release("tools", false, false);
         let guard = HeldReleaseGuard::default();
-        let (delivery, ()) = tokio::join!(release_held_call(&conn, &call, &guard), async {
-            catalog(&mut daemon, "tools", true).await;
-            let open = daemon.next_request().await;
-            assert!(daemon.refuse(&open, "module_reloading"));
-            // Stop arrives while the release waits for the provider to come back.
-            guard.cancel.cancel();
-        });
+        let describer = ModuleScopeDescriber::new();
+        let (delivery, ()) =
+            tokio::join!(release_held_call(&conn, &describer, &call, &guard), async {
+                catalog(&mut daemon, "tools", true).await;
+                let open = daemon.next_request().await;
+                assert!(daemon.refuse(&open, "module_reloading"));
+                // Stop arrives while the release waits for the provider to come back.
+                guard.cancel.cancel();
+            });
         assert_eq!(delivery, HeldReleaseDelivery::Undelivered);
         assert!(daemon
             .take_written_for_test()

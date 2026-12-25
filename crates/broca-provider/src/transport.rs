@@ -335,10 +335,11 @@ impl ProviderHttpClient {
         }
     }
 
-    /// The one-attempt HTTP/1.1 pool-escape client, with this client's request-gzip policy and
-    /// send check.
+    /// A new HTTP/1.1 client for one retry past a broken pool, with this client's send check and
+    /// other settings.
     fn http1_escape(&self) -> Self {
-        let mut escaped = Self::build(|| provider_client_builder().http1_only(), self.request_gzip)
+        let own = Arc::clone(&self.journaled);
+        let mut escaped = Self::build(move || (own.builder)().http1_only(), self.request_gzip)
             .knowing_what(self);
         escaped.send_check = self.send_check.clone();
         escaped.with_test_hooks_from(self)
@@ -3371,13 +3372,8 @@ where
                         // A rejected-token resend resets the display without entering the sleep
                         // effect, unlike an ordinary retry whose server-advised delay is zero.
                         if !recovering {
-                            let Some(elapsed) = backoff
-                                .wait(
-                                    request.run_id.as_deref(),
-                                    &failure.error,
-                                    delay,
-                                    trace.attempt_ordinal.saturating_add(2),
-                                )
+                            let Some(elapsed) = network
+                                .wait_to_resend(&backoff, &request, &failure, &trace, delay)
                                 .await
                             else {
                                 return Ok((Vec::new(), 0));

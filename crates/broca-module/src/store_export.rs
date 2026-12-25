@@ -9,7 +9,7 @@
 //!
 //! - Rows that a run wrote, or an import from a file. They hold more about a provider's answer
 //!   than another runner can use, and that is left out: OpenAI's state of a text or a call, the
-//!   provider's code on a cut error, and a signature without the model that made it.
+//!   provider's code on a failed result, and a signature without the model that made it.
 //! - Rows that came from another runner in neutral form, with facts that no other field holds
 //!   (`EntryFacts::imported_display`). `broca_neutral` made them and reads them back.
 //!

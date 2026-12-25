@@ -100,8 +100,9 @@ async fn a_queued_ordered_send_is_retracted_alike(cipher: Cipher) {
 
 /// The retry of a keyed ordered send that a later one under the same dedupe key superseded is
 /// answered with that ending; the retries of sends a running run delivered, one riding on a tool
-/// result and one steered in, are answered from the run that took them. Alike, but for the call
-/// key a ride's receipt names, which each storage mints from its own ids (see [`keyless`]).
+/// result and one steered in, are answered from the run that took them, with a receipt naming the
+/// message. Alike, but for the message id and call key a receipt names, which each session mints
+/// from its own ids (see [`keyless`]).
 async fn an_ended_or_delivered_ordered_sends_retry_is_answered_alike(cipher: Cipher) {
     let pair = Pair::new(reading(), true, cipher).await;
     pair.first("r1").await;
@@ -256,9 +257,11 @@ async fn an_expired_ordered_send_only_replays_for_the_same_content() {
     );
 }
 
-/// `outcome` with the call key its delivery names kept only as whether it is there: each storage
-/// keys a call by its own message ids, as the compared control streams rename them too.
-fn keyless(mut outcome: SendOutcome) -> SendOutcome {
+/// `outcome` with the message id its step receipt names and the call key its delivery names kept
+/// only as whether they are there: each session mints them from its own ids, which differ run to
+/// run.
+fn keyless(outcome: SendOutcome) -> SendOutcome {
+    let mut outcome = super::super::step_ref_minted(outcome);
     if let SendOutcome::Finished {
         delivered: Some(delivered),
         ..

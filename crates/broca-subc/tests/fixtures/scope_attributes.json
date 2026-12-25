@@ -4,5 +4,8 @@
   "agent-a": { "agent_id": "agent-a" },
   "agent-b": { "agent_id": "agent-b" },
   "run-1-agent-a": { "agent_id": "agent-a", "run_id": "run-1" },
-  "run-1-agent-b": { "agent_id": "agent-b", "run_id": "run-1" }
+  "run-1-agent-b": { "agent_id": "agent-b", "run_id": "run-1" },
+  "run-2-agent-a": { "agent_id": "agent-a", "run_id": "run-2" },
+  "flow-1-agent-b": { "agent_id": "agent-b", "flow_id": "flow-1" },
+  "flow-2-agent-a": { "agent_id": "agent-a", "flow_id": "flow-2" }
 }

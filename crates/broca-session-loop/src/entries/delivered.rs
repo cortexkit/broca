@@ -2,6 +2,11 @@
 //! delivers it: a queued send's `Delivery`, and for a steer the `StepStart` that places it. The
 //! send's receipt names that message (see `DeliveredMessage`).
 //!
+//! Every new delivery records its message here. A delivery recorded without it (by a build from
+//! before deliveries recorded it, or an imported log) carries no `Delivery.message` and no steer
+//! on its step's `StepStart.steers`, and its receipt names the run it joined. A receipt keeps the
+//! form its record gave it.
+//!
 //! A message's id is known only once its batch is whole, so the batch is noted while it is built
 //! and the ids are filled in at its end.
 
@@ -13,7 +18,7 @@ use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::fold::operations::Operations;
 use broca_session_store::record::{DeliveredMessage, Placement, Record, SteerPlace};
 
-/// What a batch places for the sends it delivers. `None` where deliveries record no message.
+/// What a batch places for the sends it delivers, so each delivery records the message it became.
 pub(super) struct Delivering {
     /// The messages that came from a send, in the order they are placed.
     placed: Vec<PlacedSend>,
@@ -30,11 +35,11 @@ struct PlacedSend {
 }
 
 impl Delivering {
-    pub(super) fn new() -> Option<Self> {
-        broca_protocol::delivered_message::delivered_message_recorded().then(|| Self {
+    pub(super) fn new() -> Self {
+        Self {
             placed: Vec::new(),
             rides: Vec::new(),
-        })
+        }
     }
 
     /// Notes that `record` placed the message `ordinal`.
@@ -63,21 +68,15 @@ impl Delivering {
         }
     }
 
-    /// Fills the messages into the whole `batch`, which follows `conversation` and `operations`.
-    pub(super) fn fill(
-        self,
-        batch: &mut [Record],
-        conversation: &Conversation,
-        operations: &Operations,
-    ) {
+    /// Fills the messages into the whole `batch`, using `operations` for the steers that wait.
+    pub(super) fn fill(self, batch: &mut [Record], operations: &Operations) {
+        // `restate_for_ride` has already written an `EntryFacts` for every stored ride's results
+        // message into `batch` (even when an earlier batch placed it), and non-ride deliveries and
+        // steers only name messages placed in `batch`, so `batch` alone suffices.
         let id_of = |batch: &[Record], ordinal: u64| {
-            let written = batch.iter().rev().find_map(|record| match record {
+            batch.iter().rev().find_map(|record| match record {
                 Record::EntryFacts(facts) if facts.ordinal == ordinal => Some(facts.mid.clone()),
                 _ => None,
-            });
-            written.or_else(|| {
-                let (_, state) = conversation.window_entry(ordinal)?;
-                Some(state.facts.as_ref()?.mid.clone())
             })
         };
         for (index, ordinal) in &self.rides {

@@ -47,6 +47,8 @@ mod cache_marker_render_view;
 mod cache_policy_serde;
 mod claude_oauth_wire_vectors;
 #[cfg(feature = "live")]
+mod claude_picture_by_id;
+#[cfg(feature = "live")]
 mod claude_version_change;
 mod conformance_report_is_not_vacuous;
 mod empty_assistant_turn_content;

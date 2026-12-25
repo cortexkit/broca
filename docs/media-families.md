@@ -539,13 +539,16 @@ third requests read 12,672 and 13,440 cached input tokens, with the rendered pre
 follow-up-user carrier is on for tool images (`LIVE_CHECKED_GATES`); other kinds stay as
 the table says.
 
+**Live check, 2026-12-25:** `grok-4.3` with `oauth:xai` read the number drawn in a lossless WebP over
+Chat Completions and over Responses, although xAI's documents name only PNG and JPEG.
+
 Sources: https://docs.x.ai/developers/model-capabilities/images/understanding ·
 https://docs.x.ai/developers/rest-api-reference/inference/chat-completions
 
 | | image | document | audio | video |
 |---|---|---|---|---|
 | user-message shape | `image_url` with a data URL | not documented on Chat Completions | not documented | not documented |
-| MIME types | `image/jpeg`, `image/png` only | — | — | — |
+| MIME types | `image/jpeg`, `image/png`; `image/webp` by the live check | — | — | — |
 | tool result | not documented: follow-up user message (live-gated) or marker | marker | marker | marker |
 | per-item limit | 20 MiB | — | — | — |
 | count limit per request | no limit | — | — | — |

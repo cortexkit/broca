@@ -1,35 +1,25 @@
 # The receipt of a message that joined a running turn, naming the stored message
 
 When a message joins a running turn, `session.send` and `session.send_status` answer with
-`delivered: {as: "step", ref}`. By the runner contract `ref` names the stored message. Model Runner
-gives the id of the run there, as `../broca-send-promote-v1` shows. These are the answers of a
-Model Runner in which the repair is switched on (`DELIVERED_MESSAGE_RECORDED` in
-`broca_protocol::delivered_message`). It is off in this build.
+`delivered: {as: "step", ref}`. By the runner contract `ref` names the stored message. These are
+Model Runner's answers when the delivery recorded the message it became.
 
 What to know when reading them:
 
 - `ref` is the `mid` that `session.read` serves for the message. The run is in the `run_id` of
   `session.send` and `session.send_status`. The answer to `run.status` for the run id that a queued
-  message was given has no `run_id`, so it no longer says which run the message joined.
+  message was given has no `run_id`, so it doesn't say which run the message joined.
 - A message that rode on a tool result has no row of its own. `ref` is the `mid` of the row that
   holds the result, and `call_key` names the call. If that row isn't stored yet, only `call_key` is
   there, and `ref` is added once it is.
 - With `as: "turn"`, `ref` is still the id of the run that the message started.
-- A receipt that was given once never changes. A message that was delivered before the switch was
-  turned on keeps answering with the run's id, so both forms go on existing. Take the run from
+- A receipt that was given once never changes. A message that was delivered without its message
+  being recorded keeps answering with the run's id, so both forms exist. Take the run from
   `run_id`, never from the `ref` of a step.
 
-Three files have the names of the answers in `../broca-send-promote-v1` that change. No other answer
-or event of that set does:
-
-| File | `delivered` there | `delivered` here |
-| --- | --- | --- |
-| `next-step.3-delivered.session.send_status.reply.json` | `{"as":"step","ref":"run-of-opening"}` | `{"as":"step","ref":"g0000000000000002.22"}` |
-| `repeat.6-new-request.session.send_status.reply.json` | `{"as":"step","ref":"run-of-opening"}` | `{"as":"step","ref":"g0000000000000004.25"}` |
-| `refused.8-moving.session.send_status.reply.json` | `{"as":"step","ref":"run-of-opening"}` | `{"as":"step","ref":"g0000000000000002.22"}` |
-
-The other files are one chat for each way a message can be sent into a running turn. A file is named
-`<way>.<step>.<operation>.<request|reply>.json`.
+Three files (`next-step`, `repeat` and `refused`) hold the answers after a queued message was moved
+into the running turn with `session.promote`. The other files are one chat for each way a message
+can be sent into a running turn, named `<way>.<step>.<operation>.<request|reply>.json`.
 
 | Way | `delivery` of the message |
 | --- | --- |

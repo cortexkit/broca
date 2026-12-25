@@ -195,7 +195,9 @@ pub(crate) fn map_content_v1_intake(
     let mut stored = whole.clone();
     let Some(cut) = tool_result_limit::cut(&mut stored) else {
         let raw = raw_of(&whole);
-        let whole = crate::subc_plane::map_legacy_call_tool_result(id, &raw);
+        let mut whole = crate::subc_plane::map_legacy_call_tool_result(id, &raw);
+        whole.provider_error_code =
+            broca_protocol::content::bounded_provider_error_code(reply.error_code.as_deref());
         return Ok((Versions::within_limits(whole), vec![raw]));
     };
     // Unknown parts count as canonical JSON and stay whole when they fit. Make them text only
@@ -214,7 +216,9 @@ pub(crate) fn map_content_v1_intake(
     }
     let raws = vec![raw_of(&whole), raw_of(&stored)];
     let mapped = |parts: &[ContentPart], cut: Option<ResultCut>| ToolResult {
-        provider_error_code: reply.error_code.clone(),
+        provider_error_code: broca_protocol::content::bounded_provider_error_code(
+            reply.error_code.as_deref(),
+        ),
         ..joined_result(id, parts, reply.is_error == Some(true), cut)
     };
     // Joined as one text, the note is put after the parts that stay by `joined_result`.
@@ -309,7 +313,7 @@ pub(crate) fn refusal_over_limits(
         output: ToolOutput::error(message),
         is_error: true,
         cut,
-        provider_error_code: (!code.is_empty()).then(|| code.to_owned()),
+        provider_error_code: broca_protocol::content::bounded_provider_error_code(Some(code)),
         refused: false,
     };
     Some(UncutResult::over_limits(
@@ -973,9 +977,26 @@ pub(crate) mod tests {
             raw["structuredContent"] = json!({"private": "PROGRAM_ONLY_SECRET"});
             let legacy =
                 crate::subc_plane::map_legacy_call_tool_result(&ToolCallId("call_01".into()), &raw);
+            let expected_code = raw
+                .get("errorCode")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
             let v1 = map(raw).unwrap();
+            assert_eq!(v1.provider_error_code, expected_code, "{name}");
+            assert_eq!(v1.is_error, legacy.is_error, "{name}");
+            assert_eq!(v1.cut, legacy.cut, "{name}");
+            // Stored bytes match the plain text mapper once the tool's own `provider_error_code`
+            // member is set aside, and are byte-identical whenever no code is stored.
+            let mut v1_json = serde_json::to_value(&v1).unwrap();
+            v1_json
+                .as_object_mut()
+                .unwrap()
+                .remove("provider_error_code");
+            assert_eq!(v1_json, serde_json::to_value(&legacy).unwrap(), "{name}");
             let stored = serde_json::to_vec(&v1).unwrap();
-            assert_eq!(stored, serde_json::to_vec(&legacy).unwrap(), "{name}");
+            if v1.provider_error_code.is_none() {
+                assert_eq!(stored, serde_json::to_vec(&legacy).unwrap(), "{name}");
+            }
             match &v1.output {
                 ToolOutput::Text { text } => assert_eq!(text, expected_text, "{name}"),
                 ToolOutput::Error { message, .. } => assert_eq!(message, expected_text, "{name}"),
@@ -1057,6 +1078,129 @@ pub(crate) mod tests {
             "held": {"reason": "running"}
         });
         assert!(matches!(map(raw), Err(MapError::ProviderHeld)));
+    }
+
+    #[test]
+    fn uncut_error_keeps_its_code_apart_from_tool_output_and_model_bytes() {
+        let short = map(json!({
+            "content": [{"type": "text", "text": "cannot read"}],
+            "isError": true,
+            "errorCode": "not_found"
+        }))
+        .unwrap();
+        assert!(short.is_error);
+        assert_eq!(short.cut, None);
+        assert_eq!(short.provider_error_code.as_deref(), Some("not_found"));
+        assert_eq!(short.output, ToolOutput::error("cannot read"));
+        assert_eq!(short.output.model_text(), "cannot read");
+
+        let long_text = format!("{}x", "x".repeat(51_200));
+        let long = map(json!({
+            "content": [{"type": "text", "text": long_text}],
+            "isError": true,
+            "errorCode": "not_found"
+        }))
+        .unwrap();
+        assert!(long.is_error);
+        assert_eq!(long.cut, Some(ResultCut::new(0, 1)));
+        assert_eq!(long.provider_error_code.as_deref(), Some("not_found"));
+
+        // The code never enters a model request: with and without `provider_error_code` the request
+        // bytes are identical.
+        let mut without_code = short.clone();
+        without_code.provider_error_code = None;
+        assert_eq!(
+            render_model_request(short.clone()),
+            render_model_request(without_code),
+        );
+
+        // An uncoded error's serialized stored form is unchanged to the byte.
+        let uncoded = crate::subc_plane::map_legacy_call_tool_result(
+            &ToolCallId("call_01".into()),
+            &json!({"content": [{"type": "text", "text": "cannot read"}], "isError": true}),
+        );
+        assert_eq!(uncoded.provider_error_code, None);
+        assert_eq!(
+            serde_json::to_string(&uncoded).unwrap(),
+            r#"{"tool_call_id":"call_01","output":{"kind":"error","message":"cannot read"},"is_error":true}"#,
+        );
+    }
+
+    #[test]
+    fn error_code_length_bound_drops_the_code_and_never_cuts_the_text() {
+        let max = "a".repeat(broca_protocol::content::PROVIDER_ERROR_CODE_MAX_BYTES);
+        let over = "a".repeat(broca_protocol::content::PROVIDER_ERROR_CODE_MAX_BYTES + 1);
+        for (code, kept) in [(&max, true), (&over, false)] {
+            // Both pass the tool-provider snake_case validator: only the length differs.
+            let raw = json!({
+                "content": [{"type": "text", "text": "cannot read"}],
+                "isError": true,
+                "errorCode": code,
+            });
+            let reply = serde_json::from_value(raw).unwrap();
+            let (mut versions, _) =
+                map_content_v1_intake(&ToolCallId("call_01".into()), &reply).unwrap();
+            let expected = kept.then_some(code.as_str());
+            for version in versions.each() {
+                assert_eq!(version.result.provider_error_code.as_deref(), expected);
+            }
+            let short_stored = versions.stored();
+            assert!(short_stored.is_error);
+            assert_eq!(short_stored.cut, None);
+            assert_eq!(short_stored.output, ToolOutput::error("cannot read"));
+            assert_eq!(short_stored.provider_error_code.as_deref(), expected);
+            if !kept {
+                assert_eq!(
+                    serde_json::to_value(short_stored).unwrap(),
+                    json!({"tool_call_id": "call_01", "output": {"kind": "error", "message": "cannot read"}, "is_error": true}),
+                );
+            }
+
+            // Over the text limit, a dropped code still leaves the text's own cut untouched.
+            let over_text = format!("{}x", "x".repeat(51_200));
+            let cut_reply = serde_json::from_value(json!({
+                "content": [{"type": "text", "text": over_text}],
+                "isError": true,
+                "errorCode": code,
+            }))
+            .unwrap();
+            let cut_stored = map_content_v1_result(&ToolCallId("call_01".into()), &cut_reply)
+                .map(super::stored)
+                .unwrap();
+            assert_eq!(cut_stored.cut, Some(ResultCut::new(0, 1)));
+            assert_eq!(cut_stored.provider_error_code.as_deref(), expected);
+        }
+
+        // Codes with spaces, control characters, non-ASCII or no content are dropped too.
+        for bad in ["", "has space", "line\nbreak", "tab\there", "naïve"] {
+            assert_eq!(
+                broca_protocol::content::bounded_provider_error_code(Some(bad)),
+                None
+            );
+        }
+        assert_eq!(
+            broca_protocol::content::bounded_provider_error_code(None),
+            None
+        );
+
+        // Route refusals that over-run limits apply the same bound to their code.
+        let id = ToolCallId("refusal".into());
+        let long_message = "r".repeat(51_201);
+        assert_eq!(
+            refusal_over_limits(&id, "permission_denied", &long_message)
+                .map(super::stored)
+                .unwrap()
+                .provider_error_code
+                .as_deref(),
+            Some("permission_denied")
+        );
+        assert_eq!(
+            refusal_over_limits(&id, &over, &long_message)
+                .map(super::stored)
+                .unwrap()
+                .provider_error_code,
+            None
+        );
     }
 }
 

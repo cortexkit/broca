@@ -1,8 +1,9 @@
 //! Whether this computer has a network at all.
 //!
-//! A request that can't connect is tried again for a limited time, because its provider may be
-//! gone for good. While nothing else can be reached either, the provider isn't to blame and
-//! that time doesn't run. This file only answers the question; `network_retry` waits.
+//! A request that can't connect, or whose connection is lost, is tried again for a limited time or
+//! a limited number of times, because its provider may be gone for good. While nothing else can be
+//! reached either, the provider isn't to blame and those limits don't run. This file only answers
+//! the question; `network_retry` waits.
 //!
 //! The question is asked with plain TCP connections that carry no bytes, to the request's own
 //! host, or to the proxy that it goes through, and to one host every installation talks to anyway,
@@ -124,7 +125,8 @@ impl Network {
         reqwest::Url::parse(url).is_ok_and(|url| !is_local(&url))
     }
 
-    /// Whether there is a network, for a request to `url` that failed to connect at `failed_at`.
+    /// Whether there is a network, for a request to `url` that couldn't connect or lost its
+    /// connection at `failed_at`.
     pub(super) async fn is_there(&self, url: &str, failed_at: Instant) -> bool {
         if self.provider_answered_since(failed_at) {
             return true;

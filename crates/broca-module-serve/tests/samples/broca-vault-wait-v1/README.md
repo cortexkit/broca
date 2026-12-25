@@ -27,8 +27,8 @@ are synthetic. The recorder keeps the bytes as they were sent, except that it fi
 cursor's digest, the history version and the times that come from the computer's own clock, which
 all read 1800000000000. The two times of the wait are the test clock's.
 
-A released Model Runner doesn't send any of this yet: the test turns it on
-(`broca_protocol::vault_wait`). To record the set again on Linux, run this from the repository root:
+Model Runner answers like this from release 0.4.286 on. To record the set again on Linux, run this
+from the repository root:
 
 ```sh
 BROCA_UPDATE_GOLDEN=1 cargo nextest run --locked -p broca-module-serve \

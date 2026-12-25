@@ -1,6 +1,8 @@
 //! The kit's cases about hooks on tool results and about saved outputs, against the real program
 //! behind the real daemon. The whole suite takes long, and this takes a few minutes.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use super::*;
 
 /// What the cases need. The suite skips every other case that needs more.
@@ -17,10 +19,6 @@ const CAPABILITIES: &[Capability] = &[
     Capability::Streaming,
     Capability::LiveEvents,
 ];
-
-/// Its tool answers with an error within the model's limits. The kit expects the tool's error code to
-/// be stored, and Model Runner stores the code only of a result that it cut.
-const SHORT_ERROR: &str = "tool_result_hooks_first_program_data";
 
 /// These need a tool provider that keeps its replies, or loses them, over a restart. The scripted one
 /// can't be told to.
@@ -48,8 +46,13 @@ pub(super) async fn outcomes_of(
     }
     std::env::remove_var("SUBC_MODULE_ID");
     std::env::remove_var("SUBC_LAUNCH_NONCE");
-    let scratch = broca_test_support::scratch_root()
-        .join(format!("broca-kit-tool-results-{}", std::process::id()));
+    // Two tests come here, side by side in one process, and each deletes its folder at its end.
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let scratch = broca_test_support::scratch_root().join(format!(
+        "broca-kit-tool-results-{}-{}",
+        std::process::id(),
+        CALLS.fetch_add(1, Ordering::Relaxed)
+    ));
     broca_test_support::remove_rig_dir(&scratch);
     std::fs::create_dir_all(&scratch).unwrap();
     let mut subject = BrocaSubject::new(&scratch).await;
@@ -89,14 +92,47 @@ async fn the_kits_tool_result_cases_pass() {
         .filter(|(name, outcome)| match outcome {
             CaseOutcome::Passed | CaseOutcome::PassedWithInapplicableRule { .. } => false,
             CaseOutcome::Inapplicable { .. } => !NEED_ANOTHER_PROVIDER.contains(name),
-            CaseOutcome::Failed { reason } => {
-                *name != SHORT_ERROR
-                    || !reason.starts_with(
-                        "without a replace: the stored result has is_error true and code None",
-                    )
-            }
             _ => true,
         })
         .collect();
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// `Capability::ToolResultHooksFirst` also turns this case on in the native full suite, which
+/// `the_kits_tool_result_cases_pass` doesn't match by prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_kits_post_tool_replace_asked_last_passes() {
+    let Some(outcomes) = outcomes_of(CAPABILITIES, &["post_tool_replace_asked_last"], false).await
+    else {
+        return;
+    };
+    assert_eq!(outcomes.len(), 1, "{outcomes:#?}");
+    for (name, outcome) in &outcomes {
+        assert!(
+            matches!(
+                outcome,
+                CaseOutcome::Passed | CaseOutcome::PassedWithInapplicableRule { .. }
+            ),
+            "{name}: {outcome:?}"
+        );
+    }
+}
+
+/// The native full suite runs with process kills enabled. The two restart cases need a tool
+/// provider with reply custody, which this adapter doesn't offer, so they must report
+/// inapplicable rather than fail once `ToolResultHooksFirst` is declared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_kits_tool_result_restart_cases_stay_inapplicable_with_kills() {
+    let Some(outcomes) =
+        outcomes_of(CAPABILITIES, &["tool_result_hooks_first_restart_"], true).await
+    else {
+        return;
+    };
+    assert_eq!(outcomes.len(), NEED_ANOTHER_PROVIDER.len(), "{outcomes:#?}");
+    for (name, outcome) in &outcomes {
+        assert!(
+            matches!(outcome, CaseOutcome::Inapplicable { reason } if reason.contains("set_tool_reply_custody")),
+            "{name}: {outcome:?}"
+        );
+    }
 }

@@ -85,6 +85,21 @@ async fn recorded(
     Ok(recorded)
 }
 
+/// Waits until broca, whose logs are in `logs`, has its account on the bus and can publish.
+#[cfg(feature = "test-clock")]
+pub(super) async fn bus_is_reached(logs: &Path) {
+    broca_test_support::wait_until("broca reached its bus", || async {
+        let files = std::fs::read_dir(logs).map_err(|error| error.to_string())?;
+        let reached = files
+            .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path()).ok())
+            .any(|text| text.contains("run events armed: the machine account is known"));
+        reached
+            .then_some(())
+            .ok_or_else(|| "its log doesn't say so".to_owned())
+    })
+    .await;
+}
+
 #[cfg(feature = "test-clock")]
 fn handoffs(logs: &Path) -> Result<Vec<BTreeMap<String, String>>, String> {
     let mut handoffs = Vec::new();
@@ -109,6 +124,24 @@ fn handoffs(logs: &Path) -> Result<Vec<BTreeMap<String, String>>, String> {
         }
     }
     Ok(handoffs)
+}
+
+/// The last warnings in the runner's log, which say why it couldn't publish.
+#[cfg(feature = "test-clock")]
+fn last_warnings(logs: &Path) -> Vec<String> {
+    let files = std::fs::read_dir(logs).into_iter().flatten().flatten();
+    let text: String = files
+        .filter_map(|file| std::fs::read_to_string(file.path()).ok())
+        .collect();
+    let mut warnings: Vec<_> = text
+        .lines()
+        .rev()
+        .filter(|line| line.contains(" WARN ") || line.contains(" ERROR "))
+        .take(12)
+        .map(str::to_owned)
+        .collect();
+    warnings.reverse();
+    warnings
 }
 
 fn durability(body: &Value, evidence: &[BTreeMap<String, String>]) -> Option<bool> {
@@ -180,9 +213,10 @@ pub(super) async fn observe(
                 }
                 if published.len() < recorded.len() {
                     return Err(format!(
-                        "{} publications for {} durable attempts",
+                        "{} publications for {} durable attempts; the runner's last warnings: {:#?}",
                         published.len(),
-                        recorded.len()
+                        recorded.len(),
+                        last_warnings(&live.logs_dir)
                     ));
                 }
                 Ok(StepEventObservation::new(recorded.clone(), published))

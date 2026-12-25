@@ -1,5 +1,5 @@
 //! The receipts of closed sessions whose deliveries recorded the message they became, beside those
-//! that didn't. The switch that has new deliveries record it plays no part in reading them.
+//! that didn't and name the run they joined instead.
 
 use broca_session_store::record::{DeliveredMessage, SteerPlace, StepStart};
 use broca_session_store::synthetic::{self, Shape};

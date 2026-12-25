@@ -1470,11 +1470,23 @@ identity: the same `send_id` with another mode is refused `send_id_reuse` naming
   reason}`), nothing written.
 - `interrupt`: the message is durably queued FIRST (a `queued` record with `delivery:
   "interrupt"`), then the running run is cancelled through the `run.cancel` path (it ends
-  `cancelled`; a running tool call is waited on up to its deadline, never killed), then the
-  message starts as the next turn, ahead of any plain queued sends. The reply is `pending`. A
-  paused run is ended the same way. With no run active it is a plain send. A crash at any
-  point neither loses the message nor runs it twice; an unfinished interrupted run is sealed
-  `interrupted` on restart.
+  `cancelled`), then the message starts as the next turn, ahead of any plain queued sends. The
+  reply is `pending`. A paused run is ended the same way. With no run active it is a plain send. A
+  crash at any point neither loses the message nor runs it twice; an unfinished interrupted run is
+  sealed `interrupted` on restart.
+
+What happens to a tool call that is running when the message arrives:
+
+- `queue` doesn't touch it.
+- `steer` never ends it. The message waits for the call's result. It doesn't have to wait when it
+  comes from the person or is sent with `yield: true`, and the tool can hand a running call back:
+  broca then asks the tool with `tool.yield`, the work goes on in the background, and the message
+  reaches the model right away.
+- `interrupt` ends the call as `run.cancel` does. Broca sends the tool a CANCEL and doesn't wait for
+  its answer. The tool decides what that means: AFT's `bash` kills a command in the foreground and
+  leaves one that already runs in the background alone. The model reads that the call was sent and
+  may have run (`outcome_unknown`), and broca never sends it again. An app that offers an interrupt
+  should tell the person so.
 
 A session whose last run is PAUSED (awaiting re-authentication) takes no new message: any
 `session.send` that is not the paused run's own retry is refused `run_paused` (`detail: {kind:
@@ -2187,7 +2199,10 @@ keep their existing behavior and omit this diagnostic.
 - **Waiting without a network:** a model request that couldn't connect is tried again for 30
   minutes, and then the step ends with the transient `connection_failed` (or `proxy_unreachable`,
   see "A proxy between the runner and the provider"). Before each new try the
-  runner asks whether this computer has a network at all. It has one when a provider answered any
+  runner asks whether this computer has a network at all. It asks the same before it retries a
+  request that was sent and then lost its connection: no answer came, or the answer was cut in the
+  middle or fell silent, over HTTPS or over the ChatGPT WebSocket. An answer with an error status
+  is no lost connection. The computer has a network when a provider answered any
   run of this process after the failure, when a TCP connection to the request's own host and port
   opens, or when one to `models.cortexkit.io:443` does. For a request that goes through a proxy,
   the proxy is asked in place of the request's host; the other connection stays direct, so a
@@ -2200,14 +2215,18 @@ keep their existing behavior and omit this diagnostic.
   since_ms, message: {text: "Waiting for the network.", from: "runner"}}` on `run.status`,
   `session.head` and the subscribe stream. It has no `next_ms` and no `deadline_ms`: nobody knows
   when, and broca doesn't give up. While there is a network and only the provider can't be
-  reached, `awaits` is an ordinary `provider_retry` with `next_ms`. The plain 30 minutes apply,
+  reached, `awaits` is an ordinary `provider_retry` with `next_ms`. A lost connection is then
+  retried after the ordinary delay and within the ordinary limits. With or without a wait, the lost
+  attempt keeps its record and counts as a retry; the wait spends none of those limits. The plain
+  30 minutes or the ordinary retries apply,
   and nothing is asked, for a host on this computer or in the local network (loopback, private and
   link-local addresses), for a refused certificate, for a proxy that refuses or wants a sign-in, and
   for the run of a send with `one_shot` (`llm_complete` among them), whose caller waits in a call
   of its own. A cancel ends the wait at once. So does a restart: a step that waits without a
   network has no request out, so the run pauses for the restart right away, in an accepting drain
   too, and sends the step again afterwards. Such a pause isn't one of the cuts that end a run with
-  `restart_loop`.
+  `restart_loop`, except when the step's newest attempt was sent and lost its connection: then it
+  counts as one cut, and later restarts in the same outage, whose attempts can't connect, don't.
 - **A proxy between the runner and the provider:** every connection to a provider takes the proxy
   that is set on the computer: the one from `HTTPS_PROXY` (`HTTP_PROXY` for an `http://` address),
   else from `ALL_PROXY`, else from the network settings of macOS or Windows. This computer and
@@ -2237,21 +2256,21 @@ keep their existing behavior and omit this diagnostic.
   seconds, doubling to 60, for up to 10 minutes of time in which this computer has a network (see
   "Waiting without a network"; a queued send has no provider host yet, so only
   `models.cortexkit.io`, the proxy to it if one is set, and the answers of providers count). A
-  computer's sleep doesn't count either. After that the send ends with the refusal. A vault that is reloading (the daemon refused
-  twice to forward the request to it) has 5 minutes from its first refusal instead, all of them
-  counted, with the last try at their end. Everything else is as in the wait for a saved
-  reset above: the send stays `pending`, without `send_awaits`, one send of a session waits at a
+  computer's sleep doesn't count either. After that the send ends with the refusal. A vault that
+  is reloading (the daemon refused twice to forward the request to it) has the next item's
+  five-minute rule instead, not this ten-minute window. Everything else is as in the wait for a
+  saved reset above: the send stays `pending`, without `send_awaits`, one send of a session waits at a
   time, an interrupting send goes ahead at once, `session.retract` takes it back, nothing is
   recorded, and after a restart it asks anew. Every other refusal still ends the send at once: a
   permanent one, a used-up account limit, whose refusal says when to try again, one the send may
   have caused itself, and a `transient` one that can't pass for this send: the session's scope has
   ended, or the plan change waiting to apply is damaged in the store. A send started directly is
   refused at once, as before.
-- **A queued send that waits for the credential vault, recorded and told:** this is built, but off
-  in this build, which behaves as the previous item says. Two switches turn it on
-  (`broca_protocol::vault_wait`): `VAULT_WAIT_RECORDED`, one release after the first build that
-  reads the record, and `VAULT_WAIT_SAID`, once the apps that read these answers are tested against
-  the recorded ones in `crates/broca-module-serve/tests/samples/broca-vault-wait-v1`. Then a send whose run a reloading vault refuses waits like this:
+- **A queued send that waits for the credential vault, recorded and told:** this build always
+  stores the wait and tells the sender about it; builds from 0.4.285 on can read it. Its recorded
+  answers are pinned for readers in
+  `crates/broca-module-serve/tests/samples/broca-vault-wait-v1`. A send whose run a reloading
+  vault refuses waits like this:
   - The time of the first refusal is stored with the send (`SendWaiting`, see
     [Session storage](session-store.md)) before anybody hears of the wait. Its end is five minutes
     after that, always: a later refusal, a restart of broca or another wait in between doesn't move
@@ -2325,43 +2344,44 @@ keep their existing behavior and omit this diagnostic.
     (`run_status.provisional_pending.json`);
   - delivered into a run X that was already going (as a steer, with a tool result, or as a
     turn-scoped system message): X's whole status, exactly as `run.status {run_id: X}` answers
-    it, plus `delivered: {as: "step", ref: X}` (`run_status.provisional_delivered_steer.json`,
-    taken after a restart). `run.cancel` on the send's run id answers `not_active` and never
-    cancels X;
+    it, plus `delivered: {as: "step", ref}` naming the stored message
+    (`run_status.provisional_delivered_steer.json`, taken after a restart). The answer has no
+    `run_id`, so once `ref` names the message it doesn't say which run the message joined. Take
+    the run from `session.send_status`. `run.cancel` on the send's run id answers `not_active` and
+    never cancels X;
   - started its own run (`idle_start`, or the plain queue): that run's status, with no
     `delivered` (`run_status.provisional_started.json`);
   - ended undelivered: `{state: "superseded"}`, `{state: "expired"}` or
     `{state: "retracted"}`, for good;
   - not delivered when its run was due, with the reason in its record: the run's own status,
     `{state: "error", error, awaits}`, where `awaits.since_ms` is when it ended. The send itself
-    answers `{state: "not_delivered", run_id, submission_id, reason}`. This build reads such a
-    record but does not write one.
+    answers `{state: "not_delivered", run_id, submission_id, reason}`. This build writes one when a
+    queued send waited in vain for the credential vault (`reason` `credential_vault_unavailable`);
+    other undelivered reasons in such a record, such as `catalog_withdrawn`, it only reads.
   An identical re-send, `send.status`, and `session.send_status` report the queued send's fate
   (§9 of the llm-runner role contract). Once delivered into X, they answer X's state with `run_id: X` and
-  `delivered: {as: "step", ref: X}`. Once a send starts its own run Y, whether immediately or
+  `delivered: {as: "step", ref}` (below). Once a send starts its own run Y, whether immediately or
   from the queue, `session.send` and the status methods answer Y's state with `run_id: Y` and
   `delivered: {as: "turn", ref: Y}`. These receipts come from durable delivery or start records,
   so a restart never takes them back to `pending` or absent.
-- **A step's receipt that names the message:** the receipts above give the id of the run X in a
-  step's `ref`, while the runner contract (§9) has `ref` name the stored message. The repair is
-  built, but off in this build: `DELIVERED_MESSAGE_RECORDED` in `broca_protocol::delivered_message`
-  turns it on, once every caller that takes the run from a step's `ref` takes it from `run_id`
-  instead. Then:
-  - `delivered: {as: "step", ref}` has in `ref` the `mid` that `session.read` serves for the
-    message. If one send placed several messages, it is the first one's. This holds for a steer, a
-    promoted message, and a queued send delivered in `steer` or `turn_system` mode, in the answers
-    of `session.send`, `session.send_status`, `send.status` and of `run.status` on the send's run id.
+- **A step's receipt (`delivered: {as: "step", ref}`):**
+  - `ref` is the `mid` that `session.read` serves for the message. If one send placed several
+    messages, it is the first one's. This holds for a steer, a promoted message, and a queued send
+    delivered in `steer` or `turn_system` mode, in the answers of `session.send`,
+    `session.send_status`, `send.status` and of `run.status` on the send's run id.
   - A send that rode on a tool result (`tool_result` mode) has in `ref` the `mid` of the message that
     holds the result, beside `call_key`. If that message isn't stored yet, `ref` is absent and is
     added once it is. `run.status` on the send's run id gives `call_key` too, which it doesn't for
     a receipt that names the run.
-  - That `run.status` answer has no `run_id`, so once its `ref` names the message, it no longer says
-    which run the send joined. `session.send` and `session.send_status` do.
-  - `as: "turn"` doesn't change: `ref` is the id of the run the send started.
+  - `run.status` on the run id that a queued message was given has no `run_id`, so when its `ref`
+    names the message that answer doesn't name the run the message joined. `session.send` and
+    `session.send_status` do.
+  - `as: "turn"`: `ref` is the id of the run the send started.
   - The message is stored with the delivery (see [Session storage](session-store.md)), so the
-    receipt stays the same after a restart, a seal and an undo that takes the message away. What
-    was delivered without it keeps answering with the run's id for good, and what was delivered with
-    it keeps naming the message, however the switch stands.
+    receipt stays the same after a restart, a seal and an undo that takes the message away. A
+    delivery recorded without its message keeps answering with the run's id, and one recorded with
+    it keeps naming the message. Take the run from `run_id`, never from the `ref` of a step, since
+    both forms exist in stored sessions.
   - `crates/broca-module-serve/tests/samples/broca-delivered-message-v1` has the recorded answers.
 
 ### Run waits on the new storage
@@ -2900,8 +2920,47 @@ refusal is counted in `health.check` as `reverse_requests_refused`.
 **Tool result formats and provider-held calls.** The daemon's dispatch routes declare
 `consumer_capabilities: ["tool-result/v1", "held-reply/v1", "call-yield/v1"]` in every build. Typed result
 decoding still requires the result-format opt-in in the provider's frozen catalog. Negotiating
-`tool-result/v1` does not change the stored text or error payload bytes. Dispatch captures images
-and PDFs through the session's
+`tool-result/v1` does not change the stored text or error payload bytes. A failed result from a tool's
+module that answers with an `errorCode` stores that code in `provider_error_code` beside the result
+(`tool-result/v1` or a legacy `isError` envelope), cut or not, whether it arrives on dispatch, as a
+held call's late result, or after the run starts stopping, with or without `post_tool` hooks, and over
+a route to another computer. A `post_tool` replace keeps `provider_error_code`; a result withheld by
+an unavailable required hook is the runner's own `post_tool_unavailable` result and keeps no
+`provider_error_code`. The runner's own errors (`outcome_unknown`, `not_started` and so on) keep their
+code only in `ToolOutput::Error.code` and never set `provider_error_code`.
+
+`provider_error_code` is never model text and never enters a model request. `tool-result/v1` already
+requires a snake_case `errorCode` through `tool-provider` validation; on top of that every code stored
+in `provider_error_code` is at most 128 bytes of printable ASCII without spaces (bytes `0x21..=0x7E`).
+A code outside that bound is dropped (the result stores without `provider_error_code`), never cut, and
+does not cut the result's text. Only codes written after this change have it: results stored without
+it keep their stored bytes, served bytes and digests unchanged, and broca never rewrites stored chats
+to add a code.
+
+Readers of a stored tool result see `provider_error_code` according to the surface they use:
+
+- `session.read`, raw `session.history` and the live `session.subscribe` `ToolResult` control unit
+  serialize the stored `ToolResult`, so `provider_error_code` is present when `Some` and omitted when
+  `None`.
+- `session.history` in display form and `session.entries` project to fields that have no
+  `provider_error_code` and never show it. `run.tool_calls` serves no result JSON: its `result_bytes` is
+  the byte length of the serialized stored `ToolResult`, so it includes this member's bytes only on a
+  result that stores a code, and `ToolOutcome.reason` is not set from it.
+- Compaction and compaction-client digests (`session.entries` entry and part digests, `session.head`'s
+  cut digest and move border digests) hash the compaction projection, which has no `provider_error_code`;
+  tool-repetition digests also omit it. They never change when a code is stored or omitted.
+- `session.read` in `descriptors` mode (`digest`, `part_digests`) or `media: "blocks"` mode on a message
+  with media or structured tool output hashes the serialized message (`content_digest`), which
+  includes `provider_error_code` when present. A
+  result's code is fixed when its `ToolReply` record is written, so for any message already in a chat
+  that digest is the same live and after a resume, and is `None`-omitted for every result without a code.
+  Live events carry no `content_digest`.
+- Move packages (`broca-neutral` over `harness_move`) have no member for `provider_error_code`. A move
+  carries `cut`, output text and files, imports `provider_error_code` as absent into the new session's
+  rows, and never changes `session.entries` or move border digests; the source chat's stored rows are
+  not rewritten.
+
+Dispatch captures images and PDFs through the session's
 media-capture handle. The frozen model's media profile decides which captures reach a model
 request; unsupported kinds remain text markers. Role discovery and management routes do not
 negotiate tool results.
@@ -3014,11 +3073,13 @@ while it waits on a provider hold. After storing the message, broca asks each el
 call's provider to release it. It delivers at most one release request per call per broca
 start. The tool must have the frozen `call.yield/v1` tag and the provider must declare
 `held-release/v1`.
-Broca sends `tool.yield` on a fresh route under the call's original carrier and scope. On
-`accepted`, broca prompts the provider's late-results reader to pull immediately. The release
-arrives as the call's ordinary result, not a late-result notice. The steer joins at the first
-eligible step boundary after the run continues. A refusal or no answer leaves the hold and
-the queued message unchanged.
+Broca first opens a fresh route for `tool.yield` under the call's original carrier and scope epoch.
+Only if the daemon refuses that open with `scope_ended` may the release follow a live later epoch
+of the same owner and scope ref, keeping any frozen run, flow and agent identity; the call itself
+is not sent again. On `accepted`, broca prompts the provider's late-results reader to pull
+immediately. The release arrives as the call's ordinary result, not a late-result notice. The
+steer joins at the first eligible step boundary after the run continues. A refusal or no answer
+leaves the hold and the queued message unchanged.
 
 Each change to the ordered `held_calls` list emits a durable subscribe control frame from
 the existing held/terminal records. The frame has `unit: {type: "status", run_id}`, top-level
@@ -3102,22 +3163,29 @@ database starts no scan, reads no session and gains no writes; boot adds only a 
 of the rebuild fence. An unreadable session keeps the rebuild fence pinned until a rescan
 succeeds.
 
-After a held run's cancel seal is synced, `tool.withdraw` is sent on the original provider's
-tool route with its frozen scope, under broca's carrier identity. The cancellation outcome
-does not wait for withdrawal. A private SQLite outbox retains registrations independently of
-intake pruning and records attempts and replies, so recovery retries the seal-to-send crash
-gap without reopening or dispatching the call. Transport failures and transient route refusals
-have at most three attempts across process restarts while that outbox is retained; a database
-loss/rebuild does not reconstruct prior attempt counts. Final answers and terminal route
-refusals do not retry. Provider answers are idempotent under tool-provider 0.13.2 contract §5,
+After a held run's cancel seal is synced, broca first opens the original provider's tool route
+for `tool.withdraw` with the call's frozen scope, under broca's carrier identity. Only if the
+daemon refuses that open with `scope_not_live` or `scope_ended` does broca check for a live later
+epoch of the same owner and scope ref, keeping any frozen run, flow and agent identity. If it
+finds one, it opens a route once under that epoch for the same withdrawal. A provider reply
+does not trigger this fallback, and neither the call nor its stored epoch changes. The
+cancellation outcome does not wait for withdrawal. A private SQLite outbox retains registrations
+independently of intake pruning and records attempts and replies, so recovery retries the
+seal-to-send crash gap without reopening or dispatching the call. Transport failures and
+transient route refusals have at most three attempts in a retry cycle; a later startup can ask
+a failed withdrawal again with a fresh budget. A database rebuild cannot recover prior attempt
+counts. Final answers and terminal route refusals end the current retry cycle. Providers that
+implement tool-provider before 0.15.43 refuse a later epoch with `withdraw_not_permitted`.
+That refusal and an `unknown_call` answer are final even across a restart; broca logs either
+reply at a later epoch. Provider answers are idempotent under tool-provider 0.15.43 contract §5,
 including the ambiguous send-to-record crash gap. Recovery may resend an outstanding withdrawal
 for an already-durably-cancelled call. Neither shutdown nor restart creates a withdrawal intent
 by itself, and a call that completed before its sibling was cancelled is not withdrawn. The
 registry's stop signal suppresses new withdrawal attempts and retries during drain; an earlier
 request may already have reached the provider. Health exposes pending/failed withdrawals and
-their refusal codes. Route refusals `scope_not_live` and `scope_ended` mean withdrawal is
-impossible under the original scope, not that the held call was cancelled or its outcome is
-known. They count in `provider_held.withdrawals.scope_gone`, not `failed`, and do not degrade
+their refusal codes. Route refusals `scope_not_live` and `scope_ended` with no usable later route
+mean no withdrawal was confirmed, not that the held call was cancelled or its outcome is known.
+They count in `provider_held.withdrawals.scope_gone`, not `failed`, and do not degrade
 health; `scope_gone_details` retains at most ten diagnostics with the same `code`, `answer`
 and `reason` fields as `failure_details`. All other refusals and errors still count as failures.
 After a cancelled call's terminal is durable, a later result is only receipted and acked as a
@@ -3147,9 +3215,10 @@ operator deletes a session, broca sends `tool.withdraw` for every call a provide
 in it: a held call with no completed terminal, one its run cancelled included. Nobody can
 collect a result once the session is gone, so the provider is asked to stop work that would
 only be thrown away. Each withdrawal carries the identity read from the session's plan while
-its ledger still says whose call it is. A call already withdrawn, or never registered for
-withdrawal, is not asked again. Deletion doesn't wait for the answers. A withdrawal the
-provider asks to repeat is retried after the deletion with that same identity, and an attempted
+its ledger still says whose call it is, and can follow a later epoch by the same rule.
+A call already withdrawn, or never registered for withdrawal, is not asked again. Deletion waits
+only for the first bounded attempt. A withdrawal the provider asks to repeat is retried after
+the deletion with that same identity, and an attempted
 withdrawal of a deleted session that can't be repeated any more counts in
 `provider_held.withdrawals.scope_gone`, not `failed`.
 

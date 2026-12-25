@@ -389,7 +389,9 @@ impl Answer {
                 is_error: true,
                 cut: None,
                 tool_call_id: self.whole.result.tool_call_id.clone(),
-                provider_error_code: self.stored().provider_error_code.clone(),
+                // A withheld result is the runner's own post_tool_unavailable error, so none of the
+                // withheld answer's code is kept beside it either.
+                provider_error_code: None,
                 refused: false,
             },
             reason: Some("post_tool_unavailable".into()),

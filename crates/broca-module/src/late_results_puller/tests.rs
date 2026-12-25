@@ -1556,7 +1556,11 @@ impl crate::held_withdrawals::WithdrawTransport for WithdrawalRoute {
         self.seen.lock().unwrap().push(call.call_key.clone());
         if matches!(
             self.mode,
-            "offline" | "scope_not_live" | "scope_ended" | "scope_not_carrier"
+            "offline"
+                | "scope_not_live"
+                | "scope_ended"
+                | "scope_not_carrier"
+                | "withdraw_not_permitted"
         ) {
             let code = if self.mode == "offline" {
                 "target_unavailable"
@@ -2349,12 +2353,13 @@ async fn a_failed_withdrawal_is_asked_again_at_the_next_start_and_settles() {
 }
 
 #[tokio::test]
-async fn held_withdrawal_scope_gone_refusals_are_reported_without_failure_or_resend() {
+async fn held_withdrawal_refusals_keep_their_health_and_restart_policy() {
     use crate::held_slots::HeldWithdrawal;
-    for (code, failed, scope_gone) in [
-        ("scope_not_live", 0, 1),
-        ("scope_ended", 0, 1),
-        ("scope_not_carrier", 1, 0),
+    for (code, failed, scope_gone, sends) in [
+        ("scope_not_live", 0, 1, 1),
+        ("scope_ended", 0, 1, 1),
+        ("scope_not_carrier", 1, 0, 2),
+        ("withdraw_not_permitted", 1, 0, 1),
     ] {
         let bind = session(code);
         let mut records = held_records("lineage:4", "tools");
@@ -2394,12 +2399,10 @@ async fn held_withdrawal_scope_gone_refusals_are_reported_without_failure_or_res
         service.recover().await.unwrap();
         assert_eq!(service.health()["failed"], failed);
         assert_eq!(service.health()["scope_gone"], scope_gone);
-        // A start asks a failed withdrawal once more, since what made its provider refuse may be
-        // gone; a withdrawal whose scope is gone is never sent again.
         assert_eq!(
             route.seen.lock().unwrap().len(),
-            1 + failed,
-            "{code}: only a failed withdrawal is sent again, once per start"
+            sends,
+            "{code}: only a retryable failure is sent again, once per start"
         );
         assert_eq!(
             rig_records(&runtime, &bind).await.len(),

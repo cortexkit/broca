@@ -4,8 +4,13 @@ use super::*;
 
 /// A sample's lines and media, and the header `header` added to its first line.
 pub(crate) fn sample(harness: &str, header: Value) -> Packed {
+    sample_of("thalamus-v1.2", harness, header)
+}
+
+fn sample_of(set: &str, harness: &str, header: Value) -> Packed {
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../broca-neutral/tests/move-packages/thalamus-v1.2")
+        .join("../broca-neutral/tests/move-packages")
+        .join(set)
         .join(harness);
     let bytes = std::fs::read(folder.join("package.jsonl")).unwrap();
     let mut media = BTreeMap::new();
@@ -89,6 +94,30 @@ async fn every_recorded_package_is_taken_in_and_goes_out_again() {
         let model = ModelHandle::new("provider", "model");
         let again = moved(&out, &media, false, None, &model).await;
         assert_eq!(entries_of(&again.session).await, out, "{harness}");
+    }
+}
+
+/// A message that a module changed in the chat's runner before the move still says so after it, and
+/// only that one does.
+#[tokio::test]
+async fn a_message_that_a_module_changed_says_so_after_the_move() {
+    for harness in HARNESSES {
+        let packed = sample_of("thalamus-changed-by-v1", harness, json!({}));
+        let (actor, _) = taken_in(packed, None).await;
+        let [messages, _] = shown(actor.session.backend()).await;
+        let messages = messages.as_array().unwrap().iter();
+        let changed: Vec<_> = messages
+            .filter(|message| message.get("changed_by").is_some())
+            .collect();
+        let [message] = changed[..] else {
+            panic!("{harness}: {changed:?}");
+        };
+        assert_eq!(message["changed_by"], json!(["key-guard"]), "{harness}");
+        let said = message["message"]["content"].to_string();
+        assert!(
+            said.contains("[taken-out-by-key-guard]"),
+            "{harness}: {said}"
+        );
     }
 }
 

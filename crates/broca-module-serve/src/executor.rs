@@ -1105,7 +1105,8 @@ fn prompt_ordinal_from(
 /// The `cc_version` suffix pinned for a new run's session: the latest run's suffix, else one
 /// computed from the session's first user message. When that message is in sealed history,
 /// which a run can't read, the suffix is left unpinned and the renderer computes it from
-/// each request.
+/// each request. That costs nothing: the suffix is part of the billing line, which also has a
+/// value of its own in every request, and the provider's cache doesn't depend on it.
 fn store_cc_version_suffix(
     req: &broca_core::RunRequest,
     last_frozen: Option<&serde_json::Value>,
@@ -1119,7 +1120,7 @@ fn store_cc_version_suffix(
         return Some(inherited);
     }
     if first_user_sealed {
-        tracing::warn!(
+        tracing::debug!(
             session = %req.session.session,
             "the session's first user message is sealed; its Claude Code cc_version suffix is not pinned"
         );
