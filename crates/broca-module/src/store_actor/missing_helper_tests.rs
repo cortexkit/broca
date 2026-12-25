@@ -5,12 +5,13 @@
 use std::sync::atomic::Ordering;
 
 use broca_core::{RoutingUnavailable, RunError};
-use serde_json::json;
+use broca_session_store::backend::SessionAddr;
+use serde_json::{json, Value};
 
 use super::saved_reset_wait_tests::{
     is_pending, refused, started_and_ended, Fixture, Serving, START,
 };
-use super::tests::{request, send, send_as, texts};
+use super::tests::{deployment, request, send, send_as, texts, triple, ADDR};
 use super::*;
 
 const MINUTE: u64 = 60_000;
@@ -82,11 +83,21 @@ async fn a_queued_send_waits_for_a_helper_and_runs_when_it_answers() {
         is_pending(&serving.message(&run, "first").await, &run);
         serving.until_asked(1).await;
         let mut now = START;
+        let reload_awaits = if label == "vault-reloads" {
+            json!({
+                "party": "runner",
+                "reason": "credential_vault_unavailable",
+                "since_ms": START,
+                "deadline_ms": START + 5 * MINUTE,
+            })
+        } else {
+            Value::Null
+        };
         for (tried, delay) in delays().take(7).enumerate() {
-            // The sender hears nothing but that its send is still queued.
+            // Only a proven reloading vault is named as what the send waits for.
             let status = serving.send_status(&run).await;
             assert_eq!(status["state"], "pending", "{label}");
-            assert!(status.get("send_awaits").is_none(), "{label}: {status}");
+            assert_eq!(status["send_awaits"], reload_awaits, "{label}: {status}");
             fixture.time(now + delay - 1);
             serving.stays_asked(tried + 1).await;
             now += delay;
@@ -142,8 +153,8 @@ async fn a_send_ends_with_the_refusal_after_ten_minutes_and_the_next_one_runs() 
 }
 
 /// A vault that says it is reloading has five minutes from the first time it said so, whatever else
-/// the send waited for before, and whether or not there is a network. The last try comes at their
-/// end.
+/// the send waited for before, and whether or not there is a network. Just before their end the send
+/// still waits for the vault with those times, and at their end it ends undelivered without running.
 #[tokio::test]
 async fn a_reloading_vault_has_five_minutes() {
     let reloads = || Some(RunError::VaultReloadRefused("reloading".into()));
@@ -166,28 +177,63 @@ async fn a_reloading_vault_has_five_minutes() {
             fixture.time(now);
             serving.until_asked(asked + 1).await;
         }
-        let end = now + 5 * MINUTE;
-        while let Some(next) = delays.next().map(|delay| now + delay) {
-            if next >= end {
-                break;
-            }
-            now = next;
-            let asked = serving.asked().len();
-            fixture.time(now);
-            serving.until_asked(asked + 1).await;
-        }
-        let asked = serving.asked().len();
+        // The last `before` loop step landed on the first refusal by the reloading vault.
+        let first_reload = now;
+        assert_eq!(
+            serving.send_status("m1").await["send_awaits"]["since_ms"],
+            first_reload
+        );
+        let end = first_reload + 5 * MINUTE;
+
+        // Past the ten-second-last-try mark, where another helper's backoff also lands.
+        let asked_before_jump = serving.asked().len();
         fixture.time(end - 1);
-        serving.stays_asked(asked).await;
-        assert_eq!(serving.send_status("m1").await["state"], "pending");
+        serving.until_asked(asked_before_jump + 1).await;
+        serving.stays_asked(asked_before_jump + 1).await;
+        let status = serving.send_status("m1").await;
+        assert_eq!(status["state"], "pending", "{label}: {status}");
+        assert_eq!(
+            status["send_awaits"]["reason"],
+            "credential_vault_unavailable"
+        );
+        assert_eq!(status["send_awaits"]["since_ms"], first_reload, "{label}");
+        assert_eq!(status["send_awaits"]["deadline_ms"], end, "{label}");
+
         fixture.time(end);
-        serving.until_asked(asked + 1).await;
+        broca_test_support::wait_until("the send ends at the vault's deadline", || async {
+            let view = Session::view(
+                fixture.backend,
+                SessionAddr(ADDR.into()),
+                &triple(),
+                &deployment(),
+            )
+            .await
+            .unwrap();
+            let records = view.open_log_records().await.unwrap();
+            let ended = records.iter().find_map(|(_, record)| match record {
+                Record::Retraction(retraction) => retraction.ended.as_ref(),
+                _ => None,
+            });
+            match ended {
+                Some(ended) if ended.at_ms == end => Ok(()),
+                other => Err(format!("{other:?}")),
+            }
+        })
+        .await;
+        let asked_after_end = serving.asked().len();
         fixture.time(end + 60 * MINUTE);
-        serving.stays_asked(asked + 1).await;
+        serving.stays_asked(asked_after_end).await;
         let (started, ended) = started_and_ended(&serving.close().await).await;
         assert_eq!(started, [] as [&str; 0], "{label}");
         assert_eq!(ended.len(), 1, "{label}");
         assert!(ended[0].failure.is_some(), "{label}");
+        let undelivered = ended[0].ended.as_ref().expect("an undelivered end");
+        assert_eq!(
+            undelivered.reason,
+            json!({"kind": "credential_vault_unavailable"}),
+            "{label}"
+        );
+        assert_eq!(undelivered.at_ms, end, "{label}");
     }
 }
 

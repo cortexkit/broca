@@ -223,7 +223,7 @@ impl Projector {
                     self.queued.insert(send.submission_id.clone(), sent);
                 }
             }
-            Record::SendWaiting(wait) if broca_protocol::vault_wait::vault_wait_said() => {
+            Record::SendWaiting(wait) => {
                 if let Some(sent) = self.queued.get(&wait.submission_id).cloned() {
                     self.notice(&sent, seq, "pending");
                 }
@@ -539,8 +539,7 @@ mod tests {
     }
 
     /// A send that begins or stops waiting for the credential vault answers a status read
-    /// differently, so its sender hears of it, once senders are told of the wait at all.
-    #[cfg(feature = "test-clock")]
+    /// differently, so its sender hears of it.
     #[test]
     fn a_send_that_waits_for_the_vault_has_a_notice_at_each_change() {
         use broca_session_store::record::{SendWaitReason, SendWaiting};
@@ -553,22 +552,22 @@ mod tests {
                 at_ms: 1,
             })
         };
-        for told in [true, false] {
-            let _switches = broca_protocol::vault_wait::record_vault_wait_for_test(told);
-            let notices = project(vec![
-                queued("sub-1", Some("a"), module("aft")),
-                waits("sub-1", true),
-                waits("sub-9", true),
-                waits("sub-1", false),
-                run_start("run-1", Some("sub-1"), None),
-            ]);
-            let mut expected = vec![row("aft", "a", 1, "pending"), row("aft", "a", 5, "active")];
-            if told {
-                expected.insert(1, row("aft", "a", 2, "pending"));
-                expected.insert(2, row("aft", "a", 4, "pending"));
-            }
-            assert_eq!(notices, expected, "{told}");
-        }
+        let notices = project(vec![
+            queued("sub-1", Some("a"), module("aft")),
+            waits("sub-1", true),
+            waits("sub-9", true),
+            waits("sub-1", false),
+            run_start("run-1", Some("sub-1"), None),
+        ]);
+        assert_eq!(
+            notices,
+            [
+                row("aft", "a", 1, "pending"),
+                row("aft", "a", 2, "pending"),
+                row("aft", "a", 4, "pending"),
+                row("aft", "a", 5, "active"),
+            ]
+        );
     }
 
     /// Only a send that a module made and that carries the caller's `send_id` has notices: an
