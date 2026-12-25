@@ -45,7 +45,9 @@ commit. So that nothing is tested twice, each of them first runs the job
    before any draft is made.
 
 2. Set `release-manifest.json`'s `requires_core` to the first compatible public
-   core version (`X.Y.Z`, no `v`). The checked-in placeholder is not a version and
+   core version (`X.Y.Z`, no `v`), and `SUBC_REV` in `scripts/ci-fixture-revisions.conf`
+   to that version's commit, so that CI tests against the oldest core a release allows.
+   The checked-in placeholder is not a version and
    both the script and the workflow refuse it. Land the notes and manifest **before**
    the chosen version is tagged by the internal lane; never retag a prior deploy.
    Keep `docs/module/broca.md` current at that commit too: the release attaches it as
