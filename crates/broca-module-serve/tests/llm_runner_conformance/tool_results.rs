@@ -1,10 +1,10 @@
 //! The kit's cases about hooks on tool results and about saved outputs, against the real program
-//! behind the real daemon. The whole suite takes long, and this takes a minute.
+//! behind the real daemon. The whole suite takes long, and this takes a few minutes.
 
 use super::*;
 
 /// What the cases need. The suite skips every other case that needs more.
-pub(super) const CAPABILITIES: &[Capability] = &[
+const CAPABILITIES: &[Capability] = &[
     Capability::ToolResultHooksFirst,
     Capability::SavedOutput,
     Capability::ToolResultCut,
@@ -19,18 +19,15 @@ pub(super) const CAPABILITIES: &[Capability] = &[
 /// A case that the kit can't pass with a runner like this one. It takes the plan before it installs
 /// the hook, so no hook is asked. It also expects the data that a tool sends beside its text to be
 /// stored, and Model Runner keeps none of it.
-#[cfg(feature = "test-clock")]
 const WAITS_FOR_THE_KIT: &str = "tool_result_hooks_first_program_data";
 
 /// These need a tool provider that keeps its replies, or loses them, over a restart. The scripted one
 /// can't be told to.
-#[cfg(feature = "test-clock")]
 const NEED_ANOTHER_PROVIDER: [&str; 2] = [
     "tool_result_hooks_first_restart_kept_reply",
     "tool_result_hooks_first_restart_lost_reply",
 ];
 
-#[cfg(feature = "test-clock")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_kits_tool_result_cases_pass() {
     for (name, env_key) in [

@@ -403,6 +403,7 @@ mod stopped_reply;
 mod tool_outcomes;
 #[path = "llm_runner_conformance/tool_result_cut.rs"]
 mod tool_result_cut;
+#[cfg(feature = "test-clock")]
 #[path = "llm_runner_conformance/tool_results.rs"]
 mod tool_results;
 #[path = "llm_runner_conformance/turn_end_word.rs"]
