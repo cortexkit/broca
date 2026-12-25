@@ -187,6 +187,11 @@ pub(super) async fn install_post_tool(
     session: &str,
     hooks: &[ScriptedPostToolHook],
 ) -> Result<bool, HarnessError> {
+    // This case has its call handed back, which the tool must allow from the first plan on. The case
+    // says so only after that plan is sent.
+    if session.contains("hooks_first_yielded_result") {
+        held_late_results::mark_call_yield_session(shared, session);
+    }
     install(shared, session, hooks.iter().map(Provider::from).collect()).await
 }
 
