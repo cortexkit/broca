@@ -56,7 +56,6 @@ pub struct PlannedSession {
     /// a held local copy without a verified incoming cut, but cannot report that
     /// the local bytes are a verified prefix of the incoming cut (at_cut).
     pub sealed_digest: Option<String>,
-    pub format: String,
     pub lineage_id: String,
     /// Verified archive-member bytes, never an archive container.
     pub local_archive: Option<Vec<u8>>,
@@ -137,7 +136,7 @@ pub struct MoveObservation {
 }
 
 /// The service bridge resolves requested session references across live and
-/// archived sessions. Import plans derive format and identities from authenticated
+/// archived sessions. Import plans derive identities from authenticated
 /// log bytes and require the door's sealed digest before publishing staging.
 /// Divergence plans omit absent local sessions; the adapter marks them at_cut
 /// because they have no local bytes that the incoming cut could overwrite.

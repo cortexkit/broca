@@ -81,13 +81,23 @@ pub fn describe_reply() -> describe::DescribeReply {
     .expect("the contract's own feature name is valid")
 }
 
-/// The format strings `describe` declares, named after the session store's record-fields floor
-/// names (`broca_records::floor`). Each of `written` is written in the newest floor this build
-/// writes, and every record-fields floor this build knows is listed as readable. A floor name's
-/// `/` becomes `-`, so `record-fields/v2` is declared as `broca/record-fields-v2`.
+/// What this build writes data as, of every kind: the newest record-fields floor it writes.
+/// `describe` declares it, and `prepare` names it for each item. A mover compares the two as text
+/// before it archives anything, so both take it from here.
+pub fn written_format() -> String {
+    floor_format(broca_records::floor::newest_record_fields_feature())
+}
+
+/// The format string of a record-fields floor (`broca_records::floor`). The name's `/` becomes `-`,
+/// so `record-fields/v2` is declared as `broca/record-fields-v2`.
+fn floor_format(floor: &str) -> String {
+    format!("broca/{}", floor.replace('/', "-"))
+}
+
+/// The formats `describe` declares: each kind of `written` in the one this build writes, and every
+/// record-fields floor this build knows as readable.
 fn formats(written: &[&str]) -> describe::Formats {
-    let format = |floor: &str| format!("broca/{}", floor.replace('/', "-"));
-    let writes = format(broca_records::floor::newest_record_fields_feature());
+    let writes = written_format();
     describe::Formats::new(
         written
             .iter()
@@ -95,7 +105,7 @@ fn formats(written: &[&str]) -> describe::Formats {
             .collect(),
         broca_records::floor::record_fields_features()
             .into_iter()
-            .map(format)
+            .map(floor_format)
             .collect(),
     )
 }

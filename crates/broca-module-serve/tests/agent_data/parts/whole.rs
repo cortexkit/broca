@@ -31,7 +31,8 @@ pub(super) async fn carry(
     assert_eq!(busy, idle);
     let mut prepare = params.clone();
     prepare["others"] = others;
-    source.call("prepare", prepare).await.unwrap();
+    let prepared = source.call("prepare", prepare).await.unwrap();
+    assert_format_as_described(&mut source, &prepared).await;
     source.call("export", params.clone()).await.unwrap();
     from.door.seal(cut);
     let diverged = receiver.call("diverged", params.clone()).await.unwrap();
@@ -151,7 +152,8 @@ async fn an_archive_holds_a_chats_parts() {
     );
     let mut prepare = params.clone();
     prepare["others"] = json!([]);
-    source.call("prepare", prepare).await.unwrap();
+    let prepared = source.call("prepare", prepare).await.unwrap();
+    assert_format_as_described(&mut source, &prepared).await;
     source.call("export", params.clone()).await.unwrap();
     chat.door.seal(NEXT);
     let mut done = params.clone();
@@ -295,14 +297,15 @@ fn steady(body: &[u8]) -> Value {
     body
 }
 
-/// A whole move of a chat with parts, as this module is asked and as it answers: the bodies that
-/// the mover's author reads. `BROCA_RECORD_MOVE_WITH_PARTS` writes them again.
+/// A whole move of a chat with parts, and then its archive, as this module is asked and as it
+/// answers: the bodies that the mover's author reads. `BROCA_RECORD_MOVE_WITH_PARTS` writes them
+/// again.
 #[tokio::test]
 async fn a_move_with_parts_is_recorded_for_the_movers_author() {
     let chat = switched("whole-samples").await;
     let (session, parts) = mixed(&chat).await;
-    let mut source = Wire::new(&chat.away, entorhinal(), true).await;
-    let mut receiver = Wire::new(&chat.home, entorhinal(), true).await;
+    let mut away = Wire::new(&chat.away, entorhinal(), true).await;
+    let mut home = Wire::new(&chat.home, entorhinal(), true).await;
     let mut samples = Samples::new();
     let mut keep = |name: &str, request: Value, (ty, reply): (FrameType, Vec<u8>)| {
         let refused = name.contains("refused");
@@ -312,46 +315,49 @@ async fn a_move_with_parts_is_recorded_for_the_movers_author() {
         samples.insert(format!("{name}.request.json"), request);
         samples.insert(format!("{name}.reply.json"), reply);
     };
-    let refs = json!([session_ref(&session), parts[0], parts[1]]);
+    // In the order in which the mover sends them.
+    let mut refs = vec![session_ref(&session), parts[0].clone(), parts[1].clone()];
+    refs.sort_by_key(|named| (named.ref_kind.clone(), named.r#ref.clone()));
     let params = json!({"cutId": BACK, "refs": refs});
-    let with = |others: Value| {
+    let archive = json!({"cutId": NEXT, "refs": refs});
+    let with = |params: &Value, name: &str, value: Value| {
         let mut request = params.clone();
-        request["others"] = others;
+        request[name] = value;
         request
     };
     let method =
         |op: &str, params: &Value| json!({"method": format!("agent_data.{op}"), "params": params});
-    let mut released = params.clone();
-    released["holder"] = json!("the other computer");
-    for (name, op, request) in [
-        ("01-describe", "describe", json!({})),
-        (
-            "02-prepare-refused-without-others",
-            "prepare",
-            params.clone(),
-        ),
-        (
-            "03-prepare-refused-a-part-missing",
-            "prepare",
-            with(json!([])),
-        ),
-        ("04-prepare", "prepare", with(json!([parts[2]]))),
-        ("05-export", "export", params.clone()),
-        ("06-import", "import", params.clone()),
-        ("07-activate", "activate", params.clone()),
-        ("08-release", "release", released),
+    let released = with(&params, "holder", json!("the other computer"));
+    let released = with(&released, "holderBox", json!("1".repeat(32)));
+    let archived = with(&archive, "archive", json!("2".repeat(32)));
+    let elsewhere = json!([parts[2]]);
+    let whole = with(&params, "others", elsewhere.clone());
+    let lacking = with(&params, "others", json!([]));
+    let to_archive = with(&archive, "others", elsewhere);
+    // The chat is archived where the move brought it.
+    for (at_home, name, request) in [
+        (false, "01-describe", &json!({})),
+        (false, "02-prepare-refused-without-others", &params),
+        (false, "03-prepare-refused-a-part-missing", &lacking),
+        (false, "04-prepare", &whole),
+        (false, "05-export", &params),
+        (true, "06-import", &params),
+        (true, "07-activate", &params),
+        (false, "08-release", &released),
+        (true, "09-archive-prepare", &to_archive),
+        (true, "10-archive-export", &archive),
+        (true, "11-archive-release", &archived),
     ] {
-        let wire = match op {
-            "import" | "activate" => &mut receiver,
-            _ => &mut source,
-        };
-        keep(
-            name,
-            method(op, &request),
-            wire.call_bytes(op, request).await,
-        );
+        let mut words = name
+            .split('-')
+            .skip(1)
+            .skip_while(|word| *word == "archive");
+        let op = words.next().unwrap();
+        let wire = if at_home { &mut home } else { &mut away };
+        let answered = wire.call_bytes(op, request.clone()).await;
+        keep(name, method(op, request), answered);
         if op == "export" {
-            chat.door.seal(BACK);
+            chat.door.seal(request["cutId"].as_str().unwrap());
         }
     }
 

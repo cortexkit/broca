@@ -871,7 +871,7 @@ impl MoveDriver for Driver {
                             "reserved:broca",
                             p.end_offset,
                             &p.digest,
-                            &p.format,
+                            contract::written_format(),
                             true,
                         )
                     })

@@ -63,7 +63,9 @@ compared with, so adding or dropping it on a repeat is refused `id_reused`.
 `describe` also declares `formats`: for each ref kind it holds, `writes` names the newest
 record-fields floor this build writes (`broca/record-fields-v2`), and `reads` lists every
 record-fields floor it knows (`broca/record-fields-v1`, `broca/record-fields-v2`). The strings
-are the floor names of `broca_records::floor::KNOWN_FEATURES` with `/` replaced by `-`.
+are the floor names of `broca_records::floor::KNOWN_FEATURES` with `/` replaced by `-`. `prepare`
+gives each item the `format` that `writes` names for its kind, as the same text: the mover refuses to
+archive anything else. `import` doesn't go by it, but by the header of the stream.
 
 ## Parts of a chat
 

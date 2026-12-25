@@ -139,12 +139,7 @@ async fn busy_and_prepare_answer_for_a_session_on_the_compaction_contract() {
         .unwrap();
     assert_eq!(busy["refs"][0]["state"], "idle", "{busy}");
     let prepared = from.call("prepare", params).await.unwrap();
-    assert!(
-        prepared["items"][0]["format"]
-            .as_str()
-            .is_some_and(|format| format.starts_with("broca-store-export/1")),
-        "{prepared}"
-    );
+    assert_format_as_described(&mut from, &prepared).await;
 }
 
 /// A digest miss builds the lookup index even for a session with no attachments to move.
@@ -194,10 +189,7 @@ async fn store_move_plain_and_encrypted_roundtrip_release_and_move_back() {
         let mut to = Wire::new(&receiver, entorhinal(), true).await;
         let prepared = from.call("prepare", params.clone()).await.unwrap();
         assert_eq!(source.registry.slot_state(&session), None);
-        assert!(prepared["items"][0]["format"]
-            .as_str()
-            .unwrap()
-            .starts_with("broca-store-export/1"));
+        assert_format_as_described(&mut from, &prepared).await;
         assert!(matches!(
             source.registry.check_move(&session, true),
             Err(OpenError::SessionMoving { .. })
