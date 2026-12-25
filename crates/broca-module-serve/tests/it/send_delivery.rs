@@ -769,10 +769,11 @@ async fn an_interrupt_during_a_model_stream_cancels_then_starts_the_message() {
     rig.finish().await;
 }
 
-/// An interrupt during a tool call waits for the call (it is never killed or re-sent), then the
-/// run ends `Cancelled` and the message starts as the next turn.
+/// An interrupt during a tool call ends the run as `Cancelled`, and the message starts as the next
+/// turn. The call is sent once. This rig's tool pays no attention to the cancellation, so the run
+/// ends only when it answers; a real tool call is given up at once.
 #[tokio::test]
-async fn an_interrupt_during_a_tool_call_waits_for_the_call_then_cancels() {
+async fn an_interrupt_during_a_tool_call_ends_the_run_and_sends_the_call_once() {
     let mut rig = Rig::start("interrupt-tool").await;
     rig.script.push(&[Step::Call("call-1")]);
     rig.script.hold_tool(true);

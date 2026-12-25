@@ -1470,11 +1470,23 @@ identity: the same `send_id` with another mode is refused `send_id_reuse` naming
   reason}`), nothing written.
 - `interrupt`: the message is durably queued FIRST (a `queued` record with `delivery:
   "interrupt"`), then the running run is cancelled through the `run.cancel` path (it ends
-  `cancelled`; a running tool call is waited on up to its deadline, never killed), then the
-  message starts as the next turn, ahead of any plain queued sends. The reply is `pending`. A
-  paused run is ended the same way. With no run active it is a plain send. A crash at any
-  point neither loses the message nor runs it twice; an unfinished interrupted run is sealed
-  `interrupted` on restart.
+  `cancelled`), then the message starts as the next turn, ahead of any plain queued sends. The
+  reply is `pending`. A paused run is ended the same way. With no run active it is a plain send. A
+  crash at any point neither loses the message nor runs it twice; an unfinished interrupted run is
+  sealed `interrupted` on restart.
+
+What happens to a tool call that is running when the message arrives:
+
+- `queue` doesn't touch it.
+- `steer` never ends it. The message waits for the call's result. It doesn't have to wait when it
+  comes from the person or is sent with `yield: true`, and the tool can hand a running call back:
+  broca then asks the tool with `tool.yield`, the work goes on in the background, and the message
+  reaches the model right away.
+- `interrupt` ends the call as `run.cancel` does. Broca sends the tool a CANCEL and doesn't wait for
+  its answer. The tool decides what that means: AFT's `bash` kills a command in the foreground and
+  leaves one that already runs in the background alone. The model reads that the call was sent and
+  may have run (`outcome_unknown`), and broca never sends it again. An app that offers an interrupt
+  should tell the person so.
 
 A session whose last run is PAUSED (awaiting re-authentication) takes no new message: any
 `session.send` that is not the paused run's own retry is refused `run_paused` (`detail: {kind:
