@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Starts both programs of the finished macOS packages on this Mac.
+# Usage: start-macos-package.sh <folder with the ZIPs> <version>
+set -euo pipefail
+packages=$1 version=$2
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+sw_vers
+for program in ck-broca broca-session; do
+  ditto -x -k "$packages/$program-darwin-arm64.zip" "$scratch"
+done
+app="$scratch/Model Runner.app"
+codesign --verify --strict --deep "$app"
+for program in "$app/Contents/MacOS/ck-broca" "$scratch/broca-session"; do
+  said=$("$program" --version)
+  if [ "$said" != "$(basename "$program") $version" ]; then
+    echo "::error::$(basename "$program") answered: $said"
+    exit 1
+  fi
+  echo "$said starts"
+done
+"$app/Contents/MacOS/ck-broca" --manifest | python3 -c 'import json, sys; json.load(sys.stdin)'
+echo "ck-broca describes itself"

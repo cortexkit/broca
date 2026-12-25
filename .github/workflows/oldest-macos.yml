@@ -1,0 +1,109 @@
+name: Oldest macOS
+
+# macOS 15 is the oldest version that Model Runner promises to work on. It refuses some things that
+# newer versions allow, such as renaming a write-protected folder, and the release builds and the
+# Mac release suites run on newer ones.
+on:
+  push:
+    branches: [master, 'train/**']
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oldest-macos-${{ github.ref }}${{ !startsWith(github.ref, 'refs/heads/train/') && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/train/') }}
+
+env:
+  # Named, because a new Rust brings new lints: with "stable" an unchanged commit can fail.
+  RUST_VERSION: '1.100.1'
+  CARGO_INCREMENTAL: '0'
+  # The machine has 7 GB of memory and little disk.
+  CARGO_BUILD_JOBS: '2'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  tests:
+    name: macOS 15 (${{ matrix.part }})
+    runs-on: macos-15
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [libraries, real service]
+    defaults:
+      run:
+        working-directory: broca
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          path: broca
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, given the version
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: taiki-e/install-action@2eb6de229bc778f7df20e106e4b34e9a364c73e6 # nextest
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: broca -> target
+          shared-key: oldest-macos-${{ matrix.part == 'libraries' && 'libraries' || 'service' }}
+          cache-on-failure: 'true'
+      # The provider tests start this stand-in for a model provider.
+      - name: Install aimock (npm ci)
+        run: npm ci
+      - name: Load the pinned revisions of the service and the vault
+        if: matrix.part == 'real service'
+        run: grep -E '^(SUBC_REV|CLAUSTRUM_REV)=' scripts/ci-fixture-revisions.conf >> "$GITHUB_ENV"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: matrix.part == 'real service'
+        with:
+          persist-credentials: false
+          repository: cortexkit/subconscious
+          ref: ${{ env.SUBC_REV }}
+          path: subconscious
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: matrix.part == 'real service'
+        with:
+          persist-credentials: false
+          repository: cortexkit/claustrum
+          ref: ${{ env.CLAUSTRUM_REV }}
+          path: claustrum
+      - name: Build the service, the vault and the stand-in tools
+        if: matrix.part == 'real service'
+        working-directory: .
+        run: |
+          mkdir -p bin
+          cargo build --locked --manifest-path subconscious/Cargo.toml -p subc-core --bins
+          cp subconscious/target/debug/{ck-subc,fake-aft-stub,ck} bin/
+          cargo build --locked --manifest-path claustrum/Cargo.toml -p credentials-module --bins
+          cp claustrum/target/debug/{ck-claustrum,ck-auth} bin/
+          cargo build --locked --manifest-path broca/crates/broca-module-serve/tests/support/fake-surface/Cargo.toml --target-dir fake-surface-target
+          cp fake-surface-target/debug/fake-surface bin/
+          rm -rf subconscious/target claustrum/target/debug/{deps,build} fake-surface-target
+      - name: Library and program tests
+        if: matrix.part == 'libraries'
+        env:
+          BROCA_REQUIRE_AIMOCK: '1'
+        run: |
+          source scripts/rust-test-gate.sh
+          run_phase 'lib/bin tests' cargo nextest run --locked --workspace --lib --bins --no-fail-fast "${cargo_feature_args[@]}"
+          BROCA_EXIT_GUARD_FINISHED=1
+      - name: Integration tests against the real service
+        if: matrix.part == 'real service'
+        env:
+          BROCA_REQUIRE_SUBC: '1'
+          BROCA_REQUIRE_AIMOCK: '1'
+          BROCA_REQUIRE_VAULT: '1'
+          SUBC_CORE_BIN: ${{ github.workspace }}/bin/ck-subc
+          FAKE_AFT_STUB_BIN: ${{ github.workspace }}/bin/fake-aft-stub
+          FAKE_SURFACE_BIN: ${{ github.workspace }}/bin/fake-surface
+          CK_CLAUSTRUM_BIN: ${{ github.workspace }}/bin/ck-claustrum
+          CK_AUTH_BIN: ${{ github.workspace }}/bin/ck-auth
+          CK_CLAUSTRUM_CHECKOUT: ${{ github.workspace }}/claustrum
+          NEXTEST_PROFILE: ci
+        run: |
+          source scripts/rust-test-gate.sh
+          run_phase 'integration tests' cargo nextest run --locked --workspace --tests --no-fail-fast "${cargo_feature_args[@]}" -P ci -E "$nextest_filter"
+          BROCA_EXIT_GUARD_FINISHED=1
