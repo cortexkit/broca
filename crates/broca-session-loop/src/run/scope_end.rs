@@ -10,7 +10,7 @@ fn error() -> ProviderError {
     serde_json::from_value(serde_json::json!({
         "class": "permanent",
         "provider_code": SCOPE_ENDED,
-        "message": "The service that manages this chat has closed it, so the run could use no more tools and stopped.",
+        "message": "The service that manages this chat has closed it, so this turn could use no more tools and stopped.",
     }))
     .expect("the error of an ended scope decodes")
 }
