@@ -339,8 +339,8 @@ impl ProviderHttpClient {
     /// other settings.
     fn http1_escape(&self) -> Self {
         let own = Arc::clone(&self.journaled);
-        let mut escaped = Self::build(move || (own.builder)().http1_only(), self.request_gzip)
-            .knowing_what(self);
+        let mut escaped =
+            Self::build(move || (own.builder)().http1_only(), self.request_gzip).knowing_what(self);
         escaped.send_check = self.send_check.clone();
         escaped.with_test_hooks_from(self)
     }
