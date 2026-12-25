@@ -434,7 +434,7 @@ async fn a_send_that_waits_for_its_list_hears_at_once_that_the_program_stops() {
 
         let (stopped, answer) = broca_test_support::wait_for(
             "the program to stop and answer the waiting send",
-            tokio::join!(broca.registry.stop_and_seal(), send),
+            async { tokio::join!(broca.registry.stop_and_seal(), send) },
             String::new,
         )
         .await;
