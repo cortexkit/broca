@@ -30,7 +30,8 @@
     }
   },
   "ref_kinds": [
-    "broca-session"
+    "broca-session",
+    "broca-sealed-part"
   ],
   "stores": [
     {

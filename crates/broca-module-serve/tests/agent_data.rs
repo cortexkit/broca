@@ -55,6 +55,10 @@ impl FakeDoor {
                 .insert((cut.into(), reference.clone()), bytes.clone());
         }
     }
+    /// The stream that a cut serves for `reference`.
+    fn sealed_at(&self, cut: &str, reference: &str) -> Vec<u8> {
+        self.sealed.lock().unwrap()[&(cut.to_owned(), reference.to_owned())].clone()
+    }
     fn plant(&self, cut: &str, reference: &str, bytes: Vec<u8>) {
         self.sealed
             .lock()
@@ -403,6 +407,11 @@ fn seed_history(terminal: bool) -> Seed {
     } else {
         include_str!("agent_data/fixtures/running.json")
     };
+    recorded(text)
+}
+
+/// The history that the fixture `text` holds.
+fn recorded(text: &str) -> Seed {
     let fixture: Value = serde_json::from_str(text).unwrap();
     let bytes = |value: &Value| -> Vec<u8> {
         let text = value.as_str().unwrap();
@@ -1301,6 +1310,8 @@ mod archive;
 mod door_prefix;
 #[path = "agent_data/late_notice.rs"]
 mod late_notice;
+#[path = "agent_data/parts.rs"]
+mod parts;
 #[path = "agent_data/store_moves.rs"]
 mod store_moves;
 

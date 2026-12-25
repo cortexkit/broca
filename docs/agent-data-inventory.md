@@ -65,6 +65,29 @@ record-fields floor this build writes (`broca/record-fields-v2`), and `reads` li
 record-fields floor it knows (`broca/record-fields-v1`, `broca/record-fields-v2`). The strings
 are the floor names of `broca_records::floor::KNOWN_FEATURES` with `/` replaced by `-`.
 
+## Parts of a chat
+
+A chat that has changed its harness has its older messages in sessions that it left. Such a session
+travels as a part, under a ref of its own: the kind is `broca-sealed-part`, and the ref is the
+part's locator. broca takes parts in and gives none away yet. So `describe` lists the kind among
+its `ref_kinds`, and `formats.writes` has no entry for it. `prepare` refuses it `unknown_ref`.
+
+- **The stream** is an export as for a session, and its header has one more member, `left`: what
+  the mark says that the session was left. A build that doesn't know the member refuses the stream.
+  It travels in a session-door stream of its own, `session_ref {runner: "broca", harness:
+  "sealed-part", session: <locator>}`, which is what `sessionRef` in the reply of `import` names.
+- **`busy`** answers `idle`, or `busy` while an activation of the part is pending. Nothing changes a
+  part.
+- **`diverged` and `import`** compare the part with the session at its address here, which may be
+  the one the chat ran in before it moved away. Every record held here has to be in the part,
+  unchanged, except messages that a later undo took back. Otherwise `diverged` answers `advanced`
+  with the reason `sealed_part_differs`, and `import` refuses `participant_failed` with the same
+  reason. Nothing is staged then.
+- **`activate`** first writes the mark of every part in the cut, then the names that say which
+  session needs which part, then the files, the parts' before the chats' and each head last. While
+  it is pending, the part's locator is fenced like a session's ref: the session can't be opened to
+  write, and `sealed_history.release_part` answers `transient`.
+
 Before a session's first record is written, its writer records the session's row. If the
 index can't take it, the writer creates and syncs the owner-only, content-free
 `session-ref-projection.incomplete` marker in the state root, then appends normally; only a

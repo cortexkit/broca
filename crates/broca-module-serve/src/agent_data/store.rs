@@ -25,9 +25,9 @@ pub(super) fn stream_lost(error: impl std::fmt::Debug) -> ErrorBody {
     )
 }
 
-/// What a cut's completed `import` recorded for each session it staged: the end and digest of the
-/// sealed stream it checked, read back from the import reply the cut state keeps. Activation
-/// installs a session only when the door still serves exactly that stream.
+/// What a cut's completed `import` recorded for each session or part it staged, by the stream that
+/// brought it: the end and digest of the sealed stream it checked, read back from the import reply
+/// the cut state keeps. Activation installs it only when the door still serves exactly that stream.
 pub(super) struct ImportReceipt {
     items: BTreeMap<String, (u64, String)>,
     /// An activation of the cut was already under way, so some of its files may be live.
@@ -57,8 +57,11 @@ impl ImportReceipt {
             }
         }
         let bound = state.refs.as_ref().unwrap_or(refs);
-        let wanted: BTreeSet<&str> = bound.iter().map(|r| r.r#ref.as_str()).collect();
-        if wanted.len() != bound.iter().count() || !items.keys().map(String::as_str).eq(wanted) {
+        let wanted: BTreeSet<String> = bound
+            .iter()
+            .map(|r| contract::stream_ref(&r.ref_kind, &r.r#ref))
+            .collect();
+        if wanted.len() != bound.iter().count() || !items.keys().eq(&wanted) {
             return Err(import_receipt_invalid());
         }
         Ok(Self {
@@ -167,6 +170,7 @@ impl Driver {
     }
     pub(super) async fn incoming_store_plan(
         &self,
+        kind: RefKind,
         reference: &str,
         incoming: Incoming,
     ) -> Result<PlannedSession, ErrorBody> {
@@ -188,15 +192,31 @@ impl Driver {
             harness: header.triple.harness.clone(),
             session: header.triple.session.clone(),
         };
-        if !contract::matches_session_ref(
-            reference,
-            &session.harness,
-            &session.project_root.to_string_lossy(),
-            &session.session,
-        ) {
+        let matches = match kind {
+            RefKind::Session => contract::matches_session_ref(
+                reference,
+                &session.harness,
+                &session.project_root.to_string_lossy(),
+                &session.session,
+            ),
+            RefKind::SealedPart => {
+                reference == broca_module::move_files::parts::locator_of(&session)
+            }
+        };
+        if !matches {
             return Err(refusal(
                 "invalid_request",
                 "store triple does not match ref",
+                Value::Null,
+            ));
+        }
+        // A session that was left never arrives as one that goes on, nor one that goes on as a
+        // part, which nothing here would let run again.
+        let left = header.left.as_ref();
+        if left.map(|left| left.own_part) != (kind == RefKind::SealedPart).then_some(true) {
+            return Err(refusal(
+                "invalid_request",
+                "store export and ref disagree on whether the session was left",
                 Value::Null,
             ));
         }
@@ -247,6 +267,7 @@ impl Driver {
             divergence: None,
             divergence_reason: None,
             busy_run_id: None,
+            kind,
         })
     }
 
@@ -256,11 +277,13 @@ impl Driver {
     /// it, so if this broca can't read it, this broca is the older reader.
     pub(super) async fn activation_plan(
         &self,
+        kind: RefKind,
         reference: &str,
         cut: &str,
         receipt: &ImportReceipt,
     ) -> Result<PlannedSession, ErrorBody> {
-        let Some((end, digest)) = receipt.items.get(reference) else {
+        let stream = contract::stream_ref(kind.name(), reference);
+        let Some((end, digest)) = receipt.items.get(&stream) else {
             return Err(import_receipt_invalid());
         };
         let refused = |error: ErrorBody| match error.code {
@@ -270,7 +293,7 @@ impl Driver {
         };
         let page = self
             .door
-            .read(reference, 0, cut)
+            .read(&stream, 0, cut)
             .await
             .map_err(|error| refused(door_failure(Op::Activate, error).refusal))?;
         if page.stream_end != *end || page.digest != *digest {
@@ -280,10 +303,10 @@ impl Driver {
             return Err(reader_too_old());
         }
         let incoming = self
-            .incoming_store(reference, cut, page, Op::Activate)
+            .incoming_store(&stream, cut, page, Op::Activate)
             .await
             .map_err(|error| refused(error.refusal))?;
-        self.incoming_store_plan(reference, incoming)
+        self.incoming_store_plan(kind, reference, incoming)
             .await
             .map_err(refused)
     }
@@ -315,21 +338,7 @@ impl Driver {
                     .join(&addr)
                     .exists())
         {
-            return Ok(Some(PlannedSession {
-                store_prefix: None,
-                reference: reference.into(),
-                session: session.clone(),
-                end_offset: 0,
-                digest: String::new(),
-                sealed_digest: None,
-                bytes: vec![],
-                format: moves::FORMAT.into(),
-                lineage_id: String::new(),
-                local_archive: None,
-                divergence: None,
-                divergence_reason: None,
-                busy_run_id: None,
-            }));
+            return Ok(Some(named_only(RefKind::Session, reference, session)));
         }
         let Some(class) = held else {
             return Ok(None);
@@ -337,7 +346,7 @@ impl Driver {
         if matches!(op, Op::Import | Op::Activate) {
             if let (Op::Activate, Some(receipt)) = (op, receipt) {
                 return self
-                    .activation_plan(reference, cut, receipt)
+                    .activation_plan(RefKind::Session, reference, cut, receipt)
                     .await
                     .map(Some);
             }
@@ -345,7 +354,10 @@ impl Driver {
                 .incoming(reference, cut, op)
                 .await
                 .map_err(|error| error.refusal)?;
-            return self.incoming_store_plan(reference, bytes).await.map(Some);
+            return self
+                .incoming_store_plan(RefKind::Session, reference, bytes)
+                .await
+                .map(Some);
         }
         let backend = LocalBackend::for_state_root(class.store_root(&self.root), &self.root);
         let addr = SessionAddr(addr);
@@ -470,6 +482,7 @@ impl Driver {
         if let (Op::Prepare, Some(reason)) = (op, busy) {
             return Err(broca_module::move_files::busy(
                 vec![broca_module::move_files::busy_ref(
+                    RefKind::Session,
                     reference,
                     reason,
                     "source has pending work",
@@ -572,6 +585,7 @@ impl Driver {
             None
         };
         Ok(Some(PlannedSession {
+            kind: RefKind::Session,
             store_prefix,
             reference: reference.into(),
             session: session.clone(),
@@ -648,6 +662,7 @@ impl Driver {
             .map_err(|e| unavailable(format!("{e:?}")))?;
         let busy = self.busy_reason(session, &view).await?;
         Ok(PlannedSession {
+            kind: RefKind::Session,
             store_prefix: None,
             reference: reference.into(),
             session: session.clone(),
@@ -665,11 +680,11 @@ impl Driver {
     }
 }
 
-/// The sequence number the next record of the session at `addr` would take, as the last export
-/// in the move stream `stream` holds it.
-/// The plan `diverged` answers for a held session it can't read: its divergence unknown.
-pub(super) fn unreadable_divergence(reference: &str, session: &BindIdentity) -> PlannedSession {
+/// A plan that says only what `reference` names here, with nothing of what a cut holds: enough to
+/// undo a cut, or to say that nothing is going on.
+pub(super) fn named_only(kind: RefKind, reference: &str, session: &BindIdentity) -> PlannedSession {
     PlannedSession {
+        kind,
         store_prefix: None,
         reference: reference.into(),
         session: session.clone(),
@@ -680,9 +695,21 @@ pub(super) fn unreadable_divergence(reference: &str, session: &BindIdentity) -> 
         format: moves::FORMAT.into(),
         lineage_id: String::new(),
         local_archive: None,
-        divergence: Some(LocalDivergence::Unknown),
+        divergence: None,
         divergence_reason: None,
         busy_run_id: None,
+    }
+}
+
+/// The plan `diverged` answers for something held here that can't be read: its divergence unknown.
+pub(super) fn unreadable_divergence(
+    kind: RefKind,
+    reference: &str,
+    session: &BindIdentity,
+) -> PlannedSession {
+    PlannedSession {
+        divergence: Some(LocalDivergence::Unknown),
+        ..named_only(kind, reference, session)
     }
 }
 
@@ -706,6 +733,8 @@ async fn same_files(
         .map_err(|error| format!("{error:?}"))
 }
 
+/// The sequence number the next record of the session at `addr` would take, as the last export
+/// in the move stream `stream` holds it.
 async fn exported_next_seq(
     stream: &[u8],
     addr: &SessionAddr,
