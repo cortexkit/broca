@@ -1,6 +1,7 @@
 use super::*;
 use broca_protocol::RunFinishReason;
 use broca_session_store::record::Record;
+use std::time::Duration;
 
 fn sender_plan(interrupt: bool) -> Value {
     let mut plan = plan(&["work"], "system");
@@ -19,7 +20,10 @@ async fn bind_phone(rig: &mut Rig) {
 }
 
 async fn ready_sender(tag: &str, interrupt: bool) -> Rig {
-    let mut rig = Rig::start(tag).await;
+    ready_with(Rig::start(tag).await, sender_plan(interrupt)).await
+}
+
+async fn ready_with(mut rig: Rig, plan: Value) -> Rig {
     rig.bind_as(
         7,
         Some(Principal::Reserved {
@@ -31,7 +35,7 @@ async fn ready_sender(tag: &str, interrupt: bool) -> Rig {
         .set_plan_admitter(Arc::new(Admitter::default()));
     bind_phone(&mut rig).await;
     rig.script.push(&[Step::Text("first")]);
-    let sent = send(&mut rig, "first", Some(sender_plan(interrupt)), "fake").await;
+    let sent = send(&mut rig, "first", Some(plan), "fake").await;
     assert_eq!(sent.header.ty, FrameType::Response, "{sent:?}");
     rig.wait_idle().await;
     rig
@@ -310,10 +314,23 @@ async fn unlisted_cancel_at_from_granted_sender_preserves_run_and_transcript_byt
 
 /// An app that a chat's plan names may interrupt a turn with a new message, also a turn that it
 /// started itself. It can ask what became of that message, and repeating it starts no second run.
+/// Where the plan lists who may read the chat, the question is first checked against who sent the
+/// message, with the chat open and closed.
 #[tokio::test]
 async fn an_interrupting_message_of_a_plans_sender_reports_its_own_turn() {
-    for (kind, tool) in [("sender-in-text", false), ("sender-in-tool", true)] {
-        let mut rig = ready_sender(&format!("receipt-{kind}"), true).await;
+    for (kind, tool, listed) in [
+        ("sender-in-text", false, false),
+        ("sender-in-tool", true, false),
+        ("listed-in-text", false, true),
+        ("listed-in-tool", true, true),
+    ] {
+        let mut plan = sender_plan(true);
+        if listed {
+            plan["readers"] = json!(["phone"]);
+        }
+        let closes_soon = Duration::from_millis(200);
+        let rig = Rig::start_with_idle_ttl(&format!("receipt-{kind}"), closes_soon).await;
+        let mut rig = ready_with(rig, plan).await;
         if tool {
             rig.script
                 .push(&[Step::Call("held-call"), Step::Text("done")]);
@@ -345,10 +362,16 @@ async fn an_interrupting_message_of_a_plans_sender_reports_its_own_turn() {
             .strip_prefix("sub-")
             .unwrap()
             .to_owned();
+        let status = json!({"send_id": "interrupts"});
+        let waiting = phone(&mut rig, "session.send_status", status.clone()).await;
+        assert_eq!(
+            waiting.header.ty,
+            FrameType::Response,
+            "{kind}: {waiting:?}"
+        );
         rig.script.hold_stream(false);
         rig.script.hold_tool(false);
         rig.wait_entered().await;
-        let status = json!({"send_id": "interrupts"});
         let turn = json!({"as": "turn", "ref": own_run});
         let active = phone(&mut rig, "session.send_status", status.clone()).await;
         let retry = phone(&mut rig, "session.send", interrupt).await;
@@ -359,7 +382,7 @@ async fn an_interrupting_message_of_a_plans_sender_reports_its_own_turn() {
 
         rig.script.hold_model(false);
         rig.wait_idle().await;
-        let finished = phone(&mut rig, "session.send_status", status).await;
+        let finished = phone(&mut rig, "session.send_status", status.clone()).await;
         assert_eq!(
             finished.header.ty,
             FrameType::Response,
@@ -383,22 +406,32 @@ async fn an_interrupting_message_of_a_plans_sender_reports_its_own_turn() {
         at_rest["delivery"] = json!("interrupt");
         let started = phone(&mut rig, "session.send", at_rest.clone()).await;
         rig.wait_idle().await;
-        let status = json!({"send_id": "at-rest"});
-        let status = phone(&mut rig, "session.send_status", status).await;
-        assert_eq!(status.header.ty, FrameType::Response, "{kind}: {status:?}");
-        assert_eq!(result(&status)["state"], "finished", "{kind}");
+        let at_rest_status = json!({"send_id": "at-rest"});
+        let status_at_rest = phone(&mut rig, "session.send_status", at_rest_status.clone()).await;
         assert_eq!(
-            result(&status)["delivered"],
+            status_at_rest.header.ty,
+            FrameType::Response,
+            "{kind}: {status_at_rest:?}"
+        );
+        assert_eq!(result(&status_at_rest)["state"], "finished", "{kind}");
+        assert_eq!(
+            result(&status_at_rest)["delivered"],
             result(&started)["delivered"],
             "{kind}"
         );
         let repeat = phone(&mut rig, "session.send", at_rest).await;
-        assert_eq!(repeat.body, status.body, "{kind}");
+        assert_eq!(repeat.body, status_at_rest.body, "{kind}");
         assert_eq!(
             runs(rig.records().await),
             4,
             "{kind}: the repeat started no run"
         );
+
+        rig.wait_closed().await;
+        for (params, open) in [(status, &finished), (at_rest_status, &status_at_rest)] {
+            let closed = phone(&mut rig, "session.send_status", params).await;
+            assert_eq!(closed.body, open.body, "{kind}: {closed:?}");
+        }
         rig.finish().await;
     }
 }
