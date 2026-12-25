@@ -290,7 +290,9 @@ async fn scope_ended_reader_samples() {
         assert_eq!(body["error"]["provider_code"], "scope_ended", "{body}");
     }
     let mut ending = rig.records().await.split_off(waiting);
-    // The diagnostics hold the chat's files open, and Windows removes no open file.
+    // The chat's idle actor and the diagnostics hold its files open, and Windows removes no open
+    // file.
+    assert!(rig.registry().stop_and_seal().await);
     drop(diagnostics);
     rig.finish().await;
     broca_test_support::remove_rig_dir(&dir);
