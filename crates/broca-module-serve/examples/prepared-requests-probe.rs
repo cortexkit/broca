@@ -35,9 +35,10 @@
 //!
 //! The file's `headers` are attached in their listed order. The file must not carry
 //! `authorization`, `x-api-key` or `cookie` (case-insensitively): the tool adds the
-//! credential header itself (`authorization: Bearer <token>` for OAuth-style credentials,
-//! `x-api-key: <token>` for `apikey:...` credentials). A request URL must use `https` and name
-//! exactly `--host`.
+//! credential header itself (`x-api-key: <token>` for an `apikey:...` credential at
+//! `api.anthropic.com`, `authorization: Bearer <token>` for every other one). A request URL must
+//! use `https` and name exactly `--host`. `{account_id}` in its path stands for the account id that
+//! the vault keeps with the credential, as Cloudflare's URLs need it.
 //!
 //! RUN.
 //!   cargo run --locked -p broca-module-serve --example prepared-requests-probe -- \
@@ -916,12 +917,15 @@ where
         secrets.add(account);
     }
     drop(handle);
+    for request in &mut requests {
+        fill_account_id(request, secret.account_id.as_deref())?;
+    }
 
-    let (auth_name, auth_value) = if credential.method == AuthMethod::ApiKey {
-        ("x-api-key", secret.token.clone())
-    } else {
-        ("authorization", format!("Bearer {}", secret.token))
-    };
+    let (auth_name, auth_value) = auth_header(
+        credential.method,
+        &args.host.to_ascii_lowercase(),
+        &secret.token,
+    );
     drop(secret);
 
     let sender = Sender::new(auth_name, &auth_value, REQUEST_TIMEOUT, secrets.clone())?;
@@ -934,6 +938,34 @@ where
         .map_err(|e| format!("create {}: {e}", args.out.display()))?;
     sender.run_sequence(&requests, &mut file, print).await?;
     Ok(())
+}
+
+/// How `{account_id}` stands in a URL once it's parsed.
+const ACCOUNT_ID: &str = "%7Baccount_id%7D";
+
+fn fill_account_id(request: &mut PreparedRequest, account: Option<&str>) -> Result<(), String> {
+    if !request.url.contains(ACCOUNT_ID) {
+        return Ok(());
+    }
+    // Short ids aren't scrubbed from the output, and other characters could change the URL.
+    let account = account
+        .filter(|id| id.len() >= 8 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .ok_or_else(|| {
+            format!(
+                "request '{}': the vault has no usable account id",
+                request.label
+            )
+        })?;
+    request.url = request.url.replace(ACCOUNT_ID, account);
+    Ok(())
+}
+
+fn auth_header(method: AuthMethod, host: &str, token: &str) -> (&'static str, String) {
+    if method == AuthMethod::ApiKey && host == "api.anthropic.com" {
+        ("x-api-key", token.to_owned())
+    } else {
+        ("authorization", format!("Bearer {token}"))
+    }
 }
 
 #[cfg(test)]
@@ -2000,6 +2032,38 @@ mod tests {
         assert!(shown_id.contains(REDACTED), "{shown_id}");
         assert_eq!(lines[0]["shown"]["/expires_at"], "2027-01-01T00:00:00Z");
         assert!(lines[1].get("shown").is_none(), "{}", lines[1]);
+    }
+
+    #[test]
+    fn fills_in_the_account_id_or_refuses() {
+        let url = "https://api.example.com/accounts/{account_id}/run";
+        let spec = valid_spec(url);
+        let prepare = || prepare_request(spec.clone(), "api.example.com", Path::new(".")).unwrap();
+        let mut request = prepare();
+        fill_account_id(&mut request, Some("0123456789abcdef")).unwrap();
+        assert_eq!(
+            request.url,
+            "https://api.example.com/accounts/0123456789abcdef/run"
+        );
+        for unusable in [None, Some("short"), Some("0123456789/../x")] {
+            let mut request = prepare();
+            fill_account_id(&mut request, unusable).unwrap_err();
+        }
+        let mut plain = prepare();
+        plain.url = "https://api.example.com/run".into();
+        fill_account_id(&mut plain, None).unwrap();
+    }
+
+    #[test]
+    fn only_anthropic_gets_an_api_key_in_its_own_header() {
+        let header = |method, host| auth_header(method, host, "t");
+        let bearer = ("authorization", "Bearer t".to_owned());
+        assert_eq!(
+            header(AuthMethod::ApiKey, "api.anthropic.com"),
+            ("x-api-key", "t".to_owned())
+        );
+        assert_eq!(header(AuthMethod::Oauth, "api.anthropic.com"), bearer);
+        assert_eq!(header(AuthMethod::ApiKey, "api.cloudflare.com"), bearer);
     }
 
     #[tokio::test]
