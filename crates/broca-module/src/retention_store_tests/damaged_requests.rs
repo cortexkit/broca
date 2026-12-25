@@ -157,6 +157,7 @@ async fn send(
     request.principal = Some(from.clone());
     request.scope = scope;
     let request = SendRequest {
+        list_wait: Default::default(),
         session_class: None,
         retention: None,
         conversation_key: None,
