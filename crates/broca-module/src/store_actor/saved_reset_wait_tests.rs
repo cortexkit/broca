@@ -119,8 +119,14 @@ pub(super) struct Serving {
 
 impl Fixture {
     pub(super) fn new(label: &str) -> Self {
-        let root = broca_test_support::scratch_root()
-            .join(format!("saved-reset-{label}-{}", std::process::id()));
+        // Tests that run beside each other in one process may use one label, and the folder holds
+        // the test's clock: two tests in one folder would set each other's time.
+        static FIXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let number = FIXTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = broca_test_support::scratch_root().join(format!(
+            "saved-reset-{label}-{}-{number}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join("test-clock"),
