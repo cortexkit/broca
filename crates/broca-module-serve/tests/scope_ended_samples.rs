@@ -216,8 +216,15 @@ fn copy(from: &Path, to: &Path) {
         let to = to.join(entry.file_name());
         if entry.file_type().unwrap().is_dir() {
             copy(&entry.path(), &to);
-        } else {
-            std::fs::copy(entry.path(), to).unwrap();
+        } else if let Err(error) = std::fs::copy(entry.path(), to) {
+            // On Windows nobody can read a file that this process holds a lock in. Those are the
+            // lock files and SQLite's shared memory, which each start makes anew.
+            const ERROR_LOCK_VIOLATION: i32 = 33;
+            assert!(
+                cfg!(windows) && error.raw_os_error() == Some(ERROR_LOCK_VIOLATION),
+                "copying {}: {error}",
+                entry.path().display()
+            );
         }
     }
 }
