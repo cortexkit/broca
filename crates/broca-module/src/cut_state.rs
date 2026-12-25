@@ -280,6 +280,14 @@ impl CutStore {
             ));
         }
         let request = Request::decode(method, params)?;
+        // The prepare_others capability lets a caller list other participants' refs.
+        // Broca does not advertise it, and older builds cannot replay cut intents with others.
+        if matches!(&request, Request::Prepare(cut) if cut.others.is_some()) {
+            return Err(ErrorBody::new(
+                contract::errors::RefusalCode::InvalidRequest,
+                "unknown field `others`, expected one of `refs`, `cutId`, `sourceCutId`, `carried`",
+            ));
+        }
         let op = request.op();
         if op == Op::Describe {
             return serde_json::to_value(contract::describe_reply()).map_err(unavailable);

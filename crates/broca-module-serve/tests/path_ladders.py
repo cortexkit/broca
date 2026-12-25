@@ -27,7 +27,7 @@ class PathLadders(unittest.TestCase):
         return rows
 
     def test_state_supervisor_golden(self):
-        fixture = "cortexkit-store-types-0.2.3/data_home_resolution.json"
+        fixture = "cortexkit-store-types-0.2.4/data_home_resolution.json"
         self.assertEqual(
             hashlib.sha256((FIXTURES / fixture).read_bytes()).hexdigest(),
             "7375cf056990f12692dc0e4cdf41a11adcec0c0b1e1e5aa92eefaed6ab502d6c",
