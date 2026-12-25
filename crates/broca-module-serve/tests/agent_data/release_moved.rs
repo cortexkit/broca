@@ -511,9 +511,9 @@ async fn a_part_that_a_chat_needs_is_not_deleted_with_the_copy_it_replaces() {
     let params = chat.seal().await;
     let mut to = Wire::new(&chat.home, entorhinal(), true).await;
     to.call("import", params.clone()).await.unwrap();
-    broca_session_store::session::moves::stops::after(Some(6));
+    broca_session_store::session::moves::stops::after(&chat.home.root, Some(6));
     to.call("activate", params.clone()).await.unwrap_err();
-    broca_session_store::session::moves::stops::after(None);
+    broca_session_store::session::moves::stops::after(&chat.home.root, None);
     drop(to);
     chat.home = computer(chat.home.root.clone(), chat.door.clone()).await;
     let refused = release(&chat.home, &chat.lived).await.unwrap_err();
@@ -574,9 +574,9 @@ async fn an_arrival_that_is_cut_short_keeps_its_files_from_an_older_deletion() {
         let params = rig.params(BACK, std::slice::from_ref(&session));
         let mut mover = Wire::new(&rig, entorhinal(), true).await;
         mover.call("import", params.clone()).await.unwrap();
-        stops::after(Some(steps));
+        stops::after(&rig.root, Some(steps));
         let activated = mover.call("activate", params.clone()).await;
-        stops::after(None);
+        stops::after(&rig.root, None);
         drop(mover);
         let rig = restarted(rig).await;
         rig.registry.sweep_once(1).await.unwrap();
