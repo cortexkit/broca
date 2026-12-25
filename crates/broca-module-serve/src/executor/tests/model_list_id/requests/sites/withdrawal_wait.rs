@@ -15,7 +15,7 @@ async fn warms_skip_without_waiting_for_a_stalled_withdrawal() {
     {
         let case = Arc::new(Case::new(site, index, When::StalledWithdrawal));
         let (staged, release) = hold_withdrawal(&case.trust);
-        // A warm must answer while its clock stands still, which it can't if it waits for the save.
+        // A cache warm-up request must answer while its clock stands still; waiting for the save would prevent that.
         case.trust.hold_clock();
         let seen = broca_test_support::wait_for(
             "an optional warm without waiting for the withdrawal write",
