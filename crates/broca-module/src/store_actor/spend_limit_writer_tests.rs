@@ -10,6 +10,8 @@ use broca_session_store::record::{SpendLimitPause, SpendLimitQuestion};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "spend_limit_writer_admission.rs"]
+mod admission;
 #[path = "spend_limit_writer_audit.rs"]
 mod audit;
 #[path = "pause_handoff_tests.rs"]
@@ -120,6 +122,8 @@ struct Executor {
     pause_return: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     budget: Arc<Budget>,
     lane: Lane,
+    /// What routing admitted the runs under.
+    admission_id: String,
     requests: Arc<Mutex<Vec<Vec<u8>>>>,
     rechecks: AtomicUsize,
     /// Routing keeps refusing the continuation at its spending limit on every check.
@@ -187,13 +191,23 @@ impl Provider for Model {
     }
 }
 
-fn selection(lane: Lane, account: &str) -> broca_records::record::AuthSelection {
+fn selection(
+    lane: Lane,
+    account: &str,
+    admission_id: &str,
+) -> broca_records::record::AuthSelection {
     serde_json::from_value(json!({
         "credential_id": format!("credential-{account}"), "account_ref": account,
         "auth_method": if lane.metered_fixture() { "apikey" } else { "oauth" },
-        "account_decision": {"path":"routed", "admission_id": RUN,
+        "account_decision": {"path":"routed", "admission_id": admission_id,
             "decision_id": format!("decision-{account}"), "conversation_key": "example-conversation"}
     })).unwrap()
+}
+
+impl Executor {
+    fn selection(&self, account: &str) -> broca_records::record::AuthSelection {
+        selection(self.lane, account, &self.admission_id)
+    }
 }
 
 struct Accounts<'a> {
@@ -215,7 +229,7 @@ impl AccountContinue<Model> for Accounts<'_> {
         self.executor.refusals.lock().unwrap().push(refusals);
         if self.recheck && !self.executor.hold_continuation.load(Ordering::SeqCst) {
             Answer::Move(Box::new(Move {
-                selection: selection(self.executor.lane, "next-sign-in"),
+                selection: self.executor.selection("next-sign-in"),
                 account: "next-sign-in".into(),
                 valid_until_ms: RESET + 600_000,
                 render: None,
@@ -295,7 +309,7 @@ impl RunExecutor for Executor {
             0
         };
         let waiting_at_admission = matches!(self.lane, Lane::Admission) && (fresh || checks == 1);
-        let auth = (!waiting_at_admission).then(|| selection(self.lane, "first-sign-in"));
+        let auth = (!waiting_at_admission).then(|| self.selection("first-sign-in"));
         control.auth_selection = auth.clone();
         let budget = spend_budget.unwrap();
         let accounts = Accounts {
@@ -421,6 +435,15 @@ struct Fixture {
 
 impl Fixture {
     async fn new(name: &str, lane: Lane, replies: Vec<BudgetReply>) -> Self {
+        Self::admitted_under(RUN, name, lane, replies).await
+    }
+
+    async fn admitted_under(
+        admission_id: &str,
+        name: &str,
+        lane: Lane,
+        replies: Vec<BudgetReply>,
+    ) -> Self {
         let root = broca_test_support::scratch_root()
             .join(format!("spend-limit-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -452,6 +475,7 @@ impl Fixture {
                 ..Budget::default()
             }),
             lane,
+            admission_id: admission_id.into(),
             requests: Default::default(),
             rechecks: AtomicUsize::new(0),
             hold_continuation: Default::default(),
