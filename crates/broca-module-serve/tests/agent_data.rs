@@ -332,6 +332,9 @@ struct NoRuns;
 #[async_trait]
 impl broca_module::executor::RunExecutor for NoRuns {}
 
+/// The store of another module, whose parts a rig reads from the folder of that name in its root.
+const THEIR_STORE: &str = "thalamus-harness";
+
 /// The deployment key every rig's session store uses unless a test names another.
 fn deployment_key() -> broca_session_store::keys::DeploymentKey {
     broca_session_store::keys::DeploymentKey::new(7, &[4; 32])
@@ -352,7 +355,11 @@ async fn rig(
             std::time::Duration::from_secs(60),
         )
         .await
-        .unwrap(),
+        .unwrap()
+        .with_part_folders(vec![broca_module::chat_parts::PartFolder {
+            store: THEIR_STORE,
+            root: path.join(THEIR_STORE),
+        }]),
     );
     let index = Arc::new(broca_store::SqliteStore::open(path.join("run-index.db")).unwrap());
     // Boot's census: every session already stored here is in the session-ref index.
@@ -617,8 +624,7 @@ async fn store_session_with(
     writer.close().await.unwrap();
 }
 
-/// Copies the folder `from` to `to`: a computer's state as it was when it stopped.
-#[cfg(feature = "test-clock")]
+/// Copies the folder `from` to `to`, as of a computer's state when it stopped.
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -1129,6 +1135,7 @@ async fn status_keeps_a_partial_prepare_intent_byte_identical_until_repeat() {
     }
     let params = rig.params(CUT, &sessions);
     let state = CutState {
+        others: None,
         step: contract::step::Step::None,
         refs: Some(serde_json::from_value(params["refs"].clone()).unwrap()),
         intent: Some(Intent {
@@ -1236,6 +1243,7 @@ async fn contract_step_vectors_pass_through_internal_serve() {
     for case in cases["transitions"].as_array().unwrap() {
         let rig = Rig::new("step-vector", Arc::new(FakeDoor::default())).await;
         let state = CutState {
+            others: None,
             step: serde_json::from_value(case["from"].clone()).unwrap(),
             refs: Some(contract::refs::Refs::new(vec![]).unwrap()),
             intent: None,
@@ -1327,6 +1335,7 @@ async fn contract_ref_set_vectors_are_checked_before_artifacts() {
     for case in vectors("ref-sets.json")["cases"].as_array().unwrap() {
         let rig = Rig::new("ref-set-vector", Arc::new(FakeDoor::default())).await;
         let state = CutState {
+            others: None,
             step: serde_json::from_value(case["step"].clone()).unwrap(),
             refs: case["started_with"]
                 .as_array()
@@ -1544,6 +1553,7 @@ async fn source_tombstone_case(op: contract::Op) {
     .unwrap();
     let mut params = rig.params(CUT, std::slice::from_ref(&session));
     let state = CutState {
+        others: None,
         step: match op {
             contract::Op::Prepare => contract::step::Step::None,
             contract::Op::Export => contract::step::Step::Prepared,
@@ -1941,6 +1951,7 @@ async fn pending_import_abort_uses_only_owned_staging_and_never_the_door() {
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("other-cut"), b"other cut").unwrap();
         let state = CutState {
+            others: None,
             step: contract::step::Step::None,
             refs: Some(serde_json::from_value(params["refs"].clone()).unwrap()),
             intent: Some(Intent {
@@ -1978,6 +1989,7 @@ async fn boot_keeps_an_unreadable_cut_pending_and_status_read_only() {
     use broca_module::cut_state::{CutState, CutStore, Intent};
     let (rig, params, _) = incoming_rig("boot-unavailable").await;
     let state = CutState {
+        others: None,
         step: contract::step::Step::None,
         refs: Some(serde_json::from_value(params["refs"].clone()).unwrap()),
         intent: Some(Intent {
@@ -2213,6 +2225,7 @@ async fn diverged_unheld_ref_does_not_read_the_door_or_complete_a_pending_import
     );
     assert_eq!(rig.door.calls.load(Ordering::SeqCst), 0);
     let state = CutState {
+        others: None,
         step: contract::step::Step::None,
         refs: Some(serde_json::from_value(params["refs"].clone()).unwrap()),
         intent: Some(Intent {

@@ -23,8 +23,8 @@ pub struct Intent {
     pub request: Value,
 }
 
-fn intent_request(intent: &Intent) -> Result<Request, ErrorBody> {
-    let op = match intent.op.as_str() {
+fn intent_op(intent: &Intent) -> Result<Op, ErrorBody> {
+    Ok(match intent.op.as_str() {
         "prepare" => Op::Prepare,
         "export" => Op::Export,
         "release" => Op::Release,
@@ -32,8 +32,24 @@ fn intent_request(intent: &Intent) -> Result<Request, ErrorBody> {
         "activate" => Op::Activate,
         "abort" => Op::Abort,
         _ => return Err(unavailable("invalid state-changing cut intent")),
-    };
-    Request::decode(op.method(), &intent.request)
+    })
+}
+
+/// The refs of the rest of the cut that `request` names, if it does.
+fn others_of(request: &Request) -> Option<&Refs> {
+    match request {
+        Request::Prepare(prepare) => prepare.others.as_ref(),
+        _ => None,
+    }
+}
+
+/// How `request` is written down. [`CutState::others`] says why the rest of the cut is left out.
+fn stored_params(request: &Request) -> Value {
+    let mut params = request.params();
+    if let Some(params) = params.as_object_mut() {
+        params.remove("others");
+    }
+    params
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Reply {
@@ -44,6 +60,12 @@ pub struct Reply {
 pub struct CutState {
     pub step: Step,
     pub refs: Option<Refs>,
+    /// The rest of the cut, which `prepare` names: refs that this module wasn't asked for in the
+    /// same request, or that another one holds. They stand here and not in the recorded requests,
+    /// because a build that doesn't know them refuses a request that has them. After a downgrade
+    /// it could then not even call the cut off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub others: Option<Refs>,
     pub sessions: BTreeMap<String, broca_protocol::BindIdentity>,
     pub intent: Option<Intent>,
     #[serde(default)]
@@ -54,11 +76,43 @@ impl Default for CutState {
         Self {
             step: Step::None,
             refs: None,
+            others: None,
             sessions: BTreeMap::new(),
             intent: None,
             replies: BTreeMap::new(),
         }
     }
+}
+
+impl CutState {
+    /// The request that `stored` keeps, as it came.
+    fn request(&self, op: Op, stored: &Value) -> Result<Request, ErrorBody> {
+        let request = Request::decode(op.method(), stored)?;
+        match (request, &self.others) {
+            (Request::Prepare(prepare), Some(others)) => prepare
+                .with_others(others.clone())
+                .map(Request::Prepare)
+                .map_err(unavailable),
+            (request, _) => Ok(request),
+        }
+    }
+
+    fn intent_request(&self, intent: &Intent) -> Result<Request, ErrorBody> {
+        self.request(intent_op(intent)?, &intent.request)
+    }
+
+    /// Whether the cut that was prepared holds `wanted` ([`cut_holds`]).
+    pub fn cut_holds(&self, wanted: &contract::refs::Ref) -> bool {
+        let refs = self.refs.as_ref();
+        refs.is_some_and(|refs| cut_holds(refs, self.others.as_ref(), wanted))
+    }
+}
+
+/// Whether a cut holds `wanted`, a piece of data that a chat needs: in `refs`, what this module was
+/// asked for, or in `others`, the rest. A mover that doesn't say `others` doesn't know that chats
+/// have such pieces, so then nothing counts as held.
+pub fn cut_holds(refs: &Refs, others: Option<&Refs>, wanted: &contract::refs::Ref) -> bool {
+    others.is_some_and(|others| refs.iter().chain(others.iter()).any(|held| held == wanted))
 }
 
 pub fn refusal(code: &str, message: impl Into<String>, detail: Value) -> ErrorBody {
@@ -93,10 +147,12 @@ pub trait CutArtifacts: Send + Sync {
     ) -> Result<BTreeMap<String, broca_protocol::BindIdentity>, ErrorBody> {
         Ok(BTreeMap::new())
     }
+    /// `others` is what a `prepare` says about the rest of the cut.
     async fn lock_refs(
         &self,
         cut_id: &str,
         refs: &Refs,
+        others: Option<&Refs>,
         op: Op,
     ) -> Result<Box<dyn CutGuard>, ErrorBody>;
     async fn check(&self, request: &Request, state: &CutState) -> Result<(), ErrorBody>;
@@ -181,7 +237,7 @@ impl CutStore {
         completed.replies.insert(
             request.op().method().to_owned(),
             Reply {
-                request: request.params(),
+                request: stored_params(request),
                 value: reply,
             },
         );
@@ -204,7 +260,7 @@ impl CutStore {
         read_only: bool,
     ) -> Result<(), ErrorBody> {
         if let Some(intent) = &state.intent {
-            let request = intent_request(intent)?;
+            let request = state.intent_request(intent)?;
             let reconciled = match artifacts.reconcile(state, read_only).await {
                 Ok(reply) => reply,
                 Err(error) => {
@@ -231,7 +287,7 @@ impl CutStore {
             return Ok(None);
         }
         if let Some(first) = state.replies.get(method) {
-            let original = Request::decode(method, &first.request)?;
+            let original = state.request(op, &first.request)?;
             return match contract::idempotency::compare(&original, request) {
                 Repeat::Replay => Ok(Some(first.value.clone())),
                 changed => Err(refusal(
@@ -280,14 +336,6 @@ impl CutStore {
             ));
         }
         let request = Request::decode(method, params)?;
-        // The prepare_others capability lets a caller list other participants' refs.
-        // Broca does not advertise it, and older builds cannot replay cut intents with others.
-        if matches!(&request, Request::Prepare(cut) if cut.others.is_some()) {
-            return Err(ErrorBody::new(
-                contract::errors::RefusalCode::InvalidRequest,
-                "unknown field `others`, expected one of `refs`, `cutId`, `sourceCutId`, `carried`",
-            ));
-        }
         let op = request.op();
         if op == Op::Describe {
             return serde_json::to_value(contract::describe_reply()).map_err(unavailable);
@@ -320,12 +368,13 @@ impl CutStore {
                     .lock_refs(
                         cut_id,
                         refs,
+                        state.others.as_ref(),
                         state
                             .intent
                             .as_ref()
-                            .map(intent_request)
+                            .map(intent_op)
                             .transpose()?
-                            .map_or(Op::Status, |r| r.op()),
+                            .unwrap_or(Op::Status),
                     )
                     .await
                     .ok(),
@@ -340,7 +389,9 @@ impl CutStore {
             // copy must not fetch the cut merely to inspect a pending import.
             Self::reconcile_locked(self, cut_id, &mut state, artifacts, true).await?;
             let refs = request.refs().expect("diverged carries refs");
-            let _sessions = artifacts.lock_refs(cut_id, refs, Op::Diverged).await?;
+            let _sessions = artifacts
+                .lock_refs(cut_id, refs, None, Op::Diverged)
+                .await?;
             return artifacts.apply(&request, &state).await;
         }
         // A completed reply and step refusal do not depend on Engram's
@@ -363,15 +414,19 @@ impl CutStore {
                     .lock_refs(
                         cut_id,
                         refs,
+                        match state.refs {
+                            Some(_) => state.others.as_ref(),
+                            None => others_of(&request),
+                        },
                         if rolling_back {
                             Op::Abort
                         } else {
                             state
                                 .intent
                                 .as_ref()
-                                .map(intent_request)
+                                .map(intent_op)
                                 .transpose()?
-                                .map_or(op, |r| r.op())
+                                .unwrap_or(op)
                         },
                     )
                     .await?,
@@ -386,7 +441,7 @@ impl CutStore {
             return artifacts.apply(&request, &state).await;
         }
         if let Some(intent) = &state.intent {
-            let pending = intent_request(intent)?;
+            let pending = state.intent_request(intent)?;
             if op == Op::Abort && matches!(pending.op(), Op::Prepare | Op::Import) {
                 // Record abort before removing files, so restart resumes cleanup
                 // rather than recreating freezes or staging under the old operation.
@@ -417,11 +472,12 @@ impl CutStore {
         artifacts.check(&request, &state).await?;
         if state.refs.is_none() {
             state.refs = requested_refs;
+            state.others = others_of(&request).cloned();
             state.sessions = artifacts.resolved_sessions(cut_id)?;
         }
         state.intent = Some(Intent {
             op: method.rsplit('.').next().unwrap().to_owned(),
-            request: request.params(),
+            request: stored_params(&request),
         });
         self.save(cut_id, &state)?;
         match artifacts.apply(&request, &state).await {
@@ -438,6 +494,7 @@ impl CutStore {
                         // set for this cutId. Forget the failed request's refs
                         // before admitting the next first request.
                         state.refs = None;
+                        state.others = None;
                         state.sessions.clear();
                         self.save(cut_id, &state)?;
                     }
@@ -508,12 +565,13 @@ impl CutStore {
                 .lock_refs(
                     cut_id,
                     refs,
+                    state.others.as_ref(),
                     state
                         .intent
                         .as_ref()
-                        .map(intent_request)
+                        .map(intent_op)
                         .transpose()?
-                        .map_or(Op::Status, |r| r.op()),
+                        .unwrap_or(Op::Status),
                 )
                 .await
             {

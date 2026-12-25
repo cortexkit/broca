@@ -67,17 +67,44 @@ are the floor names of `broca_records::floor::KNOWN_FEATURES` with `/` replaced 
 
 ## Parts of a chat
 
-A chat that has changed its harness has its older messages in sessions that it left. Such a session
-travels as a part, under a ref of its own: the kind is `broca-sealed-part`, and the ref is the
-part's locator. broca takes parts in and gives none away yet. So `describe` lists the kind among
-its `ref_kinds`, and `formats.writes` has no entry for it. `prepare` refuses it `unknown_ref`.
+A chat that has changed its harness has its older messages in sessions that it left, and perhaps in
+the store of another module. Such a session travels as a part, under a ref of its own: the kind is
+`broca-sealed-part`, and the ref is the part's locator. `describe` lists the kind among its
+`ref_kinds`, with what it is written as in `formats.writes`.
 
+- **A chat moves with all of its parts or not at all.** `prepare` of the session that runs the chat
+  compares the parts in its head with the cut: the request's own `refs`, and `others`, the refs of the
+  rest of the cut (`describe` names the feature `prepare_others`). A part of broca's is named by
+  `broca-sealed-part`, one in the store of Third-Party Harnesses, the module for chats that run in
+  another program, by `thalamus-sealed-part`. If one is missing, or if the mover sends no `others`
+  while the chat has parts, it is refused `participant_failed` with the reason
+  `sealed_history_not_carried`, before anything is frozen or sent. `busy` doesn't ask about parts,
+  since only a cut can say whether it holds them. An archive follows the same rule.
+- **`others`** is a part of the request, compared as a set. The cut's file keeps it beside the recorded
+  requests, so that an older build can still read those and call the cut off. `export` goes by what
+  `prepare` was told.
+- **The hold.** `prepare` of a part freezes nothing, because nothing writes a session that was left. It
+  takes a hold on the files (`session-store-moves/part-holds/<address>.json`), which ends with
+  `release` or `abort`. Until then `sealed_history.release_part` answers `transient`, retention, the
+  operator's deletion and an interrupted deletion leave the session alone, and another cut is
+  refused `busy` with the reason code `moving`. `release` changes nothing else: the part stays on
+  this computer until its owner releases it. What isn't a part of this store, or isn't one any more,
+  is refused `unknown_ref`.
 - **The stream** is an export as for a session, and its header has one more member, `left`: what
   the mark says that the session was left. A build that doesn't know the member refuses the stream.
   It travels in a session-door stream of its own, `session_ref {runner: "broca", harness:
-  "sealed-part", session: <locator>}`, which is what `sessionRef` in the reply of `import` names.
-- **`busy`** answers `idle`, or `busy` while an activation of the part is pending. Nothing changes a
-  part.
+  "sealed-part", session: <locator>}`, which is what `sessionRef` in the replies names. The
+  copy waits in `session-store-moves/part-copies/` until the cut ends, so that a repeated
+  `export` sends the same bytes.
+- **The stream is filled for one move.** Afterwards both computers ask the door to discard it
+  (`session.discard`). The door refuses while a cut still needs it, so broca notes the part in
+  `session-store-moves/part-streams-used/` and tries again, also after a restart. Offsets never
+  start again. The next `prepare` first discards what is there, if the door allows it, and goes on at
+  the stream's end, with the digest state that the door keeps for what was discarded. Every copy
+  begins with the format's first line, and `import` reads from the cut's floor and takes the copy
+  that ends where the cut ends.
+- **`busy`** answers `idle`, or `busy` while an activation of the part is pending or a cut holds it.
+  Nothing changes a part.
 - **`diverged` and `import`** compare the part with the session at its address here, which may be
   the one the chat ran in before it moved away. Every record held here has to be in the part,
   unchanged, except messages that a later undo took back. Otherwise `diverged` answers `advanced`

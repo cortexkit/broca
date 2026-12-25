@@ -16,6 +16,15 @@ use broca_session_store::{
 };
 use broca_wire::agent_data::errors::RefusalCode;
 
+/// The cut that a plan is for.
+#[derive(Clone, Copy)]
+pub(super) struct Cut<'a> {
+    pub(super) id: &'a str,
+    pub(super) refs: &'a Refs,
+    /// What a `prepare` says about the rest of the cut.
+    pub(super) others: Option<&'a Refs>,
+}
+
 pub(super) fn stream_lost(error: impl std::fmt::Debug) -> ErrorBody {
     tracing::warn!(error = ?error, "session move stream copy could not be verified");
     refusal(
@@ -323,10 +332,11 @@ impl Driver {
         &self,
         reference: &str,
         session: &BindIdentity,
-        cut: &str,
+        whole: Cut<'_>,
         op: Op,
         receipt: Option<&ImportReceipt>,
     ) -> Result<Option<PlannedSession>, ErrorBody> {
+        let cut = whole.id;
         let Some(runtime) = self.store() else {
             return Ok(None);
         };
@@ -369,8 +379,8 @@ impl Driver {
         }
         let backend = LocalBackend::for_state_root(class.store_root(&self.root), &self.root);
         let addr = SessionAddr(addr);
-        // Before every other reason not to move it, and before anything is written: a session
-        // that is only a part of its chat stays so, so waiting changes nothing.
+        // Before every other reason not to move it, and before anything is written: waiting brings
+        // no part of the chat into this cut.
         if op == Op::Prepare {
             let (stored, _) = backend
                 .read_stored_head(&addr)
@@ -379,8 +389,10 @@ impl Driver {
             let (head, _) = broca_session_store::head::open(&stored, runtime.deployment())
                 .map_err(|e| unavailable(format!("{e:?}")))?;
             runtime
-                .check_carried(session, &head)
-                .map_err(|why| not_carried(reference, why))?;
+                .check_carried(session, &head, |wanted| {
+                    broca_module::cut_state::cut_holds(whole.refs, whole.others, wanted)
+                })
+                .map_err(|why| not_carried(op, reference, why))?;
         }
         // A session kept with retention lives in the ephemeral class and is deleted when its
         // deadline passes; a move would keep a copy of it beyond that on another computer.
@@ -615,7 +627,7 @@ impl Driver {
         }))
     }
 
-    /// Why the session can't move now: it is only a part of its chat, a freeze for a harness move,
+    /// Why the session can't move now: its chat went on in another one, a freeze for a harness move,
     /// the work its own state shows, or a call that runs on at its provider and whose result only
     /// this computer can write into the session.
     async fn busy_reason<B: broca_session_store::backend::SessionBackend>(
@@ -624,10 +636,13 @@ impl Driver {
         view: &Session<B>,
     ) -> Result<Option<&'static str>, ErrorBody> {
         if let Some(runtime) = self.store() {
-            match runtime.check_carried(session, view.head()) {
+            // Whether a cut holds the chat's parts only its `prepare` can say.
+            match runtime.check_not_left(session) {
                 Ok(()) => {}
-                Err(broca_module::store_open::NotCarried::Parts) => return Ok(Some(NOT_CARRIED)),
-                Err(why) => return Err(not_carried("the session", why)),
+                Err(broca_module::store_open::NotCarried::Unknown(error)) => {
+                    return Err(unavailable(error))
+                }
+                Err(_) => return Ok(Some(NOT_CARRIED)),
             }
         }
         if view.operations.harness_freeze.is_some() {

@@ -47,10 +47,27 @@ struct PartNamesRead {
 /// Why a session can't be copied to another computer or into an archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotCarried {
-    /// The session is only a part of its chat.
+    /// Older messages of the chat are in parts that the copy would leave behind.
     Parts,
-    /// Whether it is one couldn't be told.
+    /// The chat went on in another session. This one travels as a part, under that name.
+    Left,
+    /// Whether one of these is so couldn't be told.
     Unknown(String),
+}
+
+/// The ref that names `part` in a cut, or `None` for a part in a store that this build knows no
+/// kind for.
+pub fn ref_of_part(
+    part: &broca_session_store::head::EarlierPart,
+) -> Option<broca_wire::agent_data::refs::Ref> {
+    use cortexkit_role_llm_runner::sealed::part_ref_kinds;
+    let kind = match part.store.as_str() {
+        PART_STORE => part_ref_kinds::BROCA,
+        "thalamus-harness" => part_ref_kinds::THALAMUS,
+        _ => return None,
+    };
+    let locator = &part.part.locator;
+    Some(broca_wire::agent_data::refs::Ref::new(kind, locator))
 }
 
 /// What an open of a session would do with it, as [`StoreRuntime::check_move_for`] decides it.
@@ -394,24 +411,30 @@ impl StoreRuntime {
     }
 
     /// Refuses the session `key` for a copy of the chat on another computer or in an archive, when
-    /// `head`, the state that would be copied or replaced, is only a part of the chat: older
-    /// messages are in other sessions, or the chat went on in another one. Neither travels yet.
+    /// `head`, the state that would be copied, lists a part that the copy doesn't hold as `holds`
+    /// tells, or when the chat went on in another session.
     pub fn check_carried(
         &self,
         key: &BindIdentity,
         head: &broca_session_store::head::Head,
+        holds: impl Fn(&broca_wire::agent_data::refs::Ref) -> bool,
     ) -> Result<(), NotCarried> {
-        if !head.earlier().is_empty() {
+        let mut earlier = head.earlier().iter();
+        if let Some(missing) =
+            earlier.find(|part| !ref_of_part(part).is_some_and(|part| holds(&part)))
+        {
+            tracing::info!(session = %broca_core::session_addr(key), store = %missing.store,
+                part = %missing.part.locator, "a move doesn't carry a part that the chat needs");
             return Err(NotCarried::Parts);
         }
         self.check_not_left(key)
     }
 
     /// Refuses the session `key` when its chat went on in another one.
-    pub(crate) fn check_not_left(&self, key: &BindIdentity) -> Result<(), NotCarried> {
+    pub fn check_not_left(&self, key: &BindIdentity) -> Result<(), NotCarried> {
         match self.refuse_left(&SessionAddr(broca_core::session_addr(key))) {
             Ok(()) => Ok(()),
-            Err(OpenError::SessionLeft) => Err(NotCarried::Parts),
+            Err(OpenError::SessionLeft) => Err(NotCarried::Left),
             Err(error) => Err(NotCarried::Unknown(error.to_string())),
         }
     }

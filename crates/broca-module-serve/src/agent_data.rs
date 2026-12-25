@@ -627,7 +627,18 @@ impl MoveDriver for Driver {
         }
         Ok(())
     }
-    async fn plan(&self, cut_id: &str, refs: &Refs, op: Op) -> Result<MovePlans, ErrorBody> {
+    async fn plan(
+        &self,
+        cut_id: &str,
+        refs: &Refs,
+        others: Option<&Refs>,
+        op: Op,
+    ) -> Result<MovePlans, ErrorBody> {
+        let cut = store::Cut {
+            id: cut_id,
+            refs,
+            others,
+        };
         // Empty move probes must not depend on the projection or touch any session.
         if refs.iter().next().is_none() {
             return Ok(MovePlans::default());
@@ -685,7 +696,7 @@ impl MoveDriver for Driver {
             }
             if let Some(session) = session {
                 match self
-                    .store_plan(&reference.r#ref, session, cut_id, op, receipt.as_ref())
+                    .store_plan(&reference.r#ref, session, cut, op, receipt.as_ref())
                     .await
                 {
                     Ok(Some(plan)) => {
@@ -894,7 +905,7 @@ impl MoveDriver for Driver {
                         return json!({"state":"busy","reason_code":reason,"reason":"session is frozen for a harness move"});
                     }
                     if reason == broca_module::move_files::store::NOT_CARRIED {
-                        return json!({"state":"busy","reason_code":reason,"reason":"the chat's older messages are in other sessions, which a copy doesn't carry yet"});
+                        return json!({"state":"busy","reason_code":reason,"reason":"the chat went on in another session, and this one moves only as a part of it"});
                     }
                     if reason == contract::busy::reason_codes::RUN_ACTIVE {
                         if let Some(run_id) = &observation.busy_run_id {

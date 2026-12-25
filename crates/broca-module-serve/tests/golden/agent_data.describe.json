@@ -1,6 +1,9 @@
 {
   "archive": true,
   "external": false,
+  "features": [
+    "prepare_others"
+  ],
   "formats": {
     "reads": [
       "broca/record-fields-v1",
@@ -26,6 +29,7 @@
       "broca/record-fields-v21"
     ],
     "writes": {
+      "broca-sealed-part": "broca/record-fields-v8",
       "broca-session": "broca/record-fields-v8"
     }
   },

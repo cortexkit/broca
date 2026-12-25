@@ -35,10 +35,10 @@ pub const BROCA_SESSION_REF_KIND: &str = "broca-session";
 
 /// The kind of a part of a chat: the closed messages of a session that the chat has left. Its ref
 /// is the part's locator (`sealed::PartRef::locator`).
-pub const SEALED_PART_REF_KIND: &str = "broca-sealed-part";
+pub use cortexkit_role_llm_runner::sealed::part_ref_kinds::BROCA as SEALED_PART_REF_KIND;
 
 /// The harness in the identity that names a part's session-door stream. No session has it.
-pub const PART_STREAM_HARNESS: &str = "sealed-part";
+pub use cortexkit_role_llm_runner::sealed::PART_STREAM_HARNESS;
 
 /// The session-door stream that carries the data `reference` of `ref_kind`. A session's ref names
 /// its stream already. A part gets a stream of its own, apart from the one of the session it was,
@@ -63,23 +63,22 @@ pub fn session_reference(harness: &str, project_root: &str, session: &str) -> re
 /// these bytes through the session door, rather than asking the operator to copy
 /// files owned by a different program, so `external` is false.
 ///
-/// A sealed part is a kind this build takes in and doesn't give away yet: it is among the
-/// `ref_kinds`, so a mover sends it here, and `formats.writes`, what is currently written per
-/// kind, has no entry for it.
+/// `prepare` takes the rest of the cut in `others`: a chat whose older messages are in parts moves
+/// only with all of them.
 pub fn describe_reply() -> describe::DescribeReply {
-    let reply = describe::DescribeReply::new(
-        vec![
-            BROCA_SESSION_REF_KIND.to_owned(),
-            SEALED_PART_REF_KIND.to_owned(),
-        ],
+    let kinds = [BROCA_SESSION_REF_KIND, SEALED_PART_REF_KIND];
+    describe::DescribeReply::new(
+        kinds.map(str::to_owned).to_vec(),
         vec![describe::Store::new(
             "broca/session-wals",
             describe::sync_class::AGENT,
         )],
         false,
     )
-    .with_archive(true);
-    reply.with_formats(formats(&[BROCA_SESSION_REF_KIND]))
+    .with_archive(true)
+    .with_formats(formats(&kinds))
+    .with_features(vec![describe::PREPARE_OTHERS.to_owned()])
+    .expect("the contract's own feature name is valid")
 }
 
 /// The format strings `describe` declares, named after the session store's record-fields floor

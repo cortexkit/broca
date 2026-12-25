@@ -758,7 +758,10 @@ async fn activation_keeps_a_live_setup_copy_only_when_it_holds_the_same_part() {
 async fn a_session_that_arrives_for_the_first_time_refuses_sends_until_its_activation_is_done() {
     let door = Arc::new(FakeDoor::default());
     let source = Rig::new("first-arrival-source", door.clone()).await;
-    let session = source.session("arrives");
+    // A folder that exists, so that nothing but the move stands in the way of a send.
+    let project = root("first-arrival-project");
+    std::fs::create_dir_all(&project).unwrap();
+    let session = BindIdentity::new(project, "broca", "arrives");
     source.seed(&session, true).await;
     let named = source.params(CUT, std::slice::from_ref(&session));
     let root_name = session.project_root.to_string_lossy();

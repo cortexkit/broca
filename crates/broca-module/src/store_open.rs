@@ -53,7 +53,7 @@ mod parked_status;
 pub use crate::closed_view_load::view as load_stored_view;
 mod held_calls;
 pub(crate) mod left;
-pub use left::{MoveAccess, NotCarried, PartsNamed, PART_STORE};
+pub use left::{ref_of_part, MoveAccess, NotCarried, PartsNamed, PART_STORE};
 mod plan_reads;
 pub(crate) use expiry::ExpiryRead;
 

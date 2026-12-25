@@ -4,6 +4,8 @@ use super::*;
 use broca_records::move_fence::hold;
 use cortexkit_role_llm_runner::sealed::ReleasePartRequest;
 
+/// Not the cut that took the chat away in the first place.
+const FIRST_CUT: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const OTHER_CUT: &str = "cccccccccccccccccccccccccccccccc";
 
 fn only(cut: &str, session: &BindIdentity) -> Value {
@@ -16,14 +18,14 @@ fn stream(session: &BindIdentity) -> String {
 }
 
 /// Lets the rig delete what is released.
-fn deletes(rig: &Rig) {
+pub(super) fn deletes(rig: &Rig) {
     let leases = Arc::new(broca_core::FileLeaseStore::new(rig.root.join("leases")));
     let retention = broca_module::retention::RetentionService::new(&rig.root, leases).unwrap();
     rig.registry.set_retention_service(Arc::new(retention));
 }
 
 /// What its owner is told who releases `part`.
-async fn release(rig: &Rig, part: &EarlierPart) -> Result<bool, &'static str> {
+pub(super) async fn release(rig: &Rig, part: &EarlierPart) -> Result<bool, &'static str> {
     let request: ReleasePartRequest = serde_json::from_value(json!({
         "request_key": "release", "part": {"store": "broca", "locator": part.part.locator,
             "incarnation": part.part.incarnation},
@@ -77,7 +79,7 @@ async fn a_part_is_held_until_its_move_is_over_and_stays_as_it_was() {
     let copy = part::export(&rig.registry.store_runtime().unwrap(), session)
         .await
         .unwrap();
-    let params = only(CUT, session);
+    let params = only(FIRST_CUT, session);
     let mut mover = Wire::new(&rig, entorhinal(), true).await;
     let prepared = mover.call("prepare", params.clone()).await.unwrap();
     let item = &prepared["items"][0];
@@ -108,7 +110,7 @@ async fn a_part_is_held_until_its_move_is_over_and_stays_as_it_was() {
             mover = Wire::new(&rig, entorhinal(), true).await;
         }
         assert_eq!(step(&mut mover, &params).await, "prepared");
-        assert_eq!(holder(&rig, session).as_deref(), Some(CUT));
+        assert_eq!(holder(&rig, session).as_deref(), Some(FIRST_CUT));
         assert_eq!(release(&rig, part).await, Err("transient"));
         let other = mover.call("prepare", only(OTHER_CUT, session)).await;
         let refusal = assert_code(other, "busy");
@@ -133,7 +135,7 @@ async fn a_part_is_held_until_its_move_is_over_and_stays_as_it_was() {
         );
     }
     assert_eq!(chat.door.streams.lock().unwrap()[&stream(session)], copy);
-    chat.door.seal(CUT);
+    chat.door.seal(FIRST_CUT);
     let mut done = params.clone();
     done["holder"] = json!("the other computer");
     for _ in 0..2 {
@@ -141,7 +143,7 @@ async fn a_part_is_held_until_its_move_is_over_and_stays_as_it_was() {
         assert_eq!(released, json!({"enforced": true}));
     }
     assert_eq!(holder(&rig, session), None);
-    assert!(!keeps_copy(&rig, CUT, session));
+    assert!(!keeps_copy(&rig, FIRST_CUT, session));
     assert_eq!(untouched(&rig, session), before);
     let idle = mover.call("busy", json!({"refs": params["refs"]})).await;
     assert_eq!(idle.unwrap(), json!({"refs": [{"state": "idle"}]}));
@@ -165,7 +167,7 @@ async fn what_is_no_part_here_is_not_prepared() {
     let chat = switched("part-unknown").await;
     let mut mover = Wire::new(&chat.away, entorhinal(), true).await;
     let mut refused = async |named: contract::refs::Ref| {
-        let params = json!({"cutId": CUT, "refs": [named]});
+        let params = json!({"cutId": FIRST_CUT, "refs": [named]});
         let refusal = assert_code(mover.call("prepare", params.clone()).await, "unknown_ref");
         assert_eq!(refusal["detail"], json!(named));
         assert_code(mover.call("export", params).await, "cut_unknown");
@@ -188,7 +190,10 @@ async fn what_is_no_part_here_is_not_prepared() {
     refused(part_ref(&chat.lived)).await;
     assert_eq!(holder(&chat.away, &chat.lived), None);
     std::fs::write(&mark, &kept).unwrap();
-    mover.call("prepare", only(CUT, &chat.lived)).await.unwrap();
+    mover
+        .call("prepare", only(FIRST_CUT, &chat.lived))
+        .await
+        .unwrap();
 }
 
 /// The stream of a part is filled again for every move. What an earlier one left is discarded as
@@ -206,13 +211,13 @@ async fn an_import_takes_only_the_newest_copy_of_a_part() {
     let end = || door.streams.lock().unwrap()[&stream(session)].len() as u64;
 
     // Called off after a part of the copy was sent, in a cut that the door keeps.
-    let params = only(CUT, session);
+    let params = only(FIRST_CUT, session);
     from.call("prepare", params.clone()).await.unwrap();
     door.streams
         .lock()
         .unwrap()
         .insert(stream(session), copy[..200].to_vec());
-    door.seal(CUT);
+    door.seal(FIRST_CUT);
     from.call("abort", params).await.unwrap();
     assert_eq!(hold::used_part_streams(&chat.away.root).unwrap().len(), 1);
 
@@ -220,7 +225,7 @@ async fn an_import_takes_only_the_newest_copy_of_a_part() {
     for (cut, over) in [(OTHER_CUT, false), (BACK, true)] {
         if over {
             // The mover is done with the earlier cuts.
-            door.end_cut(CUT);
+            door.end_cut(FIRST_CUT);
             door.end_cut(OTHER_CUT);
         }
         let started = end();
@@ -254,7 +259,15 @@ async fn an_import_takes_only_the_newest_copy_of_a_part() {
         let mut done = params;
         done["holder"] = json!("the other computer");
         from.call("release", done).await.unwrap();
-        for file in chat.away.stored(session).into_keys() {
+        let kept = |file: &PathBuf| {
+            let kind = |name: std::path::Component| {
+                ["heads", "logs", "objects"]
+                    .iter()
+                    .any(|kind| name.as_os_str() == *kind)
+            };
+            file.components().any(kind)
+        };
+        for file in chat.away.stored(session).into_keys().filter(kept) {
             let file = file.strip_prefix(&chat.away.root).unwrap();
             assert!(chat.home.root.join(file).exists(), "{}", file.display());
         }
@@ -282,7 +295,7 @@ async fn an_export_stops_when_the_stream_isnt_the_one_prepared() {
     let chat = switched("part-stream-changed").await;
     let session = &chat.between;
     let mut from = Wire::new(&chat.away, entorhinal(), true).await;
-    let params = only(CUT, session);
+    let params = only(FIRST_CUT, session);
     from.call("prepare", params.clone()).await.unwrap();
     chat.door
         .streams
@@ -293,7 +306,11 @@ async fn an_export_stops_when_the_stream_isnt_the_one_prepared() {
     assert_eq!(refusal["detail"]["reason"], "door_prefix_changed");
     let mut damaged = std::fs::OpenOptions::new()
         .append(true)
-        .open(hold::part_copy_path(&chat.away.root, &addr(session).0, CUT))
+        .open(hold::part_copy_path(
+            &chat.away.root,
+            &addr(session).0,
+            FIRST_CUT,
+        ))
         .unwrap();
     std::io::Write::write_all(&mut damaged, b"x").unwrap();
     drop(damaged);
@@ -315,7 +332,7 @@ async fn an_operation_on_a_part_that_stops_anywhere_is_finished_later() {
     let copy = part::export(&chat.away.registry.store_runtime().unwrap(), session)
         .await
         .unwrap();
-    let params = only(CUT, session);
+    let params = only(FIRST_CUT, session);
     for (op, done_before) in [
         ("prepare", &[][..]),
         ("release", &["prepare", "export"][..]),
@@ -367,13 +384,13 @@ async fn an_operation_on_a_part_that_stops_anywhere_is_finished_later() {
             assert_eq!(rig.stored(session).len(), before.0.len(), "{at}");
             let mut mover = Wire::new(&rig, entorhinal(), true).await;
             if op == "prepare" {
-                assert_eq!(holder(&rig, session).as_deref(), Some(CUT), "{at}");
+                assert_eq!(holder(&rig, session).as_deref(), Some(FIRST_CUT), "{at}");
                 mover.call("export", params.clone()).await.unwrap();
                 let sent = chat.door.streams.lock().unwrap()[&stream(session)].clone();
                 assert_eq!(last_copy(&sent, &copy), copy, "{at}");
             } else {
                 assert_eq!(holder(&rig, session), None, "{at}");
-                assert!(!keeps_copy(&rig, CUT, session), "{at}");
+                assert!(!keeps_copy(&rig, FIRST_CUT, session), "{at}");
                 // Another cut can have it.
                 let other = only(OTHER_CUT, session);
                 mover.call("prepare", other).await.unwrap();

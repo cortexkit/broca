@@ -80,8 +80,9 @@ fn broca_describe_names_its_agent_owned_wal_store() {
             r#"{"ref_kinds":["broca-session","broca-sealed-part"],"#,
             r#""stores":[{"name":"broca/session-wals","sync_class":"agent"}],"#,
             r#""external":false,"archive":true,"#,
-            r#""formats":{"writes":{"broca-session":"broca/record-fields-v8"},"#,
-            r#""reads":["broca/record-fields-v1","broca/record-fields-v2","broca/record-fields-v3","broca/record-fields-v4","broca/record-fields-v5","broca/record-fields-v6","broca/record-fields-v7","broca/record-fields-v8","broca/record-fields-v9","broca/record-fields-v10","broca/record-fields-v11","broca/record-fields-v12","broca/record-fields-v13","broca/record-fields-v14","broca/record-fields-v15","broca/record-fields-v16","broca/record-fields-v17","broca/record-fields-v18","broca/record-fields-v19","broca/record-fields-v20","broca/record-fields-v21"]}}"#
+            r#""formats":{"writes":{"broca-sealed-part":"broca/record-fields-v8","broca-session":"broca/record-fields-v8"},"#,
+            r#""reads":["broca/record-fields-v1","broca/record-fields-v2","broca/record-fields-v3","broca/record-fields-v4","broca/record-fields-v5","broca/record-fields-v6","broca/record-fields-v7","broca/record-fields-v8","broca/record-fields-v9","broca/record-fields-v10","broca/record-fields-v11","broca/record-fields-v12","broca/record-fields-v13","broca/record-fields-v14","broca/record-fields-v15","broca/record-fields-v16","broca/record-fields-v17","broca/record-fields-v18","broca/record-fields-v19","broca/record-fields-v20","broca/record-fields-v21"]},"#,
+            r#""features":["prepare_others"]}"#
         )
     );
 }
@@ -131,8 +132,11 @@ fn describe_formats_follow_every_record_fields_floor_this_build_knows() {
         .iter()
         .all(|floor| broca_records::floor::KNOWN_FEATURES.contains(floor)));
     let newest = &newest;
-    // A sealed part is taken in and not given away yet, so it is a kind without a written format.
-    assert_eq!(formats.writes.keys().collect::<Vec<_>>(), ["broca-session"]);
+    // Every kind is given away as well as taken in.
+    assert_eq!(
+        formats.writes.keys().collect::<Vec<_>>(),
+        ["broca-sealed-part", "broca-session"]
+    );
     assert_eq!(reply.ref_kinds, ["broca-session", "broca-sealed-part"]);
     for (kind, written) in &formats.writes {
         assert_eq!(written, newest, "{kind}");

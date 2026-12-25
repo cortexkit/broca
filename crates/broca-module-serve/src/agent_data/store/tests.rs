@@ -85,7 +85,15 @@ async fn busy_refuses_when_the_head_disappears_after_the_first_read() {
     // before another lookup can observe the deletion.
     let head = store_root.join("heads").join(&addr.0).join("head");
     HEAD_TO_REMOVE.set(Some(head.clone()));
-    let result = driver.store_plan("ref", &session, "", Op::Busy, None).await;
+    let refs = Refs::new(Vec::new()).unwrap();
+    let cut = Cut {
+        id: "",
+        refs: &refs,
+        others: None,
+    };
+    let result = driver
+        .store_plan("ref", &session, cut, Op::Busy, None)
+        .await;
     assert!(!head.exists(), "head removal hook was not reached");
     let Err(error) = result else {
         panic!("a busy probe should refuse a deleted session");

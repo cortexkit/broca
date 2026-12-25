@@ -158,7 +158,14 @@ pub trait MoveDriver: Send + Sync {
     ) -> Result<(), ErrorBody> {
         Err(unavailable("store move verifier is unavailable"))
     }
-    async fn plan(&self, cut_id: &str, refs: &Refs, op: Op) -> Result<MovePlans, ErrorBody>;
+    /// `others` is what a `prepare` says about the rest of the cut.
+    async fn plan(
+        &self,
+        cut_id: &str,
+        refs: &Refs,
+        others: Option<&Refs>,
+        op: Op,
+    ) -> Result<MovePlans, ErrorBody>;
     async fn export(&self, reference: &str, frozen: &[u8]) -> Result<(), ErrorBody>;
     /// Admits the copy of a part that `cut` prepared.
     async fn export_part(&self, _cut: &str, _plan: &PlannedSession) -> Result<(), ErrorBody> {
@@ -371,9 +378,10 @@ impl CutArtifacts for FileCutArtifacts {
         &self,
         cut_id: &str,
         refs: &Refs,
+        others: Option<&Refs>,
         op: Op,
     ) -> Result<Box<dyn CutGuard>, ErrorBody> {
-        let resolved = self.driver.plan(cut_id, refs, op).await?;
+        let resolved = self.driver.plan(cut_id, refs, others, op).await?;
         let mut plans = resolved.sessions;
         let references = serde_json::to_value(refs).map_err(unavailable)?;
         let wanted = references
@@ -582,7 +590,7 @@ impl CutArtifacts for FileCutArtifacts {
                 "busy-{}",
                 NEXT_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             );
-            let _guard = self.lock_refs(&key, &request.refs, Op::Busy).await?;
+            let _guard = self.lock_refs(&key, &request.refs, None, Op::Busy).await?;
             let locked = self.locked(&key)?;
             use broca_wire::agent_data::busy::{BusyEntry, BusyReply, BusyState};
             let held: BusyReply = serde_json::from_value(self.driver.reply(

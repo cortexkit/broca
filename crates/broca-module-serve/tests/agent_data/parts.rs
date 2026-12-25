@@ -22,6 +22,8 @@ use broca_session_store::{
 
 #[path = "parts/source.rs"]
 mod source;
+#[path = "parts/whole.rs"]
+mod whole;
 
 /// The module that sent the chat's messages, and so owns its sessions.
 const OWNER: &str = "prefrontal-core";
@@ -33,6 +35,12 @@ fn addr(session: &BindIdentity) -> SessionAddr {
 
 fn store(rig: &Rig) -> LocalBackend {
     LocalBackend::for_state_root(StorageClass::Durable.store_root(&rig.root), &rig.root)
+}
+
+/// Whether the rig's store holds a head of `session`.
+fn holds(rig: &Rig, session: &BindIdentity) -> bool {
+    let runtime = rig.registry.store_runtime().unwrap();
+    runtime.holds(session).unwrap()
 }
 
 async fn open(rig: &Rig, session: &BindIdentity) -> Session<LocalBackend> {
@@ -640,6 +648,7 @@ async fn an_activation_that_stops_anywhere_starts_no_left_session_and_is_finishe
         }
     };
     let mut step = 0;
+    let mut stopped_between = false;
     loop {
         let here = root("activation-stops-at");
         copy_tree(&imported, &here);
@@ -655,6 +664,12 @@ async fn an_activation_that_stops_anywhere_starts_no_left_session_and_is_finishe
             let refusal = activated.unwrap_err().to_string();
             assert!(refusal.contains("stopped by a test"), "{refusal}");
             nothing_runs(&chat.home, step).await;
+            // The parts are there before the chat that reads them.
+            let [lived, between, now] = sessions.each_ref().map(|key| holds(&chat.home, key));
+            // The session it lived in had its head here before, so only a part that is new here
+            // and the mark tell what the move put in place.
+            assert!(!now || between, "step {step}: the chat came first");
+            stopped_between |= lived && between && !now;
             // The mark is there before anything else of a session that was left.
             for session in &sessions[..2] {
                 let here = !chat.home.stored(session).is_empty();
@@ -683,6 +698,7 @@ async fn an_activation_that_stops_anywhere_starts_no_left_session_and_is_finishe
         }
         step += 1;
     }
+    assert!(stopped_between, "no stop between the parts and the chat");
     // Two marks, three names, and every file of three sessions.
     assert!(step > 20, "only {step} steps");
 }
