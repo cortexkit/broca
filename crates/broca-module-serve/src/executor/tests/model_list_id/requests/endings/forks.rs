@@ -515,8 +515,8 @@ async fn fork_trust_block_after_a_sent_attempt_stores_its_usage_and_replays() {
     broca.stop().await;
 }
 
-/// The provider bills what it had read and written when a stream was cut, so the fork reports it
-/// whether the question then fails or a retry answers it.
+/// A cut stream is tried again. The provider bills what it had read and written until then, so the
+/// fork reports it whether the retry fails or answers.
 #[tokio::test]
 async fn a_fork_reports_what_its_cut_attempts_cost() {
     if !run_catalog_drift_child(
@@ -535,12 +535,16 @@ async fn a_fork_reports_what_its_cut_attempts_cost() {
     let manager = ForkManager::new(broca.runtime.clone(), broca_core::Clock::default());
     let usage = json!({"prompt_tokens": 9, "completion_tokens": 0});
 
-    // Half an answer was shown, so nothing is sent again. The provider hadn't counted its text
-    // yet: only Broca could estimate that, and an estimate isn't reported as measured.
+    // Half an answer, which the provider hasn't counted yet, then a refusal. Only Broca could
+    // estimate the lost text, and an estimate isn't reported as measured.
     let half = json!({"id": "cut", "choices": [{"index": 0, "delta": {"content": "half an answer"}}], "usage": usage});
     let (reply, ()) = tokio::join!(
         ask_through(&manager, &fork, "half", "question", ASKER),
-        async { drop(model.next().await.open(format!("data: {half}\n\n")).await) }
+        async {
+            drop(model.next().await.open(format!("data: {half}\n\n")).await);
+            let refusal = json!({"error": {"message": "no", "type": "invalid_request_error"}});
+            model.next().await.answer_json(400, refusal).await;
+        }
     );
     let failed = serde_json::to_value(reply.unwrap()).unwrap();
     assert_eq!(failed["finish"], "model_error");
@@ -548,7 +552,7 @@ async fn a_fork_reports_what_its_cut_attempts_cost() {
     assert_eq!(failed["usage"]["output_tokens"].as_u64().unwrap_or(0), 0);
     model.assert_no_request();
 
-    // Nothing was shown, so the request is sent again and answered.
+    // The second try is answered.
     let second = prepare(&broca).await;
     let nothing_yet = json!({"id": "cut", "choices": [], "usage": usage});
     let (reply, ()) = tokio::join!(
