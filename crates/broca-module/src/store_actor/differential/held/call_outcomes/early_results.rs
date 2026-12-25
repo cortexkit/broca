@@ -360,6 +360,32 @@ async fn an_ended_run_keeps_the_late_result_like_a_live_one() {
     }
 }
 
+/// A stop at the step's end while one call runs and one is held: the run ends when the running call
+/// has answered, and the held call's provider is asked once to give it up. An approval that nobody
+/// waits for any more would otherwise stay open.
+#[tokio::test]
+async fn a_stop_ends_the_run_and_gives_up_the_call_that_is_still_held() {
+    let step = Step::new(&["slow", "held"], &["held"]).await;
+    let side = &step.side;
+    // Reached only by a run that reports a pause for its held call.
+    let paused = RunCut::default();
+    *side.executor.after_held_pause.lock().unwrap() = Some(paused);
+    let (run, at) = (RunId("r1".into()), RunCancelAt::StepBoundary);
+    let stopped = side.registry.route_cancel_at(&side.key, run, at).await;
+    assert_eq!(stopped.unwrap(), CancelOutcome::Ack);
+    side.script().let_answer("slow");
+    step.ended("cancelled").await;
+    assert_eq!(*step.withdrawn.0.lock().unwrap(), ["held"]);
+    assert!(
+        side.executor.after_held_pause.lock().unwrap().is_some(),
+        "the run was reported as paused"
+    );
+    let records = side.records().await;
+    let ends = records.iter().filter(|r| matches!(r, Record::RunEnd(_)));
+    assert_eq!((ends.count(), step.pauses().await), (1, 0));
+    assert!(side.registry.stop_and_seal().await);
+}
+
 /// A freeze for a move lets a running turn finish, with the result that was kept before it. A
 /// result that arrives under the freeze is kept in the same way.
 #[tokio::test]
