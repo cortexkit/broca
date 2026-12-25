@@ -182,6 +182,11 @@ impl RunFacts {
 /// from a run's start record and setup parts, neither of which ever changes, under the same key
 /// and at most [`SettledRuns::CAPACITY`] of them. Tool modules ask it about a run on every call,
 /// and without the cache each answer read the run's start and setup parts again.
+///
+/// And it keeps where sends delivered into a run were placed, which their deliveries settle, under
+/// the same key with the send's own run id and at most [`SettledRuns::CAPACITY`] of them. A sender
+/// polls its send for as long as the session goes on, and without the cache each answer read the
+/// delivering step again.
 /// Why the in-memory picture index for a session was dropped.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ForgetMediaReason {
@@ -205,6 +210,7 @@ impl ForgetMediaReason {
 pub struct SettledRuns {
     inner: Mutex<SettledInner>,
     admissions: Mutex<KeptAdmissions>,
+    receipts: Mutex<KeptReceipts>,
     media: Mutex<KeptMedia>,
     media_generations: media_generation::MediaGenerations,
     pub(crate) media_indices: crate::store_reads::media_index::MediaIndices,
@@ -246,6 +252,13 @@ const MEDIA_MAX_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Default)]
 struct KeptAdmissions {
     answers: HashMap<SettledKey, Arc<broca_wire::RunAdmissionResponse>>,
+    order: VecDeque<SettledKey>,
+}
+
+/// The receipts of sends delivered into a run, oldest first in `order`.
+#[derive(Default)]
+struct KeptReceipts {
+    receipts: HashMap<SettledKey, cortexkit_role_llm_runner::send::Delivered>,
     order: VecDeque<SettledKey>,
 }
 
@@ -329,6 +342,20 @@ fn state_heap_bytes(state: &ReconciledRunState) -> usize {
 /// The session's address, its incarnation, its history version, and the run id.
 pub(crate) type SettledKey = (String, [u8; 16], u64, String);
 
+/// The key `run_id` of the session at `addr` is kept under, as `source` holds the session.
+fn settled_key<B: SessionBackend>(
+    source: &StatusSource<'_, B>,
+    addr: &str,
+    run_id: &str,
+) -> SettledKey {
+    (
+        addr.to_owned(),
+        source.head().incarnation.0,
+        source.head().history_version,
+        run_id.to_owned(),
+    )
+}
+
 impl SettledRuns {
     /// How many runs' facts are kept.
     pub fn len(&self) -> usize {
@@ -357,6 +384,7 @@ impl SettledRuns {
         Self {
             inner: Mutex::new(SettledInner::default()),
             admissions: Mutex::new(KeptAdmissions::default()),
+            receipts: Mutex::new(KeptReceipts::default()),
             media: Mutex::new(KeptMedia::default()),
             media_generations: Default::default(),
             media_indices: Default::default(),
@@ -404,6 +432,37 @@ impl SettledRuns {
             };
             kept.answers.remove(&oldest);
         }
+    }
+
+    /// The state the run under `key` ended in, when its facts are kept, also by a reader that left
+    /// out its final message: only that is missing from such facts.
+    fn ended(&self, key: &SettledKey) -> Option<RunIndexState> {
+        let inner = self.inner.lock().ok()?;
+        Some(inner.facts.get(key)?.facts.state.state.clone())
+    }
+
+    fn receipt(&self, key: &SettledKey) -> Option<cortexkit_role_llm_runner::send::Delivered> {
+        self.receipts.lock().ok()?.receipts.get(key).cloned()
+    }
+
+    fn keep_receipt(&self, key: SettledKey, receipt: cortexkit_role_llm_runner::send::Delivered) {
+        let Ok(mut kept) = self.receipts.lock() else {
+            return;
+        };
+        if kept.receipts.insert(key.clone(), receipt).is_none() {
+            kept.order.push_back(key);
+        }
+        while kept.order.len() > self.capacity {
+            let Some(oldest) = kept.order.pop_front() else {
+                break;
+            };
+            kept.receipts.remove(&oldest);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept_receipts(&self) -> usize {
+        self.receipts.lock().unwrap().receipts.len()
     }
 
     /// The medium kept under `key` (see [`KeptMedia`]), now the most recently used.
@@ -568,8 +627,8 @@ impl SettledRuns {
             return broca_wire::MemoryCache::default();
         };
         let spare = inner.spare();
-        // The kept admissions are small and capped by count, so they count toward the estimate
-        // only, not against the byte cap the facts are kept under.
+        // The kept admissions and receipts are small and capped by count, so they count toward
+        // the estimate only, not against the byte cap the facts are kept under.
         let admissions = self.admissions.lock().map_or(0, |kept| {
             use broca_session_store::held::HeldBytes;
             kept.answers
@@ -582,6 +641,19 @@ impl SettledRuns {
                 })
                 .sum::<usize>()
         });
+        let receipts = self.receipts.lock().map_or(0, |kept| {
+            use broca_session_store::held::{serde_heap_bytes, HeldBytes};
+            use cortexkit_role_llm_runner::send::Delivered;
+            kept.receipts
+                .iter()
+                .map(|((address, _, _, run_id), receipt)| {
+                    2 * (address.heap_bytes() + run_id.heap_bytes())
+                        + std::mem::size_of::<(SettledKey, Delivered)>()
+                        + std::mem::size_of::<SettledKey>()
+                        + serde_heap_bytes(receipt)
+                })
+                .sum::<usize>()
+        });
         let media = self.media.lock().map_or(0, |kept| kept.bytes);
         let walks = self.walks.bytes();
         broca_wire::MemoryCache {
@@ -590,7 +662,7 @@ impl SettledRuns {
             counted_bytes: Some(inner.bytes as u64),
             max_bytes: Some(self.max_bytes as u64),
             // The kept media and walks count toward the estimate only: they have their own caps.
-            estimated_bytes: (inner.bytes + spare + admissions + media + walks) as u64,
+            estimated_bytes: (inner.bytes + spare + admissions + receipts + media + walks) as u64,
             ..Default::default()
         }
     }
@@ -1417,14 +1489,7 @@ async fn run_facts_from<B: SessionBackend>(
     let status_at = status_only.then(|| source.position());
     // Keep cached results tied to the import display policy used to build their reply.
     let clean_imports = crate::store_exposure::clean_imports(source.operations());
-    let key_at = |addr: &str| -> SettledKey {
-        (
-            addr.to_owned(),
-            source.head().incarnation.0,
-            source.head().history_version,
-            run_id.to_owned(),
-        )
-    };
+    let key_at = |addr: &str| settled_key(source, addr, run_id);
     let key = settled.map(|(_, addr)| key_at(addr));
     if let (Some((cache, _)), Some(key)) = (settled, &key) {
         if let Some(facts) = cache.get_for(key, status_at, Some(clean_imports)) {
@@ -3315,16 +3380,9 @@ impl Reader<'_> {
             },
             QueuedSendFate::Retracted => SendOutcome::Retracted { submission_id },
             QueuedSendFate::Delivered { run_id, mode } => {
-                let delivered = match lookup.message_receipt(own_run).await? {
-                    Some(delivered) => delivered,
-                    None => {
-                        let delivered = receipt::names_the_run(&run_id);
-                        match lookup.delivered_call_key(own_run, mode).await? {
-                            Some(key) => delivered.with_call_key(key),
-                            None => delivered,
-                        }
-                    }
-                };
+                let delivered = self
+                    .delivered_receipt(lookup, own_run, &run_id, mode)
+                    .await?;
                 self.run_outcome(lookup.source, &run_id, Some(delivered), true, status_only)
                     .await?
             }
@@ -3341,6 +3399,42 @@ impl Reader<'_> {
         }))
     }
 
+    /// The receipt of the queued send whose own run id is `own_run`, delivered by `mode` into the
+    /// run `run_id`. Once nothing the session writes can change it, and the delivery is durable,
+    /// it is kept with the facts of ended runs.
+    async fn delivered_receipt<B: SessionBackend>(
+        &self,
+        lookup: &SendLookup<'_, '_, B>,
+        own_run: &RunId,
+        run_id: &RunId,
+        mode: broca_protocol::DeliveryMode,
+    ) -> Result<cortexkit_role_llm_runner::send::Delivered, StatusError> {
+        let kept = self
+            .settled
+            .map(|(settled, addr)| (settled, settled_key(lookup.source, addr, &own_run.0)));
+        if let Some(receipt) = kept
+            .as_ref()
+            .and_then(|(settled, key)| settled.receipt(key))
+        {
+            return Ok(receipt);
+        }
+        let (receipt, stands) = match lookup.recorded_receipt(own_run).await? {
+            Some(recorded) => recorded,
+            None => {
+                let receipt = receipt::names_the_run(run_id);
+                let receipt = match lookup.delivered_call_key(own_run, mode).await? {
+                    Some(key) => receipt.with_call_key(key),
+                    None => receipt,
+                };
+                (receipt, true)
+            }
+        };
+        if let Some((settled, key)) = kept.filter(|_| stands && lookup.source.durable()) {
+            settled.keep_receipt(key, receipt.clone());
+        }
+        Ok(receipt)
+    }
+
     /// A recorded send's outcome from the state of the run carrying it, as `send_fate`'s
     /// `run_outcome` reads it. Reconciliation reports an unfinished run as active (or paused
     /// when `report_pause`), whether or not anything is running it.
@@ -3353,6 +3447,17 @@ impl Reader<'_> {
         status_only: bool,
     ) -> Result<crate::actor::SendOutcome, StatusError> {
         use crate::actor::SendOutcome;
+        // The state a run ended in is all that its end adds to the outcome.
+        let ended = self
+            .settled
+            .and_then(|(settled, addr)| settled.ended(&settled_key(source, addr, &run_id.0)));
+        if let Some(reason) = ended.as_ref().and_then(crate::actor::indexed_finish_reason) {
+            return Ok(SendOutcome::Finished {
+                run_id: run_id.clone(),
+                reason,
+                delivered,
+            });
+        }
         // Reconciliation reads an unfinished run as running, whether or not anything runs it.
         let reader = Reader {
             live: true,

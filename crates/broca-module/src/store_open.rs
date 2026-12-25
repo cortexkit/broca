@@ -1590,6 +1590,22 @@ impl StoreRuntime {
                             }
                         }
                     }
+                    // A view already loaded at the position costs nothing more.
+                    let loaded = probed.is_some_and(|view| view.position() == position);
+                    if !loaded {
+                        if let Some(reply) = self
+                            .read_open_send_status(
+                                key,
+                                class,
+                                position,
+                                request,
+                                deletion_generation,
+                            )
+                            .await
+                        {
+                            return ByActor::Answered(Ok(Box::new(reply)));
+                        }
+                    }
                     let reason = match request {
                         crate::store_reads::StoreReadRequest::Head => "session.head.actor_stored",
                         _ => request.name(),

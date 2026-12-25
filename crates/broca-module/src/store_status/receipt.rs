@@ -27,6 +27,16 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
         &self,
         run: &RunId,
     ) -> Result<Option<Delivered>, StatusError> {
+        let recorded = self.recorded_receipt(run).await?;
+        Ok(recorded.map(|(receipt, _)| receipt))
+    }
+
+    /// [`Self::message_receipt`], with whether it stands whatever the session writes next: it
+    /// doesn't while the message holding the result may yet be stored.
+    pub(super) async fn recorded_receipt(
+        &self,
+        run: &RunId,
+    ) -> Result<Option<(Delivered, bool)>, StatusError> {
         let submission = format!("sub-{}", run.0);
         let records = self.submission(run).await?.into_iter();
         let mut deliveries = records.filter_map(|(seq, record)| match record {
@@ -42,8 +52,8 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
             return Ok(None);
         };
         let mut delivered = Delivered::new(delivered_as::STEP);
-        let mid = match message.mid {
-            Some(mid) => Some(mid),
+        let (mid, stands) = match message.mid {
+            Some(mid) => (Some(mid), true),
             None => self.results_since(seq, &delivery).await?,
         };
         if let Some(mid) = mid {
@@ -52,18 +62,19 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
         if let Some(key) = message.call_key {
             delivered = delivered.with_call_key(key);
         }
-        Ok(Some(delivered))
+        Ok(Some((delivered, stands)))
     }
 
     /// The id of the message holding the result that `delivery`, recorded at `seq`, rode on, once
-    /// that message is stored. The start of the call's batch announced its id.
+    /// that message is stored, and whether that answer stands. The start of the call's batch
+    /// announced its id.
     async fn results_since(
         &self,
         seq: u64,
         delivery: &Delivery,
-    ) -> Result<Option<String>, StatusError> {
+    ) -> Result<(Option<String>, bool), StatusError> {
         let Some(call) = &delivery.tool_call_id else {
-            return Ok(None);
+            return Ok((None, true));
         };
         let step = self.step_through(seq).await?;
         let announced = step.iter().rev().find_map(|(_, record)| match record {
@@ -71,7 +82,7 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
             _ => None,
         });
         let Some(announced) = announced else {
-            return Ok(None);
+            return Ok((None, true));
         };
         let end = self.source.next_seq();
         let mut first = seq + 1;
@@ -80,16 +91,16 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
             for (_, record) in self.source.records_between(first, last, false).await? {
                 match record {
                     Record::EntryFacts(facts) if facts.mid == announced => {
-                        return Ok(Some(announced));
+                        return Ok((Some(announced), true));
                     }
                     // A batch's results are stored before the model is asked again.
-                    Record::StepStart(_) | Record::RunStart(_) => return Ok(None),
+                    Record::StepStart(_) | Record::RunStart(_) => return Ok((None, true)),
                     _ => {}
                 }
             }
             first = last + 1;
         }
-        Ok(None)
+        Ok((None, false))
     }
 
     /// Where the steer at `seq`, which joined `joined`, was delivered: the first model step after

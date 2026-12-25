@@ -6,7 +6,7 @@ use broca_session_store::synthetic::{self, Shape};
 
 use super::*;
 
-fn steer(id: &str) -> Record {
+pub(super) fn steer(id: &str) -> Record {
     Record::Steer(Steer {
         input: Vec::new(),
         written_at_ms: None,
@@ -98,7 +98,12 @@ async fn a_steer_that_waited_past_its_run_names_the_run_that_took_it() {
     assert_eq!(reply["delivered"], json!({"as": "turn", "ref": "run-0000"}));
 }
 
-fn delivery(id: &str, mode: &str, call: Option<&str>, message: Option<DeliveredMessage>) -> Record {
+pub(super) fn delivery(
+    id: &str,
+    mode: &str,
+    call: Option<&str>,
+    message: Option<DeliveredMessage>,
+) -> Record {
     Record::Delivery(Delivery {
         submission_id: format!("sub-{id}"),
         run_id: "run-0000".into(),
