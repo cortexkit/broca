@@ -177,6 +177,7 @@ impl Export {
             if setup && destination.exists() {
                 continue;
             }
+            activation_step()?;
             match std::fs::read(&source) {
                 Ok(actual) if actual == *bytes => {
                     let parent = destination.parent().unwrap();
@@ -196,6 +197,41 @@ impl Export {
             }
         }
         Ok(())
+    }
+}
+
+/// Called before each durable step of an activation. It does nothing, except in a test that ends
+/// the activation there (see `stops`), which leaves on disk what a crash would.
+pub fn activation_step() -> std::io::Result<()> {
+    #[cfg(any(test, feature = "fs-override"))]
+    stops::reached()?;
+    Ok(())
+}
+
+/// Ends an activation before a chosen step, for tests of what a crash there leaves behind.
+#[cfg(any(test, feature = "fs-override"))]
+pub mod stops {
+    use std::sync::Mutex;
+
+    static LEFT: Mutex<Option<usize>> = Mutex::new(None);
+
+    /// Lets `steps` more steps of this process's activations happen and fails every one after
+    /// them; with `None`, all of them happen again.
+    pub fn after(steps: Option<usize>) {
+        *LEFT.lock().unwrap() = steps;
+    }
+
+    pub(super) fn reached() -> std::io::Result<()> {
+        match LEFT.lock().unwrap().as_mut() {
+            Some(0) => Err(std::io::Error::other(
+                "the activation was stopped by a test",
+            )),
+            Some(left) => {
+                *left -= 1;
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 }
 
@@ -390,7 +426,7 @@ fn same_bytes(path: &Path, expected: &[u8], buffer: &mut [u8]) -> Result<bool, E
     }
 }
 
-fn parse_id(value: &str) -> Result<Id128, Error> {
+pub(super) fn parse_id(value: &str) -> Result<Id128, Error> {
     if value.len() != 32 {
         return Err(invalid("log id length"));
     }

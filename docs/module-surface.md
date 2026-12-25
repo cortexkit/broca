@@ -3693,6 +3693,9 @@ principal and the scope that the daemon stamped on the route.
   `harness_move_started`. For any other move it changes nothing and answers `{}`.
 - Every request can be repeated after a lost answer or a restart, and gets the answer it would have
   had.
+- `sealed_history.release_part` doesn't wait for a chat that moved to another computer or into an
+  archive, although the copy that stayed behind still lists the part. It answers `transient` while a
+  move is bringing the part here.
 
 **With the setting off,** broca still answers what ends a move: `harness_move.abort` for a session
 that a move has ever frozen or that a move has brought to broca, `sealed_history.leave` for a

@@ -379,7 +379,10 @@ pub trait LineageOpener: Send + Sync {
     fn check_move(&self, key: &LineageKey, write: bool) -> Result<(), OpenError> {
         match self.store_holding(key)? {
             Some(store) => store.check_move(key, write),
-            None => Ok(()),
+            None => match self.store_slot().runtime().filter(|_| write) {
+                Some(store) => store.check_part_arrives(key),
+                None => Ok(()),
+            },
         }
     }
     /// [`check_move`](Self::check_move) for a request that only asks what became of a message

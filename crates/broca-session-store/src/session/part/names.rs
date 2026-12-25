@@ -45,6 +45,18 @@ impl PartSession {
         })
     }
 
+    /// The locator of a part in the session of `triple` at `addr`.
+    pub fn locator(addr: &SessionAddr, triple: &SessionTriple) -> String {
+        format!("{LOCATOR}.{}.{}", addr.0, identity(triple))
+    }
+
+    /// The address that `locator` names. A locator alone doesn't say which session was at that
+    /// address, so compare it with [`Self::locator`] of the one found there.
+    pub fn addr_in(locator: &str) -> Result<SessionAddr, PartError> {
+        let any_incarnation = "0".repeat(INCARNATION_LEN);
+        Self::of(locator, &any_incarnation).map(|part| part.addr)
+    }
+
     pub fn addr(&self) -> &SessionAddr {
         &self.addr
     }
@@ -111,7 +123,7 @@ pub(super) fn identity(triple: &SessionTriple) -> String {
 }
 
 pub(super) fn locator(addr: &SessionAddr, head: &Head) -> String {
-    format!("{LOCATOR}.{}.{}", addr.0, identity(&head.triple))
+    PartSession::locator(addr, &head.triple)
 }
 
 pub(super) fn incarnation(id: &Id128) -> String {

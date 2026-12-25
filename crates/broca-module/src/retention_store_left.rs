@@ -3,6 +3,7 @@
 
 use super::*;
 use broca_records::move_fence::left;
+use broca_session_store::head::SessionTriple;
 
 impl RetentionService {
     /// Deletes the session `key`, the incarnation `incarnation` of it that was left, as an
@@ -74,7 +75,8 @@ impl RetentionService {
     /// Finishes what [`Self::delete_left_session`] began at `addr` when it stopped after the
     /// session's head was gone: removes the files left of the session, then its mark. With
     /// `incarnation`, only when the mark names that one. Answers whether there was a mark to
-    /// remove. A session that is still there, or that can't be looked for, is left alone.
+    /// remove. A session that is still there, or that can't be looked for, is left alone, and so is
+    /// one that a move is bringing here: its mark comes before its head.
     pub(crate) fn finish_left_deletion(
         &self,
         runtime: &StoreRuntime,
@@ -88,6 +90,18 @@ impl RetentionService {
         };
         if incarnation.is_some_and(|incarnation| mark.incarnation != incarnation)
             || runtime.stored_incarnation(addr)?.is_some()
+        {
+            return Ok(false);
+        }
+        let triple = SessionTriple {
+            project_root: mark.triple.project_root.clone(),
+            harness: mark.triple.harness.clone(),
+            session: mark.triple.session.clone(),
+        };
+        if runtime
+            .part_arrives_with(addr, &triple)
+            .map_err(|error| error.to_string())?
+            .is_some()
         {
             return Ok(false);
         }
