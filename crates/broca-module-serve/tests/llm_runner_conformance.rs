@@ -3993,9 +3993,7 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::HooksAtAcceptance,
             // role.describe declares hook_structured.
             Capability::HookStructured,
-            // Off: Capability::ToolResultHooksFirst. One of its cases expects the error code of a
-            // failed result that wasn't cut to be stored, and Model Runner stores none. The other
-            // cases run by themselves: see `tool_results`.
+            Capability::ToolResultHooksFirst,
             Capability::Serves,
             Capability::HostHistory,
             Capability::HistoryDisplay,

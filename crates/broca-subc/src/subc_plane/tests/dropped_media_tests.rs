@@ -279,7 +279,8 @@ async fn tool_result_v1_valid_replies_store_and_render_like_legacy() {
 #[tokio::test]
 async fn tool_result_v1_aft_shaped_text_and_errors_preserve_stored_bytes() {
     // These paired bodies follow the AFT tool provider's encoder: structured fields are the native response,
-    // while only a negotiated error adds errorCode. Neither side field changes stored text.
+    // while only a negotiated error adds errorCode. Neither side field changes stored text, output
+    // bytes or model request bytes; a negotiated `errorCode` is kept beside them in `provider_error_code`.
     let cases: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/content_v1/aft_replies.json"
     ))
@@ -287,12 +288,34 @@ async fn tool_result_v1_aft_shaped_text_and_errors_preserve_stored_bytes() {
     for case in cases.as_array().unwrap() {
         let legacy = record_reply(case["legacy"].clone(), false).await;
         let v1 = record_reply(case["v1"].clone(), true).await;
+        assert_eq!(legacy.provider_error_code, None, "{}", case["name"]);
         assert_eq!(
-            serde_json::to_vec(&v1).unwrap(),
-            serde_json::to_vec(&legacy).unwrap(),
+            v1.provider_error_code.as_deref(),
+            case["v1"]
+                .get("errorCode")
+                .and_then(serde_json::Value::as_str),
             "{}",
             case["name"]
         );
+        let mut v1_json = serde_json::to_value(&v1).unwrap();
+        v1_json
+            .as_object_mut()
+            .unwrap()
+            .remove("provider_error_code");
+        assert_eq!(
+            v1_json,
+            serde_json::to_value(&legacy).unwrap(),
+            "{}",
+            case["name"]
+        );
+        if v1.provider_error_code.is_none() {
+            assert_eq!(
+                serde_json::to_vec(&v1).unwrap(),
+                serde_json::to_vec(&legacy).unwrap(),
+                "{}",
+                case["name"]
+            );
+        }
         assert_eq!(
             crate::content_v1::tests::render_model_request(v1),
             crate::content_v1::tests::render_model_request(legacy)

@@ -1066,4 +1066,48 @@ mod tests {
         );
         assert_eq!(render(&settled("later_kind")), None);
     }
+
+    #[test]
+    fn a_short_late_error_keeps_its_code_and_runner_terminals_keep_theirs() {
+        let id = broca_protocol::ToolCallId("late-code".into());
+        let coded = settled(kinds::RESULT).with_result(json!({
+            "content": [{"type": "text", "text": "failed"}],
+            "isError": true,
+            "errorCode": "not_found"
+        }));
+        let result = crate::content_v1::stored(late_entry_tool_result(&id, &coded).unwrap());
+        assert!(result.is_error);
+        assert_eq!(result.cut, None);
+        assert_eq!(result.provider_error_code.as_deref(), Some("not_found"));
+        assert_eq!(result.output, broca_protocol::ToolOutput::error("failed"));
+
+        // Over-long code on a late answer: dropped, not cut, and the text is not cut either.
+        let too_long = settled(kinds::RESULT).with_result(json!({
+            "content": [{"type": "text", "text": "failed"}],
+            "isError": true,
+            "errorCode": "a".repeat(129)
+        }));
+        let dropped = crate::content_v1::stored(late_entry_tool_result(&id, &too_long).unwrap());
+        assert!(dropped.is_error);
+        assert_eq!(dropped.cut, None);
+        assert_eq!(dropped.provider_error_code, None);
+        assert_eq!(dropped.output, broca_protocol::ToolOutput::error("failed"));
+
+        // The runner's own terminal entries never take a `provider_error_code`.
+        for entry in [
+            settled(kinds::NOT_STARTED).with_reason("restart_before_dispatch"),
+            settled(kinds::EXPIRED),
+            settled(kinds::RESULT)
+                .with_reduced(true)
+                .with_outcome("completed"),
+        ] {
+            let runner = crate::content_v1::stored(late_entry_tool_result(&id, &entry).unwrap());
+            assert!(runner.is_error);
+            assert_eq!(runner.provider_error_code, None);
+            assert!(serde_json::to_value(&runner)
+                .unwrap()
+                .get("provider_error_code")
+                .is_none());
+        }
+    }
 }

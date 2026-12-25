@@ -648,7 +648,9 @@ pub struct ToolResult {
     /// What intake omitted from this output, absent for uncut or older results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut: Option<ResultCut>,
-    /// The provider's code on a cut error, separate from model text and runner errors.
+    /// A failed tool result's own `errorCode`, separate from model text and runner errors. Kept
+    /// whether the result was cut or not when it fits [`PROVIDER_ERROR_CODE_MAX_BYTES`] of printable
+    /// ASCII without spaces; left out otherwise. Runner error codes stay in [`ToolOutput::Error`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_error_code: Option<String>,
     /// Whether the call ended before its tool ran because it was refused (by a pre-tool hook, the
@@ -766,6 +768,22 @@ pub fn bound_module_unavailable_detail(detail: &str) -> String {
         line.truncate(end);
     }
     line
+}
+
+/// The most bytes of a tool's `errorCode` that [`ToolResult::provider_error_code`] keeps. A tool
+/// chooses this string, and a result that stores a code carries it on every read of that message.
+pub const PROVIDER_ERROR_CODE_MAX_BYTES: usize = 128;
+
+/// `code` when it is fit to store in [`ToolResult::provider_error_code`]: at most
+/// [`PROVIDER_ERROR_CODE_MAX_BYTES`] bytes, all printable ASCII with no spaces (bytes `0x21..=0x7E`).
+/// A code outside that is dropped rather than shortened, and an absent or empty code stays absent.
+pub fn bounded_provider_error_code(code: Option<&str>) -> Option<String> {
+    code.filter(|code| {
+        !code.is_empty()
+            && code.len() <= PROVIDER_ERROR_CODE_MAX_BYTES
+            && code.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    })
+    .map(str::to_owned)
 }
 
 impl ToolOutput {
@@ -1117,6 +1135,40 @@ pub(crate) fn is_generated_image_notice(line: &str) -> bool {
             serde::de::value::Error,
         >::new(reason))
         .is_ok()
+}
+
+#[cfg(test)]
+mod provider_error_code_bound_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_provider_error_code_keeps_128_printable_bytes_and_drops_the_rest() {
+        let exact = "a".repeat(PROVIDER_ERROR_CODE_MAX_BYTES);
+        assert_eq!(
+            bounded_provider_error_code(Some(&exact)).as_deref(),
+            Some(exact.as_str())
+        );
+        let too_long = "a".repeat(PROVIDER_ERROR_CODE_MAX_BYTES + 1);
+        for dropped in [
+            too_long.as_str(),
+            "",
+            "code with space",
+            "tab\tin",
+            "line\nend",
+            "snow☃",
+        ] {
+            assert_eq!(
+                bounded_provider_error_code(Some(dropped)),
+                None,
+                "{dropped:?}"
+            );
+        }
+        assert_eq!(bounded_provider_error_code(None), None);
+        assert_eq!(
+            bounded_provider_error_code(Some("err-1:part")).as_deref(),
+            Some("err-1:part")
+        );
+    }
 }
 
 #[cfg(test)]
