@@ -150,7 +150,7 @@ The catalog is served by `fusiform` and cached on disk at
 `$BROCA_STATE_ROOT/catalog/fusiform-lkg.json`. The LKG survives restarts and the
 poller refreshes it every 30 minutes. A new state root needs a catalog before it
 can serve models. After such a start the poller reads again every 2 minutes for the
-first 10, because a newly installed `fusiform` serves its current models before the
+first 10 minutes, because a newly installed `fusiform` serves its current models before the
 rows it derives from the price history.
 
 Either of these satisfies it:
@@ -1041,9 +1041,9 @@ metered, as does a plan answer whose `charge_basis_until_ms` has passed. Prices 
 from the catalog.
 Resuming a run keeps the recorded speed. If its required prices are no longer available,
 broca stops before sending with `service_tier_unavailable`, also between two attempts of one
-request. A run already paused on the Spending Tracker's verdict ends that way too once its level
-is gone, and stays paused while broca cannot rebuild its estimate for any other reason.
-Flex reserves at the Standard price, though it needs its own.
+request. A run already paused on the Spending Tracker's verdict ends that way too once the prices of
+its speed are gone, and stays paused while broca cannot rebuild its estimate for any other reason.
+Flex reserves at the Standard price, but only while the catalog also has a Flex price.
 
 If the catalog has no Standard price for the model, broca can't estimate the step. To a Spending
 Tracker that declares `budget-unpriced/v1` and `budget-unpriced-extend/v1` it says so: the step's
@@ -2171,7 +2171,7 @@ keep their existing behavior and omit this diagnostic.
   provider's limit, routing can have one of the person's saved resets used, and meanwhile
   answers with `detail.waiting_for: saved_reset` and a time to ask again. Broca waits for it in
   two places. A send in the queue whose run is refused with `no_route`,
-  `detail.reason: concurrency_full` and that member stays queued: its sender hears `pending`,
+  `detail.reason: concurrency_full` and this `waiting_for` stays queued: its sender hears `pending`,
   `session.send_status` keeps saying `pending`, and its run is asked for again under the same
   run id. The session stays open and takes every command. Later sends queue behind it, an
   interrupting send goes ahead at once, `session.retract` takes it back, and `run.cancel`
@@ -2943,7 +2943,7 @@ Upload appends are strictly contiguous; replaying a chunk refuses
 codes (`unknown_upload`, `upload_gone`, `upload_not_committed`) instead of reporting a failed
 session open. A send carrying a kind the model cannot accept is refused before admission.
 
-Uploads are limited to 128 and 512 MiB for one session and 4 GiB for all of them. An upload counts
+One session can have 128 uploads with 512 MiB together, and all sessions together 4 GiB. An upload counts
 from its `session.upload_begin` until it expires, one hour after its commit, or until a send that
 names it is accepted. It stays readable for the whole hour, so another send can name it again.
 
@@ -3592,7 +3592,8 @@ principal and the scope that the daemon stamped on the route.
   runner has to know to go on with the chat, for broca's own store and for each store of the chat's
   earlier parts, including those that the move itself adds. It is absent while the head of one
   earlier part can't be read. A freeze with `sealed` answers the same as `sealed.formats`, and is
-  refused `transient` while they can't be told. A run that still goes on can add a name in between.
+  refused `transient` while they can't be told. While a run still goes on, it can add a name between
+  two such answers.
 - While a chat is frozen, `session.send` is refused `session_moving` and reads are answered. What
   the chat had accepted before runs to its end.
 - An export stores only a receipt. Each page is cut from a package made again from the frozen
@@ -3911,9 +3912,9 @@ stable `reason=request_cap` note. It chooses anew for each request from the whol
 that keeps the choice the same from step to step, so the cached prompt survives:
 
 1. Some providers take large images only up to a number of images in a request, for example none
-   over 3,000 pixels once there are more than 20. When that is the only broken limit, the images over
-   the side length go, all at once, if they are at most a quarter of the number and the model has
-   answered since each of them arrived.
+   over 3,000 pixels once there are more than 20. When that is the only broken limit, the images
+   over the side length are left out, all at once, if they are at most a quarter of the number and
+   the model has answered since each of them arrived.
 2. Otherwise the oldest go, as many as the request is over the limit, rounded up to a multiple of a
    quarter of the limit. At a limit of 100 images, the 101st makes the oldest 25 go, and the next
    change comes with the 126th. Bytes go in the same steps.

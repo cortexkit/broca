@@ -37,8 +37,8 @@ pub fn vault_wait_said() -> bool {
     VAULT_WAIT_SAID
 }
 
-/// Records the wait on this thread until the returned value is dropped, and tells it too when
-/// `said`. Only on this thread, because tests of one process run beside each other, and those that
+/// Until the returned value is dropped, a send's wait for the vault is recorded on this thread, and
+/// with `said` its sender is told, too. Only on this thread, because tests of one process run beside each other, and those that
 /// check the build with the switches off must not see it. An actor under `#[tokio::test]` runs on
 /// its test's thread.
 #[cfg(all(debug_assertions, feature = "test-vault-wait"))]
