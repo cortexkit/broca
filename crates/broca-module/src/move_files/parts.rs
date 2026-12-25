@@ -200,7 +200,8 @@ impl FileCutArtifacts {
     ///
     /// First of all come the marks of the sessions that were left, so that none of them can run
     /// for a moment. Then the names that say which session needs which part, so that none is
-    /// deleted before the session that needs it is here. Then the files, the parts' before the
+    /// deleted before the session that needs it is here, and that these parts may still be on
+    /// their way. Then the files, the parts' before the
     /// chats' that read them, and each session's head last.
     pub(super) async fn activate_all(
         &self,
@@ -232,6 +233,12 @@ impl FileCutArtifacts {
             let needs = needs.iter().map(|(addr, parts)| (&parts[..], addr));
             Some(runtime.name_parts_of(needs).await.map_err(unavailable)?)
         };
+        if !needs.is_empty() {
+            moves::activation_step().map_err(unavailable)?;
+            let parts = needs.iter().flat_map(|(_, parts)| parts);
+            crate::store_open::awaited_parts::expect(&self.state_root, parts)
+                .map_err(unavailable)?;
+        }
         let (parts, chats): (Vec<_>, Vec<_>) = plans.iter().partition(|plan| plan.is_part());
         for plan in parts.iter().chain(&chats) {
             self.store_apply(cut, plan, Op::Activate, request).await?;

@@ -2471,6 +2471,7 @@ fn open_error(key: &BindIdentity, error: SessionError, create: bool) -> OpenErro
     ))
 }
 
+pub(crate) mod awaited_parts;
 pub(crate) mod moved_here;
 pub mod recovery;
 pub(crate) mod recovery_index;

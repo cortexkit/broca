@@ -1,5 +1,7 @@
 //! What a computer does with the parts of a chat that came to it.
 use super::source::deletes;
+#[cfg(feature = "test-clock")]
+use super::whole::{carry, known};
 use super::*;
 use broca_session_store::record::{Retention, RetentionEvent};
 use cortexkit_role_llm_runner::session_retention::{Keep, RetentionPolicy};
@@ -94,4 +96,90 @@ async fn a_part_in_another_storage_root_is_refused() {
     let class = runtime.class_of(&chat.lived).unwrap();
     assert_eq!(class, Some(StorageClass::Ordinary));
     assert_differs(&refused(&chat, &only, "participant_failed").await);
+}
+
+/// A chat whose third part is in the store of another module, and that part.
+#[cfg(feature = "test-clock")]
+async fn with_their_part(chat: &Switched) -> (BindIdentity, EarlierPart) {
+    let away = &chat.away;
+    let start = first_start(&open(away, &chat.lived).await).await;
+    // Written here like any session, and then moved to where the other module keeps its own.
+    let theirs = away.session("theirs");
+    go_on(away, &theirs, &chat.parts).await;
+    for text in ["seventh", "eighth", "ninth"] {
+        say(away, &theirs, &start, text, false).await;
+    }
+    let mut part = leave(away, &theirs).await;
+    part.store = THEIR_STORE.into();
+    let own = StorageClass::Durable.store_root(&away.root);
+    for (path, bytes) in away.stored(&theirs) {
+        let to = away
+            .root
+            .join(THEIR_STORE)
+            .join(path.strip_prefix(&own).unwrap());
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(to, bytes).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+    left::remove_left(&away.root, &addr(&theirs).0).unwrap();
+    let mut parts = chat.parts.clone();
+    parts.push(part.clone());
+    let last = away.session("last");
+    go_on(away, &last, &parts).await;
+    say(away, &last, &start, "ninth", false).await;
+    known(away, &last);
+    (last, part)
+}
+
+/// The modules of a chat put their parts in place in any order. For ten minutes after the chat
+/// arrived, a part that isn't there may be on its way, and is read as soon as it is.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn a_part_that_is_still_on_its_way_is_not_said_to_be_gone() {
+    use broca_module::serve::ServeError;
+    use broca_session_store::session::PartError;
+    let chat = switched("part-on-its-way").await;
+    let (now, part) = with_their_part(&chat).await;
+    let read = async |rig: &Rig| {
+        let from = Some(part.part.first);
+        let mut page = SessionReadRequest::new(now.clone(), from, Some(1));
+        page.include_sealed = true;
+        match rig.registry.read(page).await {
+            Ok(page) => Ok(serde_json::to_value(&page.messages).unwrap()),
+            Err(ServeError::SealedPartUnreadable { reason, .. }) => Err(reason),
+            Err(error) => panic!("{error}"),
+        }
+    };
+    let folder = |rig: &Rig| rig.root.join(THEIR_STORE);
+    let opened = read(&chat.away).await.unwrap();
+    assert!(opened.to_string().contains("seventh"), "{opened}");
+    // A chat that never moved is told at once.
+    let aside = chat.away.root.join("aside");
+    let away = chat.away.reopen().await;
+    std::fs::rename(folder(&away), &aside).unwrap();
+    assert_eq!(read(&away).await, Err(PartError::Missing));
+    std::fs::rename(&aside, folder(&away)).unwrap();
+
+    let parts = [&chat.lived, &chat.between];
+    let locator = &part.part.locator;
+    let others = json!([{"ref_kind": "thalamus-sealed-part", "ref": locator}]);
+    carry(&chat.away, &chat.home, BACK, &now, parts, others).await;
+    let clock = chat.home.root.join("test-clock");
+    let home = chat.home.reopen().await;
+    for rig in [&chat.home, &home] {
+        assert_eq!(read(rig).await, Err(PartError::Io));
+        for (offset_ms, reason) in [(9 * 60_000, PartError::Io), (601_000, PartError::Missing)] {
+            std::fs::write(&clock, json!({"offset_ms": offset_ms}).to_string()).unwrap();
+            assert_eq!(read(rig).await, Err(reason), "{offset_ms}");
+        }
+        std::fs::remove_file(&clock).unwrap();
+        assert_eq!(read(rig).await, Err(PartError::Io));
+    }
+    // The own parts are read all the while, and the other one from the moment it is there.
+    let first = SessionReadRequest::new(now.clone(), Some(1), Some(1));
+    home.registry.read(first).await.unwrap();
+    copy_tree(&folder(&chat.away), &folder(&home));
+    assert_eq!(read(&home).await.unwrap(), opened);
+    std::fs::write(&clock, json!({"offset_ms": 601_000}).to_string()).unwrap();
+    assert_eq!(read(&home).await.unwrap(), opened);
 }

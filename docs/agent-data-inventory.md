@@ -114,6 +114,12 @@ the store of another module. Such a session travels as a part, under a ref of it
   session needs which part, then the files, the parts' before the chats' and each head last. While
   it is pending, the part's locator is fenced like a session's ref: the session can't be opened to
   write, and `sealed_history.release_part` answers `transient`.
+- **A part on its way.** The modules put a chat's parts in place in any order. So `activate` notes
+  the time for every part that the chat needs (`session-store-moves/parts-awaited/`), before the
+  chat's head is in place. For ten minutes from then a read that needs a part which isn't there is
+  refused `sealed_part_unreadable` with the reason `io`, and after that with `missing`. The answer
+  isn't kept: the part is read as soon as it is there. The time is looked for only once a part is
+  missing, so other chats are told `missing` at once.
 
 Before a session's first record is written, its writer records the session's row. If the
 index can't take it, the writer creates and syncs the owner-only, content-free
