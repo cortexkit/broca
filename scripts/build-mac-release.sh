@@ -32,8 +32,7 @@ if [[ $have_rev != "$rev" || $have_lock != "$lock" ]]; then
 fi
 
 export CK_BUILD_STAMPED=1 CK_BUILD_REV=$rev CK_BUILD_LOCK_DIGEST=$lock
-# Keep only the line tables needed to map sampled addresses to source locations. Cargo normally
-# strips release debug info, so retain it until dsymutil has copied it into a detached bundle.
+# scripts/lib/mac-pack.sh moves the line tables into a dSYM. Cargo would strip them.
 export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none
 
 # Per-crate progress stays on, so long builds can refresh the watchdog.
@@ -41,24 +40,4 @@ python3 scripts/lib/cargo-watchdog.py --step "build signed release artifact" -- 
     cargo build --release --locked -p broca-module-serve --bin ck-broca --bin broca-session \
     ${features:+--features "$features"}
 
-# Save line tables before stripping the Mach-O. dsymutil reads the object files that the build left
-# here, so it has to run where the build ran. The symbol table stays in the executable for function
-# names; the detached bundle supplies the file and line information for sample/Instruments.
-release=${CARGO_TARGET_DIR:-target}/release
-rm -rf "$release/ck-broca.dSYM"
-if ! dsymutil "$release/ck-broca" -o "$release/ck-broca.dSYM"; then
-    echo "build-mac-release: dsymutil could not produce $release/ck-broca.dSYM" >&2
-    exit 2
-fi
-for program in ck-broca broca-session; do
-    if ! strip -S "$release/$program"; then
-        echo "build-mac-release: strip -S could not remove debug entries from $release/$program" >&2
-        exit 2
-    fi
-done
-
-if [[ -n $pack ]]; then
-    tar -C "$release" -cJf "$pack" --options 'xz:compression-level=6,xz:threads=4' \
-        ck-broca ck-broca.dSYM broca-session
-    ls -l "$pack"
-fi
+bash scripts/lib/mac-pack.sh "${CARGO_TARGET_DIR:-target}/release" ${pack:+"$pack"}
