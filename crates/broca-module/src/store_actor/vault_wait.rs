@@ -10,7 +10,6 @@
 
 use super::*;
 use broca_core::saved_reset_wait::LATEST_MS;
-use broca_protocol::vault_wait::{vault_wait_recorded, vault_wait_said};
 use broca_records::record::SendEndReason;
 use broca_session_store::fold::operations::{Operations, Pending};
 use broca_session_store::record::{SendWaitReason, SendWaiting};
@@ -35,7 +34,7 @@ pub(crate) fn send_awaits(
 ) -> Option<RunAwaits> {
     let mut queue = operations.queue.iter();
     let pending = queue.find(|pending| pending.submission_id == submission_id);
-    match pending.filter(|pending| vault_wait_said() && pending.first_refused_ms.is_some()) {
+    match pending.filter(|pending| pending.first_refused_ms.is_some()) {
         Some(asked) => asked
             .vault_wait()
             .map(RunAwaits::credential_vault_unavailable),
@@ -72,25 +71,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// The end of the wait that a refusal by the restarting vault at `now` leaves the send with,
-    /// stored before it counts. `None` in a build that doesn't store the wait.
+    /// stored before the wait starts counting.
     pub(super) async fn record_vault_wait(
         &mut self,
         submission: &broca_protocol::SubmissionId,
         now: u64,
-    ) -> Result<Option<u64>, String> {
+    ) -> Result<u64, String> {
         let first = self
             .pending(submission)
             .and_then(|pending| pending.first_refused_ms);
-        // A wait that a newer build began is kept as it began, also with the switch off.
-        if first.is_none() && !vault_wait_recorded() {
-            return Ok(None);
-        }
         let first_refused_ms = first.unwrap_or(now);
         if self.vault_start_limit(submission).is_none() {
             self.write_vault_wait(submission, first_refused_ms, true, now)
                 .await?;
         }
-        Ok(Some(deadline_of(first_refused_ms)))
+        Ok(deadline_of(first_refused_ms))
     }
 
     /// Something else refused the send's run and it waits for that now, so the end of its wait for
@@ -150,12 +145,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         })
     }
 
-    /// When the next queued send's wait for the vault ends. Only an end the sender was told of has
-    /// a time of its own; any other comes when the queue drains next.
+    /// When the next queued send's wait for the vault ends; the actor wakes then to end it on time.
     pub(super) fn vault_wait_deadline(&self) -> Option<u64> {
         let operations = self.session.operations();
         // A session whose chat went on in another one says so for what still waits in it.
-        if self.stopping || operations.released_at_ms.is_some() || !vault_wait_said() {
+        if self.stopping || operations.released_at_ms.is_some() {
             return None;
         }
         let queue = operations.queue.iter();
@@ -212,12 +206,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     ) -> Result<(), String> {
         self.log_vault_wait_over(submission);
         let run_id = crate::actor::run_id_of_queued(submission);
-        if !vault_wait_said() {
-            let refusal = broca_core::RunError::VaultReloadRefused(
-                "the credential vault did not come back within five minutes".into(),
-            );
-            return self.end_refused_drain(submission, &run_id, refusal).await;
-        }
         let error = crate::serve::admission_refusal::vault_unavailable_error(CAUSE);
         self.end_unstarted(
             submission,

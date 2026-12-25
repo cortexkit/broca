@@ -103,7 +103,9 @@ render config) and a `Retraction` whose `ended` says why and when its send ended
 longer trusted, and one that skipped `ended` would report the send as retracted. Before publishing
 either, the store raises the name in the state root and the authenticated session head. New runs
 freeze the id of the list their settings were read from; a run whose list has none raises nothing.
-This build does not write `ended`. It also keeps the trust id with the model catalog
+This build writes `ended` only with reason `credential_vault_unavailable`, for a queued send that
+waited in vain for the credential vault; `ended` with `catalog_withdrawn` it only reads. It also
+keeps the trust id with the model catalog
 (`catalog/fusiform-lkg.json`), with the prices of a System One batch (`system-one.db`) and with a
 call held for consent (`grants.db`), and raises the name in the state root before the first such
 write. If it can't raise the name, that write is refused.
@@ -162,9 +164,7 @@ message waits five minutes from there, and a restart of broca doesn't give it fi
 goes with its send, when that starts or ends. An older build would begin a new wait after a restart
 and could start a message whose sender was already told that it never ran. The store raises the
 name in the state root and the session head before the first such record, and before a checkpoint
-that carries one. Whether a build writes the record is one switch (`VAULT_WAIT_RECORDED` in
-`broca_protocol::vault_wait`), and it is off in this build: one that only reads the record has to be
-out for one release first.
+that carries one. Builds from 0.4.285 on read it, and builds from 0.4.286 on write it.
 
 A message that didn't start within those five minutes ends as one whose model list was withdrawn
 does: one `Retraction` holds its run's error and why it ended undelivered (`ended`, with the reason

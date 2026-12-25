@@ -173,37 +173,33 @@ async fn a_closed_chats_send_says_that_it_waits_for_the_vault() {
         "party": "runner", "reason": "credential_vault_unavailable",
         "since_ms": 5_000, "deadline_ms": 305_000,
     });
-    for told in [true, false] {
-        let _switches = broca_protocol::vault_wait::record_vault_wait_for_test(told);
-        let m = closed_run().await;
-        let mut records = vec![
-            ordered("wait", None),
-            queued("wait", json!({"send_awaits": restart})),
-        ];
-        for (waiting, expected) in [
-            (None, Some(&restart)),
-            (Some(true), Some(&vault)),
-            (Some(false), None),
-            (Some(true), Some(&vault)),
-        ] {
-            records.extend(waiting.map(|waiting| {
-                Record::SendWaiting(SendWaiting {
-                    submission_id: "sub-wait".into(),
-                    reason: SendWaitReason::CredentialVaultUnavailable,
-                    first_refused_ms: 5_000,
-                    waiting,
-                    at_ms: 6_000,
-                })
-            }));
-            let mut writer = m.writer().await;
-            writer.append(&records, true).await.unwrap();
-            writer.close().await.unwrap();
-            records.clear();
-            compared(&m, &run("wait"), "pending").await;
-            let reply = compared(&m, &send("wait", "wait", None), "pending").await;
-            let expected = if told { expected } else { Some(&restart) };
-            assert_eq!(reply.get("send_awaits"), expected, "{told} {waiting:?}");
-        }
+    let m = closed_run().await;
+    let mut records = vec![
+        ordered("wait", None),
+        queued("wait", json!({"send_awaits": restart})),
+    ];
+    for (waiting, expected) in [
+        (None, Some(&restart)),
+        (Some(true), Some(&vault)),
+        (Some(false), None),
+        (Some(true), Some(&vault)),
+    ] {
+        records.extend(waiting.map(|waiting| {
+            Record::SendWaiting(SendWaiting {
+                submission_id: "sub-wait".into(),
+                reason: SendWaitReason::CredentialVaultUnavailable,
+                first_refused_ms: 5_000,
+                waiting,
+                at_ms: 6_000,
+            })
+        }));
+        let mut writer = m.writer().await;
+        writer.append(&records, true).await.unwrap();
+        writer.close().await.unwrap();
+        records.clear();
+        compared(&m, &run("wait"), "pending").await;
+        let reply = compared(&m, &send("wait", "wait", None), "pending").await;
+        assert_eq!(reply.get("send_awaits"), expected, "{waiting:?}");
     }
 }
 

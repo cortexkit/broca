@@ -2237,21 +2237,21 @@ keep their existing behavior and omit this diagnostic.
   seconds, doubling to 60, for up to 10 minutes of time in which this computer has a network (see
   "Waiting without a network"; a queued send has no provider host yet, so only
   `models.cortexkit.io`, the proxy to it if one is set, and the answers of providers count). A
-  computer's sleep doesn't count either. After that the send ends with the refusal. A vault that is reloading (the daemon refused
-  twice to forward the request to it) has 5 minutes from its first refusal instead, all of them
-  counted, with the last try at their end. Everything else is as in the wait for a saved
-  reset above: the send stays `pending`, without `send_awaits`, one send of a session waits at a
+  computer's sleep doesn't count either. After that the send ends with the refusal. A vault that
+  is reloading (the daemon refused twice to forward the request to it) has the next item's
+  five-minute rule instead, not this ten-minute window. Everything else is as in the wait for a
+  saved reset above: the send stays `pending`, without `send_awaits`, one send of a session waits at a
   time, an interrupting send goes ahead at once, `session.retract` takes it back, nothing is
   recorded, and after a restart it asks anew. Every other refusal still ends the send at once: a
   permanent one, a used-up account limit, whose refusal says when to try again, one the send may
   have caused itself, and a `transient` one that can't pass for this send: the session's scope has
   ended, or the plan change waiting to apply is damaged in the store. A send started directly is
   refused at once, as before.
-- **A queued send that waits for the credential vault, recorded and told:** this is built, but off
-  in this build, which behaves as the previous item says. Two switches turn it on
-  (`broca_protocol::vault_wait`): `VAULT_WAIT_RECORDED`, one release after the first build that
-  reads the record, and `VAULT_WAIT_SAID`, once the apps that read these answers are tested against
-  the recorded ones in `crates/broca-module-serve/tests/samples/broca-vault-wait-v1`. Then a send whose run a reloading vault refuses waits like this:
+- **A queued send that waits for the credential vault, recorded and told:** this build always
+  stores the wait and tells the sender about it; builds from 0.4.285 on can read it. Its recorded
+  answers are pinned for readers in
+  `crates/broca-module-serve/tests/samples/broca-vault-wait-v1`. A send whose run a reloading
+  vault refuses waits like this:
   - The time of the first refusal is stored with the send (`SendWaiting`, see
     [Session storage](session-store.md)) before anybody hears of the wait. Its end is five minutes
     after that, always: a later refusal, a restart of broca or another wait in between doesn't move
@@ -2334,8 +2334,9 @@ keep their existing behavior and omit this diagnostic.
     `{state: "retracted"}`, for good;
   - not delivered when its run was due, with the reason in its record: the run's own status,
     `{state: "error", error, awaits}`, where `awaits.since_ms` is when it ended. The send itself
-    answers `{state: "not_delivered", run_id, submission_id, reason}`. This build reads such a
-    record but does not write one.
+    answers `{state: "not_delivered", run_id, submission_id, reason}`. This build writes one when a
+    queued send waited in vain for the credential vault (`reason` `credential_vault_unavailable`);
+    other undelivered reasons in such a record, such as `catalog_withdrawn`, it only reads.
   An identical re-send, `send.status`, and `session.send_status` report the queued send's fate
   (§9 of the llm-runner role contract). Once delivered into X, they answer X's state with `run_id: X` and
   `delivered: {as: "step", ref: X}`. Once a send starts its own run Y, whether immediately or

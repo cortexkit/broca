@@ -1,9 +1,8 @@
-//! A queued send whose run a restarting credential vault refuses, in a build that stores the wait
-//! and, for most tests, tells the sender about it. Time is the injected test clock's. How the send
-//! waits in every other build is in `missing_helper_tests`.
+//! A queued send whose run a restarting credential vault refuses: its stored five-minute wait and
+//! what its sender is told. Time is the injected test clock's. Waits for other missing helpers are
+//! in `missing_helper_tests`.
 
 use broca_core::RunError;
-use broca_protocol::vault_wait::record_vault_wait_for_test;
 use broca_session_store::backend::SessionAddr;
 use broca_session_store::record::{SendWaitReason, SendWaiting};
 use serde_json::{json, Value};
@@ -165,82 +164,70 @@ async fn until_out(serving: &Serving, count: usize) {
 }
 
 /// The whole wait of a vault that stays away: the tries, the last one ten seconds before the end,
-/// and the end at five minutes without another one. The send behind it starts at that moment.
-/// Whether the sender is told changes what it hears, not when anything happens.
+/// and the end at five minutes without another one. The send behind it starts at that moment, and
+/// the first send's sender hears what it waits for and why it ended undelivered.
 #[tokio::test]
 async fn a_vault_that_stays_away_is_asked_until_shortly_before_the_deadline() {
-    for told in [true, false] {
-        let _switches = record_vault_wait_for_test(told);
-        let mut refusals = vec![reloads(); 10];
-        refusals.push(None);
-        let label = format!("vault-table-{told}");
-        let (fixture, serving) = Fixture::new_session(&label, refusals, &["second done"]).await;
-        let told_awaits = if told { awaits(START) } else { Value::Null };
-        assert_eq!(said(serving.message("m1", "first").await), told_awaits);
-        is_pending(&serving.message("m2", "second").await, "m2");
-        let tries = [0, 2, 6, 14, 30, 62, 122, 182, 242, 290].map(|at| START + at * SECOND);
-        for (count, at) in tries.iter().enumerate() {
-            fixture.time(at - 1);
-            serving.stays_asked(count.max(1)).await;
-            fixture.time(*at);
-            serving.until_asked(count + 1).await;
-            let status = send_status(&serving, "m1").await;
-            assert_eq!(status["state"], "pending");
-            assert_eq!(status["send_awaits"], told_awaits, "{told}: {status}");
-            // The same send again hears the same.
-            assert_eq!(said(serving.message("m1", "first").await), told_awaits);
-            assert_eq!(said(serving.message("m2", "second").await), Value::Null);
-        }
-        fixture.time(DEADLINE - 1);
-        serving.stays_asked(tries.len()).await;
-        assert_eq!(send_status(&serving, "m1").await["state"], "pending");
-        fixture.time(DEADLINE);
-        serving.until_asked(tries.len() + 1).await;
-        let expected: Vec<_> = tries
-            .iter()
-            .map(|at| ("m1".to_owned(), *at))
-            .chain([("m2".to_owned(), DEADLINE)])
-            .collect();
-        assert_eq!(serving.asked(), expected);
-
+    let mut refusals = vec![reloads(); 10];
+    refusals.push(None);
+    let (fixture, serving) = Fixture::new_session("vault-table", refusals, &["second done"]).await;
+    let told_awaits = awaits(START);
+    assert_eq!(said(serving.message("m1", "first").await), told_awaits);
+    is_pending(&serving.message("m2", "second").await, "m2");
+    let tries = [0, 2, 6, 14, 30, 62, 122, 182, 242, 290].map(|at| START + at * SECOND);
+    for (count, at) in tries.iter().enumerate() {
+        fixture.time(at - 1);
+        serving.stays_asked(count.max(1)).await;
+        fixture.time(*at);
+        serving.until_asked(count + 1).await;
         let status = send_status(&serving, "m1").await;
-        let run = run_status(&serving, "m1").await;
-        assert_eq!(run["state"], "error");
-        if told {
-            assert_eq!(status, not_delivered("m1"));
-            assert_eq!(
-                run["error"],
-                json!({
-                    "class": "credential_vault_unavailable",
-                    "message": "no credential from the credential vault within 300 seconds, so \
-                                the run never started",
-                    "provider_code": "credential_vault_unavailable",
-                    "cause": "module_reloading",
-                })
-            );
-            assert_eq!(run["awaits"]["party"], "caller");
-            assert_eq!(run["awaits"]["since_ms"], DEADLINE);
-        } else {
-            // It ends as it does in a build that stores nothing.
-            assert_eq!(status["state"], "finished");
-            assert_eq!(run["error"]["provider_code"], "transient");
-            assert_eq!(run["error"]["class"], "transient");
-        }
-        let session = serving.close().await;
-        let (started, ended) = started_and_ended(&session).await;
-        assert_eq!(started, ["m2"]);
-        assert_eq!(ended.len(), 1);
-        assert_eq!(ended[0].submission_id, "sub-m1");
-        assert_eq!(ended[0].ended.is_some(), told);
-        let records = stored(&fixture).await;
-        assert_eq!(waits(&records), [(START, true, START)], "stored once");
+        assert_eq!(status["state"], "pending");
+        assert_eq!(status["send_awaits"], told_awaits, "{status}");
+        // The same send again hears the same.
+        assert_eq!(said(serving.message("m1", "first").await), told_awaits);
+        assert_eq!(said(serving.message("m2", "second").await), Value::Null);
     }
+    fixture.time(DEADLINE - 1);
+    serving.stays_asked(tries.len()).await;
+    assert_eq!(send_status(&serving, "m1").await["state"], "pending");
+    fixture.time(DEADLINE);
+    serving.until_asked(tries.len() + 1).await;
+    let expected: Vec<_> = tries
+        .iter()
+        .map(|at| ("m1".to_owned(), *at))
+        .chain([("m2".to_owned(), DEADLINE)])
+        .collect();
+    assert_eq!(serving.asked(), expected);
+
+    let status = send_status(&serving, "m1").await;
+    let run = run_status(&serving, "m1").await;
+    assert_eq!(run["state"], "error");
+    assert_eq!(status, not_delivered("m1"));
+    assert_eq!(
+        run["error"],
+        json!({
+            "class": "credential_vault_unavailable",
+            "message": "no credential from the credential vault within 300 seconds, so \
+                        the run never started",
+            "provider_code": "credential_vault_unavailable",
+            "cause": "module_reloading",
+        })
+    );
+    assert_eq!(run["awaits"]["party"], "caller");
+    assert_eq!(run["awaits"]["since_ms"], DEADLINE);
+    let session = serving.close().await;
+    let (started, ended) = started_and_ended(&session).await;
+    assert_eq!(started, ["m2"]);
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].submission_id, "sub-m1");
+    assert!(ended[0].ended.is_some());
+    let records = stored(&fixture).await;
+    assert_eq!(waits(&records), [(START, true, START)], "stored once");
 }
 
 /// A vault that is back after half a minute starts the run, once. Nothing says a wait any more.
 #[tokio::test]
 async fn a_vault_that_comes_back_starts_the_run_once() {
-    let _switches = record_vault_wait_for_test(true);
     let (fixture, serving) =
         Fixture::new_session("vault-back", vec![reloads(); 4], &["hello"]).await;
     is_pending(&serving.message("m1", "first").await, "m1");
@@ -259,15 +246,13 @@ async fn a_vault_that_comes_back_starts_the_run_once() {
     assert_eq!((started, ended.len()), (vec!["m1".to_owned()], 0));
 }
 
-/// Nothing is stored or said by a build whose switches are off.
+/// A helper refusal that is not a proven vault reload starts no five-minute vault wait: nothing is
+/// stored, the sender is told nothing of the vault, and the session names no vault-wait format.
 #[tokio::test]
-async fn a_build_with_the_switches_off_stores_and_says_nothing() {
-    let (fixture, serving) = Fixture::new_session("vault-off", vec![reloads(); 2], &["one"]).await;
-    assert_eq!(
-        said(serving.message("m1", "first").await),
-        Value::Null,
-        "the first answer"
-    );
+async fn a_send_that_does_not_wait_for_the_vault_stores_and_names_no_wait() {
+    let (fixture, serving) =
+        Fixture::new_session("vault-not-reloading", vec![away(); 2], &["one"]).await;
+    assert_eq!(said(serving.message("m1", "first").await), Value::Null);
     assert_eq!(said(serving.message("m1", "first").await), Value::Null);
     let status = send_status(&serving, "m1").await;
     assert!(status.get("send_awaits").is_none(), "{status}");
@@ -284,7 +269,6 @@ async fn a_build_with_the_switches_off_stores_and_says_nothing() {
 /// refusal's own rule, here past the vault's five minutes, and its sender is told nothing.
 #[tokio::test]
 async fn another_helpers_refusal_ends_the_wait_for_the_vault() {
-    let _switches = record_vault_wait_for_test(true);
     let saved_reset = Some(refused(
         "no_route",
         json!({
@@ -324,7 +308,6 @@ async fn another_helpers_refusal_ends_the_wait_for_the_vault() {
 /// A refusal that no waiting can lift ends the send at once with its own code.
 #[tokio::test]
 async fn a_lasting_refusal_after_the_vaults_ends_the_send_with_its_own_code() {
-    let _switches = record_vault_wait_for_test(true);
     let lasting = Some(RunError::Config("no such model".into()));
     let (fixture, serving) =
         Fixture::new_session("vault-then-lasting", vec![reloads(), lasting], &[]).await;
@@ -344,7 +327,6 @@ async fn a_lasting_refusal_after_the_vaults_ends_the_send_with_its_own_code() {
 /// two times are announced, and past them the send ends at once.
 #[tokio::test]
 async fn a_later_refusal_by_the_vault_keeps_the_first_ones_times() {
-    let _switches = record_vault_wait_for_test(true);
     let refusals = vec![reloads(), away(), reloads(), away()];
     let (fixture, serving) = Fixture::new_session("vault-again", refusals, &[]).await;
     is_pending(&serving.message("m1", "first").await, "m1");
@@ -383,45 +365,35 @@ async fn a_later_refusal_by_the_vault_keeps_the_first_ones_times() {
 /// the send without a try.
 #[tokio::test]
 async fn a_restart_keeps_the_deadline() {
-    for told in [true, false] {
-        let _switches = record_vault_wait_for_test(told);
-        let label = format!("vault-restart-{told}");
-        let (fixture, serving) = Fixture::new_session(&label, vec![reloads()], &[]).await;
-        is_pending(&serving.message("m1", "first").await, "m1");
-        drop(serving.close().await);
-        fixture.time(DEADLINE - SECOND);
-        let serving = fixture.serve(vec![reloads(); 5], &[], None, true).await;
-        serving.until_asked(1).await;
-        let expected = if told { awaits(START) } else { Value::Null };
-        let status = send_status(&serving, "m1").await;
-        assert_eq!(status["send_awaits"], expected);
-        fixture.time(DEADLINE - 1);
-        serving.stays_asked(1).await;
-        assert_eq!(send_status(&serving, "m1").await["state"], "pending");
-        drop(serving.close().await);
-        assert_eq!(waits(&stored(&fixture).await), [(START, true, START)]);
+    let (fixture, serving) = Fixture::new_session("vault-restart", vec![reloads()], &[]).await;
+    is_pending(&serving.message("m1", "first").await, "m1");
+    drop(serving.close().await);
+    fixture.time(DEADLINE - SECOND);
+    let serving = fixture.serve(vec![reloads(); 5], &[], None, true).await;
+    serving.until_asked(1).await;
+    let status = send_status(&serving, "m1").await;
+    assert_eq!(status["send_awaits"], awaits(START));
+    fixture.time(DEADLINE - 1);
+    serving.stays_asked(1).await;
+    assert_eq!(send_status(&serving, "m1").await["state"], "pending");
+    drop(serving.close().await);
+    assert_eq!(waits(&stored(&fixture).await), [(START, true, START)]);
 
-        fixture.time(DEADLINE + SECOND);
-        let serving = fixture.serve(vec![None], &["one"], None, true).await;
-        serving.stays_asked(0).await;
-        let status = send_status(&serving, "m1").await;
-        if told {
-            assert_eq!(status, not_delivered("m1"));
-        } else {
-            assert_eq!(status["state"], "finished");
-        }
-        let session = serving.close().await;
-        let (started, ended) = started_and_ended(&session).await;
-        assert_eq!((started.len(), ended.len()), (0, 1), "{told}");
-        assert!(session.operations().queue.is_empty());
-    }
+    fixture.time(DEADLINE + SECOND);
+    let serving = fixture.serve(vec![None], &["one"], None, true).await;
+    serving.stays_asked(0).await;
+    let status = send_status(&serving, "m1").await;
+    assert_eq!(status, not_delivered("m1"));
+    let session = serving.close().await;
+    let (started, ended) = started_and_ended(&session).await;
+    assert_eq!((started.len(), ended.len()), (0, 1));
+    assert!(session.operations().queue.is_empty());
 }
 
 /// After a restart, a send that stopped waiting for the vault before it is asked for like any
 /// other, also when the vault's five minutes are long over.
 #[tokio::test]
 async fn a_restart_asks_for_a_send_that_no_longer_waits_for_the_vault() {
-    let _switches = record_vault_wait_for_test(true);
     let refusals = vec![reloads(), away()];
     let (fixture, serving) = Fixture::new_session("vault-restart-other", refusals, &[]).await;
     is_pending(&serving.message("m1", "first").await, "m1");
@@ -443,7 +415,6 @@ async fn a_restart_asks_for_a_send_that_no_longer_waits_for_the_vault() {
 /// once, never both. Which of the two depends only on the last stored wait and the clock.
 #[tokio::test]
 async fn a_restart_at_every_record_starts_the_send_once_or_ends_it_once() {
-    let _switches = record_vault_wait_for_test(true);
     let mut whole = Vec::new();
     for (label, refusals, tries) in [
         ("starts", vec![reloads(), away(), reloads()], 4),
@@ -522,7 +493,6 @@ async fn a_restart_at_every_record_starts_the_send_once_or_ends_it_once() {
 /// turn goes on as if nothing had happened.
 #[tokio::test]
 async fn the_send_ends_on_time_while_an_interrupts_run_is_going() {
-    let _switches = record_vault_wait_for_test(true);
     let fixture = Fixture::new("vault-interrupt");
     let gate = Arc::new(Notify::new());
     let refusals = vec![reloads(), None, None];
@@ -566,17 +536,10 @@ async fn the_send_ends_on_time_while_an_interrupts_run_is_going() {
 }
 
 /// A try that is still out at the deadline starts nothing, even when it brings the sign-in: the send
-/// ends on time without waiting for it. In a build that doesn't tell the sender, the send ends when
-/// the try comes back.
+/// ends on time without waiting for the try to finish.
 #[tokio::test]
 async fn a_try_that_answers_after_the_deadline_starts_nothing() {
-    for (label, told, back, ended_at) in [
-        // Released while the clock still reads the deadline, only the ended send refuses it.
-        ("at-once", true, DEADLINE, DEADLINE),
-        ("later", true, DEADLINE + SECOND, DEADLINE),
-        ("untold", false, DEADLINE + SECOND, 0),
-    ] {
-        let _switches = record_vault_wait_for_test(told);
+    for (label, back) in [("at-once", DEADLINE), ("later", DEADLINE + SECOND)] {
         let label = format!("vault-late-{label}");
         let (fixture, serving) =
             Fixture::new_session(&label, vec![reloads(), None, None], &["one", "two"]).await;
@@ -586,9 +549,7 @@ async fn a_try_that_answers_after_the_deadline_starts_nothing() {
         fixture.time(START + 2 * SECOND);
         until_out(&serving, 2).await;
         fixture.time(DEADLINE);
-        if told {
-            until_ended(&fixture, 1).await;
-        }
+        until_ended(&fixture, 1).await;
         fixture.time(back);
         serving.executor.hold.lock().unwrap().take();
         hold.notify_one();
@@ -603,7 +564,7 @@ async fn a_try_that_answers_after_the_deadline_starts_nothing() {
         assert_eq!(ended.len(), 1, "{label}");
         assert_eq!(ended[0].submission_id, "sub-m1");
         let at = ended[0].ended.as_ref().map_or(0, |ended| ended.at_ms);
-        assert_eq!(at, ended_at, "{label}");
+        assert_eq!(at, DEADLINE, "{label}");
         assert_eq!(texts(&session).await[0], "second", "{label}");
     }
 }
@@ -612,7 +573,6 @@ async fn a_try_that_answers_after_the_deadline_starts_nothing() {
 /// touches it.
 #[tokio::test]
 async fn a_run_that_started_in_time_outlives_the_deadline() {
-    let _switches = record_vault_wait_for_test(true);
     let fixture = Fixture::new("vault-in-time");
     let gate = Arc::new(Notify::new());
     let serving = fixture
@@ -720,11 +680,9 @@ async fn a_start_whose_sync_comes_back_late_has_happened() {
     assert!(reopened.operations().queue.is_empty());
 }
 
-/// When the wait can't be stored nobody hears of it, and the send ends with the refusal, as in a
-/// build without this wait.
+/// When the wait can't be stored nobody hears of it, and the send ends with the refusal.
 #[tokio::test]
 async fn a_wait_that_cannot_be_stored_ends_the_send() {
-    let _switches = record_vault_wait_for_test(true);
     let (fixture, serving) = Fixture::new_session("vault-no-store", vec![reloads()], &[]).await;
     let hold = Arc::new(Notify::new());
     *serving.executor.hold.lock().unwrap() = Some(hold.clone());
@@ -749,7 +707,6 @@ async fn a_wait_that_cannot_be_stored_ends_the_send() {
 /// What else ends a queued send comes first, and the deadline ends nothing after it.
 #[tokio::test]
 async fn taking_back_or_replacing_the_send_goes_before_its_deadline() {
-    let _switches = record_vault_wait_for_test(true);
     let keyed = json!({"modes": ["idle_start"], "dedupe_key": "status"});
     let (fixture, serving) =
         Fixture::new_session("vault-replaced", vec![reloads(); 2], &["three"]).await;
@@ -784,7 +741,6 @@ fn waiting(submission: &str) -> Record {
 /// can't be written is put off, so that the actor doesn't wake for it again at once.
 #[tokio::test]
 async fn an_expiry_and_a_move_go_first_and_a_failed_end_is_put_off() {
-    let _switches = record_vault_wait_for_test(true);
     let fixture = Fixture::new("vault-precedence");
     let (executor, mut actor) = fixture.actor(vec![reloads()], &[], None, false).await;
     let mut direct = Direct {
