@@ -476,6 +476,10 @@ send.status { send_id }
     → { state, run_id?, step?, last_error?, head: cursor, title?, usage } (state enum §14)
 ```
 
+`session.fork_ask` cleans part numbers from returned answers, including repeats, if the base run
+was set to render them and was not in final-text structured-output mode. Forks prepared before
+this rule still return the original text, and follow-up asks always carry the model's original text.
+
 `session.history` follows llm-runner §4.6 and §4.7 (`host_history`, `history_display`):
 absent `form` serves raw entries; `form: "display"` serves canonical rows with optional
 UTF-8 tool-payload `limits`. Newest pages and `before_*` seeks page backward; `from_*`

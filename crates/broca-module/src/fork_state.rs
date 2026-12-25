@@ -60,7 +60,7 @@ pub struct Ask {
     pub answer: Option<StoredAnswer>,
 }
 
-/// What an ask answered: replayed unchanged.
+/// What the model answered, before any text cleaning for callers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredAnswer {
     pub answer: String,

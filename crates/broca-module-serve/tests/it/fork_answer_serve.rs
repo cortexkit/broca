@@ -25,6 +25,7 @@ use broca_protocol::content::{AssistantMessage, ContentBlock, FinishReason};
 use broca_protocol::{
     BindIdentity, MessageId, NormalizedEvent, ProviderControl, RunId, SubmissionRequest, Usage,
 };
+use broca_provider::wire::FrozenRenderConfig;
 use cortexkit_role_llm_runner::fork_answer::{ForkAskReply, ForkAskRequest};
 use cortexkit_role_llm_runner::usage::RunUsage;
 use serde_json::{json, Value};
@@ -195,17 +196,36 @@ impl broca_core::CompactionPlane for CountingCompaction {
 
 /// A scripted provider whose every step reports the attempt a transport would: one whose request
 /// digest is that of the bytes the provider renders, so a fork can check its rebuilt base.
-struct Attempting(broca_core::provider::StubProvider);
+struct Attempting {
+    script: broca_core::provider::StubProvider,
+    frozen: Option<FrozenRenderConfig>,
+}
 
 #[async_trait]
 impl broca_core::Provider for Attempting {
+    fn render_config_blob(&self) -> Value {
+        match &self.frozen {
+            Some(frozen) => serde_json::to_value(frozen).unwrap(),
+            None => json!({"render_config": "stateless"}),
+        }
+    }
+
+    fn render_request(&self, opts: &broca_protocol::CallOptions) -> Vec<u8> {
+        match &self.frozen {
+            Some(frozen) => broca_provider::registry::wire_family(frozen.family_id)
+                .unwrap()
+                .render_with_provenance(&frozen.for_step(opts), opts, None),
+            None => broca_core::render::canonical_request_bytes(opts),
+        }
+    }
+
     async fn step(
         &self,
         step_id: broca_protocol::StepId,
         opts: &broca_protocol::request::CallOptions,
     ) -> mpsc::Receiver<NormalizedEvent> {
         let digest = broca_core::render::request_digest_hex(&self.render_request(opts));
-        let mut inner = self.0.step(step_id, opts).await;
+        let mut inner = self.script.step(step_id, opts).await;
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
             // A scripted step that fails is an attempt the provider didn't serve.
@@ -457,7 +477,10 @@ fn request(text: &str) -> SubmissionRequest {
 
 /// A plan whose `fork_callers` are `callers`.
 fn plan(identity: &str, callers: Value) -> SendPlan {
-    let plan = json!({ "fork_callers": callers });
+    send_plan(identity, json!({ "fork_callers": callers }))
+}
+
+fn send_plan(identity: &str, plan: Value) -> SendPlan {
     SendPlan {
         identity: identity.into(),
         manifest: Some(Arc::new(manifest(identity, plan))),
@@ -535,9 +558,22 @@ impl Rig {
         forks: Arc<ForkScript>,
         owns_dir: bool,
     ) -> Self {
+        Self::open_with_render_config(dir, steps, forks, owns_dir, None).await
+    }
+
+    async fn open_with_render_config(
+        dir: PathBuf,
+        steps: Vec<Vec<NormalizedEvent>>,
+        forks: Arc<ForkScript>,
+        owns_dir: bool,
+        frozen: Option<FrozenRenderConfig>,
+    ) -> Self {
         let compaction = Arc::new(CountingCompaction::default());
         let executor: Arc<dyn RunExecutor> = Arc::new(StoreLoop {
-            provider: Attempting(broca_core::provider::StubProvider::new(steps)),
+            provider: Attempting {
+                script: broca_core::provider::StubProvider::new(steps),
+                frozen,
+            },
             compaction: Arc::clone(&compaction),
             forks: Arc::clone(&forks),
         });
@@ -685,6 +721,29 @@ impl Rig {
         rig.bind(1, asker()).await;
         rig.bind(2, stranger()).await;
         rig.bind(3, owner()).await;
+        rig
+    }
+
+    async fn numbered_head(tag: &str, frozen: Option<FrozenRenderConfig>) -> Self {
+        let reply = if frozen.is_some() {
+            r#"{"answer":"head reply"}"#
+        } else {
+            "head reply"
+        };
+        let mut rig = Self::open_with_render_config(
+            scratch(tag),
+            vec![text_step("a", reply)],
+            Arc::default(),
+            true,
+            frozen,
+        )
+        .await;
+        let plan = send_plan(
+            "numbered",
+            json!({"fork_callers": [ASKER], "render_tags": true}),
+        );
+        rig.send("r1", "hello", Some(plan)).await;
+        rig.bind(1, asker()).await;
         rig
     }
 
@@ -895,6 +954,116 @@ fn texts(opts: &broca_protocol::request::CallOptions) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+const NUMBERED_ANSWER: &str = "§57481§ Yes, §3§ it does.";
+
+#[tokio::test]
+async fn a_numbered_fork_serves_the_cleaned_answer_and_replays_it_after_restart() {
+    let mut rig = Rig::numbered_head("clean-replay", None).await;
+    let fork = rig.prepare(1).await.unwrap();
+    rig.forks.answer(answered(NUMBERED_ANSWER));
+
+    let first = rig.ask(1, &fork, "one", "Does it?").await.unwrap();
+    assert!(texts(&rig.forks.calls()[0].base)
+        .iter()
+        .any(|text| text == "§1§ hello"));
+    assert_eq!(first["answer"], "Yes,  it does.");
+    assert_eq!(first["finish"], "end_turn");
+    assert_eq!(rig.ask(1, &fork, "one", "Does it?").await.unwrap(), first);
+    assert_eq!(rig.forks.calls().len(), 1);
+
+    let dir = rig.dir.clone();
+    rig.owns_dir = false;
+    rig.serve.abort();
+    assert!((&mut rig.serve).await.unwrap_err().is_cancelled());
+    drop(rig);
+    let mut restarted = Rig::open(dir, vec![], Arc::default(), true).await;
+    restarted.bind(1, asker()).await;
+    assert_eq!(
+        restarted.ask(1, &fork, "one", "Does it?").await.unwrap(),
+        first
+    );
+    assert!(restarted.forks.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_numbered_fork_carries_the_model_text_into_its_next_request() {
+    let mut rig = Rig::numbered_head("clean-carry", None).await;
+    let fork = rig.prepare(1).await.unwrap();
+    rig.forks.answer(answered(NUMBERED_ANSWER));
+    rig.ask(1, &fork, "one", "Does it?").await.unwrap();
+    rig.forks.answer(answered("More detail"));
+    rig.ask(1, &fork, "two", "How?").await.unwrap();
+
+    let calls = rig.forks.calls();
+    let request = texts(&calls[1].request);
+    assert_eq!(
+        &request[request.len() - 3..],
+        ["Does it?", NUMBERED_ANSWER, "How?"]
+    );
+}
+
+#[tokio::test]
+async fn an_unnumbered_fork_leaves_the_answer_as_written() {
+    let mut rig = Rig::head("no-clean", vec![text_step("a", "head reply")]).await;
+    let fork = rig.prepare(1).await.unwrap();
+    rig.forks.answer(answered(NUMBERED_ANSWER));
+    let reply = rig.ask(1, &fork, "one", "Does it?").await.unwrap();
+    assert_eq!(reply["answer"], NUMBERED_ANSWER);
+    assert_eq!(rig.ask(1, &fork, "one", "Does it?").await.unwrap(), reply);
+}
+
+#[tokio::test]
+async fn a_numbered_fork_preserves_final_text_structured_output() {
+    use broca_protocol::structured_output::{FrozenStructuredOutput, Mode, SchemaDelivery};
+
+    let mut frozen = broca_provider::families::openai_responses_frozen_config("gpt-4.1");
+    frozen.structured_output = Some(FrozenStructuredOutput {
+        mode: Mode::FinalText,
+        name: "result".into(),
+        schema_jcs: r#"{"type":"object"}"#.into(),
+        enforcement: "best_effort".into(),
+        reason: None,
+        profile: None,
+        delivery: SchemaDelivery::Unconstrained,
+        instructions_paragraph_break: true,
+    });
+    let mut rig = Rig::numbered_head("no-clean-final-text", Some(frozen)).await;
+    let fork = rig.prepare(1).await.unwrap();
+    let answer = r#"{"answer":"§57481§ Yes, §3§ it does."}"#;
+    rig.forks.answer(answered(answer));
+    let reply = rig.ask(1, &fork, "one", "Does it?").await.unwrap();
+    assert!(texts(&rig.forks.calls()[0].base)
+        .iter()
+        .any(|text| text == "§1§ hello"));
+    assert_eq!(reply["answer"], answer);
+    assert_eq!(rig.ask(1, &fork, "one", "Does it?").await.unwrap(), reply);
+}
+
+#[tokio::test]
+async fn a_numbered_fork_cleans_tag_only_and_tool_refused_answers_without_changing_finish() {
+    let mut rig = Rig::numbered_head("clean-finishes", None).await;
+    let fork = rig.prepare(1).await.unwrap();
+    for (ask_id, answer, expected, finish) in [
+        ("one", "§57481§", "", "end_turn"),
+        (
+            "two",
+            NUMBERED_ANSWER,
+            "Yes,  it does.",
+            "tool_call_refused",
+        ),
+    ] {
+        rig.forks.answer(ForkCallOutcome::Answered {
+            answer: answer.into(),
+            finish: finish.into(),
+            usage: usage(17, 3, 11),
+        });
+        let reply = rig.ask(1, &fork, ask_id, "Does it?").await.unwrap();
+        assert_eq!(reply["answer"], expected);
+        assert_eq!(reply["finish"], finish);
+        assert_eq!(rig.ask(1, &fork, ask_id, "Does it?").await.unwrap(), reply);
+    }
 }
 
 #[tokio::test]
