@@ -61,6 +61,10 @@ impl Rig {
         let data_home = runtime_dir.join("data-home");
         std::fs::create_dir_all(config_home.join("cortexkit")).unwrap();
         std::fs::create_dir_all(&runtime_dir).unwrap();
+        broca_test_support::save_verified_model_list(
+            &data_home,
+            &data_home.join("cortexkit/broca"),
+        );
         if let Some(bytes) = service_file {
             std::fs::write(config_home.join("cortexkit/broca.jsonc"), bytes).unwrap();
         }

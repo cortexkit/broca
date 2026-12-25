@@ -582,6 +582,15 @@ enum ProviderRoute<'a> {
     AtomicChat(&'a str),
 }
 
+/// Whether the rig's broca finds a model list that Model Catalog vouches for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelList {
+    Verified,
+    /// Neither a list nor a trust record, as on a computer whose Model Catalog never answered.
+    /// No model call can be shown with it.
+    None,
+}
+
 /// The real subc-core daemon supervising the broca module + the fake-aft tool provider.
 struct Daemon {
     child: RefCell<broca_test_support::RigChild>,
@@ -695,8 +704,15 @@ impl Daemon {
             &[],
             None,
             None,
+            ModelList::Verified,
         )
         .await
+    }
+
+    /// Boot a rig that is there to show broca without a model list and without a trust record.
+    async fn start_without_model_list(tag: &str) -> Option<Daemon> {
+        Self::start_with_env_and_aft_modules(tag, "", &[], &[], &[], None, None, ModelList::None)
+            .await
     }
 
     /// Boot the same real daemon rig with one fake-aft process per test session. The stub's
@@ -715,6 +731,7 @@ impl Daemon {
             aft_modules,
             None,
             None,
+            ModelList::Verified,
         )
         .await
     }
@@ -813,10 +830,12 @@ impl Daemon {
                 order,
             }),
             provider_route,
+            ModelList::Verified,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_with_env_and_aft_modules(
         tag: &str,
         aimock_base_url: &str,
@@ -825,6 +844,7 @@ impl Daemon {
         aft_modules: &[(&str, &str)],
         vault_seed: Option<VaultSeed>,
         provider_route: Option<ProviderRoute<'_>>,
+        model_list: ModelList,
     ) -> Option<Daemon> {
         // A test process running under subc supervision inherits that daemon's
         // attestation env (SUBC_MODULE_ID / SUBC_LAUNCH_NONCE); presenting it to THIS
@@ -895,10 +915,9 @@ impl Daemon {
         // carries no compiled-in catalog, so with no fusiform module beside it every resolution
         // refuses and the arm dies before it tests anything.
         //
-        // Deliberately NOT seeded everywhere. The health arms assert the opposite state -- that
-        // a rig with NEITHER fusiform NOR an LKG reports both sources missing -- and a blanket
-        // seed silently retires that assertion, which is how the first version of this broke
-        // them. Seeding an LKG rather than faking a fusiform module keeps the rig on a path
+        // The other rigs get a minimal list with their trust record below, except the health arm.
+        // It asserts the opposite state -- that a rig with NEITHER fusiform NOR an LKG reports
+        // both sources missing -- so it starts with `ModelList::None`. Seeding an LKG rather than faking a fusiform module keeps the rig on a path
         // production takes: a cold start with fusiform unreachable serves from this same file.
         //
         // The state root is the `broca-state` directory this rig names in the module's
@@ -954,6 +973,12 @@ impl Daemon {
                 )
                 .ok(),
             )?;
+        }
+        if model_list == ModelList::Verified {
+            broca_test_support::save_verified_model_list(
+                &runtime_dir.join("data-home"),
+                &runtime_dir.join("broca-state"),
+            );
         }
         let default_tool_module = aft_modules
             .first()
@@ -2562,7 +2587,7 @@ async fn empty_tools_send_completes_when_tool_module_rejects_binds() {
 /// A missing credentials module degrades health without preventing broca from registering.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vault_dependency_is_resolved_after_registering() {
-    let Some(daemon) = Daemon::start_with_broca_env("vault-register-first", "", &[]).await else {
+    let Some(daemon) = Daemon::start_without_model_list("vault-register-first").await else {
         return;
     };
 
@@ -2585,6 +2610,18 @@ async fn vault_dependency_is_resolved_after_registering() {
     );
     assert_eq!(
         health.metrics.unwrap()["vault"],
+        serde_json::json!("disconnected")
+    );
+}
+
+/// A send that needs the missing credentials module is refused before any run starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_without_a_credentials_module_is_refused_without_a_run() {
+    let Some(daemon) = Daemon::start_with_broca_env("vault-missing-send", "", &[]).await else {
+        return;
+    };
+    assert_eq!(
+        daemon.broca_health().await.metrics.unwrap()["vault"],
         serde_json::json!("disconnected")
     );
 

@@ -199,6 +199,10 @@ impl Rig {
         let config_path = config_home.join("cortexkit").join("subc.jsonc");
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&runtime_dir).unwrap();
+        broca_test_support::save_verified_model_list(
+            &runtime_dir.join("data-home"),
+            &runtime_dir.join("broca-state"),
+        );
         let events = dir.join("aft-events.jsonl");
         let config = serde_json::json!({
             "version": 1,

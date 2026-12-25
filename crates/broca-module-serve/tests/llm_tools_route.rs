@@ -163,6 +163,7 @@ impl Rig {
             };
         }
         std::fs::write(state.join("catalog/fusiform-lkg.json"), json!({"catalog_version":1,"resolved_at_ms":1,"source":"models.dev","models":{MODEL:row}}).to_string()).unwrap();
+        broca_test_support::save_verified_model_list(&root.join("data"), &state);
         let provider_state = Arc::new(Provider::default());
         let url = provider(provider_state.clone()).await;
         let config = root.join("config/cortexkit/broca.jsonc");

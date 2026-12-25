@@ -830,6 +830,7 @@ impl Rig {
         if let Some(stage) = stage_home {
             stage(&dir, &data_home);
         }
+        broca_test_support::save_verified_model_list(&data_home, &state_root);
 
         let sync_path = dir.join("owner-scopes.json");
         let owner_events = dir.join("owner-events.jsonl");

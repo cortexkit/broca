@@ -260,6 +260,7 @@ impl Live {
         for path in [&config.join("cortexkit"), &runtime, &data, &home] {
             std::fs::create_dir_all(path).unwrap();
         }
+        broca_test_support::save_verified_model_list(&data, &rig.root);
         let connection = runtime.join("subc-connection.json");
         let nonce = root.join("entorhinal.nonce");
         // The build directory may be on removable storage, where macOS can block exec
