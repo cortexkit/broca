@@ -25,6 +25,8 @@ use crate::LineageRegistry;
 
 #[path = "retention_store_tests/closed_view_slots.rs"]
 mod closed_view_slots;
+#[path = "retention_store_tests/damaged.rs"]
+mod damaged;
 #[path = "retention_store_tests/harness_freeze.rs"]
 mod harness_freeze;
 #[path = "retention_store_tests/leaving.rs"]

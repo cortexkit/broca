@@ -8,11 +8,11 @@ use broca_session_store::record::{Fork, ForkEvent, HarnessFrozen, Retention, Ret
 use broca_session_store::session::Carry;
 use cortexkit_role_llm_runner::session_retention::{Keep, RetentionPolicy};
 
-const CLASS: StorageClass = StorageClass::Ephemeral;
-const DAY_MS: u64 = 86_400_000;
+pub(super) const CLASS: StorageClass = StorageClass::Ephemeral;
+pub(super) const DAY_MS: u64 = 86_400_000;
 
 /// The message with ordinal `ordinal` of run `r1`, of `bytes` bytes, written at `at_ms`.
-fn message(ordinal: u64, at_ms: u64, bytes: usize) -> [Record; 2] {
+pub(super) fn message(ordinal: u64, at_ms: u64, bytes: usize) -> [Record; 2] {
     let mut records = user_message(ordinal, ordinal - 1);
     for record in &mut records {
         match record {
@@ -45,7 +45,7 @@ fn retention(event: RetentionEvent, policy: Option<serde_json::Value>) -> Record
     })
 }
 
-fn kept(keep: Keep) -> Record {
+pub(super) fn kept(keep: Keep) -> Record {
     let policy = RetentionPolicy::new(keep, 0, false, false);
     retention(
         RetentionEvent::Set,
@@ -341,8 +341,9 @@ async fn the_ledger_gives_the_deadline_the_whole_session_gives() {
 }
 
 /// What a head or a log says beside its records leaves the deadline to the whole session: a
-/// revert, a move to another computer, and a write a crash tore. The check of one that was left,
-/// or that must be recovered first, answers as a check of the whole session does.
+/// revert, a move to another computer, and a write a crash tore. The check of one that was left
+/// answers as a check of the whole session does. One that must be repaired first is decided by
+/// neither: the check leaves it to whoever opens the session.
 #[tokio::test]
 async fn a_session_whose_ledger_cannot_tell_is_checked_as_a_whole() {
     let rig = Rig::new("ledger-cannot-tell", Duration::from_secs(600)).await;
@@ -436,26 +437,22 @@ async fn a_session_whose_ledger_cannot_tell_is_checked_as_a_whole() {
         assert_eq!(deadline, None, "left, checked at {now_ms}");
     }
 
-    // The last record's bytes are damaged, so the session is recovered before it is read.
+    // The last record's bytes are damaged, so the session is repaired before anything can be told
+    // from it, though its policy made it due.
     let key = seeded("damaged").await;
     let path = log(&key).await;
     let mut bytes = std::fs::read(&path).unwrap();
     let last = bytes.len() - 20;
     bytes[last] ^= 0xff;
     std::fs::write(&path, &bytes).unwrap();
-    let whole = rig
-        .runtime
-        .current_view(&key)
-        .await
-        .map(|_| ())
-        .unwrap_err();
+    assert!(rig.runtime.current_view(&key).await.is_err());
     let checked = rig
         .runtime
-        .expiry_with_view(&key, None, due, false, Some(&restarted(&rig)), None)
+        .expiry_with_position(&key, None, due, false, Some(&restarted(&rig)), None)
         .await
-        .map(|_| ())
-        .unwrap_err();
-    assert_eq!(format!("{checked:?}"), format!("{whole:?}"));
+        .unwrap();
+    assert!(checked.needs_repair);
+    assert_eq!((checked.deadline, checked.view.is_some()), (None, false));
 }
 
 /// The expiry check of a chat with a large sealed history reads none of its messages: it answers
@@ -511,7 +508,7 @@ async fn the_expiry_check_of_a_long_chat_reads_no_message() {
 }
 
 /// Removes the sealed transcript segments of the session `key`, and says how many there were.
-fn remove_messages(rig: &Rig, key: &BindIdentity) -> usize {
+pub(super) fn remove_messages(rig: &Rig, key: &BindIdentity) -> usize {
     let mut folders = vec![rig.ephemeral().join("objects").join(addr(key).0)];
     let mut removed = 0;
     while let Some(folder) = folders.pop() {
@@ -596,4 +593,47 @@ async fn a_read_that_overlaps_an_open_keeps_no_view() {
     };
     assert_eq!(entries.len(), 4);
     assert_eq!(rig.runtime.views().usage(), (0, 0), "after the read");
+}
+
+/// The first pass after a start reads the deadline of a chat that isn't due from its ledger too:
+/// it decides chats whose messages it could not have read, and keeps what it found.
+#[tokio::test]
+async fn a_pass_over_long_chats_that_are_not_due_reads_no_message() {
+    let rig = Rig::new("pass-long-chats", Duration::from_secs(600)).await;
+    let mut chats = Vec::new();
+    for (name, seconds, last, due) in [
+        ("seconds", Some(SECONDS), vec![], DEADLINE_MS),
+        ("days", None, vec![kept(Keep::days(1))], ENDED_MS + DAY_MS),
+        (
+            "days, again",
+            None,
+            vec![kept(Keep::days(1))],
+            ENDED_MS + DAY_MS,
+        ),
+    ] {
+        let key = rig.key(name);
+        seed_cut(&rig, &key, &chat(seconds, ENDED_MS, last), true).await;
+        assert!(remove_messages(&rig, &key) > 0, "{name}: sealed messages");
+        chats.push((key, due));
+    }
+    let deleted = rig
+        .service
+        .sweep_store(&rig.runtime, DEADLINE_MS - 1, true)
+        .await;
+    assert!(deleted.is_empty());
+    assert_eq!(rig.service.unreadable_sessions(), 0);
+    for (key, due) in &chats {
+        let at = position(&rig, key).await;
+        let known = rig.service.kept_deadline(&addr(key).0, &at);
+        assert_eq!(known, Some(Some(*due)), "{}", key.session);
+    }
+
+    // A chat that is due is judged from its whole history before it goes: this one can't be read.
+    let deleted = rig
+        .service
+        .sweep_store(&rig.runtime, DEADLINE_MS, false)
+        .await;
+    assert!(deleted.is_empty());
+    assert!(rig.holds(&chats[0].0));
+    assert_eq!(rig.service.unreadable_sessions(), 1);
 }

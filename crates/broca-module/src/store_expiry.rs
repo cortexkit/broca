@@ -14,6 +14,9 @@ pub(crate) struct ExpiryRead {
     /// The exact position at which a retained deadline proved the session wasn't due.
     pub(crate) unexpired_position: Option<Position>,
     pub(crate) deletion_generation: u64,
+    /// Whether the session's log must be repaired before anything can be decided from it. The
+    /// operation goes on, and the opener that repairs the log decides the expiry then.
+    pub(crate) needs_repair: bool,
 }
 
 pub(super) fn deletion_generation(markers: &[Marker]) -> u64 {
@@ -134,6 +137,7 @@ impl StoreRuntime {
             .map(|(deadline, _)| deadline)
     }
 
+    #[cfg(test)]
     pub(crate) async fn expiry_with_view(
         &self,
         key: &BindIdentity,
@@ -220,10 +224,18 @@ impl StoreRuntime {
             }
         }
         let view = match class {
-            Some(class) => self
-                .current_view_in(key, class, "expiry")
-                .await
-                .map_err(|error| view_error(key, error))?,
+            Some(class) => match self.current_view_in(key, class, "expiry").await {
+                // Only an open repairs a damaged log, and a read opens the session for it. A
+                // refusal here would come before both, on every try, so the session would never
+                // be repaired.
+                Err(SessionError::NeedsRecovery) => {
+                    return Ok(ExpiryRead {
+                        needs_repair: true,
+                        ..current
+                    });
+                }
+                loaded => loaded.map_err(|error| view_error(key, error))?,
+            },
             None => None,
         };
         let Some(view) = view else {

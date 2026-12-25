@@ -35,7 +35,7 @@ use broca_session_store::head::SessionTriple;
 use broca_session_store::keys::{Cipher, DeploymentKey};
 use broca_session_store::metrics::{accounted, step, Step};
 use broca_session_store::record::{PartKind, PartRef};
-use broca_session_store::session::{Position, Session, SessionError};
+use broca_session_store::session::{Position, Recovery, Session, SessionError};
 use tokio::sync::mpsc;
 
 use crate::closed_view_load;
@@ -49,6 +49,8 @@ const COMMANDS: usize = 64;
 mod authorization;
 #[path = "store_expiry.rs"]
 mod expiry;
+#[path = "store_expiry_repair.rs"]
+mod expiry_repair;
 mod parked_status;
 pub use crate::closed_view_load::view as load_stored_view;
 mod held_calls;
@@ -1850,14 +1852,7 @@ impl StoreRuntime {
                     Err(SessionError::NeedsRecovery) => {
                         // The lease excludes other openers while recovery replaces the log.
                         // Don't expose the actor or its reads until the replacement opens.
-                        Box::pin(Session::recover_with_display_facts(
-                            self.backend(class),
-                            addr.clone(),
-                            &triple,
-                            self.deployment(),
-                            crate::store_awaits::now_ms(),
-                        ))
-                        .await?;
+                        Box::pin(self.repair_log(key, class)).await?;
                         Box::pin(Session::load(self.backend(class), addr, &triple, self.deployment())).await
                     }
                     result => result,
@@ -1981,6 +1976,23 @@ impl StoreRuntime {
             run_in_flight,
             first_episode,
         })
+    }
+
+    /// Repairs the damaged log of the session `key`, kept in the root of `class`. The caller
+    /// holds the session's lease.
+    async fn repair_log(
+        &self,
+        key: &BindIdentity,
+        class: StorageClass,
+    ) -> Result<Recovery, SessionError> {
+        Session::recover_with_display_facts(
+            self.backend(class),
+            SessionAddr(broca_core::session_addr(key)),
+            &triple(key),
+            self.deployment(),
+            crate::store_awaits::now_ms(),
+        )
+        .await
     }
 
     fn check_recovery_setup(
@@ -2509,7 +2521,7 @@ pub fn triple(key: &BindIdentity) -> SessionTriple {
     }
 }
 
-fn open_error(key: &BindIdentity, error: SessionError, create: bool) -> OpenError {
+pub(crate) fn open_error(key: &BindIdentity, error: SessionError, create: bool) -> OpenError {
     if needs_deployment_key(&error) {
         return stored_key_unavailable();
     }
