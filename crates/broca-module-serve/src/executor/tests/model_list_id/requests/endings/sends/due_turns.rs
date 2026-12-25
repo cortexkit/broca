@@ -413,6 +413,89 @@ async fn a_list_that_ends_during_the_sign_in_starts_no_turn_under_it() {
     }
 }
 
+/// An idle-start send is already queued while its sender waits for the run's admission. If the
+/// final list check refuses the start, answer the sender and recheck the send without a backoff.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn an_idle_start_whose_list_changes_answers_pending_and_is_rechecked_at_once() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::sends::due_turns::an_idle_start_whose_list_changes_answers_pending_and_is_rechecked_at_once",
+    ) {
+        return;
+    }
+    for replaced in [true, false] {
+        let _list = install_catalog(list(Some(A), 1111));
+        let mut computer = Computer::new(&format!("due-idle-start-{replaced}")).await;
+        computer.sign_ins = two_keys();
+        let mut model = Model::start().await;
+        let router = Arc::<Router>::default();
+        let (broca, lists) = start_routed(&computer, &model.url, verified(A), &router).await;
+        let state = computer.state();
+        std::fs::write(state.join("test-clock"), r#"{"now_ms":1000000}"#).unwrap();
+        let leases = Arc::new(broca_core::FileLeaseStore::new(state.join("leases")));
+        let retention = broca_module::retention::RetentionService::new(&state, leases).unwrap();
+        broca.registry.set_retention_service(Arc::new(retention));
+        let waits = broca_test_support::LogCapture::observe(|event| {
+            event.message() == "a queued send waits: its run was refused only for the moment"
+        });
+
+        let (at_the_vault, release) = computer.vault.hold_next_scoped_read();
+        let sender = broca.clone();
+        let send = tokio::spawn(async move { ask(&sender, "due", "next", IDLE_START).await });
+        broca_test_support::wait_for("the due admission to reach the vault", at_the_vault, || {
+            "no scoped read was held".into()
+        })
+        .await
+        .unwrap();
+        router.assert_only_admitted("due", "apikey:key-a").await;
+        assert!(
+            !send.is_finished(),
+            "the sender is still waiting for admission"
+        );
+        if replaced {
+            lists.serve(Served::Held);
+            turn(&broca.trust, Some(verified(B)));
+            router.pick(1);
+        } else {
+            turn(&broca.trust, Some(withdrawn()));
+        }
+        release.send(()).unwrap();
+
+        let answer = broca_test_support::wait_for("the idle-start sender's reply", send, || {
+            format!("{} list reads", lists.reads())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            answer.unwrap(),
+            SendResponse::Pending {
+                submission_id: "sub-due".into(),
+                send_awaits: None
+            }
+        );
+
+        if replaced {
+            reads(&lists, 1).await;
+            assert_eq!(send_status(&broca, "due").await["state"], "pending");
+            model.assert_no_request();
+            lists.serve(Served::List(list(Some(B), 2222)));
+            assert_eq!(runs_to_its_end(&broca, &mut model, "due").await, 2222);
+            let run = journal(&broca.records().await, "due");
+            assert_eq!(run.trust_id.as_deref(), Some(B));
+            assert_eq!(run.attempts, [Some(200)]);
+        } else {
+            undelivered(&broca, &mut model, None).await;
+            assert_eq!(lists.reads(), 0);
+        }
+        assert!(
+            waits.events().is_empty(),
+            "a list change started a helper wait"
+        );
+        router.assert_none_live().await;
+        stop(broca).await;
+    }
+}
+
 /// The list is withdrawn after the turn's start was written and before its first request. The run
 /// ends for that, and the send stays delivered: it is the run's turn.
 #[tokio::test]

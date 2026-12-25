@@ -2,7 +2,6 @@
 //! waits for the list, and what is left of it when it gets none. The list's answers are the
 //! test's, and time is the injected test clock's.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -13,8 +12,10 @@ use cortexkit_role_llm_runner::errors::causes;
 use serde_json::json;
 use tokio::sync::{watch, Notify};
 
-use super::saved_reset_wait_tests::{is_pending, started_and_ended, Fixture, Serving, START};
-use super::tests::{deployment, idle, request, send, send_as, triple, ADDR};
+use super::saved_reset_wait_tests::{
+    is_pending, started_and_ended, Direct, Fixture, Routed, Serving, START,
+};
+use super::tests::{deployment, idle, request, send, send_as, triple, Commands, ADDR};
 use super::vault_wait_tests::until_out;
 use super::*;
 use crate::executor::SendListCheck;
@@ -23,27 +24,39 @@ use crate::store_send_states::{SendStateChange, SendStateSink};
 
 /// The model list, which a send may use or has to wait for.
 struct List {
-    usable: AtomicBool,
+    /// `None` permits every check; otherwise only the given number of checks may pass.
+    permits: Mutex<Option<usize>>,
     /// How each wait for the list ends. `None` while the list is still being read.
     found: watch::Sender<Option<Result<(), RunError>>>,
     /// The time that each wait was given.
     waits: Mutex<Vec<Duration>>,
+    began: Notify,
 }
 
 impl List {
     /// A list that `serving`'s sends may use.
     fn of(serving: &Serving) -> Arc<Self> {
+        Self::for_executor(&serving.executor)
+    }
+
+    fn for_executor(executor: &Routed) -> Arc<Self> {
         let list = Arc::new(Self {
-            usable: true.into(),
+            permits: Mutex::default(),
             found: watch::channel(None).0,
             waits: Mutex::default(),
+            began: Notify::new(),
         });
-        *serving.executor.list.lock().unwrap() = Some(list.clone());
+        *executor.list.lock().unwrap() = Some(list.clone());
         list
     }
 
     fn usable(&self, usable: bool) {
-        self.usable.store(usable, Ordering::SeqCst);
+        *self.permits.lock().unwrap() = (!usable).then_some(0);
+    }
+
+    /// Lets a send through its intake checks, but makes its subsequent turn ask for a list.
+    fn expires_after_intake(&self) {
+        *self.permits.lock().unwrap() = Some(2);
     }
 
     fn found(&self, found: Result<(), RunError>) {
@@ -55,10 +68,15 @@ impl List {
     }
 
     async fn until_waits(&self, count: usize) {
-        broca_test_support::wait_until("the list is waited for", || async {
-            let waits = self.waits();
-            (waits >= count).then_some(()).ok_or(format!("{waits}"))
-        })
+        broca_test_support::wait_for(
+            "the list to be waited for",
+            async {
+                while self.waits() < count {
+                    self.began.notified().await;
+                }
+            },
+            || format!("{} of {count} waits", self.waits()),
+        )
         .await;
         assert_eq!(self.waits(), count);
     }
@@ -67,8 +85,10 @@ impl List {
 #[async_trait::async_trait]
 impl SendListCheck for List {
     fn permitted_for(&self) -> Option<Duration> {
-        let usable = self.usable.load(Ordering::SeqCst);
-        usable.then_some(Duration::from_secs(1))
+        if let Some(left) = self.permits.lock().unwrap().as_mut() {
+            *left = left.checked_sub(1)?;
+        }
+        Some(Duration::from_secs(1))
     }
 
     fn list_id(&self) -> Option<String> {
@@ -77,6 +97,7 @@ impl SendListCheck for List {
 
     async fn may_admit(&self, left: Duration) -> Result<(), RunError> {
         self.waits.lock().unwrap().push(left);
+        self.began.notify_one();
         let mut found = self.found.subscribe();
         let answer = found.wait_for(Option::is_some).await.unwrap().clone();
         let answer = answer.unwrap();
@@ -208,6 +229,167 @@ async fn a_due_send_is_taken_back_while_its_run_is_admitted() {
     assert_eq!(started, ["r0", "m2", "m3"]);
     assert_eq!(ended.len(), 1);
     assert!(ended[0].failure.is_none() && ended[0].ended.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_due_list_wait_keeps_the_session_open_past_idle() {
+    let fixture = Fixture::new("due-holds-open");
+    let gate = Arc::new(Notify::new());
+    let (executor, actor) = fixture
+        .actor(vec![], &["done", "one"], Some(gate.clone()), false)
+        .await;
+    let list = List::for_executor(&executor);
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let serving = Serving {
+        executor,
+        commands: Commands::over(sender, fixture.backend),
+        served: tokio::spawn(actor.serve_idle(receiver, Duration::from_secs(5))),
+    };
+    let first = send(&serving.commands, "r0", "before").await;
+    assert!(matches!(first, SendOutcome::Active { .. }), "{first:?}");
+    is_pending(&serving.message("m1", "first").await, "m1");
+    list.usable(false);
+    gate.notify_one();
+    list.until_waits(1).await;
+
+    // Let the idle deadline pass without a command that would postpone it or reopen the actor.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(
+        !serving.served.is_finished(),
+        "the session closed while waiting for its list"
+    );
+    assert_eq!(serving.asked_runs(), ["r0"]);
+    list.found(Ok(()));
+    gate.notify_one();
+
+    // The list answer alone starts m1. Once it finishes, the session can close as idle.
+    let session =
+        broca_test_support::wait_for("the session to close as idle", serving.served, || {
+            format!("{} list waits", list.waits())
+        })
+        .await
+        .unwrap();
+    let (started, ended) = started_and_ended(&session).await;
+    assert_eq!(started, ["r0", "m1"]);
+    assert!(ended.is_empty());
+}
+
+/// Wait for a list check to finish without giving the actor its list-checked event yet.
+async fn list_answer_ready(actor: &mut StoreActor<&'static MemoryBackend>) {
+    broca_test_support::wait_for(
+        "the list check to finish",
+        due_turn::list_checked(&mut actor.due_turn),
+        || "the actor has not received the list answer".into(),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_due_try_gets_a_full_list_budget_after_a_refusal() {
+    let fixture = Fixture::new("due-retry-budget");
+    let (executor, mut actor) = fixture
+        .actor(
+            vec![Some(RunError::CredentialsUnavailable)],
+            &["one"],
+            None,
+            false,
+        )
+        .await;
+    let list = List::for_executor(&executor);
+    list.expires_after_intake();
+    let mut direct = Direct {
+        executor,
+        actor: &mut actor,
+    };
+    direct.message("m1", "first").await;
+    list.until_waits(1).await;
+
+    // Spend most of the list budget before a temporary refusal from the list check itself.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    fixture.time(START + 10_000);
+    list.found(Err(RunError::Transient("no model list".into())));
+    list_answer_ready(&mut actor).await;
+    actor.due_list_checked().await;
+    assert_eq!(actor.queued_send_deadline(), Some(START + 12_000));
+
+    list.found.send_replace(None);
+    fixture.time(START + 12_000);
+    actor.wake_queued_send().await;
+    list.until_waits(2).await;
+    assert_eq!(*list.waits.lock().unwrap(), [Duration::from_secs(12); 2]);
+
+    // This time the list arrives, but the run is refused before it starts because the vault is
+    // unavailable. When the retry needs the list again, it also gets a new budget.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    fixture.time(START + 22_000);
+    list.found(Ok(()));
+    list_answer_ready(&mut actor).await;
+    actor.due_list_checked().await;
+    actor.run_to_end().await;
+    assert_eq!(actor.queued_send_deadline(), Some(START + 26_000));
+
+    list.usable(false);
+    list.found.send_replace(None);
+    fixture.time(START + 26_000);
+    actor.wake_queued_send().await;
+    list.until_waits(3).await;
+    assert_eq!(*list.waits.lock().unwrap(), [Duration::from_secs(12); 3]);
+    list.found(Ok(()));
+    list_answer_ready(&mut actor).await;
+    actor.due_list_checked().await;
+    actor.run_to_end().await;
+    let (started, ended) = started_and_ended(&actor.session).await;
+    assert_eq!(started, ["m1"]);
+    assert!(ended.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupt_gets_its_own_list_budget_when_it_goes_first() {
+    let fixture = Fixture::new("due-interrupt-budget");
+    let (executor, mut actor) = fixture.actor(vec![], &["now", "one"], None, false).await;
+    let list = List::for_executor(&executor);
+    list.expires_after_intake();
+    let mut direct = Direct {
+        executor,
+        actor: &mut actor,
+    };
+    direct.message("m1", "first").await;
+    list.until_waits(1).await;
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    fixture.time(START + 10_000);
+    list.found(Err(RunError::Transient("no model list".into())));
+    list_answer_ready(&mut actor).await;
+
+    // A command wins when both it and the list answer are ready. The old answer must not be
+    // used for the interrupt; that send must get a fresh check and the full time for it.
+    list.found.send_replace(None);
+    list.expires_after_intake();
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let commands = Commands::over(sender, fixture.backend);
+    let interrupt = send_as(
+        &commands,
+        "now",
+        request("now"),
+        crate::session_cmd::SendKey::Minted,
+        broca_protocol::Delivery::Interrupt,
+    );
+    let (outcome, ()) = tokio::join!(interrupt, async {
+        assert!(!actor.handle(receiver.recv().await.unwrap()).await);
+        actor.settle_queued_send_wait().await;
+        actor.settle_due_turn().await;
+    });
+    is_pending(&outcome, "now");
+    list.until_waits(2).await;
+    assert_eq!(*list.waits.lock().unwrap(), [Duration::from_secs(12); 2]);
+
+    list.found(Ok(()));
+    list_answer_ready(&mut actor).await;
+    actor.due_list_checked().await;
+    actor.run_to_end().await;
+    let (started, ended) = started_and_ended(&actor.session).await;
+    assert_eq!(started, ["now", "m1"]);
+    assert!(ended.is_empty());
 }
 
 /// No list is to be had for now, which isn't the same as a list that was withdrawn. The send waits
