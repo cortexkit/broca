@@ -72,8 +72,4 @@ case "$TARGET" in
         build=(zigbuild --target "$TARGET.2.28")
         ;;
 esac
-if [[ $TARGET == *-apple-darwin ]]; then
-    # scripts/lib/mac-pack.sh moves the line tables into a dSYM. Cargo would strip them.
-    export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none
-fi
 cargo "${build[@]}" --locked --release -p broca-module-serve --bin ck-broca --bin broca-session
