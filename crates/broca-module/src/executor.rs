@@ -91,6 +91,8 @@ pub trait RunExecutor: Send + Sync + 'static {
     /// Normalize an explicit joining temperature only for compatibility comparison. The outer
     /// `None` means model facts are unavailable and the actor must compare the value literally;
     /// `Some(None)` means this model omits temperature. This never changes the running request.
+    /// `model` names the provider whose rows the catalog lists it in, also where the run
+    /// borrowed them.
     fn joining_temperature(
         &self,
         _model: &broca_protocol::request::ModelHandle,

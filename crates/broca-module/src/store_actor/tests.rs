@@ -547,6 +547,11 @@ impl broca_core::tool_plane::ToolPlane for GatedTools {
     }
 }
 
+/// A provider that no catalog carries. The test executor's runs on it borrow the rows of
+/// [`LENDS`].
+pub(super) const BORROWS: &str = "borrows-rows";
+pub(super) const LENDS: &str = "xai";
+
 pub(super) fn executor(
     steps: Vec<Vec<NormalizedEvent>>,
     gate: Option<Arc<Notify>>,
@@ -683,6 +688,9 @@ impl LoopExecutor {
         // the send names one.
         control.admitted_context_limit = control.admitted_context_limit.or(req.context_limit);
         if mode == StoreRunMode::Fresh {
+            if req.model.provider_module_id == BORROWS {
+                control.served_provider = Some(LENDS.into());
+            }
             self.rebuild_points
                 .lock()
                 .unwrap()

@@ -399,6 +399,23 @@ pub(crate) fn prefix_rebuilt(
         )
 }
 
+/// `model` as the model catalog names it. The catalog doesn't carry a provider that borrows
+/// another's rows, such as a company's gateway, so a question about its model names the provider
+/// that `latest`, the session's latest run, borrowed from.
+pub(crate) fn listed_model<'a>(
+    latest: Option<&broca_session_loop::run::Admission>,
+    model: &'a broca_protocol::ModelHandle,
+) -> std::borrow::Cow<'a, broca_protocol::ModelHandle> {
+    use std::borrow::Cow;
+    let served = latest
+        .filter(|latest| latest.model.provider_module_id == model.provider_module_id)
+        .and_then(|latest| latest.served_provider.as_deref());
+    match served {
+        Some(served) => Cow::Owned(broca_protocol::ModelHandle::new(served, &model.model_id)),
+        None => Cow::Borrowed(model),
+    }
+}
+
 /// Whether a run on `model` at `variant` changes the effort of `latest`, the latest run's model
 /// and variant, in a way that loses the cached prefix: same model, another variant, and the
 /// catalog doesn't say an effort change keeps the cache (`keeps_cache`, asked only then). Such a

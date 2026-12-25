@@ -110,7 +110,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 })
                 .and_then(|requested| {
                     self.executor.joining_temperature(
-                        &frozen.model,
+                        &crate::plan_change::listed_model(Some(&frozen), &frozen.model),
                         &frozen.render_config,
                         requested,
                     )
