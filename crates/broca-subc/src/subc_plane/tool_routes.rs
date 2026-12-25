@@ -921,4 +921,155 @@ mod tests {
         );
         assert_eq!(conn.attempts.load(Ordering::SeqCst), 0);
     }
+
+    struct RoutedV1ReplyConnection {
+        inner: FedConnection,
+        reply: Value,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolPlaneConnection for RoutedV1ReplyConnection {
+        async fn catalog_list(&self) -> Result<Arc<Vec<CatalogEntry>>, ConnError> {
+            self.inner.catalog_list().await
+        }
+        async fn route_open(
+            &self,
+            module: &str,
+            bind: &BindIdentity,
+            scope: Option<&ScopeSelector>,
+        ) -> Result<RouteHandle, ConnError> {
+            self.inner.route_open(module, bind, scope).await
+        }
+        async fn route_open_dispatch(
+            &self,
+            module: &str,
+            bind: &BindIdentity,
+            scope: Option<&ScopeSelector>,
+            shape: crate::connection::RouteShape,
+            installed: bool,
+            aft_harness: Option<Arc<crate::provider_catalog::AftHarness>>,
+        ) -> Result<RouteHandle, ConnError> {
+            let mut route = self
+                .inner
+                .route_open_dispatch(module, bind, scope, shape, installed, aft_harness)
+                .await?;
+            route.reads_tool_result = shape.tool_result_v1;
+            Ok(route)
+        }
+        async fn route_close(&self, route: &RouteHandle) -> Result<(), ConnError> {
+            self.inner.route_close(route).await
+        }
+        fn route_is_open(&self, route: &RouteHandle) -> bool {
+            self.inner.route_is_open(route)
+        }
+        async fn server_capabilities(&self) -> Result<Vec<String>, ConnError> {
+            self.inner.server_capabilities().await
+        }
+        async fn tool_call(
+            &self,
+            _: &RouteHandle,
+            name: &str,
+            _: &Value,
+            _: Option<&str>,
+            _: Duration,
+            _: Option<&str>,
+        ) -> Result<Value, ConnError> {
+            assert_eq!(name, broca_fetch_plan::CATALOG_OP);
+            // Transport probe before a routed call: the target also declares `tool-result/v1`.
+            Ok(json!({
+                "generation": "1",
+                "catalog_digest": "transport",
+                "tools": [{
+                    "name": "read",
+                    "description": "Read",
+                    "input_schema": {"type": "object"},
+                    "capabilities": [],
+                    "result_format": "tool-result/v1"
+                }]
+            }))
+        }
+        async fn tool_call_staged(
+            &self,
+            _: &RouteHandle,
+            _: &ToolCall,
+            _: crate::connection::ToolReplyDeadline,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: &broca_core::tool_plane::DispatchSignals,
+        ) -> Result<Value, crate::connection::ApprovedCallError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.reply.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn routed_tool_result_v1_short_error_keeps_its_code() {
+        let (fixture, tools, ctx) =
+            routed_fixture_with_result_format(TARGET, Some("tool-result/v1"));
+        let long_text = "x".repeat(51_201);
+        for (reply, expected_code, cut_text) in [
+            (
+                json!({"content":[{"type":"text","text":"target failed"}],"isError":true,"errorCode":"remote_not_found"}),
+                Some("remote_not_found"),
+                false,
+            ),
+            (
+                json!({"content":[{"type":"text","text":long_text}],"isError":true,"errorCode":"remote_not_found"}),
+                Some("remote_not_found"),
+                true,
+            ),
+            (
+                json!({"content":[{"type":"text","text":"target failed"}],"isError":true,"errorCode":"a".repeat(129)}),
+                None,
+                false,
+            ),
+        ] {
+            let conn = Arc::new(RoutedV1ReplyConnection {
+                inner: FedConnection {
+                    target: Some(TARGET),
+                    ..Default::default()
+                },
+                reply,
+                calls: AtomicUsize::new(0),
+            });
+            let plane = SubcToolPlane::with_connection(conn.clone(), "aft");
+            let original = call(fixture["model_arguments"].clone());
+            plane
+                .batch_started(&ctx, std::slice::from_ref(&original), &tools)
+                .await
+                .unwrap();
+            assert_eq!(
+                plane
+                    .dispatch_target(&ctx, &original.tool_call_id)
+                    .as_deref(),
+                Some(TARGET)
+            );
+            let mut target_call = call(fixture["dispatch"]["arguments"].clone());
+            target_call.tool_call_id = original.tool_call_id.clone();
+            let dispatched = plane.dispatch(&ctx, &target_call).await;
+            let DispatchResult::Completed(result) = dispatched else {
+                panic!("expected completed routed result, got {dispatched:?}")
+            };
+            assert_eq!(conn.calls.load(Ordering::SeqCst), 1);
+            let stored = crate::content_v1::stored(result);
+            assert!(stored.is_error);
+            assert_eq!(stored.cut.is_some(), cut_text);
+            assert_eq!(stored.provider_error_code.as_deref(), expected_code);
+            assert!(!stored.output.model_text().contains("remote_not_found"));
+            if cut_text {
+                assert_eq!(
+                    stored.cut,
+                    Some(broca_protocol::content::ResultCut::new(0, 1))
+                );
+                assert!(stored.output.model_text().starts_with(&"x".repeat(51_200)));
+            } else {
+                assert_eq!(
+                    stored.output,
+                    broca_protocol::ToolOutput::error("target failed")
+                );
+            }
+        }
+    }
 }

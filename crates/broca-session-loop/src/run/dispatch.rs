@@ -983,3 +983,27 @@ fn tool_routes_an_oversized_target_refusal_keeps_where_it_ran() {
         Some("permission_denied")
     );
 }
+
+#[cfg(test)]
+#[test]
+fn tool_routes_uncut_error_keeps_its_provider_code_with_where_it_ran() {
+    let result = ToolResult {
+        tool_call_id: ToolCallId("uncut-coded".into()),
+        output: ToolOutput::error("file not found"),
+        cut: None,
+        provider_error_code: Some("not_found".into()),
+        refused: false,
+        is_error: true,
+    };
+    let mut answer = result.clone();
+    append_route_part(&mut answer, &ToolRoute::new("machine", "laptop"));
+    assert!(answer.is_error);
+    assert_eq!(answer.provider_error_code.as_deref(), Some("not_found"));
+    assert_eq!(
+        answer.output,
+        ToolOutput::error("file not found\n\nRan on laptop.")
+    );
+    let mut without_code = answer.clone();
+    without_code.provider_error_code = None;
+    assert_eq!(answer.output, without_code.output);
+}
