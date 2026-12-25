@@ -72,13 +72,30 @@ async fn a_crash_after_refusing_an_unsaved_withdrawal_blocks_legacy_across_clean
         }
         _ => Ok(()),
     });
+    let writes = broca.trust.writes();
+    broca.trust.hold_clock();
     reread(&broca.trust, withdrawn());
-    let withdrawal = tokio::time::timeout(
-        std::time::Duration::from_millis(3_500),
-        ask(&broca, "free", "refuse before the crash", QUEUE),
+    let mut withdrawal = Box::pin(ask(&broca, "free", "refuse before the crash", QUEUE));
+    tokio::select! {
+        biased;
+        answer = &mut withdrawal => panic!("the send answered before its save budget: {answer:?}"),
+        () = broca_test_support::wait_until("the failed withdrawal write", || async {
+            (broca.trust.writes() > writes)
+                .then_some(())
+                .ok_or("no withdrawal write yet".into())
+        }) => {},
+    }
+    assert!(
+        futures::poll!(withdrawal.as_mut()).is_pending(),
+        "the send answered before its save budget"
+    );
+    broca.trust.advance_past_save_budget();
+    let withdrawal = broca_test_support::wait_for(
+        "the send refused at its save budget",
+        withdrawal,
+        String::new,
     )
-    .await
-    .unwrap();
+    .await;
     let wire = admission_refusal(withdrawal.as_ref().unwrap_err()).unwrap();
     capture_sample("withdrawn-new-send", &serde_json::to_value(wire).unwrap());
     assert_eq!(
@@ -92,6 +109,7 @@ async fn a_crash_after_refusing_an_unsaved_withdrawal_blocks_legacy_across_clean
     );
     assert_eq!(broca.records().await, before);
     model.assert_no_request();
+    broca.trust.release_clock();
     crash(broca).await;
 
     for _ in 0..2 {

@@ -15,9 +15,14 @@ async fn warms_skip_without_waiting_for_a_stalled_withdrawal() {
     {
         let case = Arc::new(Case::new(site, index, When::StalledWithdrawal));
         let (staged, release) = hold_withdrawal(&case.trust);
-        let seen = tokio::time::timeout(Duration::from_secs(2), (site.run)(case.clone()))
-            .await
-            .expect("an optional warm waited for the withdrawal write");
+        // A cache warm-up request must answer while its clock stands still; waiting for the save would prevent that.
+        case.trust.hold_clock();
+        let seen = broca_test_support::wait_for(
+            "an optional warm without waiting for the withdrawal write",
+            (site.run)(case.clone()),
+            || site.name.to_owned(),
+        )
+        .await;
         broca_test_support::wait_for("the warm's stalled write", staged.notified(), String::new)
             .await;
         assert_eq!(
@@ -28,6 +33,7 @@ async fn warms_skip_without_waiting_for_a_stalled_withdrawal() {
         );
         assert!(seen.events.is_empty());
         assert!(seen.journal.unwrap_or_default().is_empty());
+        case.trust.release_clock();
         case.trust.before_save(|_| Ok(()));
         release.send(()).unwrap();
         broca_test_support::wait_for(
@@ -51,14 +57,20 @@ async fn system_one_returns_transient_while_the_withdrawal_write_is_stalled() {
     }) {
         let case = Arc::new(Case::new(site, index, When::StalledWithdrawal));
         let (staged, release) = hold_withdrawal(&case.trust);
-        let mut call = (site.run)(case.clone());
+        case.trust.hold_clock();
+        let mut call = Box::pin((site.run)(case.clone()));
         tokio::select! {
-            () = broca_test_support::wait_for("System One's stalled write", staged.notified(), String::new) => {},
+            biased;
             seen = &mut call => panic!("the call ended before the write stalled: {seen:?}"),
+            () = broca_test_support::wait_for("System One's stalled write", staged.notified(), String::new) => {},
         }
-        let seen = tokio::time::timeout(Duration::from_millis(3_500), call)
-            .await
-            .unwrap();
+        assert!(futures::poll!(call.as_mut()).is_pending());
+        case.trust.advance_past_save_budget();
+        let seen =
+            broca_test_support::wait_for("System One's refusal at its save budget", call, || {
+                site.name.to_owned()
+            })
+            .await;
         assert_eq!(
             seen.blocked,
             Some(Blocked::Message(WITHDRAWN.into())),
@@ -66,6 +78,7 @@ async fn system_one_returns_transient_while_the_withdrawal_write_is_stalled() {
             site.name
         );
         assert_eq!(seen.events, site.before, "{}", site.name);
+        case.trust.release_clock();
         case.trust.before_save(|_| Ok(()));
         release.send(()).unwrap();
         broca_test_support::wait_for(

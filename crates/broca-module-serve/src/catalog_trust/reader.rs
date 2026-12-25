@@ -5,12 +5,21 @@ use super::store::{DiskStore, LastTrust, SavedTrust, StoreWriter};
 use super::*;
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use broca_module::LineageRegistry;
 use fusiform_protocol::{CatalogTrustState, CatalogUse};
 use tokio::sync::watch;
 
 pub(super) const SAVE_BUDGET: Duration = Duration::from_secs(3);
+
+/// A clock a test can hold still. While `held` is set, waits that would sleep towards an
+/// instant of that clock wait on `wakes` instead, because real time would pass the instant
+/// while the clock stood still and spin the loop. Never set outside tests.
+pub(super) struct ClockHold {
+    pub(super) held: AtomicBool,
+    pub(super) wakes: watch::Sender<()>,
+}
 
 #[async_trait::async_trait]
 trait Observe: Send + Sync {
@@ -225,6 +234,7 @@ pub struct CatalogTrustReader {
     source: OnceLock<Arc<dyn Observe>>,
     saved_list: OnceLock<Box<SavedListId>>,
     now: Box<dyn Fn() -> Instant + Send + Sync>,
+    clock_hold: Arc<ClockHold>,
     changed: watch::Sender<()>,
     writer: StoreWriter,
     /// Runs when a request's check has an answer that it hasn't used yet, so that a test can
@@ -270,6 +280,11 @@ impl CatalogTrustReader {
         } else {
             Self::already_marked(disk, now, TestSource(observe))
         }
+    }
+
+    #[cfg(any(test, feature = "test-clock"))]
+    pub(super) fn clock_hold(&self) -> Arc<ClockHold> {
+        self.clock_hold.clone()
     }
 
     #[cfg(any(test, feature = "test-clock"))]
@@ -331,6 +346,10 @@ impl CatalogTrustReader {
             source: OnceLock::new(),
             saved_list: OnceLock::new(),
             now: Box::new(now),
+            clock_hold: Arc::new(ClockHold {
+                held: AtomicBool::new(false),
+                wakes: watch::channel(()).0,
+            }),
             changed: watch::channel(()).0,
             writer: StoreWriter::start(disk),
             #[cfg(any(test, feature = "test-clock"))]
@@ -466,12 +485,19 @@ impl CatalogTrustReader {
         self.changed.send_replace(());
     }
 
+    fn clock_is_held(&self) -> bool {
+        self.clock_hold.held.load(Ordering::SeqCst)
+    }
+
     /// Wait until this process is durably marked open. Without that, a crash could lose a
     /// withdrawal that only this process saw, so there is no decision at all.
     async fn wait_until_open(&self, deadline: Instant) -> bool {
         let mut changes = self.changed.subscribe();
         let mut saves = self.writer.completions();
+        let mut clock_wakes = self.clock_hold.wakes.subscribe();
         loop {
+            let _ = clock_wakes.borrow_and_update();
+            let held = self.clock_is_held();
             {
                 let state = self.state.lock().unwrap();
                 if state.closing {
@@ -488,7 +514,8 @@ impl CatalogTrustReader {
             tokio::select! {
                 _ = changes.changed() => {},
                 _ = saves.changed() => {},
-                () = sleep_until(deadline) => {},
+                () = sleep_until(deadline), if !held => {},
+                _ = clock_wakes.changed(), if held => {},
             }
         }
     }
@@ -512,6 +539,7 @@ impl CatalogTrustReader {
     ) -> TrustCheck {
         let mut changes = self.changed.subscribe();
         let mut saves = self.writer.completions();
+        let mut clock_wakes = self.clock_hold.wakes.subscribe();
         let started_at = self.now();
         // No observation has generation 0, so this result never counts as current.
         let refused = TrustCheck {
@@ -530,6 +558,8 @@ impl CatalogTrustReader {
         };
         let mut seen_withdrawal = None;
         loop {
+            let _ = clock_wakes.borrow_and_update();
+            let held = self.clock_is_held();
             let until = {
                 let state = self.state.lock().unwrap();
                 if state.closing {
@@ -600,7 +630,8 @@ impl CatalogTrustReader {
             tokio::select! {
                 _ = changes.changed() => {},
                 _ = saves.changed() => {},
-                () = sleep_until(until) => {},
+                () = sleep_until(until), if !held => {},
+                _ = clock_wakes.changed(), if held => {},
             }
         }
     }

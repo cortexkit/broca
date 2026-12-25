@@ -3,6 +3,7 @@
 
 use super::*;
 
+use super::reader::{ClockHold, SAVE_BUDGET};
 use super::store::DiskStore;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -20,6 +21,8 @@ pub struct TestTrust {
     pub reader: Arc<CatalogTrustReader>,
     answer: Arc<Mutex<TrustObservation>>,
     ahead_ms: Arc<AtomicU64>,
+    held_at: Arc<Mutex<Option<Instant>>>,
+    clock_hold: Arc<ClockHold>,
     reads: Arc<AtomicUsize>,
     writes: Arc<AtomicUsize>,
     before_write: Arc<Mutex<Option<Arc<WriteHook>>>>,
@@ -54,6 +57,7 @@ impl TestTrust {
     ) -> Self {
         let answer = Arc::new(Mutex::new(TrustObservation::Record(record)));
         let ahead_ms = Arc::new(AtomicU64::new(0));
+        let held_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let reads = Arc::new(AtomicUsize::new(0));
         let writes = Arc::new(AtomicUsize::new(0));
         let before_write: Arc<Mutex<Option<Arc<WriteHook>>>> = Default::default();
@@ -91,23 +95,59 @@ impl TestTrust {
             });
         }
         let (read, ahead, counted) = (answer.clone(), ahead_ms.clone(), reads.clone());
+        let held_for_clock = held_at.clone();
         let reader = CatalogTrustReader::with_test_disk(
             disk,
-            move || Instant::now() + Duration::from_millis(ahead.load(Ordering::SeqCst)),
+            move || {
+                let base = *held_for_clock.lock().unwrap();
+                base.unwrap_or_else(Instant::now)
+                    + Duration::from_millis(ahead.load(Ordering::SeqCst))
+            },
             move || {
                 counted.fetch_add(1, Ordering::SeqCst);
                 read.lock().unwrap().clone()
             },
             opening.is_some(),
         );
+        let clock_hold = reader.clock_hold();
         Self {
             reader,
             answer,
             ahead_ms,
+            held_at,
+            clock_hold,
             reads,
             writes,
             before_write,
         }
+    }
+
+    /// Holds the clock where it stands, so that a check only times out when
+    /// [`Self::advance_past_save_budget`] moves it, never from real time passing. Until then
+    /// the reader waits for a wake rather than sleeping on real timers. [`Self::release_clock`]
+    /// lets the clock run from real time again.
+    pub fn hold_clock(&self) {
+        let mut held = self.held_at.lock().unwrap();
+        if held.is_none() {
+            *held = Some(Instant::now());
+        }
+        drop(held);
+        self.clock_hold.held.store(true, Ordering::SeqCst);
+        self.clock_hold.wakes.send_replace(());
+    }
+
+    /// Lets the clock run from real time again (keeping any offset already added).
+    pub fn release_clock(&self) {
+        *self.held_at.lock().unwrap() = None;
+        self.clock_hold.held.store(false, Ordering::SeqCst);
+        self.clock_hold.wakes.send_replace(());
+    }
+
+    /// Moves the clock by `SAVE_BUDGET` and wakes the reader's waits.
+    pub fn advance_past_save_budget(&self) {
+        self.ahead_ms
+            .fetch_add(SAVE_BUDGET.as_millis() as u64, Ordering::SeqCst);
+        self.clock_hold.wakes.send_replace(());
     }
 
     /// Counts write attempts, not just completed changes to the store.
@@ -166,6 +206,7 @@ impl TestTrust {
     pub fn expire_permission(&self) {
         let window = CHECK_WINDOW.as_millis() as u64;
         self.ahead_ms.fetch_add(window, Ordering::SeqCst);
+        self.clock_hold.wakes.send_replace(());
     }
 
     /// Model Catalog refuses its list as withdrawn once the next request's check has its answer,
