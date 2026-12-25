@@ -70,7 +70,7 @@ SHARED_TEXT = (
 BINARIES = ('ck-broca', 'broca-session')
 NOTICES = 'THIRD-PARTY-NOTICES.md'
 NOTICES_ACTION = ('cortexkit/commons/.github/actions/third-party-notices'
-                  '@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0')
+                  '@2821cae466d14a7bd470215ab79b33406ec1bfd3')
 APP_ACTION = 'cortexkit/commons/.github/actions/macos-module-app'
 APP_ARCHIVE = 'ck-broca-darwin-arm64.zip'
 APP_EXECUTABLE = 'Model Runner.app/Contents/MacOS/ck-broca'
