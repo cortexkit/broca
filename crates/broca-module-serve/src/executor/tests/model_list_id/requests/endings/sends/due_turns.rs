@@ -126,7 +126,7 @@ async fn pending_ends_due_turns_using_only_settings_frozen_before_the_turn() {
                 let answers = broca.answers("due").await;
                 assert_ended_with(&answers, &status["error"], ended.at_ms);
                 if !remembered {
-                    capture_pending("frozen-due", &json!({"send": send, "run": answers}));
+                    capture_sample("pending-frozen-due", &json!({"send": send, "run": answers}));
                 }
             } else {
                 assert!(terminal.ended.is_none(), "{terminal:?}");
@@ -354,6 +354,9 @@ async fn a_queued_send_whose_list_may_not_be_used_ends_undelivered_for_good() {
                 end_r1(&broca, answer).await;
             }
             let live = ends_undelivered(&broca, &mut model, cause).await;
+            if name == "failed" && restarted {
+                capture_sample("queued-refresh-failed", &live);
+            }
             broca.stop().await;
 
             let (broca, _lists) = start(&computer, &model.url, verified(A)).await;

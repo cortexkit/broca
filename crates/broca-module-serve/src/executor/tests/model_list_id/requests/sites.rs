@@ -942,6 +942,7 @@ async fn classification(case: Arc<Case>, model: &'static str) -> Seen {
     };
     let reply = system.clone().spawn_call(params.to_string(), scope).await;
     let reply = reply.unwrap_or_else(|body| panic!("{}", String::from_utf8_lossy(&body)));
+    capture_pending_item(&case, reply.get());
     Seen {
         events: standin.events(),
         blocked: item_blocked(&system, reply.get(), case.requests_before()),
@@ -973,6 +974,7 @@ async fn extraction(case: Arc<Case>) -> Seen {
         .answer_extractor(body.as_bytes(), Some(&basal), &scope)
         .await;
     let reply = reply.unwrap_or_else(|body| panic!("{}", String::from_utf8_lossy(&body)));
+    capture_pending_item(&case, reply.get());
     Seen {
         events: standin.events(),
         blocked: item_blocked(&system, reply.get(), case.requests_before()),
@@ -1006,6 +1008,7 @@ async fn completion(case: Arc<Case>) -> Seen {
     drop(complete);
     rig.close().await;
     let blocked = answer.err().map(|body| {
+        capture_pending_item(&case, std::str::from_utf8(&body).unwrap());
         let refusal: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(refusal["code"], "provider_error", "{refusal}");
         assert_eq!(refusal["detail"]["class"], "transient", "{refusal}");
@@ -1019,6 +1022,15 @@ async fn completion(case: Arc<Case>) -> Seen {
         events: standin.events(),
         blocked,
         ..Default::default()
+    }
+}
+
+fn capture_pending_item(case: &Case, body: &str) {
+    if case.when == When::Pending && case.list_id.is_some() && !case.remembered {
+        capture_sample(
+            &format!("system-one-{}", case.name),
+            &serde_json::from_str(body).unwrap(),
+        );
     }
 }
 

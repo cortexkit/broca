@@ -10,6 +10,7 @@ use broca_module_serve::catalog_trust::{ListSource, SendList};
 use broca_protocol::{Delivery, DeliveryOrder};
 use tokio::sync::watch;
 
+mod crash_recovery;
 mod due_commands;
 mod due_turns;
 mod final_check;
@@ -41,7 +42,7 @@ async fn pending_leaves_new_send_keys_free_even_with_a_saved_list() {
         let refusal = ask(&broca, "free", "nothing sent", QUEUE).await;
         if !remembered {
             let wire = admission_refusal(refusal.as_ref().unwrap_err()).unwrap();
-            capture_pending("new-send", &serde_json::to_value(wire).unwrap());
+            capture_sample("pending-new-send", &serde_json::to_value(wire).unwrap());
         }
         let answer = refused(refusal);
         assert_eq!(

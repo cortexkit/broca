@@ -14,6 +14,7 @@ use std::sync::Arc;
 use broca_module_serve::state_root_lock::{self, StateRootLockError, LOCK_FILE};
 
 const HELD: &str = "another broca process holds the state root";
+const TRUST_STATE: &str = "catalog-trust-state.json";
 
 struct Machine(PathBuf);
 
@@ -154,6 +155,11 @@ fn a_second_broca_on_a_held_root_exits_at_once_and_writes_nothing() {
     // A root that has served before: the state a racing boot recovery would touch.
     std::fs::create_dir_all(root.join("session-store")).unwrap();
     std::fs::write(root.join("run-index.db"), b"index").unwrap();
+    std::fs::write(
+        root.join(TRUST_STATE),
+        br#"{"format":"broca-catalog-trust-state/v1","last_trust":"unobserved","legacy_confirmed":true,"ever_observed":false,"remembered_withdrawal":false,"process_open":true,"verification_required":false}"#,
+    )
+    .unwrap();
     let holder = state_root_lock::acquire(&root).expect("lock the root as a running broca");
     let before = tree(&root);
 
@@ -186,6 +192,40 @@ fn a_second_broca_on_a_held_root_exits_at_once_and_writes_nothing() {
         "{lines:?}"
     );
     drop(holder);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_second_broca_on_a_held_root_does_not_open_the_trust_store() {
+    let machine = Machine::new("trust-read");
+    let root = machine.state_root();
+    let _holder = state_root_lock::acquire(&root).expect("lock the root as a running broca");
+    let trust = root.join(TRUST_STATE);
+    // Nothing opens the write end. A contender that tries to read trust before it obtains
+    // the lock would hang on this FIFO instead of returning the lock refusal.
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&trust)
+        .status()
+        .unwrap()
+        .success());
+
+    let mut second = machine.spawn("second");
+    let status = broca_test_support::wait_until_sync("the state-root lock refusal", || {
+        second.0.try_wait().unwrap().ok_or_else(|| {
+            format!(
+                "the contender is still running: {}",
+                machine.stderr("second")
+            )
+        })
+    });
+    let stderr = machine.stderr("second");
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains(HELD), "{stderr}");
+    use std::os::unix::fs::FileTypeExt;
+    assert!(std::fs::symlink_metadata(trust)
+        .unwrap()
+        .file_type()
+        .is_fifo());
 }
 
 /// The root lock dies with its holder, even under SIGKILL (TerminateProcess on Windows): the

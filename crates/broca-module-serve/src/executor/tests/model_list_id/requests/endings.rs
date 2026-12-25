@@ -18,14 +18,6 @@ mod forks;
 mod pending;
 mod sends;
 
-/// Optionally write the synthetic replies for reviewers; assertions never read the captures.
-fn capture_pending(name: &str, body: &Value) {
-    if let Some(dir) = std::env::var_os("BROCA_PENDING_SAMPLE_DIR") {
-        let body = serde_json::to_string_pretty(body).unwrap();
-        std::fs::write(PathBuf::from(dir).join(format!("{name}.json")), body + "\n").unwrap();
-    }
-}
-
 /// The model. It hands each request to the test, which answers it.
 struct Model {
     url: String,
@@ -551,6 +543,7 @@ async fn a_list_that_goes_between_two_steps_ends_the_run_with_its_cause() {
         assert_one_answers_usage(&live["status"]);
         let seen = journal(&broca.records().await, "r1");
         assert_ended_with(&live, &sampled(cause), seen.ended_at_ms.unwrap());
+        capture_sample(&format!("started-{name}"), &live);
         let expected = Journal {
             trust_id: Some(A.into()),
             steps_started: 1,

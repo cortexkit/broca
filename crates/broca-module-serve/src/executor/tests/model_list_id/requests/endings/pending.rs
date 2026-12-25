@@ -53,7 +53,7 @@ async fn pending_ends_started_runs_without_changing_their_settings_usage_or_step
                 time,
             );
             if !remembered {
-                capture_pending("started", &live);
+                capture_sample("pending-started", &live);
             }
         } else {
             let ordinary = broca_module::serve::admission_refusal::no_catalog_error();

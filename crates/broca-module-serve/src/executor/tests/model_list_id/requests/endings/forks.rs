@@ -161,6 +161,14 @@ fn assert_block(error: ForkError, cause: Option<&str>) {
     }
 }
 
+fn capture_fork_refusal(name: &str, error: &ForkError) {
+    let mut body = subc_protocol::ErrorBody::new(error.code(), error.message());
+    if let Some(detail) = error.detail() {
+        body = body.with_detail(detail);
+    }
+    capture_sample(name, &serde_json::to_value(body).unwrap());
+}
+
 #[tokio::test]
 async fn a_fork_refuses_a_new_question_while_the_withdrawal_write_is_stalled() {
     if !run_catalog_drift_child(
@@ -238,12 +246,7 @@ async fn pending_refuses_new_fork_asks_but_keeps_answers_and_ask_keys() {
                 if id.is_some() {
                     assert!(error.message().contains("Prepare a new base"));
                     if !remembered && question == "first" {
-                        capture_pending(
-                            "fork-ask",
-                            &json!({
-                                "code": error.code(), "message": error.message(), "detail": error.detail(),
-                            }),
-                        );
+                        capture_fork_refusal("pending-fork-ask", &error);
                     }
                     assert_block(error, Some("model_list_replaced"));
                 } else {
@@ -358,12 +361,11 @@ async fn fork_trust_replays_answers_but_new_asks_need_a_current_served_base() {
         answered
     );
     let replaced = Some("model_list_replaced");
-    assert_block(
-        ask(&broca, &fork, "retry", "after restart")
-            .await
-            .unwrap_err(),
-        replaced,
-    );
+    let refusal = ask(&broca, &fork, "retry", "after restart")
+        .await
+        .unwrap_err();
+    capture_fork_refusal("replaced-fork-ask", &refusal);
+    assert_block(refusal, replaced);
     let records = fork_records(&broca, &fork).await;
     let starts: Vec<_> = records
         .iter()
