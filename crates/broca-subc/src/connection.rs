@@ -4025,10 +4025,17 @@ const DAEMON_PERMANENT_OPEN_REFUSALS: &[&str] = &[
     "module_removed",
     "permission_denied",
     "scope_not_live",
+    "scope_ended",
+    "scope_epoch_required",
+    "scope_not_carrier",
     "scope_unsupported",
     "scope_bind_proof_required",
     "scope_bind_proof_invalid",
     "scope_bind_proof_mismatch",
+    "target_flow_unsupported",
+    "target_agent_run_unsupported",
+    "target_federated_unsupported",
+    "federated_stamp_required",
     "session_address_ambiguous",
 ];
 

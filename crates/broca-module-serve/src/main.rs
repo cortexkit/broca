@@ -441,10 +441,14 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let feed_conn = Arc::new(connect_to_daemon(&conn_path, "late-results consumer connect").await?);
     startup.finished("late_results_consumer_connect");
     feed_conn.follow_catalog();
+    // The daemon answers scope.describe only on a registered module's connection. The serve
+    // loop attaches the describer used by both the tool plane and held releases once registered.
+    let scope_describer = Arc::new(broca_subc::ModuleScopeDescriber::new());
     let held_resumer = Arc::new(broca_module_serve::held_runtime::LateBoundResumer::default());
     let held_routes = Arc::new(broca_module_serve::held_runtime::FeedRoutes::new(
         Arc::clone(&feed_conn),
         broca_module::late_results_puller::LateResultsIntake::feed_identity(&state_root),
+        scope_describer.clone(),
     ));
     let databases = broca_module_serve::start_databases::StartDatabases::begin(
         broca_module_serve::start_databases::LOCK_WAIT,
@@ -476,10 +480,6 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         None => plane,
     };
     let plane = Arc::new(plane);
-    // The plane asks the daemon about a scope (`scope.describe`) over broca's own MODULE
-    // connection, because the daemon answers it only on a registered module's connection. The
-    // serve loop below attaches the describer once that connection has registered.
-    let scope_describer = Arc::new(broca_subc::ModuleScopeDescriber::new());
     plane.set_scope_describer(scope_describer.clone());
     startup.finished("late_results_io_install");
     let index =

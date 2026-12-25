@@ -3015,11 +3015,13 @@ while it waits on a provider hold. After storing the message, broca asks each el
 call's provider to release it. It delivers at most one release request per call per broca
 start. The tool must have the frozen `call.yield/v1` tag and the provider must declare
 `held-release/v1`.
-Broca sends `tool.yield` on a fresh route under the call's original carrier and scope. On
-`accepted`, broca prompts the provider's late-results reader to pull immediately. The release
-arrives as the call's ordinary result, not a late-result notice. The steer joins at the first
-eligible step boundary after the run continues. A refusal or no answer leaves the hold and
-the queued message unchanged.
+Broca first opens a fresh route for `tool.yield` under the call's original carrier and scope epoch.
+Only if the daemon refuses that open with `scope_ended` may the release follow a live later epoch
+of the same owner and scope ref, keeping any frozen run, flow and agent identity; the call itself
+is not sent again. On `accepted`, broca prompts the provider's late-results reader to pull
+immediately. The release arrives as the call's ordinary result, not a late-result notice. The
+steer joins at the first eligible step boundary after the run continues. A refusal or no answer
+leaves the hold and the queued message unchanged.
 
 Each change to the ordered `held_calls` list emits a durable subscribe control frame from
 the existing held/terminal records. The frame has `unit: {type: "status", run_id}`, top-level
