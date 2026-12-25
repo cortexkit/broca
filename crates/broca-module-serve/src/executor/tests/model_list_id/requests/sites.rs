@@ -1099,8 +1099,8 @@ fn every_sender_is_a_known_site() {
         // The one place that builds the requests of steps and warms, the choice of its pool, and
         // the settings that every pool is built with.
         ("broca-provider/src/transport.rs", 3),
-        // The connection of a Responses socket: directly, or through a proxy.
-        ("broca-provider/src/transport_websocket.rs", 2),
+        // The connection of a Responses socket, directly or through a proxy.
+        ("broca-provider/src/transport_websocket.rs", 1),
     ];
     assert_eq!(found, known);
 }

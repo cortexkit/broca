@@ -2193,7 +2193,8 @@ impl LineageRegistry {
         stop_sequences_named: bool,
         order: Option<broca_protocol::DeliveryOrder>,
     ) -> Result<crate::actor::SendOutcome, OpenError> {
-        self.route_waiting_submission(
+        // Boxed, because this future would otherwise hold the send twice on every caller's stack.
+        Box::pin(self.route_waiting_submission(
             Default::default(),
             key,
             run_id,
@@ -2209,7 +2210,7 @@ impl LineageRegistry {
             session_class,
             stop_sequences_named,
             order,
-        )
+        ))
         .await
     }
 
