@@ -47,6 +47,8 @@ pub struct SendList {
     trust: Arc<CatalogTrustReader>,
     lists: Box<dyn ListSource>,
     proven: AtomicBool,
+    #[cfg(feature = "test-clock")]
+    frozen_due_id: OnceLock<String>,
 }
 
 impl SendList {
@@ -55,7 +57,16 @@ impl SendList {
             trust,
             lists: Box::new(lists),
             proven: AtomicBool::new(false),
+            #[cfg(feature = "test-clock")]
+            frozen_due_id: OnceLock::new(),
         })
+    }
+
+    /// Exercise what happens when the next queued turn already has settings durably tied to `id`.
+    /// Actual queued sends store no such settings before their run starts.
+    #[cfg(feature = "test-clock")]
+    pub fn test_frozen_due_id(&self, id: &str) {
+        assert!(self.frozen_due_id.set(id.to_owned()).is_ok());
     }
 
     /// Whether the installed list may be read for something other than a send. A list read from
@@ -91,6 +102,26 @@ impl SendList {
         };
         (decision.data_use(data), installed.is_some())
     }
+
+    fn pending_refusal(&self) -> RunError {
+        // A queued send doesn't own settings just because the catalog is cached or its provider
+        // was built. The settings would need to have been saved for the turn before it was due.
+        let data = CatalogData::NoCopy;
+        #[cfg(feature = "test-clock")]
+        let data = self
+            .frozen_due_id
+            .get()
+            .map_or(data, |id| CatalogData::Frozen(Some(id)));
+        match TrustDecision::Pending.data_use(data) {
+            DataUse::Blocked(cause) => withdrawn(cause),
+            DataUse::NoCatalog => {
+                // Keep the ordinary transient reply, without the queue wait used when a helper
+                // such as Routing or the vault hasn't answered. Model Catalog did answer.
+                RunError::WaitingCantHelp("no model list may be used right now".into())
+            }
+            DataUse::Current | DataUse::Refresh => unreachable!("pending permits no list"),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -125,6 +156,9 @@ impl SendListCheck for SendList {
                 data_use
             });
             let (decision, data_use) = judged.await;
+            if decision == TrustDecision::Pending {
+                return Err(self.pending_refusal());
+            }
             let (refusal, waits) = match data_use {
                 DataUse::Current => {
                     self.proven.store(true, Ordering::Release);

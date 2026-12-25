@@ -40,6 +40,32 @@ fn withdrawn() -> CatalogTrust {
     record(CatalogTrustState::Withdrawn, A, 9)
 }
 
+fn pending_after_reset() -> CatalogTrust {
+    record(CatalogTrustState::FirstReleasePending, B, 10)
+}
+
+async fn remember_withdrawal(trust: &TestTrust) {
+    turn(trust, Some(withdrawn()));
+    let check = trust.reader.request_check(FrozenListId::known(None));
+    let error = check.check().await.unwrap_err();
+    assert_eq!(error.provider_code.as_deref(), Some("catalog_withdrawn"));
+    assert!(error.cause.is_none());
+}
+
+async fn assert_downgrade_after_reset(trust: &TestTrust, remembered: bool) {
+    trust.answer_legacy();
+    trust.expire_permission();
+    let check = trust.reader.request_check(FrozenListId::known(None));
+    let result = check.check().await;
+    if remembered {
+        let error = result.unwrap_err();
+        assert_eq!(error.provider_code.as_deref(), Some("catalog_withdrawn"));
+        assert!(error.cause.is_none());
+    } else {
+        result.unwrap();
+    }
+}
+
 /// The code and cause `run_id` ended with, and the HTTP status of each attempt it recorded.
 async fn ended(
     session: &Session<&'static MemoryBackend>,

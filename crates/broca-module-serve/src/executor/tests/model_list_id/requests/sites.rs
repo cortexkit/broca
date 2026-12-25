@@ -31,6 +31,7 @@ enum When {
     Replaced,
     /// Withdrawn while the request's reservation is written.
     Reserving,
+    Pending,
 }
 
 struct Site {
@@ -94,6 +95,8 @@ struct Case {
     before: &'static [&'static str],
     when: When,
     trust: Arc<TestTrust>,
+    list_id: Option<&'static str>,
+    remembered: bool,
 }
 
 /// What a case left behind.
@@ -132,13 +135,19 @@ impl Case {
             before: site.before,
             name,
             when,
+            list_id: Some(A),
+            remembered: false,
         }
     }
 
     /// The list stops being usable, and every permission given before has run out.
     fn stop(&self) {
+        if self.remembered {
+            self.trust.refuse_as_withdrawn();
+        }
         let next = match self.when {
             When::Replaced => record(CatalogTrustState::Verified, B, 9),
+            When::Pending => pending_after_reset(),
             _ => withdrawn(),
         };
         turn(&self.trust, Some(next));
@@ -147,7 +156,7 @@ impl Case {
     /// The provider the case sends to. The list stops being usable once the provider has received
     /// everything that comes before the site, and before it answers that.
     async fn provider(self: &Arc<Self>, sockets: bool, script: Vec<Reply>) -> Standin {
-        let early = matches!(self.when, When::Withdrawn | When::Replaced);
+        let early = matches!(self.when, When::Withdrawn | When::Replaced | When::Pending);
         if early && self.before.is_empty() {
             // The permission of an earlier request must not carry over.
             let check = self
@@ -435,6 +444,15 @@ fn frozen_provider(
     frozen: FrozenRenderConfig,
     auth: (&AuthMode, Option<AuthMethod>, Option<&str>),
 ) -> Box<dyn Provider> {
+    provider_with_id(executor, frozen, auth, Some(A))
+}
+
+fn provider_with_id(
+    executor: &LiveLoopExecutor,
+    frozen: FrozenRenderConfig,
+    auth: (&AuthMode, Option<AuthMethod>, Option<&str>),
+    list_id: Option<&str>,
+) -> Box<dyn Provider> {
     let provider_id = match frozen.family_id {
         WireFamilyId::OpenAiResponsesChatgpt => "openai",
         _ => "anthropic",
@@ -449,7 +467,7 @@ fn frozen_provider(
         auth.1,
         None,
         auth.2,
-        executor.run_client(FrozenListId::known(Some(A))),
+        executor.run_client(FrozenListId::known(list_id)),
         &Default::default(),
         None,
     )
@@ -556,8 +574,12 @@ async fn fallback_step(case: Arc<Case>) -> Seen {
     steps(case, &standin, root, provider.as_ref(), routes).await
 }
 
-/// A ChatGPT sign-in's run, frozen under list A.
-fn chatgpt(executor: &LiveLoopExecutor, standin: &Standin) -> Box<dyn Provider> {
+/// A ChatGPT sign-in's run, with settings from `list_id`.
+fn chatgpt(
+    executor: &LiveLoopExecutor,
+    standin: &Standin,
+    list_id: Option<&str>,
+) -> Box<dyn Provider> {
     let mut frozen = broca_provider::families::openai_responses_chatgpt_frozen_config("gpt-test");
     frozen.base_url = Some(standin.url());
     let identity = include_str!(
@@ -566,10 +588,11 @@ fn chatgpt(executor: &LiveLoopExecutor, standin: &Standin) -> Box<dyn Provider> 
     frozen.chatgpt_wire = Some(serde_json::from_str(identity).unwrap());
     let auth = AuthMode::Bearer(chatgpt_test_token(1, false));
     let account = Some("acct-chatgpt");
-    frozen_provider(
+    provider_with_id(
         executor,
         frozen,
         (&auth, Some(AuthMethod::Chatgpt), account),
+        list_id,
     )
 }
 
@@ -578,7 +601,7 @@ async fn socket_steps(case: Arc<Case>, accepted: bool, count: usize) -> Seen {
     let standin = case.provider(accepted, vec![]).await;
     let (executor, _subc) = stand_in_executor(root).await;
     let executor = executor.with_catalog_trust(case.trust.reader.clone());
-    let provider = chatgpt(&executor, &standin);
+    let provider = chatgpt(&executor, &standin, case.list_id);
     let each = std::iter::repeat_with(|| (StepRoute::Source, prompt("hello"))).take(count);
     steps(case, &standin, root, provider.as_ref(), each).await
 }
@@ -611,7 +634,8 @@ async fn warm(case: Arc<Case>, journaled: bool) -> Seen {
     let (root, _vault, executor, _) = fork_fixture(&case.name, router).await;
     let executor = executor.with_catalog_trust(case.trust.reader.clone());
     let journal = case.journal(&root);
-    let job = frozen_job(&root, &standin.url());
+    let mut job = frozen_job(&root, &standin.url());
+    job.base.config.trust_id = case.list_id.map(str::to_owned);
     let result = executor
         .warm(broca_module::WarmJob {
             session: job.head,
@@ -637,7 +661,7 @@ async fn models_read(case: Arc<Case>) -> Seen {
     let standin = case.provider(false, vec![]).await;
     let (executor, _subc) = stand_in_executor(root).await;
     let executor = executor.with_catalog_trust(case.trust.reader.clone());
-    let read = chatgpt(&executor, &standin)
+    let read = chatgpt(&executor, &standin, case.list_id)
         .read_chatgpt_models("sign-in")
         .await;
     Seen {
@@ -812,8 +836,8 @@ async fn cut_after_the_approval(
     cut
 }
 
-/// The decision models' rows, all from list A.
-struct Listed(&'static str);
+/// The catalog rows returned to System One for classification and extraction.
+struct Listed(&'static str, Option<&'static str>);
 
 impl system_one::BatchCatalog for Listed {
     fn row(&self, _: &str) -> Option<broca_catalog::ModelBatchRow> {
@@ -831,7 +855,7 @@ impl system_one::BatchCatalog for Listed {
     fn listed(&self, id: &str) -> Option<system_one::ListedRow> {
         Some(system_one::ListedRow {
             row: self.row(id)?,
-            trust_id: Some(A.into()),
+            trust_id: self.1.map(str::to_owned),
         })
     }
 }
@@ -842,7 +866,7 @@ fn decisions(case: &Case, kind: &'static str, pins: Vec<system_one::ModelPin>) -
     SystemOne::new(
         Arc::new(store.with_feature_floor(root.join(broca_records::FEATURE_FLOOR_FILENAME))),
         "sites",
-        Arc::new(Listed(kind)),
+        Arc::new(Listed(kind, case.list_id)),
         pins,
         Default::default(),
         Arc::default(),
@@ -851,18 +875,25 @@ fn decisions(case: &Case, kind: &'static str, pins: Vec<system_one::ModelPin>) -
 
 /// Two items, the second held back: the first keeps its answer, and the second gets the
 /// retryable error that says nothing about the provider's health.
-fn second_item_blocked(system: &SystemOne, reply: &str) -> Option<Blocked> {
+fn item_blocked(system: &SystemOne, reply: &str, earlier: usize) -> Option<Blocked> {
     let reply: serde_json::Value = serde_json::from_str(reply).unwrap();
     let items = &reply["items"];
-    assert!(items[0]["answers"].is_object(), "{reply}");
+    if earlier == 1 {
+        assert!(items[0]["answers"].is_object(), "{reply}");
+        assert!(items[0]["usage"]["input_tokens"].as_u64().unwrap() > 0);
+    }
     assert_eq!(system.health()["last_provider_error"], json!({}));
-    if items[1]["answers"].is_object() {
+    if items[earlier]["answers"].is_object() {
         return None;
     }
-    let error = &items[1]["error"];
-    assert_eq!(error["code"], "provider_error", "{reply}");
-    assert_eq!(error["class"], "transient", "{reply}");
-    assert!(error.get("retry_after_ms").is_none(), "{reply}");
+    for item in &items.as_array().unwrap()[earlier..] {
+        let error = &item["error"];
+        assert_eq!(error["code"], "provider_error", "{reply}");
+        assert_eq!(error["class"], "transient", "{reply}");
+        assert!(error.get("retry_after_ms").is_none(), "{reply}");
+        assert!(item.get("usage").is_none(), "{reply}");
+    }
+    let error = &items[earlier]["error"];
     Some(Blocked::Message(error["message"].as_str().unwrap().into()))
 }
 
@@ -902,7 +933,7 @@ async fn classification(case: Arc<Case>, model: &'static str) -> Seen {
     let reply = reply.unwrap_or_else(|body| panic!("{}", String::from_utf8_lossy(&body)));
     Seen {
         events: standin.events(),
-        blocked: second_item_blocked(&system, reply.get()),
+        blocked: item_blocked(&system, reply.get(), case.requests_before()),
         ..Default::default()
     }
 }
@@ -933,7 +964,7 @@ async fn extraction(case: Arc<Case>) -> Seen {
     let reply = reply.unwrap_or_else(|body| panic!("{}", String::from_utf8_lossy(&body)));
     Seen {
         events: standin.events(),
-        blocked: second_item_blocked(&system, reply.get()),
+        blocked: item_blocked(&system, reply.get(), case.requests_before()),
         ..Default::default()
     }
 }
@@ -941,7 +972,7 @@ async fn extraction(case: Arc<Case>) -> Seen {
 async fn completion(case: Arc<Case>) -> Seen {
     let root = case.root();
     let standin = case.provider(false, vec![]).await;
-    let _catalog = install_tier_catalog_under(false, Some(A));
+    let _catalog = install_tier_catalog_under(false, case.list_id);
     let (executor, subc) = stand_in_executor(&root).await;
     let executor = executor.with_catalog_trust(case.trust.reader.clone());
     let url = standin.url();
@@ -967,12 +998,67 @@ async fn completion(case: Arc<Case>) -> Seen {
         let refusal: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(refusal["code"], "provider_error", "{refusal}");
         assert_eq!(refusal["detail"]["class"], "transient", "{refusal}");
+        assert!(
+            refusal["detail"].get("retry_after_ms").is_none(),
+            "{refusal}"
+        );
         Blocked::Message(refusal["message"].as_str().unwrap().into())
     });
     Seen {
         events: standin.events(),
         blocked,
         ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn pending_blocks_warms_models_reads_and_system_one() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::sites::pending_blocks_warms_models_reads_and_system_one",
+    ) {
+        return;
+    }
+    for remembered in [false, true] {
+        for id in [Some(A), None] {
+            for (index, site) in SITES.iter().enumerate().filter(|(_, s)| {
+                s.name.starts_with("a warm")
+                    || s.name == "a read of ChatGPT's models for a frozen run"
+                    || s.name.ends_with("classification")
+                    || matches!(s.name, "an extraction" | "a completion")
+            }) {
+                let name = format!("site-pending-{index}-{}-{remembered}", id.is_some());
+                let case = Arc::new(Case {
+                    trust: trust(&name, record(CatalogTrustState::Verified, A, 0)),
+                    name,
+                    before: site.before,
+                    when: When::Pending,
+                    list_id: id,
+                    remembered,
+                });
+                let seen = (site.run)(case.clone()).await;
+                assert_eq!(seen.events, site.before, "{}: {seen:?}", site.name);
+                if site.name.starts_with("a warm") || site.name.contains("models for a frozen run")
+                {
+                    let expected = if id.is_some() {
+                        Blocked::Error(
+                            "catalog_withdrawn".into(),
+                            Some("model_list_replaced".into()),
+                        )
+                    } else {
+                        Blocked::Error("transient".into(), None)
+                    };
+                    assert_eq!(seen.blocked, Some(expected), "{}", site.name);
+                    assert!(seen.journal.unwrap_or_default().is_empty());
+                } else {
+                    assert!(
+                        matches!(seen.blocked, Some(Blocked::Message(_))),
+                        "{}: {seen:?}",
+                        site.name
+                    );
+                }
+                assert_downgrade_after_reset(&case.trust, remembered).await;
+            }
+        }
     }
 }
 

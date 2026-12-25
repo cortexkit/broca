@@ -59,6 +59,92 @@ fn only_end(records: &[Record]) -> &broca_session_store::record::Retraction {
     end
 }
 
+#[tokio::test]
+async fn pending_ends_due_turns_using_only_settings_frozen_before_the_turn() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::sends::due_turns::pending_ends_due_turns_using_only_settings_frozen_before_the_turn",
+    ) {
+        return;
+    }
+    for remembered in [false, true] {
+        for (frozen, at_start) in [(true, false), (false, false), (false, true)] {
+            let _list = install_catalog(list(Some(A), 1111));
+            let label = format!("pending-due-{remembered}-{frozen}-{at_start}");
+            let mut computer = Computer::new(&label).await;
+            computer.sign_ins = two_keys();
+            let mut model = Model::start().await;
+            let router = Arc::<Router>::default();
+            let lists = Lists::new();
+            let routing = Arc::new(RoutingClient::new(router.clone(), Default::default()));
+            let broca = computer
+                .start_with(&model.url, verified(A), |executor, trust| {
+                    assert!(lists.trust.set(trust.clone()).is_ok());
+                    let list = SendList::new(trust.reader.clone(), Source(lists.clone()));
+                    if frozen {
+                        list.test_frozen_due_id(A);
+                    }
+                    executor.with_routing(routing).with_send_list(list)
+                })
+                .await;
+            let answer = behind_a_run(&broca, &mut model).await;
+            let release = if at_start {
+                let (at_vault, release) = computer.vault.hold_next_scoped_read();
+                end_r1(&broca, answer).await;
+                at_vault.await.unwrap();
+                router.assert_only_admitted("due", "apikey:key-a").await;
+                Some(release)
+            } else {
+                if remembered {
+                    remember_withdrawal(&broca.trust).await;
+                }
+                turn(&broca.trust, Some(pending_after_reset()));
+                end_r1(&broca, answer).await;
+                None
+            };
+            if let Some(release) = release {
+                if remembered {
+                    remember_withdrawal(&broca.trust).await;
+                }
+                turn(&broca.trust, Some(pending_after_reset()));
+                release.send(()).unwrap();
+            }
+
+            let status = broca.ended("due").await;
+            let records = broca.records().await;
+            let terminal = only_end(&records);
+            if frozen {
+                let ended = terminal.ended.as_ref().unwrap();
+                assert_eq!(ended.reason, json!({"kind": "catalog_withdrawn"}));
+                assert_eq!(status["error"]["provider_code"], "catalog_withdrawn");
+                assert_eq!(status["error"]["cause"], "model_list_replaced");
+                assert_eq!(
+                    terminal.failure,
+                    Some(json!({"run_id": "due", "error": status["error"]}))
+                );
+                let send = send_status(&broca, "due").await;
+                assert_eq!(send["state"], "not_delivered");
+                let answers = broca.answers("due").await;
+                assert_ended_with(&answers, &status["error"], ended.at_ms);
+                if !remembered {
+                    capture_pending("frozen-due", &json!({"send": send, "run": answers}));
+                }
+            } else {
+                assert!(terminal.ended.is_none(), "{terminal:?}");
+                assert_eq!(status["error"]["provider_code"], "transient", "{status}");
+                assert!(status["error"].get("cause").is_none());
+                assert_eq!(send_status(&broca, "due").await["state"], "finished");
+            }
+            assert_one_answers_usage(&broca.ended("r1").await);
+            model.assert_no_request();
+            router.assert_none_live().await;
+            assert_eq!(lists.reads(), 0);
+            assert_downgrade_after_reset(&broca.trust, remembered).await;
+            assert_eq!(broca.records().await, records);
+            broca.stop().await;
+        }
+    }
+}
+
 /// The error of a run that never started for `cause`, as the contract's samples give it. They have
 /// none for a list that could not be checked.
 fn never_ran(cause: Option<&str>) -> Value {

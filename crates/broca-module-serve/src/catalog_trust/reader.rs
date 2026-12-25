@@ -508,9 +508,8 @@ impl CatalogTrustReader {
                 let durable = self.writer.durable_revision();
                 if let Some((latest, observation)) = &state.recent {
                     let mut decision = state.decide(observation, durable);
-                    if decision != TrustDecision::Withdrawn
-                        && now >= latest.started_at + CHECK_WINDOW
-                    {
+                    let expires = latest.started_at + CHECK_WINDOW;
+                    if decision != TrustDecision::Withdrawn && now >= expires {
                         decision = TrustDecision::Unreadable;
                     }
                     if decision != TrustDecision::Withdrawn
@@ -523,7 +522,17 @@ impl CatalogTrustReader {
                             ticket: *latest,
                         };
                     }
-                    deadline
+                    // Pending can supersede an unsaved withdrawal for this request, without
+                    // superseding the write. Don't wait for another caller to read it.
+                    if now >= expires {
+                        drop(state);
+                        match self.begin() {
+                            Some(next) => ticket = next,
+                            None => return refused,
+                        }
+                        continue;
+                    }
+                    expires.min(deadline)
                 } else if let Some(flight) = state
                     .flight
                     .filter(|flight| now < deadline && now < flight.started_at + CHECK_WINDOW)
