@@ -3,6 +3,7 @@ use crate::scope_follow_test_support::{ended, live, scope, selector, OWNER, REF}
 use crate::{DescribedScope, ScopeDescriber};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use subc_protocol::Principal;
+use tokio::sync::Notify;
 
 const ORIGINAL: u64 = 3;
 const LATER: u64 = 7;
@@ -153,6 +154,65 @@ async fn held_release_opens_its_live_original_epoch_without_describing() {
     assert_no_more_requests(&mut daemon);
 }
 
+#[tokio::test]
+async fn held_release_does_not_follow_after_permission_denied() {
+    let (conn, mut daemon) = rig(true);
+    let call = scoped_release("tools");
+    let guard = HeldReleaseGuard::default();
+    let describer = Describe::new(|| panic!("permission_denied must not trigger a describe"));
+    let (delivery, ()) = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+        tokio::join!(release_held_call(&conn, &describer, &call, &guard), async {
+            ready(&mut daemon, "tools").await;
+            let first = route_open(&mut daemon, "tools", ORIGINAL).await;
+            assert!(daemon.refuse(&first, "permission_denied"));
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(delivery, HeldReleaseDelivery::Undelivered);
+    assert_no_more_requests(&mut daemon);
+}
+
+async fn later_route_refused(stale_before_send: bool) {
+    let (conn, mut daemon) = rig(true);
+    let call = scoped_release("tools");
+    let guard = HeldReleaseGuard::default();
+    let describer = Describe::new(|| Ok(live(LATER, "none")));
+    let (delivery, ()) = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+        tokio::join!(release_held_call(&conn, &describer, &call, &guard), async {
+            ready(&mut daemon, "tools").await;
+            let first = route_open(&mut daemon, "tools", ORIGINAL).await;
+            assert!(daemon.refuse(&first, "scope_ended"));
+            let later = route_open(&mut daemon, "tools", LATER).await;
+            let refused = if stale_before_send {
+                open(&conn, &daemon, &later, 7);
+                // Reuse the channel before the release can send on the old route handle.
+                conn.allow_test_route(7, 2);
+                route_open(&mut daemon, "tools", LATER).await
+            } else {
+                later
+            };
+            assert_eq!(describer.calls.load(Ordering::SeqCst), 1);
+            assert!(daemon.refuse(&refused, "scope_ended"));
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(delivery, HeldReleaseDelivery::Undelivered);
+    assert_eq!(describer.calls.load(Ordering::SeqCst), 1);
+    assert_no_more_requests(&mut daemon);
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_release_does_not_follow_again_if_the_later_epoch_ends() {
+    later_route_refused(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_release_does_not_follow_again_after_reopening_a_stale_route() {
+    later_route_refused(true).await;
+}
+
 async fn stays_undelivered(
     call: &HeldRelease,
     guard: &HeldReleaseGuard,
@@ -289,4 +349,46 @@ async fn held_release_guard_closing_during_describe_prevents_reopen() {
         "release_claim_closed",
     )
     .await;
+}
+
+#[derive(Default)]
+struct HangingDescribe {
+    started: Notify,
+}
+
+#[async_trait::async_trait]
+impl ScopeDescriber for HangingDescribe {
+    async fn describe(
+        &self,
+        _owner: &Principal,
+        _scope_ref: &str,
+    ) -> Result<DescribedScope, String> {
+        self.started.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_release_cancel_interrupts_a_pending_describe() {
+    let (conn, mut daemon) = rig(true);
+    let call = scoped_release("tools");
+    let guard = HeldReleaseGuard::default();
+    let describer = HangingDescribe::default();
+    let (delivery, cancelled_at) =
+        tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+            tokio::join!(release_held_call(&conn, &describer, &call, &guard), async {
+                ready(&mut daemon, "tools").await;
+                let first = route_open(&mut daemon, "tools", ORIGINAL).await;
+                assert!(daemon.refuse(&first, "scope_ended"));
+                describer.started.notified().await;
+                let cancelled_at = tokio::time::Instant::now();
+                guard.cancel.cancel();
+                cancelled_at
+            })
+        })
+        .await
+        .expect("release waited for a describe that never answers");
+    assert_eq!(delivery, HeldReleaseDelivery::Undelivered);
+    assert_eq!(tokio::time::Instant::now(), cancelled_at);
+    assert_no_more_requests(&mut daemon);
 }
