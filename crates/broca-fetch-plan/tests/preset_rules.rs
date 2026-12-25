@@ -277,3 +277,57 @@ fn user_grants_are_read_only_from_the_top_level_field() {
         );
     }
 }
+
+/// The plan that Prefrontal composes for a worker whose person allowed a module to change messages
+/// and tool results.
+fn plan_with_user_grants() -> Value {
+    serde_json::from_str(include_str!("samples/plan-with-user-grants.json")).unwrap()
+}
+
+fn with_subscriptions(plan: &mut Value, change: impl Fn(&mut Vec<Value>)) {
+    for steps in ["/step_transform_items", "/composition/step_transform_items"] {
+        let steps = plan.pointer_mut(steps).unwrap();
+        change(steps[0]["subscriptions"].as_array_mut().unwrap());
+    }
+    let digest = cortexkit_role_tool_provider::catalog::composition_digest(&plan["composition"]);
+    plan["composition_digest"] = json!(digest.unwrap());
+}
+
+#[test]
+fn a_module_that_the_person_allowed_may_replace_the_text_of_messages() {
+    let parse = |plan: &Value| {
+        broca_fetch_plan::parse_plan(plan, broca_fetch_plan::CompactionSupport::Unsupported)
+    };
+    let mut plan = plan_with_user_grants();
+    with_subscriptions(&mut plan, |subscriptions| subscriptions.truncate(1));
+    let parsed = parse(&plan).unwrap();
+    assert_eq!(parsed.user_grants.len(), 2);
+
+    // The same subscription without the person's yes.
+    plan["user_grants"] = json!([]);
+    assert_eq!(
+        parse(&plan).unwrap_err().detail()["problem"],
+        "replace_not_reduction_owner"
+    );
+}
+
+#[test]
+fn a_hook_may_only_read() {
+    for hook in ["pre_user", "post_tool", "post_assistant"] {
+        let mut plan = plan_with_user_grants();
+        plan["user_grants"] = json!([]);
+        with_subscriptions(&mut plan, |subscriptions| {
+            *subscriptions = vec![json!({
+                "hook": hook, "ops": [], "on_unavailable": "pass", "budget_ms": 500
+            })];
+        });
+        let parsed =
+            broca_fetch_plan::parse_plan(&plan, broca_fetch_plan::CompactionSupport::Unsupported);
+        assert!(
+            parsed.unwrap().step_items[0].subscriptions[0]
+                .ops
+                .is_empty(),
+            "{hook}"
+        );
+    }
+}

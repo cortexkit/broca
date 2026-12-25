@@ -33,6 +33,7 @@ use super::{
     retry_of_queued, service_tier, warn_refusal, Start, StoreActor, READ_PLAN_RETRY,
     READ_RUN_FAILED, READ_SEND_FAILED, SAVE_SEND_FAILED,
 };
+use crate::actor::pre_user::SentWords;
 use crate::actor::{SendOutcome, StringSender};
 
 /// One ordered send waiting in the queue, read back from its records.
@@ -775,7 +776,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             run_id,
             one_shot,
             mut request,
-            title,
+            mut title,
             send_id,
             identity,
             manifest,
@@ -862,7 +863,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         )?;
         let prepared = self
             .transform_input(
-                request.input.clone(),
+                SentWords::of(&mut request.input, &mut title),
                 broca_protocol::Delivery::Queue,
                 // Only the session's first send brings the plan in force.
                 (manifest.as_deref()).filter(|_| self.session.operations().owner.needs_admission()),

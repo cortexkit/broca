@@ -313,8 +313,12 @@ impl Masked {
         // What `session.entries` serves, without the grant that its caller needs.
         let runtime = self.side.registry.store_runtime().unwrap();
         let view = runtime.current_view(&self.side.key).await.unwrap().unwrap();
-        let entries = crate::store_entries::all_entries(&view).await.unwrap();
-        all.push_str(&serde_json::to_string(&entries).unwrap());
+        match crate::store_entries::all_entries(&view).await {
+            Ok(entries) => all.push_str(&serde_json::to_string(&entries).unwrap()),
+            // Without a compaction provider the chat doesn't keep who sent a text that went out
+            // with a result, and serves no entries.
+            Err(error) => assert_eq!(error, "delivered text has no sender"),
+        }
         let mut live = Live::of(&self.side).await;
         live.settled().await;
         all.push_str(&format!("{:?}", live.units));

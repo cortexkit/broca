@@ -14,6 +14,7 @@ use super::*;
 use crate::late_results_puller::{HeldDelivery, HeldDeliveryOutcome, NoticeOutcome, YieldedCall};
 
 mod accepted;
+mod replaced;
 mod steps;
 
 type Reply = dyn Fn(&str, &HookCall) -> Option<HookAnswer> + Send + Sync;

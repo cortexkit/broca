@@ -182,7 +182,9 @@ named it). A build that doesn't know the name refuses the session.
 
 Which modules changed a person's message before it was stored is an optional field of the message's
 `EntryFacts` (`changed_by`), for own messages and for those that came along. It needs no name on the
-floor: an older build shows the message without it.
+floor: an older build shows the message without it. While a message waits for its place, the names
+stand in the hooks of its record (`changed_by`) and in the optional member `changed_by` of a waiting
+send or steer in a checkpoint.
 
 This build reads `sealed-import/v2` and can also write it, in the same release. Only a chat that
 moves here from another harness brings such a message, and broca takes one in only while the

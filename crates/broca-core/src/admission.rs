@@ -265,6 +265,25 @@ pub fn digest_client_message_id(stored: &str) -> Option<String> {
         .and_then(|digest| digest.client_message_id)
 }
 
+/// Whether `request` has the messages that a stored identity digest was made from. `None` when the
+/// digest doesn't parse. A stored send can hold other words than its sender wrote, because a module
+/// may take some of them out; the digest is always that of the request as it came.
+pub fn digest_has_input(stored: &str, request: &SubmissionRequest) -> Option<bool> {
+    let stored = serde_json::from_str::<SubmissionIdentityDigestV1>(stored).ok()?;
+    Some(stored.input == digest_json(serde_json::json!(logical_input(request))))
+}
+
+/// `digest` with the messages of the send whose digest is `stored`. For a repeated send whose text
+/// the runner makes itself: it can only be read back from the first send's record, which may hold
+/// other words by now.
+pub fn digest_with_input_of(digest: &str, stored: &str) -> Option<String> {
+    let mut digest = serde_json::from_str::<SubmissionIdentityDigestV1>(digest).ok()?;
+    digest.input = serde_json::from_str::<SubmissionIdentityDigestV1>(stored)
+        .ok()?
+        .input;
+    serde_json::to_string(&digest).ok()
+}
+
 fn digest_json(value: serde_json::Value) -> String {
     crate::request_digest_hex(&canonical_json_bytes(&value))
 }

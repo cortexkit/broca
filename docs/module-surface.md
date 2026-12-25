@@ -2485,9 +2485,11 @@ joins sends itself, so no other message has it, and raw history leaves it out.
 **Who changed a message.** `changed_by: ["<module id>", …]` on a user entry names the modules that
 changed the message before it was stored, in the order in which they did. It doesn't say what they
 changed. Every read has it without a flag: `session.read`, both forms of `session.history`, and the
-`message_started` and `message_finished` events. It is outside every digest. A message that came along
-with a chat keeps it. A move package made here doesn't carry it yet: another runner refuses a package
-with a fact that it doesn't know, so every runner has to read it for one release first.
+`message_started` and `message_finished` events. `digest` and `part_digests` don't cover it. A
+message that was moved here with its chat keeps its `changed_by`. The text from before the change is
+stored nowhere, see [Step-transform routes](step-transform-routes.md#the-persons-messages). A move
+package made here doesn't carry the member yet: another runner refuses a package with a fact that it
+doesn't know, so every runner has to read it for one release first.
 
 **Messages that came along with a chat.** A message that a move brought into a session is served as
 it was before the move, whether broca or another runner wrote it: with its `run`, `completed_at`,

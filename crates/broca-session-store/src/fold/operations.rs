@@ -378,6 +378,10 @@ crate::message! {
         /// True, and present, exactly when `message_marks` keeps the notice, as
         /// `EntryFacts::kept_notice` says.
         13 opt [must] kept_notice: bool,
+        /// Which modules changed the messages before they were stored, as the accepting record's
+        /// hooks say it (`Hooks::changed_by`): one list for each user message, which the message's
+        /// facts carry once it is placed.
+        14 opt changed_by: serde_json::Value,
     }
 }
 
@@ -914,6 +918,9 @@ crate::message! {
         13 opt [must] first_refused_ms: u64,
         /// True, and present, while the vault is what the send waits for.
         14 opt [must] waits_for_vault: bool,
+        /// Which modules changed the send's messages before they were stored, as
+        /// `PendingInput::changed_by` says it.
+        15 opt changed_by: serde_json::Value,
     }
 }
 
@@ -2045,6 +2052,11 @@ fn receipt_title(receipt: Option<&serde_json::Value>) -> Option<String> {
     receipt?.get("title")?.as_str().map(str::to_owned)
 }
 
+/// Which modules changed the messages of a send, as the hooks in its receipt say it.
+fn receipt_changed_by(receipt: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    receipt?.get("hooks")?.get("changed_by").cloned()
+}
+
 /// The string field `name` of a receipt.
 fn receipt_string(receipt: Option<&serde_json::Value>, name: &str) -> Option<String> {
     receipt?.get(name)?.as_str().map(str::to_owned)
@@ -2139,6 +2151,7 @@ impl Operations {
                     promoted_into: None,
                     first_refused_ms: None,
                     waits_for_vault: None,
+                    changed_by: receipt_changed_by(receipt.as_ref()),
                 };
                 let at = if pending.interrupt {
                     self.queue
@@ -2431,6 +2444,7 @@ impl Operations {
                         pending.request_identity_digest.clone(),
                         pending.message_marks.clone(),
                         pending.send_id.clone(),
+                        pending.changed_by.clone(),
                     )
                 }),
             _ => None,
@@ -2979,10 +2993,11 @@ impl Operations {
                     message_marks: steer.message_marks.clone(),
                     named_speaker: crate::record::marks_name_speaker(steer.message_marks.as_ref()),
                     kept_notice: crate::record::marks_kept_notice(steer.message_marks.as_ref()),
+                    changed_by: receipt_changed_by(receipt.as_ref()),
                 });
             }
             Record::Delivery(delivery) if !delivery.input.is_empty() => {
-                let (sender, request_identity_digest, message_marks, send_id) =
+                let (sender, request_identity_digest, message_marks, send_id, changed_by) =
                     delivered_send.unwrap_or_default();
                 run.pending_steers.push(PendingInput {
                     send_id,
@@ -3004,6 +3019,7 @@ impl Operations {
                     named_speaker: crate::record::marks_name_speaker(message_marks.as_ref()),
                     kept_notice: crate::record::marks_kept_notice(message_marks.as_ref()),
                     message_marks,
+                    changed_by,
                 })
             }
             Record::BudgetFire(fire) => match fire.firing {

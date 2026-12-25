@@ -1120,6 +1120,9 @@ pub fn with_facts_and_messages(
     let mut turn_calls: Option<Vec<ToolCallId>> = None;
     // The results message's facts restated after a ride, with the ride's notice.
     let mut ride_facts: Option<EntryFacts> = None;
+    // How many user messages of each send this batch placed so far, by the seq that names the send.
+    // A run's own input has none.
+    let mut user_messages: std::collections::HashMap<Option<u64>, usize> = Default::default();
     while let Some(mut record) = records.next() {
         // The seq the record takes.
         let seq = at.first_seq + out.len() as u64;
@@ -1286,6 +1289,15 @@ pub fn with_facts_and_messages(
                     }),
                     _ => None,
                 };
+                // All messages of one send are placed in one batch, in their order.
+                let changed_by = match &record {
+                    Record::Input(input) if input.message.role == Role::User => {
+                        let of_send = user_messages.entry(input.receipt_seq).or_default();
+                        let at = std::mem::replace(of_send, *of_send + 1);
+                        facts.send.changed_by.get(at).cloned().unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
                 let own = facts.written_at_ms;
                 // On the contract a message without its own time takes the newest earlier
                 // entry's, as `session.entries` serves it. Off it, only its own, as
@@ -1327,6 +1339,7 @@ pub fn with_facts_and_messages(
                         facts.send.marks.as_ref(),
                     ),
                     marks: facts.send.marks.map(Into::into),
+                    changed_by,
                     reasoning_summaries: message.map(reasoning_summaries).unwrap_or_default(),
                     rich_ui: stamped.map(Into::into),
                     reply_method: if matches!(record, Record::Assistant(_)) {
@@ -1771,6 +1784,16 @@ struct SendFacts {
     client_message_id: Option<String>,
     /// llm-runner's `MessageMarks` JSON.
     marks: Option<serde_json::Value>,
+    /// Which modules changed the send's messages before they were stored: one list for each user
+    /// message, in their order.
+    changed_by: Vec<Vec<String>>,
+}
+
+/// `Hooks::changed_by` as a send's record or the fold keeps it.
+fn changed_by(stored: Option<&serde_json::Value>) -> Vec<Vec<String>> {
+    stored
+        .and_then(|stored| serde::Deserialize::deserialize(stored).ok())
+        .unwrap_or_default()
 }
 
 /// The send facts of the input of the run `start` starts: for a fresh run, the queued send it
@@ -1833,6 +1856,12 @@ fn run_send_facts(
             .message_marks
             .clone()
             .or_else(|| queued.and_then(|send| send.message_marks.clone())),
+        changed_by: changed_by(
+            start
+                .hooks
+                .as_ref()
+                .and_then(|hooks| hooks.get("changed_by")),
+        ),
     }
 }
 
@@ -1846,12 +1875,13 @@ fn held_send_facts(input: &broca_session_store::record::Input, at: &Placing<'_>)
             .iter()
             .find(|pending| pending.seq.is_some() && pending.seq == input.receipt_seq)
     });
-    let (sender, digest, marks, send_id) = match pending {
+    let (sender, digest, marks, send_id, by) = match pending {
         Some(pending) => (
             pending.sender.clone(),
             pending.request_identity_digest.as_deref(),
             pending.message_marks.clone(),
             pending.send_id.clone(),
+            pending.changed_by.as_ref(),
         ),
         None => match at
             .operations
@@ -1864,6 +1894,7 @@ fn held_send_facts(input: &broca_session_store::record::Input, at: &Placing<'_>)
                 queued.request_identity_digest.as_deref(),
                 queued.message_marks.clone(),
                 queued.send_id.clone(),
+                queued.changed_by.as_ref(),
             ),
             None => return SendFacts::default(),
         },
@@ -1873,6 +1904,7 @@ fn held_send_facts(input: &broca_session_store::record::Input, at: &Placing<'_>)
         sender,
         client_message_id: digest.and_then(broca_core::digest_client_message_id),
         marks,
+        changed_by: changed_by(by),
     }
 }
 
@@ -2747,6 +2779,7 @@ mod send_id_tests {
                     promoted_into: None,
                     first_refused_ms: None,
                     waits_for_vault: None,
+                    changed_by: None,
                     expires_at_ms: None,
                 });
                 let mut message = Message::new(

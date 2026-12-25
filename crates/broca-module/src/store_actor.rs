@@ -3284,9 +3284,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// the scope a session's first send freezes, else under the one the session froze. They give
     /// up when the module stops or the sender waiting on `reply` stops waiting. A running run
     /// goes on writing while they run: a slow transform holds up only the send it transforms.
+    ///
+    /// What a module that the person allowed takes out of `sent` is gone from it afterwards.
     async fn transform_input(
         &mut self,
-        input: Vec<broca_protocol::Message>,
+        sent: crate::actor::pre_user::SentWords<'_>,
         delivery: broca_protocol::Delivery,
         starting: Option<&broca_records::record::PlanManifest>,
         scope: Option<&broca_protocol::SessionScope>,
@@ -3301,7 +3303,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let started = std::time::Instant::now();
         let prepared = pre_user::PreparedInput {
             at_ms,
-            input,
+            input: sent.to_transform(),
+            kept: None,
             hooks: None,
             refused: None,
         };
@@ -3373,6 +3376,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .await
         };
         let result = self.while_serving_run(transform, mailbox, phases).await;
+        if let Ok(prepared) = &result {
+            if sent.keep_only(prepared.kept.as_deref()) {
+                // A comparison was made with the words that are gone now.
+                phases.ordered_history = send_preview::OrderedHistory::Off;
+            }
+        }
         let elapsed = started.elapsed();
         phases.hooks += elapsed;
         phases.details.note(timing::SendPhase::Hooks, elapsed);
@@ -4749,7 +4758,18 @@ fn retry_of_queued(
             .service_tier_level
             .clone_from(&queued.service_tier_level);
     }
+    // The record may hold other words than the sender wrote (`SentWords`), so the digest decides.
+    let same_input = match same_send {
+        true => Some(true),
+        false => {
+            stored.and_then(|stored| broca_core::admission::digest_has_input(stored, &request))
+        }
+    };
+    if same_input == Some(true) {
+        request.input.clone_from(&queued.input);
+    }
     match broca_core::submission_difference(&queued, &request) {
+        None if same_input == Some(false) => reuse("input"),
         None => SendOutcome::Pending {
             submission_id,
             send_awaits: queue::send_awaits(existing).map(Box::new),

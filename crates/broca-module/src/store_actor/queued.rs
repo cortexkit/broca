@@ -2,6 +2,7 @@
 //! answering a retry of one still queued.
 
 use super::*;
+use crate::actor::pre_user::SentWords;
 use cortexkit_role_llm_runner::awaits::RunAwaits;
 
 // An end-to-end estimate after the drain deadline, covering the daemon's forwarding grace,
@@ -70,7 +71,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .or_else(broca_core::clock::epoch_millis);
             let prepared = self
                 .transform_input(
-                    start.request.input.clone(),
+                    SentWords::of(&mut start.request.input, &mut start.title),
                     delivery,
                     start.manifest.as_deref(),
                     start.scope.as_ref(),
@@ -82,7 +83,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .map_err(|outcome| {
                     warn_refusal(&self.key, Some(&start.run_id.0), "input preparation failed", &outcome);
                     match outcome {
-                        SendOutcome::Error(_) => outcome,
+                        SendOutcome::Error(_) | SendOutcome::PreUserUnavailable { .. } => outcome,
                         SendOutcome::ModuleStopping(_) => SendOutcome::Error("broca is stopping and could not accept your message. Try again after it restarts.".into()),
                         SendOutcome::Transient(message) => SendOutcome::Error(message),
                         _ => SendOutcome::Error("broca could not accept your message. Retrying won't help.".into()),
@@ -238,7 +239,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             self.is_accepting_drain() && self.session.operations().owner.needs_admission();
         let prepared = match self
             .transform_input(
-                start.request.input.clone(),
+                SentWords::of(&mut start.request.input, &mut start.title),
                 delivery,
                 start.manifest.as_deref().filter(|_| first_deferred),
                 if first_deferred {

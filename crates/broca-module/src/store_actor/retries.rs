@@ -58,6 +58,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         let by_run = find(IdKind::RunId, run_id.0.clone()).await?;
         let submission = find(IdKind::SubmissionId, format!("sub-{}", run_id.0)).await?;
+        // A template's text comes from the first send's record, and a module may have changed it
+        // there. The order that both sends are compared on names the template and its values.
+        let recorded = submission.iter().find_map(|(_, record)| match record {
+            Record::QueuedSend(send) => {
+                broca_session_loop::queue::receipt_field(send, "request_identity_digest")
+            }
+            _ => None,
+        });
+        let digest = order
+            .and_then(|order| order.template.as_ref())
+            .and(recorded.as_ref().and_then(serde_json::Value::as_str))
+            .and_then(|stored| broca_core::admission::digest_with_input_of(&digest, stored))
+            .unwrap_or(digest);
         let Some(start) = by_run.iter().find_map(|(_, record)| match record {
             Record::RunStart(start) => Some(start),
             _ => None,

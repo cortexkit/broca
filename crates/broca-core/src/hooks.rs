@@ -10,8 +10,8 @@ pub use cortexkit_role_step_transform_provider::{
     hook::{HookCall, Subject},
 };
 use cortexkit_role_step_transform_provider::{
-    answer::{apply_ops, check_answer, check_post_tool_grant, Operation},
-    grant::{plan_user_grants, UserGrant},
+    answer::{apply_ops, check_answer, check_post_tool_grant, check_pre_user_grant, Operation},
+    grant::{is_granted, plan_user_grants, UserGrant},
     subscription::{
         check_reduction, hook_order, Declaration, Hook, OnUnavailable, Op, Phase, Subscription,
     },
@@ -270,6 +270,24 @@ impl HookPlan {
         }
     }
 
+    /// Whether the person allowed the module of `item` to change messages.
+    fn may_change_messages(&self, item: &HookItem) -> bool {
+        is_granted(&self.grants, &item.provider, &Hook::PreUser, None)
+    }
+
+    /// Whether a module that may change messages has a hook on them.
+    pub fn changes_messages(&self) -> bool {
+        self.items.iter().any(|item| {
+            let mut subscriptions = item.subscriptions.iter();
+            self.may_change_messages(item) && subscriptions.any(|sub| sub.hook == Hook::PreUser)
+        })
+    }
+
+    /// The module that compacts the chat.
+    pub fn reduction_owner(&self) -> Option<&str> {
+        self.reduction_owner.as_deref()
+    }
+
     pub fn approves(&self) -> bool {
         self.items.iter().any(|item| {
             item.subscriptions
@@ -317,6 +335,7 @@ impl Trace {
             final_value: (changed && intentless).then_some(final_value),
             ops: self.ops.clone(),
             unavailable: (!self.unavailable.is_empty()).then(|| self.unavailable.clone()),
+            changed_by: Vec::new(),
         }))
     }
 }
@@ -544,7 +563,20 @@ impl HookRuntime<'_> {
         trace: Trace,
         observe: impl FnMut(&ChainOutput) -> bool,
     ) -> ChainOutput {
-        self.run_chain(subject, trace, None, observe).await
+        self.run_chain(subject, trace, None, None, observe).await
+    }
+
+    /// The hooks of a user message: those of the modules that the person allowed to change messages
+    /// (`granted`), or all others. The first are asked first, about every message of a send, so that
+    /// nobody else sees or keeps what they take out.
+    pub async fn pre_user_chain(
+        &self,
+        subject: Subject,
+        trace: Trace,
+        granted: bool,
+    ) -> ChainOutput {
+        self.run_chain(subject, trace, None, Some(granted), |_| true)
+            .await
     }
 
     /// The hooks of a tool result, whose subject lists its text parts. `left_out` is what an earlier
@@ -556,7 +588,8 @@ impl HookRuntime<'_> {
         left_out: Option<ResultCut>,
     ) -> ChainOutput {
         let texts = ToolTexts::new(subject.blocks().map_or(0, <[String]>::len), left_out);
-        self.run_chain(subject, trace, Some(texts), |_| true).await
+        self.run_chain(subject, trace, Some(texts), None, |_| true)
+            .await
     }
 
     async fn run_chain(
@@ -564,11 +597,15 @@ impl HookRuntime<'_> {
         subject: Subject,
         trace: Trace,
         tool_texts: Option<ToolTexts>,
+        granted: Option<bool>,
         mut observe: impl FnMut(&ChainOutput) -> bool,
     ) -> ChainOutput {
-        let matching = self
+        let mut matching = self
             .plan
             .matching(&subject, self.plane.accepted_plan().as_deref());
+        if let Some(granted) = granted {
+            matching.retain(|matching| self.plan.may_change_messages(matching.item) == granted);
+        }
         let mut output = ChainOutput {
             subject,
             operations: Vec::new(),
@@ -650,6 +687,14 @@ impl HookRuntime<'_> {
                             .and_then(|tool| self.plan.result_ops.get(tool))
                             .map(Vec::as_slice)
                             .or(Some(&[Op::Prepend, Op::Append])),
+                        answer,
+                    )
+                    .is_ok()
+                    && check_pre_user_grant(
+                        &output.subject,
+                        &item.provider,
+                        self.plan.reduction_owner.as_deref(),
+                        &grants,
                         answer,
                     )
                     .is_ok()

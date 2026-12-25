@@ -182,6 +182,11 @@ The Model Runner creates its folders and files so only your account can use them
 folders and `0600` files on macOS and Linux; on Windows, an access list for your account and the
 system).
 
+A module that you allowed to change your messages does so before the Model Runner stores them. What
+it takes out, a password for example, is kept nowhere: not in the session, the queue or the log. The
+session only notes which module changed the message. If a module has to see every message and can't
+be used, the message isn't accepted, and nothing of it is stored.
+
 New sessions are encrypted by default. Each encrypted session has its own key, protected by a
 storage key kept in the vault. You can turn encryption off for new sessions with
 [`/session_storage/encryption`](#/session_storage/encryption).

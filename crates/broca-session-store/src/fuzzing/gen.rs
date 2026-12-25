@@ -1480,6 +1480,7 @@ mod operations {
         message_marks,
         named_speaker,
         kept_notice,
+        changed_by,
     });
     crate::fuzzing::gen::fields!(NaturalEnd { stop, extendable });
     crate::fuzzing::gen::fields!(Budget {
@@ -1555,6 +1556,7 @@ mod operations {
         promoted_into,
         first_refused_ms,
         waits_for_vault,
+        changed_by,
     });
     crate::fuzzing::gen::fields!(Operations {
         run,
