@@ -67,7 +67,7 @@ Finished {
         Delivered {
             as: "step",
             ref: Some(
-                "r1",
+                "<message>",
             ),
             call_key: Some(
                 "<call key>",
@@ -86,7 +86,7 @@ Finished {
         Delivered {
             as: "step",
             ref: Some(
-                "r1",
+                "<message>",
             ),
             call_key: None,
             call_carrier: None,

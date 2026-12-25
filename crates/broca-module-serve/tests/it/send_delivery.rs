@@ -121,7 +121,7 @@ fn last_text(prompt: &[broca_protocol::content::Message]) -> String {
 /// it as the last user message. The tool ran exactly once. A retry of the same steer answers
 /// `active` for that run while it lives and its `finished` once it has ended, never a new turn,
 /// and the same key under another mode is refused naming `delivery`. Once the next step has
-/// rendered it, the retry also carries the delivery receipt `step` naming the run.
+/// rendered it, the retry also carries the delivery receipt `step` naming the stored message.
 #[tokio::test]
 async fn a_steer_during_a_tool_call_joins_the_running_turn_after_the_result() {
     let mut rig = Rig::start("steer-tool").await;
@@ -168,7 +168,8 @@ async fn a_steer_during_a_tool_call_joins_the_running_turn_after_the_result() {
     );
 
     let after = rig.send("steer-1", "write up now", Some("steer")).await;
-    assert_golden(&after, "send_reply.steer_retry_step.json", &run_1);
+    let mid = row_mid(&mut rig, "write up now").await;
+    assert_golden_with_mid(&after, "send_reply.steer_retry_step.json", &run_1, &mid);
     let before = rig.records().await;
     let other_mode = rig.send("steer-1", "write up now", None).await;
     assert_golden(&other_mode, "send_id_reuse.delivery.json", "");
@@ -510,7 +511,8 @@ async fn accepted_steer_settings_retry_replays_after_the_active_run_changes() {
     let after = rig
         .send_with("steer-1", "same", Some("steer"), settings.clone())
         .await;
-    assert_golden(&after, "send_reply.steer_retry_step.json", &run);
+    let mid = row_mid(&mut rig, "same").await;
+    assert_golden_with_mid(&after, "send_reply.steer_retry_step.json", &run, &mid);
 
     rig.script.hold_model(true);
     rig.send_with(
@@ -926,6 +928,30 @@ fn receipt(frame: &Frame) -> Option<cortexkit_role_llm_runner::send::Delivered> 
         .delivered
 }
 
+/// The `mid` that `session.read` serves for the user message whose text is `text`.
+async fn row_mid(rig: &mut Rig, text: &str) -> String {
+    let read = result(
+        &rig.request(
+            7,
+            serde_json::json!({"method": "session.read", "params": {}}),
+        )
+        .await,
+    );
+    read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["message"]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|b| b["text"] == text))
+        })
+        .unwrap_or_else(|| panic!("no row for {text} in {read}"))["mid"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 /// Re-send `send_id` until its reply carries a receipt. Every reply before that carries none:
 /// broca never answers `pending` or `unknown`, only absent until a durable step has rendered
 /// the steer.
@@ -948,8 +974,8 @@ async fn retry_until_receipted(rig: &mut Rig, send_id: &str, prompt: &str) -> Fr
 }
 
 /// A steer's retry while the run it joined is still running: no receipt while the run is
-/// inside the tool call the steer arrived during, and `step` naming that run once the next step
-/// has started (the model is held inside it, so the run is still `active`).
+/// inside the tool call the steer arrived during, and `step` naming the stored message once the
+/// next step has started (the model is held inside it, so the run is still `active`).
 #[tokio::test]
 async fn a_steer_retry_answers_step_once_the_joined_runs_next_step_renders_it() {
     let mut rig = Rig::start("steer-receipt-step").await;
@@ -968,7 +994,13 @@ async fn a_steer_retry_answers_step_once_the_joined_runs_next_step_renders_it() 
     rig.script.hold_tool(false);
     rig.wait_entered().await;
     let rendered = retry_until_receipted(&mut rig, "steer-1", "write up now").await;
-    assert_golden(&rendered, "send_reply.steer_retry_step_active.json", &run_1);
+    let mid = row_mid(&mut rig, "write up now").await;
+    assert_golden_with_mid(
+        &rendered,
+        "send_reply.steer_retry_step_active.json",
+        &run_1,
+        &mid,
+    );
     let again = rig.send("steer-1", "write up now", Some("steer")).await;
     assert_eq!(
         receipt(&again),
@@ -981,7 +1013,7 @@ async fn a_steer_retry_answers_step_once_the_joined_runs_next_step_renders_it() 
     assert_eq!(starts(&records), std::slice::from_ref(&run_1));
     rig.wait_idle().await;
     let finished = rig.send("steer-1", "write up now", Some("steer")).await;
-    assert_golden(&finished, "send_reply.steer_retry_step.json", &run_1);
+    assert_golden_with_mid(&finished, "send_reply.steer_retry_step.json", &run_1, &mid);
     assert_eq!(receipt(&finished), receipt(&rendered));
     rig.finish().await;
 }

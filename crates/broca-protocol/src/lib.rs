@@ -45,7 +45,6 @@ pub mod caller;
 pub mod caller_message;
 pub mod canonical;
 pub mod content;
-pub mod delivered_message;
 mod diagnostic;
 pub mod display;
 pub mod error;
