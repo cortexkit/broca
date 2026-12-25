@@ -312,7 +312,7 @@ async fn spend_limit_audit_release_when_cancelled_before_first_wake() {
     assert_released(&fixture);
 }
 
-/// The vault stumbles after routing reserved money for a run, so the run is refused before its
+/// The credential vault fails after routing reserved money for a run, so the run is refused before its
 /// start and its hold is given back. The same message is sent again and runs, under the same run
 /// id and with a hold of its own. That one is given back at the run's end, too.
 #[tokio::test]

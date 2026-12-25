@@ -97,8 +97,8 @@ async fn every_recorded_package_is_taken_in_and_goes_out_again() {
     }
 }
 
-/// A message that an installed module changed in the other runner still says so here, and only
-/// that one does.
+/// A message that a module changed in the chat's runner before the move still says so after it, and
+/// only that one does.
 #[tokio::test]
 async fn a_message_that_a_module_changed_says_so_after_the_move() {
     for harness in HARNESSES {
