@@ -321,6 +321,65 @@ async fn a_part_that_a_move_brings_is_not_released() {
     assert_eq!(rig.release_part(&part).await, Ok(true));
 }
 
+/// A move that copies a part to another computer needs its files until it is over, whoever would
+/// delete them and also after a restart.
+#[tokio::test]
+async fn nothing_deletes_a_part_that_a_move_holds() {
+    use broca_records::move_fence::hold::{self, Hold, Midstate};
+    let rig = Rig::new("part-held", Duration::from_secs(600)).await;
+    let first = rig.key("first");
+    let part = left_chat(&rig, &first).await;
+    let hold = Hold {
+        cut_id: "cut".into(),
+        from_offset: 0,
+        midstate: Midstate {
+            chaining: "0".repeat(64),
+            tail: String::new(),
+        },
+        end_offset: 1,
+        digest: "0".repeat(64),
+        format: "a format".into(),
+        lineage_id: "a session".into(),
+    };
+    hold::take_hold(&rig.root, &addr(&first).0, &hold)
+        .unwrap()
+        .unwrap();
+    let before = rig.files();
+    let rig = rig.restarted().await;
+    assert_eq!(rig.release_part(&part).await, Err("transient"));
+    assert_eq!(rig.release(&first).await, Err("sealed_part_in_use"));
+    assert!(matches!(
+        rig.service
+            .delete_store_session_for_operator(&rig.runtime, &first, DEADLINE_MS, true)
+            .await
+            .unwrap(),
+        crate::retention::store::OperatorDeletion::Busy(_)
+    ));
+    rig.service
+        .delete_left_session(&rig.runtime, &first, &part.incarnation, DEADLINE_MS)
+        .await
+        .unwrap_err();
+    assert_eq!(rig.registry.sweep_once(u64::MAX).await.unwrap(), 0);
+    assert_eq!(rig.files(), before);
+
+    // A deletion that a crash cut short isn't finished either.
+    let head =
+        broca_records::session_storage::session_storage_head(&rig.root, CLASS, &addr(&first).0);
+    let kept = std::fs::read(&head).unwrap();
+    std::fs::remove_file(&head).unwrap();
+    assert!(!rig
+        .service
+        .finish_left_deletion(&rig.runtime, &addr(&first), None)
+        .unwrap());
+    assert_eq!(rig.release_part(&part).await, Err("transient"));
+    std::fs::write(&head, &kept).unwrap();
+    assert_eq!(rig.files(), before);
+
+    hold::end_hold(&rig.root, &addr(&first).0, "cut").unwrap();
+    assert_eq!(rig.release_part(&part).await, Ok(true));
+    assert!(!rig.stored(&first) && rig.mark(&first).is_none());
+}
+
 /// Only parts of this store get names here.
 #[tokio::test]
 async fn parts_of_another_store_are_not_named() {

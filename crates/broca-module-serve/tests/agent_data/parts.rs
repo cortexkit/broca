@@ -20,6 +20,13 @@ use broca_session_store::{
     setup::SetupStore,
 };
 
+#[path = "parts/arrived.rs"]
+mod arrived;
+#[path = "parts/source.rs"]
+mod source;
+#[path = "parts/whole.rs"]
+mod whole;
+
 /// The module that sent the chat's messages, and so owns its sessions.
 const OWNER: &str = "prefrontal-core";
 const PHOTO: &[u8] = b"a picture nobody can open";
@@ -30,6 +37,12 @@ fn addr(session: &BindIdentity) -> SessionAddr {
 
 fn store(rig: &Rig) -> LocalBackend {
     LocalBackend::for_state_root(StorageClass::Durable.store_root(&rig.root), &rig.root)
+}
+
+/// Whether the rig's store holds a head of `session`.
+fn holds(rig: &Rig, session: &BindIdentity) -> bool {
+    let runtime = rig.registry.store_runtime().unwrap();
+    runtime.holds(session).unwrap()
 }
 
 async fn open(rig: &Rig, session: &BindIdentity) -> Session<LocalBackend> {
@@ -577,34 +590,6 @@ async fn the_stream_has_to_be_what_the_ref_names() {
     }
 }
 
-/// No part is given away yet: the operations of a source know the kind no more than before.
-#[tokio::test]
-async fn a_part_is_not_given_away_yet() {
-    let chat = switched("part-source").await;
-    let mut from = Wire::new(&chat.away, entorhinal(), true).await;
-    let part = json!({"cutId": BACK, "refs": [part_ref(&chat.lived)]});
-    let refusal = assert_code(from.call("prepare", part.clone()).await, "unknown_ref");
-    assert_eq!(refusal["detail"], json!(part_ref(&chat.lived)));
-    for op in ["export", "release"] {
-        let mut params = part.clone();
-        if op == "release" {
-            params["holder"] = json!("home");
-        }
-        assert_code(from.call(op, params).await, "cut_unknown");
-    }
-    let chat_itself = json!({"cutId": BACK, "refs": [session_ref(&chat.now)]});
-    broca_core::SessionRefIndex::record_session(
-        chat.away.index.as_ref(),
-        &addr(&chat.now).0,
-        &chat.now,
-    )
-    .unwrap();
-    assert_code(
-        from.call("prepare", chat_itself).await,
-        "sealed_history_not_carried",
-    );
-}
-
 #[tokio::test]
 async fn an_abort_leaves_what_was_here() {
     let chat = switched("part-abort").await;
@@ -630,19 +615,6 @@ async fn an_activation_that_stops_anywhere_starts_no_left_session_and_is_finishe
     use broca_session_store::session::moves::stops;
     use cortexkit_role_llm_runner::sealed::ReleasePartRequest;
 
-    fn copy(from: &std::path::Path, to: &std::path::Path) {
-        std::fs::create_dir_all(to).unwrap();
-        for entry in std::fs::read_dir(from).unwrap() {
-            let entry = entry.unwrap();
-            let target = to.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy(&entry.path(), &target);
-            } else {
-                std::fs::copy(entry.path(), target).unwrap();
-            }
-        }
-    }
-
     let mut chat = switched("activation-stops").await;
     let params = chat.seal().await;
     let before = messages(&chat.away, &chat.now).await;
@@ -664,17 +636,10 @@ async fn an_activation_that_stops_anywhere_starts_no_left_session_and_is_finishe
     let sessions = [chat.lived.clone(), chat.between.clone(), chat.now.clone()];
     let nothing_runs = async |rig: &Rig, step: usize| {
         for session in &sessions {
-            let kept = rig.registry.store_runtime().unwrap().holds(session);
-            let kept = kept.unwrap();
-            // The chat itself is no part, and is refused from the moment it is here.
-            if kept || session != &sessions[2] {
-                let refused = rig.registry.check_move(session, true);
-                assert!(refused.is_err(), "step {step}: {}", session.session);
-            }
-            if kept {
-                let opened = rig.registry.actor_for(session).await;
-                assert!(opened.is_err(), "step {step}: {}", session.session);
-            }
+            let refused = rig.registry.check_move(session, true);
+            assert!(refused.is_err(), "step {step}: {}", session.session);
+            let opened = rig.registry.actor_for(session).await;
+            assert!(opened.is_err(), "step {step}: {}", session.session);
         }
         for part in &parts {
             let scope = broca_protocol::SendScope::Unstamped;
@@ -685,10 +650,15 @@ async fn an_activation_that_stops_anywhere_starts_no_left_session_and_is_finishe
         }
     };
     let mut step = 0;
+    let mut stopped_between = false;
     loop {
         let here = root("activation-stops-at");
-        copy(&imported, &here);
+        copy_tree(&imported, &here);
+        let used = chat.home.root.clone();
         chat.home = rig(here, chat.door.clone(), deployment_key()).await;
+        if step > 0 {
+            broca_test_support::remove_rig_dir(used);
+        }
         stops::after(Some(step));
         let activated = {
             let mut to = Wire::new(&chat.home, entorhinal(), true).await;
@@ -700,6 +670,12 @@ async fn an_activation_that_stops_anywhere_starts_no_left_session_and_is_finishe
             let refusal = activated.unwrap_err().to_string();
             assert!(refusal.contains("stopped by a test"), "{refusal}");
             nothing_runs(&chat.home, step).await;
+            // The parts are there before the chat that reads them.
+            let [lived, between, now] = sessions.each_ref().map(|key| holds(&chat.home, key));
+            // The session it lived in had its head here before, so only a part that is new here
+            // and the mark tell what the move put in place.
+            assert!(!now || between, "step {step}: the chat came first");
+            stopped_between |= lived && between && !now;
             // The mark is there before anything else of a session that was left.
             for session in &sessions[..2] {
                 let here = !chat.home.stored(session).is_empty();
@@ -722,12 +698,12 @@ async fn an_activation_that_stops_anywhere_starts_no_left_session_and_is_finishe
         }
         chat.home.registry.check_move(&chat.now, true).unwrap();
         assert_eq!(messages(&chat.home, &chat.now).await, before, "step {step}");
-        std::fs::remove_dir_all(&chat.home.root).unwrap();
         if finished {
             break;
         }
         step += 1;
     }
+    assert!(stopped_between, "no stop between the parts and the chat");
     // Two marks, three names, and every file of three sessions.
     assert!(step > 20, "only {step} steps");
 }

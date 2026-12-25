@@ -1,0 +1,113 @@
+[
+  {
+    "case": "whole-cut-harness",
+    "features": [
+      "prepare_others"
+    ],
+    "op": "agent_data.prepare",
+    "participant": "harness",
+    "request": {
+      "cutId": "00000000000000000000000000000001",
+      "others": [
+        {
+          "ref": "p-1",
+          "ref_kind": "runner-part"
+        },
+        {
+          "ref": "p-2",
+          "ref_kind": "runner-part"
+        },
+        {
+          "ref": "session-1",
+          "ref_kind": "session"
+        }
+      ],
+      "refs": [
+        {
+          "ref": "agent_0000000000000042",
+          "ref_kind": "agent"
+        },
+        {
+          "ref": "h-1",
+          "ref_kind": "harness-part"
+        }
+      ]
+    }
+  },
+  {
+    "case": "whole-cut-runner",
+    "features": [
+      "prepare_others"
+    ],
+    "op": "agent_data.prepare",
+    "participant": "runner",
+    "request": {
+      "cutId": "00000000000000000000000000000001",
+      "others": [
+        {
+          "ref": "h-1",
+          "ref_kind": "harness-part"
+        }
+      ],
+      "refs": [
+        {
+          "ref": "agent_0000000000000042",
+          "ref_kind": "agent"
+        },
+        {
+          "ref": "p-1",
+          "ref_kind": "runner-part"
+        },
+        {
+          "ref": "p-2",
+          "ref_kind": "runner-part"
+        },
+        {
+          "ref": "session-1",
+          "ref_kind": "session"
+        }
+      ]
+    }
+  },
+  {
+    "case": "whole-cut-optional",
+    "features": null,
+    "op": "agent_data.prepare",
+    "participant": "optional",
+    "request": {
+      "cutId": "00000000000000000000000000000001",
+      "refs": [
+        {
+          "ref": "agent_0000000000000042",
+          "ref_kind": "agent"
+        }
+      ]
+    }
+  },
+  {
+    "case": "nothing-else-runner",
+    "features": [
+      "prepare_others"
+    ],
+    "op": "agent_data.prepare",
+    "participant": "runner",
+    "request": {
+      "cutId": "00000000000000000000000000000002",
+      "others": [],
+      "refs": [
+        {
+          "ref": "agent_0000000000000042",
+          "ref_kind": "agent"
+        },
+        {
+          "ref": "p-1",
+          "ref_kind": "runner-part"
+        },
+        {
+          "ref": "p-2",
+          "ref_kind": "runner-part"
+        }
+      ]
+    }
+  }
+]

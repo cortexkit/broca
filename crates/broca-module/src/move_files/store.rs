@@ -175,6 +175,9 @@ impl FileCutArtifacts {
                 return Err(foreign_owner(plan, cut, &other, op, state.step));
             }
         }
+        if plan.is_part() && matches!(op, Op::Prepare | Op::Export | Op::Release) {
+            return parts::check_source(&runtime, cut, plan, op, state.step).await;
+        }
         let export = self.store_export(plan)?;
         let addr = SessionAddr(broca_core::session_addr(&plan.session));
         let resuming = state
@@ -225,20 +228,27 @@ impl FileCutArtifacts {
             .transpose()
             .map_err(|e| unavailable(format!("{e:?}")))?;
         if matches!(op, Op::Prepare | Op::Export | Op::Release) {
-            // A chat whose older messages are in other sessions doesn't leave: they would stay
-            // behind.
+            // A chat whose older messages are in other sessions leaves only with all of them, as
+            // `prepare` found it. The session is frozen since then, so its release asks no more:
+            // the copy that goes on elsewhere is whole.
+            let holds = |wanted: &broca_wire::agent_data::refs::Ref| match request {
+                Request::Prepare(prepare) => {
+                    crate::cut_state::cut_holds(&prepare.refs, prepare.others.as_ref(), wanted)
+                }
+                _ => op == Op::Release || state.cut_holds(wanted),
+            };
             let (exported, _) = export.head(&addr, runtime.deployment()).map_err(failure)?;
             for head in std::iter::once(&exported).chain(live.as_ref().map(|(head, _)| head)) {
                 runtime
-                    .check_carried(&plan.session, head)
-                    .map_err(|why| not_carried(&plan.reference, why))?;
+                    .check_carried(&plan.session, head, holds)
+                    .map_err(|why| not_carried(op, &plan.reference, why))?;
             }
         } else if !plan.is_part() {
             // It arrives, since its parts come along. But a chat that went on in another session
             // here isn't started again in this one.
             runtime
                 .check_not_left(&plan.session)
-                .map_err(|why| not_carried(&plan.reference, why))?;
+                .map_err(|why| not_carried(op, &plan.reference, why))?;
         }
         if matches!(op, Op::Prepare | Op::Export | Op::Release) {
             let target = match request {
@@ -355,6 +365,7 @@ impl FileCutArtifacts {
             }
             // An activation under way was checked before it began, and has changed files since.
             if plan.is_part() && !resuming {
+                parts::check_not_held(&self.state_root, cut, plan, op, state.step)?;
                 parts::check_continues(&runtime, plan, &export).await?;
             }
             // Every session of the cut is checked before the intent is saved and before any
@@ -402,6 +413,15 @@ impl FileCutArtifacts {
                 .map_err(failure)?;
             }
             return Ok(());
+        }
+        if plan.is_part() {
+            match op {
+                Op::Prepare => return self.prepare_part(cut, plan).await,
+                // Its copy lies ready, and `FileCutArtifacts::apply` admits it.
+                Op::Export => return Ok(()),
+                Op::Release => return parts::end_source(&self.state_root, cut, plan),
+                _ => {}
+            }
         }
         let export = self.store_export(plan)?;
         let backend = self.store_backend(plan)?;
@@ -596,19 +616,28 @@ impl FileCutArtifacts {
     }
 }
 
-/// The code, and the `busy` reason, of a session that is only a part of its chat.
+/// The reason of a refusal, and of a `busy` answer, when a copy would lose messages of the chat.
 pub const NOT_CARRIED: &str = cortexkit_role_llm_runner::errors::SEALED_HISTORY_NOT_CARRIED;
 
-/// The refusal of a cut, archive or restore of such a session: the copy would lose the messages
-/// that are in the chat's other parts.
-pub fn not_carried(reference: &str, why: crate::store_open::NotCarried) -> ErrorBody {
-    match why {
-        crate::store_open::NotCarried::Parts => refusal(
-            NOT_CARRIED,
-            format!("the older messages of {reference} are in other sessions, which a copy doesn't carry yet"),
-            Value::Null,
+/// The refusal of `op` on a session whose copy would lose messages that are in other sessions.
+pub fn not_carried(op: Op, reference: &str, why: crate::store_open::NotCarried) -> ErrorBody {
+    use crate::store_open::NotCarried;
+    use broca_wire::agent_data::errors::{may_refuse, ParticipantFailedDetail};
+    let message = match why {
+        NotCarried::Parts => format!(
+            "older messages of {reference} are in parts that this move doesn't carry; nothing was changed"
         ),
-        crate::store_open::NotCarried::Unknown(error) => unavailable(error),
+        NotCarried::Left => format!("the chat of {reference} went on in another session"),
+        NotCarried::Unknown(error) => return unavailable(error),
+    };
+    let refusal = ErrorBody::with_participant_failed_detail(
+        ParticipantFailedDetail::new(NOT_CARRIED),
+        message,
+    );
+    if may_refuse(op, &refusal.code) {
+        refusal
+    } else {
+        unavailable(refusal.message)
     }
 }
 

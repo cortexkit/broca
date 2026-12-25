@@ -1,5 +1,5 @@
-//! A session that is only a part of its chat takes no part in a cut: a copy would lose the
-//! messages that are in the chat's other sessions.
+//! A cut that would copy only a part of a chat is refused: the copy would lose the messages that
+//! are in the chat's other sessions.
 
 use super::*;
 use broca_records::move_fence::left::{write_left, Left, LeftSession};
@@ -82,8 +82,15 @@ fn leave(rig: &Rig, session: &BindIdentity, class: StorageClass) {
     .unwrap();
 }
 
+fn assert_not_carried(answer: Result<Value, Value>) {
+    let refusal = assert_code(answer, "participant_failed");
+    assert_eq!(refusal["detail"], json!({"reason": NOT_CARRIED}));
+}
+
+/// A chat with parts isn't busy, since only a cut can tell whether it holds them all. A session
+/// that was left is, for whoever asks for it as one that goes on.
 #[tokio::test]
-async fn a_part_of_a_chat_is_busy_and_never_prepared() {
+async fn a_chat_without_its_parts_and_a_session_that_was_left_are_never_prepared() {
     let door = Arc::new(FakeDoor::default());
     let source = rig(
         root("store-sealed-history"),
@@ -112,12 +119,29 @@ async fn a_part_of_a_chat_is_busy_and_never_prepared() {
             .call("busy", json!({"refs":params["refs"]}))
             .await
             .unwrap();
-        assert_eq!(busy["refs"][0]["state"], "busy", "{name}: {busy}");
-        assert_eq!(
-            busy["refs"][0]["reason_code"], NOT_CARRIED,
-            "{name}: {busy}"
-        );
-        assert_code(from.call("prepare", params).await, NOT_CARRIED);
+        if left {
+            assert_eq!(busy["refs"][0]["state"], "busy", "{name}: {busy}");
+            assert_eq!(
+                busy["refs"][0]["reason_code"], NOT_CARRIED,
+                "{name}: {busy}"
+            );
+        } else {
+            assert_eq!(busy, json!({"refs": [{"state": "idle"}]}), "{name}");
+        }
+        // The part under another kind, or another part, is not the one that the chat needs.
+        let part = earlier_part().part.locator;
+        for others in [
+            None,
+            Some(json!([])),
+            Some(json!([{"ref_kind": "thalamus-sealed-part", "ref": part}])),
+            Some(json!([{"ref_kind": "broca-sealed-part", "ref": part.replace('a', "c")}])),
+        ] {
+            let mut params = params.clone();
+            if let Some(others) = others {
+                params["others"] = others;
+            }
+            assert_not_carried(from.call("prepare", params).await);
+        }
         assert!(!source.fence(&session).with_extension("moving").exists());
         assert!(!source
             .root
@@ -154,7 +178,7 @@ async fn a_cut_under_way_stops_at_a_session_that_was_left() {
         .unwrap()
         .unwrap();
     leave(&source, &session, class);
-    assert_code(from.call("export", params.clone()).await, NOT_CARRIED);
+    assert_not_carried(from.call("export", params.clone()).await);
     from.call("abort", params).await.unwrap();
     assert!(!source.fence(&session).with_extension("moving").exists());
 }

@@ -1,15 +1,15 @@
 //! Parts of chats in cuts (`broca-sealed-part`): sessions that were left, for the messages they
-//! hold. A cut brings them here; none is given away yet, so the operations of a source refuse the
-//! kind as one that this computer doesn't hold.
+//! hold. `move_files::parts` says what a cut does with one here.
 use super::*;
 use broca_module::{
     move_files::{
-        parts::{part_here, PartHere, PART_DIFFERS},
+        parts::{check_not_held, not_held, part_here, PartHere, PART_DIFFERS},
         store::failure,
         LocalDivergence,
     },
     store_open::StoreRuntime,
 };
+use broca_records::session_storage::StorageClass;
 use broca_session_store::{
     backend::{LocalBackend, SessionAddr},
     session::{
@@ -31,7 +31,14 @@ impl Driver {
     ) -> Result<Option<PlannedSession>, ErrorBody> {
         let kind = RefKind::SealedPart;
         match op {
-            Op::Abort => Ok(recorded.map(|session| store::named_only(kind, locator, session))),
+            Op::Abort | Op::Release | Op::Status => {
+                Ok(recorded.map(|session| store::named_only(kind, locator, session)))
+            }
+            Op::Prepare => self.part_to_prepare(locator, cut).await.map(Some),
+            Op::Export => match recorded {
+                Some(session) => self.prepared_part(locator, session, cut).map(Some),
+                None => Err(not_held(locator)),
+            },
             Op::Busy => match self.part_session(locator)? {
                 Some(session) => Ok(Some(store::named_only(kind, locator, &session))),
                 None => Err(not_held(locator)),
@@ -39,7 +46,7 @@ impl Driver {
             Op::Diverged => self.part_divergence(locator, cut).await,
             Op::Import => {
                 let stream = contract::stream_ref(kind.name(), locator);
-                let incoming = self.incoming(&stream, cut, op).await;
+                let incoming = self.incoming_part(&stream, cut, op).await;
                 let incoming = incoming.map_err(|error| error.refusal)?;
                 self.incoming_store_plan(kind, locator, incoming)
                     .await
@@ -52,10 +59,54 @@ impl Driver {
                     .await
                     .map(Some)
             }
-            Op::Describe | Op::Prepare | Op::Export | Op::Release | Op::Status => {
-                Err(not_held(locator))
-            }
+            Op::Describe => Err(not_held(locator)),
         }
+    }
+
+    /// The copy of the part `locator` that `cut` sends, with the hold it takes for it.
+    async fn part_to_prepare(&self, locator: &str, cut: &str) -> Result<PlannedSession, ErrorBody> {
+        let kind = RefKind::SealedPart;
+        let runtime = self
+            .store()
+            .ok_or_else(|| unavailable("session storage is unavailable"))?;
+        let session = self
+            .part_session(locator)?
+            .ok_or_else(|| not_held(locator))?;
+        if !runtime.is_part(&session).map_err(unavailable)? {
+            return Err(not_held(locator));
+        }
+        let named = store::named_only(kind, locator, &session);
+        let step = contract::step::Step::None;
+        // Checked again with the session locked. Here it saves reading a whole part for nothing.
+        check_not_held(&self.root, cut, &named, Op::Prepare, step)?;
+        if runtime.class_of(&session).map_err(unavailable)? == Some(StorageClass::Ephemeral) {
+            return Err(refusal(
+                "not_exportable",
+                "retention session must not leave this computer",
+                Value::Null,
+            ));
+        }
+        let bytes = export(&runtime, &session).await?;
+        let addr = SessionAddr(broca_core::session_addr(&session));
+        let (head, _) = moves::last_export(&bytes)
+            .and_then(|frame| Export::decode(frame, &addr, runtime.deployment()))
+            .and_then(|export| export.head(&addr, runtime.deployment()))
+            .map_err(failure)?;
+        let format = format!("{};features={}", moves::FORMAT, head.features.join(","));
+        let lineage_id = broca_session_store::codec::hex(&head.session_id.0);
+        let stream = contract::stream_ref(kind.name(), locator);
+        let hold = self
+            .planned_hold(&stream, &addr.0, cut, &bytes, (format, lineage_id))
+            .await?;
+        Ok(PlannedSession {
+            end_offset: hold.end_offset,
+            digest: hold.digest.clone(),
+            bytes,
+            format: hold.format.clone(),
+            lineage_id: hold.lineage_id.clone(),
+            hold: Some(hold),
+            ..named
+        })
     }
 
     /// The session here that holds the part `locator`, or held it before it moved away.
@@ -110,7 +161,7 @@ impl Driver {
             }
         };
         let stream = contract::stream_ref(kind.name(), locator);
-        let incoming = match self.incoming(&stream, cut, Op::Diverged).await {
+        let incoming = match self.incoming_part(&stream, cut, Op::Diverged).await {
             Ok(incoming) => incoming,
             Err(error) => match error.unknown_cause {
                 Some(cause) => return Ok(Some(unknown(cause.into()))),
@@ -142,17 +193,8 @@ impl Driver {
     }
 }
 
-fn not_held(locator: &str) -> ErrorBody {
-    refusal(
-        "unknown_ref",
-        "broca does not hold this session ref",
-        json!({"ref_kind": contract::SEALED_PART_REF_KIND, "ref": locator}),
-    )
-}
-
 /// The stream that carries `session` to another computer: as a part when it was left here, else as
-/// a session that goes on, also one whose older messages are in parts. No operation sends either
-/// yet, because every computer has to be able to take parts in first.
+/// a session that goes on, also one whose older messages are in parts.
 pub async fn export(runtime: &StoreRuntime, session: &BindIdentity) -> Result<Vec<u8>, ErrorBody> {
     let addr = SessionAddr(broca_core::session_addr(session));
     let class = runtime

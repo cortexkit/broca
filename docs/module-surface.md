@@ -3723,7 +3723,13 @@ principal and the scope that the daemon stamped on the route.
   had.
 - `sealed_history.release_part` doesn't wait for a chat that moved to another computer or into an
   archive, although the copy that stayed behind still lists the part. It answers `transient` while a
-  move is bringing the part here.
+  move is bringing the part here or copying it to another computer.
+- A chat moves to another computer, or into an archive, only together with all of its parts:
+  `agent_data.prepare` takes the rest of the cut in `others` and refuses the chat
+  `participant_failed` with the reason `sealed_history_not_carried` when one is missing. The rules
+  are in [parts of a chat](agent-data-inventory.md#parts-of-a-chat), and
+  `crates/broca-module-serve/tests/samples/broca-move-with-parts-v1` has the recorded requests and
+  answers of a whole move.
 
 **With the setting off,** broca still answers what ends a move: `harness_move.abort` for a session
 that a move has ever frozen or that a move has brought to broca, `sealed_history.leave` for a

@@ -16,6 +16,15 @@ use broca_session_store::{
 };
 use broca_wire::agent_data::errors::RefusalCode;
 
+/// The cut that a plan is for.
+#[derive(Clone, Copy)]
+pub(super) struct Cut<'a> {
+    pub(super) id: &'a str,
+    pub(super) refs: &'a Refs,
+    /// What a `prepare` says about the rest of the cut.
+    pub(super) others: Option<&'a Refs>,
+}
+
 pub(super) fn stream_lost(error: impl std::fmt::Debug) -> ErrorBody {
     tracing::warn!(error = ?error, "session move stream copy could not be verified");
     refusal(
@@ -82,6 +91,9 @@ impl Driver {
         op: Op,
     ) -> Result<(), ErrorBody> {
         use std::io::Write as _;
+        if plan.kind == RefKind::SealedPart {
+            return self.keep_part_copy(cut, plan);
+        }
         let addr = SessionAddr(broca_core::session_addr(&plan.session));
         let path = self.root.join("session-store-moves/streams").join(&addr.0);
         let _stream = self.streams.lock(&path).await;
@@ -255,6 +267,7 @@ impl Driver {
         let format = format!("{};features={}", moves::FORMAT, head.features.join(","));
         Ok(PlannedSession {
             store_prefix: None,
+            hold: None,
             reference: reference.into(),
             session,
             end_offset: end,
@@ -291,21 +304,25 @@ impl Driver {
             RefusalCode::DigestMismatch => staging_mismatch(receipt.resuming),
             _ => error,
         };
-        let page = self
-            .door
-            .read(&stream, 0, cut)
-            .await
-            .map_err(|error| refused(door_failure(Op::Activate, error).refusal))?;
+        let page = match kind {
+            RefKind::Session => self.door.read(&stream, 0, cut).await,
+            RefKind::SealedPart => self.door.read_retained(&stream, cut).await,
+        };
+        let page = page.map_err(|error| refused(door_failure(Op::Activate, error).refusal))?;
         if page.stream_end != *end || page.digest != *digest {
             return Err(staging_mismatch(receipt.resuming));
         }
-        if !page.bytes.starts_with(b"broca-store-export/") {
-            return Err(reader_too_old());
-        }
-        let incoming = self
-            .incoming_store(&stream, cut, page, Op::Activate)
-            .await
-            .map_err(|error| refused(error.refusal))?;
+        let incoming = match kind {
+            RefKind::SealedPart => {
+                self.incoming_part_from(&stream, cut, page, Op::Activate)
+                    .await
+            }
+            RefKind::Session if !page.bytes.starts_with(b"broca-store-export/") => {
+                return Err(reader_too_old())
+            }
+            RefKind::Session => self.incoming_store(&stream, cut, page, Op::Activate).await,
+        };
+        let incoming = incoming.map_err(|error| refused(error.refusal))?;
         self.incoming_store_plan(kind, reference, incoming)
             .await
             .map_err(refused)
@@ -315,10 +332,11 @@ impl Driver {
         &self,
         reference: &str,
         session: &BindIdentity,
-        cut: &str,
+        whole: Cut<'_>,
         op: Op,
         receipt: Option<&ImportReceipt>,
     ) -> Result<Option<PlannedSession>, ErrorBody> {
+        let cut = whole.id;
         let Some(runtime) = self.store() else {
             return Ok(None);
         };
@@ -361,8 +379,8 @@ impl Driver {
         }
         let backend = LocalBackend::for_state_root(class.store_root(&self.root), &self.root);
         let addr = SessionAddr(addr);
-        // Before every other reason not to move it, and before anything is written: a session
-        // that is only a part of its chat stays so, so waiting changes nothing.
+        // Before every other reason not to move it, and before anything is written: waiting brings
+        // no part of the chat into this cut.
         if op == Op::Prepare {
             let (stored, _) = backend
                 .read_stored_head(&addr)
@@ -371,8 +389,10 @@ impl Driver {
             let (head, _) = broca_session_store::head::open(&stored, runtime.deployment())
                 .map_err(|e| unavailable(format!("{e:?}")))?;
             runtime
-                .check_carried(session, &head)
-                .map_err(|why| not_carried(reference, why))?;
+                .check_carried(session, &head, |wanted| {
+                    broca_module::cut_state::cut_holds(whole.refs, whole.others, wanted)
+                })
+                .map_err(|why| not_carried(op, reference, why))?;
         }
         // A session kept with retention lives in the ephemeral class and is deleted when its
         // deadline passes; a move would keep a copy of it beyond that on another computer.
@@ -587,6 +607,7 @@ impl Driver {
         Ok(Some(PlannedSession {
             kind: RefKind::Session,
             store_prefix,
+            hold: None,
             reference: reference.into(),
             session: session.clone(),
             end_offset,
@@ -606,7 +627,7 @@ impl Driver {
         }))
     }
 
-    /// Why the session can't move now: it is only a part of its chat, a freeze for a harness move,
+    /// Why the session can't move now: its chat went on in another one, a freeze for a harness move,
     /// the work its own state shows, or a call that runs on at its provider and whose result only
     /// this computer can write into the session.
     async fn busy_reason<B: broca_session_store::backend::SessionBackend>(
@@ -615,10 +636,13 @@ impl Driver {
         view: &Session<B>,
     ) -> Result<Option<&'static str>, ErrorBody> {
         if let Some(runtime) = self.store() {
-            match runtime.check_carried(session, view.head()) {
+            // Whether a cut holds the chat's parts only its `prepare` can say.
+            match runtime.check_not_left(session) {
                 Ok(()) => {}
-                Err(broca_module::store_open::NotCarried::Parts) => return Ok(Some(NOT_CARRIED)),
-                Err(why) => return Err(not_carried("the session", why)),
+                Err(broca_module::store_open::NotCarried::Unknown(error)) => {
+                    return Err(unavailable(error))
+                }
+                Err(_) => return Ok(Some(NOT_CARRIED)),
             }
         }
         if view.operations.harness_freeze.is_some() {
@@ -664,6 +688,7 @@ impl Driver {
         Ok(PlannedSession {
             kind: RefKind::Session,
             store_prefix: None,
+            hold: None,
             reference: reference.into(),
             session: session.clone(),
             end_offset: 0,
@@ -686,6 +711,7 @@ pub(super) fn named_only(kind: RefKind, reference: &str, session: &BindIdentity)
     PlannedSession {
         kind,
         store_prefix: None,
+        hold: None,
         reference: reference.into(),
         session: session.clone(),
         end_offset: 0,

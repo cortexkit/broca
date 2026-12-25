@@ -11,7 +11,7 @@ use broca_wire::agent_data::{errors::ErrorBody, refs::Refs, request::Request, Op
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -64,6 +64,8 @@ pub struct PlannedSession {
     pub divergence: Option<LocalDivergence>,
     /// Safe reason a cut could not be verified for an unknown divergence answer.
     pub divergence_reason: Option<String>,
+    /// The hold that `prepare` takes on a part, with where its copy goes in the part's stream.
+    pub hold: Option<move_fence::hold::Hold>,
     /// Run named by a `run_active` reason from the stored session snapshot.
     pub busy_run_id: Option<RunId>,
 }
@@ -156,8 +158,19 @@ pub trait MoveDriver: Send + Sync {
     ) -> Result<(), ErrorBody> {
         Err(unavailable("store move verifier is unavailable"))
     }
-    async fn plan(&self, cut_id: &str, refs: &Refs, op: Op) -> Result<MovePlans, ErrorBody>;
+    /// `others` is what a `prepare` says about the rest of the cut.
+    async fn plan(
+        &self,
+        cut_id: &str,
+        refs: &Refs,
+        others: Option<&Refs>,
+        op: Op,
+    ) -> Result<MovePlans, ErrorBody>;
     async fn export(&self, reference: &str, frozen: &[u8]) -> Result<(), ErrorBody>;
+    /// Admits the copy of a part that `cut` prepared.
+    async fn export_part(&self, _cut: &str, _plan: &PlannedSession) -> Result<(), ErrorBody> {
+        Err(unavailable("this computer sends no parts of chats"))
+    }
     fn reply(
         &self,
         op: Op,
@@ -365,9 +378,10 @@ impl CutArtifacts for FileCutArtifacts {
         &self,
         cut_id: &str,
         refs: &Refs,
+        others: Option<&Refs>,
         op: Op,
     ) -> Result<Box<dyn CutGuard>, ErrorBody> {
-        let resolved = self.driver.plan(cut_id, refs, op).await?;
+        let resolved = self.driver.plan(cut_id, refs, others, op).await?;
         let mut plans = resolved.sessions;
         let references = serde_json::to_value(refs).map_err(unavailable)?;
         let wanted = references
@@ -409,7 +423,8 @@ impl CutArtifacts for FileCutArtifacts {
         } else {
             crate::registry::CutLockMode::Inspect
         };
-        // Nothing changes a part of a chat, so it is never busy and asking holds nothing.
+        // Nothing changes a part of a chat, so asking whether it is busy locks nothing. Only a
+        // move has it.
         let asked_only = |p: &PlannedSession| op == Op::Busy && p.is_part();
         let sessions = self
             .registry
@@ -440,8 +455,12 @@ impl CutArtifacts for FileCutArtifacts {
                     reference: plan.reference.clone(),
                     busy_reason: None,
                     busy_run_id: None,
-                    moving_cut: move_fence::cut_fence(&self.state_root, &plan.reference)
-                        .map_err(unavailable)?,
+                    moving_cut: match move_fence::cut_fence(&self.state_root, &plan.reference)
+                        .map_err(unavailable)?
+                    {
+                        None => parts::held_by(&self.state_root, plan)?.map(|hold| hold.cut_id),
+                        cut => cut,
+                    },
                     tombstone: None,
                     open_actor: false,
                 });
@@ -571,7 +590,7 @@ impl CutArtifacts for FileCutArtifacts {
                 "busy-{}",
                 NEXT_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             );
-            let _guard = self.lock_refs(&key, &request.refs, Op::Busy).await?;
+            let _guard = self.lock_refs(&key, &request.refs, None, Op::Busy).await?;
             let locked = self.locked(&key)?;
             use broca_wire::agent_data::busy::{BusyEntry, BusyReply, BusyState};
             let held: BusyReply = serde_json::from_value(self.driver.reply(
@@ -619,7 +638,11 @@ impl CutArtifacts for FileCutArtifacts {
         match op {
             Op::Export => {
                 for plan in &locked.plans {
-                    self.driver.export(&plan.reference, &plan.bytes).await?;
+                    if plan.is_part() {
+                        self.driver.export_part(&cut_id, plan).await?;
+                    } else {
+                        self.driver.export(&plan.reference, &plan.bytes).await?;
+                    }
                 }
             }
             Op::Abort => {
@@ -663,8 +686,10 @@ impl CutArtifacts for FileCutArtifacts {
         let cut_id = cut_id(request)?;
         let locked = self.locked(&cut_id)?;
         for plan in &locked.plans {
-            // A part that arrives only has its staged files; the session here isn't touched.
-            if !plan.is_part() {
+            // The session that holds a part isn't touched, whether the part would leave or arrive.
+            if plan.is_part() {
+                parts::end_source(&self.state_root, &cut_id, plan)?;
+            } else {
                 self.store_apply(&cut_id, plan, Op::Abort, request).await?;
                 move_fence::unlink(
                     &self

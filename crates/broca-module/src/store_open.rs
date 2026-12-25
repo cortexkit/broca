@@ -55,7 +55,7 @@ mod parked_status;
 pub use crate::closed_view_load::view as load_stored_view;
 mod held_calls;
 pub(crate) mod left;
-pub use left::{MoveAccess, NotCarried, PartsNamed, PART_STORE};
+pub use left::{ref_of_part, MoveAccess, NotCarried, PartsNamed, PART_STORE};
 mod plan_reads;
 pub(crate) use expiry::ExpiryRead;
 
@@ -647,11 +647,6 @@ impl StoreRuntime {
             self.refuse_left(&SessionAddr(broca_core::session_addr(key)))?;
         }
         let write = access == MoveAccess::Write;
-        let reference = broca_wire::agent_data::session_ref(
-            &key.harness,
-            &key.project_root.to_string_lossy(),
-            &key.session,
-        );
         let sidecar = self
             .state_root
             .join("session-store-moves/fences")
@@ -713,12 +708,7 @@ impl StoreRuntime {
                     cut_id: freeze.cut_id,
                 });
             }
-            if let Some(cut_id) =
-                broca_records::move_fence::cut_fence(&self.state_root, &reference).map_err(read)?
-            {
-                return Err(OpenError::SessionMoving { cut_id });
-            }
-            self.check_part_arrives(key)?;
+            self.check_arrives(key)?;
         }
         let Some(head) = head()? else {
             return Ok(());
@@ -2563,6 +2553,7 @@ pub(crate) fn open_error(key: &BindIdentity, error: SessionError, create: bool) 
     ))
 }
 
+pub(crate) mod awaited_parts;
 pub(crate) mod moved_here;
 pub mod recovery;
 pub(crate) mod recovery_index;

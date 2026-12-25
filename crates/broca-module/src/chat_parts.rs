@@ -256,7 +256,7 @@ pub(crate) async fn open(
             Ok(part) => return Ok(opened::OpenPart::new(part, class)),
         }
     }
-    Err(PartError::Missing)
+    Err(not_here(store, named))
 }
 
 /// The format names that a reader of `named` needs, from the head of its files as they are now.
@@ -270,7 +270,16 @@ async fn stored_features(
             names => return names,
         }
     }
-    Err(PartError::Missing)
+    Err(not_here(store, named))
+}
+
+/// Why `named` can't be read when none of its files are here. While a move may still be bringing it,
+/// that is a failure that passes, not that the part is gone.
+fn not_here(store: &StoreRuntime, named: &EarlierPart) -> PartError {
+    match crate::store_open::awaited_parts::may_come(store.state_root(), named) {
+        true => PartError::Io,
+        false => PartError::Missing,
+    }
 }
 
 /// Where the files of `named` can be: in the folder of another module's store, or in one of the

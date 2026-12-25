@@ -26,6 +26,8 @@ struct Artifacts {
     calls: AtomicUsize,
     fail_b: AtomicBool,
     locks: AtomicUsize,
+    /// What the last lock was told about the rest of the cut.
+    others: Mutex<Option<Refs>>,
 }
 impl Artifacts {
     fn new(root: PathBuf) -> Self {
@@ -36,6 +38,7 @@ impl Artifacts {
             calls: AtomicUsize::new(0),
             fail_b: AtomicBool::new(false),
             locks: AtomicUsize::new(0),
+            others: Mutex::new(None),
         }
     }
     fn staged(&self, reference: &str) -> PathBuf {
@@ -60,9 +63,11 @@ impl CutArtifacts for Artifacts {
         &self,
         _cut_id: &str,
         _refs: &Refs,
+        others: Option<&Refs>,
         _op: Op,
     ) -> Result<Box<dyn CutGuard>, ErrorBody> {
         self.locks.fetch_add(1, Ordering::SeqCst);
+        *self.others.lock().unwrap() = others.cloned();
         Ok(Box::new(()))
     }
     async fn check(&self, _request: &Request, _state: &CutState) -> Result<(), ErrorBody> {
@@ -152,7 +157,7 @@ impl CutArtifacts for Artifacts {
         let intent = state.intent.as_ref().unwrap();
         match intent.op.as_str() {
             "release" | "abort" => {
-                self.apply(&intent_request(intent)?, state).await?;
+                self.apply(&state.intent_request(intent)?, state).await?;
                 Ok(Some(json!({"enforced":true})))
             }
             "import" => {
@@ -173,7 +178,7 @@ impl CutArtifacts for Artifacts {
                 Ok(Some(json!({"enforced":true})))
             }
             "activate" => {
-                self.apply(&intent_request(intent)?, state).await?;
+                self.apply(&state.intent_request(intent)?, state).await?;
                 Ok(Some(json!({"enforced":true})))
             }
             "prepare" | "export" => Ok(None),
@@ -182,33 +187,142 @@ impl CutArtifacts for Artifacts {
     }
 }
 
+async fn ask(
+    store: &CutStore,
+    artifacts: &Artifacts,
+    op: Op,
+    params: &Value,
+) -> Result<Value, ErrorBody> {
+    store
+        .execute(contract::ADMITTED_CALLER, op.method(), params, artifacts)
+        .await
+}
+
+fn with_others(others: Value) -> Value {
+    let mut params = params();
+    params["others"] = others;
+    params
+}
+
+/// The rest of the cut is a part of the request, compared as a set. It is written down beside the
+/// request, whose own record a build that doesn't know `others` still reads.
 #[tokio::test]
-async fn prepare_refuses_undeclared_others_before_freezing_or_saving_a_cut() {
+async fn the_rest_of_a_cut_is_kept_beside_its_prepare_request() {
     let root = root("prepare-others");
     let store = CutStore::new(&root);
     let artifacts = Artifacts::new(root);
-    let mut request = params();
-    request["others"] = json!([{"ref_kind":"broca-session", "ref":"another-session"}]);
-    assert!(Request::decode(Op::Prepare.method(), &request).is_ok());
+    let part = json!({"ref_kind": "thalamus-sealed-part", "ref": "a part"});
+    let other = json!({"ref_kind": "broca-session", "ref": "c"});
+    let request = with_others(json!([part, other]));
 
-    let error = store
-        .execute(
-            contract::ADMITTED_CALLER,
-            Op::Prepare.method(),
-            &request,
-            &artifacts,
-        )
+    // Refused once it began, it leaves nothing that would bind the next request.
+    artifacts.fail_after.store(1, Ordering::SeqCst);
+    ask(&store, &artifacts, Op::Prepare, &request)
         .await
         .unwrap_err();
+    let state = store.load(CUT).unwrap();
+    assert!(state.refs.is_none() && state.others.is_none() && state.intent.is_none());
+    artifacts.fail_after.store(usize::MAX, Ordering::SeqCst);
 
-    assert_eq!(error.code.as_str(), "invalid_request");
-    assert_eq!(
-        error.message,
-        "unknown field `others`, expected one of `refs`, `cutId`, `sourceCutId`, `carried`"
-    );
-    assert_eq!(artifacts.locks.load(Ordering::SeqCst), 0);
-    assert_eq!(artifacts.calls.load(Ordering::SeqCst), 0);
-    assert!(!store.path(CUT).exists());
+    ask(&store, &artifacts, Op::Prepare, &request)
+        .await
+        .unwrap();
+    let told = serde_json::to_value(artifacts.others.lock().unwrap().clone()).unwrap();
+    assert_eq!(told, request["others"]);
+    let calls = artifacts.calls.load(Ordering::SeqCst);
+    let state = store.load(CUT).unwrap();
+    for (named, held) in [
+        (&part, true),
+        (&other, true),
+        (&params()["refs"][0], true),
+        (
+            &json!({"ref_kind": "broca-sealed-part", "ref": "a part"}),
+            false,
+        ),
+    ] {
+        let named = serde_json::from_value(named.clone()).unwrap();
+        assert_eq!(state.cut_holds(&named), held, "{named:?}");
+    }
+    assert_eq!(state.replies[Op::Prepare.method()].request, params());
+
+    let again = with_others(json!([other, part]));
+    ask(&store, &artifacts, Op::Prepare, &again).await.unwrap();
+    for changed in [params(), with_others(json!([])), with_others(json!([part]))] {
+        let refusal = ask(&store, &artifacts, Op::Prepare, &changed).await;
+        assert_eq!(refusal.unwrap_err().code.as_str(), "id_reused");
+    }
+    assert_eq!(artifacts.calls.load(Ordering::SeqCst), calls);
+
+    // No later operation names the rest.
+    ask(&store, &artifacts, Op::Export, &request)
+        .await
+        .unwrap_err();
+    ask(&store, &artifacts, Op::Export, &params())
+        .await
+        .unwrap();
+    ask(&store, &artifacts, Op::Abort, &params()).await.unwrap();
+}
+
+/// A `prepare` that a crash cut short goes on with the same request, and only with that.
+#[tokio::test]
+async fn an_interrupted_prepare_goes_on_with_the_rest_it_was_told() {
+    let root = root("prepare-others-pending");
+    let store = CutStore::new(&root);
+    let artifacts = Artifacts::new(root);
+    let request = with_others(json!([{"ref_kind": "broca-session", "ref": "c"}]));
+    let refs = |member: &str| Some(serde_json::from_value(request[member].clone()).unwrap());
+    let pending = CutState {
+        refs: refs("refs"),
+        others: refs("others"),
+        intent: Some(Intent {
+            op: "prepare".into(),
+            request: params(),
+        }),
+        ..CutState::default()
+    };
+    store.save(CUT, &pending).unwrap();
+    let refusal = ask(&store, &artifacts, Op::Prepare, &params()).await;
+    assert_eq!(refusal.unwrap_err().code.as_str(), "id_reused");
+    ask(&store, &artifacts, Op::Prepare, &request)
+        .await
+        .unwrap();
+    assert_eq!(store.load(CUT).unwrap().step, Step::Prepared);
+
+    store.save(CUT, &pending).unwrap();
+    ask(&store, &artifacts, Op::Abort, &params()).await.unwrap();
+    assert_eq!(store.load(CUT).unwrap().step, Step::Aborted);
+}
+
+/// The `prepare` requests of the project registry's own recording, with the kinds that broca and
+/// one other module have in place of the recording's.
+#[tokio::test]
+async fn the_movers_recorded_prepare_requests_are_read() {
+    let recorded = include_str!("prepare-others.json")
+        .replace("runner-part", "broca-sealed-part")
+        .replace("harness-part", "thalamus-sealed-part")
+        .replace("\"session\"", "\"broca-session\"");
+    let cases: Vec<Value> = serde_json::from_str(&recorded).unwrap();
+    assert_eq!(cases.len(), 4);
+    for case in &cases {
+        let name = case["case"].as_str().unwrap();
+        let root = root(&format!("recorded-{name}"));
+        let store = CutStore::new(&root);
+        let artifacts = Artifacts::new(root);
+        let request = &case["request"];
+        ask(&store, &artifacts, Op::Prepare, request).await.unwrap();
+        ask(&store, &artifacts, Op::Prepare, request).await.unwrap();
+        let state = store.load(request["cutId"].as_str().unwrap()).unwrap();
+        assert_eq!(json!(state.others), request["others"], "{name}");
+        assert_eq!(json!(state.refs), request["refs"], "{name}");
+        // Absent only for a participant that didn't list the feature.
+        assert_eq!(state.others.is_none(), case["features"].is_null(), "{name}");
+        let named = request["others"].as_array().into_iter().flatten();
+        for named in named.chain(request["refs"].as_array().unwrap()) {
+            let named = serde_json::from_value(named.clone()).unwrap();
+            let held = state.cut_holds(&named);
+            assert_eq!(held, state.others.is_some(), "{name}: {named:?}");
+        }
+    }
 }
 
 #[tokio::test]

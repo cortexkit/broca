@@ -49,7 +49,13 @@ impl MoveDriver for Carrier {
         Ok(())
     }
 
-    async fn plan(&self, _: &str, refs: &Refs, op: Op) -> Result<MovePlans, ErrorBody> {
+    async fn plan(
+        &self,
+        _: &str,
+        refs: &Refs,
+        _: Option<&Refs>,
+        op: Op,
+    ) -> Result<MovePlans, ErrorBody> {
         let runtime = self.registry.store_runtime().unwrap();
         let addr = SessionAddr(broca_core::session_addr(&self.session));
         let reference = refs.iter().next().unwrap().r#ref.clone();
@@ -75,6 +81,7 @@ impl MoveDriver for Carrier {
         let plan = PlannedSession {
             kind: RefKind::Session,
             store_prefix: None,
+            hold: None,
             reference,
             session: self.session.clone(),
             end_offset: bytes.len() as u64,

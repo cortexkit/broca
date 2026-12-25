@@ -366,10 +366,14 @@ in the store that holds them, and its own messages start at the number after the
   then its deletion. A process that ends in between finds the release at its next start and deletes
   the session, or does so when the abort is repeated. With the head gone, its name no longer holds
   a part. Once a message was sent to the new session, the abort is refused `harness_move_started`.
-- **What isn't carried yet.** A session with earlier parts, or one that was left, doesn't leave
-  this computer: moves, archives and restores refuse it `sealed_history_not_carried`, because the
-  copy would lose the older messages. A chat that arrives with its parts is taken in (see
-  [parts of a chat](agent-data-inventory.md#parts-of-a-chat)).
+- **Copies of the chat.** A move to another computer and an archive take the chat with all of its
+  parts, or refuse it with the reason `sealed_history_not_carried` (see
+  [parts of a chat](agent-data-inventory.md#parts-of-a-chat)). While a move copies a part, a hold
+  beside the store's roots keeps its files from being deleted.
+- **Restoring from a backup.** `session.restore_from_backup` reports a session that was left as
+  kept when everything it names is there. One that lacks a file is refused: a repair would take it
+  back to an older state, and the chat that needs it would miss messages. It can't tell whether
+  every part of a chat came back, since some may be in another module's store.
 
 ## Tests that hold these rules
 

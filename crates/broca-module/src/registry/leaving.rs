@@ -439,7 +439,8 @@ impl LineageRegistry {
     /// Refused unless `principal` owns the session and asks on a route of its own, not on one of
     /// a flow or a run, the session was left, and no session here names the part. Chats of other
     /// runners aren't checked here: the caller knows whether one names it. While a move is putting
-    /// the part in place here, nobody can tell yet who needs it, so the caller asks again later.
+    /// the part in place here, nobody can tell yet who needs it, and while one is copying it to
+    /// another computer its files have to stay, so the caller asks again later.
     pub async fn release_part(
         &self,
         principal: Option<&BindPrincipal>,
@@ -470,19 +471,28 @@ impl LineageRegistry {
             tracing::warn!(session = %addr.0, %error, "look for the session of a part to release");
             SealedHistoryError::Transient("the part's session couldn't be read; try again".into())
         };
-        let refuse_arriving = || {
+        let refuse_moving = || {
+            if let Some(cut) = runtime
+                .part_held_by(addr)
+                .map_err(|error| unread(error.to_string()))?
+            {
+                tracing::info!(session = %addr.0, cut, "a part isn't released while a move copies it");
+                return Err(SealedHistoryError::Transient(
+                    "a move is copying the part; try again once it has ended".into(),
+                ));
+            }
             let locator = &request.part.locator;
             match broca_records::move_fence::cut_fence(runtime.state_root(), locator) {
                 Ok(None) => Ok(()),
                 Ok(Some(_)) => Err(SealedHistoryError::Transient(
-                    "a move is bringing the part here; try again once it has ended".into(),
+                    "a move has the part; try again once it has ended".into(),
                 )),
                 Err(error) => Err(unread(error.to_string())),
             }
         };
         let Some(head) = runtime.stored_head_at(addr).map_err(unread)? else {
             let _names = runtime.part_names_exclusively().await;
-            refuse_arriving()?;
+            refuse_moving()?;
             return self
                 .finish_interrupted_deletion(&runtime, addr, Some(part.incarnation()))
                 .await
@@ -500,9 +510,9 @@ impl LineageRegistry {
         if !may_move(&ownership, principal, scope) {
             return Err(SealedHistoryError::NotPermitted);
         }
-        // Until the part is gone, no session may begin to name it, and no move may bring it.
+        // Until the part is gone, no session may begin to name it, and no move may have it.
         let _names = runtime.part_names_exclusively().await;
-        refuse_arriving()?;
+        refuse_moving()?;
         if runtime.left_mark(addr)?.is_none() {
             return Err(SealedHistoryError::PartInUse);
         }

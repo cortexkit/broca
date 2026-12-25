@@ -47,10 +47,27 @@ struct PartNamesRead {
 /// Why a session can't be copied to another computer or into an archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotCarried {
-    /// The session is only a part of its chat.
+    /// Older messages of the chat are in parts that the copy would leave behind.
     Parts,
-    /// Whether it is one couldn't be told.
+    /// The chat went on in another session. This one travels as a part, under that name.
+    Left,
+    /// Whether one of these is so couldn't be told.
     Unknown(String),
+}
+
+/// The ref that names `part` in a cut, or `None` for a part in a store that this build knows no
+/// kind for.
+pub fn ref_of_part(
+    part: &broca_session_store::head::EarlierPart,
+) -> Option<broca_wire::agent_data::refs::Ref> {
+    use cortexkit_role_llm_runner::sealed::part_ref_kinds;
+    let kind = match part.store.as_str() {
+        PART_STORE => part_ref_kinds::BROCA,
+        "thalamus-harness" => part_ref_kinds::THALAMUS,
+        _ => return None,
+    };
+    let locator = &part.part.locator;
+    Some(broca_wire::agent_data::refs::Ref::new(kind, locator))
 }
 
 /// What an open of a session would do with it, as [`StoreRuntime::check_move_for`] decides it.
@@ -89,6 +106,20 @@ impl StoreRuntime {
         })
     }
 
+    /// Whether the session `key` is a part of a chat here: it was left, and holds messages that
+    /// the chat still names.
+    pub fn is_part(&self, key: &BindIdentity) -> Result<bool, OpenError> {
+        let mark = self.left_mark(&SessionAddr(broca_core::session_addr(key)))?;
+        Ok(mark.is_some_and(|mark| mark.own_part) && self.holds(key)?)
+    }
+
+    /// The move that holds the part in the session at `addr`, if there is one. Until it ends,
+    /// nothing deletes the part.
+    pub(crate) fn part_held_by(&self, addr: &SessionAddr) -> std::io::Result<Option<String>> {
+        let hold = broca_records::move_fence::hold::read_hold(&self.state_root, &addr.0)?;
+        Ok(hold.map(|hold| hold.cut_id))
+    }
+
     /// Whether broca keeps off the session at `addr` in what it does by itself: the session was
     /// left, or that can't be told.
     pub(crate) fn keeps_off(&self, addr: &SessionAddr) -> bool {
@@ -103,22 +134,32 @@ impl StoreRuntime {
         }
     }
 
-    /// Refuses to write the session `key` while a move is bringing it here as a part of a chat,
-    /// whether or not anything of it is here yet. The mark that it was left is the first thing the
-    /// move puts in place, and a crash before that must not let it run, or let another session
-    /// begin where it goes.
-    pub(crate) fn check_part_arrives(&self, key: &BindIdentity) -> Result<(), OpenError> {
+    /// Refuses to write the session `key` while a move is bringing it here, as a chat that goes
+    /// on or as a part of one, whether or not anything of it is here yet. A move that stopped
+    /// before the session's head was in place is finished later: a session that began here
+    /// meanwhile would be replaced then, and one that was left would run before the mark says so.
+    pub(crate) fn check_arrives(&self, key: &BindIdentity) -> Result<(), OpenError> {
+        let root = key.project_root.to_string_lossy();
         let addr = SessionAddr(broca_core::session_addr(key));
-        match self.part_arrives_with(&addr, &triple(key)) {
-            Ok(Some(cut_id)) => Err(OpenError::SessionMoving { cut_id }),
-            Ok(None) => Ok(()),
-            Err(error) => {
-                tracing::warn!(session = %addr.0, %error, "look for a move that brings a part here");
-                Err(OpenError::Open(
-                    "broca could not check whether this session has moved. Try again.".into(),
-                ))
+        let named = [
+            broca_wire::agent_data::session_ref(&key.harness, &root, &key.session),
+            // A mover that registered the session long ago names it by its old ref.
+            broca_core::session_refs::legacy_session_ref(&key.harness, &root, &key.session),
+            broca_session_store::session::PartSession::locator(&addr, &triple(key)),
+        ];
+        for reference in &named {
+            match broca_records::move_fence::cut_fence(&self.state_root, reference) {
+                Ok(Some(cut_id)) => return Err(OpenError::SessionMoving { cut_id }),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(session = %addr.0, %error, "look for a move that brings a session here");
+                    return Err(OpenError::Open(
+                        "broca could not check whether this session has moved. Try again.".into(),
+                    ));
+                }
             }
         }
+        Ok(())
     }
 
     /// The incarnation of the session at `addr` in lowercase hex, or `None` when no root holds
@@ -370,24 +411,30 @@ impl StoreRuntime {
     }
 
     /// Refuses the session `key` for a copy of the chat on another computer or in an archive, when
-    /// `head`, the state that would be copied or replaced, is only a part of the chat: older
-    /// messages are in other sessions, or the chat went on in another one. Neither travels yet.
+    /// `head`, the state that would be copied, lists a part that the copy doesn't hold as `holds`
+    /// tells, or when the chat went on in another session.
     pub fn check_carried(
         &self,
         key: &BindIdentity,
         head: &broca_session_store::head::Head,
+        holds: impl Fn(&broca_wire::agent_data::refs::Ref) -> bool,
     ) -> Result<(), NotCarried> {
-        if !head.earlier().is_empty() {
+        let mut earlier = head.earlier().iter();
+        if let Some(missing) =
+            earlier.find(|part| !ref_of_part(part).is_some_and(|part| holds(&part)))
+        {
+            tracing::info!(session = %broca_core::session_addr(key), store = %missing.store,
+                part = %missing.part.locator, "a move doesn't carry a part that the chat needs");
             return Err(NotCarried::Parts);
         }
         self.check_not_left(key)
     }
 
     /// Refuses the session `key` when its chat went on in another one.
-    pub(crate) fn check_not_left(&self, key: &BindIdentity) -> Result<(), NotCarried> {
+    pub fn check_not_left(&self, key: &BindIdentity) -> Result<(), NotCarried> {
         match self.refuse_left(&SessionAddr(broca_core::session_addr(key))) {
             Ok(()) => Ok(()),
-            Err(OpenError::SessionLeft) => Err(NotCarried::Parts),
+            Err(OpenError::SessionLeft) => Err(NotCarried::Left),
             Err(error) => Err(NotCarried::Unknown(error.to_string())),
         }
     }

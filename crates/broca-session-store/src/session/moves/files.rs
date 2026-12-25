@@ -200,22 +200,23 @@ impl Export {
     }
 }
 
-/// Called before each durable step of an activation. It does nothing, except in a test that ends
-/// the activation there (see `stops`), which leaves on disk what a crash would.
+/// Called before each durable step of an activation, and of what a move does with a part where it
+/// leaves. It does nothing, except in a test that ends the operation there (see `stops`), which
+/// leaves on disk what a crash would.
 pub fn activation_step() -> std::io::Result<()> {
     #[cfg(any(test, feature = "fs-override"))]
     stops::reached()?;
     Ok(())
 }
 
-/// Ends an activation before a chosen step, for tests of what a crash there leaves behind.
+/// Ends such an operation before a chosen step, for tests of what a crash there leaves behind.
 #[cfg(any(test, feature = "fs-override"))]
 pub mod stops {
     use std::sync::Mutex;
 
     static LEFT: Mutex<Option<usize>> = Mutex::new(None);
 
-    /// Lets `steps` more steps of this process's activations happen and fails every one after
+    /// Lets `steps` more steps of this process's operations happen and fails every one after
     /// them; with `None`, all of them happen again.
     pub fn after(steps: Option<usize>) {
         *LEFT.lock().unwrap() = steps;

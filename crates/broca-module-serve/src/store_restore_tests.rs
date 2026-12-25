@@ -141,7 +141,7 @@ fn routing_admission_format_repair_keeps_the_existing_restore_outcomes() {
 
 /// A backup brings a chat's files back, but not the record that the chat needs messages in
 /// another session. Its restore writes that again, so that those messages aren't deleted; also
-/// for a session that was left, which it repairs nothing of.
+/// for a session that was left, which is whole and stays a part of its chat.
 #[tokio::test]
 async fn a_restored_chat_keeps_the_messages_it_needs_in_another_session() {
     use broca_module::registry::store_restore::StoreRestorer as _;
@@ -262,7 +262,7 @@ async fn a_restored_chat_keeps_the_messages_it_needs_in_another_session() {
 
     let restore = super::StoreRestore::new(registry.clone(), &root, slot, leases);
     let mut names = Vec::new();
-    for (name, outcome) in [("chat", "kept"), ("left", "refused")] {
+    for (name, outcome) in [("chat", "kept"), ("left", "kept")] {
         let report = restore
             .restore_from_backup(&key(name), false)
             .await
