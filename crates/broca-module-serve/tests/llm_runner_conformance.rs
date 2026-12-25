@@ -2516,6 +2516,13 @@ impl BrocaSubject {
             Some(bus) => Some(bus.register(&connection_file).await),
             None => None,
         };
+        let logs_dir = data_home.join("cortexkit/broca/logs");
+        // The bus registers after broca has started, so broca's first tries to reach it can fail,
+        // and it pauses before the next one. Step events of that time are lost by design.
+        #[cfg(feature = "test-clock")]
+        if routed && bus_credentials.is_some() {
+            step_events::bus_is_reached(&logs_dir).await;
+        }
         let fixture = self
             .shared
             .fixture_connections
@@ -2526,7 +2533,7 @@ impl BrocaSubject {
             connection_file,
             owner_nonce,
             state_root,
-            logs_dir: data_home.join("cortexkit/broca/logs"),
+            logs_dir,
             roster: data_home.join("cortexkit/run/live-children.json"),
             tools,
             route_target,
