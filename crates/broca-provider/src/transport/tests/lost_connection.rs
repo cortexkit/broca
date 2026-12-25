@@ -445,7 +445,8 @@ async fn a_provider_out_of_reach_after_the_wait_gets_the_whole_time_again() {
             ..crate::transport::attempt_trace_cases::seal()
         };
         let (cancel, clock) = (CancellationToken::new(), RetryClock::default());
-        let (tx, _rx) = mpsc::channel(8);
+        // Nobody reads what the display is told; there is room for all of it.
+        let (tx, _rx) = mpsc::channel(1000);
         let backoff = Backoff {
             seal: &seal,
             cancel: &cancel,
