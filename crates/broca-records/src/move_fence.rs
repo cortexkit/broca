@@ -6,10 +6,12 @@
 //! `agent-data/cuts/` also freeze writes, including to a session with no fence file yet. Older
 //! builds that only enforce these protections inspect the files without completing or undoing
 //! the move, so downgrading cannot resume a partly installed session. `.left` says that a session's
-//! chat runs in another session on this computer for good (see [`left`]).
+//! chat runs in another session on this computer for good (see [`left`]). What a move does with such a
+//! session is a hold on its files (see [`hold`]).
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 mod fence_index;
+pub mod hold;
 pub mod left;
 use crate::fs_ops as fs;
 pub use fence_index::{

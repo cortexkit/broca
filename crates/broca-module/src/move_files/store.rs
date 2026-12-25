@@ -175,6 +175,9 @@ impl FileCutArtifacts {
                 return Err(foreign_owner(plan, cut, &other, op, state.step));
             }
         }
+        if plan.is_part() && matches!(op, Op::Prepare | Op::Export | Op::Release) {
+            return parts::check_source(&runtime, cut, plan, op, state.step).await;
+        }
         let export = self.store_export(plan)?;
         let addr = SessionAddr(broca_core::session_addr(&plan.session));
         let resuming = state
@@ -355,6 +358,7 @@ impl FileCutArtifacts {
             }
             // An activation under way was checked before it began, and has changed files since.
             if plan.is_part() && !resuming {
+                parts::check_not_held(&self.state_root, cut, plan, op, state.step)?;
                 parts::check_continues(&runtime, plan, &export).await?;
             }
             // Every session of the cut is checked before the intent is saved and before any
@@ -402,6 +406,15 @@ impl FileCutArtifacts {
                 .map_err(failure)?;
             }
             return Ok(());
+        }
+        if plan.is_part() {
+            match op {
+                Op::Prepare => return self.prepare_part(cut, plan).await,
+                // Its copy lies ready, and `FileCutArtifacts::apply` admits it.
+                Op::Export => return Ok(()),
+                Op::Release => return parts::end_source(&self.state_root, cut, plan),
+                _ => {}
+            }
         }
         let export = self.store_export(plan)?;
         let backend = self.store_backend(plan)?;

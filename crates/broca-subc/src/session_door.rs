@@ -66,6 +66,14 @@ pub struct DoorCoverage {
     pub cloud_offset: u64,
 }
 
+/// The state of a SHA-256 after a stream's first bytes: the eight words after the last full block
+/// of 64 bytes, big-endian, and the bytes after that block, both in lowercase hex.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DoorMidstate {
+    pub chaining: String,
+    pub tail: String,
+}
+
 /// A cut-bound page, including the sealed digest over the entire `[0, stream_end)` stream.
 /// The importer must hash all pages and compare with this digest before staging a session log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +83,10 @@ pub struct DoorRead {
     pub end_offset: u64,
     pub stream_end: u64,
     pub digest: String,
+    /// Where the bytes that the cut still holds begin. What came before was discarded.
+    pub floor: u64,
+    /// The digest state at `floor`. A door from before streams could be discarded sends none.
+    pub midstate: Option<DoorMidstate>,
 }
 
 /// One page of the door's own durable stream, read without a cut (`session.read` with no
@@ -96,6 +108,9 @@ pub struct DoorDigest {
     pub end: u64,
     pub digest: String,
     pub floor: u64,
+    /// The digest state at `floor`.
+    #[serde(default)]
+    pub midstate: Option<DoorMidstate>,
 }
 
 #[derive(Deserialize)]
@@ -111,6 +126,15 @@ struct ReadReply {
     end_offset: u64,
     stream_end: u64,
     digest: String,
+    #[serde(default)]
+    floor: u64,
+    #[serde(default)]
+    midstate: Option<DoorMidstate>,
+}
+
+#[derive(Deserialize)]
+struct DiscardReply {
+    floor: u64,
 }
 
 #[derive(Deserialize)]
@@ -191,7 +215,8 @@ impl SessionDoorClient {
         path: &std::path::Path,
         deadline: Instant,
     ) -> Result<DoorCoverage, SessionDoorError> {
-        self.admit_file_at(session_ref, path, None, deadline).await
+        self.admit_file_at(session_ref, path, 0, None, deadline)
+            .await
     }
 
     /// Like [`Self::admit_file`], for a caller that has checked the door's bytes below
@@ -206,7 +231,26 @@ impl SessionDoorClient {
         verified: u64,
         deadline: Instant,
     ) -> Result<DoorCoverage, SessionDoorError> {
-        self.admit_file_at(session_ref, path, Some(verified), deadline)
+        self.admit_file_at(session_ref, path, 0, Some(verified), deadline)
+            .await
+    }
+
+    /// Like [`Self::admit_file_from`], for a file that holds the stream only from `base` on. What
+    /// comes before must be in the door already.
+    pub async fn admit_copy_from(
+        &self,
+        session_ref: &str,
+        path: &std::path::Path,
+        base: u64,
+        verified: u64,
+        deadline: Instant,
+    ) -> Result<DoorCoverage, SessionDoorError> {
+        if verified < base {
+            return Err(unavailable(
+                "the door doesn't hold the stream up to where the copy begins",
+            ));
+        }
+        self.admit_file_at(session_ref, path, base, Some(verified), deadline)
             .await
     }
 
@@ -214,6 +258,7 @@ impl SessionDoorClient {
         &self,
         session_ref: &str,
         path: &std::path::Path,
+        base: u64,
         verified: Option<u64>,
         deadline: Instant,
     ) -> Result<DoorCoverage, SessionDoorError> {
@@ -224,9 +269,12 @@ impl SessionDoorClient {
             Ok((Arc::new(std::sync::Mutex::new(file)), len))
         })
         .await?;
+        let end = base
+            .checked_add(len)
+            .ok_or_else(|| unavailable("local stream copy offset overflow"))?;
         self.admit_chunks(
             session_ref,
-            len,
+            end,
             "durable stream end exceeds local stream copy",
             verified,
             deadline,
@@ -236,7 +284,7 @@ impl SessionDoorClient {
                     use std::io::{Read as _, Seek as _};
                     let mut bytes = vec![0; (end - from) as usize];
                     let mut file = file.lock().unwrap();
-                    file.seek(std::io::SeekFrom::Start(from))?;
+                    file.seek(std::io::SeekFrom::Start(from - base))?;
                     file.read_exact(&mut bytes)?;
                     Ok(encode_hex(&bytes))
                 })
@@ -341,33 +389,51 @@ impl SessionDoorClient {
         let answer = self.call("session.read", json!({
             "sessionRef": session_ref, "fromOffset": from_offset, "limit": limit, "cutId": cut_id,
         }), deadline).await?.map_err(|error| refused(&error))?;
-        let reply: ReadReply = decode(answer)?;
-        if !is_digest(&reply.digest) {
-            return Err(unavailable(
-                "session.read returned an invalid sealed digest",
-            ));
+        cut_page(answer, from_offset, limit)
+    }
+
+    /// The first page of a sealed cut that the door still holds: from the start of the stream, or
+    /// from the cut's floor when what came before was discarded.
+    pub async fn read_retained(
+        &self,
+        session_ref: &str,
+        cut_id: &str,
+        deadline: Instant,
+    ) -> Result<DoorRead, SessionDoorError> {
+        let params = json!({
+            "sessionRef": session_ref, "fromOffset": 0, "limit": MAX_CALL_BYTES, "cutId": cut_id,
+        });
+        let error = match self.call("session.read", params, deadline).await? {
+            Ok(answer) => return cut_page(answer, 0, MAX_CALL_BYTES),
+            Err(error) => error,
+        };
+        let floor = error.detail.as_ref().and_then(|detail| detail.get("floor"));
+        match floor.and_then(Value::as_u64) {
+            Some(floor) if error.code == "below_floor" => {
+                self.read(session_ref, floor, MAX_CALL_BYTES, cut_id, deadline)
+                    .await
+            }
+            _ => Err(refused(&error)),
         }
-        let bytes = decode_hex(&reply.bytes)
-            .ok_or_else(|| unavailable("session.read returned invalid hex bytes"))?;
-        if reply.from_offset != from_offset
-            || from_offset > reply.stream_end
-            || reply.end_offset
-                != from_offset
-                    .checked_add(bytes.len() as u64)
-                    .ok_or_else(|| unavailable("session.read offset overflow"))?
-            || bytes.len() as u64 != (reply.stream_end - from_offset).min(limit as u64)
-        {
-            return Err(unavailable(
-                "session.read returned inconsistent byte range offsets",
-            ));
-        }
-        Ok(DoorRead {
-            bytes,
-            from_offset,
-            end_offset: reply.end_offset,
-            stream_end: reply.stream_end,
-            digest: reply.digest,
-        })
+    }
+
+    /// Discards what the door holds of its own stream. Offsets don't start again: the stream goes
+    /// on at its end, which is the new floor that this answers. The door refuses it
+    /// (`trim_cut_reserved`) while a cut still needs the stream.
+    pub async fn discard(
+        &self,
+        session_ref: &str,
+        deadline: Instant,
+    ) -> Result<u64, SessionDoorError> {
+        let answer = self
+            .call(
+                "session.discard",
+                json!({"sessionRef": session_ref}),
+                deadline,
+            )
+            .await?
+            .map_err(|error| refused(&error))?;
+        decode::<DiscardReply>(answer).map(|reply| reply.floor)
     }
 
     /// The door's SHA-256 of its own stream `[0, end)`. `end` should be a durable end the
@@ -593,6 +659,40 @@ async fn backoff(
     }
     *delay = delay.saturating_mul(2).min(MAX_BACKOFF);
     Ok(())
+}
+
+/// The page of a sealed cut in `answer`, which must be the one asked for: `limit` bytes from
+/// `from_offset`, or fewer at the stream's end.
+fn cut_page(answer: Value, from_offset: u64, limit: usize) -> Result<DoorRead, SessionDoorError> {
+    let reply: ReadReply = decode(answer)?;
+    if !is_digest(&reply.digest) {
+        return Err(unavailable(
+            "session.read returned an invalid sealed digest",
+        ));
+    }
+    let bytes = decode_hex(&reply.bytes)
+        .ok_or_else(|| unavailable("session.read returned invalid hex bytes"))?;
+    if reply.from_offset != from_offset
+        || from_offset > reply.stream_end
+        || reply.end_offset
+            != from_offset
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| unavailable("session.read offset overflow"))?
+        || bytes.len() as u64 != (reply.stream_end - from_offset).min(limit as u64)
+    {
+        return Err(unavailable(
+            "session.read returned inconsistent byte range offsets",
+        ));
+    }
+    Ok(DoorRead {
+        bytes,
+        from_offset,
+        end_offset: reply.end_offset,
+        stream_end: reply.stream_end,
+        digest: reply.digest,
+        floor: reply.floor,
+        midstate: reply.midstate,
+    })
 }
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, SessionDoorError> {

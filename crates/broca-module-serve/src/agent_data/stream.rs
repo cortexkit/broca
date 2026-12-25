@@ -7,6 +7,15 @@ use sha2::{Digest as _, Sha256};
 // counted against it.
 pub(super) const MOVE_IMPORT_BUDGET: u64 = 1024 * 1024 * 1024;
 
+/// The refusal of an export of `size` bytes, more than an import takes into memory.
+pub(super) fn over_budget(size: u64, budget: u64) -> ErrorBody {
+    refusal(
+        "unavailable",
+        "newest store export exceeds the move-import budget",
+        json!({"reason":"move_import_budget_exceeded","export_size":size,"budget":budget}),
+    )
+}
+
 impl Driver {
     pub(super) async fn incoming_store(
         &self,
@@ -90,7 +99,7 @@ impl Driver {
                     keep = end == metadata.0;
                     if keep {
                         if remaining > budget {
-                            return Err(refusal("unavailable", "newest store export exceeds the move-import budget", json!({"reason":"move_import_budget_exceeded","export_size":remaining,"budget":budget})).into());
+                            return Err(over_budget(remaining, budget).into());
                         }
                         newest.extend_from_slice(&header);
                     }
@@ -183,6 +192,8 @@ mod tests {
                 end_offset: end as u64,
                 stream_end: self.bytes.len() as u64,
                 digest: broca_records::move_fence::digest(&self.bytes),
+                floor: 0,
+                midstate: None,
             })
         }
     }

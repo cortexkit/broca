@@ -83,7 +83,7 @@ subc-os = { workspace = true }
 # Default features stay on: `store-paths` is what supplies `init_from_env`.
 cortexkit-log = { workspace = true }
 cortexkit-doctor.workspace = true
-sha2.workspace = true
+sha2 = { workspace = true, features = ["compress"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 # Offline cache selection reads the run index without creating or migrating it.
 rusqlite = { version = "0.43", features = ["bundled"] }

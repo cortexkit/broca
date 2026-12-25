@@ -831,3 +831,85 @@ async fn stream_reads_are_unbound_and_range_checked() {
         .unwrap_err();
     assert!(door.sent().is_empty());
 }
+
+/// A stream that was discarded once begins at its floor. A reader of a cut goes there by itself,
+/// and gets the digest state that the bytes before it left.
+#[tokio::test]
+async fn a_cut_is_read_from_its_floor() {
+    let midstate = json!({"chaining": "0".repeat(64), "tail": "6162"});
+    let page = |from: u64, bytes: &str| {
+        json!({
+            "bytes": bytes, "fromOffset": from, "endOffset": 4, "streamEnd": 4,
+            "digest": DIGEST, "floor": 2, "midstate": midstate,
+        })
+    };
+    let door = FakeDoor::start(vec![
+        Answer::Refuse(json!({"error": "below_floor", "floor": 2})),
+        Answer::Result(page(2, "6364")),
+    ])
+    .await;
+    let client = door.client(true).await;
+    let read = client.read_retained(SESSION_REF, "cut", deadline()).await;
+    let read = read.unwrap();
+    assert_eq!((read.from_offset, read.floor), (2, 2));
+    assert_eq!(read.bytes, b"cd");
+    assert_eq!(read.midstate.unwrap().tail, "6162");
+    let from: Vec<_> = door
+        .sent()
+        .iter()
+        .map(|sent| sent["params"]["fromOffset"].clone())
+        .collect();
+    assert_eq!(from, [0, 2]);
+
+    // Any other refusal is the answer, and nothing is guessed from it.
+    for refusal in [
+        json!({"error": "below_floor"}),
+        json!({"error": "cut_not_published", "floor": 2}),
+    ] {
+        let door = FakeDoor::start(vec![Answer::Refuse(refusal)]).await;
+        let client = door.client(true).await;
+        let read = client.read_retained(SESSION_REF, "cut", deadline()).await;
+        read.unwrap_err();
+        assert_eq!(door.sent().len(), 1);
+    }
+}
+
+/// A copy that holds the stream only from an offset on is admitted from there, and never when the
+/// door lacks what comes before.
+#[tokio::test]
+async fn a_copy_of_the_end_of_a_stream_is_admitted_at_its_offset() {
+    let path = scratch_file(b"cde");
+    let door = FakeDoor::start(vec![offsets(3, 0), offsets(5, 0)]).await;
+    let client = door.client(true).await;
+    client
+        .admit_copy_from(SESSION_REF, &path, 2, 3, deadline())
+        .await
+        .unwrap();
+    assert_eq!(
+        door.sent()[1]["params"],
+        json!({"sessionRef": SESSION_REF, "fromOffset": 3, "bytes": "6465"})
+    );
+    let door = FakeDoor::start(vec![]).await;
+    let client = door.client(true).await;
+    let refused = client.admit_copy_from(SESSION_REF, &path, 2, 1, deadline());
+    refused.await.unwrap_err();
+    assert!(door.sent().is_empty());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn a_discard_answers_where_the_stream_goes_on() {
+    let door = FakeDoor::start(vec![
+        Answer::Result(json!({"floor": 7})),
+        Answer::Refuse(json!({"error": "trim_cut_reserved"})),
+    ])
+    .await;
+    let client = door.client(true).await;
+    assert_eq!(client.discard(SESSION_REF, deadline()).await.unwrap(), 7);
+    assert_eq!(
+        door.sent()[0],
+        json!({"method": "session.discard", "params": {"sessionRef": SESSION_REF}})
+    );
+    let refused = client.discard(SESSION_REF, deadline()).await.unwrap_err();
+    assert_eq!(refused.door_code.as_deref(), Some("trim_cut_reserved"));
+}

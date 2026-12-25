@@ -20,6 +20,9 @@ use broca_session_store::{
     setup::SetupStore,
 };
 
+#[path = "parts/source.rs"]
+mod source;
+
 /// The module that sent the chat's messages, and so owns its sessions.
 const OWNER: &str = "prefrontal-core";
 const PHOTO: &[u8] = b"a picture nobody can open";
@@ -575,34 +578,6 @@ async fn the_stream_has_to_be_what_the_ref_names() {
         let params = json!({"cutId": BACK, "refs": [named]});
         refused(&chat, &params, "invalid_request").await;
     }
-}
-
-/// No part is given away yet: the operations of a source know the kind no more than before.
-#[tokio::test]
-async fn a_part_is_not_given_away_yet() {
-    let chat = switched("part-source").await;
-    let mut from = Wire::new(&chat.away, entorhinal(), true).await;
-    let part = json!({"cutId": BACK, "refs": [part_ref(&chat.lived)]});
-    let refusal = assert_code(from.call("prepare", part.clone()).await, "unknown_ref");
-    assert_eq!(refusal["detail"], json!(part_ref(&chat.lived)));
-    for op in ["export", "release"] {
-        let mut params = part.clone();
-        if op == "release" {
-            params["holder"] = json!("home");
-        }
-        assert_code(from.call(op, params).await, "cut_unknown");
-    }
-    let chat_itself = json!({"cutId": BACK, "refs": [session_ref(&chat.now)]});
-    broca_core::SessionRefIndex::record_session(
-        chat.away.index.as_ref(),
-        &addr(&chat.now).0,
-        &chat.now,
-    )
-    .unwrap();
-    assert_code(
-        from.call("prepare", chat_itself).await,
-        "sealed_history_not_carried",
-    );
 }
 
 #[tokio::test]

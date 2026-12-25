@@ -1196,6 +1196,10 @@ fn machine_residence_blocks_deletion(
     runtime: &StoreRuntime,
     key: &BindIdentity,
 ) -> Result<Option<&'static str>, String> {
+    let held = runtime.part_held_by(&SessionAddr(broca_core::session_addr(key)));
+    if held.map_err(|error| error.to_string())?.is_some() {
+        return Ok(Some("a move to another computer is copying the session"));
+    }
     match runtime.check_move(key, true) {
         Ok(()) => Ok(None),
         Err(crate::registry::OpenError::SessionMoving { .. }) => {

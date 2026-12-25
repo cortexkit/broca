@@ -82,6 +82,9 @@ impl Driver {
         op: Op,
     ) -> Result<(), ErrorBody> {
         use std::io::Write as _;
+        if plan.kind == RefKind::SealedPart {
+            return self.keep_part_copy(cut, plan);
+        }
         let addr = SessionAddr(broca_core::session_addr(&plan.session));
         let path = self.root.join("session-store-moves/streams").join(&addr.0);
         let _stream = self.streams.lock(&path).await;
@@ -255,6 +258,7 @@ impl Driver {
         let format = format!("{};features={}", moves::FORMAT, head.features.join(","));
         Ok(PlannedSession {
             store_prefix: None,
+            hold: None,
             reference: reference.into(),
             session,
             end_offset: end,
@@ -291,21 +295,25 @@ impl Driver {
             RefusalCode::DigestMismatch => staging_mismatch(receipt.resuming),
             _ => error,
         };
-        let page = self
-            .door
-            .read(&stream, 0, cut)
-            .await
-            .map_err(|error| refused(door_failure(Op::Activate, error).refusal))?;
+        let page = match kind {
+            RefKind::Session => self.door.read(&stream, 0, cut).await,
+            RefKind::SealedPart => self.door.read_retained(&stream, cut).await,
+        };
+        let page = page.map_err(|error| refused(door_failure(Op::Activate, error).refusal))?;
         if page.stream_end != *end || page.digest != *digest {
             return Err(staging_mismatch(receipt.resuming));
         }
-        if !page.bytes.starts_with(b"broca-store-export/") {
-            return Err(reader_too_old());
-        }
-        let incoming = self
-            .incoming_store(&stream, cut, page, Op::Activate)
-            .await
-            .map_err(|error| refused(error.refusal))?;
+        let incoming = match kind {
+            RefKind::SealedPart => {
+                self.incoming_part_from(&stream, cut, page, Op::Activate)
+                    .await
+            }
+            RefKind::Session if !page.bytes.starts_with(b"broca-store-export/") => {
+                return Err(reader_too_old())
+            }
+            RefKind::Session => self.incoming_store(&stream, cut, page, Op::Activate).await,
+        };
+        let incoming = incoming.map_err(|error| refused(error.refusal))?;
         self.incoming_store_plan(kind, reference, incoming)
             .await
             .map_err(refused)
@@ -587,6 +595,7 @@ impl Driver {
         Ok(Some(PlannedSession {
             kind: RefKind::Session,
             store_prefix,
+            hold: None,
             reference: reference.into(),
             session: session.clone(),
             end_offset,
@@ -664,6 +673,7 @@ impl Driver {
         Ok(PlannedSession {
             kind: RefKind::Session,
             store_prefix: None,
+            hold: None,
             reference: reference.into(),
             session: session.clone(),
             end_offset: 0,
@@ -686,6 +696,7 @@ pub(super) fn named_only(kind: RefKind, reference: &str, session: &BindIdentity)
     PlannedSession {
         kind,
         store_prefix: None,
+        hold: None,
         reference: reference.into(),
         session: session.clone(),
         end_offset: 0,

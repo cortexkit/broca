@@ -75,6 +75,7 @@ impl MoveDriver for Carrier {
         let plan = PlannedSession {
             kind: RefKind::Session,
             store_prefix: None,
+            hold: None,
             reference,
             session: self.session.clone(),
             end_offset: bytes.len() as u64,

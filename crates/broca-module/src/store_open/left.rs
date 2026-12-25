@@ -89,6 +89,20 @@ impl StoreRuntime {
         })
     }
 
+    /// Whether the session `key` is a part of a chat here: it was left, and holds messages that
+    /// the chat still names.
+    pub fn is_part(&self, key: &BindIdentity) -> Result<bool, OpenError> {
+        let mark = self.left_mark(&SessionAddr(broca_core::session_addr(key)))?;
+        Ok(mark.is_some_and(|mark| mark.own_part) && self.holds(key)?)
+    }
+
+    /// The move that holds the part in the session at `addr`, if there is one. Until it ends,
+    /// nothing deletes the part.
+    pub(crate) fn part_held_by(&self, addr: &SessionAddr) -> std::io::Result<Option<String>> {
+        let hold = broca_records::move_fence::hold::read_hold(&self.state_root, &addr.0)?;
+        Ok(hold.map(|hold| hold.cut_id))
+    }
+
     /// Whether broca keeps off the session at `addr` in what it does by itself: the session was
     /// left, or that can't be told.
     pub(crate) fn keeps_off(&self, addr: &SessionAddr) -> bool {
