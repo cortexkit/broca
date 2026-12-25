@@ -389,6 +389,7 @@ async fn tool_stops_with_its_list(kind: Kind) {
     assert_eq!(refusal.code, "provider_error", "{refusal:?}");
     assert!(refusal.message.contains("withdrawn"), "{refusal:?}");
     assert_eq!(refusal_spend(&refusal), Ok(RefusalSpend::NoSpend));
+    drop(tools);
     broca_test_support::remove_rig_dir(&rig.root);
 }
 
