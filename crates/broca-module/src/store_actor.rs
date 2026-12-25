@@ -405,6 +405,7 @@ struct ActiveRun {
     /// the sender hears `active` only for a run that exists. A run drained from the queue has no
     /// sender waiting.
     admitting: Option<oneshot::Sender<SendOutcome>>,
+    list_wait: Option<crate::SendListWait>,
     /// Whether the run's start is in the session yet. Until it is, commands wait.
     started: bool,
     history_reconcile: Option<u64>,
@@ -462,6 +463,8 @@ struct Start {
 /// What happened to a run's input before the run, which the run's control hands the loop.
 #[derive(Default)]
 struct Prepared {
+    /// For a new send that was admitted under the model list (see `check_send_list`).
+    list_wait: Option<crate::SendListWait>,
     retention: Option<u64>,
     /// The storage policy the send freezes, when it is the session's first carrying one: the
     /// record that takes the send writes it in its batch (`retention::admit_policy`).
@@ -1335,20 +1338,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 
-    /// Whether the actor closes now rather than at its idle timeout: only when
-    /// [`StoreActor::close_when_idle`] was set and nothing holds the actor open (an active run,
-    /// a live subscriber, a warm or a queued send that starts a run). Billing and cancel
-    /// finalization are awaited before this check. The flag is consumed, so an actor a holder
-    /// kept open waits for the ordinary idle close.
-    async fn closes_now(&mut self) -> bool {
-        std::mem::take(&mut self.close_when_idle)
-            && self.idle_holds().is_empty()
-            && matches!(
-                self.queued_run_starts(None).await,
-                Ok(ordered::QueueRunStarts::None)
-            )
-    }
-
     /// Serves the active run, and nothing else, until no run is active.
     async fn run_to_end(&mut self) {
         while self.run.is_some() {
@@ -2190,16 +2179,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         }
                     }
                 }
-                if let Err(outcome) =
-                    self.check_send_list(&run_id, steering, order.as_ref(), &list_wait)
+                let order_ref = order.as_ref();
+                let list_wait = match self.check_send_list(&run_id, steering, order_ref, list_wait)
                 {
-                    phases.details.branch = Some(match outcome {
-                        SendOutcome::WaitsForList => "model_list_wait",
-                        _ => "model_list_refusal",
-                    });
-                    let _ = reply.send(outcome);
-                    return false;
-                }
+                    Ok(list_wait) => list_wait,
+                    Err(outcome) => {
+                        phases.details.branch = Some(match outcome {
+                            SendOutcome::WaitsForList => "model_list_wait",
+                            _ => "model_list_refusal",
+                        });
+                        let _ = reply.send(outcome);
+                        return false;
+                    }
+                };
                 let start = Start {
                     conversation_key,
                     run_id,
@@ -2217,6 +2209,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     prepared: Prepared {
                         retention,
                         retention_policy,
+                        list_wait,
                         ..Prepared::default()
                     },
                     message_marks,
@@ -3292,158 +3285,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         })
     }
 
-    /// `input`, a send delivered as `delivery` and accepted at `at_ms`, through the `pre_user`
-    /// transforms (`crate::actor::pre_user`) of the newest plan the session accepted, called under
-    /// the plan in force: `starting`, the plan of the run that the send starts, or else the
-    /// session's. They run under `scope`,
-    /// the scope a session's first send freezes, else under the one the session froze. They give
-    /// up when the module stops or the sender waiting on `reply` stops waiting. A running run
-    /// goes on writing while they run: a slow transform holds up only the send it transforms.
-    ///
-    /// What a module that the person allowed takes out of `sent` is gone from it afterwards.
-    async fn transform_input(
-        &mut self,
-        sent: crate::actor::pre_user::SentWords<'_>,
-        delivery: broca_protocol::Delivery,
-        starting: Option<&broca_records::record::PlanManifest>,
-        scope: Option<&broca_protocol::SessionScope>,
-        at_ms: Option<u64>,
-        (reply, mailbox, phases): (
-            &mut oneshot::Sender<SendOutcome>,
-            Option<&mut Commands>,
-            &mut send_preview::SendPhases,
-        ),
-    ) -> Result<crate::actor::pre_user::PreparedInput, SendOutcome> {
-        use crate::actor::pre_user;
-        let started = std::time::Instant::now();
-        let prepared = pre_user::PreparedInput {
-            at_ms,
-            input: sent.to_transform(),
-            kept: None,
-            hooks: None,
-            refused: None,
-        };
-        let run_id = self.joining_run_id().map(|run_id| RunId(run_id.to_owned()));
-        let plans = self.message_plans(starting).map_err(|error| {
-            let run_id = run_id.as_ref().map(|run| run.0.as_str());
-            warn_refusal(
-                &self.key,
-                run_id,
-                "read the session's plan for the input transforms",
-                error,
-            );
-            SendOutcome::Error(
-                "broca could not read this session's plan. Retrying won't help.".into(),
-            )
-        })?;
-        let Some((plan, plane)) = pre_user::input_transforms(plans, self.executor.hook_plane())
-            .map_err(|outcome| {
-                warn_refusal(&self.key, run_id.as_ref().map(|run| run.0.as_str()), "load input transforms", outcome);
-                SendOutcome::Error("broca could not use the input hooks in this session's plan. Retrying won't help.".into())
-            })?
-        else {
-            phases.details.note(timing::SendPhase::Hooks, started.elapsed());
-            return Ok(prepared);
-        };
-        let scope = match scope {
-            Some(scope) => Some(scope.clone()),
-            None => {
-                self.ownership()
-                    .map_err(|error| {
-                        warn_refusal(
-                            &self.key,
-                            run_id.as_ref().map(|run| run.0.as_str()),
-                            "read ownership for input transforms",
-                            error,
-                        );
-                        SendOutcome::Transient(
-                            "broca could not check who owns this session. Try again.".into(),
-                        )
-                    })?
-                    .scope
-            }
-        };
-        let seal = self.seal.clone();
-        let abandon = async move {
-            tokio::select! {
-                biased;
-                _ = seal.cancelled() => SendOutcome::ModuleStopping(crate::serve::StoppingAt::Admission),
-                _ = reply.closed() => SendOutcome::Transient("Sending your message was canceled. Try again.".into()),
-            }
-        };
-        let key = self.key.clone();
-        let transform = async move {
-            pre_user::transform_input(
-                broca_core::hooks::HookRuntime {
-                    scope: scope.as_ref(),
-                    plan: &plan,
-                    plane: &plane,
-                    bind: &key,
-                    // A stop or interrupt aimed at the active run cannot cancel a different send.
-                    cancel: None,
-                    stop: None,
-                },
-                run_id.as_ref(),
-                delivery,
-                prepared,
-                abandon,
-            )
-            .await
-        };
-        let result = self.while_serving_run(transform, mailbox, phases).await;
-        if let Ok(prepared) = &result {
-            if sent.keep_only(prepared.kept.as_deref()) {
-                // The prepared history comparison still holds the words that a module took out.
-                phases.ordered_history = send_preview::OrderedHistory::Off;
-            }
-        }
-        let elapsed = started.elapsed();
-        phases.hooks += elapsed;
-        phases.details.note(timing::SendPhase::Hooks, elapsed);
-        result
-    }
-
-    /// Awaits `work`, serving the running run's writes and reads meanwhile, so the run doesn't
-    /// stall behind it. Commands wait except for reads during a writer's off-actor preview.
-    /// A run that ends meanwhile is seen ending only once `work` is done.
-    async fn while_serving_run<T>(
-        &mut self,
-        work: impl std::future::Future<Output = T>,
-        mut mailbox: Option<&mut Commands>,
-        phases: &mut send_preview::SendPhases,
-    ) -> T {
-        // Both futures live on the heap: inlined, they would grow every command handler that
-        // transforms input by a whole request's state.
-        let mut work = Box::pin(work);
-        loop {
-            let request = match self.run.as_mut() {
-                Some(active) if !active.writer_gone => tokio::select! {
-                    biased;
-                    done = &mut work => return done,
-                    request = active.link.next() => request,
-                },
-                _ => return work.await,
-            };
-            match request {
-                Some(request) => send_phase!(
-                    phases,
-                    HookWriter,
-                    Box::pin(self.serve_request_with_preview(
-                        request,
-                        mailbox.as_deref_mut(),
-                        &mut phases.preview,
-                    ))
-                    .await
-                ),
-                None => {
-                    if let Some(active) = self.run.as_mut() {
-                        active.writer_gone = true;
-                    }
-                }
-            }
-        }
-    }
-
     /// The session's owner summary, from its run starts.
     fn ownership(&self) -> Result<broca_core::SessionOwnershipV1, String> {
         broca_session_loop::owner::ownership(&self.session.operations().owner)
@@ -3602,6 +3443,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .is_some_and(|start| start.run_id == active.run_id.0);
         if started {
             active.started = true;
+            if let Some(wait) = active.list_wait.take() {
+                wait.leave_line();
+            }
             plan_prefix::report_reconcile(&self.key, active.history_reconcile.take());
             // The hints are kept only while they can still be read: a one-shot run while it is
             // the latest run, which is the only one resumed or warmed, and a one-shot send while
@@ -3831,7 +3675,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }));
             }
         } else if let Some(reply) = active.admitting {
+            let waits = active.list_wait.as_ref();
             let _ = reply.send(match result {
+                // The run wasn't started because its list changed or could not be checked.
+                Err(_) if waits.is_some_and(|wait| wait.is_undecided()) => {
+                    SendOutcome::WaitsForList
+                }
                 Ok(_) => {
                     warn_refusal(
                         &self.key,
@@ -4891,6 +4740,7 @@ mod queued;
 pub(crate) mod recorded_warm;
 mod recovery_decision;
 pub(crate) use recovery_decision::{pause_interrupt_waits, recovery_changes_reads, recovery_mode};
+mod input_transform;
 mod queued_send_wait;
 mod restart;
 pub(crate) mod restart_shapes;

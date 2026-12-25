@@ -9,6 +9,12 @@ pub trait ModelCallReady: Send + Sync {
     /// that error, never sending a request.
     async fn ready(&self) -> Result<(), ProviderError>;
 
+    /// Asked right before the start of a new run is written. An error refuses the run, and its
+    /// start is never written.
+    async fn may_start_run(&self) -> Result<(), broca_core::RunError> {
+        Ok(())
+    }
+
     /// Asked at each step boundary that would start a new step, before anything of that step is
     /// written, and before a run paused for a sign-in takes the settings or the account of the new
     /// one. An error ends the run with it there: the step never starts, so the messages

@@ -862,7 +862,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             self.stage_ordered_media(&mut request, &order).await
         )?;
         let prepared = self
-            .transform_input(
+            .transform_send(
+                run_prepared.list_wait.as_ref(),
                 SentWords::of(&mut request.input, &mut title).made_from(order.template.as_mut()),
                 broca_protocol::Delivery::Queue,
                 // Only the session's first send brings the plan in force.
@@ -1032,6 +1033,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 SendOutcome::Transient("broca could not queue your message. Try again.".into())
             })?;
         }
+        self.recheck_send_list(run_prepared.list_wait.as_ref().filter(|_| !expired))?;
         let before_write = self.session.position();
         let appended = send_phase!(
             phases,

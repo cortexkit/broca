@@ -1,0 +1,149 @@
+//! The start of a new send's own run. Between the check that let the send in and the write of the
+//! run's start, routing and the vault can take seconds. So the model list is checked again right
+//! before that write. When the list was withdrawn or replaced meanwhile, the run is refused and
+//! the send is decided again from the beginning (`broca_module::SendListWait`), which takes its
+//! settings from the list in use then and gives it no more time for routing and the vault than a
+//! send gets once.
+
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use broca_core::RunError;
+use broca_module::{AccountTime, SendListWait};
+use broca_module_serve::account_routing::{AccountChoice, RoutingClient, ADMISSION_BUDGET};
+use broca_module_serve::catalog_trust::SendList;
+use broca_subc::VaultError;
+use tokio::time::{timeout, Instant};
+
+use super::{vault_outcome_to_decision, AdmissionList, AuthDecision};
+
+/// The most that one send waits for the vault. A single read has the same limit of its own, so
+/// this only bounds the reads of a send that is decided again.
+const VAULT_BUDGET: Duration = Duration::from_secs(5);
+
+pub(super) struct SendStart {
+    run_id: String,
+    wait: SendListWait,
+    lists: Arc<SendList>,
+    /// The admission that routing granted, until the run starts with it.
+    admitted: Mutex<Option<String>>,
+}
+
+impl SendStart {
+    pub(super) fn new(run_id: &str, wait: SendListWait, lists: Arc<SendList>) -> Arc<Self> {
+        Arc::new(Self {
+            run_id: run_id.to_owned(),
+            wait,
+            lists,
+            admitted: Mutex::default(),
+        })
+    }
+
+    /// Refuses a run whose list isn't the one that its send was decided under, before it asks
+    /// anyone for an account.
+    pub(super) fn check_list(&self, list: &AdmissionList) -> Result<(), RunError> {
+        let id = list.read().ok().and_then(|list| list.trust_id());
+        if self.wait.was_decided_under(id) {
+            return Ok(());
+        }
+        self.wait.decide_again();
+        Err(decided_again())
+    }
+
+    /// Whether the run may start with settings from the list `id`. Waits for a check when the last
+    /// one has expired, and never for a new list.
+    pub(super) async fn may_start(&self, id: Option<&str>) -> Result<(), RunError> {
+        if self.lists.permits_now(id) == Some(true) {
+            return Ok(());
+        }
+        let check = |left| self.lists.permits(id, left);
+        match self.wait.check_before_start(check).await {
+            true => Ok(()),
+            false => Err(decided_again()),
+        }
+    }
+
+    pub(super) fn routing_left(&self) -> Duration {
+        ADMISSION_BUDGET.saturating_sub(self.wait.account_time().routing)
+    }
+
+    /// Counts the time since `began` as spent on routing, and notes the admission it granted.
+    pub(super) fn routing_answered(
+        &self,
+        began: Instant,
+        chosen: &Result<AccountChoice, RunError>,
+    ) {
+        self.add_time(began.elapsed(), Duration::ZERO);
+        if let Ok(AccountChoice::Routed { decision, .. }) = chosen {
+            self.admitted
+                .lock()
+                .unwrap()
+                .clone_from(&decision.admission_id);
+        }
+    }
+
+    fn add_time(&self, routing: Duration, vault: Duration) {
+        self.wait.add_account_time(AccountTime { routing, vault });
+    }
+
+    /// Reads the vault with what is left of the send's time for it.
+    async fn read_vault<T>(
+        &self,
+        read: impl Future<Output = Result<T, RunError>>,
+    ) -> Result<T, RunError> {
+        let began = Instant::now();
+        let spent = self.wait.account_time().vault;
+        let answer = if spent.is_zero() {
+            read.await
+        } else {
+            timeout(VAULT_BUDGET.saturating_sub(spent), read)
+                .await
+                .unwrap_or_else(|_| Err(no_vault_answer()))
+        };
+        self.add_time(Duration::ZERO, began.elapsed());
+        answer
+    }
+
+    /// The run was refused before its start. Gives back its account, waiting for routing to hear
+    /// of it only within the send's time for routing, and has the send decided again if the
+    /// refusal came from a list that may not be used any more.
+    pub(super) async fn refused(&self, list: &AdmissionList, routing: Option<&Arc<RoutingClient>>) {
+        let id = list.pinned().map(|list| list.trust_id());
+        if id.is_some_and(|id| self.lists.permits_now(id) == Some(false)) {
+            self.wait.decide_again();
+        }
+        let admitted = self.admitted.lock().unwrap().take();
+        if let (Some(routing), Some(admission_id)) = (routing, admitted) {
+            let began = Instant::now();
+            let released = routing.release_unstarted(&self.run_id, &admission_id);
+            let _ = timeout(self.routing_left(), released).await;
+            self.add_time(began.elapsed(), Duration::ZERO);
+        }
+    }
+}
+
+/// [`SendStart::read_vault`] for the send that `list` belongs to, if any.
+pub(super) async fn read_vault<T>(
+    list: &AdmissionList,
+    read: impl Future<Output = Result<T, RunError>>,
+) -> Result<T, RunError> {
+    match list.send() {
+        Some(send) => send.read_vault(read).await,
+        None => read.await,
+    }
+}
+
+/// Why the run doesn't start. Its sender never hears this, because the send is decided again.
+fn decided_again() -> RunError {
+    RunError::Transient("the model list can't be used for this run any more".into())
+}
+
+/// The refusal of a vault that didn't answer in time.
+fn no_vault_answer() -> RunError {
+    let late = VaultError::Transport("no answer within the time left for this send".into());
+    match vault_outcome_to_decision(Err(late)) {
+        AuthDecision::FailAdmissionTransient(message) => RunError::Transient(message),
+        _ => unreachable!("a vault that can't be reached is a passing failure"),
+    }
+}

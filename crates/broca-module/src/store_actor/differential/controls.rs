@@ -24,6 +24,8 @@ use super::super::tests::{self as store, LoopExecutor, Planes};
 use crate::actor::{LineageCmd, SendKey, SendOutcome, SendPlan};
 use crate::executor::RunKind;
 
+mod list_recheck;
+
 cipher_tests!(
     a_view_handed_over_at_a_ride_is_applied_alike,
     token_count_pages_and_notices_are_alike
@@ -451,6 +453,7 @@ fn noting(noter: &Arc<Noter>) -> Planes {
         tool_gate: None,
         major_changed: None,
         fork_bases: Default::default(),
+        send_list: None,
     }
 }
 
@@ -920,6 +923,7 @@ fn compacting(compactor: &Arc<Compactor>) -> Planes {
         tool_gate: None,
         major_changed: None,
         fork_bases: Default::default(),
+        send_list: None,
     }
 }
 

@@ -23,6 +23,10 @@ impl SendListCheck for List {
         (!left.is_zero()).then_some(left)
     }
 
+    fn list_id(&self) -> Option<String> {
+        None
+    }
+
     async fn may_admit(&self, left: Duration) -> Result<(), RunError> {
         let limit = Instant::now() + left;
         let usable_at = self.usable_at.lock().unwrap().unwrap_or(limit);
@@ -157,4 +161,60 @@ async fn sends_go_in_the_order_they_came() {
     // With nobody waiting, a send whose list was checked a moment ago waits for nothing.
     let _ = check.may_admit(secs(1)).await;
     assert!(matches!(send(&line).turn(&check, true), Turn::Now));
+}
+
+/// A send was let in without waiting. Its sign-in outlasts the check, and the list may not be used
+/// when it is checked again. The send goes before the one that began to wait meanwhile. It has the
+/// time left that its own check took, and that time counts for the other one too.
+#[tokio::test(start_paused = true)]
+async fn a_send_decided_again_goes_before_the_ones_that_came_after_it() {
+    let line = Arc::default();
+    let check = List::usable_after(Some(Duration::ZERO));
+    check.may_admit(secs(1)).await.unwrap();
+    let (first, second) = (send(&line), send(&line));
+    assert!(matches!(first.turn(&check, true), Turn::Now));
+    assert!(first.was_decided_under(None) && !first.was_decided_under(Some("a")));
+    tokio::time::sleep(secs(4)).await;
+    assert!(matches!(second.turn(&check, true), Turn::AfterWait));
+    let refused = first.check_before_start(|left| async move {
+        assert_eq!(left, secs(3));
+        tokio::time::sleep(secs(1)).await;
+        false
+    });
+    assert!(!refused.await);
+    assert!(first.is_undecided());
+    assert_eq!(first.left().0, secs(2));
+    assert_eq!(second.left().0, secs(2));
+
+    let start = Instant::now();
+    *check.usable_at.lock().unwrap() = Some(start + secs(1));
+    let first = async {
+        let decided = decided(&first, &check, true, start).await;
+        assert!(!first.is_undecided());
+        tokio::time::sleep(secs(5)).await;
+        drop(first);
+        decided
+    };
+    let ((first_at, first), (second_at, second)) =
+        tokio::join!(first, decided(&second, &check, true, start));
+    assert!(first.is_none() && second.is_none(), "{first:?} {second:?}");
+    assert_eq!((first_at.as_secs(), second_at.as_secs()), (1, 6));
+}
+
+/// The next send in line begins to wait while one that was let in checks its list again. Their
+/// waits overlap and count once.
+#[tokio::test(start_paused = true)]
+async fn waits_that_overlap_count_once() {
+    let line = Arc::<SendLine>::default();
+    let waiting = send(&line);
+    waiting.decide_again();
+    let one = line.count_wait();
+    tokio::time::sleep(secs(1)).await;
+    let other = line.count_wait();
+    tokio::time::sleep(secs(1) / 2).await;
+    drop(one);
+    tokio::time::sleep(secs(1) / 2).await;
+    drop(other);
+    tokio::time::sleep(secs(9)).await;
+    assert_eq!(waiting.left(), (secs(1), false));
 }

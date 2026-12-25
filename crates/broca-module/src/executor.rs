@@ -51,6 +51,9 @@ pub trait SendListCheck: Send + Sync {
     /// How much longer the last check permits the list. `None` when it has to be checked again.
     fn permitted_for(&self) -> Option<std::time::Duration>;
 
+    /// The trust id of the list this process holds, `None` when it has none.
+    fn list_id(&self) -> Option<String>;
+
     /// Reads the list again first when it may not be used as it is. Refuses with
     /// [`RunError::CatalogWithdrawn`], or with [`RunError::Transient`] where a missing list is
     /// refused, and answers within `left` either way. With no time left, the answer is what is
@@ -387,6 +390,10 @@ pub struct StoreRunJob {
     /// The abstract service tier level the send admitted: routing may choose another, and a fresh
     /// run's admission applies it to the request it freezes.
     pub queued_service_tier: Option<String>,
+    /// For a new send's own run: the wait for its model list, which is checked once more right
+    /// before the run's start is written. When the list may not be used then, the run is refused
+    /// after [`crate::SendListWait::decide_again`], and the actor has the send decided again.
+    pub list_wait: Option<crate::SendListWait>,
     /// What warms the prompt cache while the run waits on tool calls, for a run whose keep-warm
     /// is `auto` (`broca_session_loop::run::Seams::keep_warm`). `None` warms nothing.
     pub keep_warm: Option<

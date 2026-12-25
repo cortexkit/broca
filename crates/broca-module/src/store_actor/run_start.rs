@@ -432,6 +432,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             mode,
             media,
             queued_service_tier,
+            list_wait: prepared.list_wait.clone(),
             keep_warm,
         };
         let resume = mode != StoreRunMode::Fresh;
@@ -474,6 +475,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             writer_gone: false,
             cancel,
             admitting: reply,
+            list_wait: prepared.list_wait,
             started: resume,
             history_reconcile: prepared.history_reconcile,
             submission,

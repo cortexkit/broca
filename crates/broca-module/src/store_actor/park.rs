@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use broca_session_store::backend::SessionBackend;
 
-use super::{Exit, StoreActor};
+use super::{ordered::QueueRunStarts, Exit, StoreActor};
 use crate::store_fanout::ParkedSubscription;
 
 pub(super) const PARK_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -63,6 +63,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             holds.push("live_subscriber");
         }
         holds
+    }
+
+    /// Whether the actor closes now rather than at its idle timeout: only when
+    /// [`StoreActor::close_when_idle`] was set and nothing holds the actor open (an active run,
+    /// a live subscriber, a warm or a queued send that starts a run). Billing and cancel
+    /// finalization are awaited before this check. The flag is consumed, so an actor a holder
+    /// kept open waits for the ordinary idle close.
+    pub(super) async fn closes_now(&mut self) -> bool {
+        std::mem::take(&mut self.close_when_idle)
+            && self.idle_holds().is_empty()
+            && matches!(self.queued_run_starts(None).await, Ok(QueueRunStarts::None))
     }
 
     /// Attach the waiting subscribers to the live ring before recovery or the first command

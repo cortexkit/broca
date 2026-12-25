@@ -108,7 +108,7 @@ pub use executor::{RunExecutor, RunKind, WarmError, WarmJob};
 pub use fanout::Delivery;
 pub use opener::DefaultOpener;
 pub use registry::{LineageKey, LineageRegistry};
-pub use send_list::{SendListWait, SEND_LIST_LIMIT};
+pub use send_list::{AccountTime, SendListWait, SEND_LIST_LIMIT};
 pub use serve::{
     CancelResponse, RetractResponse, SendRequest, SendResponse, ServeError, ServeHandler,
     SessionImportRequest, SessionImportResponse, SessionReadLineageState, SessionReadMessage,
