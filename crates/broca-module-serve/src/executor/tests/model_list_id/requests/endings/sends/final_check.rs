@@ -7,6 +7,8 @@ use std::collections::VecDeque;
 use std::time::Instant;
 use tokio::sync::oneshot;
 
+mod old_list;
+
 /// Routing as its contract describes it: the same admission id with the same request gets the first
 /// answer again, and with another request it is refused.
 #[derive(Default)]
@@ -165,6 +167,12 @@ async fn start_with(
 fn asking(broca: &Arc<Broca>, id: &str, how: How) -> waits::Asking {
     let (broca, id) = (broca.clone(), id.to_owned());
     tokio::spawn(async move { ask(&broca, &id, "again", how).await })
+}
+
+/// Has the trust record read now, as a request of any other session does.
+async fn check_now(broca: &Broca) {
+    let any = FrozenListId::known(Some(A));
+    let _ = broca.trust.reader.request_check(any).check().await;
 }
 
 async fn stop(broca: Arc<Broca>) {
@@ -606,6 +614,45 @@ async fn a_spending_limit_under_a_new_id_refuses_the_send_until_it_is_approved()
     stop(broca).await;
 }
 
+/// A computer whose vault has a ChatGPT sign-in.
+async fn chatgpt_computer(label: &str) -> Computer {
+    let root = fresh_vault_root(label);
+    broca_owner_only::create_dir(root.join("state")).unwrap();
+    broca_owner_only::create_dir(root.join("trust")).unwrap();
+    let expiry = ExpiryScript {
+        chatgpt_jwt: true,
+        account_id: Some("acct-chatgpt"),
+        ..Default::default()
+    };
+    let (accept, reports) = (RouteOpenScript::Accept, ReportScript::MarksStale);
+    Computer {
+        vault: CapturingVaultDaemon::start_scripted(&root, accept, false, reports, expiry).await,
+        root,
+        vault_limit: Duration::from_secs(2),
+        sign_ins: listed_credentials([]),
+    }
+}
+
+/// Sends what a ChatGPT sign-in is used for to `url`.
+fn chatgpt_at(url: &str) -> broca_module_serve::provider_overrides::ProviderOverrides {
+    let overrides = json!({"providers": {"openai": {"base_url": url}}}).to_string();
+    broca_module_serve::provider_overrides::ProviderOverrides::parse(&overrides).unwrap()
+}
+
+/// A send for a persistent run on the ChatGPT sign-in, going on by itself.
+fn asking_persistent(broca: &Arc<Broca>, id: &'static str) -> waits::Asking {
+    let request = json!({
+        "model": {"provider_module_id": "openai", "model_id": "listed"},
+        "input": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+        "auth": {"method": "chatgpt"},
+        "reasoning_mode": "persistent",
+    });
+    let broca = broca.clone();
+    tokio::spawn(async move {
+        ask_for(&broca, id, serde_json::from_value(request).unwrap(), QUEUE).await
+    })
+}
+
 /// A send for a persistent run on a ChatGPT sign-in reads the sign-in's models before the run's
 /// settings are recorded. If the list is withdrawn before that read, the read isn't sent, and the
 /// send is refused as withdrawn, also when an earlier answer is at hand. Only an endpoint that fails
@@ -618,41 +665,14 @@ async fn a_persistent_send_is_refused_for_its_list_and_not_for_the_models_it_did
         return;
     }
     let _list = install_catalog(sites::persistent_list());
-    let root = fresh_vault_root("final-persistent");
-    broca_owner_only::create_dir(root.join("state")).unwrap();
-    broca_owner_only::create_dir(root.join("trust")).unwrap();
-    let expiry = ExpiryScript {
-        chatgpt_jwt: true,
-        account_id: Some("acct-chatgpt"),
-        ..Default::default()
-    };
-    let (accept, reports) = (RouteOpenScript::Accept, ReportScript::MarksStale);
-    let computer = Computer {
-        vault: CapturingVaultDaemon::start_scripted(&root, accept, false, reports, expiry).await,
-        root,
-        vault_limit: Duration::from_secs(2),
-        sign_ins: listed_credentials([]),
-    };
+    let computer = chatgpt_computer("final-persistent").await;
     let mut model = Model::start().await;
     let router = Arc::<Router>::default();
-    let overrides = json!({"providers": {"openai": {"base_url": model.url}}}).to_string();
-    let overrides = broca_module_serve::provider_overrides::ProviderOverrides::parse(&overrides);
-    let at_the_model =
-        |executor: LiveLoopExecutor| executor.with_provider_overrides(overrides.unwrap());
+    let overrides = chatgpt_at(&model.url);
+    let at_the_model = |executor: LiveLoopExecutor| executor.with_provider_overrides(overrides);
     let started = start_with(&computer, &model.url, verified(A), &router, at_the_model);
     let (broca, _lists) = started.await;
-    let send = |id: &'static str| {
-        let request = json!({
-            "model": {"provider_module_id": "openai", "model_id": "listed"},
-            "input": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
-            "auth": {"method": "chatgpt"},
-            "reasoning_mode": "persistent",
-        });
-        let broca = broca.clone();
-        tokio::spawn(async move {
-            ask_for(&broca, id, serde_json::from_value(request).unwrap(), QUEUE).await
-        })
-    };
+    let send = |id: &'static str| asking_persistent(&broca, id);
     let withdrawn_refusal = json!({"code": "catalog_withdrawn", "detail": {}});
 
     // Withdrawn before the read, without an earlier answer.

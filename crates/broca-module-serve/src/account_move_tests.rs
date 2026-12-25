@@ -767,6 +767,8 @@ struct ChatgptResumeFixture {
     /// The trust id of the model list the run froze Fast under, as a model id of its own.
     fast_model_under: Option<&'static str>,
     tierless: bool,
+    /// The admission id the run started under, when it isn't the run id.
+    admission_id: Option<&'static str>,
 }
 
 async fn admit_chatgpt_resume_capturing_requests(
@@ -850,7 +852,7 @@ async fn admit_chatgpt_resume_capturing_requests(
             "auth_method": "chatgpt",
             "account_decision": {
                 "path": "routed",
-                "admission_id": "chatgpt-run",
+                "admission_id": fixture.admission_id.unwrap_or("chatgpt-run"),
                 "decision_id": "decision-a",
                 "conversation_key": "broca-session:chatgpt",
             },
@@ -1247,6 +1249,35 @@ async fn a_moved_runs_resume_takes_the_account_routing_names_now() {
     assert_eq!(asked, 1);
     assert_eq!(selection.credential_id, "chatgpt:openai:second");
     assert_eq!(selection.account_ref.as_deref(), Some("chatgpt-b"));
+}
+
+/// The run started under a new admission id, because routing had finished the one with the run's
+/// own id. After its pause it asks under the id it started with, where routing keeps its account,
+/// and goes on reporting under it.
+#[tokio::test]
+async fn a_resume_asks_under_the_admission_id_its_run_started_with() {
+    const STARTED_UNDER: &str = "chatgpt-run:0123456789abcdef";
+    let (admitted, asked) = admit_chatgpt_resume_capturing_requests(
+        "moved-resume-new-id",
+        "chatgpt-b",
+        Ok(chosen("chatgpt-b", "chatgpt:openai:second")),
+        ChatgptResumeFixture {
+            moved: true,
+            records_change: true,
+            both_listed: true,
+            admission_id: Some(STARTED_UNDER),
+            ..Default::default()
+        },
+    )
+    .await;
+    let [asked] = &asked[..] else {
+        panic!("one ask: {asked:?}");
+    };
+    assert_eq!(asked["admission_id"], STARTED_UNDER);
+    let selection = admitted.unwrap().resolution.selection.unwrap();
+    assert_eq!(selection.credential_id, "chatgpt:openai:second");
+    let decision = selection.account_decision.unwrap();
+    assert_eq!(decision.admission_id.as_deref(), Some(STARTED_UNDER));
 }
 
 #[tokio::test]

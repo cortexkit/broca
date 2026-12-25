@@ -197,6 +197,34 @@ async fn a_declaring_router_gets_the_retirement_between_attempt_and_end() {
     }
 }
 
+/// A send that is decided again starts its run under a new admission id. That admission is the
+/// run's own, and its retired model is reported under it like any other run's.
+#[tokio::test]
+async fn a_run_admitted_under_a_new_id_reports_its_retired_model() {
+    let admission = NewAdmissionIds::default().renew(RUN);
+    assert_ne!(admission, RUN);
+    let routing = declaring(&[OBSERVE_MODEL_RETIRED]);
+    let (reports, _) = run_reports(
+        &routing,
+        None,
+        &admission,
+        Some(AdmittedTarget::new(&go("muse-spark"), None)),
+        refused(Some(retirement(go("muse-spark"), None))),
+    )
+    .await;
+    assert_eq!(
+        kinds(&reports),
+        [
+            "admission_started",
+            "attempt",
+            "model_retired",
+            "run_finished"
+        ]
+    );
+    assert_eq!(reports[2]["admission_id"], admission);
+    assert_eq!(reports[2]["model"], "muse-spark");
+}
+
 /// An account route's names are the ones the admission asked routing under, so they are the
 /// ones the retirement names: never the model handle's own, nor its wire id.
 #[tokio::test]
@@ -248,7 +276,7 @@ async fn the_retirement_names_the_account_route_the_admission_used() {
 /// the attempt and end reports go out as before.
 #[tokio::test]
 async fn a_retirement_outside_the_runs_own_admitted_model_is_not_reported() {
-    let cases: [(&str, Option<AdmittedTarget>, ModelHandle); 5] = [
+    let cases: [(&str, Option<AdmittedTarget>, ModelHandle); 6] = [
         // A fallback model of the same provider.
         (
             RUN,
@@ -269,6 +297,12 @@ async fn a_retirement_outside_the_runs_own_admitted_model_is_not_reported() {
         // An earlier run's admission, reused when routing didn't answer.
         (
             "run-earlier",
+            Some(AdmittedTarget::new(&go("muse-spark"), None)),
+            go("muse-spark"),
+        ),
+        // The same, where the earlier run had a new admission id.
+        (
+            "run-earlier:0123456789abcdef",
             Some(AdmittedTarget::new(&go("muse-spark"), None)),
             go("muse-spark"),
         ),
