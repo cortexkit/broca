@@ -54,6 +54,10 @@ Commit with a plain `git commit` on your own branch, after formatting the files 
 `scripts/linux-quickcheck-attest.sh` or `scripts/gated-commit.sh`: the head runs the complete check
 once, on the tree your work is merged into, and nothing reaches master without it.
 
+A brief or a slice's acceptance text may still name one of these gates, `cargo fmt --all`, a planted
+break, or an older version of a contract crate than your base has. Leave them out without asking:
+this guide and your base win.
+
 Report each command, its pass and fail counts, and every failing test name.
 
 ## Pre-approved, so don't ask

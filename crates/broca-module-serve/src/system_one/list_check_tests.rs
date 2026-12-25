@@ -80,6 +80,10 @@ impl Kind {
     }
 
     fn succeeds(self, cloudflare: &Cloudflare) {
+        self.answers(cloudflare, self.state());
+    }
+
+    fn answers(self, cloudflare: &Cloudflare, state: &str) {
         let answer = match self {
             Self::Classify => {
                 r#"{"model":"clef","answers":{"q":{"type":"noul","noul":0.25}},"usage":{"input_tokens":10}}"#
@@ -88,7 +92,7 @@ impl Kind {
                 r#"{"answers":{"total":{"type":"number","value":123}},"truncated":false,"usage":{"input_tokens":10,"output_tokens":0,"passes":1}}"#
             }
         };
-        cloudflare.script(self.state(), vec![Answer::Result(answer.into())]);
+        cloudflare.script(state, vec![Answer::Result(answer.into())]);
     }
 }
 
@@ -159,10 +163,14 @@ fn floor(root: &Path) -> std::path::PathBuf {
 
 /// The one item of the batch that `kind` asks for, under the same id every time.
 async fn batch_item(service: Arc<SystemOne>, kind: Kind) -> Value {
-    let items = json!([{"state": kind.state()}]);
+    batch_items(service, kind, "batch", &[kind.state()]).await[0].clone()
+}
+
+async fn batch_items(service: Arc<SystemOne>, kind: Kind, id: &str, states: &[&str]) -> Value {
+    let items: Vec<_> = states.iter().map(|state| json!({"state": state})).collect();
     let reply = match kind {
         Kind::Classify => {
-            let params = json!({"batch_id": "batch", "model": CLEF, "items": items,
+            let params = json!({"batch_id": id, "model": CLEF, "items": items,
                 "questions": {"q": {"type": "noul", "instructions": "Urgent?"}}});
             let scope = BatchScope::Run {
                 agent_id: "agent".into(),
@@ -173,7 +181,7 @@ async fn batch_item(service: Arc<SystemOne>, kind: Kind) -> Value {
                 .await
         }
         Kind::Extract => {
-            let params = json!({"batch_id": "batch", "model": CLAIRIC, "items": items,
+            let params = json!({"batch_id": id, "model": CLAIRIC, "items": items,
                 "fields": {"total": {"type": "number"}}});
             let body = json!({"method": OP_EXTRACT_RUN, "params": params}).to_string();
             service
@@ -183,7 +191,93 @@ async fn batch_item(service: Arc<SystemOne>, kind: Kind) -> Value {
     };
     let reply = reply.unwrap_or_else(|body| panic!("{}", String::from_utf8_lossy(&body)));
     let reply: Value = serde_json::from_str(reply.get()).unwrap();
-    reply["items"][0].clone()
+    reply["items"].clone()
+}
+
+async fn blocked_item_spend(kind: Kind) {
+    for (after_attempt, sends) in [(false, 0), (true, 1)] {
+        let rig = Rig::new(&format!("blocked-item-{kind:?}-{sends}")).await;
+        let process = rig.process(A);
+        let role = match kind {
+            Kind::Classify => STORE_ROLE,
+            Kind::Extract => super::extract::STORE_ROLE,
+        };
+        rig.cloudflare.script(
+            "unavailable",
+            vec![Answer::Error {
+                status: 429,
+                code: Some(cortexkit_model_batch::status::workers_ai_codes::OUT_OF_CAPACITY),
+                retry_after_s: Some(0),
+            }],
+        );
+        // A genuine provider error precedes the block. The preceding answer in this batch
+        // must still replay, including its ten billed input tokens.
+        let _ = batch_items(process.clone(), kind, "previous", &["previous"]).await;
+        let health = process.health()["last_provider_error"].clone();
+        assert!(health["cloudflare-workers-ai"].is_string(), "{health}");
+        kind.answers(&rig.cloudflare, "paid");
+        rig.trust.withdraw_after_answers(1 + sends);
+        let states = ["paid", "unavailable"];
+        let items = batch_items(process.clone(), kind, "blocked", &states).await;
+        let paid = items[0].clone();
+        assert_eq!(paid["usage"]["input_tokens"], 10, "{paid}");
+        assert_blocked(&items[1]);
+        assert_eq!(rig.cloudflare.calls("unavailable"), sends);
+        assert_eq!(rig.sent(), 2 + sends);
+        let expected_health = if after_attempt {
+            match kind {
+                Kind::Classify => json!(
+                    cortexkit_model_batch::status::workers_ai_codes::OUT_OF_CAPACITY.to_string()
+                ),
+                Kind::Extract => json!("rate_limited"),
+            }
+        } else {
+            health["cloudflare-workers-ai"].clone()
+        };
+        assert_eq!(
+            process.health()["last_provider_error"]["cloudflare-workers-ai"],
+            expected_health
+        );
+        let spent =
+            |store: &SystemOneStore| store.lookup(role, "blocked").unwrap().unwrap().spent_nanos;
+        assert_eq!(spent(&process.store), 1_100);
+        drop(process);
+
+        rig.turn(CatalogTrust {
+            state: CatalogTrustState::Withdrawn,
+            since_ms: 1,
+            ..verified(A)
+        });
+        let reopened = rig.process(A);
+        let replay = batch_items(reopened.clone(), kind, "blocked", &states).await;
+        assert_eq!(replay[0], paid);
+        assert_blocked(&replay[1]);
+        assert_eq!(rig.sent(), 2 + sends);
+        assert_eq!(spent(&reopened.store), 1_100);
+        drop(reopened);
+        std::fs::remove_dir_all(&rig.root).unwrap();
+    }
+}
+
+fn assert_blocked(item: &Value) {
+    let error = &item["error"];
+    assert_eq!(error["code"], "provider_error", "{item}");
+    assert_eq!(error["class"], "transient", "{item}");
+    assert!(error.get("retry_after_ms").is_none(), "{item}");
+    assert!(
+        error["message"].as_str().unwrap().contains("withdrawn"),
+        "{item}"
+    );
+}
+
+#[tokio::test]
+async fn classifier_blocks_attempts_without_changing_answers_or_spend() {
+    blocked_item_spend(Kind::Classify).await;
+}
+
+#[tokio::test]
+async fn extractor_blocks_attempts_without_changing_answers_or_spend() {
+    blocked_item_spend(Kind::Extract).await;
 }
 
 /// A batch is stored under list A, and its request fails in passing. After a restart list B is

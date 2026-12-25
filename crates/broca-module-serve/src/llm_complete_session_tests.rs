@@ -33,6 +33,14 @@ fn completion_on(
     root: &std::path::Path,
     registry: &Arc<broca_module::LineageRegistry>,
 ) -> Arc<broca_module_serve::llm_tools::complete::Complete> {
+    completion_with_select(root, registry, None)
+}
+
+fn completion_with_select(
+    root: &std::path::Path,
+    registry: &Arc<broca_module::LineageRegistry>,
+    select_override: Option<Arc<dyn broca_module_serve::llm_tools::complete::Select>>,
+) -> Arc<broca_module_serve::llm_tools::complete::Complete> {
     use cortexkit_role_routing::price::{Price, RatesPerMtok};
     use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer};
     // A completion's session has a retention policy, which the daemon's registry serves with its
@@ -63,13 +71,17 @@ fn completion_on(
                 broca_store::system_one::SystemOneStore::open(root.join("system-one.db")).unwrap(),
             ),
             "test-owner",
-            select,
+            select_override.unwrap_or(select),
             registry.clone(),
             "broca",
         )
         .with_poll(Duration::from_millis(10)),
     )
 }
+
+#[cfg(feature = "test-clock")]
+#[path = "llm_complete_session_tests/list_blocks.rs"]
+mod list_blocks;
 
 fn completion_scope(basal: &broca_protocol::BindPrincipal) -> broca_protocol::SendScope {
     broca_protocol::SendScope::Stamped(broca_protocol::BindScope {

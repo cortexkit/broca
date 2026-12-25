@@ -26,7 +26,7 @@ async fn assert_nothing_remembered(computer: &Computer, model: &mut Model, route
 
 /// A new send of every kind is refused as withdrawn, without a cause. It leaves no record, takes no
 /// account, also not the one of the session's last run, and asks routing once. The same send gets
-/// in as soon as routing chooses again, after a new look at the trust record.
+/// in as soon as routing chooses again.
 #[tokio::test]
 async fn a_send_that_routing_refuses_for_its_list_leaves_nothing_and_may_be_sent_again() {
     if !run_catalog_drift_child(
@@ -49,9 +49,12 @@ async fn a_send_that_routing_refuses_for_its_list_leaves_nothing_and_may_be_sent
                 true => log(&broca).await,
                 false => String::new(),
             };
-            let asked = router.log().len();
+            let (asked, reads) = (router.log().len(), broca.trust.reads());
             router.refuse_next(list_withdrawn());
             let refusal = refused(ask(&broca, id, "again", *how).await);
+            // The last answer about the trust record may be less than a second old, but it isn't
+            // used again.
+            assert!(broca.trust.reads() > reads, "{how:?}");
             assert_eq!(refusal, json!({"code": "catalog_withdrawn", "detail": {}}));
             assert_eq!(router.log()[asked..], [format!("asked {id}")], "{how:?}");
             router.assert_none_live().await;
@@ -61,11 +64,8 @@ async fn a_send_that_routing_refuses_for_its_list_leaves_nothing_and_may_be_sent
                 assert_eq!(log(&broca).await, before, "{how:?}");
             }
         }
-        // The last answer about the trust record is not a second old, and isn't used again.
-        let reads = broca.trust.reads();
         let again = ask(&broca, id, "again", QUEUE).await;
         assert!(is_active(&again, id), "{again:?}");
-        assert!(broca.trust.reads() > reads);
         router.assert_only_live(&broca, id, "apikey:deepseek").await;
         assert_eq!(runs_to_its_end(&broca, &mut model, id).await, 1111);
         router.assert_none_live().await;
@@ -151,6 +151,7 @@ async fn a_withdrawal_seen_while_routing_answers_is_still_remembered() {
     router.refuse_next(list_withdrawn());
     let send = asking(&broca, "first", QUEUE);
     asked.await.unwrap();
+    turn(&broca.trust, Some(withdrawn()));
     broca.trust.refuse_as_withdrawn();
     answer.send(()).unwrap();
     let withdrawn_refusal = json!({"code": "catalog_withdrawn", "detail": {}});

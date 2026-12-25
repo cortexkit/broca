@@ -214,6 +214,8 @@ pub struct StoreActor<B: SessionBackend> {
     spend_limit_timer: Option<spend_limit_pause::Timer>,
     queued_send_wait: Option<queued_send_wait::QueuedSendWait>,
     due_turn: Option<due_turn::DueTurn>,
+    #[cfg(test)]
+    due_request_probe: Option<oneshot::Sender<bool>>,
     /// Set when ending a send that waited too long for the credential vault failed: when that is
     /// tried again at the earliest.
     vault_ends_not_before: u64,
@@ -658,6 +660,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             spend_limit_timer: None,
             queued_send_wait: None,
             due_turn: None,
+            #[cfg(test)]
+            due_request_probe: None,
             vault_ends_not_before: 0,
             #[cfg(all(test, feature = "test-clock"))]
             spend_boundary_fault: Default::default(),
@@ -1072,6 +1076,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let mut clock_changes = clock.subscribe();
         let mut saved_wake = held::SavedHeldWake::new(self.registry.as_ref());
         let mut admitted_due_turn = false;
+        #[cfg(test)]
+        let mut due_request = None;
         loop {
             if let Some(pending) = saved_wake.due(self) {
                 Box::pin(self.resume_saved_held()).await;
@@ -1117,11 +1123,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let restart_retry_at = self.restart_retry.at();
             let wait_for_saved_readiness = self.saved_held_ready();
             let admits_due_turn = self.admits_due_turn();
+            #[cfg(test)]
+            if admitted_due_turn && !admits_due_turn {
+                due_request = self.prefetch_due_request().await;
+            }
             let stop = (admitted_due_turn && !admits_due_turn)
                 .then(|| self.stop_that_waited(commands))
                 .flatten();
             admitted_due_turn = admits_due_turn;
             let serves_commands = self.serves_commands(commands);
+            #[cfg(test)]
+            let cancel_recorded = self.due_cancel_recorded();
             let built = media_built(&mut self.media_build);
             let list_checked = due_turn::list_checked(&mut self.due_turn);
             let summarized = apply_view::summary_built(&mut self.summary_build);
@@ -1175,7 +1187,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     // A warm's record is taken before the run's next write, which the warm's
                     // tool wait came before.
                     record = kept_warm(&mut active.warming) => Event::KeptWarm(record),
-                    request = active.link.next(), if !active.writer_gone => Event::Request(request),
+                    request = async {
+                        #[cfg(test)]
+                        if let Some((request, observed)) = due_request.take() {
+                            let _ = observed.send(cancel_recorded);
+                            return Some(request);
+                        }
+                        active.link.next().await
+                    }, if !active.writer_gone => Event::Request(request),
                     end = &mut active.done => Event::Done(end),
                     _ = clock_changes.changed(), if vault_deadline.is_some() => continue,
                     _ = expiry::wait(vault_deadline, &clock) => Event::VaultDeadline,
@@ -4855,6 +4874,8 @@ mod class_tests;
 mod collect_tests;
 #[cfg(test)]
 mod differential;
+#[cfg(test)]
+mod due_turn_command_tests;
 #[cfg(all(test, feature = "test-clock"))]
 mod due_turn_tests;
 #[cfg(test)]

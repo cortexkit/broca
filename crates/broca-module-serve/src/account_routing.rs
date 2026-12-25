@@ -1837,6 +1837,17 @@ impl RoutingClient {
         true
     }
 
+    /// System One uses the same withdrawal decision as ordinary account admission, but
+    /// reports it in the vocabulary of the operation that asked for routing.
+    pub(crate) fn system_one_list_block(&self, error: &RoutingCallError) -> Option<String> {
+        match error {
+            RoutingCallError::Refused { code, .. } if self.refused_for_list(code) => {
+                Some(crate::catalog_trust::next_request_withdrawn(None).message)
+            }
+            _ => None,
+        }
+    }
+
     /// Also publish each observation as a route fact through `publisher` (see `route_facts`).
     pub fn set_route_facts(&self, publisher: Arc<dyn crate::route_facts::RouteFactPublisher>) {
         let _ = self.route_facts.set(publisher);

@@ -54,6 +54,7 @@ impl SendStart {
 
     /// Whether the run may start with settings from the list `id`. Waits for a check when the last
     /// one has expired, and never for a new list.
+    /// Skips the trust check entirely if the run is no longer wanted.
     pub(super) async fn may_start(&self, id: Option<&str>) -> Result<(), RunError> {
         self.is_wanted()?;
         if self.lists.permits_now(id) == Some(true) {

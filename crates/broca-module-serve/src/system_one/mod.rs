@@ -577,8 +577,15 @@ impl SystemOne {
     /// extractor and the forks for the tools inherit it.
     pub fn with_catalog_trust(mut self, reader: Arc<CatalogTrustReader>) -> Self {
         self.catalog_trust = Some(reader);
+        self.follow_routing_list_trust();
         self.rebind_extractor();
         self
+    }
+
+    fn follow_routing_list_trust(&self) {
+        if let (Some(routing), Some(reader)) = (&self.routing, &self.catalog_trust) {
+            routing.client.follow_list_trust(reader.clone());
+        }
     }
 
     /// The check for the requests of a batch priced from the model list with the id `trust_id`.
