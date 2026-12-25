@@ -163,6 +163,10 @@ jobs:
     name: Archive (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    env:
+      # GitHub's Windows disks take long to confirm a write. What the tests check doesn't depend on
+      # SQLite waiting for them; only a power cut would.
+      LIBSQLITE3_FLAGS: ${{ matrix.os == 'windows' && '-DSQLITE_NO_SYNC' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -444,6 +448,10 @@ jobs:
     name: Lib/bin/doc (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    env:
+      # GitHub's Windows disks take long to confirm a write. What the tests check doesn't depend on
+      # SQLite waiting for them; only a power cut would.
+      LIBSQLITE3_FLAGS: ${{ matrix.os == 'windows' && '-DSQLITE_NO_SYNC' || '' }}
     strategy:
       fail-fast: false
       matrix:
