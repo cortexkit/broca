@@ -151,7 +151,7 @@ async fn quota_recorded_warm_headers_and_sse_are_tapped() {
             None,
         )
         .await;
-        assert_eq!(result.is_ok(), status == 200);
+        assert_eq!(result.is_ok(), status == 200, "{result:?}");
         assert_eq!(capture.headers.lock().unwrap().len(), 1);
         assert_eq!(
             capture.frames.lock().unwrap()[0].0,
