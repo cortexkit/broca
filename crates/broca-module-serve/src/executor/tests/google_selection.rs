@@ -330,3 +330,93 @@ async fn the_sign_in_method_comes_from_the_admissions_list() {
     drop(daemon);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A run that starts while nobody is signed in knows no Google Cloud project, and a Code Assist
+/// request can't be written without one. The run goes on with the project of the sign-in that
+/// comes later.
+#[tokio::test]
+async fn a_run_paused_for_sign_in_sends_the_new_sign_ins_project() {
+    use broca_module::executor::StoreRunMode;
+    if !run_catalog_drift_child(
+        "google_selection::a_run_paused_for_sign_in_sends_the_new_sign_ins_project",
+    ) {
+        return;
+    }
+    let _catalog = catalog();
+    let root = fresh_vault_root("gemini-late-project");
+    let daemon = CapturingVaultDaemon::start(&root).await;
+    let vault_answers = |reply: Value| {
+        daemon
+            .record
+            .lock()
+            .unwrap()
+            .credential_replies
+            .insert("antigravity:google".into(), [reply].into());
+    };
+    vault_answers(json!({"result":{"error":{"class":"permanent", "code":"needs_reauth"}}}));
+    let http = resume_http_fixture_with_body(Some(concat!(
+        "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}],",
+        "\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":1,\"totalTokenCount\":4}}}\n\n"
+    )))
+    .await;
+    let live = executor_with_capturing_vault(&root, &daemon)
+        .await
+        .with_provider_overrides(
+            broca_module_serve::provider_overrides::ProviderOverrides::parse(
+                &json!({"providers":{"google":{"base_url":http.url}}}).to_string(),
+            )
+            .unwrap(),
+        );
+    set_logins(&live, &["antigravity"]);
+    let mut session = store_session().await;
+    let parts = broca_session_loop::parts::SharedParts::new(Box::new(
+        broca_session_loop::parts::MemoryParts::default(),
+    ));
+    let mut req = drift_request(&root);
+    req.model = broca_protocol::request::ModelHandle::new("google", SUBSCRIPTION);
+    req.variant = Some("high".into());
+    req.input = vec![broca_protocol::Message::new(
+        broca_protocol::Role::User,
+        vec![broca_protocol::ContentBlock::Text {
+            text: "hello".into(),
+        }],
+    )];
+    let paused = serve_store_run(
+        &live,
+        &mut session,
+        &parts,
+        req.clone(),
+        StoreRunMode::Fresh,
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(
+        paused.paused,
+        Some(broca_protocol::PauseReason::AuthRequired)
+    );
+    assert!(http.requests.lock().unwrap().is_empty());
+
+    vault_answers(json!({"result":{
+        "payload":stand_in_token(1).into_bytes(), "record_version":1, "expires_at_ms":null,
+        "account_id":"fixture-subscription", "project_id":"late-project",
+        "hosts":["127.0.0.1", "localhost"]
+    }}));
+    req.input.clear();
+    let finished = serve_store_run(&live, &mut session, &parts, req, StoreRunMode::Resume)
+        .await
+        .result
+        .unwrap();
+    assert_eq!(finished.reason, RunFinishReason::Completed);
+    assert!(finished.paused.is_none());
+    {
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["project"], "late-project");
+    }
+    daemon.assert_healthy();
+    drop(live);
+    drop(daemon);
+    std::fs::remove_dir_all(root).unwrap();
+}
