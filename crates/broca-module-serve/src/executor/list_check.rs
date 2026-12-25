@@ -122,6 +122,14 @@ impl LiveLoopExecutor {
         }
     }
 
+    pub(super) fn warm_client(&self, list: FrozenListId) -> ProviderHttpClient {
+        let client = self.provider_client.clone();
+        match &self.catalog_trust {
+            Some(reader) => client.with_send_check(reader.warm_check(list)),
+            None => client,
+        }
+    }
+
     /// Refuses a question about the model list that no run asks, such as which image sizes a
     /// model takes, until a check has permitted the list. One that was only read from disk at the
     /// start is as good as none.

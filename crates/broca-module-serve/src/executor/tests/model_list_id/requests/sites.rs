@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::{self, Message as Frame};
 
+mod withdrawal_wait;
+
 /// When the model list of a request stops being usable.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum When {
@@ -27,6 +29,8 @@ enum When {
     Never,
     /// Withdrawn before the site is reached.
     Withdrawn,
+    /// The same, but wake waiting checks without advancing their clock.
+    StalledWithdrawal,
     /// Another list is published before the site is reached.
     Replaced,
     /// Withdrawn while the request's reservation is written.
@@ -150,13 +154,20 @@ impl Case {
             When::Pending => pending_after_reset(),
             _ => withdrawn(),
         };
-        turn(&self.trust, Some(next));
+        if self.when == When::StalledWithdrawal {
+            reread(&self.trust, next);
+        } else {
+            turn(&self.trust, Some(next));
+        }
     }
 
     /// The provider the case sends to. The list stops being usable once the provider has received
     /// everything that comes before the site, and before it answers that.
     async fn provider(self: &Arc<Self>, sockets: bool, script: Vec<Reply>) -> Standin {
-        let early = matches!(self.when, When::Withdrawn | When::Replaced | When::Pending);
+        let early = matches!(
+            self.when,
+            When::Withdrawn | When::StalledWithdrawal | When::Replaced | When::Pending
+        );
         if early && self.before.is_empty() {
             // The permission of an earlier request must not carry over.
             let check = self

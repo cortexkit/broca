@@ -162,6 +162,41 @@ fn assert_block(error: ForkError, cause: Option<&str>) {
 }
 
 #[tokio::test]
+async fn a_fork_refuses_a_new_question_while_the_withdrawal_write_is_stalled() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::forks::a_fork_refuses_a_new_question_while_the_withdrawal_write_is_stalled",
+    ) {
+        return;
+    }
+    let _list = install_catalog(list(Some(A), 1111));
+    let computer = Computer::new("withdrawal-write-stalled-fork").await;
+    let mut model = Model::start().await;
+    let broca = computer.start(&model.url, verified(A)).await;
+    serve_head(&broca, &mut model, "head-a", 1111).await;
+    let head = broca.records().await;
+    let fork = prepare(&broca).await;
+    let (staged, release) = hold_withdrawal(&broca.trust);
+    reread(&broca.trust, withdrawn());
+    let reply = tokio::time::timeout(Duration::from_millis(3_500), async {
+        tokio::join!(
+            ask(&broca, &fork, "free", "nothing sent"),
+            staged.notified()
+        )
+        .0
+    })
+    .await
+    .unwrap();
+    assert_block(reply.unwrap_err(), None);
+    assert_eq!(broca.records().await, head);
+    model.assert_no_request();
+    release.send(()).unwrap();
+    broca.trust.before_save(|_| Ok(()));
+    reread(&broca.trust, verified(A));
+    answer_ask(&broca, &mut model, &fork, "free", 1111).await;
+    broca.stop().await;
+}
+
+#[tokio::test]
 async fn pending_refuses_new_fork_asks_but_keeps_answers_and_ask_keys() {
     if !run_catalog_drift_child(
         "model_list_id::requests::endings::forks::pending_refuses_new_fork_asks_but_keeps_answers_and_ask_keys",
