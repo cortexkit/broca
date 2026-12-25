@@ -23,6 +23,7 @@ use broca_core::RunError;
 use broca_protocol::{BindPrincipal, Delivery, Message, SendScope};
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::actor::pre_user::PreparedInput;
 use crate::executor::SendListCheck;
@@ -163,6 +164,8 @@ struct Shared {
     line: OnceLock<Arc<SendLine>>,
     state: Mutex<WaitState>,
     limit: Duration,
+    /// Set once a queued send ended while its run was being admitted.
+    ended: CancellationToken,
 }
 
 impl Default for Shared {
@@ -171,6 +174,7 @@ impl Default for Shared {
             line: OnceLock::default(),
             state: Mutex::default(),
             limit: SEND_LIST_LIMIT,
+            ended: CancellationToken::default(),
         }
     }
 }
@@ -310,6 +314,21 @@ impl SendListWait {
     pub(crate) fn leave_line(&self) {
         let place = self.0.state.lock().unwrap().place.take();
         drop(place);
+    }
+
+    /// The queued send was taken back, or ended in another way, while its run was being admitted.
+    /// The run isn't wanted any more, so nothing more is asked for it.
+    pub(crate) fn end(&self) {
+        self.0.ended.cancel();
+    }
+
+    pub fn has_ended(&self) -> bool {
+        self.0.ended.is_cancelled()
+    }
+
+    /// Returns once the send has ended without a run.
+    pub async fn ended(&self) {
+        self.0.ended.cancelled().await;
     }
 
     /// Whether [`Self::decide_again`] was called since the send was last decided.

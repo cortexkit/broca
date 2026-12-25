@@ -15,6 +15,7 @@ use tokio::sync::{watch, Notify};
 
 use super::saved_reset_wait_tests::{is_pending, started_and_ended, Fixture, Serving, START};
 use super::tests::{deployment, idle, request, send, send_as, triple, ADDR};
+use super::vault_wait_tests::until_out;
 use super::*;
 use crate::executor::SendListCheck;
 use crate::send_list::DUE_TURN_LIST_LIMIT;
@@ -145,11 +146,20 @@ async fn a_due_send_waits_for_its_list_in_the_queue() {
     assert!(ended[0].failure.is_none() && ended[0].ended.is_none());
 }
 
-/// An interrupt runs first. The due send stays in the queue and is asked about again after it.
+/// Every run asked for from now on is admitted only once the returned notice comes.
+fn hold_admissions(serving: &Serving) -> Arc<Notify> {
+    let hold = Arc::new(Notify::new());
+    *serving.executor.hold.lock().unwrap() = Some(hold.clone());
+    hold
+}
+
+/// An interrupt runs first. The due send stays in the queue, and its list is asked for again when
+/// its turn comes back.
 #[tokio::test]
 async fn an_interrupt_goes_ahead_of_a_due_send_that_waits_for_its_list() {
     let (_fixture, serving, list) =
         m1_is_due("interrupt", &["done", "now done", "one", "two"]).await;
+    let hold = hold_admissions(&serving);
     list.usable(true);
     let interrupt = send_as(
         &serving.commands,
@@ -159,11 +169,45 @@ async fn an_interrupt_goes_ahead_of_a_due_send_that_waits_for_its_list() {
         broca_protocol::Delivery::Interrupt,
     );
     is_pending(&interrupt.await, "now");
+    until_out(&serving, 2).await;
+    list.usable(false);
+    *serving.executor.hold.lock().unwrap() = None;
+    hold.notify_one();
+    list.until_waits(2).await;
+    assert_eq!(serving.send_status("m1").await["state"], "pending");
+    list.found(Ok(()));
     serving.until_asked(4).await;
     assert_eq!(serving.asked_runs(), ["r0", "now", "m1", "m2"]);
     let (started, ended) = started_and_ended(&serving.close().await).await;
     assert_eq!(started, ["r0", "now", "m1", "m2"]);
     assert!(ended.is_empty());
+}
+
+/// While the due send's run is being admitted, the session is read and the send is taken back. Its
+/// run never starts, though it was admitted, and the next one does. A send that comes meanwhile is
+/// answered once the start is decided.
+#[tokio::test]
+async fn a_due_send_is_taken_back_while_its_run_is_admitted() {
+    let (_fixture, serving, list) = m1_is_due("admitted", &["done", "two", "three"]).await;
+    let hold = hold_admissions(&serving);
+    list.found(Ok(()));
+    until_out(&serving, 2).await;
+    assert_eq!(serving.send_status("m1").await["state"], "pending");
+    assert_eq!(serving.retract("m1").await, RetractOutcome::Retracted);
+    assert_eq!(serving.retract("m1").await, RetractOutcome::NotPending);
+
+    *serving.executor.hold.lock().unwrap() = None;
+    let mut later = Box::pin(send(&serving.commands, "m3", "third"));
+    let answered = tokio::time::timeout(Duration::from_millis(100), &mut later);
+    assert!(answered.await.is_err());
+    hold.notify_one();
+    is_pending(&later.await, "m3");
+    serving.until_asked(4).await;
+    assert_eq!(serving.asked_runs(), ["r0", "m1", "m2", "m3"]);
+    let (started, ended) = started_and_ended(&serving.close().await).await;
+    assert_eq!(started, ["r0", "m2", "m3"]);
+    assert_eq!(ended.len(), 1);
+    assert!(ended[0].failure.is_none() && ended[0].ended.is_none());
 }
 
 /// No list is to be had for now, which isn't the same as a list that was withdrawn. The send waits

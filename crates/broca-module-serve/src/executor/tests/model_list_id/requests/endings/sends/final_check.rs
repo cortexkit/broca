@@ -93,7 +93,7 @@ impl Router {
             .collect()
     }
 
-    fn log(&self) -> Vec<String> {
+    pub(super) fn log(&self) -> Vec<String> {
         self.0.lock().unwrap().log.clone()
     }
 
@@ -112,7 +112,7 @@ impl Router {
         .await;
     }
 
-    fn hold_next_ask(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub(super) fn hold_next_ask(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (arrived, asked) = oneshot::channel();
         let (release, resume) = oneshot::channel();
         self.0.lock().unwrap().held = Some((arrived, resume));
@@ -621,19 +621,13 @@ async fn a_spending_limit_under_a_new_id_refuses_the_send_until_it_is_approved()
     stop(broca).await;
 }
 
-/// A send for a persistent run on a ChatGPT sign-in reads the sign-in's models before the run's
-/// settings are recorded. If the list is withdrawn before that read, the read isn't sent, and the
-/// send is refused as withdrawn, also when an earlier answer is at hand. Only an endpoint that fails
-/// under a list that may be used is named as the missing prerequisite.
-#[tokio::test]
-async fn a_persistent_send_is_refused_for_its_list_and_not_for_the_models_it_did_not_read() {
-    if !run_catalog_drift_child(
-        "model_list_id::requests::endings::sends::final_check::a_persistent_send_is_refused_for_its_list_and_not_for_the_models_it_did_not_read",
-    ) {
-        return;
-    }
-    let _list = install_catalog(sites::persistent_list());
-    let root = fresh_vault_root("final-persistent");
+/// A runner whose sends can sign in with ChatGPT, with `model` as OpenAI.
+async fn start_persistent(
+    label: &str,
+    model: &Model,
+    router: &Arc<Router>,
+) -> (Computer, Arc<Broca>) {
+    let root = fresh_vault_root(label);
     broca_owner_only::create_dir(root.join("state")).unwrap();
     broca_owner_only::create_dir(root.join("trust")).unwrap();
     let expiry = ExpiryScript {
@@ -648,27 +642,45 @@ async fn a_persistent_send_is_refused_for_its_list_and_not_for_the_models_it_did
         vault_limit: Duration::from_secs(2),
         sign_ins: listed_credentials([]),
     };
-    let mut model = Model::start().await;
-    let router = Arc::<Router>::default();
     let overrides = json!({"providers": {"openai": {"base_url": model.url}}}).to_string();
     let overrides = broca_module_serve::provider_overrides::ProviderOverrides::parse(&overrides);
     let at_the_model =
         |executor: LiveLoopExecutor| executor.with_provider_overrides(overrides.unwrap());
-    let started = start_with(&computer, &model.url, verified(A), &router, at_the_model);
+    let started = start_with(&computer, &model.url, verified(A), router, at_the_model);
     let (broca, _lists) = started.await;
-    let send_as = |id: &'static str, how: How| {
-        let request = json!({
-            "model": {"provider_module_id": "openai", "model_id": "listed"},
-            "input": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
-            "auth": {"method": "chatgpt"},
-            "reasoning_mode": "persistent",
-        });
-        let broca = broca.clone();
-        tokio::spawn(async move {
-            ask_for(&broca, id, serde_json::from_value(request).unwrap(), how).await
-        })
-    };
-    let send = |id| send_as(id, QUEUE);
+    (computer, broca)
+}
+
+/// A send for a persistent run on that sign-in, going on by itself.
+fn ask_persistent(broca: &Arc<Broca>, id: &'static str, how: How) -> waits::Asking {
+    let request = json!({
+        "model": {"provider_module_id": "openai", "model_id": "listed"},
+        "input": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+        "auth": {"method": "chatgpt"},
+        "reasoning_mode": "persistent",
+    });
+    let broca = broca.clone();
+    tokio::spawn(
+        async move { ask_for(&broca, id, serde_json::from_value(request).unwrap(), how).await },
+    )
+}
+
+/// A send for a persistent run on a ChatGPT sign-in reads the sign-in's models before the run's
+/// settings are recorded. If the list is withdrawn before that read, the read isn't sent, and the
+/// send is refused as withdrawn, also when an earlier answer is at hand. Only an endpoint that fails
+/// under a list that may be used is named as the missing prerequisite.
+#[tokio::test]
+async fn a_persistent_send_is_refused_for_its_list_and_not_for_the_models_it_did_not_read() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::sends::final_check::a_persistent_send_is_refused_for_its_list_and_not_for_the_models_it_did_not_read",
+    ) {
+        return;
+    }
+    let _list = install_catalog(sites::persistent_list());
+    let mut model = Model::start().await;
+    let router = Arc::<Router>::default();
+    let (computer, broca) = start_persistent("final-persistent", &model, &router).await;
+    let send = |id| ask_persistent(&broca, id, QUEUE);
     let withdrawn_refusal = json!({"code": "catalog_withdrawn", "detail": {}});
 
     // Withdrawn before the read, without an earlier answer.
@@ -716,10 +728,36 @@ async fn a_persistent_send_is_refused_for_its_list_and_not_for_the_models_it_did
     router.assert_none_live().await;
     assert_written(&broca, false).await;
 
-    // A queued send whose turn has come ends undelivered for the same reason.
+    // A queued send whose turn has come ends undelivered for the same reason, with that earlier
+    // answer at hand.
     turn(&broca.trust, Some(verified(A)));
     let (at_the_vault, release) = computer.vault.hold_next_scoped_read();
-    let due = send_as("due", IDLE_START);
+    let due = ask_persistent(&broca, "due", IDLE_START);
+    at_the_vault.await.unwrap();
+    turn(&broca.trust, Some(withdrawn()));
+    release.send(()).unwrap();
+    let due = due.await.unwrap();
+    assert!(is_pending(&due), "{due:?}");
+    due_turns::undelivered(&broca, &mut model, None).await;
+    router.assert_none_live().await;
+    stop(broca).await;
+}
+
+/// The same for a queued send whose turn has come, when the sign-in's models were never read. The
+/// error it ends with names the list and not the reasoning mode.
+#[tokio::test]
+async fn a_due_persistent_send_ends_for_its_list_without_reading_the_models() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::sends::final_check::a_due_persistent_send_ends_for_its_list_without_reading_the_models",
+    ) {
+        return;
+    }
+    let _list = install_catalog(sites::persistent_list());
+    let mut model = Model::start().await;
+    let router = Arc::<Router>::default();
+    let (computer, broca) = start_persistent("final-persistent-due", &model, &router).await;
+    let (at_the_vault, release) = computer.vault.hold_next_scoped_read();
+    let due = ask_persistent(&broca, "due", IDLE_START);
     at_the_vault.await.unwrap();
     turn(&broca.trust, Some(withdrawn()));
     release.send(()).unwrap();

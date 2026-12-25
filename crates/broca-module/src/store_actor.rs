@@ -412,7 +412,9 @@ struct ActiveRun {
     history_reconcile: Option<u64>,
     /// The queued send the run started from, when it drained from the queue.
     submission: Option<broca_protocol::SubmissionId>,
-    /// The latest time at which the run may start, when that send waited for the credential vault.
+    /// The latest time at which the run may start, when that send waited for the credential vault,
+    /// and without an end when the send can only be taken back meanwhile. With either, the run
+    /// may start only while the send is still queued.
     start_by: Option<u64>,
     done: JoinHandle<StoreRunEnd>,
     /// The run's in-flight model step, which the run loop keeps current and `run.status`
@@ -1069,6 +1071,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let clock = self.retention_clock.clone().unwrap_or_default();
         let mut clock_changes = clock.subscribe();
         let mut saved_wake = held::SavedHeldWake::new(self.registry.as_ref());
+        let mut admitted_due_turn = false;
         loop {
             if let Some(pending) = saved_wake.due(self) {
                 Box::pin(self.resume_saved_held()).await;
@@ -1113,6 +1116,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let vault_deadline = self.vault_wait_deadline();
             let restart_retry_at = self.restart_retry.at();
             let wait_for_saved_readiness = self.saved_held_ready();
+            let admits_due_turn = self.admits_due_turn();
+            let stop = (admitted_due_turn && !admits_due_turn)
+                .then(|| self.stop_that_waited(commands))
+                .flatten();
+            admitted_due_turn = admits_due_turn;
+            let serves_commands = self.serves_commands(commands);
             let built = media_built(&mut self.media_build);
             let list_checked = due_turn::list_checked(&mut self.due_turn);
             let summarized = apply_view::summary_built(&mut self.summary_build);
@@ -1152,9 +1161,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
             };
             let event = match self.run.as_mut() {
+                _ if stop.is_some() => {
+                    drop((built, list_checked, summarized, warmed));
+                    Event::Command(stop)
+                }
                 // Until the run's start is durable, commands wait while its admission is in
-                // progress, including for a drained run: a cancel, a retraction or a second
-                // send can only meet a run that exists.
+                // progress: a cancel or a second send can only meet a run that exists. Only a
+                // queued send that is checked against the model list can still be taken back
+                // then (see `due_turn`).
                 Some(active) => tokio::select! {
                     biased;
                     _ = seal.cancelled() => return Exit::Stop,
@@ -1169,7 +1183,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     built = built => Event::MediaBuilt(built),
                     summarized = summarized => Event::SummaryBuilt(summarized),
                     () = list_checked => Event::ListChecked,
-                    command = commands.recv(), if active.started => Event::Command(command),
+                    command = commands.recv_beside(active.started), if serves_commands => {
+                        Event::Command(command)
+                    }
                 },
                 None => tokio::select! {
                     biased;
@@ -1210,6 +1226,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         }
                     }, if !has_warm => Event::IdleDeadline,
                 },
+            };
+            let event = match event {
+                Event::Command(Some(command)) if self.waits_for_due_start(&command) => {
+                    commands.deferred = Some(command);
+                    continue;
+                }
+                event => event,
             };
             let worked = !matches!(event, Event::IdleDeadline | Event::Collect);
             let hold = event

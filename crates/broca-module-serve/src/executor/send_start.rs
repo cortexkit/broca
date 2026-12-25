@@ -54,6 +54,7 @@ impl SendStart {
     /// Whether the run may start with settings from the list `id`. Waits for a check when the last
     /// one has expired, and never for a new list.
     pub(super) async fn may_start(&self, id: Option<&str>) -> Result<(), RunError> {
+        self.is_wanted()?;
         if self.lists.permits_now(id) == Some(true) {
             return Ok(());
         }
@@ -61,6 +62,14 @@ impl SendStart {
         match self.wait.check_before_start(check).await {
             true => Ok(()),
             false => Err(decided_again()),
+        }
+    }
+
+    /// Refuses the run of a queued send that ended meanwhile, as one that was taken back.
+    pub(super) fn is_wanted(&self) -> Result<(), RunError> {
+        match self.wait.has_ended() {
+            true => Err(ended()),
+            false => Ok(()),
         }
     }
 
@@ -87,19 +96,26 @@ impl SendStart {
         self.wait.add_account_time(AccountTime { routing, vault });
     }
 
-    /// Reads the vault with what is left of the send's time for it.
+    /// Reads the vault with what is left of the send's time for it, and only while the send is
+    /// still wanted.
     async fn read_vault<T>(
         &self,
         read: impl Future<Output = Result<T, RunError>>,
     ) -> Result<T, RunError> {
         let began = Instant::now();
         let spent = self.wait.account_time().vault;
-        let answer = if spent.is_zero() {
-            read.await
-        } else {
+        let read = async {
+            if spent.is_zero() {
+                return read.await;
+            }
             timeout(VAULT_BUDGET.saturating_sub(spent), read)
                 .await
                 .unwrap_or_else(|_| Err(no_vault_answer()))
+        };
+        let answer = tokio::select! {
+            biased;
+            () = self.wait.ended() => Err(ended()),
+            answer = read => answer,
         };
         self.add_time(Duration::ZERO, began.elapsed());
         answer
@@ -137,6 +153,11 @@ pub(super) async fn read_vault<T>(
 /// Why the run doesn't start. Its sender never hears this, because the send is decided again.
 fn decided_again() -> RunError {
     RunError::Transient("the model list can't be used for this run any more".into())
+}
+
+/// Why the run of a send that has ended doesn't start. Nobody hears this: the send has its end.
+fn ended() -> RunError {
+    RunError::Transient("the queued send ended before its run started".into())
 }
 
 /// The refusal of a vault that didn't answer in time.

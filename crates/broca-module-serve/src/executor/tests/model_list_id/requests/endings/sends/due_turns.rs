@@ -6,7 +6,7 @@ use super::final_check::{runs_to_its_end, start as start_routed, stop, two_keys,
 use super::*;
 
 /// r1 is half answered, with `due` queued behind it.
-async fn behind_a_run(broca: &Broca, model: &mut Model) -> OpenResponse {
+pub(super) async fn behind_a_run(broca: &Broca, model: &mut Model) -> OpenResponse {
     assert!(is_active(&ask(broca, "r1", "hello", QUEUE).await, "r1"));
     let answer = model.next().await.answering().await;
     let queued = ask(broca, "due", "next", QUEUE).await;
@@ -15,13 +15,13 @@ async fn behind_a_run(broca: &Broca, model: &mut Model) -> OpenResponse {
 }
 
 /// Ends r1, after which the queued send is due.
-async fn end_r1(broca: &Broca, answer: OpenResponse) {
+pub(super) async fn end_r1(broca: &Broca, answer: OpenResponse) {
     answer.finish().await;
     assert_eq!(broca.ended("r1").await["state"], "completed");
 }
 
 /// Waits until the list has been asked for `count` times in all.
-async fn reads(lists: &Lists, count: u64) {
+pub(super) async fn reads(lists: &Lists, count: u64) {
     broca_test_support::wait_until("the list is being read", || async {
         let reads = lists.reads();
         (reads == count).then_some(()).ok_or(format!("{reads}"))
@@ -29,7 +29,7 @@ async fn reads(lists: &Lists, count: u64) {
     .await;
 }
 
-async fn send_status(broca: &Broca, id: &str) -> Value {
+pub(super) async fn send_status(broca: &Broca, id: &str) -> Value {
     match broca.registry.send_status(&session(), id, None).await {
         Ok(status) => serde_json::to_value(status).unwrap(),
         Err(ServeError::SendEnded {
@@ -37,6 +37,9 @@ async fn send_status(broca: &Broca, id: &str) -> Value {
             outcome,
             reason,
         }) => json!({"state": outcome, "reason": reason, "submission_id": submission_id}),
+        Err(ServeError::SendRetracted { submission_id }) => {
+            json!({"state": "retracted", "submission_id": submission_id})
+        }
         Err(error) => panic!("{error:?}"),
     }
 }
