@@ -94,6 +94,7 @@ mod fallback_send;
 mod frozen;
 use dispatch_records::{terminal, terminal_with_reason};
 mod client_fallback;
+mod live_reply;
 mod live_step;
 mod mid_run;
 mod offline_pause;
@@ -3289,7 +3290,7 @@ where
         // the stop conditions, the record and the next request all see the edited answer.
         let mut step = step;
         // What streamed live, kept only when the answer can still change before it is stored.
-        let streamed = (hooks.is_some() || finalizing).then(|| step.message.content.clone());
+        let streamed = (hooks.is_some() || finalizing).then(|| step.message.clone());
         let step_hooks = match hooks.as_ref() {
             Some(runtime) => {
                 post_assistant(runtime, &admission.run_id, step_id, &mut step.message).await
@@ -3308,14 +3309,19 @@ where
                 step.finish_reason = FinishReason::Stop;
             }
         }
-        // Words that streamed live and won't be stored are abandoned: the display lane is reset
-        // and given the answer as it will be stored.
-        if streamed.is_some_and(|streamed| streamed != step.message.content) {
+        // Words that streamed live and won't be served are abandoned: the display lane is reset
+        // and given the answer as it will be served. Both answers are compared as reads clean
+        // them, since live words were cleaned too.
+        let clean = writer.cleans_replies();
+        if streamed.is_some_and(|streamed| {
+            live_reply::served(&streamed, clean) != live_reply::served(&step.message, clean)
+        }) {
             let mid = display::step_mid(writer);
             let announce = seams.provider.announces_block_order();
             restream(
                 display::Lanes::of(seams),
                 &step.message,
+                clean,
                 mid.as_deref(),
                 live_display,
                 announce,
@@ -3328,6 +3334,7 @@ where
         display::settle_ordered(
             display::Lanes::of(seams),
             &step.message,
+            clean,
             display::step_mid(writer).as_deref(),
             live_display,
             seams.provider.announces_block_order(),

@@ -616,6 +616,10 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.inner.started_unfrozen()
     }
 
+    fn cleans_replies(&self) -> bool {
+        self.facts.clean_replies
+    }
+
     fn set_step_plan_display(&mut self, plan: Option<&broca_records::record::PlanManifest>) {
         self.rich_ui = plan
             .and_then(|plan| plan.rich_ui.as_ref())

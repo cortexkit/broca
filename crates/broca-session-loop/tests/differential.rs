@@ -7892,6 +7892,18 @@ impl broca_core::hooks::HookPlane for HarnessHooks {
                 }
                 return Ok(HookAnswer::Pass);
             }
+            // An edit no read shows when the run cleans its replies: a part number's notation.
+            if blocks
+                .first()
+                .is_some_and(|text| text.contains("number me"))
+            {
+                return Ok(HookAnswer::Ops {
+                    ops: vec![serde_json::from_value(
+                        json!({"op": "append", "block": 0, "text": " §9§"}),
+                    )
+                    .unwrap()],
+                });
+            }
             if !blocks
                 .first()
                 .is_some_and(|text| text.contains("review me"))
@@ -13254,6 +13266,8 @@ mod overflow_ride;
 
 #[path = "differential/client_fallback.rs"]
 mod client_fallback;
+#[path = "differential/live_replies.rs"]
+mod live_replies;
 #[path = "differential/ordered_hooks.rs"]
 mod ordered_hooks;
 /// The probe placement of rides after a tool turn's results, run on the new loop alone.

@@ -251,6 +251,10 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.started_unfrozen()
     }
 
+    fn cleans_replies(&self) -> bool {
+        self.writer.cleans_replies()
+    }
+
     fn set_step_plan_display(&mut self, plan: Option<&broca_records::record::PlanManifest>) {
         self.writer.set_step_plan_display(plan);
     }
