@@ -88,7 +88,12 @@ jobs:
           BROCA_REQUIRE_AIMOCK: '1'
         run: |
           source scripts/rust-test-gate.sh
-          run_phase 'lib/bin tests' cargo nextest run --locked --workspace --lib --bins --no-fail-fast "${cargo_feature_args[@]}"
+          # One test reads every crate's metadata, without the network.
+          cargo fetch --locked
+          # Left out: a test with the real service, which the other part runs, and two of a tool for
+          # our own Macs, which need debug symbols.
+          run_phase 'lib/bin tests' cargo nextest run --locked --workspace --lib --bins --no-fail-fast "${cargo_feature_args[@]}" \
+            -E 'not (test(/::session_close_releases_hook_and_compaction_routes$/) or test(/^ckdev::tests::macos_(published|republishes)/))'
           BROCA_EXIT_GUARD_FINISHED=1
       - name: Integration tests against the real service
         if: matrix.part == 'real service'
@@ -105,5 +110,6 @@ jobs:
           NEXTEST_PROFILE: ci
         run: |
           source scripts/rust-test-gate.sh
-          run_phase 'integration tests' cargo nextest run --locked --workspace --tests --no-fail-fast "${cargo_feature_args[@]}" -P ci -E "$nextest_filter"
+          run_phase 'integration tests' cargo nextest run --locked --workspace --tests --no-fail-fast "${cargo_feature_args[@]}" -P ci \
+            -E "($nextest_filter) or test(/::session_close_releases_hook_and_compaction_routes$/)"
           BROCA_EXIT_GUARD_FINISHED=1

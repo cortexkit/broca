@@ -1358,20 +1358,28 @@ async fn warm_default_hook_refuses_settlement() {
 
 /// A port of this computer that refuses every connection for as long as this value lives.
 ///
-/// The port stays bound, only without anybody listening. A port that is merely found free and let
-/// go can be given to the server of another test, also one in another process. That server would
-/// then get the connections meant for nobody, and answer them with what it has for its own client.
-pub(in crate::transport) struct ClosedPort(tokio::net::TcpSocket);
+/// The port is the client's end of an open connection. A port that is merely found free and let go
+/// can be given to the server of another test, also one in another process. That server would then
+/// get the connections meant for nobody, and answer them with what it has for its own client. A
+/// port that is only bound doesn't do either: macOS leaves a connection to it without an answer.
+pub(in crate::transport) struct ClosedPort {
+    client: std::net::TcpStream,
+    _server: std::net::TcpStream,
+}
 
 impl ClosedPort {
     pub(in crate::transport) fn new() -> Self {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        Self(socket)
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        Self {
+            client,
+            _server: server,
+        }
     }
 
     pub(in crate::transport) fn port(&self) -> u16 {
-        self.0.local_addr().unwrap().port()
+        self.client.local_addr().unwrap().port()
     }
 }
 
