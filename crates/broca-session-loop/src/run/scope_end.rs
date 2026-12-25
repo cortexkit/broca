@@ -49,3 +49,6 @@ pub(super) async fn finish_scope_ended<W: Writer, P, T>(
 pub(super) fn is_stopping<P, T>(seams: &Seams<'_, P, T>) -> bool {
     !seams.cancel.is_cancelled() && (seams.stop.is_cancelled() || seams.is_accepting_drain())
 }
+
+#[cfg(test)]
+mod tests;

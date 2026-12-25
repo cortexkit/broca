@@ -1,0 +1,1 @@
+{"result":{"state":"interrupted","reason":"scope_ended","final_step_finish_reason":"tool_calls","undelivered_steers":[],"indeterminate_tool_calls":[],"usage":{"steps":1,"unreported_steps":1,"by_model":[{"provider":"fake","model":"fake","steps":1,"unreported_steps":1}]},"retries_used":0}}

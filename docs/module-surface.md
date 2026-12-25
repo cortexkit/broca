@@ -1380,9 +1380,8 @@ tool's `reply`: `max_ms`, never less than its default 120-second wait. Without `
 keeps the default wait. If a dispatched call passes its deadline, goes silent past the provider
 keepalive bound, loses its route or otherwise has an unknown outcome, broca records a durable
 `outcome_unknown` result naming why and warning that the call may have run. The next model
-request includes that result; broca does not re-dispatch the call. If the daemon confirms that
-the run's own scope or its parent ended, broca records the batch's results and ends the run
-`interrupted` without another model request. For a tool fetched through the
+request includes that result; broca does not re-dispatch the call. What becomes of a run whose
+own scope or its parent has ended stands under "A run whose scope has ended" below. For a tool fetched through the
 run's plan, the `reply` bound broca recorded from its catalog at admission takes precedence. The deadline is
 frozen with the tool in the run's `RunStart` (a resume keeps it, and a later send or catalog
 cannot change it); a send that omits `tools` inherits it with the rest of the tool. It is never
@@ -1391,6 +1390,35 @@ a missing, zero, too large or non-integer `max_ms`, or any other member inside `
 refused `invalid_params` naming the member (`tools[0].reply.max_ms`, `tools[0].reply.grace_ms`,
 ...) before anything is written. Other unknown members of a tool stay tolerated and ignored, as
 before.
+
+**A run whose scope has ended** (llm-runner §9, `scope_end_wait`). A run that needs a tool route
+while its session's scope, or that scope's parent, has ended waits for it: broca asks
+`scope.describe` again, at most two seconds apart, until the daemon has said for 60 seconds that
+the scope is gone (`ended`, `not_live`, its parent ended, or live only at an epoch that the run
+may not follow). The time counts only while the answer says `owner_synced: true` or
+`owner_configured: false`. Any other answer, a failed one included, starts it anew.
+- A live later epoch goes on at once. A call of which nothing has left broca is sent once, under
+  that epoch, with its key and its arguments. A request that did leave keeps its epoch: refused
+  before delivery, it is stored as not run (`scope_agent_changed`), and the run goes on.
+- Calls of one step wait together. Results of calls that are out are stored as they arrive, and a
+  route that closed under such a call ends no run.
+- After the minute the calls that weren't sent are stored as not run, and the run ends `error`
+  with `class: "permanent"` and `provider_code: "scope_ended"`. It isn't retried or resumed; a
+  new send under a live scope starts a new run. Broca before 0.4.286 ended such a run at once, as
+  `interrupted` with the reason `scope_ended`, `scope_not_live` or `scope_parent_ended`, and
+  stored runs keep reading so.
+- A person's stop ends the wait and the run at once, as `cancelled`. A drain or a stop of broca
+  ends the wait and pauses the run; after the restart the minute starts anew.
+- An owner that hasn't synced since the daemon started never ends the run. Each wait for it is
+  bounded at 45 seconds. Then the step's calls are stored as not sent (`scope_unverifiable`), the
+  model goes on with that, and its next calls ask again.
+- A run that needs no route doesn't notice an ended scope. A run that is resumed only for the
+  late results of held calls needs none.
+
+Three rare cases end such a run sooner, each with its own reason: `pre_user_unavailable` when a
+`pre_user` hook under `on_unavailable: "refuse"` can't be asked, `compaction_unavailable` when the
+provider refused a request for its length and compaction can't be asked for a shorter one, and the
+account's own limit error when routing can't be asked for another account.
 
 `role.describe.capabilities` includes `fetch-plan-optional-tools/v1`. A caller may mark
 a plan's tool item `optional: true`; literal `false`, optional compaction/transform items,
