@@ -14,90 +14,23 @@ the deploy tag, unless `--no-publish` is set. A `--features` build is never push
 
 ## Push checks on trains and master
 
-Three workflows test a release commit on `train/**` before it lands on `master`: `CI`
-(`.github/workflows/ci.yml`), `Windows native release suites`
-(`native-release-windows.yml`), and `Oldest macOS` (`oldest-macos.yml`). Each also
-runs on a push to `master`. A `master` push of a commit that just passed on a train
-would otherwise run every job a second time, holding runner slots and Actions API
-budget needed by the next train.
+Three workflows test a release commit on `train/**` before it goes on `master`: `CI`
+(`ci.yml`), `Windows native release suites` (`native-release-windows.yml`) and
+`Oldest macOS` (`oldest-macos.yml`). The push to `master` starts them again for the same
+commit. So that nothing is tested twice, each of them first runs the job
+`already_tested` (`already-tested.yml`), and no other job runs when it answers `true`.
 
-Each of the three workflows starts with one shared reusable precheck job,
-`already_tested` (`uses: ./.github/workflows/already-tested.yml`), which exposes the
-boolean-string output `already_tested`. Every test job `needs` it and runs only when
-`already_tested` is not `'true'` (and, for lanes that depend on `fixtures`, only when
-`fixtures` succeeded; a failed `fixtures` lane still skips its dependents as before).
-
-- **Only `master` pushes can skip.** The precheck script checks
-  `github.event_name == 'push'` and `github.ref == 'refs/heads/master'` from step
-  environment variables (not YAML `if:` conditions, so train-precondition scans see
-  no ref- or event-gated jobs). On pull requests, `train/**` pushes, schedules,
-  `workflow_dispatch` manual starts, and `workflow_call` runs (such as calls from
-  release or rehearsal workflows), it sets `already_tested=false` immediately and
-  calls no API: every job runs as before.
-- **What counts as proof on a `master` push.** With only `actions: read` permission
-  and no checkout, the job asks GitHub for runs of its own workflow file with
-  `head_sha` equal to the pushed commit and `conclusion=success` (excluding the
-  current run's id). It rechecks each candidate's `head_sha`, `status == "completed"`,
-  `conclusion == "success"`, workflow `path`, and repository, then lists that run's
-  jobs. A candidate counts only if it has non-precheck jobs and **every non-precheck
-  job completed with `conclusion == "success"`**.
-- **Why skip runs never chain.** A run that skipped its jobs for this reason finishes
-  with `conclusion == "success"` at the run level, but its test jobs have
-  `conclusion == "skipped"`. Listing and checking the jobs rejects that run as
-  proof for any later run — so no skip run can vouch for another skip run, and a
-  chain of them can never pass a commit that no run really tested. Runs with skipped
-  jobs for any other reason are rejected by the same check.
-- **When in doubt, test.** An API error (rate limit, 5xx, auth, 404), timeout,
-  malformed or truncated JSON, unexpected field values, or an exhausted candidate
-  budget sets `already_tested=false` and exits 0 so all jobs run. Even if the
-  precheck job itself dies (runner loss or timeout), the test jobs' `if:` conditions
-  use `!cancelled()` and still run tests rather than skipping. The precheck bounds
-  itself to keep the fan-out delay to a few seconds: no checkout, one inline Python
-  step, `timeout-minutes: 2`, an 8-second timeout per API call, at most 10 candidates
-  inspected, and a 25-second query budget.
-- **Summary jobs.** `CI` has summary jobs `Test (ubuntu)` and `Test (windows)` (`test`
-  job, `if: always()`). When `already_tested` succeeded and reported
-  `already_tested=true`, they pass only if every lane they summarise was `skipped`.
-  In every other case (including when `already_tested` itself failed or reported
-  `false`) they pass only if every summarised lane is `success`. A lane that fails
-  or is cancelled turns them red in either case, and a lane skipped for any other
-  reason turns them red. `Windows native release suites` and `Oldest macOS` have no
-  summary jobs: when their precheck proves a prior pass, their test jobs skip and
-  GitHub concludes the run `success`.
-
-How the operator scripts read such a run (all unchanged in verdict for tested
-commits):
-
-- `scripts/lib/workflow-gates.py` and `scripts/train-push.sh`: job `if:` conditions
-  mention only `needs.*` outputs/results and `!cancelled()`, never `github.ref` or
-  `github.event_name`, so `workflow-gates.py` still prints only `trigger|ok` for
-  `ci.yml` and no `ref` or `warn` findings. `train-push.sh` still refuses to land a
-  train until both `ci.yml` and `native-release-windows.yml` push runs on the
-  `train/...` ref have run green; `already_tested` never skips on a train push.
-- `scripts/watch-ci.sh`: unchanged. With `WATCH_CI_NOT_BEFORE` (set by
-  `train-push.sh`) or a `train/...` SHA it watches the train push run, where all
-  jobs really executed. Given a master push run id (or a SHA whose newest push run
-  is the master one), it sees the run conclude `success` within seconds; its
-  fail-fast failure scan and run-level conclusion checks work as before.
-- `scripts/tag-when-green.sh`: unchanged. It watches `watch-ci.sh` for `ci.yml` and
-  `native-release-windows.yml` on the exact SHA (on `train/deploy-...` or an
-  existing branch head) before pushing `master` and the tag. Those runs really
-  executed the tests. After `master` fast-forwards, the new master push runs skip
-  duplicate work and finish green quickly instead of consuming runners.
-- `scripts/ci-status.sh` and `scripts/release-ci-gate.sh`: `ci-status.sh` still
-  requires every judged `push` run of `CI` and `Windows native release suites` to
-  have concluded `success` (an in-progress, cancelled, or failed master run still
-  refuses, though a precheck skip now concludes within seconds). For
-  `--require-job` (`Native release suites (x64)` and `(arm64)`), it accepts
-  `conclusion == "skipped"` in a run only when that run's `already_tested / check`
-  job succeeded, every job in that run completed with `success` or `skipped`, and
-  every required job in that run was `skipped` — and only if at least one run of
-  that workflow actually ran and passed all required jobs on the same commit.
-  Partial skips, skips without a successful precheck job, missing required jobs,
-  or runs where native jobs were skipped in every push run still refuse with exit
-  1 (or 2 when a required job is missing). Thus a release commit that passed both
-  native jobs on its `train/...` push run satisfies `release-ci-gate.sh` after the
-  `master` push skips them, with the same verdict as before.
+- **Only a push to `master` can skip.** Trains, pull requests, schedules, manual starts and
+  calls from other workflows always test.
+- **What counts as proof:** an earlier push run of the same workflow file on exactly this
+  commit, in which every job other than `already_tested` ran and passed. A run that skipped
+  its jobs is therefore never proof for another one.
+- **When in doubt, test.** If GitHub can't be asked, or answers something unexpected, all
+  jobs run.
+- `Test (ubuntu)` and `Test (windows)`, which sum up the other jobs, pass with skipped jobs
+  only when `already_tested` answered `true` and all of them were skipped.
+- `scripts/ci-status.sh --require-job` accepts a skipped job only in such a run, and only
+  when another run of that workflow passed the job on the same commit.
 
 ## Prepare and release a version
 

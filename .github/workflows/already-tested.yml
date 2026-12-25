@@ -118,7 +118,7 @@ jobs:
               expected_path = f".github/workflows/{workflow_file}"
               deadline = clock() + BUDGET_SECONDS
               runs_path = (f"repos/{repo}/actions/workflows/{workflow_file}/runs"
-                           f"?head_sha={sha}&conclusion=success&per_page=100")
+                           f"?head_sha={sha}&event=push&status=success&per_page=100")
               data = api(runs_path)
               if not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list):
                   raise ValueError("runs response is not an object with a workflow_runs list")
@@ -141,6 +141,9 @@ jobs:
                   repo_info = run.get("repository")
                   if run_id == current_run_id:
                       notes.append(f"{run_id}: this run itself")
+                  elif run.get("event") != "push":
+                      # A pull request's run names this commit but tests it merged with master.
+                      notes.append(f"{run_id}: event {run.get('event')!r}")
                   elif run.get("head_sha") != sha:
                       notes.append(f"{run_id}: head_sha {run.get('head_sha')!r}")
                   elif run.get("status") != "completed" or run.get("conclusion") != "success":

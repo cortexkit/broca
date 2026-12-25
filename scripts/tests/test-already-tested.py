@@ -49,7 +49,8 @@ def load_precheck():
 
 
 def run_record(run_id, sha=SHA, status="completed", conclusion="success",
-               path=".github/workflows/ci.yml@refs/heads/train/release", repo=REPO):
+               path=".github/workflows/ci.yml@refs/heads/train/release", repo=REPO,
+               event="push"):
     branch = path.split("@", 1)[1] if "@" in path else "train/release"
     return {
         "id": run_id,
@@ -58,7 +59,7 @@ def run_record(run_id, sha=SHA, status="completed", conclusion="success",
         "conclusion": conclusion,
         "path": path,
         "head_branch": branch,
-        "event": "push",
+        "event": event,
         "html_url": f"https://github.com/{repo}/actions/runs/{run_id}",
         "repository": {"full_name": repo},
     }
@@ -113,7 +114,7 @@ def jobs_reply(jobs, total=None):
 
 def runs_path(workflow_file, sha=SHA):
     return (f"repos/{REPO}/actions/workflows/{workflow_file}/runs"
-            f"?head_sha={sha}&conclusion=success&per_page=100")
+            f"?head_sha={sha}&event=push&status=success&per_page=100")
 
 
 def jobs_path(run_id):
@@ -293,9 +294,10 @@ class PrecheckStepEndToEnd(unittest.TestCase):
             ("skipped run conclusion", run_record(605, conclusion="skipped")),
             ("another commit", run_record(606, sha=OTHER_SHA)),
             ("this run itself", run_record(999)),
+            ("pull request, tested merged with master", run_record(607, event="pull_request")),
         ]
         table = {runs_path("ci.yml"): runs_reply([record for _, record in variants])}
-        for run_id in (601, 602, 603, 604, 605, 606):
+        for run_id in (601, 602, 603, 604, 605, 606, 607):
             # Even an implausibly green job list on a failed/in-progress/wrong-sha run must not pass.
             table[jobs_path(run_id)] = jobs_reply(ci_jobs())
         calls = self.assert_tests_run(self.run_step(table))
