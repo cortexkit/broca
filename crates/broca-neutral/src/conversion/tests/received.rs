@@ -291,15 +291,18 @@ fn taken_in(package: &str, form: SignatureForm, media: Fetch) -> Vec<(u64, Strin
 
 #[test]
 fn a_package_of_each_harness_comes_back() {
-    let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/move-packages/thalamus-v1.2");
-    for harness in ["antigravity", "claude-code", "opencode2", "pi"] {
-        println!("{harness}");
-        let package = std::fs::read_to_string(samples.join(harness).join("package.jsonl")).unwrap();
-        let media = samples.join(harness).join("media");
-        let media: Fetch = Arc::new(move |name| std::fs::read(media.join(name)));
-        let left_out = taken_in(&package, SignatureForm::Anthropic, media);
-        // Every one of their thoughts shows a word or keeps its signature.
-        assert_eq!(left_out, []);
+    let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/move-packages");
+    for set in ["thalamus-v1.2", "thalamus-changed-by-v1"] {
+        for harness in ["antigravity", "claude-code", "opencode2", "pi"] {
+            println!("{set} {harness}");
+            let samples = samples.join(set).join(harness);
+            let package = std::fs::read_to_string(samples.join("package.jsonl")).unwrap();
+            let media = samples.join("media");
+            let media: Fetch = Arc::new(move |name| std::fs::read(media.join(name)));
+            let left_out = taken_in(&package, SignatureForm::Anthropic, media);
+            // Every one of their thoughts shows a word or keeps its signature.
+            assert_eq!(left_out, []);
+        }
     }
 }
 
