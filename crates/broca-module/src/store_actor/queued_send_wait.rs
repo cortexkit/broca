@@ -237,11 +237,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// When the waiting send's run is asked for again; `None` while the module stops, which
-    /// starts no run. The actor waits for this time only while it has no run.
+    /// starts no run, and while the send waits for its model list, which is part of asking. The
+    /// actor waits for this time only while it has no run.
     pub(super) fn queued_send_deadline(&self) -> Option<u64> {
         self.queued_send_wait
             .as_ref()
-            .filter(|_| !self.stopping && !self.is_accepting_drain())
+            .filter(|_| !self.stopping && !self.is_accepting_drain() && !self.due_list_awaited())
             .map(|wait| wait.ask_again_ms)
     }
 
@@ -253,11 +254,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // send's end can't be written any more.
         // The next try is put off, so a time already past doesn't wake the actor at once again.
         let now = (self.now_ms)();
-        if let Some(wait) = self
-            .queued_send_wait
-            .as_mut()
-            .filter(|_| self.run.is_none())
-        {
+        let asks = self.run.is_some() || self.due_list_awaited();
+        if let Some(wait) = self.queued_send_wait.as_mut().filter(|_| !asks) {
             if wait.ask_again_ms <= now {
                 wait.ask_again_ms = now.saturating_add(LATEST_MS);
             }

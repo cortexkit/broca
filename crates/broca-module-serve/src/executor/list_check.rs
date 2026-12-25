@@ -24,7 +24,7 @@ struct ListedRun {
     media: Option<Arc<dyn ModelCallReady>>,
     list: Arc<dyn BeforeAttempt>,
     sender_retry: bool,
-    /// The new send whose run is about to start, with the trust id of the run's list.
+    /// The new or queued send whose run is about to start, with the trust id of the run's list.
     send: Option<(Arc<SendStart>, Option<String>)>,
 }
 
@@ -88,7 +88,8 @@ impl LiveLoopExecutor {
         self
     }
 
-    /// Admit new sends only under a model list that `list` permits.
+    /// Admit new sends, and queued ones when their turn comes, only under a model list that `list`
+    /// permits.
     pub fn with_send_list(mut self, list: Arc<SendList>) -> Self {
         self.send_list = Some(list);
         self
@@ -122,7 +123,7 @@ impl LiveLoopExecutor {
     }
 
     /// `media`, and the check of the model list the run's settings were frozen from, whose trust
-    /// id is `list`. `send` is the new send that the run starts for, if any.
+    /// id is `list`. `send` is the new or queued send that the run starts for, if any.
     pub(super) fn listed_run(
         &self,
         media: Option<Arc<dyn ModelCallReady>>,

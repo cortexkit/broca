@@ -45,7 +45,8 @@ pub enum RunKind {
     ResumeAfterAuth,
 }
 
-/// Decides whether a new send may be admitted under the model list this process holds now.
+/// Decides whether a new send, or a queued one whose turn has come, may be admitted under the
+/// model list this process holds now.
 #[async_trait]
 pub trait SendListCheck: Send + Sync {
     /// How much longer the last check permits the list. `None` when it has to be checked again.
@@ -90,8 +91,8 @@ pub trait RunExecutor: Send + Sync + 'static {
         None
     }
 
-    /// Asked before a new send reads anything from the model list. `None` admits sends without
-    /// asking.
+    /// Asked before a new send, or a queued one whose turn has come, reads anything from the model
+    /// list. `None` admits sends without asking.
     fn send_list_check(&self) -> Option<Arc<dyn SendListCheck>> {
         None
     }

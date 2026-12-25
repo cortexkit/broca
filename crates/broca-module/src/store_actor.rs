@@ -213,6 +213,7 @@ pub struct StoreActor<B: SessionBackend> {
     account_limit_retry: Option<account_limit_pause::WakeRetry>,
     spend_limit_timer: Option<spend_limit_pause::Timer>,
     queued_send_wait: Option<queued_send_wait::QueuedSendWait>,
+    due_turn: Option<due_turn::DueTurn>,
     /// Set when ending a send that waited too long for the credential vault failed: when that is
     /// tried again at the earliest.
     vault_ends_not_before: u64,
@@ -463,7 +464,8 @@ struct Start {
 /// What happened to a run's input before the run, which the run's control hands the loop.
 #[derive(Default)]
 struct Prepared {
-    /// For a new send that was admitted under the model list (see `check_send_list`).
+    /// For a send that was admitted under the model list: a new one (see `check_send_list`), or a
+    /// queued one when its turn came (see `due_list`).
     list_wait: Option<crate::SendListWait>,
     retention: Option<u64>,
     /// The storage policy the send freezes, when it is the session's first carrying one: the
@@ -536,6 +538,8 @@ enum Event {
     SpendLimit,
     /// The run of a queued send that waits is asked for again.
     QueuedSend,
+    /// The model list was checked for the queued send that starts next.
+    ListChecked,
     /// A queued send waited for the credential vault as long as it may.
     VaultDeadline,
     /// A restart pause refused for the moment is tried again.
@@ -651,6 +655,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             account_limit_retry: None,
             spend_limit_timer: None,
             queued_send_wait: None,
+            due_turn: None,
             vault_ends_not_before: 0,
             #[cfg(all(test, feature = "test-clock"))]
             spend_boundary_fault: Default::default(),
@@ -1109,6 +1114,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let restart_retry_at = self.restart_retry.at();
             let wait_for_saved_readiness = self.saved_held_ready();
             let built = media_built(&mut self.media_build);
+            let list_checked = due_turn::list_checked(&mut self.due_turn);
             let summarized = apply_view::summary_built(&mut self.summary_build);
             let probe_wake = self
                 .sign_in_open_deadline
@@ -1162,6 +1168,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     result = warmed, if has_warm => Event::Warmed(result),
                     built = built => Event::MediaBuilt(built),
                     summarized = summarized => Event::SummaryBuilt(summarized),
+                    () = list_checked => Event::ListChecked,
                     command = commands.recv(), if active.started => Event::Command(command),
                 },
                 None => tokio::select! {
@@ -1186,6 +1193,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     },
                     _ = expiry::wait(vault_deadline, &clock) => Event::VaultDeadline,
                     _ = expiry::wait(queued_send_deadline, &clock) => Event::QueuedSend,
+                    () = list_checked => Event::ListChecked,
                     _ = async {
                         match restart_retry_at {
                             Some(at) => tokio::time::sleep_until(at).await,
@@ -1241,6 +1249,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
                 Event::SpendLimit => self.wake_spend_limit().await,
                 Event::QueuedSend => self.wake_queued_send().await,
+                Event::ListChecked => self.due_list_checked().await,
                 Event::VaultDeadline => self.vault_deadline_passed().await,
                 Event::RestartRetry => self.retry_restart_resume().await,
                 Event::Command(None) => return Exit::Closed,
@@ -1328,6 +1337,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             self.release_held_after_steer().await;
             self.settle_queued_send_wait().await;
+            self.settle_due_turn().await;
             self.retry_views(commands).await;
             if worked {
                 idle_since = tokio::time::Instant::now();
@@ -1378,6 +1388,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 | Event::AccountLimit(_)
                 | Event::SpendLimit
                 | Event::QueuedSend
+                | Event::ListChecked
                 | Event::VaultDeadline
                 | Event::RestartRetry => {
                     unreachable!("no command is read here, and no idle deadline is waited on")
@@ -3642,7 +3653,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             _ => None,
         };
         let mut drain = true;
-        if let (Some(submission), false, Err(error)) = (&active.submission, started, &result) {
+        let due_again = result.is_err() && !started && self.is_due_again(&active);
+        if !due_again {
+            self.due_turn = None;
+        }
+        if let (true, Some(submission)) = (due_again, &active.submission) {
+            // The model list changed, or could not be checked, right before the run's start. The
+            // drain below asks about it again.
+            if let Some(reply) = active.admitting {
+                let _ = reply.send(self.naming_vault_wait(SendOutcome::Pending {
+                    submission_id: submission.clone(),
+                    send_awaits: None,
+                }));
+            }
+        } else if let (Some(submission), false, Err(error)) = (&active.submission, started, &result)
+        {
             let error = match error {
                 StoreRunError::Admission(error) => error.clone(),
                 StoreRunError::Loop(error) => broca_core::RunError::Config(format!("{error:?}")),
@@ -4027,6 +4052,32 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if self.queued_send_waits(&first) {
             return;
         }
+        let list_wait = match self.due_list(&first) {
+            due_turn::DueList::Usable(wait) => wait,
+            due_turn::DueList::Waits => return,
+            due_turn::DueList::Refused(error) => {
+                let submission = broca_protocol::SubmissionId(first);
+                let run_id = crate::actor::run_id_of_queued(&submission);
+                let start_by = self.vault_start_limit(&submission);
+                match send_phase!(
+                    phases,
+                    DrainEnd,
+                    self.settle_refused_send(&submission, &run_id, error, start_by)
+                        .await
+                ) {
+                    Ok(()) => Box::pin(self.drain_once(waiting, mailbox, phases)).await,
+                    // The send stays queued, and the queue waits for the next drain.
+                    Err(error) => tracing::error!(
+                        target: "broca.store_actor",
+                        session = %self.key.session,
+                        submission_id = %submission.0,
+                        %error,
+                        "a queued send without a usable model list could not be ended",
+                    ),
+                }
+                return;
+            }
+        };
         // An interrupt is first in the queue (`Operations::queue` keeps interrupts ahead of every
         // plain send), so it drains first.
         let own_admission = waiting.as_ref().is_some_and(|(id, _)| id.0 == first);
@@ -4039,6 +4090,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             self.drained_start(&first, own_admission).await
         ) {
             Ok((mut start, mut drained)) => {
+                start.prepared.list_wait = list_wait;
                 let admitted = match self.session_class(start.session_class.as_deref()) {
                     Ok(class) => {
                         start.session_class = class;
@@ -4714,6 +4766,7 @@ mod border;
 mod builders;
 mod cache_policy;
 mod collect;
+mod due_turn;
 mod expiry;
 mod harness_export;
 mod harness_freeze;

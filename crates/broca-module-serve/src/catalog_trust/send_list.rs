@@ -1,6 +1,7 @@
-//! What a new send asks before it is admitted: whether the installed model list may be used, and
-//! a fresh one from Model Catalog when it may not.
+//! What a new send asks before it is admitted, and a queued one when its turn has come: whether the
+//! installed model list may be used, and a fresh one from Model Catalog when it may not.
 
+use super::reader::SAVE_BUDGET;
 use super::*;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -115,7 +116,10 @@ impl SendListCheck for SendList {
         loop {
             changes.borrow_and_update();
             let mut has_list = false;
-            let judged = self.trust.judge_by(deadline, |decision| {
+            // Longer than this nobody waits for a withdrawal to be saved, however much time there
+            // is for a new list.
+            let saved_by = deadline.min(self.trust.now() + SAVE_BUDGET);
+            let judged = self.trust.judge_by(saved_by, |decision| {
                 let (data_use, installed) = self.list_use(decision);
                 has_list = installed;
                 data_use
