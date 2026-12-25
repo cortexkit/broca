@@ -156,7 +156,8 @@ pub fn refused(refusal: Refusal) -> LoopError {
 /// - A notice is set only where the records show a module other than the owner delivered the
 ///   message, by the rule a run on the contract records it with: a budget reminder is broca's,
 ///   and a run's input is its start's sender when a module sent it. Anything else has none,
-///   which compaction reads as the person's own message.
+///   which compaction reads as the person's own message: also the input of a run whose start a
+///   repair of the session may have lost, since nothing says who sent it.
 pub async fn decide<W: Writer>(writer: &W, tag_floor: u64) -> Result<Decided, LoopError> {
     let conversation = writer.conversation();
     if !window_whole(conversation) {
@@ -267,12 +268,15 @@ async fn run_sender<W: Writer>(
     if let Some(sender) = senders.get(run) {
         return Ok(sender.clone());
     }
-    let start = writer.run_start(run).await?.ok_or_else(|| {
-        LoopError::Parts(format!(
-            "the window names run {run} but the session holds no start for it"
-        ))
-    })?;
-    let sender = crate::entries::input_sender(&start);
+    let sender = match writer.run_start(run).await? {
+        Some(start) => crate::entries::input_sender(&start),
+        None if writer.operations().unattributed_risk => None,
+        None => {
+            return Err(LoopError::Parts(format!(
+                "the window names run {run} but the session holds no start for it"
+            )))
+        }
+    };
     senders.insert(run.to_owned(), sender.clone());
     Ok(sender)
 }
