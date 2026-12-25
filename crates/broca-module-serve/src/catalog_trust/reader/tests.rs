@@ -804,8 +804,8 @@ async fn pending_overtakes_a_stalled_withdrawal_before_the_send_deadline() {
     });
     let source = Arc::new(Mutex::new(TrustObservation::Legacy));
     let reads = Arc::new(AtomicUsize::new(0));
-    // The reader reads tokio's own clock, so pausing it holds the clock for both `now` and
-    // `sleep_until` without any real timer running out.
+    // The reader reads tokio's own clock, so `now` and `sleep_until` move together when a
+    // paused clock advances on park. No real 1 s or 3 s passes.
     let reader = CatalogTrustReader::already_marked(
         disk,
         Instant::now,
@@ -817,8 +817,6 @@ async fn pending_overtakes_a_stalled_withdrawal_before_the_send_deadline() {
             }
         }),
     );
-    tokio::time::pause();
-    let started_at = Instant::now();
     reader.note_withdrawal();
     wait_for("withdrawal write to stall", staged.notified(), String::new).await;
 
@@ -834,29 +832,22 @@ async fn pending_overtakes_a_stalled_withdrawal_before_the_send_deadline() {
     });
     assert!(poll!(work.as_mut()).is_pending());
     let reads_before_expiry = reads.load(Ordering::SeqCst);
+    let earliest_deadline = Instant::now() + SAVE_BUDGET;
     *source.lock().unwrap() =
         TrustObservation::Record(record(CatalogTrustState::FirstReleasePending, ID_B));
-    // Let the already waiting checks read again on expiry, with no other wake at all: no new
-    // observation, no save and no move of the clock past the timer that must fire on expiry.
-    tokio::time::advance(CHECK_WINDOW + Duration::from_millis(1)).await;
-    let mut answered = None;
-    for _ in 0..100 {
-        if let std::task::Poll::Ready(value) = poll!(work.as_mut()) {
-            answered = Some(value);
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    tokio::time::resume();
+    // Nothing but the timer may wake the waiting checks: no new observation, no save, and no
+    // test wake. Parked with paused time, the runtime advances only to the nearest timer.
+    tokio::time::pause();
     let (send, marked, unmarked) =
-        answered.expect("the waiting checks did not read again on expiry before their deadline");
-    assert_eq!(
-        Instant::now(),
-        started_at + CHECK_WINDOW + Duration::from_millis(1)
+        wait_for("pending to decide the waiting work", work, String::new).await;
+    assert!(
+        Instant::now() < earliest_deadline,
+        "the checks woke at their deadline rather than when what they saw expired"
     );
+    tokio::time::resume();
     assert!(
         reads.load(Ordering::SeqCst) > reads_before_expiry,
-        "no new read"
+        "the checks woke without reading the record again"
     );
     assert!(
         matches!(send, Err(RunError::WaitingCantHelp(_))),
