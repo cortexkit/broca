@@ -139,8 +139,8 @@ would otherwise judge half of the answer.
 Calls that a code program makes don't pass here: the program's own module runs them and asks the
 hooks.
 
-`role.describe` doesn't list the group `hook_structured` yet, although plans with such hooks are
-taken. The test kit of the runner contract expects a runner that lists it to store the data.
+`role.describe` lists the group `hook_structured`. A plan may also have a `post_tool` hook without
+any operation, which only reads. Whatever such a hook answers with, nothing of it is applied.
 
 ### The saved output
 

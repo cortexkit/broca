@@ -3192,6 +3192,7 @@ impl BrocaRoute {
             {
                 params["conversation_key"] = json!(key);
             }
+            step_hooks::complete_plan(&self.subject.shared, &self.session.session, &mut params);
         }
         let _fork_capture = fork_answer::AskCapture::new(
             &self.subject.shared,
@@ -3984,10 +3985,11 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::ToolResultCut,
             // role.describe declares saved_output.
             Capability::SavedOutput,
-            // Off: Capability::ToolResultHooksFirst and Capability::HookStructured. Their cases
-            // expect the runner to keep the data that a tool sends beside its text, and Model
-            // Runner keeps none, because nothing of it reads such data. They can go on once the
-            // kit lets an adapter say so; the hooks they need are installed already.
+            // role.describe declares hook_structured.
+            Capability::HookStructured,
+            // Off: Capability::ToolResultHooksFirst. One of its cases expects the error code of a
+            // failed result that wasn't cut to be stored, and Model Runner stores none. The other
+            // cases run by themselves: see `tool_results`.
             Capability::Serves,
             Capability::HostHistory,
             Capability::HistoryDisplay,
@@ -5068,6 +5070,12 @@ impl LlmRunnerSubject for BrocaSubject {
         providers: &[cortexkit_role_llm_runner_conformance::ScriptedHookProvider],
     ) -> Result<bool, HarnessError> {
         step_hooks::install_any(&self.shared, session, providers).await
+    }
+
+    /// Hooks get the data that a tool sends beside its text, and nothing of Model Runner reads it
+    /// after them.
+    fn keeps_program_data(&self) -> bool {
+        false
     }
 
     async fn offer_output_read(&self, session: &str) -> Result<bool, HarnessError> {

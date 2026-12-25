@@ -275,6 +275,20 @@ pub(super) fn extend_plan(shared: &Shared, session: &str, plan: &mut Value) {
     .unwrap());
 }
 
+/// Adds the installed providers to the plan of a send whose plan was made before them. The kit's case
+/// `tool_result_hooks_first_program_data` takes the plan first and installs its hook afterwards.
+pub(super) fn complete_plan(shared: &Shared, session: &str, params: &mut Value) {
+    let made_early = shared
+        .output_refs_sessions
+        .lock()
+        .unwrap()
+        .contains(session)
+        && params["plan"]["step_transform_items"] == json!([]);
+    if made_early {
+        extend_plan(shared, session, &mut params["plan"]);
+    }
+}
+
 /// The tool that opens saved outputs, for a catalog asked with a composition that names it.
 pub(super) fn output_reader(composition: &Value) -> Option<Value> {
     let named = composition["providers"]
@@ -313,8 +327,20 @@ pub(super) fn stored_result(records: &[Record], id: &str) -> Option<StoredToolRe
         Record::ToolOutcome(outcome) if outcome.tool_call_id.0 == id => outcome.reason.clone(),
         _ => None,
     });
+    // The kit asks for the text of the result's text parts. For a part of a kind that Model Runner
+    // doesn't know, it stores a line of its own, which stands for that part.
+    let stands_for_a_part = |text: &str| text.starts_with("[non-text tool content omitted: ");
     let mut stored = StoredToolResult::new(match &result.output {
         ToolOutput::Error { message, .. } => message.clone(),
+        ToolOutput::Parts { parts } => parts
+            .iter()
+            .filter_map(|part| match part {
+                ToolOutputPart::Text { text } if !stands_for_a_part(text.as_str()) => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect(),
         output => output.model_text(),
     });
     if let ToolOutput::Parts { parts } = &result.output {

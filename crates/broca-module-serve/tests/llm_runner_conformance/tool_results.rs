@@ -6,6 +6,8 @@ use super::*;
 /// What the cases need. The suite skips every other case that needs more.
 const CAPABILITIES: &[Capability] = &[
     Capability::ToolResultHooksFirst,
+    Capability::HookStructured,
+    Capability::RenderedModelInput,
     Capability::SavedOutput,
     Capability::ToolResultCut,
     Capability::Plans,
@@ -16,10 +18,9 @@ const CAPABILITIES: &[Capability] = &[
     Capability::LiveEvents,
 ];
 
-/// A case that the kit can't pass with a runner like this one. It takes the plan before it installs
-/// the hook, so no hook is asked. It also expects the data that a tool sends beside its text to be
-/// stored, and Model Runner keeps none of it.
-const WAITS_FOR_THE_KIT: &str = "tool_result_hooks_first_program_data";
+/// Its tool answers with an error within the model's limits. The kit expects the tool's error code to
+/// be stored, and Model Runner stores the code only of a result that it cut.
+const SHORT_ERROR: &str = "tool_result_hooks_first_program_data";
 
 /// These need a tool provider that keeps its replies, or loses them, over a restart. The scripted one
 /// can't be told to.
@@ -60,17 +61,24 @@ async fn the_kits_tool_result_cases_pass() {
         .filter(|case| {
             case.case.starts_with("saved_output_")
                 || case.case.starts_with("tool_result_hooks_first_")
+                || case.case.starts_with("hook_structured_")
         })
         .map(|case| (case.case, case.outcome.clone()))
         .collect();
     println!("{outcomes:#?}");
-    assert_eq!(outcomes.len(), 20, "the kit has other cases now");
+    assert_eq!(outcomes.len(), 24, "the kit has other cases now");
     let failed: Vec<_> = outcomes
         .iter()
         .filter(|(name, outcome)| match outcome {
             CaseOutcome::Passed | CaseOutcome::PassedWithInapplicableRule { .. } => false,
             CaseOutcome::Inapplicable { .. } => !NEED_ANOTHER_PROVIDER.contains(name),
-            _ => *name != WAITS_FOR_THE_KIT,
+            CaseOutcome::Failed { reason } => {
+                *name != SHORT_ERROR
+                    || !reason.starts_with(
+                        "without a replace: the stored result has is_error true and code None",
+                    )
+            }
+            _ => true,
         })
         .collect();
     assert!(failed.is_empty(), "{failed:#?}");

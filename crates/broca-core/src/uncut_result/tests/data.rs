@@ -213,3 +213,48 @@ async fn a_hook_is_told_what_is_missing_of_a_text_over_the_bound() {
     let requests = providers.requests.lock().unwrap();
     assert_eq!(requests[0]["cut"], json!(saved.cut.unwrap()));
 }
+
+/// The chain tells the shared crate about a hook that was asked and didn't answer. By that a caller
+/// who hands the data to a program knows that a hook hasn't looked at it.
+#[tokio::test]
+async fn data_that_an_absent_hook_did_not_judge_counts_as_unchecked() {
+    for (script, checked) in [(change_nothing as Script, true), (unavailable, false)] {
+        let plan = plan_of(&[reader()], &[true]);
+        let plane: Arc<dyn HookPlane> = Arc::new(Providers {
+            scripts: vec![script],
+            seen: Mutex::default(),
+            requests: Mutex::default(),
+        });
+        let bind = BindIdentity::new("/project", "broca", "session");
+        let runtime = HookRuntime {
+            plan: &plan,
+            plane: &plane,
+            bind: &bind,
+            scope: None,
+            cancel: None,
+            stop: None,
+        };
+        let answer = UncutResult::from(text("short")).with_data(Some(data()));
+        let subject = Subject::post_tool("run:step-1", "read", "call", Vec::new(), false);
+        let output = runtime
+            .post_tool_chain(subject, answer.0.for_hooks(), None)
+            .await;
+        let finished = output.tool_result.unwrap().finish();
+        assert_eq!(finished.data_checked, checked);
+    }
+}
+
+/// A hook that only reads has no operations in the plan. It is asked like any other, and what it
+/// answers with beyond that isn't applied.
+#[tokio::test]
+async fn a_hook_without_operations_is_asked_and_changes_nothing() {
+    let reads_only = hook(true, json!([]));
+    let hooks = [
+        (reads_only.clone(), change_nothing as Script),
+        (reads_only, add_line),
+    ];
+    let (settled, told) = told("short", data(), &hooks).await;
+    assert_eq!(told, [(Some(data()), false), (Some(data()), false)]);
+    assert_eq!(settled.result, text("short"));
+    assert_eq!(settled.hooks.unwrap().unavailable.unwrap(), ["p1"]);
+}
