@@ -459,7 +459,6 @@ pub(super) fn pinned_entry(
 impl SystemOne {
     pub fn with_routing(mut self, routing: Routing) -> Self {
         self.routing = Some(routing);
-        self.follow_routing_list_trust();
         self
     }
 
