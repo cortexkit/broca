@@ -1,6 +1,8 @@
 //! The kit's cases about hooks on tool results and about saved outputs, against the real program
 //! behind the real daemon. The whole suite takes long, and this takes a few minutes.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use super::*;
 
 /// What the cases need. The suite skips every other case that needs more.
@@ -48,8 +50,13 @@ pub(super) async fn outcomes_of(
     }
     std::env::remove_var("SUBC_MODULE_ID");
     std::env::remove_var("SUBC_LAUNCH_NONCE");
-    let scratch = broca_test_support::scratch_root()
-        .join(format!("broca-kit-tool-results-{}", std::process::id()));
+    // Two tests come here, side by side in one process, and each deletes its folder at its end.
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let scratch = broca_test_support::scratch_root().join(format!(
+        "broca-kit-tool-results-{}-{}",
+        std::process::id(),
+        CALLS.fetch_add(1, Ordering::Relaxed)
+    ));
     broca_test_support::remove_rig_dir(&scratch);
     std::fs::create_dir_all(&scratch).unwrap();
     let mut subject = BrocaSubject::new(&scratch).await;
