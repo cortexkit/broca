@@ -77,7 +77,7 @@ fn broca_describe_names_its_agent_owned_wal_store() {
     assert_eq!(
         serde_json::to_string(&agent_data::describe_reply()).unwrap(),
         concat!(
-            r#"{"ref_kinds":["broca-session"],"#,
+            r#"{"ref_kinds":["broca-session","broca-sealed-part"],"#,
             r#""stores":[{"name":"broca/session-wals","sync_class":"agent"}],"#,
             r#""external":false,"archive":true,"#,
             r#""formats":{"writes":{"broca-session":"broca/record-fields-v8"},"#,
@@ -131,10 +131,9 @@ fn describe_formats_follow_every_record_fields_floor_this_build_knows() {
         .iter()
         .all(|floor| broca_records::floor::KNOWN_FEATURES.contains(floor)));
     let newest = &newest;
-    assert_eq!(
-        formats.writes.keys().collect::<Vec<_>>(),
-        reply.ref_kinds.iter().collect::<Vec<_>>()
-    );
+    // A sealed part is taken in and not given away yet, so it is a kind without a written format.
+    assert_eq!(formats.writes.keys().collect::<Vec<_>>(), ["broca-session"]);
+    assert_eq!(reply.ref_kinds, ["broca-session", "broca-sealed-part"]);
     for (kind, written) in &formats.writes {
         assert_eq!(written, newest, "{kind}");
         assert!(formats.reads.contains(written), "{kind}");

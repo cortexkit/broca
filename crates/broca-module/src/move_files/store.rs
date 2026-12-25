@@ -224,12 +224,20 @@ impl FileCutArtifacts {
             .map(|(bytes, _)| broca_session_store::head::open(bytes, runtime.deployment()))
             .transpose()
             .map_err(|e| unavailable(format!("{e:?}")))?;
-        // A copy that is only a part of its chat neither leaves nor arrives, and one held here
-        // is not replaced.
-        let (exported, _) = export.head(&addr, runtime.deployment()).map_err(failure)?;
-        for head in std::iter::once(&exported).chain(live.as_ref().map(|(head, _)| head)) {
+        if matches!(op, Op::Prepare | Op::Export | Op::Release) {
+            // A chat whose older messages are in other sessions doesn't leave: they would stay
+            // behind.
+            let (exported, _) = export.head(&addr, runtime.deployment()).map_err(failure)?;
+            for head in std::iter::once(&exported).chain(live.as_ref().map(|(head, _)| head)) {
+                runtime
+                    .check_carried(&plan.session, head)
+                    .map_err(|why| not_carried(&plan.reference, why))?;
+            }
+        } else if !plan.is_part() {
+            // It arrives, since its parts come along. But a chat that went on in another session
+            // here isn't started again in this one.
             runtime
-                .check_carried(&plan.session, head)
+                .check_not_left(&plan.session)
                 .map_err(|why| not_carried(&plan.reference, why))?;
         }
         if matches!(op, Op::Prepare | Op::Export | Op::Release) {
@@ -278,7 +286,12 @@ impl FileCutArtifacts {
                     .map_err(|e| unavailable(format!("{e:?}")))?;
                 if let Some(reason) = store_busy(&view) {
                     return Err(busy(
-                        vec![busy_ref(&plan.reference, reason, "source has pending work")],
+                        vec![busy_ref(
+                            plan.kind,
+                            &plan.reference,
+                            reason,
+                            "source has pending work",
+                        )],
                         "source has pending work",
                     ));
                 }
@@ -291,10 +304,11 @@ impl FileCutArtifacts {
                 return Err(unavailable("frozen source store bytes changed"));
             }
         } else if matches!(op, Op::Import | Op::Activate) {
-            if runtime
-                .class_of(&plan.session)
-                .map_err(unavailable)?
-                .is_some_and(|class| class.name() != export.header.class)
+            if !plan.is_part()
+                && runtime
+                    .class_of(&plan.session)
+                    .map_err(unavailable)?
+                    .is_some_and(|class| class.name() != export.header.class)
             {
                 return Err(refusal(
                     "local_advanced",
@@ -313,16 +327,16 @@ impl FileCutArtifacts {
                 match &head.residence {
                     Residence::Moving(_) => {
                         return Err(busy(
-                            vec![busy_ref(&plan.reference, "moving", "receiver is frozen")],
+                            vec![busy_ref(
+                                plan.kind,
+                                &plan.reference,
+                                "moving",
+                                "receiver is frozen",
+                            )],
                             "receiver is frozen",
                         ))
                     }
-                    Residence::Local(())
-                        if state
-                            .intent
-                            .as_ref()
-                            .is_none_or(|intent| intent.op != "activate") =>
-                    {
+                    Residence::Local(()) if !resuming && !plan.is_part() => {
                         let version = local.as_ref().unwrap().1;
                         if !export
                             .matches_pinned(&backend, &addr, version, runtime.deployment())
@@ -338,6 +352,10 @@ impl FileCutArtifacts {
                     }
                     _ => {}
                 }
+            }
+            // An activation under way was checked before it began, and has changed files since.
+            if plan.is_part() && !resuming {
+                parts::check_continues(&runtime, plan, &export).await?;
             }
             // Every session of the cut is checked before the intent is saved and before any
             // session is installed, so one damaged copy installs none. A missing staging
@@ -460,7 +478,11 @@ impl FileCutArtifacts {
                 .map_err(unavailable)?;
             }
             Op::Import => {
-                self.driver.cache_store_stream(cut, plan, op).await?;
+                // A later move of a session goes on after the stream it came in. A part's stream
+                // is thrown away after the move.
+                if !plan.is_part() {
+                    self.driver.cache_store_stream(cut, plan, op).await?;
+                }
                 let staged = self.store_staged(cut, plan);
                 export
                     .stage(&staged, &addr, runtime.deployment())
@@ -513,14 +535,19 @@ impl FileCutArtifacts {
                         }
                     }
                 }
-                crate::store_open::recovery::register_candidate(
-                    &class.store_root(&self.state_root),
-                    &addr,
-                )
-                .map_err(unavailable)?;
-                // Its first run here asks routing to keep the account it last ran on.
-                crate::store_open::moved_here::mark(&class.store_root(&self.state_root), &addr)
+                // A part never runs again: it owes no recovery, has no next run and comes due at
+                // no time.
+                let goes_on = !plan.is_part();
+                if goes_on {
+                    crate::store_open::recovery::register_candidate(
+                        &class.store_root(&self.state_root),
+                        &addr,
+                    )
                     .map_err(unavailable)?;
+                    // Its first run here asks routing to keep the account it last ran on.
+                    crate::store_open::moved_here::mark(&class.store_root(&self.state_root), &addr)
+                        .map_err(unavailable)?;
+                }
                 // A later move finds the session by its ref in the session-ref index alone, so
                 // its row is written before the session is published. If the index can't take
                 // it, the guard leaves the index marked incomplete until a census repairs it, so
@@ -535,7 +562,7 @@ impl FileCutArtifacts {
                 // A session that can come due outside the ephemeral root is found by retention's
                 // passes only through its mark, which its actor wrote on the computer it came
                 // from and the move doesn't carry: marked here before it is published.
-                if crate::retention::store::marks::needs_mark(class, &view.operations) {
+                if goes_on && crate::retention::store::marks::needs_mark(class, &view.operations) {
                     crate::retention::store::marks::mark(
                         &class.store_root(&self.state_root),
                         &addr,
@@ -559,7 +586,9 @@ impl FileCutArtifacts {
                 );
                 activated.map_err(failure)?;
                 runtime.forget_sealed_view_summary(&addr);
+                moves::activation_step().map_err(unavailable)?;
                 move_fence::unlink(&sidecar.with_extension("moved")).map_err(unavailable)?;
+                moves::activation_step().map_err(unavailable)?;
             }
             _ => {}
         }
@@ -589,7 +618,12 @@ pub const HARNESS_FREEZE_BUSY: &str = "moving";
 pub fn harness_freeze_refusal(reference: &str) -> ErrorBody {
     let message = "source is frozen for a harness move";
     busy(
-        vec![busy_ref(reference, HARNESS_FREEZE_BUSY, message)],
+        vec![busy_ref(
+            RefKind::Session,
+            reference,
+            HARNESS_FREEZE_BUSY,
+            message,
+        )],
         message,
     )
 }

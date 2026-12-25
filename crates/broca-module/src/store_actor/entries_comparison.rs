@@ -32,6 +32,8 @@ mod imported_replies;
 thread_local! {
     /// What [`ReadyProvider`] declares to a read on this thread.
     static PROVIDES: std::cell::Cell<&'static [&'static str]> = const { std::cell::Cell::new(&[]) };
+    /// The params of every `compaction.setup` that [`ReadyProvider`] got on this thread.
+    static SETUPS: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A compaction provider that is always ready and never hands over a view.
@@ -63,12 +65,15 @@ impl broca_core::CompactionPlane for ReadyProvider {
         _: &BindIdentity,
         _: Option<&broca_protocol::SessionScope>,
         method: &str,
-        _: Value,
+        params: Value,
         _: u64,
     ) -> Result<Box<serde_json::value::RawValue>, broca_core::compaction_v2::runtime::CallError>
     {
         let answer = match method {
-            "compaction.setup" => json!({"answer": "ready"}),
+            "compaction.setup" => {
+                SETUPS.with_borrow_mut(|setups| setups.push(params));
+                json!({"answer": "ready"})
+            }
             "compaction.notice" => json!({"answer": "received"}),
             "compaction.ride" => json!({"answer": "nothing"}),
             other => panic!("unexpected compaction method {other}"),
@@ -3342,6 +3347,7 @@ mod message_ids;
 
 #[path = "entries_comparison/model_fallback.rs"]
 mod model_fallback;
+mod moved_views;
 
 #[path = "entries_comparison/apply_view_reads.rs"]
 mod apply_view_reads;

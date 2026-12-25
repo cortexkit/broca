@@ -15,7 +15,7 @@ use broca_module::{
     cut_state::{refusal, CutStore},
     move_files::{
         store::incompatible_version, FileCutArtifacts, MoveDriver, MoveObservation, MovePlans,
-        PlannedSession,
+        PlannedSession, RefKind,
     },
     LineageRegistry,
 };
@@ -349,6 +349,8 @@ struct Driver {
 }
 
 mod door_prefix;
+#[doc(hidden)]
+pub mod part;
 mod snapshot;
 mod store;
 mod stream;
@@ -523,7 +525,7 @@ impl MoveDriver for Driver {
         let (_, version) = export
             .head(&addr, runtime.deployment())
             .map_err(broca_module::move_files::store::failure)?;
-        let actual = broca_session_store::session::moves::Export::pinned(
+        let mut actual = broca_session_store::session::moves::Export::pinned(
             &broca_session_store::backend::LocalBackend::new(staged),
             &addr,
             version,
@@ -532,6 +534,7 @@ impl MoveDriver for Driver {
         )
         .await
         .map_err(broca_module::move_files::store::failure)?;
+        actual.header.left = export.header.left.clone();
         let checks = snapshot::store_snapshot(&actual, runtime.deployment())
             .await
             .map_err(unavailable)?;
@@ -593,6 +596,13 @@ impl MoveDriver for Driver {
         let mut plans = Vec::new();
         for reference in refs.iter() {
             let session = sessions.get(&reference.r#ref);
+            if RefKind::of(&reference.ref_kind) == Some(RefKind::SealedPart) {
+                let planned = self
+                    .part_plan(&reference.r#ref, session, cut_id, op, receipt.as_ref())
+                    .await?;
+                plans.extend(planned);
+                continue;
+            }
             if let Some(session) = session {
                 match self
                     .store_plan(&reference.r#ref, session, cut_id, op, receipt.as_ref())
@@ -607,7 +617,11 @@ impl MoveDriver for Driver {
                     // its divergence is unknown, and the other refs are still answered.
                     Err(error) if op == Op::Diverged => {
                         tracing::error!(session_ref = %reference.r#ref, cut_id, error = %error.message, "agent-data cannot read a held ref to compare it with the cut");
-                        plans.push(store::unreadable_divergence(&reference.r#ref, session));
+                        plans.push(store::unreadable_divergence(
+                            RefKind::Session,
+                            &reference.r#ref,
+                            session,
+                        ));
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -661,15 +675,23 @@ impl MoveDriver for Driver {
                         .incoming(&reference.r#ref, cut_id, op)
                         .await
                         .map_err(|error| error.refusal)?;
-                    plans.push(self.incoming_store_plan(&reference.r#ref, incoming).await?);
+                    plans.push(
+                        self.incoming_store_plan(RefKind::Session, &reference.r#ref, incoming)
+                            .await?,
+                    );
                 }
                 Op::Activate => {
                     // An activation the import recorded checks its staging, missing or not, in
                     // the store check; a missing folder is missing data, not a passing failure.
                     if let Some(receipt) = &receipt {
                         plans.push(
-                            self.activation_plan(&reference.r#ref, cut_id, receipt)
-                                .await?,
+                            self.activation_plan(
+                                RefKind::Session,
+                                &reference.r#ref,
+                                cut_id,
+                                receipt,
+                            )
+                            .await?,
                         );
                         continue;
                     }
@@ -687,7 +709,10 @@ impl MoveDriver for Driver {
                         .incoming(&reference.r#ref, cut_id, op)
                         .await
                         .map_err(|error| error.refusal)?;
-                    plans.push(self.incoming_store_plan(&reference.r#ref, incoming).await?);
+                    plans.push(
+                        self.incoming_store_plan(RefKind::Session, &reference.r#ref, incoming)
+                            .await?,
+                    );
                 }
                 _ => {
                     return Err(refusal(
@@ -767,7 +792,7 @@ impl MoveDriver for Driver {
                 json!({"items":plans.iter().map(|p|json!({"sessionRef":p.reference,"endOffset":p.end_offset})).collect::<Vec<_>>()})
             }
             Op::Import => {
-                json!({"items":plans.iter().map(|p|json!({"sessionRef":p.reference,"endOffset":p.end_offset,"digest":p.digest})).collect::<Vec<_>>()})
+                json!({"items":plans.iter().map(|p|json!({"sessionRef":p.stream_ref(),"endOffset":p.end_offset,"digest":p.digest})).collect::<Vec<_>>()})
             }
             Op::Release => json!({"enforced":true}),
             Op::Activate | Op::Abort => json!({}),

@@ -716,6 +716,7 @@ impl StoreRuntime {
             {
                 return Err(OpenError::SessionMoving { cut_id });
             }
+            self.check_part_arrives(key)?;
         }
         let Some(head) = head()? else {
             return Ok(());

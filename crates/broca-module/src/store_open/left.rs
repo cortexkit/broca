@@ -4,6 +4,7 @@
 use super::*;
 use broca_records::move_fence::left::{self, Left};
 use broca_records::part_names;
+use broca_session_store::head::Residence;
 
 /// Why a session frozen for a move to another harness isn't done yet, or `None` when it is. A
 /// queued send that only waits for a run to ride on starts none, so it stays behind with the
@@ -102,6 +103,24 @@ impl StoreRuntime {
         }
     }
 
+    /// Refuses to write the session `key` while a move is bringing it here as a part of a chat,
+    /// whether or not anything of it is here yet. The mark that it was left is the first thing the
+    /// move puts in place, and a crash before that must not let it run, or let another session
+    /// begin where it goes.
+    pub(crate) fn check_part_arrives(&self, key: &BindIdentity) -> Result<(), OpenError> {
+        let addr = SessionAddr(broca_core::session_addr(key));
+        match self.part_arrives_with(&addr, &triple(key)) {
+            Ok(Some(cut_id)) => Err(OpenError::SessionMoving { cut_id }),
+            Ok(None) => Ok(()),
+            Err(error) => {
+                tracing::warn!(session = %addr.0, %error, "look for a move that brings a part here");
+                Err(OpenError::Open(
+                    "broca could not check whether this session has moved. Try again.".into(),
+                ))
+            }
+        }
+    }
+
     /// The incarnation of the session at `addr` in lowercase hex, or `None` when no root holds
     /// its head.
     pub(crate) fn stored_incarnation(&self, addr: &SessionAddr) -> Result<Option<String>, String> {
@@ -151,9 +170,37 @@ impl StoreRuntime {
         parts: &[broca_session_store::head::EarlierPart],
         naming: &SessionAddr,
     ) -> Result<PartsNamed, String> {
+        self.name_parts_of([(parts, naming)]).await
+    }
+
+    /// [`Self::name_parts`] for several sessions at once: each with the parts it needs. One guard
+    /// covers them all, because asking for a second one while holding the first can wait for ever.
+    pub(crate) async fn name_parts_of<'a>(
+        &self,
+        sessions: impl IntoIterator<
+            Item = (
+                &'a [broca_session_store::head::EarlierPart],
+                &'a SessionAddr,
+            ),
+        >,
+    ) -> Result<PartsNamed, String> {
         let guard = Arc::clone(&self.part_names).read_owned().await;
-        self.name_all(parts, naming)?;
+        for (parts, naming) in sessions {
+            self.name_all(parts, naming)?;
+        }
         Ok(PartsNamed { _names: guard })
+    }
+
+    /// The cut that is bringing the part in the session of `triple` at `addr` here and isn't
+    /// finished, if there is one. Until it is, the part's files, its mark and the names of whoever
+    /// needs it may be there in part, so nothing is concluded from what is missing.
+    pub(crate) fn part_arrives_with(
+        &self,
+        addr: &SessionAddr,
+        triple: &broca_session_store::head::SessionTriple,
+    ) -> std::io::Result<Option<String>> {
+        let locator = broca_session_store::session::PartSession::locator(addr, triple);
+        broca_records::move_fence::cut_fence(&self.state_root, &locator)
     }
 
     /// Reads which parts the sessions here need, once in a state root's life, so that a part
@@ -246,6 +293,8 @@ impl StoreRuntime {
         naming: &SessionAddr,
     ) -> Result<(), String> {
         for earlier in parts.iter().filter(|earlier| earlier.store == PART_STORE) {
+            broca_session_store::session::moves::activation_step()
+                .map_err(|error| error.to_string())?;
             let part = broca_session_store::session::PartSession::of(
                 &earlier.part.locator,
                 &earlier.part.incarnation,
@@ -259,9 +308,11 @@ impl StoreRuntime {
 
     /// Whether a session names the part in the session at `part`. Names of sessions that are
     /// gone are removed on the way, and so are those of sessions that never came to need the
-    /// part: a move that names it first and then fails leaves its session empty. A session whose
-    /// head can't be read still names the part, and while the names aren't complete any part may
-    /// be named.
+    /// part: a move that names it first and then fails leaves its session empty. A session that
+    /// moved to another computer or into an archive doesn't need the part here any more, although
+    /// the head it left behind still lists it; when it comes back, it names the part again. A
+    /// session whose head can't be read still names the part, and while the names aren't complete
+    /// any part may be named.
     ///
     /// The caller holds [`Self::part_names_exclusively`], so that no session begins to name the
     /// part after this looked.
@@ -273,10 +324,14 @@ impl StoreRuntime {
         for name in names {
             let needs = |stored: Result<Option<(Vec<u8>, _)>, _>| match stored {
                 Ok(None) => false,
-                Ok(Some((stored, _))) => {
-                    broca_session_store::head::open(&stored, self.deployment())
-                        .map_or(true, |(head, _)| lists(&head, part))
-                }
+                Ok(Some((stored, _))) => broca_session_store::head::open(
+                    &stored,
+                    self.deployment(),
+                )
+                .map_or(true, |(head, _)| {
+                    !matches!(head.residence, Residence::Moved(_) | Residence::Archived(_))
+                        && lists(&head, part)
+                }),
                 Err(_) => true,
             };
             let naming = SessionAddr(name.clone());
@@ -325,6 +380,11 @@ impl StoreRuntime {
         if !head.earlier().is_empty() {
             return Err(NotCarried::Parts);
         }
+        self.check_not_left(key)
+    }
+
+    /// Refuses the session `key` when its chat went on in another one.
+    pub(crate) fn check_not_left(&self, key: &BindIdentity) -> Result<(), NotCarried> {
         match self.refuse_left(&SessionAddr(broca_core::session_addr(key))) {
             Ok(()) => Ok(()),
             Err(OpenError::SessionLeft) => Err(NotCarried::Parts),

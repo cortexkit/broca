@@ -33,6 +33,24 @@ pub fn matches_session_ref(
 /// The kind entorhinal uses to route a registered broca session to this participant.
 pub const BROCA_SESSION_REF_KIND: &str = "broca-session";
 
+/// The kind of a part of a chat: the closed messages of a session that the chat has left. Its ref
+/// is the part's locator (`sealed::PartRef::locator`).
+pub const SEALED_PART_REF_KIND: &str = "broca-sealed-part";
+
+/// The harness in the identity that names a part's session-door stream. No session has it.
+pub const PART_STREAM_HARNESS: &str = "sealed-part";
+
+/// The session-door stream that carries the data `reference` of `ref_kind`. A session's ref names
+/// its stream already. A part gets a stream of its own, apart from the one of the session it was,
+/// because it is filled for one move and thrown away afterwards.
+pub fn stream_ref(ref_kind: &str, reference: &str) -> String {
+    if ref_kind == SEALED_PART_REF_KIND {
+        session_ref(PART_STREAM_HARNESS, "", reference)
+    } else {
+        reference.to_owned()
+    }
+}
+
 /// A session's external reference, independent of its folder spelling.
 pub fn session_reference(harness: &str, project_root: &str, session: &str) -> refs::Ref {
     refs::Ref::new(
@@ -44,9 +62,16 @@ pub fn session_reference(harness: &str, project_root: &str, session: &str) -> re
 /// Describe the session-WAL store as data belonging to one agent. broca transfers
 /// these bytes through the session door, rather than asking the operator to copy
 /// files owned by a different program, so `external` is false.
+///
+/// A sealed part is a kind this build takes in and doesn't give away yet: it is among the
+/// `ref_kinds`, so a mover sends it here, and `formats.writes`, what is currently written per
+/// kind, has no entry for it.
 pub fn describe_reply() -> describe::DescribeReply {
     let reply = describe::DescribeReply::new(
-        vec![BROCA_SESSION_REF_KIND.to_owned()],
+        vec![
+            BROCA_SESSION_REF_KIND.to_owned(),
+            SEALED_PART_REF_KIND.to_owned(),
+        ],
         vec![describe::Store::new(
             "broca/session-wals",
             describe::sync_class::AGENT,
@@ -54,21 +79,20 @@ pub fn describe_reply() -> describe::DescribeReply {
         false,
     )
     .with_archive(true);
-    let formats = formats(&reply.ref_kinds);
-    reply.with_formats(formats)
+    reply.with_formats(formats(&[BROCA_SESSION_REF_KIND]))
 }
 
 /// The format strings `describe` declares, named after the session store's record-fields floor
-/// names (`broca_records::floor`). Each of `ref_kinds` is written in the newest floor this build
+/// names (`broca_records::floor`). Each of `written` is written in the newest floor this build
 /// writes, and every record-fields floor this build knows is listed as readable. A floor name's
 /// `/` becomes `-`, so `record-fields/v2` is declared as `broca/record-fields-v2`.
-fn formats(ref_kinds: &[String]) -> describe::Formats {
+fn formats(written: &[&str]) -> describe::Formats {
     let format = |floor: &str| format!("broca/{}", floor.replace('/', "-"));
     let writes = format(broca_records::floor::newest_record_fields_feature());
     describe::Formats::new(
-        ref_kinds
+        written
             .iter()
-            .map(|kind| (kind.clone(), writes.clone()))
+            .map(|kind| ((*kind).to_owned(), writes.clone()))
             .collect(),
         broca_records::floor::record_fields_features()
             .into_iter()

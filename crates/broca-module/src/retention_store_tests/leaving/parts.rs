@@ -240,6 +240,87 @@ async fn a_left_session_still_names_its_earlier_parts() {
     assert_eq!(rig.release_part(&part).await, Ok(true));
 }
 
+/// The head that a chat leaves behind when it moves away still lists its parts, but the chat needs
+/// them where it is now. One that is being moved, and a fork that stayed, need them here.
+#[tokio::test]
+async fn a_chat_that_moved_away_needs_its_parts_here_no_more() {
+    use broca_session_store::session::moves;
+    for archived in [false, true] {
+        let rig = Rig::new("part-moved-chat", Duration::from_secs(600)).await;
+        let (first, chat, fork) = (rig.key("first"), rig.key("chat"), rig.key("fork"));
+        let part = left_chat(&rig, &first).await;
+        let earlier = [EarlierPart {
+            store: crate::store_open::PART_STORE.into(),
+            part: part.clone(),
+        }];
+        let backend = rig.runtime.backend(CLASS);
+        for key in [&chat, &fork] {
+            let named = rig.runtime.name_parts(&earlier, &addr(key)).await.unwrap();
+            seed_continuing(&rig, key, &part).await;
+            drop(named);
+        }
+        let deployment = rig.runtime.deployment();
+        let (_, version) = backend.read_stored_head(&addr(&chat)).unwrap().unwrap();
+        moves::freeze(&backend, &addr(&chat), version, "cut", deployment)
+            .await
+            .unwrap();
+        assert!(rig.runtime.part_is_named(&addr(&first)).unwrap());
+        if archived {
+            moves::release_to_archive(&backend, &addr(&chat), "cut", "archive", deployment)
+                .await
+                .unwrap();
+        } else {
+            moves::release(&backend, &addr(&chat), "cut", "holder", None, deployment)
+                .await
+                .unwrap();
+        }
+        assert_eq!(rig.release_part(&part).await, Err("sealed_part_in_use"));
+        let names = part_names::list(&rig.root, &addr(&first).0).unwrap();
+        assert_eq!(names, Some(vec![addr(&fork).0]), "only the fork's is left");
+
+        rig.service
+            .delete_store_session_for_operator(&rig.runtime, &fork, DEADLINE_MS, false)
+            .await
+            .unwrap();
+        assert_eq!(rig.release_part(&part).await, Ok(true));
+        assert!(!rig.stored(&first) && rig.stored(&chat));
+    }
+}
+
+/// While a move is putting a part in place, nobody can tell who needs it: the session that does
+/// may not be here yet. A part whose mark came first is no leftover of a deletion either.
+#[tokio::test]
+async fn a_part_that_a_move_brings_is_not_released() {
+    let rig = Rig::new("part-arriving", Duration::from_secs(600)).await;
+    let first = rig.key("first");
+    let part = left_chat(&rig, &first).await;
+    let cut = rig.root.join("agent-data/cuts/cut.json");
+    let write = |state: serde_json::Value| {
+        broca_records::move_fence::atomic_json(&rig.root, &cut, &state).unwrap()
+    };
+    write(serde_json::json!({"intent": {"op": "activate"},
+        "refs": [{"ref_kind": "broca-sealed-part", "ref": part.locator}]}));
+    let before = rig.files();
+    assert_eq!(rig.release_part(&part).await, Err("transient"));
+    assert_eq!(rig.files(), before);
+
+    let head =
+        broca_records::session_storage::session_storage_head(&rig.root, CLASS, &addr(&first).0);
+    let kept = std::fs::read(&head).unwrap();
+    std::fs::remove_file(&head).unwrap();
+    let finished = || {
+        rig.service
+            .finish_left_deletion(&rig.runtime, &addr(&first), None)
+            .unwrap()
+    };
+    assert!(!finished(), "the mark goes before the head comes");
+    assert!(rig.mark(&first).is_some());
+    std::fs::write(&head, &kept).unwrap();
+
+    write(serde_json::json!({"intent": null}));
+    assert_eq!(rig.release_part(&part).await, Ok(true));
+}
+
 /// Only parts of this store get names here.
 #[tokio::test]
 async fn parts_of_another_store_are_not_named() {

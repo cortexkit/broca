@@ -72,8 +72,8 @@ fn refs(state: &Value) -> io::Result<Vec<&str>> {
             .get("ref")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("cut ref has no value"))?;
-        if kind == "broca-session" {
-            if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if names_a_session(kind) {
+            if !is_indexed(value) {
                 return Err(invalid("invalid cut session ref"));
             }
             result.push(value);
@@ -81,6 +81,20 @@ fn refs(state: &Value) -> io::Result<Vec<&str>> {
     }
     Ok(result)
 }
+
+/// Whether `reference` can name a fence file: a session's ref, 32 hex digits, or a part's locator,
+/// a version, the session's address and the digest of its identity (`p1.<16 hex>.<64 hex>`).
+fn is_indexed(reference: &str) -> bool {
+    let hex = |text: &str, len: usize| {
+        text.len() == len && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    match reference.split('.').collect::<Vec<_>>()[..] {
+        [session] => hex(session, 32),
+        ["p1", address, identity] => hex(address, 16) && hex(identity, 64),
+        _ => false,
+    }
+}
+
 fn publish(state_root: &Path, cut_id: &str, refs: &[&str]) -> io::Result<()> {
     for reference in refs {
         atomic_json(state_root, &root(state_root).join(reference), &cut_id)?;
@@ -248,7 +262,7 @@ pub(super) fn check(state_root: &Path, reference: &str) -> io::Result<Option<Opt
     if !fs::try_exists(&ready(state_root))? {
         return Ok(None);
     }
-    if reference.len() != 32 || !reference.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_indexed(reference) {
         return Ok(None);
     }
     Ok(Some(read_json(&root(state_root).join(reference))?))
