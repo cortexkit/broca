@@ -332,7 +332,9 @@ impl StoreRuntime {
 
     /// Answers a poll of a send's status that the session's open actor sent to storage, from the
     /// ledger exactly at `at`, the position the actor named, without loading a view. `None` when
-    /// the ledger there can't answer it, or the actor has sealed since: a view then decides.
+    /// the ledger there can't answer it, or the head has changed since: a view then decides.
+    /// A writer cannot open a moving head, and freezing the head changes its version, so a
+    /// position named by the actor cannot pin a moving head.
     pub(crate) async fn read_open_send_status(
         &self,
         key: &BindIdentity,
@@ -358,9 +360,6 @@ impl StoreRuntime {
         .await
         .ok()??;
         let ledger = ClosedProjection::new(ledger);
-        if !matches!(ledger.head().residence, Residence::Local(())) {
-            return None;
-        }
         let source = StatusSource::ledger(&ledger).with_deletion_generation(deletion_generation);
         Box::pin(self.read_status_source(class, &addr.0, &source, request)).await
     }

@@ -33,6 +33,8 @@ mod harness_freeze;
 mod leaving;
 #[path = "retention_store_tests/ledger_deadline.rs"]
 mod ledger_deadline;
+#[path = "retention_store_tests/ledger_position.rs"]
+mod ledger_position;
 
 /// An executor for sessions whose tests run nothing.
 struct NoRuns;

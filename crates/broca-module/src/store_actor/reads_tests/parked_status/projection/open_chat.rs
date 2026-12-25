@@ -7,6 +7,9 @@ use broca_session_store::synthetic::{self, Shape};
 use super::delivered_message::{delivery, steer};
 use super::*;
 
+#[path = "ledger_guards.rs"]
+mod ledger_guards;
+
 const SEALED_MS: u64 = 1_800_000_000_000;
 
 fn module_id(id: &str) -> BindPrincipal {
@@ -127,6 +130,10 @@ fn sends_apart(rest: &[Record]) -> Vec<Record> {
 
 /// A chat with that history, its ledger sealed or not, whose run `r2` waits in its first step.
 async fn running(sealed: bool) -> Module {
+    running_after(sealed, Vec::new()).await
+}
+
+async fn running_after(sealed: bool, mut extra_history: Vec<Record>) -> Module {
     let m = module_with_runtime(
         |gate| {
             let steps = vec![
@@ -150,7 +157,8 @@ async fn running(sealed: bool) -> Module {
     records.extend(rest);
     records.extend(apart);
     let mut writer = m.writer().await;
-    writer.append(&records, true).await.unwrap();
+    extra_history.extend(records);
+    writer.append(&extra_history, true).await.unwrap();
     if sealed {
         writer.seal(None, SEALED_MS).await.unwrap();
     }
