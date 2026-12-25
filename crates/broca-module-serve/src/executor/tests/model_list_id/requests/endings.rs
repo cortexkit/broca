@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+mod forks;
 mod sends;
 
 /// The model. It hands each request to the test, which answers it.

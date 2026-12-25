@@ -161,6 +161,27 @@ async fn permissions_that_keep_ending_unused_are_refused_after_three_seconds() {
     assert_eq!(answers.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
 
+#[tokio::test(start_paused = true)]
+async fn fork_trust_wait_is_shared_by_the_early_check_and_transport() {
+    let trust = trust(
+        "fork-check-budget",
+        record(CatalogTrustState::Verified, A, 0),
+    );
+    let check = trust.reader.fork_check(Some(A));
+    let answers = trust.expire_next_answers(2);
+    check.check().await.unwrap();
+    assert_eq!(answers.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    // Work outside the check does not spend the remaining second.
+    tokio::time::advance(Duration::from_secs(20)).await;
+    check.check().await.unwrap();
+
+    let answers = trust.expire_next_answers(1);
+    let error = check.check().await.unwrap_err();
+    assert_eq!(error.cause.as_deref(), Some("trust_record_unreadable"));
+    assert_eq!(answers.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn a_request_before_the_settings_are_frozen_is_refused() {
     let trust = trust(

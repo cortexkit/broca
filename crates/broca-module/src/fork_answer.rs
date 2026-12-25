@@ -64,7 +64,7 @@ pub const FORK_SESSION_INFIX: &str = ":fork:";
 /// The prefix of every fork id this runner mints, followed by 32 lowercase hex digits.
 const FORK_ID_PREFIX: &str = "fork-";
 
-/// Why a fork operation was refused. Nothing is stored for a refusal.
+/// Why a fork operation was refused. A refusal never stores an answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ForkError {
     InvalidParams {
@@ -91,7 +91,7 @@ pub enum ForkError {
     CatalogWithdrawn(CatalogWithdrawn),
     /// The head's chat went on in another session, so nothing forks it here any more.
     SessionLeft,
-    /// A store read or write failed; retrying may succeed.
+    /// The fork could not be served right now; retrying may succeed.
     Transient(String),
 }
 
@@ -130,6 +130,12 @@ impl ForkError {
             Self::BaseUnavailable(reason) | Self::Unsupported(reason) => reason.clone(),
             Self::AccountHeld { .. } => "the head's account is held; retry later".into(),
             Self::AccountBlocked { .. } => "routing refused the head's account".into(),
+            Self::CatalogWithdrawn(refusal)
+                if refusal.cause.as_deref()
+                    == Some(cortexkit_role_llm_runner::errors::causes::MODEL_LIST_REPLACED) =>
+            {
+                "The model list changed. Prepare a new base from a head request served under the current list.".into()
+            }
             Self::CatalogWithdrawn(refusal) => refusal.to_string(),
             Self::SessionLeft => "this session's chat went on in another session".into(),
             Self::Transient(reason) => reason.clone(),
@@ -1320,6 +1326,7 @@ impl ForkManager {
         drop(running);
         let now = self.now_ms();
         let mut facts = Vec::new();
+        let publish_step = !matches!(&outcome, ForkCallOutcome::ModelBlockedAfterSend { .. });
         let reply = match outcome {
             ForkCallOutcome::Answered {
                 answer,
@@ -1345,7 +1352,8 @@ impl ForkManager {
                     applied.as_deref(),
                 ))
             }
-            ForkCallOutcome::ModelFailed { usage, error } => {
+            ForkCallOutcome::ModelFailed { usage, error }
+            | ForkCallOutcome::ModelBlockedAfterSend { usage, error } => {
                 let mut finished = record(&fork_id, ForkEvent::AskFinished, now);
                 finished.ask_id = Some(request.ask_id.clone());
                 finished.attempt = Some(attempt);
@@ -1379,9 +1387,10 @@ impl ForkManager {
                     ForkCallRefusal::AccountBlocked { routing_code } => {
                         ForkError::AccountBlocked { routing_code }
                     }
-                    ForkCallRefusal::CatalogWithdrawn => {
-                        ForkError::CatalogWithdrawn(CatalogWithdrawn { cause: None })
+                    ForkCallRefusal::CatalogWithdrawn(refusal) => {
+                        ForkError::CatalogWithdrawn(refusal)
                     }
+                    ForkCallRefusal::Transient(message) => ForkError::Transient(message),
                     ForkCallRefusal::Unsupported(reason) => {
                         tracing::warn!(target: "fork", session = ?fork.key, run_id = %admission_id, error = ?reason, "the executor does not support this fork");
                         ForkError::Unsupported(
@@ -1412,7 +1421,12 @@ impl ForkManager {
         // fails leaves the attempt owed, and the fork's next opening writes it.
         if let Some(seq) = finished {
             if let Err(error) = self
-                .bill(&mut fork, &request.ask_id, attempt, Some(seq))
+                .bill(
+                    &mut fork,
+                    &request.ask_id,
+                    attempt,
+                    publish_step.then_some(seq),
+                )
                 .await
             {
                 tracing::warn!(

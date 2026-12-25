@@ -593,7 +593,12 @@ async fn fork(case: Arc<Case>) -> Seen {
         events: standin.events(),
         blocked: match outcome {
             ForkCallOutcome::Answered { .. } => None,
-            ForkCallOutcome::ModelFailed { error, .. } => Some(Blocked::Message(error)),
+            ForkCallOutcome::Refused(ForkCallRefusal::CatalogWithdrawn(refusal)) => {
+                Some(Blocked::Error(
+                    cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN.into(),
+                    refusal.cause,
+                ))
+            }
             refused => panic!("{refused:?}"),
         },
         ..Default::default()

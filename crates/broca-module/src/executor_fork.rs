@@ -5,10 +5,10 @@
 //! decides everything the head's records and the fork's own records settle: who may ask, the
 //! order of refusals, the base request rebuilt from the head's records, the fork's appended
 //! conversation, attempt numbers, and what is stored. The executor does what needs a credential,
-//! routing or a provider: it admits the attempt with routing when the head's account is routed,
-//! checks routing's answer against the head's frozen account, renders and checks the base, sends
-//! the fork's request once, and releases the admission. It writes no session, and nothing of the
-//! head's: no transcript record, no lease, no event on its stream, no compaction call.
+//! routing or a provider: it checks the base's model list, admits the attempt with routing when
+//! the head's account is routed, checks that decision against the head's frozen account, and sends
+//! the fork's request after checking that the base still renders as recorded. It releases the
+//! admission without writing to any session or touching the head's lease, stream or compaction.
 
 use std::sync::Arc;
 
@@ -128,8 +128,11 @@ pub enum ForkCallOutcome {
     /// is what it incurred. The manager stores `{answer: "", finish: "model_error", usage}`;
     /// neither the question nor any partial text joins the fork's conversation.
     ModelFailed { usage: RunUsage, error: String },
-    /// Nothing was sent to the model and nothing was spent. The manager stores nothing for the
-    /// ask, so a retry is a new attempt.
+    /// A later request was blocked by the model-list check. Store and bill the earlier usage as
+    /// for a model error, but publish no step-finished event for the blocked step.
+    ModelBlockedAfterSend { usage: RunUsage, error: String },
+    /// Nothing was sent to the model and nothing was spent. The manager records the refusal but
+    /// no answer, so a retry is a new attempt.
     Refused(ForkCallRefusal),
 }
 
@@ -149,9 +152,10 @@ pub enum ForkCallRefusal {
     },
     /// Any other routing refusal. Answered non-retryable `fork_account_blocked {routing_code}`.
     AccountBlocked { routing_code: String },
-    /// Routing's model list is withdrawn, so it admits nothing. Answered retryable
-    /// `catalog_withdrawn` without a cause.
-    CatalogWithdrawn,
+    /// The runner or Routing would not permit the fork's frozen model list.
+    CatalogWithdrawn(broca_core::run::CatalogWithdrawn),
+    /// No model list is available yet. Answered with the ordinary `transient` refusal.
+    Transient(String),
     /// This executor can't serve the fork: no fork support, or a head config it can't send
     /// again. Answered `fork_unsupported`.
     Unsupported(String),
