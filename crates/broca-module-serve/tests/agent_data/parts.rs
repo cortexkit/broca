@@ -20,6 +20,8 @@ use broca_session_store::{
     setup::SetupStore,
 };
 
+#[path = "parts/arrived.rs"]
+mod arrived;
 #[path = "parts/source.rs"]
 mod source;
 #[path = "parts/whole.rs"]
