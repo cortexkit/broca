@@ -382,18 +382,35 @@ fn assert_unreachable(ended: &Ended, port: u16) {
     assert!(ended.attempts > super::super::MAX_ATTEMPTS);
 }
 
-/// On the paused clock, which jumps to the end of a connection's 30 seconds because nothing else
-/// happens meanwhile.
+/// The clock stands still, and a connection's time runs out as soon as the proxy has its request.
+/// A paused clock alone would jump whenever nothing runs, also before a connection has reached the
+/// proxy, and that connection would end for another reason. It doesn't jump while a blocking task
+/// runs.
 async fn a_silent_proxy_is_named_too() {
-    tokio::time::pause();
-    let proxy = TestProxy::start(0, |_| Answer::Silence).await;
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let asks = Arc::clone(&asked);
+    let proxy = TestProxy::start(0, move |_| {
+        asks.notify_one();
+        Answer::Silence
+    })
+    .await;
     set_proxy(proxy.port);
-    let events = step_with(&retry_test_provider_at(PROVIDER.into())).await;
-    let ended = Ended {
-        error: terminal_error(&events).clone(),
-        attempts: attempt_records(&events).len(),
-        waited: Duration::ZERO,
+    tokio::time::pause();
+    let (over, until_over) = std::sync::mpsc::channel::<()>();
+    let _standing_still = tokio::task::spawn_blocking(move || until_over.recv());
+    let mut provider = retry_test_provider_at(PROVIDER.into());
+    let ended = {
+        let mut step = std::pin::pin!(failing_step(&mut provider));
+        loop {
+            tokio::select! {
+                ended = &mut step => break ended,
+                () = asked.notified() => {
+                    tokio::time::advance(super::super::PROVIDER_CONNECT_TIMEOUT).await;
+                }
+            }
+        }
     };
+    drop(over);
     let rest = format!("didn't open the connection in time. {CHECK}");
     let port = proxy.port;
     assert_error(

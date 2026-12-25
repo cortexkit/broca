@@ -252,7 +252,7 @@ async fn append(rig: &Rig, records: &[Record]) {
 #[tokio::test]
 async fn scope_ended_reader_samples() {
     let mut rig = Rig::start_with_scopes("scope-ended-samples").await;
-    let _diagnostics = rig.failure_diagnostics();
+    let diagnostics = rig.failure_diagnostics();
     let dir = rig.dir.clone();
     set_clock(&dir);
     rig.registry().set_plan_admitter(Arc::new(OneTool));
@@ -290,7 +290,10 @@ async fn scope_ended_reader_samples() {
         assert_eq!(body["error"]["provider_code"], "scope_ended", "{body}");
     }
     let mut ending = rig.records().await.split_off(waiting);
+    // The diagnostics hold the chat's files open, and Windows removes no open file.
+    drop(diagnostics);
     rig.finish().await;
+    broca_test_support::remove_rig_dir(&dir);
 
     // An earlier release wrote the same records, except the end.
     let end = ending.iter_mut().find_map(|record| match record {
@@ -304,6 +307,7 @@ async fn scope_ended_reader_samples() {
     std::fs::rename(&kept, &dir).unwrap();
     let idle = broca_module::actor::IDLE_TTL;
     let mut rig = Rig::open_existing_as(dir.clone(), idle, true, "runner").await;
+    let _diagnostics = rig.failure_diagnostics();
     set_clock(&dir);
     append(&rig, &ending).await;
     bind(&mut rig, 7).await;
