@@ -2109,6 +2109,8 @@ pub struct StoreSlot {
     /// store actor performs on open (a crashed run sealed, an owed run billed, a queued send
     /// drained), which the refusal put off; the module opens these once the key loads.
     refused: Mutex<HashSet<BindIdentity>>,
+    /// Whether the vault said that it is locked when it was last asked for the key.
+    vault_locked: std::sync::atomic::AtomicBool,
 }
 
 impl StoreSlot {
@@ -2121,7 +2123,20 @@ impl StoreSlot {
             new_sessions: Cipher::XChaCha20Poly1305,
             runtime: OnceLock::new(),
             refused: Mutex::default(),
+            vault_locked: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Records whether the vault is locked, as its last answer about the key said.
+    pub fn set_vault_locked(&self, locked: bool) {
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        self.vault_locked.store(locked, ordering);
+    }
+
+    /// Whether the vault said that it is locked when it was last asked for the key.
+    pub fn vault_locked(&self) -> bool {
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        self.vault_locked.load(ordering)
     }
 
     /// This slot, creating sessions in mode `cipher`. Sessions kept here keep their own mode.

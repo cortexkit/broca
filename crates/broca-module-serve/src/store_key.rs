@@ -59,7 +59,9 @@ pub enum KeyUnavailable {
     Unreachable,
     /// This process has no supervised consumer identity, so no grant covers its read.
     NoConsumerIdentity,
-    /// The vault refused the read some other way, for example while it is locked.
+    /// The vault is locked: the key loads once a person has unlocked it.
+    Locked,
+    /// The vault refused the read some other way.
     Refused,
     /// The record's value isn't 64 lowercase hex characters.
     Malformed,
@@ -75,6 +77,7 @@ impl KeyUnavailable {
             Self::NotFound => "not_found",
             Self::Unreachable => "unreachable",
             Self::NoConsumerIdentity => "no_consumer_identity",
+            Self::Locked => "vault_locked",
             Self::Refused => "refused",
             Self::Malformed => "malformed",
             Self::Open => "open_failed",
@@ -138,6 +141,7 @@ pub async fn read_key(
     let token = match read.result {
         Ok(token) => token,
         Err(VaultError::NotFound) => return Err(KeyUnavailable::NotFound),
+        Err(VaultError::VaultLocked) => return Err(KeyUnavailable::Locked),
         Err(VaultError::NoConsumerIdentity { .. }) => {
             return Err(KeyUnavailable::NoConsumerIdentity)
         }
@@ -291,6 +295,11 @@ const NO_KEY_GRACE: Duration = Duration::from_secs(120);
 pub(crate) const NO_KEY: &str = "Model Runner has no key to store new chats with, so they can't \
                                  start. To set it up again, run `ck setup`.";
 
+/// What a person reads while the vault is locked. It ends with its `ck` command as [`NO_KEY`]
+/// does.
+pub(crate) const VAULT_LOCKED: &str = "Chats can't start or go on while Credential Vault is \
+                                       locked. Unlock it with `ck auth unlock`.";
+
 /// Since when the vault has been connected while new chats had no key.
 #[derive(Default)]
 pub(crate) struct KeyMissing(std::sync::Mutex<Option<tokio::time::Instant>>);
@@ -313,25 +322,39 @@ fn needs_key(slot: &StoreSlot) -> bool {
     slot.new_sessions() != broca_session_store::keys::Cipher::None && !slot.key_loaded()
 }
 
-/// Whether health reports that the published slot has no key, given whether the vault is
-/// connected.
-pub(crate) fn key_missing(vault_connected: bool) -> bool {
+/// What health says about `slot`'s missing key at `now`. A locked vault is said at once, since it
+/// stays locked until a person acts; any other cause may pass by itself, so it gets its time.
+fn missing_key_sentence(
+    slot: &StoreSlot,
+    missing: &KeyMissing,
+    vault_connected: bool,
+    now: tokio::time::Instant,
+) -> Option<&'static str> {
+    let needed = vault_connected && needs_key(slot);
+    let locked = needed && slot.vault_locked();
+    let long_missing = missing.observe(needed && !locked, now);
+    if locked {
+        return Some(VAULT_LOCKED);
+    }
+    long_missing.then_some(NO_KEY)
+}
+
+/// What health says when the published slot has no key, given whether the vault is connected.
+pub(crate) fn key_missing(vault_connected: bool) -> Option<&'static str> {
     static MISSING: KeyMissing = KeyMissing(std::sync::Mutex::new(None));
     #[cfg(test)]
     if let Some(missing) = TEST_SLOT.with_borrow(|test| {
         let (slot, missing) = test.as_ref()?;
         let now = tokio::time::Instant::now();
-        Some(missing.observe(vault_connected && needs_key(slot), now))
+        Some(missing_key_sentence(slot, missing, vault_connected, now))
     }) {
         return missing;
     }
     let slot = PUBLISHED
         .get()
-        .and_then(|published| published.read().ok()?.clone());
-    MISSING.observe(
-        vault_connected && slot.is_some_and(|slot| needs_key(&slot)),
-        tokio::time::Instant::now(),
-    )
+        .and_then(|published| published.read().ok()?.clone())?;
+    let now = tokio::time::Instant::now();
+    missing_key_sentence(&slot, &MISSING, vault_connected, now)
 }
 
 #[cfg(test)]
@@ -434,6 +457,7 @@ mod tests {
         ));
         // The daemon drops a longer summary, and one with words after its `ck` command.
         assert!(NO_KEY.chars().count() <= 200 && NO_KEY.ends_with("`ck setup`."));
+        assert!(VAULT_LOCKED.chars().count() <= 200 && VAULT_LOCKED.ends_with("`ck auth unlock`."));
     }
 
     #[test]

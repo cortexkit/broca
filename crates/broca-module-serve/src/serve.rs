@@ -1956,11 +1956,11 @@ async fn handle_control_request(
             if bus_connector.is_some_and(NatsConnector::bus_unreachable) {
                 details.push("bus_unreachable".into());
             }
-            let summary =
-                crate::store_key::key_missing(vault.state == VaultGauge::CONNECTED).then(|| {
-                    details.push(crate::store_key::NO_KEY.into());
-                    crate::store_key::NO_KEY.to_owned()
-                });
+            let summary = crate::store_key::key_missing(vault.state == VaultGauge::CONNECTED);
+            let summary = summary.map(|sentence| {
+                details.push(sentence.into());
+                sentence.to_owned()
+            });
             let (status, detail) = health_status_and_detail(details, catalog_info);
             let (stale_epoch_drops, unmatched_terminal_drops) = broca_subc::FRAME_DROPS.counts();
             // EVERY FIGURE BELOW IS THIS PROCESS DESCRIBING ITSELF: in-memory counters and

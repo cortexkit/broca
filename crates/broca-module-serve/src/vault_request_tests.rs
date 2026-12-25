@@ -314,6 +314,8 @@ struct StandInRecord {
     /// The deployment-key records (`opaque:broca-deployment:<id>`) and their values. A
     /// deployment-key id not listed is answered `not_found`.
     deployment_keys: std::collections::HashMap<String, Vec<u8>>,
+    /// Whether a read of a deployment key is answered `vault_locked`.
+    keys_locked: bool,
 }
 
 struct HeldScopedRead {
@@ -613,7 +615,11 @@ async fn serve_capturing_vault(
                             .is_some_and(|id| id.starts_with("opaque:broca-deployment:")) =>
                     {
                         let id = request["params"]["credential_id"].as_str().unwrap();
-                        match record.lock().unwrap().deployment_keys.get(id) {
+                        let record = record.lock().unwrap();
+                        match record.deployment_keys.get(id) {
+                            _ if record.keys_locked => {
+                                serde_json::json!({"result": {"error": {"code": "vault_locked"}}})
+                            }
                             Some(payload) => serde_json::json!({"result": {
                                 "payload": payload,
                                 "expires_at_ms": null,

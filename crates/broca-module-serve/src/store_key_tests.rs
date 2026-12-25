@@ -341,6 +341,47 @@ async fn with_the_record_missing_a_held_session_is_refused_until_the_key_arrives
     daemon.assert_healthy();
 }
 
+/// A VAULT THAT IS STILL LOCKED AFTER A RESTART IS KNOWN AS LOCKED UNTIL THE KEY LOADS.
+///
+/// It may refuse the listing, or list the key and refuse only its read. Once a person has
+/// unlocked it, the key loads with no restart.
+#[tokio::test]
+async fn a_locked_vault_is_known_as_locked_until_the_key_loads() {
+    let rig = key_rig("locked").await;
+    let daemon = CapturingVaultDaemon::start(&rig.root).await;
+    daemon.serve_deployment_key(DEPLOYMENT_KEY_RECORD, Some(deployment_key_hex().into_bytes()));
+    let loader = rig.loader(&daemon).await;
+    let listed = {
+        let mut record = daemon.record.lock().unwrap();
+        record.keys_locked = true;
+        record.listing.replace(ListingReply::Locked)
+    };
+    let loading = tokio::spawn(loader.run(rig.registry.clone()));
+    let locked = |locked: bool| {
+        let slot = &rig.slot;
+        broca_test_support::wait_until("the loader to learn how the vault is", move || async move {
+            (slot.vault_locked() == locked)
+                .then_some(())
+                .ok_or_else(|| format!("locked: {}", slot.vault_locked()))
+        })
+    };
+    locked(true).await;
+    assert!(daemon.scoped_reads().is_empty(), "only the listing was refused");
+
+    rig.slot.set_vault_locked(false);
+    daemon.record.lock().unwrap().listing = listed;
+    locked(true).await;
+    assert!(!daemon.scoped_reads().is_empty(), "the read was refused");
+    assert!(!rig.slot.key_loaded());
+
+    daemon.record.lock().unwrap().keys_locked = false;
+    locked(false).await;
+    assert!(rig.slot.key_loaded());
+    assert!(rig.registry.stop_and_seal().await);
+    loading.await.unwrap();
+    daemon.assert_healthy();
+}
+
 /// A RECORD WHOSE VALUE ISN'T 64 LOWERCASE HEX CHARACTERS LOADS NO KEY.
 ///
 /// Each malformed value is refused as malformed, the module keeps refusing the held session,
