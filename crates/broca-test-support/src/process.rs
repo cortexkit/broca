@@ -433,7 +433,11 @@ pub fn remove_rig_dir(dir: impl AsRef<std::path::Path>) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
-            let message = format!("test rig: cannot remove {}: {error}", dir.display());
+            let left = files_below(dir).into_iter().take(10).collect::<Vec<_>>();
+            let message = format!(
+                "test rig: cannot remove {}: {error}; still there: {left:?}",
+                dir.display()
+            );
             if std::thread::panicking() {
                 eprintln!("{message}");
             } else {
@@ -441,6 +445,22 @@ pub fn remove_rig_dir(dir: impl AsRef<std::path::Path>) {
             }
         }
     }
+}
+
+/// The files below `dir`, as paths from there. What was deleted already isn't among them.
+fn files_below(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let (mut files, mut folders) = (Vec::new(), vec![dir.to_path_buf()]);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(path);
+            } else {
+                files.push(path.strip_prefix(dir).unwrap_or(&path).to_path_buf());
+            }
+        }
+    }
+    files
 }
 
 /// Unix process-tree helpers built on the `pgrep` and `kill` utilities, because this crate
