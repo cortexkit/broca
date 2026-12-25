@@ -585,30 +585,63 @@ async fn a_proxy_of_an_unknown_kind_is_an_error() {
     }
 }
 
-/// The address in the setting has a typing error that makes it no address at all, and reqwest can't
-/// read it. A direct connection would work here, and it must not be made.
-async fn a_mistyped_address_leads_nowhere() {
-    let (server, connections) = https_server();
-    let direct = std::net::SocketAddr::from(([127, 0, 0, 1], server));
+/// Sets a proxy whose address has a typing error that makes it no address at all, which reqwest
+/// can't read.
+pub(in crate::transport) fn set_mistyped_proxy() {
     for variable in ["HTTPS_PROXY", "HTTP_PROXY"] {
-        std::env::set_var(variable, "http://203.0.113.999:8080");
+        let setting = format!("http://{NAME}:{PASSWORD}@203.0.113.999:8080");
+        std::env::set_var(variable, setting);
     }
-    let mut provider = retry_test_provider_at(format!("{PROVIDER}:{server}"));
-    provider.client = super::super::ProviderHttpClient::build(
+}
+
+/// What a step says that ended because of [`set_mistyped_proxy`].
+pub(in crate::transport) fn assert_mistyped(error: &ProviderError) {
+    assert_eq!(error.class, ErrorClass::Transient, "{error:?}");
+    assert_eq!(error.provider_code.as_deref(), Some("proxy_unreachable"));
+    assert_eq!(
+        error.message,
+        format!("The proxy that is set on this computer can't be used: only HTTP, HTTPS and SOCKS5 proxies with a valid address work. {CHECK}")
+    );
+}
+
+/// A client that reaches `provider.example` directly at this port, if nothing keeps it from that.
+pub(in crate::transport) fn client_that_could_go_direct(
+    port: u16,
+) -> super::super::ProviderHttpClient {
+    let direct = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    super::super::ProviderHttpClient::build(
         move || super::super::provider_client_builder().resolve("provider.example", direct),
         super::super::request_gzip::RequestGzipPolicy::isolated(false),
-    );
-    let _waits = use_virtual_retry_waits(&mut provider);
-    let events = step_with(&provider).await;
+    )
+}
+
+/// A direct connection would work here, and it must not be made.
+async fn a_mistyped_address_leads_nowhere() {
+    let (server, connections) = https_server();
+    let client = client_that_could_go_direct(server);
+    let url = format!("{PROVIDER}:{server}");
+    set_mistyped_proxy();
+    for anthropic in [false, true] {
+        for journaled in [false, true] {
+            let pool = client.for_model_host(anthropic, journaled);
+            let error = pool.get(&url).send().await.unwrap_err();
+            assert!(error.is_connect(), "{error:?}");
+        }
+    }
+    let mut provider = retry_test_provider_at(url);
+    provider.client = client;
+    assert_mistyped(&failing_step(&mut provider).await.error);
     assert_eq!(
         connections.load(Ordering::SeqCst),
         0,
-        "a connection went around the proxy: {events:?}"
+        "went around the proxy"
     );
-    assert_eq!(
-        terminal_error(&events).provider_code.as_deref(),
-        Some("proxy_unreachable")
-    );
+
+    // Without the proxy the same client does reach the server.
+    std::env::set_var("NO_PROXY", "provider.example");
+    provider.refresher = None;
+    assert_step_succeeds(&provider).await;
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
 }
 
 /// The scenario that a parent test below names; without one there is nothing to do.
@@ -698,7 +731,6 @@ fn a_proxy_setting_that_cannot_be_used_is_an_error() {
 }
 
 #[test]
-#[ignore = "waits for cortexkit-tls 0.1.2: 0.1.1 takes such an address for a host name, and reqwest then drops the proxy and connects directly"]
 fn a_mistyped_proxy_address_never_leads_around_the_proxy() {
     run("mistyped");
 }
