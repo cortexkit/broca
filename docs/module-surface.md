@@ -2521,8 +2521,9 @@ fences reads with retryable `history_rewriting` until its writer has durably fin
 On the new storage, the base llm-runner `history_version` is one above the head's stored version
 because replies are cleaned of tag notation where their writing run says to clean them
 (`EntryFacts::clean_reply`). The display lanes and their attach snapshots show such a reply's text
-cleaned the same way; its `assistant_message` control unit keeps the text as written. File imports, including harness moves, also clean tag notation from
-imported assistant replies on display. For these sessions, `session.read`, `session.history` and
+cleaned the same way; its `assistant_message` control unit keeps the text as written. File
+imports, including harness moves, also clean tag notation from imported assistant replies on
+display. For these sessions, `session.read`, `session.history` and
 `session.head` add `2^52` to the base version so a client discards pages cached with raw replies.
 Starting or ending a run and changing the applied view do not change this offset. Clients compare
 versions for equality, not order. Stored history versions, output-reference ids, compaction

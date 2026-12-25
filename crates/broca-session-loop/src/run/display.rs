@@ -371,7 +371,8 @@ fn restream_ordered(
 /// is stored: when what the lane announced since its last reset isn't `message`'s blocks, kind,
 /// call id and tool name each, in order (an edit after the provider's answer, an answer an
 /// earlier attempt showed and a retry withdrew, a refusal that stands), the lane is reset and
-/// given `message` whole, its text cleaned when `clean`. Only an ordered message's lane announces anything.
+/// given `message` whole, its text cleaned when `clean`. Only an ordered message's lane announces
+/// anything.
 pub(super) fn settle_ordered(
     lanes: Lanes<'_>,
     message: &AssistantMessage,
