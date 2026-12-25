@@ -18,7 +18,7 @@ async fn stop(broca: Arc<Broca>) {
 }
 
 /// Waits until `count` refreshes were asked for in all.
-async fn reads(lists: &Lists, count: u64) {
+pub(super) async fn reads(lists: &Lists, count: u64) {
     broca_test_support::wait_until("the list is being read", || async {
         match lists.reads() {
             reads if reads == count => Ok(()),

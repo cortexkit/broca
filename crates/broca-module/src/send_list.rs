@@ -282,15 +282,28 @@ impl SendListWait {
     where
         F: std::future::Future<Output = bool>,
     {
-        self.take_front_place();
-        let (left, _) = self.left();
-        let counted = self.line().count_wait();
-        let permitted = permitted(left).await;
-        drop(counted);
+        let permitted = self.check_again(permitted).await;
         if !permitted {
             self.decide_again();
         }
         permitted
+    }
+
+    /// Asks `permitted`, which gets the time the send has left, and counts how long that takes as
+    /// waiting for the list.
+    pub async fn check_again<F>(&self, permitted: impl FnOnce(Duration) -> F) -> bool
+    where
+        F: std::future::Future<Output = bool>,
+    {
+        self.take_front_place();
+        let (left, _) = self.left();
+        let _counted = self.line().count_wait();
+        permitted(left).await
+    }
+
+    /// Whether the send may not wait for its list any longer.
+    pub fn is_out_of_time(&self) -> bool {
+        self.left().0.is_zero()
     }
 
     /// The send goes back to waiting, before every send that came after it.
@@ -332,7 +345,7 @@ impl SendListWait {
     }
 
     /// Whether [`Self::decide_again`] was called since the send was last decided.
-    pub(crate) fn is_undecided(&self) -> bool {
+    pub fn is_undecided(&self) -> bool {
         self.0.state.lock().unwrap().undecided
     }
 

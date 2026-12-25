@@ -7,6 +7,10 @@ use std::collections::VecDeque;
 use std::time::Instant;
 use tokio::sync::oneshot;
 
+mod old_list;
+mod queued;
+mod refusals;
+
 /// Routing as its contract describes it: the same admission id with the same request gets the first
 /// answer again, and with another request it is refused.
 #[derive(Default)]
@@ -180,6 +184,12 @@ async fn start_with(
 fn asking(broca: &Arc<Broca>, id: &str, how: How) -> waits::Asking {
     let (broca, id) = (broca.clone(), id.to_owned());
     tokio::spawn(async move { ask(&broca, &id, "again", how).await })
+}
+
+/// Has the trust record read now, as a request of any other session does.
+async fn check_now(broca: &Broca) {
+    let any = FrozenListId::known(Some(A));
+    let _ = broca.trust.reader.request_check(any).check().await;
 }
 
 pub(super) async fn stop(broca: Arc<Broca>) {
@@ -621,12 +631,8 @@ async fn a_spending_limit_under_a_new_id_refuses_the_send_until_it_is_approved()
     stop(broca).await;
 }
 
-/// A runner whose sends can sign in with ChatGPT, with `model` as OpenAI.
-async fn start_persistent(
-    label: &str,
-    model: &Model,
-    router: &Arc<Router>,
-) -> (Computer, Arc<Broca>) {
+/// A computer whose vault has a ChatGPT sign-in.
+async fn chatgpt_computer(label: &str) -> Computer {
     let root = fresh_vault_root(label);
     broca_owner_only::create_dir(root.join("state")).unwrap();
     broca_owner_only::create_dir(root.join("trust")).unwrap();
@@ -636,22 +642,35 @@ async fn start_persistent(
         ..Default::default()
     };
     let (accept, reports) = (RouteOpenScript::Accept, ReportScript::MarksStale);
-    let computer = Computer {
+    Computer {
         vault: CapturingVaultDaemon::start_scripted(&root, accept, false, reports, expiry).await,
         root,
         vault_limit: Duration::from_secs(2),
         sign_ins: listed_credentials([]),
-    };
-    let overrides = json!({"providers": {"openai": {"base_url": model.url}}}).to_string();
-    let overrides = broca_module_serve::provider_overrides::ProviderOverrides::parse(&overrides);
-    let at_the_model =
-        |executor: LiveLoopExecutor| executor.with_provider_overrides(overrides.unwrap());
+    }
+}
+
+/// Sends what a ChatGPT sign-in is used for to `url`.
+fn chatgpt_at(url: &str) -> broca_module_serve::provider_overrides::ProviderOverrides {
+    let overrides = json!({"providers": {"openai": {"base_url": url}}}).to_string();
+    broca_module_serve::provider_overrides::ProviderOverrides::parse(&overrides).unwrap()
+}
+
+/// A runner whose sends can sign in with ChatGPT, with `model` as OpenAI.
+async fn start_persistent(
+    label: &str,
+    model: &Model,
+    router: &Arc<Router>,
+) -> (Computer, Arc<Broca>) {
+    let computer = chatgpt_computer(label).await;
+    let overrides = chatgpt_at(&model.url);
+    let at_the_model = |executor: LiveLoopExecutor| executor.with_provider_overrides(overrides);
     let started = start_with(&computer, &model.url, verified(A), router, at_the_model);
     let (broca, _lists) = started.await;
     (computer, broca)
 }
 
-/// A send for a persistent run on that sign-in, going on by itself.
+/// A send for a persistent run on the ChatGPT sign-in, going on by itself.
 fn ask_persistent(broca: &Arc<Broca>, id: &'static str, how: How) -> waits::Asking {
     let request = json!({
         "model": {"provider_module_id": "openai", "model_id": "listed"},

@@ -4827,7 +4827,7 @@ impl RunExecutor for LiveLoopExecutor {
                 result: Err(broca_module::executor::StoreRunError::Admission(error)),
             };
         }
-        let result = self
+        let mut result = self
             .run_on_store(
                 &mut req,
                 &auth,
@@ -4847,7 +4847,10 @@ impl RunExecutor for LiveLoopExecutor {
             use broca_session_loop::writer::Writer as _;
             let run = writer.operations().run.as_ref();
             if run.is_none_or(|run| run.run_id != req.run_id.0) {
-                send.refused(&model_list, self.routing.as_ref()).await;
+                let refused = send.refused(&model_list, self.routing.as_ref());
+                if let Some(answer) = refused.await {
+                    result = Err(broca_module::executor::StoreRunError::Admission(answer));
+                }
             }
         }
         broca_module::executor::StoreRunEnd { parts, result }

@@ -1,10 +1,10 @@
 //! What a new send is told about the model list, with the refresh that really runs behind it.
 
 use super::*;
-use crate::catalog_trust::SendList;
+use crate::catalog_trust::{CatalogTrustReader, ListSource, SendList};
 use broca_core::run::{CatalogWithdrawn, RunError};
 use broca_module::executor::SendListCheck as _;
-use broca_module::{DUE_TURN_LIST_LIMIT, SEND_LIST_LIMIT};
+use broca_module::{SendListWait, DUE_TURN_LIST_LIMIT, SEND_LIST_LIMIT};
 use cortexkit_role_llm_runner::errors::causes;
 
 /// The answers of a [`SendList`], in the words of the send's caller.
@@ -255,4 +255,36 @@ async fn a_due_turn_waits_as_long_as_a_refresh_may_take() {
     let (found, ()) = tokio::join!(list.may_admit(DUE_TURN_LIST_LIMIT), slow);
     assert_eq!(answer(found), Answer::Admitted);
     assert!(started.elapsed() >= nearly);
+}
+
+/// The installed list, which a send that only checks it once more never has read again.
+struct Installed(&'static str);
+
+#[async_trait::async_trait]
+impl ListSource for Installed {
+    fn installed(&self) -> Option<Option<String>> {
+        Some(Some(self.0.into()))
+    }
+
+    async fn refresh(&self) -> Result<(), PollError> {
+        panic!("the list was read again")
+    }
+}
+
+/// Right before its run starts, a send that never had to wait has all of its three seconds left.
+/// If its list can't be checked now, it still goes back to waiting after the time of one check,
+/// and holds up the sends behind it no longer than that.
+#[tokio::test(start_paused = true)]
+async fn the_check_before_a_run_starts_takes_no_longer_than_one_check() {
+    // Without a source to ask for the trust record, no check gets an answer.
+    let trust = CatalogTrustReader::open_locked(&test_dir()).await;
+    let list = SendList::new(trust, Installed("a"));
+    let started = Instant::now();
+    let check = |left| {
+        assert_eq!(left, SEND_LIST_LIMIT);
+        list.permits(Some("a"), left)
+    };
+    let may_start = SendListWait::default().check_before_start(check).await;
+    assert!(!may_start);
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
 }

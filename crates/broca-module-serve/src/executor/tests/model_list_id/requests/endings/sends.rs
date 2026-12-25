@@ -34,6 +34,9 @@ struct Lists {
     refresh: Mutex<Option<watch::Receiver<Option<Served>>>>,
     reads: AtomicU64,
     trust: std::sync::OnceLock<Arc<TestTrust>>,
+    /// A list to install once the check of new sends has looked this many more times at which list
+    /// is installed.
+    replaced_after: Mutex<Option<(u32, Arc<CatalogCache>)>>,
 }
 
 impl Lists {
@@ -43,6 +46,7 @@ impl Lists {
             refresh: Mutex::default(),
             reads: AtomicU64::new(0),
             trust: Default::default(),
+            replaced_after: Mutex::default(),
         })
     }
 
@@ -84,8 +88,16 @@ struct Source(Arc<Lists>);
 #[async_trait::async_trait]
 impl ListSource for Source {
     fn installed(&self) -> Option<Option<String>> {
-        let list = broca_catalog::catalog().ok()?;
-        Some(list.trust_id().map(str::to_owned))
+        let id = broca_catalog::catalog().ok();
+        let id = id.map(|list| list.trust_id().map(str::to_owned));
+        let mut replaced = self.0.replaced_after.lock().unwrap();
+        if let Some((looks, _)) = &mut *replaced {
+            *looks -= 1;
+        }
+        if let Some((_, list)) = replaced.take_if(|(looks, _)| *looks == 0) {
+            broca_catalog::install_global_catalog_cache(list);
+        }
+        id
     }
 
     async fn refresh(&self) -> Result<(), PollError> {
