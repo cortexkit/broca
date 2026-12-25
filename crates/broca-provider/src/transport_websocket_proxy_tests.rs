@@ -115,6 +115,43 @@ async fn a_mistyped_address_opens_no_socket() {
     assert_eq!((seen.handshakes, seen.http_bodies.len()), (0, 0));
 }
 
+/// The computer has no network when a socket is lost, before anything was answered or in the middle
+/// of the answer. The step waits for one and then asks again over a new socket.
+async fn a_lost_socket_waits_for_the_network() {
+    use super::super::network::{no_proxy, Network};
+    use super::super::tests::offline_wait::{awaits, chat, lost_connection::Away, Step};
+    for answered in [Vec::new(), text_events()[..1].to_vec()] {
+        let mock = Mock::start(vec![answered, text_events()], true, false).await;
+        let proxy = TestProxy::start(encrypted(&mock).await, |_| Answer::Forward).await;
+        set_proxy(proxy.port);
+        let mut provider = behind_the_proxy(&mock);
+        let outage = Duration::from_secs(31 * 60);
+        provider.client.network = Arc::new(Network::new(Away::lasting(outage), no_proxy()));
+        let started = Instant::now();
+        let step = Step::start(&provider, "r1", opts(), chat(), Default::default()).await;
+        let events = step.ended().await;
+        assert!(started.elapsed() >= outage);
+        let attempts: Vec<_> = attempts(&events)
+            .into_iter()
+            .map(|attempt| (attempt.outcome.as_str(), attempt.transport.as_deref()))
+            .collect();
+        assert_eq!(
+            attempts,
+            [
+                ("chunk_error", Some("websocket")),
+                ("complete", Some("websocket"))
+            ]
+        );
+        let awaits = awaits(&events);
+        assert_eq!(awaits.len(), 1, "{awaits:?}");
+        assert_eq!(awaits[0]["reason"], "no_network");
+        assert_eq!(proxy.requests(), [TUNNEL; 2]);
+        let seen = mock.observed.lock().unwrap();
+        assert_eq!((seen.handshakes, seen.requests.len()), (2, 2));
+        assert!(seen.http_bodies.is_empty());
+    }
+}
+
 async fn a_warm_takes_the_proxy() {
     let mock = Mock::start(vec![text_events()], false, false).await;
     let proxy = TestProxy::start(encrypted(&mock).await, |_| Answer::Forward).await;
@@ -148,6 +185,7 @@ async fn proxy_child() {
         "socket" => the_socket_takes_the_proxy().await,
         "refused_socket" => a_refused_socket_goes_on_over_https_once().await,
         "mistyped_socket" => a_mistyped_address_opens_no_socket().await,
+        "lost_socket" => a_lost_socket_waits_for_the_network().await,
         "warm" => a_warm_takes_the_proxy().await,
         other => panic!("unknown case {other}"),
     }
@@ -173,6 +211,11 @@ fn a_socket_the_proxy_refuses_goes_on_over_https_in_the_same_step() {
 #[test]
 fn a_mistyped_proxy_address_opens_no_socket_and_sends_nothing() {
     run("mistyped_socket");
+}
+
+#[test]
+fn a_socket_lost_without_a_network_is_opened_again_when_the_network_is_back() {
+    run("lost_socket");
 }
 
 #[test]

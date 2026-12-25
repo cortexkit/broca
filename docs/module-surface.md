@@ -2187,7 +2187,10 @@ keep their existing behavior and omit this diagnostic.
 - **Waiting without a network:** a model request that couldn't connect is tried again for 30
   minutes, and then the step ends with the transient `connection_failed` (or `proxy_unreachable`,
   see "A proxy between the runner and the provider"). Before each new try the
-  runner asks whether this computer has a network at all. It has one when a provider answered any
+  runner asks whether this computer has a network at all. It asks the same before it retries a
+  request that was sent and then lost its connection: no answer came, or the answer was cut in the
+  middle or fell silent, over HTTPS or over the ChatGPT WebSocket. An answer with an error status
+  is no lost connection. The computer has a network when a provider answered any
   run of this process after the failure, when a TCP connection to the request's own host and port
   opens, or when one to `models.cortexkit.io:443` does. For a request that goes through a proxy,
   the proxy is asked in place of the request's host; the other connection stays direct, so a
@@ -2200,14 +2203,18 @@ keep their existing behavior and omit this diagnostic.
   since_ms, message: {text: "Waiting for the network.", from: "runner"}}` on `run.status`,
   `session.head` and the subscribe stream. It has no `next_ms` and no `deadline_ms`: nobody knows
   when, and broca doesn't give up. While there is a network and only the provider can't be
-  reached, `awaits` is an ordinary `provider_retry` with `next_ms`. The plain 30 minutes apply,
+  reached, `awaits` is an ordinary `provider_retry` with `next_ms`. A lost connection is then
+  retried after the ordinary delay and within the ordinary limits. With or without a wait, the lost
+  attempt keeps its record and counts as a retry; the wait spends none of those limits. The plain
+  30 minutes or the ordinary retries apply,
   and nothing is asked, for a host on this computer or in the local network (loopback, private and
   link-local addresses), for a refused certificate, for a proxy that refuses or wants a sign-in, and
   for the run of a send with `one_shot` (`llm_complete` among them), whose caller waits in a call
   of its own. A cancel ends the wait at once. So does a restart: a step that waits without a
   network has no request out, so the run pauses for the restart right away, in an accepting drain
   too, and sends the step again afterwards. Such a pause isn't one of the cuts that end a run with
-  `restart_loop`.
+  `restart_loop`, except when the step's newest attempt was sent and lost its connection: then it
+  counts as one cut, and later restarts in the same outage, whose attempts can't connect, don't.
 - **A proxy between the runner and the provider:** every connection to a provider takes the proxy
   that is set on the computer: the one from `HTTPS_PROXY` (`HTTP_PROXY` for an `http://` address),
   else from `ALL_PROXY`, else from the network settings of macOS or Windows. This computer and

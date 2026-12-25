@@ -95,8 +95,8 @@ impl broca_core::run::AttemptHook for RefuseGzipFallback {
         cancel: CancellationToken,
     ) -> Result<AttemptId, ProviderError> {
         if send.send_index == 1 && !send.compressed {
-            // The escape client does not carry the fixture's DNS override. Stop at the
-            // next reservation, after observing which retry path chose that client.
+            // Stop at the next reservation, after observing which retry path chose the escape
+            // client.
             return Err(transport_error("stop before a second attempt can send"));
         }
         if send.send_index == 2 {
