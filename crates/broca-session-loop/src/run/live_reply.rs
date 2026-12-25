@@ -20,19 +20,6 @@ const SECTION: char = '§';
 /// text at an edge for the start or the end of the reply, and no notation contains a letter.
 const NEIGHBOUR: &str = "x";
 
-/// Where the scan of a text part stands.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-enum Scan {
-    /// In ordinary text.
-    #[default]
-    Text,
-    /// In a run of characters that part-number notation is made of, begun by a `§`.
-    Notation,
-    /// In whitespace after such a run, where the next character decides whether the whitespace
-    /// stays.
-    AfterNotation,
-}
-
 /// One text part's words as they arrive, given out as soon as nothing that can still follow
 /// changes how they are cleaned.
 ///
@@ -44,7 +31,8 @@ enum Scan {
 struct SettledText {
     /// The words held back, as the model wrote them.
     held: String,
-    scan: Scan,
+    /// `held` ends in a run of characters that part-number notation is made of, begun by a `§`.
+    in_notation: bool,
     /// Words before `held` were cleaned already, so `held` isn't the start of the text.
     begun: bool,
     /// Whitespace that ended the last cleaned words, given out before the next ones, if any.
@@ -58,16 +46,15 @@ impl SettledText {
     fn push(&mut self, words: &str) -> String {
         let mut settled = None;
         for (at, c) in words.char_indices() {
-            self.scan = match (self.scan, c) {
-                (_, SECTION) => Scan::Notation,
-                (Scan::Text, c) if is_js_space(c) => Scan::Text,
-                (_, c) if is_js_space(c) => Scan::AfterNotation,
-                (Scan::Notation, '0'..='9' | '"' | '>' | '.') => Scan::Notation,
-                (_, c) => {
+            match c {
+                SECTION => self.in_notation = true,
+                c if is_js_space(c) => self.in_notation = false,
+                '0'..='9' | '"' | '>' | '.' if self.in_notation => {}
+                c => {
+                    self.in_notation = false;
                     settled = Some(self.held.len() + at + c.len_utf8());
-                    Scan::Text
                 }
-            };
+            }
         }
         self.held.push_str(words);
         let Some(settled) = settled else {
@@ -81,7 +68,7 @@ impl SettledText {
     /// The part ended: returns the cleaned rest of what was held back, maybe nothing.
     fn finish(&mut self) -> String {
         let rest = std::mem::take(&mut self.held);
-        self.scan = Scan::Text;
+        self.in_notation = false;
         self.clean(&rest, "")
     }
 

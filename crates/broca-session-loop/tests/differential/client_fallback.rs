@@ -1856,6 +1856,64 @@ async fn a_continuation_after_a_rejected_target_announces_the_stored_message() {
     );
 }
 
+/// A continuation whose provider withdrew the step's words streams the whole answer on the
+/// ordered lane once it is complete. In a run that cleans its replies, that includes the refused
+/// answer it continues, cleaned of the part number the model copied into it.
+#[tokio::test]
+async fn a_withdrawn_continuation_streams_the_whole_answer_cleaned() {
+    let refused_words = "§57481§ The first part";
+    let mut first = refused(
+        "a0",
+        vec![ContentBlock::Text {
+            text: refused_words.into(),
+        }],
+        Some("cyber"),
+        true,
+    );
+    first.splice(0..0, shown_text("a0", refused_words));
+    let mut rest = text_step("a1", "§57482§ and the rest.");
+    rest.splice(
+        0..0,
+        shown_text("a1", "§57482§ and")
+            .into_iter()
+            .chain([NormalizedEvent::Display(DisplayEvent::DisplayReset)])
+            .chain(shown_text("a1", "§57482§ and the rest.")),
+    );
+    let steps = vec![first, rest];
+    let mut scenario = scenario(steps.clone());
+    scenario.manifest = Some(compacted_manifest(&scenario.tools));
+    let (out, _events) = mpsc::channel(4096);
+    let sink = Arc::new(OrderedOut::default());
+    let client = script(&[]);
+    let retries = Arc::clone(&client.retries);
+    let run = live_replies::on_contract(new_source(&scenario, None, steps));
+    BLOCK_ORDER
+        .scope(
+            true,
+            ORDERED_OUT.scope(
+                Arc::clone(&sink),
+                DISPLAY_OUT.scope(out, CLIENT.scope(client, run)),
+            ),
+        )
+        .await;
+    assert_eq!(retries.lock().unwrap()[0].prefill, Some(1));
+    let ordered = sink.0.lock().unwrap().clone();
+    let (starts, words) = ordered_since_reset(&ordered);
+    assert_eq!(
+        starts,
+        [(0, "text".to_owned()), (1, "text".to_owned())],
+        "{ordered:?}"
+    );
+    assert_eq!(
+        words,
+        [
+            (0, "The first part".to_owned()),
+            (1, "and the rest.".to_owned())
+        ],
+        "{ordered:?}"
+    );
+}
+
 /// A refusal that stands after its retry was refused too is stored as it was shown; the retry's
 /// reset withdrew its announcements, so the ordered lane announces it again before it is
 /// stored.

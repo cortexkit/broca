@@ -6,7 +6,7 @@ use super::*;
 const WRITTEN: [&str; 4] = ["§574", "81§ The entry", " in §3§ doesn't exist", " yet.\n"];
 
 /// Runs `body` on a session of the current compaction contract, with a compaction provider.
-async fn on_contract(body: impl std::future::Future<Output = Outcome>) -> Outcome {
+pub(super) async fn on_contract<T>(body: impl std::future::Future<Output = T>) -> T {
     LAYOUT
         .scope(
             Some(cortexkit_compaction_view::PLAN_VERSION),
@@ -184,6 +184,37 @@ async fn a_text_of_only_a_number_shows_no_words() {
         }
         assert_eq!(stored(&outcome)[0], "§57§");
     }
+}
+
+/// A call the provider announced and then left out of the message withdraws the ordered lane's
+/// announcements: the message streams there again as it is stored, its text cleaned.
+#[tokio::test]
+async fn a_dropped_block_streams_the_cleaned_answer_again() {
+    let written = "§57481§ The entry";
+    let start = |order, kind: &str| {
+        NormalizedEvent::Display(DisplayEvent::BlockStarted {
+            mid: None,
+            order,
+            kind: kind.into(),
+            tool_call_id: None,
+            name: None,
+        })
+    };
+    let scenario = compacted_scenario(vec![streaming(
+        [start(0, "text"), delta(0, written), start(1, "tool_call")],
+        text_step("a1", written),
+    )]);
+    let (plain, announced, _) = watched(&scenario, true).await;
+    assert_eq!(words(&plain), [(0, "The entry".to_owned())].into());
+    assert_eq!(resets(&plain), 0, "{plain:?}");
+    let reset = announced
+        .iter()
+        .position(|event| matches!(event, DisplayEvent::DisplayReset))
+        .expect("the ordered lane withdraws the dropped block");
+    let again = &announced[reset + 1..];
+    assert_eq!(resets(again), 0, "{announced:?}");
+    assert_eq!(starts(again), [(0, "text")]);
+    assert_eq!(words(again), [(0, "The entry".to_owned())].into());
 }
 
 /// A reply cut at a section number: the words held back while the number was undecided are
