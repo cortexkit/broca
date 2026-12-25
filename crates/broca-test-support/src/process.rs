@@ -412,10 +412,11 @@ pub fn kill_and_reap_tree(child: &mut tokio::process::Child) {
 /// writes into the directory. While another panic unwinds the failure is printed, because
 /// a second panic would abort the test binary; otherwise it fails the test.
 ///
-/// Windows refuses to remove a file that is still open. A task that a test dropped can take a
+/// Windows refuses to remove a database that is still open: SQLite opens its files without the
+/// right to delete them, unlike Rust's standard library. A task that a test dropped can take a
 /// moment to close its database, and a module only ends once it sees that its daemon is gone, so
 /// there the removal is tried for up to thirty seconds. Linux gives the test the same time and then
-/// fails it too, so that a rig that leaves a file open is found without Windows.
+/// fails it too, so that a rig that leaves a database open is found without Windows.
 pub fn remove_rig_dir(dir: impl AsRef<std::path::Path>) {
     let dir = dir.as_ref();
     #[cfg(target_os = "linux")]
@@ -450,7 +451,17 @@ pub fn remove_rig_dir(dir: impl AsRef<std::path::Path>) {
     }
 }
 
-/// Waits until this process has no file below `dir` open, also one that is deleted already.
+/// Whether `link`, the name Linux gives an open file, is a SQLite database or one of its side files.
+#[cfg(target_os = "linux")]
+fn is_database(link: &std::path::Path) -> bool {
+    let name = link.to_string_lossy();
+    let name = name.strip_suffix(" (deleted)").unwrap_or(&name);
+    [".db", ".db-wal", ".db-shm", ".db-journal"]
+        .iter()
+        .any(|end| name.ends_with(end))
+}
+
+/// Waits until this process has no database below `dir` open, also one that is deleted already.
 #[cfg(target_os = "linux")]
 fn wait_until_closed(dir: &std::path::Path) {
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
@@ -464,14 +475,14 @@ fn wait_until_closed(dir: &std::path::Path) {
         let descriptors = std::fs::read_dir("/proc/self/fd").into_iter().flatten();
         descriptors
             .filter_map(|descriptor| std::fs::read_link(descriptor.ok()?.path()).ok())
-            .filter(|file| file.starts_with(&dir))
+            .filter(|file| file.starts_with(&dir) && is_database(file))
             .collect()
     };
     let deadline = Instant::now() + Duration::from_secs(30);
     while !open().is_empty() {
         if Instant::now() >= deadline {
             let message = format!(
-                "test rig: this test still has files open that it deletes, which Windows refuses: {:?}",
+                "test rig: this test still has databases open that it deletes, which Windows refuses: {:?}",
                 open()
             );
             if std::thread::panicking() {

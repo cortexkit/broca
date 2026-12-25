@@ -657,6 +657,9 @@ impl Side {
         broca_test_support::wait_until("held actor parks", || async {
             match self.registry.route_status(&self.key).await {
                 Ok(LineageStatus::Idle) => Ok(()),
+                // While the module stops, a chat that has closed isn't opened again. It closed
+                // because nothing ran in it any more.
+                Err(crate::registry::OpenError::ModuleStopping) => Ok(()),
                 other => Err(format!("{other:?}")),
             }
         })
